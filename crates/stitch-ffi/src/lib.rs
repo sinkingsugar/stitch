@@ -2006,6 +2006,19 @@ impl Stitch {
       .await
   }
 
+  /// The thread's own model (`provider/model`, design §2.7, "A thread's
+  /// model"): the latest one its user's turns picked, else its record's (a
+  /// spawned thread's); `None`: whatever node runs it uses its default.
+  pub async fn thread_model(self: Arc<Self>, thread: String) -> Result<Option<String>> {
+    let id: RecordId = thread.parse().map_err(StitchError::of)?;
+    self
+      .blocking(move |s| {
+        let index = s.index.lock().expect("index lock");
+        stitch_node::meta::thread_model(&index, &id)
+      })
+      .await
+  }
+
   /// The node that owns a thread nobody chose a node for, when it is
   /// another than this one: where what is typed here runs by default
   /// (design §2.7, "Continue on another node"), when it runs programs.
@@ -2229,9 +2242,13 @@ impl Stitch {
     }
   }
 
-  /// The models the providers with a key offer.
-  pub async fn models(&self) -> Result<Models> {
-    match self.request(Request::Models { node: None }).await? {
+  /// The models the providers with a key offer: this node's (`node`
+  /// `None`, or its own name), else the peer `node`'s, asked over the
+  /// network, its default with them (design §2.7, "A thread's model": the
+  /// picker of a thread that runs on another node lists that node's).
+  #[uniffi::method(default(node = None))]
+  pub async fn models(&self, node: Option<String>) -> Result<Models> {
+    match self.request(Request::Models { node }).await? {
       Reply::Models {
         models,
         problems,

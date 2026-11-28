@@ -41,7 +41,18 @@ fn the_app_sets_up_its_node_and_reaches_it_in_process() {
   let none = "not-a-thread".to_string();
   assert!(wait(stitch.rename(none.clone(), "A name".into())).is_err());
   assert!(wait(stitch.pin(none.clone(), true)).is_err());
-  assert!(wait(stitch.quote(none)).is_err());
+  assert!(wait(stitch.quote(none.clone())).is_err());
+  assert!(wait(stitch.clone().thread_model(none)).is_err());
+  // A thread's picker on another node asks that node for its models: the
+  // node is passed on (an unknown one is refused), not this one's listed.
+  let other = wait(stitch.models(Some("nowhere".into())));
+  assert!(
+    other
+      .as_ref()
+      .is_err_and(|e| e.to_string().contains("no peer `nowhere`")),
+    "{:?}",
+    other.map(|m| m.models)
+  );
   let config = Config::load(&data).unwrap();
   assert_eq!(config.blobs.as_deref(), Some("lazy"));
   wait(stitch.stop()).unwrap();
