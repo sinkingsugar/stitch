@@ -1506,12 +1506,17 @@ pub(crate) async fn send(
   wake: bool,
   interject: bool,
 ) -> Result<(String, Sent)> {
-  send_as(s, from, thread, message, wake, interject, None, &[]).await
+  send_as(s, from, thread, message, wake, interject, None, &[], false).await
 }
 
 /// `send`, the message written as from `label` (loose ends' auto-handling,
 /// `crate::loose::FROM`) instead of the user or the sending thread, with
-/// the threads and efforts `scopes` attached (design §2.27).
+/// the threads and efforts `scopes` attached (design §2.27). `typed`: the
+/// user's own message (a client's `Request::Send` with no `from`): a turn
+/// it starts is a chat's, with `[chat] max_steps` and asking the user for
+/// more at that limit, wherever it runs (`TurnOpts::typed`); its budget
+/// stays the thread's. Not an app's message nor an action's press, which
+/// come with no `from` either.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_as(
   s: &Arc<Shared>,
@@ -1522,7 +1527,9 @@ pub(crate) async fn send_as(
   interject: bool,
   label: Option<&str>,
   scopes: &[crate::api::ScopeTarget],
+  typed: bool,
 ) -> Result<(String, Sent)> {
+  let typed = typed && from.is_none() && label.is_none();
   if message.trim().is_empty() && scopes.is_empty() {
     return Err(Error::Config("message is empty".into()));
   }
@@ -1572,13 +1579,14 @@ pub(crate) async fn send_as(
   let asker = chat::Asker {
     thread: from.cloned(),
     keep: !wake,
+    typed,
   };
   // Resolved here first, so a scope that names no thread is refused now
   // (the node that writes the message resolves it again from its targets).
   let scope = crate::scopes::scoped(s, scopes).await?;
   if owner != s.state().node.as_str() {
     forward(
-      s, &root, &owner, thread, message, from, !wake, interject, None, as_label, scopes,
+      s, &root, &owner, thread, message, from, !wake, interject, None, as_label, scopes, typed,
     )?;
     return Ok((owner, Sent::Passed));
   }
@@ -1597,6 +1605,7 @@ pub(crate) async fn send_as(
     !wake,
     crate::detached::TurnOpts {
       scope,
+      typed,
       ..Default::default()
     },
   );
@@ -1608,7 +1617,9 @@ pub(crate) async fn send_as(
 /// turn running (`interject`); its reply is reported to `from`. `chat`:
 /// the user typed it into the thread on this node (`elsewhere::chat`), so
 /// its turn is a chat's there, followed live from here, with its files
-/// and the model the client picked. The assignment.
+/// and the model the client picked. `typed`: the user's own message sent
+/// with no live follower (`send_as`), run there with a chat's step limit
+/// (`typed` on the assignment). The assignment.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward(
   s: &Arc<Shared>,
@@ -1622,6 +1633,7 @@ pub(crate) fn forward(
   chat: Option<AsChat<'_>>,
   label: Option<&str>,
   scopes: &[crate::api::ScopeTarget],
+  typed: bool,
 ) -> Result<RecordId> {
   let mut draft = Draft::new(kinds::ASSIGNMENT, Author::user(s.state().node.clone()))?
     .body(format!("# {}\n", one_line(message)))
@@ -1639,6 +1651,11 @@ pub(crate) fn forward(
   }
   if interject {
     draft = draft.field("interject", true)?;
+  }
+  // The user's own (a node that does not know the field runs it as a
+  // message from the user, with a detached turn's limits).
+  if typed && from.is_none() && label.is_none() {
+    draft = draft.field("typed", true)?;
   }
   // Who it is from, when neither the user nor a thread (loose ends).
   if let Some(l) = label {
@@ -2516,14 +2533,22 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
         .map_or_else(|| format!("user@{}", a.node), |t| format!("thread {t}")),
     };
     let keep = record.field_bool("wake") == Some(false);
+    // Typed into the thread on another node, which follows it live
+    // (design §2.7, "Continue on another node").
+    let chat = record.field_bool("chat") == Some(true);
+    // The user's own message, sent there with nobody following it
+    // (`send_as`): a chat's step limit all the same.
+    let typed = !chat
+      && to.is_none()
+      && record.field_str("from").is_none()
+      && record.field_bool("typed") == Some(true);
     // Into the loop running on it, when sent to interject.
     let asker = chat::Asker {
       thread: to.clone(),
       keep,
+      // A chat's left untaken is the user's too.
+      typed: typed || (chat && to.is_none()),
     };
-    // Typed into the thread on another node, which follows it live
-    // (design §2.7, "Continue on another node").
-    let chat = record.field_bool("chat") == Some(true);
     // Its files, here before its turn reads them (they sync lazily).
     let attachments = record.attachments.clone();
     let missing = chat::missing_blobs(&state.blobs, &attachments);
@@ -2572,6 +2597,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
           .get("room_turn")
           .filter(|_| chat)
           .and_then(crate::rooms::turn_of_field),
+        typed,
         ..Default::default()
       },
     );

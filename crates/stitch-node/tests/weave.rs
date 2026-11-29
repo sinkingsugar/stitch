@@ -3492,6 +3492,83 @@ async fn a_chat_typed_for_a_thread_on_another_node_asks_for_more_steps_at_the_li
   mac_node.wait().await.unwrap();
 }
 
+/// The user's own message sent from the phone (a client's `Send` with no
+/// `from`, as the web client and the app send to a thread nothing runs
+/// on) to a thread the Mac runs: passed on as an assignment marked
+/// `typed`, its turn there takes the Mac's `[chat] max_steps` and asks for
+/// more at that limit, as a chat does (thread
+/// 2026-11-29T093715Z-gamer-r62s stopped at the 50 of a sent turn).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_message_sent_to_a_thread_on_another_node_asks_for_more_steps_at_the_limit() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (phone_node, mac_node, mut p, _phone_sent, mac_sent) = keyed_pair_cfg(
+    d,
+    vec![("TALK", vec![answer("Hello from the phone.")])],
+    vec![(
+      "TALK",
+      (1..=6)
+        .map(|i| tool_call(&format!("m{i}"), "threads", json!({})))
+        .chain([answer("Done on the Mac.")])
+        .collect(),
+    )],
+    false,
+    0,
+    |c| c.chat = Some(stitch_node::config::ChatSettings { max_steps: Some(2) }),
+  )
+  .await;
+  let thread = chat_thread(&mut p, "TALK: hello").await;
+  p.request(&run_on(&thread, Some("mac"))).await.unwrap();
+  p.request(&Request::Send {
+    thread: thread.clone(),
+    text: "TALK: work a while".into(),
+    from: None,
+    keep: false,
+    interject: true,
+    scopes: Vec::new(),
+  })
+  .await
+  .unwrap();
+  let phone_index = Index::open(&d.join("phone").join("index.sqlite")).unwrap();
+  let mut question = None;
+  for _ in 0..300 {
+    let _ = p.request(&Request::Sync { peer: None }).await;
+    question = phone_index
+      .records(Some("question"))
+      .unwrap()
+      .into_iter()
+      .find(|q| format!("{q:?}").contains("Continue for 2 more steps"));
+    if question.is_some() || of(&mac_sent, "TALK").len() >= 7 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  let question = question.unwrap_or_else(|| {
+    panic!(
+      "no question at the chat's step limit; the Mac took {} model calls",
+      of(&mac_sent, "TALK").len()
+    )
+  });
+  assert!(
+    format!("{question:?}").contains("This turn has taken 2 and is not done"),
+    "{question:?}"
+  );
+  p.request(&Request::Answer {
+    question: question.id.to_string(),
+    allow: false,
+    reason: None,
+    always: false,
+  })
+  .await
+  .unwrap();
+
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  let mut m = Client::connect(&d.join("mac")).await.unwrap();
+  m.request(&Request::Stop).await.unwrap();
+  mac_node.wait().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_continued_on_another_node_runs_there_and_streams_back() {
   let dir = tempfile::tempdir().unwrap();

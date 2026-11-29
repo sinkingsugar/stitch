@@ -1975,12 +1975,14 @@ fn spare(n: usize) -> Vec<String> {
 /// A sent turn (`turn_with`'s retry) compacted midway goes on with the
 /// steps left of it: of 4 steps (and the wrap-up call the step limit
 /// makes), 2 written and the refused call taken, the retry takes 1 and its
-/// wrap-up, never 4 more.
+/// wrap-up, never 4 more. Sent by another thread: the user's own message
+/// would take a chat's steps.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retry_after_a_midway_compaction_takes_only_the_steps_left() {
   let dir = tempfile::tempdir().unwrap();
   let d = std::fs::canonicalize(dir.path()).unwrap();
   let mut responses = vec![
+    answer("The sender is here."),
     answer("First turn done."),
     tool_use("t1", "echo ONE"),
     tool_use("t2", "echo TWO"),
@@ -1995,6 +1997,10 @@ async fn a_retry_after_a_midway_compaction_takes_only_the_steps_left() {
   known_window(&data);
   let node = stitch_node::start(&data).await.unwrap();
   let mut c = Client::connect(&data).await.unwrap();
+  let Reply::Detached(sender) = c.request(&detach("THE-SENDER", None, None)).await.unwrap() else {
+    panic!()
+  };
+  nth_report(&home, 0).await;
   let Reply::Detached(child) = c
     .request(&detach_with("THE-GOAL-WORDS", Some(4), None))
     .await
@@ -2002,32 +2008,33 @@ async fn a_retry_after_a_midway_compaction_takes_only_the_steps_left() {
   else {
     panic!()
   };
-  nth_report(&home, 0).await;
+  nth_report(&home, 1).await;
   c.request(&Request::Send {
     thread: child.clone(),
     text: "SECOND-MESSAGE".into(),
-    from: None,
-    keep: false,
+    from: Some(sender),
+    keep: true,
     interject: false,
     scopes: Vec::new(),
   })
   .await
   .unwrap();
-  let report = nth_report(&home, 1).await;
+  let report = nth_report(&home, 2).await;
   let new = compacted_into(&home, &child).expect("compacted");
   assert_eq!(
     refs(&home, &report, "thread").as_deref(),
     Some(new.as_str())
   );
   assert_eq!(report.fields["outcome"], "stopped", "{:?}", report.fields);
-  // The first turn's call; the sent turn's 2 steps, its refused call, the
-  // summary; then 1 step and the wrap-up: 4 + 1 calls of the turn, as
-  // many as it had without compacting (4 steps and the wrap-up).
+  // The sender's call and the first turn's; the sent turn's 2 steps, its
+  // refused call, the summary; then 1 step and the wrap-up: 4 + 1 calls
+  // of the turn, as many as it had without compacting (4 steps and the
+  // wrap-up).
   let calls = shown_calls(&sent);
-  assert_eq!(calls.len(), 1 + 3 + 1 + 2, "{calls:#?}");
+  assert_eq!(calls.len(), 2 + 3 + 1 + 2, "{calls:#?}");
   // The retry, on the compacted thread.
-  assert!(calls[5].contains("SUMMARY-WORDS"), "{}", calls[5]);
-  assert!(calls[5].contains("compacted in the middle"), "{}", calls[5]);
+  assert!(calls[6].contains("SUMMARY-WORDS"), "{}", calls[6]);
+  assert!(calls[6].contains("compacted in the middle"), "{}", calls[6]);
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
@@ -2615,4 +2622,158 @@ async fn a_compaction_as_a_turn_starts_is_spent_on_the_chain_once() {
   let (calls, outcomes) = compacted_as_sent(1.9).await;
   assert_eq!(outcomes, ["over-budget", "over-budget"]);
   assert_eq!(calls, 2, "a turn and the summary, nothing after");
+}
+
+/// A call of `name` with `input` (the model's whole step).
+fn call(id: &str, name: &str, input: Value) -> String {
+  sse(vec![
+    (
+      "message_start",
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50}}}),
+    ),
+    (
+      "content_block_start",
+      json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+    ),
+    (
+      "content_block_delta",
+      json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+    ),
+    (
+      "content_block_stop",
+      json!({"type": "content_block_stop", "index": 0}),
+    ),
+    (
+      "message_delta",
+      json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}),
+    ),
+    ("message_stop", json!({"type": "message_stop"})),
+  ])
+}
+
+/// The user's own message to an idle detached thread (a client's `Send`
+/// with no `from`: the web client's, the app's `interject`) runs as a
+/// chat's turn: `[chat] max_steps`, not a spawned thread's 50, and at that
+/// limit it asks the user for more, a question any client answers. A
+/// thread's message to it keeps the detached limits (asks nothing). Its
+/// step after a declined ask runs no tool it calls (`chat::wrap_up` says
+/// not to). Thread 2026-11-29T093715Z-gamer-r62s stopped at 50 calls,
+/// never asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_message_to_an_idle_thread_takes_the_chat_steps_and_asks_for_more() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let made = d.join("made-after-wrap-up.txt");
+  let jobs = || json!({});
+  let (base, sent) = serve(vec![
+    answer("A is here."),
+    answer("B is here."),
+    // A's message to B: three calls, past the chat's 2, asking nothing.
+    call("a1", "jobs", jobs()),
+    call("a2", "jobs", jobs()),
+    call("a3", "jobs", jobs()),
+    answer("Done for A."),
+    // The user's: two calls, then the question; declined, the wrap-up
+    // step calls a tool anyway.
+    call("u1", "jobs", jobs()),
+    call("u2", "jobs", jobs()),
+    call(
+      "u3",
+      "shell_run",
+      json!({"command": format!("touch '{}'", made.display())}),
+    ),
+  ])
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let mut config = Config::load(&data).unwrap();
+  config.chat = Some(stitch_node::config::ChatSettings { max_steps: Some(2) });
+  config.save(&data).unwrap();
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let reports = |n: usize| {
+    let home = home.clone();
+    move || (records(&home, "report").len() >= n).then_some(())
+  };
+  let Reply::Detached(a) = c.request(&detach("Be A", None, None)).await.unwrap() else {
+    panic!()
+  };
+  until("A's report", reports(1)).await;
+  let Reply::Detached(b) = c.request(&detach("Be B", None, None)).await.unwrap() else {
+    panic!()
+  };
+  until("B's report", reports(2)).await;
+
+  c.request(&Request::Send {
+    thread: b.clone(),
+    text: "FROM-A".into(),
+    from: Some(a.clone()),
+    keep: true,
+    interject: true,
+    scopes: Vec::new(),
+  })
+  .await
+  .unwrap();
+  until("B's answer to A", || {
+    (sent.lock().unwrap().len() >= 6).then_some(())
+  })
+  .await;
+  until("B's turn for A ended", reports(3)).await;
+  let asked = |home: &Path| {
+    records(home, "question")
+      .into_iter()
+      .find(|q| format!("{q:?}").contains("Continue for 2 more steps"))
+  };
+  assert!(asked(&home).is_none(), "a thread's message asks nothing");
+
+  c.request(&Request::Send {
+    thread: b.clone(),
+    text: "FROM-THE-USER".into(),
+    from: None,
+    keep: false,
+    interject: true,
+    scopes: Vec::new(),
+  })
+  .await
+  .unwrap();
+  let question = until("the question at the chat's step limit", || asked(&home)).await;
+  assert!(
+    format!("{question:?}").contains("This turn has taken 2 and is not done"),
+    "{question:?}"
+  );
+  assert_eq!(sent.lock().unwrap().len(), 8, "two steps, then the ask");
+  // Declined: one last step, told to call no tool.
+  for _ in 0..200 {
+    let reply = c
+      .request(&Request::Answer {
+        question: question.id.to_string(),
+        allow: false,
+        reason: None,
+        always: false,
+      })
+      .await;
+    match reply {
+      Ok(_) => break,
+      Err(e) if e.to_string().contains("no thread") => {
+        tokio::time::sleep(Duration::from_millis(50)).await
+      }
+      Err(e) => panic!("{e}"),
+    }
+  }
+  until("the user's turn ended", reports(4)).await;
+  let all: String = std::fs::read_dir(home.join("threads").join(&b))
+    .unwrap()
+    .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+    .collect();
+  assert!(all.contains("Do not call any tool now"), "{all}");
+  assert!(
+    all.contains("no tool runs in its last step"),
+    "the wrap-up's call refused: {all}"
+  );
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  assert!(!made.exists(), "the wrap-up step's call ran");
+  assert_eq!(sent.lock().unwrap().len(), 9, "nothing after the wrap-up");
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
 }

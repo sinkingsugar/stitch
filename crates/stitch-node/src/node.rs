@@ -5862,6 +5862,9 @@ where
             interject,
             None,
             &scopes,
+            // With no `from`: the user's own, typed in a client (the web
+            // client's and the app's message to a thread nothing runs on).
+            true,
           )
           .await?;
           Ok(Reply::Lines(vec![format!(

@@ -771,6 +771,8 @@ pub(crate) async fn chat(
     }),
     None,
     typed.scopes,
+    // A chat's already (`chat`).
+    false,
   )?;
   let mut after = match start {
     Ok(f) => f.next,
@@ -824,6 +826,7 @@ pub(crate) async fn chat(
         }),
         None,
         i.scope.as_ref().map_or(&[][..], |sc| sc.targets.as_slice()),
+        false,
       );
       match sent {
         Ok(_) => {

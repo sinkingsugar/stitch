@@ -531,8 +531,9 @@ impl Drop for Steering {
     for i in left {
       if let Some(asker) = i.asker {
         // Sent to it, too late for this loop: a turn of its own, as a
-        // message sent while nothing runs.
-        turn(
+        // message sent while nothing runs (the user's own with a chat's
+        // limits, as `weave::send_as` starts it).
+        turn_with(
           self.s.clone(),
           self.thread.clone(),
           i.text,
@@ -540,6 +541,10 @@ impl Drop for Steering {
           asker.thread,
           Vec::new(),
           asker.keep,
+          TurnOpts {
+            typed: asker.typed,
+            ..TurnOpts::default()
+          },
         );
         continue;
       }
@@ -2961,6 +2966,12 @@ pub(crate) struct TurnOpts {
   /// The capability profile of the schedule that woke it
   /// (docs/events.md): the ceiling of this turn.
   pub(crate) profile: Option<crate::profile::Profile>,
+  /// The user's own message, sent with nobody following the turn live (a
+  /// client's `Request::Send` with no `from`, `weave::send_as`): it runs
+  /// as a chat's does, with `[chat] max_steps` and, at that limit, asking
+  /// the user for more (an approval any client answers); its budget stays
+  /// the thread's. A chat's (`chat`) is so already.
+  pub(crate) typed: bool,
 }
 
 /// Whether a loop runs on `thread` here now: on it, or on the thread it
@@ -2997,7 +3008,14 @@ pub(crate) fn turn_with(
     scope,
     room_turn,
     profile,
+    typed,
   } = opts;
+  // The user's own message: a chat's step limit.
+  let chat_steps = chat.is_some() || typed;
+  // At it, the user is asked for more. Not in a room's turn, which a
+  // thread's `send` can start too: locally it does not ask either (rooms.rs
+  // `turn_here`).
+  let asks_more_steps = chat_steps && room_turn.is_none();
   // A chat's reply is the user's to read where they typed it: kept.
   let keep = keep || chat.is_some();
   // Its follower hears when it is over, however it ends.
@@ -3136,6 +3154,8 @@ pub(crate) fn turn_with(
             }),
             (from == crate::loose::FROM).then_some(crate::loose::FROM),
             scope.as_ref().map_or(&[][..], |sc| sc.targets.as_slice()),
+            // The user's own goes on as theirs there too.
+            typed && served.is_none(),
           )
         });
         match handed {
@@ -3171,7 +3191,7 @@ pub(crate) fn turn_with(
       } else {
         Limits::default()
       };
-      let mut limits = if served.is_some() {
+      let mut limits = if chat_steps {
         with_chat_steps(limits, s.chat_steps())
       } else {
         limits
@@ -3370,10 +3390,8 @@ pub(crate) fn turn_with(
               &selection,
               &full_model,
               room_ask,
-              // The user's own typed chat asks them for more steps. Not a
-              // room turn, which a thread's `send` can start too: locally
-              // it does not ask either (rooms.rs `turn_here`).
-              served.is_some() && room_turn.is_none(),
+              // The user's own message asks them for more steps.
+              asks_more_steps,
             );
             let steer = chat::Steer::open();
             let steering = Steering::new(&s, &thread, steer.clone());

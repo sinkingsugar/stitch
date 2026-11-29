@@ -45,6 +45,10 @@ fn wrap_up(taken: u64) -> String {
   )
 }
 
+/// The result of a call made in the step after `wrap_up`: none runs then.
+const WRAPPED_CALL: &str =
+  "not run: this turn is at its step limit, and no tool runs in its last step";
+
 /// A model's turn with nothing in it: no text, no call, and natively at
 /// most empty text (a provider refuses it sent back, design §2.30).
 fn said_nothing(m: &Message) -> bool {
@@ -206,6 +210,10 @@ pub struct Asker {
   pub thread: Option<RecordId>,
   /// The reply is kept for the user, waking nothing (`wake = false`).
   pub keep: bool,
+  /// The user's own message (typed, not a thread's nor a label's): a turn
+  /// it starts, when the loop ends without it, is a chat's, with the chat
+  /// step limit and asking for more (`TurnOpts::typed`).
+  pub typed: bool,
 }
 
 /// What gives a note back that its loop did not take.
@@ -3900,6 +3908,10 @@ impl Run<'_> {
         let mut also: Vec<crate::tools::Spent> = Vec::new();
         let outcome = if cut {
           None
+        } else if wrapping && had.is_none() {
+          // Told to answer without tools (`wrap_up`), it called one: not
+          // run, the turn is at its step limit.
+          Some(crate::tools::ToolOutcome::err(WRAPPED_CALL))
         } else if let Some((ok, output)) = &had {
           Some(if *ok {
             crate::tools::ToolOutcome::ok(output.clone())
