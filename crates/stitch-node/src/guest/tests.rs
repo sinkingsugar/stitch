@@ -426,3 +426,81 @@ async fn an_idle_guest_stops_and_a_read_only_thread_writes_nothing() {
   assert!(ok && out.contains("back") && out.contains("idle"), "{out}");
   guest.shutdown("done").await;
 }
+
+/// Issue 86sm (2026-11-30): a command running when the plugin was removed
+/// came back with a bare "the session has ended", and every command after
+/// pointed at SSH hosts only, so the phone's thread blamed memory. Now a
+/// session ended under a command says why (its web view gone, the plugin
+/// removed), and a device without the plugin says where to get it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_ended_under_a_command_says_why() {
+  let Some(dir) = assets_dir() else {
+    eprintln!("no Linux guest files: run `just guest-assets` first: skipped");
+    return;
+  };
+  let data = tempfile::tempdir().unwrap();
+  let Ok((_web, browser)) = crate::web::test_browser(data.path()).await else {
+    eprintln!("no Chrome here: skipped");
+    return;
+  };
+  // Its own data directory's assets: this test runs beside the others.
+  let assets_here = data
+    .path()
+    .join("plugins/linux-guest")
+    .join(&manifest().version);
+  std::fs::create_dir_all(&assets_here).unwrap();
+  let found = Assets::in_dir(&dir).unwrap();
+  std::os::unix::fs::symlink(&found.sdk, assets_here.join("sdk")).unwrap();
+  std::os::unix::fs::symlink(&found.image, assets_here.join("image.erofs")).unwrap();
+  std::fs::write(assets_here.join("installed.toml"), "").unwrap();
+  let host = Arc::new(ChromeHost {
+    browser,
+    rt: tokio::runtime::Handle::current(),
+    page: Mutex::new(None),
+    loads: AtomicU32::new(0),
+  });
+  let guest = Guest::new(data.path(), host.clone(), GuestOptions::default());
+  let work = tempfile::tempdir().unwrap();
+  let t = tools(guest.clone(), work.path());
+  let thread: stitch_records::RecordId = "2026-11-30T100000Z-gamer-guev".parse().unwrap();
+  let (ok, out, _) = call(&t, &thread, "shell_run", json!({"command": "echo up"})).await;
+  assert!(ok && out.contains("up"), "{out}");
+
+  // Its web content process dies mid-command.
+  let long = json!({"command": "sleep 20; echo never", "timeout_secs": 40});
+  let ((ok, out, _), ()) = tokio::join!(call(&t, &thread, "shell_run", long.clone()), async {
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    guest.died("killed by the test");
+  });
+  assert!(!ok, "{out}");
+  assert!(
+    out.contains("the session has ended: the Linux guest's web view ended (killed by the test)"),
+    "{out}"
+  );
+
+  // The next command boots a fresh one, saying why; then the plugin is
+  // removed mid-command.
+  let (ok, out, _) = call(&t, &thread, "shell_run", json!({"command": "echo again"})).await;
+  assert!(
+    ok && out.contains("again") && out.contains("killed by the test"),
+    "{out}"
+  );
+  let ((ok, out, _), ()) = tokio::join!(call(&t, &thread, "shell_run", long), async {
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    guest.shutdown(REMOVED).await;
+    plugin::uninstall(data.path()).unwrap();
+  });
+  assert!(!ok, "{out}");
+  assert!(
+    out.contains("the session has ended: the Linux machine was removed from this device"),
+    "{out}"
+  );
+
+  // Without it, nothing is offered in the guest (where programs run, the
+  // tools go back to this machine's shell; on a phone a command without
+  // `host` says where the Linux machine comes from:
+  // `tools::tests::no_local_shell_says_where_the_linux_machine_comes_from`).
+  if ASSETS.read().unwrap().is_none() {
+    assert!(!guest.available());
+  }
+}

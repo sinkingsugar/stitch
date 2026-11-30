@@ -1734,7 +1734,10 @@ fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
         o.elapsed.as_secs_f64()
       )
     }
-    Status::Closed => "the session has ended".into(),
+    Status::Closed => match &o.ended {
+      Some(how) => format!("the session has ended: {how}"),
+      None => "the session has ended".into(),
+    },
   };
   let mut out = state;
   if !o.output.is_empty() {
@@ -1760,6 +1763,19 @@ impl ShellTools {
   /// The guest, when local sessions run in it (its plugin installed).
   fn guest(&self) -> Option<&Arc<crate::guest::Guest>> {
     self.guest.as_ref().filter(|g| g.available())
+  }
+
+  /// Why a command without `host` has nowhere to run: where the app lent
+  /// a web view, the Linux machine can be installed (issue 86sm: a phone
+  /// whose plugin was removed only pointed at SSH hosts).
+  fn no_local_shell(&self) -> String {
+    if self.guest.is_some() {
+      "no shell runs on this device: the Linux machine is not installed (the app's Settings → \
+       Linux Machine downloads it), or give `host` (one of the SSH hosts) to run there"
+        .into()
+    } else {
+      "no shell runs on this device: give `host` (one of the SSH hosts) to run there".into()
+    }
   }
 
   /// Where local sessions run.
@@ -2584,9 +2600,7 @@ impl ShellTools {
         ));
       }
     } else if self.local() == Local::None && name.starts_with("shell_") {
-      return ToolOutcome::err(
-        "no shell runs on this device: give `host` (one of the SSH hosts) to run there",
-      );
+      return ToolOutcome::err(self.no_local_shell());
     }
     // Outside the sandbox only where there is one.
     let outside = name == "shell_run"
@@ -3422,6 +3436,38 @@ mod tests {
 
   fn thread() -> RecordId {
     "2026-11-13T100000Z-gamer-abcd".parse().unwrap()
+  }
+
+  /// Issue 86sm: where the app lent a web view for the Linux machine and
+  /// its plugin is not installed, a command without `host` says where to
+  /// get it, not only that SSH hosts exist.
+  #[test]
+  fn no_local_shell_says_where_the_linux_machine_comes_from() {
+    struct NoView;
+    impl crate::guest::GuestHost for NoView {
+      fn load(&self, _: &str) -> std::result::Result<(), String> {
+        Err("none".into())
+      }
+      fn unload(&self) {}
+    }
+    let (mut t, _) = guarded("auto", crate::hazard::Mode::Off, |_| Ok(0.0), true);
+    assert_eq!(
+      t.no_local_shell(),
+      "no shell runs on this device: give `host` (one of the SSH hosts) to run there"
+    );
+    let data = tempfile::tempdir().unwrap();
+    t.guest = Some(crate::guest::Guest::new(
+      data.path(),
+      Arc::new(NoView),
+      crate::guest::GuestOptions::default(),
+    ));
+    let said = t.no_local_shell();
+    assert!(
+      said.contains("the Linux machine is not installed")
+        && said.contains("Settings → Linux Machine")
+        && said.contains("`host`"),
+      "{said}"
+    );
   }
 
   #[tokio::test]
