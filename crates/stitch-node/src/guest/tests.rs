@@ -472,7 +472,7 @@ async fn a_fresh_session_has_a_guest_of_its_own_gone_with_it() {
   let work = tempfile::tempdir().unwrap();
   let shells = Arc::new(Shells::default());
   let t = tools_on(guest.clone(), work.path(), shells.clone());
-  let thread: stitch_records::RecordId = "2026-11-30T100000Z-gamer-guef".parse().unwrap();
+  let thread: stitch_records::RecordId = "2026-11-30T100000Z-desk-guef".parse().unwrap();
 
   let before = chrome_pss_mib();
   let (ok, out, shared_boot) = call(
