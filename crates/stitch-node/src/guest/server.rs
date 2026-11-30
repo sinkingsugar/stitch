@@ -58,6 +58,14 @@ impl Server {
   }
 }
 
+impl Server {
+  /// Stops it now: its port is free again (a guest booted again on its
+  /// disk's port takes it).
+  pub fn stop(&self) {
+    let _ = self.stop.send(true);
+  }
+}
+
 impl Drop for Server {
   fn drop(&mut self) {
     let _ = self.stop.send(true);
@@ -78,13 +86,15 @@ struct Ctx {
   control: mpsc::UnboundedSender<Control>,
 }
 
-/// Starts a bridge serving `assets`; the page's control connections come
-/// on `control`.
+/// Starts a bridge serving `assets` on `port` (0: any free one; a guest
+/// with a disk keeps its port, its page's origin, where the disk is kept);
+/// the page's control connections come on `control`.
 pub(crate) async fn start(
   assets: Assets,
   control: mpsc::UnboundedSender<Control>,
+  port: u16,
 ) -> std::io::Result<Server> {
-  let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+  let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
   let port = listener.local_addr()?.port();
   let token = token();
   let (stop, mut stopped) = watch::channel(false);
@@ -379,7 +389,7 @@ mod tests {
     std::fs::write(dir.path().join("secret"), "s").unwrap();
     let assets = Assets::in_dir(dir.path()).unwrap();
     let (tx, _rx) = mpsc::unbounded_channel();
-    let server = start(assets, tx).await.unwrap();
+    let server = start(assets, tx, 0).await.unwrap();
     let (p, t) = (server.port, server.token.clone());
     let (head, body) = get(p, &format!("/{t}/"), "").await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");

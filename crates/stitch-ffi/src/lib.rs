@@ -3333,6 +3333,21 @@ impl Stitch {
       .map_err(StitchError::of)
   }
 
+  /// Wipes the Linux guest's disk (its packages and files outside /work,
+  /// kept across reboots in the web view's storage, which must be a
+  /// persistent website data store): a running guest stops, its sessions
+  /// told, and it starts again on an empty disk at the next command.
+  pub async fn reset_guest(&self) -> Result<()> {
+    let data = self.data.clone();
+    self
+      .rt
+      .spawn(async move { stitch_node::guest::reset(&data, None).await })
+      .await
+      .map_err(StitchError::of)?
+      .map(|_| ())
+      .map_err(StitchError::of)
+  }
+
   /// Removes the Linux shell plugin: a guest running stops, its sessions
   /// ended saying so, and the shell tools are no longer offered here.
   pub async fn remove_guest(&self) -> Result<()> {

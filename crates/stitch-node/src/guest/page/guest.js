@@ -9,7 +9,7 @@
 // Frames: JSON text, and binary for a pty's bytes: [kind u8][pty u32 LE]
 // [data], kind 1 output (page to node), 2 input (node to page).
 
-import { checkSupport, createKernel } from "./sdk/web.mjs";
+import { checkSupport, createKernel, resetDataDisk } from "./sdk/web.mjs";
 
 const base = new URL(".", location.href);
 const wsBase = base.href.replace(/^http/, "ws");
@@ -23,6 +23,29 @@ let nextRid = 1;
 // The kernel's console, kept for a boot that fails.
 let consoleTail = "";
 const dec = new TextDecoder();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// The data disk (OPFS, this origin's: the node serves each guest from a
+// port of its own), made again from the template first when asked; the
+// worker of a page closed just before may still hold it a moment.
+async function dataDisk(d) {
+  if (!d) return [];
+  try {
+    await navigator.storage?.persist?.();
+  } catch {}
+  if (d.reset) {
+    for (let i = 0; ; i++) {
+      try {
+        await resetDataDisk({ backend: "opfs" });
+        break;
+      } catch (e) {
+        if (i >= 40) throw new Error(`resetting the data disk: ${e?.message ?? e}`);
+        await sleep(250);
+      }
+    }
+  }
+  return [{ kind: "data", template: "bundled", backend: "opfs", size: d.size }];
+}
 
 const send = (o) => {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(o));
@@ -107,7 +130,9 @@ const handlers = {
     const support = await checkSupport();
     if (!support.ok) throw new Error(`this web view cannot run the guest: ${support.problems.join("; ")}`);
     const t0 = performance.now();
+    const disks = await dataDisk(m.disk);
     vm = await createKernel({
+      disks,
       distro: { kind: "http", url: new URL("image.erofs", base).href, readOnly: true, prefetch: 0 },
       memoryMiB: m.memoryMiB,
       memoryFallbackMiB: [],

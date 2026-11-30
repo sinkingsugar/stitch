@@ -1273,6 +1273,14 @@ enum GuestCommand {
   },
   /// Remove its plugin: running guests stop, their sessions ended.
   Remove,
+  /// Wipe the guests' disks (packages and files outside /work): every
+  /// one, or a thread's on a desktop; each is made again, empty, at its
+  /// next boot, and a running one stops.
+  Reset {
+    /// Only this thread's guest's disk.
+    #[arg(long)]
+    thread: Option<String>,
+  },
 }
 
 #[derive(Subcommand)]
@@ -5181,6 +5189,34 @@ fn run(cli: Cli) -> Result<()> {
       for l in guest_status(&data)? {
         println!("  {l}");
       }
+    }
+    Command::Guest(GuestCommand::Reset { thread }) => {
+      let data = data_dir(&cli)?;
+      runtime()?.block_on(async {
+        match Client::connect(&data).await {
+          Ok(mut c) => {
+            if let Reply::Lines(lines) = c
+              .request(&Request::GuestReset {
+                thread: thread.clone(),
+              })
+              .await?
+            {
+              for l in lines {
+                println!("{l}");
+              }
+            }
+          }
+          Err(stitch_node::Error::NotRunning) => {
+            let names = stitch_node::guest::reset(&data, thread.as_deref()).await?;
+            println!(
+              "{} Linux guest disk(s) made again, empty, at their next boot",
+              names.len()
+            );
+          }
+          Err(e) => return Err(Box::<dyn Error>::from(e)),
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
     }
     Command::Guest(GuestCommand::Remove) => {
       let data = data_dir(&cli)?;

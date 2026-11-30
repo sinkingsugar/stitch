@@ -3462,7 +3462,7 @@ fn linux_said(local: Local) -> String {
     )
   };
   format!(
-    "Or `linux`: an ephemeral Linux VM on this device, {how} (Alpine Linux, aarch64; slower than native). Only this thread's folder of this device is in it, at /work (read-only for a read-only thread); it reaches the network, `sudo apk add <package>` installs more, and everything outside /work is lost when it restarts (after it sat idle, or the node restarted). Commands there run without approval questions. {when}"
+    "Or `linux`: a Linux VM on this device, {how} (Alpine Linux, aarch64; slower than native). Only this thread's folder of this device is in it, at /work (read-only for a read-only thread); it reaches the network, and `sudo apk add <package>` installs more (build-base for a compiler). What is installed and written outside /work stays on its own disk across restarts (it stops after sitting idle) until the user resets it; /tmp is emptied at each start. Commands there run without approval questions. {when}"
   )
 }
 
@@ -3599,7 +3599,7 @@ mod tests {
     let said = h["description"].as_str().unwrap();
     assert!(said.contains("devbox (u@10.0.0.2)"), "{said}");
     assert!(
-      said.contains("ephemeral Linux VM") && said.contains("not reachable"),
+      said.contains("a Linux VM on this device") && said.contains("not reachable"),
       "{said}"
     );
     assert!(run.input_schema["properties"]["fresh"].is_object());

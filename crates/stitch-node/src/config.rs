@@ -435,6 +435,10 @@ pub struct GuestSettings {
   pub max_guests: Option<usize>,
   /// Each guest's memory in MiB (default 512 on a desktop).
   pub memory_mib: Option<u32>,
+  /// Each guest's data disk in GiB, sparse (default 8): its packages and
+  /// files outside /work, kept across reboots until `stitch guest reset`.
+  /// 0: none (the root's changes in memory, lost when it stops).
+  pub disk_gib: Option<u32>,
 }
 
 /// `[memory]`: on when its model is installed (`stitch memory install`).

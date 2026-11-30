@@ -6714,6 +6714,17 @@ where
         let guest = crate::guest::for_node(&s.data, &s.config);
         Ok(Reply::Lines(crate::guest::status(&s.data, guest.as_ref())))
       }
+      Request::GuestReset { thread } => {
+        let names = crate::guest::reset(&s.data, thread.as_deref()).await?;
+        Ok(Reply::Lines(vec![if names.is_empty() {
+          "no Linux guest disk here yet".to_owned()
+        } else {
+          format!(
+            "{} Linux guest disk(s) made again, empty, at their next boot",
+            names.len()
+          )
+        }]))
+      }
       Request::GuestRemove => {
         crate::guest::uninstall(&s.data).await?;
         Ok(Reply::Lines(vec!["removed the Linux guest's plugin".into()]))

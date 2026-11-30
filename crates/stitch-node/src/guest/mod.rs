@@ -28,6 +28,7 @@
 
 #[cfg(not(mobile))]
 pub mod chrome;
+mod disk;
 mod fs;
 pub mod plugin;
 mod server;
@@ -104,6 +105,10 @@ pub struct GuestOptions {
   /// Guests running at once with `per_thread` (threads' and `fresh`
   /// sessions'): past it the least recently used idle one stops.
   pub max_guests: usize,
+  /// Each guest's data disk, in GiB (sparse: what is written takes
+  /// space), where its root's changes are kept across reboots; 0: none
+  /// (its root's changes in memory).
+  pub disk_gib: u32,
 }
 
 impl Default for GuestOptions {
@@ -114,6 +119,7 @@ impl Default for GuestOptions {
       net: true,
       per_thread: false,
       max_guests: 6,
+      disk_gib: 8,
     }
   }
 }
@@ -180,6 +186,7 @@ fn desktop_host(data: &Path, config: &crate::config::Config) -> Option<Lent> {
       memory_mib: settings.memory_mib.filter(|m| *m >= 64).unwrap_or(512),
       per_thread: true,
       max_guests: settings.max_guests.filter(|n| *n > 0).unwrap_or(6),
+      disk_gib: settings.disk_gib.unwrap_or(8),
       ..GuestOptions::default()
     },
   ))
@@ -231,6 +238,23 @@ pub fn status(data: &Path, guest: Option<&Arc<Guest>>) -> Vec<String> {
       "no"
     }
   ));
+  if g.options.disk_gib > 0 {
+    let pending = disk::names(data)
+      .iter()
+      .filter(|n| disk::reset_pending(data, n))
+      .count();
+    out.push(format!(
+      "disk: {} GiB each (sparse), packages and files outside /work kept across reboots (`stitch guest reset`){}",
+      g.options.disk_gib,
+      if pending > 0 {
+        format!("; {pending} to be made again at their next boot")
+      } else {
+        String::new()
+      }
+    ));
+  } else {
+    out.push("disk: none (the root's changes in memory)".into());
+  }
   if g.options.per_thread {
     let threads = g
       .thread_guests()
@@ -298,6 +322,35 @@ pub async fn uninstall(data: &Path) -> crate::Result<()> {
   plugin::uninstall(data)
 }
 
+/// Resets data disks (`stitch guest reset`, the app's `reset_guest`):
+/// a desktop thread's (`thread`), else every one this node made. A guest
+/// running on one stops, its sessions told; each is made again, empty, at
+/// its next boot (`disk::mark_reset`). The names reset.
+pub async fn reset(data: &Path, thread: Option<&str>) -> crate::Result<Vec<String>> {
+  let roots: Vec<Arc<Guest>> = GUESTS
+    .lock()
+    .expect("guests lock")
+    .iter()
+    .filter(|g| g.data == data)
+    .cloned()
+    .collect();
+  let mut names = disk_names(data, thread);
+  for n in &names {
+    disk::mark_reset(data, n);
+  }
+  for root in roots {
+    names = root.reset_disks(thread).await;
+  }
+  Ok(names)
+}
+
+fn disk_names(data: &Path, thread: Option<&str>) -> Vec<String> {
+  match thread {
+    Some(t) => vec![format!("t-{t}")],
+    None => disk::names(data),
+  }
+}
+
 /// Single-quoted for sh.
 fn q(s: &str) -> String {
   format!("'{}'", s.replace('\'', "'\\''"))
@@ -347,10 +400,14 @@ pub struct Guest {
   root: std::sync::Weak<Guest>,
   /// Boots one at a time, each making room first (the root's).
   slots: tokio::sync::Mutex<()>,
+  /// Its data disk's name (`disk`): none for a desktop's node guest,
+  /// which never boots itself.
+  disk: Option<String>,
 }
 
 impl Guest {
   pub fn new(data: &Path, host: Arc<dyn GuestHost>, options: GuestOptions) -> Arc<Guest> {
+    let options_per_thread = options.per_thread;
     Arc::new(Guest {
       data: data.to_owned(),
       host,
@@ -364,11 +421,12 @@ impl Guest {
       threads: Mutex::new(HashMap::new()),
       root: std::sync::Weak::new(),
       slots: tokio::sync::Mutex::new(()),
+      disk: (!options_per_thread).then(|| "node".to_owned()),
     })
   }
 
-  /// A guest started from this one, on its own host.
-  fn child(self: &Arc<Self>, host: Arc<dyn GuestHost>, fresh: bool) -> Arc<Guest> {
+  /// A guest started from this one, on its own host, its disk `disk`.
+  fn child(self: &Arc<Self>, host: Arc<dyn GuestHost>, fresh: bool, disk: String) -> Arc<Guest> {
     Arc::new(Guest {
       data: self.data.clone(),
       host,
@@ -382,6 +440,7 @@ impl Guest {
       threads: Mutex::new(HashMap::new()),
       root: Arc::downgrade(self),
       slots: tokio::sync::Mutex::new(()),
+      disk: Some(disk),
     })
   }
 
@@ -400,7 +459,7 @@ impl Guest {
       .host
       .another()
       .ok_or("this host lends one web view: no guest per thread")?;
-    let g = self.child(host, false);
+    let g = self.child(host, false, format!("t-{thread}"));
     threads.insert(thread.to_owned(), g.clone());
     Ok(g)
   }
@@ -452,7 +511,7 @@ impl Guest {
         if !vm.busy().await {
           g.shutdown(&format!(
             "the Linux guest was stopped to make room for another (at most {max} run at once on \
-             this node): what it had outside /work is gone"
+             this node): its sessions ended, its disk is kept"
           ))
           .await;
           freed = true;
@@ -485,7 +544,17 @@ impl Guest {
         list.len()
       ));
     }
-    let g = self.child(host, true);
+    // A slot of its own: its disk, made again at each boot.
+    let used: Vec<String> = list
+      .iter()
+      .filter_map(std::sync::Weak::upgrade)
+      .filter_map(|g| g.disk.clone())
+      .collect();
+    let slot = (1..=MAX_FRESH)
+      .map(|n| format!("fresh-{n}"))
+      .find(|n| !used.contains(n))
+      .unwrap_or_else(|| "fresh-0".into());
+    let g = self.child(host, true, slot);
     list.push(Arc::downgrade(&g));
     Ok(g)
   }
@@ -504,6 +573,26 @@ impl Guest {
   /// How many fresh guests live now.
   pub fn fresh_count(&self) -> usize {
     self.fresh_guests().len()
+  }
+
+  /// Resets data disks (`reset`): marked to be made again at their next
+  /// boot, the guests running on them stopped. The names.
+  pub async fn reset_disks(self: &Arc<Self>, thread: Option<&str>) -> Vec<String> {
+    let names = disk_names(&self.data, thread);
+    for n in &names {
+      disk::mark_reset(&self.data, n);
+    }
+    let mut all = self.children();
+    all.push(self.clone());
+    for g in all {
+      if g.disk.as_ref().is_some_and(|d| names.contains(d)) && g.vm_now().is_some() {
+        g.shutdown(
+          "the Linux guest's disk was reset: its packages and files outside /work are gone",
+        )
+        .await;
+      }
+    }
+    names
   }
 
   /// Whether each thread has a guest of its own here (a desktop's).
@@ -574,7 +663,24 @@ impl Guest {
       None => None,
     };
     let started = Instant::now();
-    match self.boot(assets).await {
+    let mut booted = self.boot(assets.clone()).await;
+    // A disk the base could not use (cut off mid-write, broken): made
+    // again, empty, once, and said.
+    if let Ok((v, Some(why))) = &booted
+      && let Some(name) = &self.disk
+    {
+      eprintln!("guest: disk {name} unusable ({why}): made again");
+      v.kill("its disk is made again");
+      let host = self.host.clone();
+      let _ = tokio::task::spawn_blocking(move || host.unload()).await;
+      disk::mark_reset(&self.data, name);
+      *self.ended.lock().expect("ended lock") = Some(format!(
+        "the Linux guest's disk could not be used ({why}): it was made again, empty (packages and \
+         files outside /work are gone)"
+      ));
+      booted = self.boot(assets).await;
+    }
+    match booted.map(|(v, _)| v) {
       Ok(v) => {
         eprintln!("guest: booted in {} ms", started.elapsed().as_millis());
         *self.current.lock().expect("vm lock") = Some(v.clone());
@@ -589,11 +695,44 @@ impl Guest {
     }
   }
 
-  async fn boot(&self, assets: Assets) -> Result<Arc<Vm>, String> {
+  /// Boots it: the page loaded, the kernel up, its data disk (made again
+  /// first when a reset is marked) checked to hold the root's changes;
+  /// when it does not, why.
+  async fn boot(&self, assets: Assets) -> Result<(Arc<Vm>, Option<String>), String> {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let server = server::start(assets, tx)
-      .await
-      .map_err(|e| format!("its loopback bridge: {e}"))?;
+    let disk = self.disk.clone().filter(|_| self.options.disk_gib > 0);
+    let (port, reset) = match &disk {
+      Some(name) => (
+        disk::port_of(&self.data, name),
+        self.is_fresh || disk::reset_pending(&self.data, name),
+      ),
+      None => (0, false),
+    };
+    // The port of a guest stopped a moment ago is free again soon.
+    let mut first = server::start(assets.clone(), tx.clone(), port).await;
+    for _ in 0..20 {
+      if port == 0 || first.is_ok() {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+      first = server::start(assets.clone(), tx.clone(), port).await;
+    }
+    let server = match first {
+      Ok(s) => s,
+      Err(e) if port != 0 => {
+        let name = disk.as_deref().unwrap_or_default();
+        let other = disk::repick(&self.data, name, port);
+        eprintln!("guest: port {port} of disk {name} is taken ({e}): a new disk on {other}");
+        *self.ended.lock().expect("ended lock") = Some(format!(
+          "the Linux guest's disk could not be reached (its port {port} is taken on this device): \
+           it starts on a new, empty one"
+        ));
+        server::start(assets, tx, other)
+          .await
+          .map_err(|e| format!("its loopback bridge: {e}"))?
+      }
+      Err(e) => return Err(format!("its loopback bridge: {e}")),
+    };
     let url = server.url();
     let host = self.host.clone();
     tokio::task::spawn_blocking(move || host.load(&url))
@@ -605,16 +744,54 @@ impl Guest {
       .flatten()
       .ok_or("its page did not connect back within 30 s (a web view without JSPI? the guest needs WebKit 27 or newer)")?;
     let vm = Vm::start(ws, server);
-    let booted = vm
-      .request(
-        json!({"t": "boot", "memoryMiB": self.options.memory_mib, "net": self.options.net}),
-        Duration::from_secs(90),
-      )
-      .await;
+    let mut boot =
+      json!({"t": "boot", "memoryMiB": self.options.memory_mib, "net": self.options.net});
+    if disk.is_some() {
+      boot["disk"] = json!({
+        "size": u64::from(self.options.disk_gib) << 30,
+        "reset": reset,
+      });
+    }
+    let booted = vm.request(boot, Duration::from_secs(90)).await;
     match booted {
       Ok(b) => {
         eprintln!("guest: kernel up in {} ms ({})", b["ms"], b["transport"]);
-        Ok(vm)
+        let Some(name) = disk else {
+          return Ok((vm, None));
+        };
+        if reset {
+          disk::reset_done(&self.data, &name);
+        }
+        // The base says where the root's changes go (`/run/kw-base`).
+        let base = vm
+          .exec(
+            "cat /run/kw-base; cat /run/kw-overlay.msg 2>/dev/null",
+            "root",
+            None,
+          )
+          .await
+          .map(|(_, out, _)| String::from_utf8_lossy(&out).into_owned())
+          .unwrap_or_default();
+        if base.lines().any(|l| l == "upper=data") {
+          return Ok((vm, None));
+        }
+        let why = base
+          .lines()
+          .filter(|l| l.starts_with("why=") || l.starts_with("kw-"))
+          .map(|l| l.trim_start_matches("why="))
+          .filter(|l| !l.is_empty())
+          .collect::<Vec<_>>()
+          .join("; ");
+        Ok((
+          vm,
+          Some(if why.is_empty() {
+            "its root's changes are not on it".into()
+          } else if why == "no data disk" {
+            "its file system was not found or did not mount".into()
+          } else {
+            why
+          }),
+        ))
       }
       Err(e) => {
         vm.kill(&e);
@@ -674,8 +851,8 @@ impl Guest {
     let vm = self.current.lock().expect("vm lock").take();
     if let Some(vm) = vm {
       let said = format!(
-        "the Linux guest's web view ended ({why}): its sessions and what they had (installed \
-         packages, files outside /work) are gone; it starts again at the next command"
+        "the Linux guest's web view ended ({why}): its sessions and what ran in them are gone \
+         (what it installed stays on its disk); it starts again at the next command"
       );
       vm.kill(&said);
       *self.ended.lock().expect("ended lock") = Some(said);
@@ -1035,6 +1212,7 @@ impl Vm {
       fs.close_all();
     }
     let _ = self.out.send(Message::Close(None));
+    self._server.stop();
   }
 
   /// Sends a request; its answer.

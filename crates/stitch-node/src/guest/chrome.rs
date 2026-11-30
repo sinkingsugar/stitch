@@ -1,20 +1,17 @@
 //! The guest's host on desktops (design §2.32): headless Chrome, the
 //! node's own (`web::chrome`: the executable the web tools find, or
-//! `browser.chrome`), launched apart from theirs in a profile of its own,
-//! never the user's browser nor its extension. Each guest is a page in a
-//! browser context of its own (a `fresh` session's guest is another page,
-//! `another`). The kernel needs JSPI: Chrome 137 or newer, checked before
-//! the page loads and said when it is too old or missing.
+//! `browser.chrome`), launched apart from theirs in a profile of its own
+//! that stays (`<data>/guest/chrome`: the guests' disks are in its
+//! storage, each guest's origin its own), never the user's browser nor its
+//! extension. Each guest is a page of its own (`another`). The kernel needs
+//! JSPI: Chrome 137 or newer, checked before the page loads and said when
+//! it is too old or missing.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chromiumoxide::cdp::browser_protocol::browser::BrowserContextId;
-use chromiumoxide::cdp::browser_protocol::target::{
-  CreateBrowserContextParams, CreateTargetParams,
-};
 use chromiumoxide::{Browser, Page};
 
 use super::GuestHost;
@@ -35,15 +32,23 @@ pub struct ChromeHost {
 }
 
 struct Loaded {
-  browser: Arc<Browser>,
-  context: BrowserContextId,
+  /// Kept running while a page is loaded.
+  _browser: Arc<Browser>,
   page: Page,
+}
+
+/// The guests' Chrome profile: kept, their disks in its storage.
+pub(crate) fn profile_dir(data: &Path) -> PathBuf {
+  data.join("guest").join("chrome")
 }
 
 impl ChromeHost {
   /// The node's: a Chrome of its own, found as the web tools find theirs.
   pub fn new(data: &Path, settings: BrowserSettings, rt: tokio::runtime::Handle) -> ChromeHost {
-    ChromeHost::with(Arc::new(Chrome::plain(data, settings)), rt)
+    ChromeHost::with(
+      Arc::new(Chrome::plain(data, settings, profile_dir(data))),
+      rt,
+    )
   }
 
   fn with(chrome: Arc<Chrome>, rt: tokio::runtime::Handle) -> ChromeHost {
@@ -69,26 +74,13 @@ impl ChromeHost {
     {
       return Err(too_old(&v.product, major));
     }
-    let context = browser
-      .create_browser_context(CreateBrowserContextParams::default())
-      .await
-      .map_err(|e| e.to_string())?;
-    let target = CreateTargetParams::builder()
-      .url(url)
-      .browser_context_id(context.clone())
-      .build()
-      .map_err(|e| e.to_string())?;
-    match browser.new_page(target).await {
-      Ok(page) => Ok(Loaded {
-        browser,
-        context,
-        page,
-      }),
-      Err(e) => {
-        let _ = browser.dispose_browser_context(context).await;
-        Err(e.to_string())
-      }
-    }
+    // The default context, whose storage is the profile's (a browser
+    // context of its own would be off the record: its disk gone with it).
+    let page = browser.new_page(url).await.map_err(|e| e.to_string())?;
+    Ok(Loaded {
+      _browser: browser,
+      page,
+    })
   }
 }
 
@@ -111,8 +103,9 @@ impl GuestHost for ChromeHost {
   fn unload(&self) {
     if let Some(l) = self.page.lock().expect("page lock").take() {
       self.rt.spawn(async move {
-        let _ = l.page.close().await;
-        let _ = l.browser.dispose_browser_context(l.context).await;
+        let Loaded { _browser, page } = l;
+        let _ = page.close().await;
+        drop(_browser);
       });
     }
   }

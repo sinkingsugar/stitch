@@ -127,7 +127,9 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
   );
   let said = host_prop["description"].as_str().unwrap();
   assert!(
-    said.contains("ephemeral Linux VM") && said.contains("/work") && said.contains("apk add"),
+    said.contains("a Linux VM on this device")
+      && said.contains("/work")
+      && said.contains("apk add"),
     "{said}"
   );
   assert!(run.input_schema["properties"]["fresh"].is_object());
@@ -181,10 +183,7 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
     json!({"command": "cd /work && git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m m && git log --oneline | wc -l && echo '{\"a\":41}' | jq '.a+1' && python3 -c 'print(6*7)'"}),
   )
   .await;
-  assert!(
-    ok && out.contains("42") && out.contains("\n1\n"),
-    "{out}"
-  );
+  assert!(ok && out.contains("42") && out.contains("\n1\n"), "{out}");
   assert!(work.path().join(".git/HEAD").is_file());
   // A program that asks, answered with shell_send.
   let (ok, out, _) = call(
@@ -322,7 +321,7 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
   .await;
 
   // The web content process dies: sessions end, saying so; the next
-  // command boots a fresh guest, its packages gone.
+  // command boots the guest again, its package still on its disk.
   let loads = host.loads.load(Ordering::SeqCst);
   guest.died("a test ended it");
   let (ok, out, reboot) = call(
@@ -333,7 +332,7 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
   )
   .await;
   assert!(
-    ok && out.contains("no-lua") && out.contains("hello"),
+    ok && out.contains("/usr/bin/lua5.4") && out.contains("hello"),
     "{out}"
   );
   assert!(
@@ -427,8 +426,8 @@ async fn an_idle_guest_stops_and_a_read_only_thread_writes_nothing() {
   guest.shutdown("done").await;
 }
 
-/// The proportional memory (PSS) of every Chrome process a node launched
-/// here (profiles `stitch-chrome-*`), in MiB; Linux only.
+/// The proportional memory (PSS) of every Chrome process the guests'
+/// hosts launched here (profiles `…/guest/chrome`), in MiB; Linux only.
 fn chrome_pss_mib() -> Option<u64> {
   let mut kib = 0u64;
   for e in std::fs::read_dir("/proc").ok()?.flatten() {
@@ -436,7 +435,7 @@ fn chrome_pss_mib() -> Option<u64> {
     let Ok(cmd) = std::fs::read(p.join("cmdline")) else {
       continue;
     };
-    if !String::from_utf8_lossy(&cmd).contains("stitch-chrome-") {
+    if !String::from_utf8_lossy(&cmd).contains("/guest/chrome") {
       continue;
     }
     let Ok(roll) = std::fs::read_to_string(p.join("smaps_rollup")) else {
@@ -695,7 +694,9 @@ async fn each_thread_has_a_guest_of_its_own_and_room_is_made() {
   )
   .await;
   assert!(
-    !ok || (out.contains("make room") && out.contains("no-lua")),
+    ok && out.contains("make room")
+      && out.contains("No such file")
+      && out.contains("/usr/bin/lua5.4"),
     "{out}"
   );
   // That made room in turn (the second thread's went); now with a command
@@ -750,5 +751,111 @@ async fn each_thread_has_a_guest_of_its_own_and_room_is_made() {
     before,
     one,
     two
+  );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_s_guest_keeps_its_disk_across_reboots_until_a_reset() {
+  let Some(dir) = assets_dir() else {
+    eprintln!("no Linux guest files: run `just guest-assets` first: skipped");
+    return;
+  };
+  let data = tempfile::tempdir().unwrap();
+  let Some(host) = chrome_host(data.path()) else {
+    return;
+  };
+  installed_from(data.path(), &dir);
+  let guest = Guest::new(data.path(), host.clone(), desktop());
+  let work = tempfile::tempdir().unwrap();
+  let t = tools_on(guest.clone(), work.path(), Arc::new(Shells::default()));
+  let thread: stitch_records::RecordId = "2026-11-30T100000Z-desk-disk".parse().unwrap();
+  let (ok, out, boot) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "grep upper= /run/kw-base; df -m / | tail -1"}),
+  )
+  .await;
+  assert!(ok && out.contains("upper=data"), "{out}");
+  // A compiler: more than the root's memory could hold.
+  let (ok, out, apk) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "sudo apk add -q build-base && printf '#include <stdio.h>\\nint main(){puts(\"hello from gcc\");}\\n' > /tmp/h.c && gcc -O2 -o ~/hello /tmp/h.c && ~/hello", "timeout_secs": 900}),
+  )
+  .await;
+  assert!(ok && out.contains("hello from gcc"), "{out}");
+  // Stopped and booted again: the compiler and ~ are still there.
+  let g = guest.for_thread(thread.as_str()).unwrap();
+  g.shutdown("a test stopped it").await;
+  let (ok, out, reboot) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "gcc --version | head -1; ~/hello; df -m / | tail -1"}),
+  )
+  .await;
+  assert!(
+    ok && out.contains("gcc") && out.contains("hello from gcc"),
+    "{out}"
+  );
+  // Reset: made again, empty, at the next boot.
+  let names = guest.reset_disks(Some(thread.as_str())).await;
+  assert_eq!(names, vec![format!("t-{thread}")]);
+  let (ok, out, after_reset) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "command -v gcc || echo no-gcc; ls ~/hello 2>&1; grep upper= /run/kw-base"}),
+  )
+  .await;
+  assert!(
+    ok && out.contains("no-gcc") && out.contains("No such file") && out.contains("upper=data"),
+    "{out}"
+  );
+  assert!(out.contains("disk was reset"), "{out}");
+  // A disk broken under it (its file system's superblock zeroed, then the
+  // guest killed): found at the next boot, made again, said.
+  let (ok, out, _) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "dev=$(awk '$2==\"/data\"{print $1}' /proc/mounts); echo dev=$dev; sudo dd if=/dev/zero of=$dev bs=1024 seek=1 count=8 conv=fsync 2>&1 | tail -1"}),
+  )
+  .await;
+  assert!(ok && out.contains("dev=/dev/"), "{out}");
+  guest
+    .for_thread(thread.as_str())
+    .unwrap()
+    .died("a test broke its disk");
+  let (ok, out, broken) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "grep upper= /run/kw-base; echo fine > ~/again && cat ~/again"}),
+  )
+  .await;
+  assert!(
+    ok && out.contains("upper=data") && out.contains("fine"),
+    "{out}"
+  );
+  assert!(
+    out.contains("could not be used") && out.contains("made again"),
+    "{out}"
+  );
+  eprintln!(
+    "a broken disk found and made again: {} ms",
+    broken.as_millis()
+  );
+  for g in guest.children() {
+    g.shutdown("done").await;
+  }
+  eprintln!(
+    "timings: boot {} ms, apk add build-base + gcc hello {} ms, reboot + command {} ms, after a reset {} ms",
+    boot.as_millis(),
+    apk.as_millis(),
+    reboot.as_millis(),
+    after_reset.as_millis()
   );
 }

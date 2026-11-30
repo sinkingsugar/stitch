@@ -144,10 +144,10 @@ this device (aarch64 Alpine Linux in a small virtual machine inside a hidden web
 thread's working folder (changes there are the folder's); nothing else of this device is in \
 it. Installed: bash, coreutils, git, python3 with pip, node with npm, jq, yq, ripgrep, fd, sqlite, \
 curl, wget, ssh, rsync, dig, nc, vim and more. It reaches the network (TCP and UDP, real DNS; \
-no ping), and `sudo apk add <package>` installs others (build-base for a compiler). Everything outside /work \
-(packages added, files in ~ or /tmp) is lost when the guest restarts (the app restarted, it \
-stopped after being idle, or the system ended it): add packages again then. Commands there run \
-without asking. It is slower than a computer: builds and long jobs still go to one of the \
+no ping), and `sudo apk add <package>` installs others (build-base for a compiler). Packages \
+added and files outside /work (in ~, say) are kept on the guest's own disk across restarts (the \
+app restarted, it stopped after being idle, or the system ended it), until the user resets it; \
+/tmp is emptied at each start. Commands there run without asking. It is slower than a computer: builds and long jobs still go to one of the \
 user's machines with `spawn`.\n";
 
 /// Added for a detached thread.

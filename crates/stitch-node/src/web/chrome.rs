@@ -21,8 +21,8 @@ struct Live {
   browser: Arc<Browser>,
   handler: JoinHandle<()>,
   used: Instant,
-  /// The profile directory, removed with the browser.
-  _profile: tempfile::TempDir,
+  /// The profile directory, removed with the browser (none: a kept one).
+  _profile: Option<tempfile::TempDir>,
 }
 
 pub(crate) struct Chrome {
@@ -35,6 +35,9 @@ pub(crate) struct Chrome {
   /// Launched under a windowed browser's user agent (pages read by the
   /// web tools); not for the Linux guest's pages, which fetch nothing.
   windowed: bool,
+  /// A profile that stays (the Linux guest's disks are in its storage);
+  /// none: a fresh temporary one each launch.
+  kept: Option<PathBuf>,
 }
 
 /// The page area pages are read and shot in: a laptop's.
@@ -76,22 +79,41 @@ const ARGS: &[&str] = &[
   "screen-info={1920x1080}",
 ];
 
-/// Starts Chrome headless in a fresh profile, under `agent` when given.
+/// Starts Chrome headless in a fresh profile (or `kept`, one that stays),
+/// under `agent` when given.
 async fn launch(
   exe: &Path,
   agent: Option<&str>,
-) -> Result<(Browser, JoinHandle<()>, tempfile::TempDir), String> {
-  let profile = tempfile::Builder::new()
-    .prefix("stitch-chrome-")
-    .tempdir()
-    .map_err(|e| format!("could not make a browser profile: {e}"))?;
+  kept: Option<&Path>,
+) -> Result<(Browser, JoinHandle<()>, Option<tempfile::TempDir>), String> {
+  let profile = match kept {
+    Some(dir) => {
+      std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+      None
+    }
+    None => Some(
+      tempfile::Builder::new()
+        .prefix("stitch-chrome-")
+        .tempdir()
+        .map_err(|e| format!("could not make a browser profile: {e}"))?,
+    ),
+  };
+  let profile_dir = kept.map_or_else(
+    || {
+      profile
+        .as_ref()
+        .map(|p| p.path().to_owned())
+        .unwrap_or_default()
+    },
+    Path::to_owned,
+  );
   let mut args: Vec<String> = ARGS.iter().map(|a| (*a).to_owned()).collect();
   if let Some(agent) = agent {
     args.push(format!("user-agent={agent}"));
   }
   let config = BrowserConfig::builder()
     .chrome_executable(exe)
-    .user_data_dir(profile.path())
+    .user_data_dir(&profile_dir)
     .disable_default_args()
     .args(args)
     .window_size(WINDOW.0, WINDOW.1)
@@ -130,14 +152,17 @@ impl Chrome {
       live: Arc::new(Mutex::new(None)),
       agent: Mutex::new(None),
       windowed: true,
+      kept: None,
     }
   }
 
   /// A browser of its own, under its own agent (launched once): the Linux
   /// guest's (design §2.32), apart from the web tools' pages.
-  pub fn plain(data: &Path, settings: BrowserSettings) -> Chrome {
+  /// Its profile is `profile`, kept between launches.
+  pub fn plain(data: &Path, settings: BrowserSettings, profile: PathBuf) -> Chrome {
     Chrome {
       windowed: false,
+      kept: Some(profile),
       ..Chrome::new(data, settings)
     }
   }
@@ -170,10 +195,10 @@ impl Chrome {
       .filter(|(p, _)| *p == exe)
       .map(|(_, a)| a.clone());
     let started = match known {
-      _ if !self.windowed => launch(&exe, None).await?,
-      Some(agent) => launch(&exe, agent.as_deref()).await?,
+      _ if !self.windowed => launch(&exe, None, self.kept.as_deref()).await?,
+      Some(agent) => launch(&exe, agent.as_deref(), None).await?,
       None => {
-        let (mut first, handler, profile) = launch(&exe, None).await?;
+        let (mut first, handler, profile) = launch(&exe, None, None).await?;
         let agent = first
           .version()
           .await
@@ -187,7 +212,7 @@ impl Chrome {
             let _ = first.wait().await;
             handler.abort();
             drop(profile);
-            launch(&exe, Some(&agent)).await?
+            launch(&exe, Some(&agent), None).await?
           }
         }
       }

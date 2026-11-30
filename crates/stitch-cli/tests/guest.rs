@@ -63,6 +63,9 @@ fn the_guest_installs_from_its_pinned_files_says_its_state_and_goes() {
     ok && out.contains("installed") && out.contains("host:"),
     "{out}"
   );
+  assert!(out.contains("disk: 8 GiB"), "{out}");
+  let (ok, out) = stitch(data.path(), &["guest", "reset"]);
+  assert!(ok && out.contains("made again"), "{out}");
   let (ok, out) = stitch(data.path(), &["guest", "remove"]);
   assert!(ok && out.contains("removed"), "{out}");
   let (ok, out) = stitch(data.path(), &["guest", "status"]);

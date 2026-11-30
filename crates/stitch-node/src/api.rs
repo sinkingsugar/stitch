@@ -249,6 +249,11 @@ pub enum Request {
   /// Removes the Linux guest's plugin: running guests stop, their
   /// sessions ended saying so.
   GuestRemove,
+  /// Resets the Linux guest's data disks (`thread`'s on a desktop, else
+  /// all): made again, empty, at their next boot; running ones stop.
+  GuestReset {
+    thread: Option<String>,
+  },
   /// Takes a thread out of memory (`on: false`) or brings it back. The
   /// thread as for `Chat` (`last`: the latest of the place `cwd` is in).
   Remember {
@@ -1839,6 +1844,7 @@ mod wire_tests {
       MemoryNotes,
       GuestStatus,
       GuestRemove,
+      GuestReset { thread: some("t") },
       Remember {
         thread: s("t"),
         on: true,
