@@ -28,6 +28,7 @@ is named; reachability from `cargo tree -i <crate> -e normal` and our code:
 | russh 0.62.7 | RUSTSEC-2026-0495 (agent server ignores confirm) | fixed: 0.65.4 | agent server not used (agent client only) |
 | url 2.5.8 | RUSTSEC-2026-0592 (`Url::origin` on nested `blob:`) | fixed: 2.5.9 | everywhere URLs are parsed |
 | async-executor 1.14.0 | yanked | fixed: 1.14.1 | |
+| curve25519-dalek 5.0.0 | RUSTSEC-2026-0620 (AVX-512 backend scalar multiplication) | fixed: 5.1.0, 2026-11-30 | AVX-512 backend not built (no `target-cpu=native` nor its cfg); fixed anyway |
 
 With `unsound`/`unmaintained = "all"` the transitive graph adds more (heapless's unsound notices; paste, ttf-parser, zvariant, zbus_names, chrono unmaintained): not in the check, open for a decision.
 

@@ -7,7 +7,7 @@ LICENSE file at the root of the repository. Other bundled components are
 listed in notices/README.md.
 
 Licenses used:
-  MIT License (603)
+  MIT License (604)
   ISC License (29)
   Apache License 2.0 (23)
   Unicode License v3 (20)
@@ -2012,10 +2012,11 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 
 Used by:
-  curve25519-dalek 5.0.0 <https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek>
+  curve25519-dalek 5.1.0 <https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek>
 
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -9892,6 +9893,7 @@ Used by:
   serde_ignored 0.1.14 <https://github.com/dtolnay/serde-ignored>
   serde_json 1.0.154 <https://github.com/serde-rs/json>
   serde_repr 0.1.21 <https://github.com/dtolnay/serde-repr>
+  syn 1.0.109 <https://github.com/dtolnay/syn>
   syn 2.0.119 <https://github.com/dtolnay/syn>
   syn 3.0.9 <https://github.com/dtolnay/syn>
   thiserror-impl 2.0.21 <https://github.com/dtolnay/thiserror>
