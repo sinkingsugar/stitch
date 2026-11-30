@@ -1108,7 +1108,7 @@ impl Shared {
       guest: if stitch_shell::CAN_SPAWN && (fixer || app.is_some()) {
         None
       } else {
-        crate::guest::for_node(&self.data, &self.config.browser.clone().unwrap_or_default())
+        crate::guest::for_node(&self.data, &self.config)
       },
       guest_work,
       fresh_opened: Default::default(),
@@ -6711,7 +6711,7 @@ where
       }
       Request::MemoryAudit => Ok(Reply::Lines(s.memory.audit())),
       Request::GuestStatus => {
-        let guest = crate::guest::for_node(&s.data, &s.config.browser.clone().unwrap_or_default());
+        let guest = crate::guest::for_node(&s.data, &s.config);
         Ok(Reply::Lines(crate::guest::status(&s.data, guest.as_ref())))
       }
       Request::GuestRemove => {

@@ -2480,7 +2480,7 @@ async fn attach(cli: &Cli, id: &str) -> Result<bool> {
 
 /// The Linux guest's status: the node's, else as this process sees it.
 fn guest_status(data: &Path) -> Result<Vec<String>> {
-  let settings = Config::load(data)?.browser.unwrap_or_default();
+  let settings = Config::load(data)?;
   runtime()?.block_on(async {
     match Client::connect(data).await {
       Ok(mut c) => match c.request(&Request::GuestStatus).await {

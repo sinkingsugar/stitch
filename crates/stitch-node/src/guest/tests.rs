@@ -3,7 +3,9 @@
 //! browser context of its own), the plugin's files from `just
 //! guest-assets` (`STITCH_GUEST_ASSETS`, else `~/.cache/stitch/guest`),
 //! and the shell tools driving it as an agent would, with `host:
-//! "linux"`. Skipped, saying why, without the files or a Chrome with JSPI.
+//! "linux"`: one guest shared by every thread as on the phone (the first
+//! two tests), and a desktop's, a guest per thread. Skipped, saying why,
+//! without the files or a Chrome with JSPI.
 
 use std::time::Instant;
 
@@ -12,6 +14,14 @@ use serde_json::json;
 use super::chrome::ChromeHost;
 use super::*;
 use crate::tools::{Rules, ShellTools, Shells, ToolRunner};
+
+/// A desktop's options: a guest per thread.
+fn desktop() -> GuestOptions {
+  GuestOptions {
+    per_thread: true,
+    ..GuestOptions::default()
+  }
+}
 
 /// The node's host, when this machine has a Chrome that runs the guest.
 fn chrome_host(data: &Path) -> Option<Arc<ChromeHost>> {
@@ -171,7 +181,10 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
     json!({"command": "cd /work && git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m m && git log --oneline | wc -l && echo '{\"a\":41}' | jq '.a+1' && python3 -c 'print(6*7)'"}),
   )
   .await;
-  assert!(ok && out.contains("42") && out.contains("\n1\n"), "{out}");
+  assert!(
+    ok && out.contains("42") && out.contains("\n1\n"),
+    "{out}"
+  );
   assert!(work.path().join(".git/HEAD").is_file());
   // A program that asks, answered with shell_send.
   let (ok, out, _) = call(
@@ -468,7 +481,7 @@ async fn a_fresh_session_has_a_guest_of_its_own_gone_with_it() {
   std::os::unix::fs::symlink(&found.sdk, here.join("sdk")).unwrap();
   std::os::unix::fs::symlink(&found.image, here.join("image.erofs")).unwrap();
   std::fs::write(here.join("installed.toml"), "").unwrap();
-  let guest = Guest::new(data.path(), host.clone(), GuestOptions::default());
+  let guest = Guest::new(data.path(), host.clone(), desktop());
   let work = tempfile::tempdir().unwrap();
   let shells = Arc::new(Shells::default());
   let t = tools_on(guest.clone(), work.path(), shells.clone());
@@ -517,7 +530,7 @@ async fn a_fresh_session_has_a_guest_of_its_own_gone_with_it() {
     json!({"command": "true", "fresh": true}),
   )
   .await;
-  assert!(!ok && out.contains("shared Linux guest"), "{out}");
+  assert!(!ok && out.contains("not in a fresh Linux guest"), "{out}");
   // Without the guest's host, `fresh` means nothing.
   let (ok, out, _) = call(
     &t,
@@ -586,6 +599,154 @@ async fn a_fresh_session_has_a_guest_of_its_own_gone_with_it() {
     "timings: shared guest boot+command {} ms, fresh guest boot+command {} ms; Chrome PSS: {:?} MiB before, {:?} with the shared guest, {:?} with a fresh one too",
     shared_boot.as_millis(),
     fresh_boot.as_millis(),
+    before,
+    one,
+    two
+  );
+}
+
+/// The plugin "installed" in `data` from `dir`'s files (links): a test's
+/// own, beside the others.
+fn installed_from(data: &Path, dir: &Path) {
+  let here = data.join("plugins/linux-guest").join(&manifest().version);
+  std::fs::create_dir_all(&here).unwrap();
+  let found = Assets::in_dir(dir).unwrap();
+  std::os::unix::fs::symlink(&found.sdk, here.join("sdk")).unwrap();
+  std::os::unix::fs::symlink(&found.image, here.join("image.erofs")).unwrap();
+  std::fs::write(here.join("installed.toml"), "").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_thread_has_a_guest_of_its_own_and_room_is_made() {
+  let Some(dir) = assets_dir() else {
+    eprintln!("no Linux guest files: run `just guest-assets` first: skipped");
+    return;
+  };
+  let data = tempfile::tempdir().unwrap();
+  let Some(host) = chrome_host(data.path()) else {
+    return;
+  };
+  installed_from(data.path(), &dir);
+  let guest = Guest::new(
+    data.path(),
+    host.clone(),
+    GuestOptions {
+      max_guests: 2,
+      ..desktop()
+    },
+  );
+  let shells = Arc::new(Shells::default());
+  let (wa, wb, wc) = (
+    tempfile::tempdir().unwrap(),
+    tempfile::tempdir().unwrap(),
+    tempfile::tempdir().unwrap(),
+  );
+  std::fs::write(wa.path().join("only-a.txt"), "a\n").unwrap();
+  std::fs::write(wb.path().join("only-b.txt"), "b\n").unwrap();
+  let ta = tools_on(guest.clone(), wa.path(), shells.clone());
+  let tb = tools_on(guest.clone(), wb.path(), shells.clone());
+  let tc = tools_on(guest.clone(), wc.path(), shells.clone());
+  let a: stitch_records::RecordId = "2026-11-30T100000Z-desk-thra".parse().unwrap();
+  let b: stitch_records::RecordId = "2026-11-30T100000Z-desk-thrb".parse().unwrap();
+  let c: stitch_records::RecordId = "2026-11-30T100000Z-desk-thrc".parse().unwrap();
+
+  let before = chrome_pss_mib();
+  let (ok, out, boot_a) = call(
+    &ta,
+    &a,
+    "shell_run",
+    json!({"command": "echo a > /tmp/mark; sudo apk add -q lua5.4 && lua5.4 -v; ls /work; echo mounts=$(ls /run/stitch/mnt | wc -l)", "timeout_secs": 180}),
+  )
+  .await;
+  assert!(
+    ok && out.contains("only-a.txt") && out.contains("Lua 5.4") && out.contains("mounts=1"),
+    "{out}"
+  );
+  let one = chrome_pss_mib();
+  // Another thread: its own guest, with its folder alone; nothing of the
+  // first's /tmp, packages or folder.
+  let (ok, out, boot_b) = call(
+    &tb,
+    &b,
+    "shell_run",
+    json!({"command": "cat /tmp/mark; command -v lua5.4 || echo no-lua; ls /work; echo mounts=$(ls /run/stitch/mnt | wc -l)"}),
+  )
+  .await;
+  assert!(
+    ok && out.contains("No such file") && out.contains("no-lua") && out.contains("only-b.txt"),
+    "{out}"
+  );
+  assert!(
+    !out.contains("only-a.txt") && out.contains("mounts=1"),
+    "{out}"
+  );
+  let two = chrome_pss_mib();
+  assert_eq!(guest.live().len(), 2);
+  // A third thread past the cap (two here): the least recently used idle
+  // guest (the first thread's) stops for it.
+  let (ok, out, _) = call(&tc, &c, "shell_run", json!({"command": "echo c"})).await;
+  assert!(ok && out.contains("c"), "{out}");
+  assert_eq!(guest.live().len(), 2);
+  let (ok, out, _) = call(
+    &ta,
+    &a,
+    "shell_run",
+    json!({"command": "cat /tmp/mark; command -v lua5.4 || echo no-lua"}),
+  )
+  .await;
+  assert!(
+    !ok || (out.contains("make room") && out.contains("no-lua")),
+    "{out}"
+  );
+  // That made room in turn (the second thread's went); now with a command
+  // running in both guests, a third is refused.
+  for (t, th) in [(&ta, &a), (&tc, &c)] {
+    let (ok, out, _) = call(
+      t,
+      th,
+      "shell_run",
+      json!({"command": "sleep 30", "background": true, "session": "busy"}),
+    )
+    .await;
+    assert!(ok, "{out}");
+  }
+  let (ok, out, _) = call(&tb, &b, "shell_run", json!({"command": "echo b"})).await;
+  assert!(!ok && out.contains("are busy"), "{out}");
+  for (t, th) in [(&ta, &a), (&tc, &c)] {
+    let _ = call(
+      t,
+      th,
+      "job_stop",
+      json!({"session": "busy", "signal": "kill"}),
+    )
+    .await;
+  }
+  // A thread that became read-only gets its guest again, its folder
+  // read-only and nothing writable of it left mounted.
+  let mut ra = tools_on(guest.clone(), wa.path(), shells.clone());
+  ra.rules = Rules {
+    read_only: true,
+    ..Rules::default()
+  };
+  let (ok, out, _) = call(
+    &ra,
+    &a,
+    "shell_run",
+    json!({"command": "touch /work/x; echo mounts=$(ls /run/stitch/mnt | wc -l); echo t > /tmp/t && cat /tmp/t"}),
+  )
+  .await;
+  assert!(
+    ok && out.contains("Read-only file system") && out.contains("mounts=1\nt"),
+    "{out}"
+  );
+  assert!(!wa.path().join("x").exists());
+  for g in guest.children() {
+    g.shutdown("done").await;
+  }
+  eprintln!(
+    "timings: thread A's guest boot + apk add {} ms, thread B's guest boot + command {} ms; Chrome PSS: {:?} MiB before, {:?} with one guest, {:?} with two",
+    boot_a.as_millis(),
+    boot_b.as_millis(),
     before,
     one,
     two

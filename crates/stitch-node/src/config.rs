@@ -64,6 +64,9 @@ pub struct Config {
   /// Memory (engram over EmbeddingGemma 2).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub memory: Option<MemorySettings>,
+  /// The Linux guest (design §2.32) on this node.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub guest: Option<GuestSettings>,
   /// Chats the user is in.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub chat: Option<ChatSettings>,
@@ -421,6 +424,17 @@ pub struct RepoPlace {
   /// An issue's `area` words that send it here.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub areas: Vec<String>,
+}
+
+/// `[guest]`: the Linux guest (design §2.32), once its plugin is
+/// installed (`stitch guest install`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestSettings {
+  /// Guests running at once on a desktop (each thread's, and `fresh`
+  /// sessions'): past it the least recently used idle one stops. Default 6.
+  pub max_guests: Option<usize>,
+  /// Each guest's memory in MiB (default 512 on a desktop).
+  pub memory_mib: Option<u32>,
 }
 
 /// `[memory]`: on when its model is installed (`stitch memory install`).

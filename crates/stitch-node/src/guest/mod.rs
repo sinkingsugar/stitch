@@ -97,6 +97,13 @@ pub struct GuestOptions {
   pub idle: Duration,
   /// The guest reaches the network (`wisp`).
   pub net: bool,
+  /// One guest per thread (a desktop's): each thread's sessions in a
+  /// guest of their own, with only its folder. Otherwise one guest shared
+  /// by every thread (the phone's).
+  pub per_thread: bool,
+  /// Guests running at once with `per_thread` (threads' and `fresh`
+  /// sessions'): past it the least recently used idle one stops.
+  pub max_guests: usize,
 }
 
 impl Default for GuestOptions {
@@ -105,6 +112,8 @@ impl Default for GuestOptions {
       memory_mib: 256,
       idle: Duration::from_secs(10 * 60),
       net: true,
+      per_thread: false,
+      max_guests: 6,
     }
   }
 }
@@ -143,46 +152,48 @@ pub fn content_died(why: &str) {
 /// The node's guest: in the web view a host lent (iOS, visionOS), else,
 /// on a desktop, in headless Chrome (`chrome::ChromeHost`, found as the
 /// web tools find theirs, `browser`); `None` where neither is.
-pub(crate) fn for_node(
-  data: &Path,
-  browser: &crate::config::BrowserSettings,
-) -> Option<Arc<Guest>> {
+pub(crate) fn for_node(data: &Path, config: &crate::config::Config) -> Option<Arc<Guest>> {
   let mut all = GUESTS.lock().expect("guests lock");
   if let Some(g) = all.iter().find(|g| g.data == data) {
     return Some(g.clone());
   }
-  let (host, options) = lent().or_else(|| desktop_host(data, browser))?;
+  let (host, options) = lent().or_else(|| desktop_host(data, config))?;
   let g = Guest::new(data, host, options);
   all.push(g.clone());
   Some(g)
 }
 
-/// A desktop's host: headless Chrome, with a desktop's memory.
+/// A desktop's host: headless Chrome, a guest per thread, with a
+/// desktop's memory (`[guest]` settings).
 #[cfg(not(mobile))]
-fn desktop_host(data: &Path, browser: &crate::config::BrowserSettings) -> Option<Lent> {
+fn desktop_host(data: &Path, config: &crate::config::Config) -> Option<Lent> {
   if !stitch_shell::CAN_SPAWN {
     return None;
   }
   let rt = tokio::runtime::Handle::try_current().ok()?;
-  let host: Arc<dyn GuestHost> = Arc::new(chrome::ChromeHost::new(data, browser.clone(), rt));
+  let browser = config.browser.clone().unwrap_or_default();
+  let settings = config.guest.clone().unwrap_or_default();
+  let host: Arc<dyn GuestHost> = Arc::new(chrome::ChromeHost::new(data, browser, rt));
   Some((
     host,
     GuestOptions {
-      memory_mib: 512,
+      memory_mib: settings.memory_mib.filter(|m| *m >= 64).unwrap_or(512),
+      per_thread: true,
+      max_guests: settings.max_guests.filter(|n| *n > 0).unwrap_or(6),
       ..GuestOptions::default()
     },
   ))
 }
 
 #[cfg(mobile)]
-fn desktop_host(_: &Path, _: &crate::config::BrowserSettings) -> Option<Lent> {
+fn desktop_host(_: &Path, _: &crate::config::Config) -> Option<Lent> {
   None
 }
 
 /// The status as this process sees it (`stitch guest status` with no
 /// node running): within a Tokio runtime.
-pub fn status_here(data: &Path, browser: &crate::config::BrowserSettings) -> Vec<String> {
-  let guest = for_node(data, browser);
+pub fn status_here(data: &Path, config: &crate::config::Config) -> Vec<String> {
+  let guest = for_node(data, config);
   status(data, guest.as_ref())
 }
 
@@ -220,15 +231,29 @@ pub fn status(data: &Path, guest: Option<&Arc<Guest>>) -> Vec<String> {
       "no"
     }
   ));
-  out.push(format!(
-    "running: shared guest {}, {} fresh of at most {MAX_FRESH}",
-    if g.vm_now().is_some() {
-      "up"
-    } else {
-      "stopped"
-    },
-    g.fresh_count()
-  ));
+  if g.options.per_thread {
+    let threads = g
+      .thread_guests()
+      .iter()
+      .filter(|t| t.vm_now().is_some())
+      .count();
+    out.push(format!(
+      "running: {} of at most {} guests ({threads} threads', {} fresh)",
+      g.live().len(),
+      g.options.max_guests,
+      g.fresh_count()
+    ));
+  } else {
+    out.push(format!(
+      "running: shared guest {}, {} fresh of at most {MAX_FRESH}",
+      if g.vm_now().is_some() {
+        "up"
+      } else {
+        "stopped"
+      },
+      g.fresh_count()
+    ));
+  }
   out
 }
 
@@ -265,7 +290,7 @@ pub async fn uninstall(data: &Path) -> crate::Result<()> {
     .cloned()
     .collect();
   for g in guests {
-    for f in g.fresh_guests() {
+    for f in g.children() {
       f.shutdown("the Linux shell plugin was removed").await;
     }
     g.shutdown("the Linux shell plugin was removed").await;
@@ -315,6 +340,13 @@ pub struct Guest {
   fresh: Mutex<Vec<std::sync::Weak<Guest>>>,
   /// One session's own guest (`fresh`), stopped when the session ends.
   is_fresh: bool,
+  /// With `per_thread`: each thread's guest, by thread.
+  threads: Mutex<HashMap<String, Arc<Guest>>>,
+  /// The node's guest this one was started from (a thread's or a fresh
+  /// one's), which keeps the count of guests running.
+  root: std::sync::Weak<Guest>,
+  /// Boots one at a time, each making room first (the root's).
+  slots: tokio::sync::Mutex<()>,
 }
 
 impl Guest {
@@ -329,13 +361,117 @@ impl Guest {
       ended: Mutex::new(None),
       fresh: Mutex::new(Vec::new()),
       is_fresh: false,
+      threads: Mutex::new(HashMap::new()),
+      root: std::sync::Weak::new(),
+      slots: tokio::sync::Mutex::new(()),
     })
+  }
+
+  /// A guest started from this one, on its own host.
+  fn child(self: &Arc<Self>, host: Arc<dyn GuestHost>, fresh: bool) -> Arc<Guest> {
+    Arc::new(Guest {
+      data: self.data.clone(),
+      host,
+      options: self.options.clone(),
+      booting: tokio::sync::Mutex::new(()),
+      current: Mutex::new(None),
+      reaping: AtomicBool::new(false),
+      ended: Mutex::new(None),
+      fresh: Mutex::new(Vec::new()),
+      is_fresh: fresh,
+      threads: Mutex::new(HashMap::new()),
+      root: Arc::downgrade(self),
+      slots: tokio::sync::Mutex::new(()),
+    })
+  }
+
+  /// Where a thread's sessions run: with `per_thread`, its own guest
+  /// (made when first asked, in another page: `GuestHost::another`), else
+  /// this one, shared.
+  pub fn for_thread(self: &Arc<Self>, thread: &str) -> Result<Arc<Guest>, String> {
+    if !self.options.per_thread {
+      return Ok(self.clone());
+    }
+    let mut threads = self.threads.lock().expect("threads lock");
+    if let Some(g) = threads.get(thread) {
+      return Ok(g.clone());
+    }
+    let host = self
+      .host
+      .another()
+      .ok_or("this host lends one web view: no guest per thread")?;
+    let g = self.child(host, false);
+    threads.insert(thread.to_owned(), g.clone());
+    Ok(g)
+  }
+
+  /// The threads' guests, running or not.
+  fn thread_guests(&self) -> Vec<Arc<Guest>> {
+    self
+      .threads
+      .lock()
+      .expect("threads lock")
+      .values()
+      .cloned()
+      .collect()
+  }
+
+  /// Every guest started from this one: the threads' and the fresh ones.
+  fn children(&self) -> Vec<Arc<Guest>> {
+    let mut all = self.thread_guests();
+    all.extend(self.fresh_guests());
+    all
+  }
+
+  /// The guests started from this one running now.
+  fn live(&self) -> Vec<Arc<Guest>> {
+    self
+      .children()
+      .into_iter()
+      .filter(|g| g.vm_now().is_some())
+      .collect()
+  }
+
+  /// Before `me` boots: past `max_guests` running, the least recently
+  /// used idle one stops (its sessions told why); all busy, refused.
+  async fn make_room(&self, me: &Guest) -> Result<(), String> {
+    let max = self.options.max_guests.max(1);
+    loop {
+      let mut live: Vec<(Duration, Arc<Guest>, Arc<Vm>)> = self
+        .live()
+        .into_iter()
+        .filter(|g| !std::ptr::eq(Arc::as_ptr(g), me))
+        .filter_map(|g| g.vm_now().map(|v| (v.quiet_for(), g, v)))
+        .collect();
+      if live.len() < max {
+        return Ok(());
+      }
+      live.sort_by_key(|(quiet, _, _)| std::cmp::Reverse(*quiet));
+      let mut freed = false;
+      for (_, g, vm) in live {
+        if !vm.busy().await {
+          g.shutdown(&format!(
+            "the Linux guest was stopped to make room for another (at most {max} run at once on \
+             this node): what it had outside /work is gone"
+          ))
+          .await;
+          freed = true;
+          break;
+        }
+      }
+      if !freed {
+        return Err(format!(
+          "all {max} Linux guests this node runs at once are busy (a command runs in each): try \
+           again once one is done, or raise `[guest] max_guests` in config.toml"
+        ));
+      }
+    }
   }
 
   /// A throwaway guest of its own for one session (`fresh`), in another
   /// page of the host: booted with the session, stopped when it ends.
   /// Refused past `MAX_FRESH` at once, and where the host lends one view.
-  pub fn fresh(&self) -> Result<Arc<Guest>, String> {
+  pub fn fresh(self: &Arc<Self>) -> Result<Arc<Guest>, String> {
     let host = self.host.another().ok_or(
       "this device lends one web view for the Linux guest, so it has no fresh guests: use the \
        shared one (without `fresh`)",
@@ -349,17 +485,7 @@ impl Guest {
         list.len()
       ));
     }
-    let g = Arc::new(Guest {
-      data: self.data.clone(),
-      host,
-      options: self.options.clone(),
-      booting: tokio::sync::Mutex::new(()),
-      current: Mutex::new(None),
-      reaping: AtomicBool::new(false),
-      ended: Mutex::new(None),
-      fresh: Mutex::new(Vec::new()),
-      is_fresh: true,
-    });
+    let g = self.child(host, true);
     list.push(Arc::downgrade(&g));
     Ok(g)
   }
@@ -378,6 +504,11 @@ impl Guest {
   /// How many fresh guests live now.
   pub fn fresh_count(&self) -> usize {
     self.fresh_guests().len()
+  }
+
+  /// Whether each thread has a guest of its own here (a desktop's).
+  pub fn per_thread(&self) -> bool {
+    self.options.per_thread
   }
 
   /// Whether this is a session's own guest.
@@ -431,6 +562,17 @@ impl Guest {
     let assets = self
       .assets()
       .ok_or("the Linux shell plugin is not installed")?;
+    // Started from the node's guest: one boot at a time, past the count
+    // of guests running only once another made room.
+    let root = self.root.upgrade();
+    let _slot = match &root {
+      Some(r) => {
+        let slot = r.slots.lock().await;
+        r.make_room(self).await?;
+        Some(slot)
+      }
+      None => None,
+    };
     let started = Instant::now();
     match self.boot(assets).await {
       Ok(v) => {
@@ -682,6 +824,18 @@ exec unshare -m sh -c 'mount --bind "$1" {WORK} && {{ [ "$5" != 1 ] || mount --b
         Err(format!("the Linux guest's shell did not start: {e}"))
       }
     }
+  }
+
+  /// Whether its running guest has a folder mounted writable (a thread
+  /// that became read-only has its guest started again first).
+  pub fn mounted_writable(&self) -> bool {
+    self.vm_now().is_some_and(|vm| {
+      vm.mounts
+        .lock()
+        .expect("mounts lock")
+        .keys()
+        .any(|(_, ro)| !ro)
+    })
   }
 
   /// What the last guest ended with, once (said with the next session).

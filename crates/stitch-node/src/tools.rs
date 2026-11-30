@@ -2072,7 +2072,7 @@ impl ShellTools {
       {
         if fresh && !was_fresh {
           return Err(format!(
-            "session \"{name}\" runs in the shared Linux guest: `fresh` is for a session as it \
+            "session \"{name}\" is not in a fresh Linux guest: `fresh` is for a session as it \
              is created (name another session, or close this one first)"
           ));
         }
@@ -2101,12 +2101,20 @@ impl ShellTools {
     // Started again (read-only now), a fresh session stays fresh.
     let fresh = fresh || was_fresh;
     let target = if fresh {
-      guest
-        .fresh()
-        .map_err(|e| format!("session \"{name}\": {e}"))?
+      guest.fresh()
     } else {
-      guest.clone()
-    };
+      guest.for_thread(thread.as_str())
+    }
+    .map_err(|e| format!("session \"{name}\": {e}"))?;
+    // A thread's own guest mounts its folder as the thread is now: one
+    // that became read-only gets a guest with nothing writable of it.
+    if !fresh && guest.per_thread() && read_only && target.mounted_writable() {
+      target
+        .shutdown(
+          "the thread became read-only: its Linux guest started again with its folder read-only",
+        )
+        .await;
+    }
     let opened = target
       .open(crate::guest::Open {
         thread: thread.to_string(),
@@ -2123,7 +2131,7 @@ impl ShellTools {
       if opened.is_err() {
         target.shutdown("its session did not start").await;
       }
-    } else if let Some(why) = guest.take_ended() {
+    } else if let Some(why) = target.take_ended() {
       self
         .notes
         .lock()
@@ -3445,16 +3453,16 @@ fn linux_said(local: Local) -> String {
   let (how, when) = if local == Local::Guest {
     (
       "in a hidden web view",
-      "Without `host` it runs there too (the same sessions).",
+      "Without `host` it runs there too (the same sessions). One guest is shared by this device's threads; `fresh` gives a session its own where the device allows.",
     )
   } else {
     (
       "emulated in headless Chrome",
-      "Only with `host: \"linux\"`; without it, this machine.",
+      "Only with `host: \"linux\"`; without it, this machine. This thread has a guest of its own (its sessions share it, other threads' are apart); `fresh` gives a session a throwaway one.",
     )
   };
   format!(
-    "Or `linux`: an ephemeral Linux VM on this device, {how} (Alpine Linux, aarch64; slower than native). Only this thread's folder of this device is in it, at /work (read-only for a read-only thread); it reaches the network, `sudo apk add <package>` installs more, and everything outside /work is lost when it restarts (after it sat idle, or the node restarted). Commands there run without approval questions. {when} One guest is shared by this node's threads; `fresh` gives a session its own."
+    "Or `linux`: an ephemeral Linux VM on this device, {how} (Alpine Linux, aarch64; slower than native). Only this thread's folder of this device is in it, at /work (read-only for a read-only thread); it reaches the network, `sudo apk add <package>` installs more, and everything outside /work is lost when it restarts (after it sat idle, or the node restarted). Commands there run without approval questions. {when}"
   )
 }
 
