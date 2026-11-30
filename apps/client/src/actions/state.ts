@@ -5,6 +5,8 @@
 import { signal } from "@preact/signals";
 import * as S from "../store";
 import type { SearchHit } from "../api/SearchHit";
+import type { Request } from "../api/Request";
+import type { Reply } from "../api/Reply";
 import type { SetItem } from "../api/SetItem";
 import type { Entry } from "../model";
 import type { StagedScope } from "../scopes";
@@ -15,7 +17,8 @@ export type Dialog =
   | { k: "fork"; upto: string | null; preset: "fork" | "compact" | "summarize" }
   | { k: "delete" }
   | { k: "rewind"; id: string; text: string }
-  | { k: "tools" };
+  | { k: "tools" }
+  | { k: "node" };
 
 /** Text for the composer to take in place of what it holds (edit & resend). */
 export const edit = signal<{ text: string; files: import("../transcript/blob").Staged[]; scopes?: StagedScope[] } | null>(null);
@@ -91,6 +94,51 @@ export const readOnly = (thread: string, on: boolean) =>
     await S.rpc({ ReadOnly: { thread, on } });
     await S.refresh();
   });
+
+/** Threads' Linux sandbox (design §2.32): the user's switch, read when a
+ * thread's header shows (`Request::Guest`). */
+export const sandbox = signal<Record<string, boolean>>({});
+const linesOf = (r: Reply): string[] => {
+  if (typeof r !== "object" || !("Lines" in r)) throw new Error("unexpected reply");
+  return r.Lines;
+};
+export async function readSandbox(thread: string) {
+  try {
+    const on = linesOf(await S.rpc({ Guest: { thread, on: null } }))[0] === "on";
+    sandbox.value = { ...sandbox.value, [thread]: on };
+  } catch { /* an older node: nothing shown */ }
+}
+export const setSandbox = (thread: string, on: boolean) =>
+  run(on ? "turning the Linux sandbox on" : "turning the Linux sandbox off", async () => {
+    const now = linesOf(await S.rpc({ Guest: { thread, on } }))[0] === "on";
+    sandbox.value = { ...sandbox.value, [thread]: now };
+  });
+
+/** The node's Linux guest, as `Request::GuestInfo` says it. */
+export interface GuestSource { name: string; about: string; url: string; license: string }
+export interface GuestInfo {
+  supported: boolean; installed: boolean; enabled: boolean; available: boolean; running: number;
+  status: string[]; name: string; version: string; summary: string;
+  download_bytes: number; installed_bytes: number; sources: GuestSource[];
+}
+export const guest = signal<GuestInfo | null>(null);
+export async function readGuest() {
+  try {
+    guest.value = JSON.parse(linesOf(await S.rpc("GuestInfo"))[0] ?? "null") as GuestInfo;
+  } catch (e) {
+    guest.value = null;
+    fail(e);
+  }
+}
+const guestDo = (what: string, r: Request) =>
+  run(what, async () => {
+    await S.rpc(r);
+    await readGuest();
+  });
+export const guestInstall = () => guestDo("downloading the Linux guest (about 85 MB)", "GuestInstall");
+export const guestOn = (on: boolean) => guestDo(on ? "turning the Linux guest on" : "turning the Linux guest off", { GuestSet: { on } });
+export const guestReset = () => guestDo("resetting the Linux guest's disks", { GuestReset: { thread: null } });
+export const guestRemove = () => guestDo("removing the Linux guest", "GuestRemove");
 
 export interface ForkOpts {
   upto: string | null;

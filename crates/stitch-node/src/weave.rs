@@ -133,6 +133,7 @@ pub(crate) fn definitions(peers: &[String], me: &str, model: &str) -> Vec<ToolDe
           "wake": {"type": "boolean", "description": "Its report wakes this thread (default true; reports that come while it is idle wake it once, together). false: the report is kept for the user, shown when they open this thread, and never wakes it."},
           "recall": {"type": "boolean", "description": "Let it search memory (`recall`): the user's earlier conversations and what remembered threads left (default true). false for work that must not lean on the past (a fresh, independent look) or that only runs given steps."},
           "remember": {"type": "boolean", "description": "Keep this thread's conversation in memory, for you and for later threads. Its report reaches the parent either way; this adds the path: approaches that failed, why a choice was made, gotchas found. True for investigation, debugging and design work whose lessons a later thread would otherwise rediscover; false (the default) for mechanical runs (builds, polling, scripted steps), quick lookups, and work handling secrets. A place whose settings say `memory = false` keeps it out all the same (the result says so)."},
+          "guest": {"type": "boolean", "description": "Give it this thread's Linux sandbox (the shell tools' `linux` host, on a computer), which the user turned on for this thread: a thread without it cannot give it (default false)."},
           "read_only": {"type": "boolean", "description": "Read-only (default false): commands and calls the rules do not allow are refused at once instead of waiting for the user's approval. Use it for looking and reporting (surveys, inventories, reviews), so the thread never blocks on the user. Its shells write only temporary directories; in that sandbox anything runs but what acts beyond it (pushing, uploads, agents, git but its reading subcommands), and unsandboxed only the built-in read-only commands run. A read-only thread's own spawns are read-only; only the user can switch a thread's mode."},
           "scopes": {"type": "array", "items": {"type": "string"}, "description": "Threads or efforts to brief it on with its goal: `effort:<id>` (a conversation and every thread spawned under it), `thread:<id>` or a thread's ID. It gets their digests, state and artefacts, and reads further with read_thread."}
         },
@@ -265,6 +266,8 @@ struct SpawnInput {
   read_only: bool,
   #[serde(default)]
   scopes: Vec<String>,
+  #[serde(default)]
+  guest: bool,
 }
 
 impl SpawnInput {
@@ -372,6 +375,16 @@ pub(crate) async fn tool(
           .iter()
           .map(|t| crate::scopes::parse_target(t))
           .collect::<Result<Vec<_>>>()?;
+        // The Linux sandbox is the user's switch: handed on only by a
+        // thread that has it (design §2.32).
+        let guest = i.guest;
+        if guest && !s.guest_on(&thread) {
+          return Err(Error::Config(
+            "refused: `guest` hands on this thread's Linux sandbox, and this thread has none \
+             (only the user turns it on for a thread)"
+              .into(),
+          ));
+        }
         let spec = Spawn {
           goal: i.goal,
           node: i.node,
@@ -442,7 +455,7 @@ pub(crate) async fn tool(
           busy,
           kept_out,
           unreached,
-        } = spawn_scoped(&s, Some(&thread), Some(&call), spec, &scopes).await?;
+        } = spawn_with(&s, Some(&thread), Some(&call), spec, &scopes, guest).await?;
         let busy = busy_said(&busy);
         let own = if same_place && here {
           own_place_said(&s, &thread, &id)
@@ -752,6 +765,20 @@ pub(crate) async fn spawn_scoped(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
 ) -> Result<Spawned> {
+  spawn_with(s, parent, call, spec, scopes, false).await
+}
+
+/// `spawn_scoped`, given the spawner's Linux sandbox (`guest`: written as
+/// the new thread's `guest = true`; checked by the caller). Apart from
+/// `Spawn`, which the protected self-improvement code builds.
+pub(crate) async fn spawn_with(
+  s: &Arc<Shared>,
+  parent: Option<&RecordId>,
+  call: Option<&str>,
+  spec: Spawn,
+  scopes: &[crate::api::ScopeTarget],
+  guest: bool,
+) -> Result<Spawned> {
   if spec.goal.trim().is_empty() {
     return Err(Error::Config("goal must say what to do".into()));
   }
@@ -930,6 +957,7 @@ pub(crate) async fn spawn_scoped(
       remember: spec.remember,
       recall: spec.recall,
       read_only,
+      guest,
       scheduled: None,
       // A fixer, or a thread a fixer spawns: the fixers' mode.
       fixer: fix.is_some() || parent.is_some_and(|p| crate::selfimprove::in_fixer_mode(s, p)),
@@ -1028,6 +1056,9 @@ pub(crate) async fn spawn_scoped(
     }
     if !scopes.is_empty() {
       draft = draft.field("scopes", crate::scopes::field(scopes))?;
+    }
+    if guest {
+      draft = draft.field("guest", true)?;
     }
     if let Some(t) = &fix {
       draft = t.write(draft)?;
@@ -2700,6 +2731,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     // The mode it was spawned with (the assignment's): the thread is not
     // written yet, so no switch of the user's applies to it.
     read_only: record.field_str("approval") == Some("read-only"),
+    guest: record.field_bool("guest") == Some(true),
     scheduled: None,
     fixer,
     app: None,

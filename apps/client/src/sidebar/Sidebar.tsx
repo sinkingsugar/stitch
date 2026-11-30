@@ -1,4 +1,5 @@
 import { signal } from "@preact/signals";
+import * as A from "../actions/state";
 import * as S from "../store";
 import * as H from "../home/state";
 import { dotOf, money, short, titleOf, useTick, now } from "../home/util";
@@ -234,6 +235,7 @@ export function Sidebar({ onNew, onNewRoom }: { onNew: () => void; onNewRoom?: (
         {anyUnread && <button class="markall" title="Mark every conversation read" onClick={() => { if (confirm("Mark every conversation as read?")) void S.markAllRead(); }}>✓ all read</button>}
         {mapShown.value && <button class="collapse" title="Hide the sidebar (the map takes the width)" aria-label="Hide the sidebar" onClick={toggleSide}>«</button>}
         {onNewRoom && <button class="newroom" title="New room: models and threads talking together (design §2.27)" onClick={onNewRoom}>＋ Room</button>}
+        <button class="nodeset" title="This node: its settings (the Linux guest)" aria-label="This node" onClick={() => (A.dialog.value = { k: "node" })}>⚙</button>
         <button class="primary" title="New thread" onClick={onNew}>＋</button>
       </div>
       <div class="side-head">

@@ -683,6 +683,16 @@ const COMMANDS: &[(&str, &str, bool)] = &[
   ),
   ("/tools", "this thread's tools: turn them on and off", false),
   (
+    "/sandbox",
+    "this thread's Linux sandbox (the `linux` host): on or off",
+    true,
+  ),
+  (
+    "/guest",
+    "the Linux guest on this node: status, on, off, install, reset, remove",
+    true,
+  ),
+  (
     "/skills",
     "this thread's skills: turn them on and off",
     false,
@@ -778,6 +788,19 @@ impl Pending {
 const IN_FLIGHT_ROWS: usize = 8;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// What `/guest` asks of the node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestCmd {
+  Status,
+  On,
+  Off,
+  Reset,
+  Remove,
+  /// The consent text, before `/guest install yes`.
+  Consent,
+  Install,
+}
 
 /// What the event loop must do after a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -881,6 +904,13 @@ pub enum Action {
     thread: String,
     on: bool,
   },
+  /// The open thread's Linux sandbox: shown, or switched.
+  Sandbox {
+    thread: String,
+    on: Option<bool>,
+  },
+  /// The node's Linux guest (`/guest …`).
+  Guest(GuestCmd),
   /// Answer a question from the attention list.
   Answer {
     question: String,
@@ -3066,6 +3096,39 @@ impl App {
             thread,
             node: (arg != "here").then(|| arg.to_owned()),
           };
+        }
+        "sandbox" => {
+          let Some(thread) = self.thread.clone() else {
+            self.status = "no thread yet".into();
+            return Action::None;
+          };
+          return match arg {
+            "on" | "off" => Action::Sandbox {
+              thread,
+              on: Some(arg == "on"),
+            },
+            "" => Action::Sandbox { thread, on: None },
+            _ => {
+              self.status = "/sandbox on|off".into();
+              Action::None
+            }
+          };
+        }
+        "guest" => {
+          let cmd = match arg {
+            "" | "status" => GuestCmd::Status,
+            "on" => GuestCmd::On,
+            "off" => GuestCmd::Off,
+            "reset" => GuestCmd::Reset,
+            "remove" => GuestCmd::Remove,
+            "install" => GuestCmd::Consent,
+            "install yes" => GuestCmd::Install,
+            _ => {
+              self.status = "/guest [status|on|off|install|reset|remove]".into();
+              return Action::None;
+            }
+          };
+          return Action::Guest(cmd);
         }
         "read-only" => {
           let Some(thread) = self.thread.clone() else {
@@ -5548,6 +5611,41 @@ mod tests {
     typed(&mut app, "/nope");
     app.on_key(key(KeyCode::Enter));
     assert_eq!(app.status, "no command /nope: /help lists them");
+  }
+
+  #[test]
+  fn the_sandbox_and_the_guest_are_commands() {
+    let mut app = App::new("mbp", "anthropic/claude-opus-5-5");
+    typed(&mut app, "/sandbox on");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    assert_eq!(app.status, "no thread yet");
+    app.thread = Some("t1".into());
+    for (typed_in, on) in [
+      ("/sandbox on", Some(true)),
+      ("/sandbox off", Some(false)),
+      ("/sandbox", None),
+    ] {
+      typed(&mut app, typed_in);
+      assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        Action::Sandbox {
+          thread: "t1".into(),
+          on
+        }
+      );
+    }
+    for (typed_in, cmd) in [
+      ("/guest", GuestCmd::Status),
+      ("/guest off", GuestCmd::Off),
+      ("/guest on", GuestCmd::On),
+      ("/guest install", GuestCmd::Consent),
+      ("/guest install yes", GuestCmd::Install),
+      ("/guest reset", GuestCmd::Reset),
+      ("/guest remove", GuestCmd::Remove),
+    ] {
+      typed(&mut app, typed_in);
+      assert_eq!(app.on_key(key(KeyCode::Enter)), Action::Guest(cmd));
+    }
   }
 
   #[test]

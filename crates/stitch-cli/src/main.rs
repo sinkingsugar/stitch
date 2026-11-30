@@ -1173,6 +1173,15 @@ enum ScheduleCommand {
 
 #[derive(Subcommand)]
 enum ThreadCommand {
+  /// A thread's Linux sandbox (the shell tools' host `linux`, an Alpine
+  /// VM in headless Chrome with only its folder): shown, or turned `on` or
+  /// `off`. Off by default; the user's switch, never an agent's.
+  Guest {
+    /// A thread ID, or `last`.
+    id: String,
+    /// `on` or `off`.
+    state: Option<String>,
+  },
   /// A thread's tools: listed, or changed first (`+github -web
   /// +github__get_*`; groups: shell, web, viewer, weave, memory).
   Tools {
@@ -1273,6 +1282,11 @@ enum GuestCommand {
   },
   /// Remove its plugin: running guests stop, their sessions ended.
   Remove,
+  /// Turn it on for this node (`[guest] enabled`; on when installed).
+  On,
+  /// Turn it off without removing it: no `linux` host, no guest started,
+  /// running ones stopped.
+  Off,
   /// Wipe the guests' disks (packages and files outside /work): every
   /// one, or a thread's on a desktop; each is made again, empty, at its
   /// next boot, and a running one stops.
@@ -4302,13 +4316,46 @@ fn run(cli: Cli) -> Result<()> {
       })?;
     }
     Command::Thread {
+      action: Some(ThreadCommand::Guest { id, state }),
+      ..
+    } => {
+      let on = match state.as_deref() {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => return Err(format!("`{other}`: on or off").into()),
+      };
+      let id = match id.as_str() {
+        "last" => last_thread(&cli)?.to_string(),
+        _ => id.clone(),
+      };
+      let reply = runtime()?.block_on(async {
+        client(&cli)
+          .await?
+          .request(&Request::Guest {
+            thread: id.clone(),
+            on,
+          })
+          .await
+          .map_err(Box::<dyn Error>::from)
+      })?;
+      match reply {
+        Reply::Lines(lines) => println!("thread {id}: Linux sandbox {}", lines.join(" ")),
+        Reply::Error(e) => return Err(e.into()),
+        other => return Err(format!("unexpected reply: {other:?}").into()),
+      }
+    }
+    Command::Thread {
       action: Some(action),
       ..
     } => {
       let (id, changes, skills) = match action {
         ThreadCommand::Tools { id, changes } => (id, changes, false),
         ThreadCommand::Skills { id, changes } => (id, changes, true),
-        ThreadCommand::Rm { .. } | ThreadCommand::Share { .. } | ThreadCommand::Import { .. } => {
+        ThreadCommand::Rm { .. }
+        | ThreadCommand::Share { .. }
+        | ThreadCommand::Import { .. }
+        | ThreadCommand::Guest { .. } => {
           unreachable!("matched above")
         }
       };
@@ -5212,6 +5259,29 @@ fn run(cli: Cli) -> Result<()> {
               "{} Linux guest disk(s) made again, empty, at their next boot",
               names.len()
             );
+          }
+          Err(e) => return Err(Box::<dyn Error>::from(e)),
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Guest(c @ (GuestCommand::On | GuestCommand::Off)) => {
+      let on = matches!(c, GuestCommand::On);
+      let data = data_dir(&cli)?;
+      runtime()?.block_on(async {
+        match Client::connect(&data).await {
+          Ok(mut c) => {
+            if let Reply::Lines(lines) = c.request(&Request::GuestSet { on }).await? {
+              for l in lines {
+                println!("{l}");
+              }
+            }
+          }
+          Err(stitch_node::Error::NotRunning) => {
+            let mut config = Config::load(&data)?;
+            config.guest.get_or_insert_with(Default::default).enabled = (!on).then_some(false);
+            config.save(&data)?;
+            println!("the Linux guest is {}", if on { "on" } else { "off" });
           }
           Err(e) => return Err(Box::<dyn Error>::from(e)),
         }

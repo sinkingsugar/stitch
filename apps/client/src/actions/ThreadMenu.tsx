@@ -29,6 +29,8 @@ export function HeaderLinks({ t }: { t: ThreadItem }) {
 /** The controls of the header (pin, mode, the menu button): one line. */
 export function HeaderExtras({ t }: { t: ThreadItem }) {
   const open = A.menuOpen.value;
+  useEffect(() => { void A.readSandbox(t.id); }, [t.id]);
+  const sandbox = A.sandbox.value[t.id];
   const item = (label: string, f: () => void, cls = "") => (
     <button class={"mi " + cls} onClick={() => { A.menuOpen.value = false; f(); }}>{label}</button>
   );
@@ -36,6 +38,7 @@ export function HeaderExtras({ t }: { t: ThreadItem }) {
     <>
       {t.pinned && <span title="Pinned">📌</span>}
       {t.read_only && <span class="chip" title="Read-only: it may not change files">read-only</span>}
+      {sandbox && <span class="chip" title="Linux sandbox: its shell tools offer the host `linux`, a Linux VM with only its folder">linux</span>}
       {!t.room && <button class="pullin" title="Pull in model…: a second opinion, in a room with this chat" aria-label="Pull in model" onClick={() => pullIn(t)}>⇄＋</button>}
       <div class="menu">
         <button title="Thread actions" onClick={() => (A.menuOpen.value = !open)}>⋯</button>
@@ -60,6 +63,7 @@ export function HeaderExtras({ t }: { t: ThreadItem }) {
               })()}
               <hr />
               {item(t.read_only ? "Make writable" : "Make read-only", () => void A.readOnly(t.id, !t.read_only))}
+              {sandbox !== undefined && item(sandbox ? "Linux sandbox: turn off" : "Linux sandbox: turn on", () => void A.setSandbox(t.id, !sandbox))}
               {item("Tools & skills…", () => (A.dialog.value = { k: "tools" }))}
               <hr />
               {item("Copy transcript as Markdown", () => void A.copy(A.markdown(t.title, S.entries.value)))}
@@ -212,7 +216,49 @@ export function ActionDialogs() {
       {d && t && d.k === "delete" && <Delete t={t} />}
       {d && t && d.k === "rewind" && <Rewind t={t} d={d} />}
       {d && t && d.k === "tools" && <Tools t={t} />}
+      {d && d.k === "node" && <NodeSettings />}
       {b && <div class="toast">{b}…</div>}
     </>
+  );
+}
+
+const mb = (n: number) => `${Math.round(n / (1 << 20))} MB`;
+
+/** This node's settings (design §2.32): the Linux guest, installed with the
+ * consent text first, on or off, its disks reset, removed. */
+function NodeSettings() {
+  const g = A.guest.value;
+  const [consent, setConsent] = useState(false);
+  useEffect(() => { void A.readGuest(); }, []);
+  return (
+    <Modal title="This node" onClose={close}>
+      <h4>Linux guest</h4>
+      {!g ? <div class="meta">Reading…</div> : (
+        <>
+          <pre class="meta guest-status">{g.status.join("\n")}</pre>
+          {!g.supported && <div class="meta">This node has no host for it (no Chrome here, or no web view lent).</div>}
+          {g.supported && !g.installed && !consent && <div class="btns"><button class="primary" onClick={() => setConsent(true)}>Install…</button></div>}
+          {g.supported && !g.installed && consent && (
+            <div class="consent">
+              <p><b>{g.name} {g.version}</b></p>
+              <p>{g.summary}</p>
+              <p>Made of:</p>
+              <ul>{g.sources.map((s) => <li key={s.name}><b>{s.name}</b>: {s.about}<br /><a href={s.url} target="_blank" rel="noreferrer">{s.url}</a><br />License: {s.license}</li>)}</ul>
+              <p>It downloads {mb(g.download_bytes)} ({mb(g.installed_bytes)} on disk), each file checked against its pinned SHA-256.</p>
+              <div class="btns end"><button onClick={() => setConsent(false)}>Cancel</button><button class="primary" onClick={() => void A.guestInstall()}>Confirm and install</button></div>
+            </div>
+          )}
+          {g.installed && (
+            <div class="btns">
+              <button onClick={() => void A.guestOn(!g.enabled)}>{g.enabled ? "Turn off" : "Turn on"}</button>
+              <button onClick={() => { if (confirm("Wipe the Linux guests' disks (their packages and files outside /work)?")) void A.guestReset(); }}>Reset disks</button>
+              <button class="danger" onClick={() => { if (confirm("Remove the Linux guest from this node? Running guests stop.")) void A.guestRemove(); }}>Remove</button>
+            </div>
+          )}
+          <div class="meta">A thread gets it once you turn its Linux sandbox on (its ⋯ menu).</div>
+        </>
+      )}
+      <div class="btns end"><button onClick={close}>Close</button></div>
+    </Modal>
   );
 }

@@ -1597,6 +1597,10 @@ pub struct ShellTools {
   /// host `linux`, and where no programs run here, the sessions without
   /// `host` too.
   pub(crate) guest: Option<Arc<crate::guest::Guest>>,
+  /// The thread's Linux sandbox switch, read at each call (on a desktop:
+  /// the user turns it on per thread, `meta::guest_on`); none: always on
+  /// (the phone's, its only shell).
+  pub(crate) guest_switch: Option<GuestSwitch>,
   /// What the guest mounts at /work: the thread's place, or its own
   /// folder (made when first mounted: `true`). None: where no programs
   /// run, the directory this loop's sessions start in.
@@ -1640,6 +1644,10 @@ impl Drop for ShellTools {
 /// offered, an SSH host of the same name is left out of the tools (the
 /// guest's name wins), and none can be added by that name.
 pub(crate) const LINUX: &str = "linux";
+
+/// Whether the thread has the Linux sandbox now.
+#[derive(Clone)]
+pub struct GuestSwitch(pub Arc<dyn Fn() -> bool + Send + Sync>);
 
 /// What a place's shells get over the node's environment, as it is now.
 #[derive(Clone)]
@@ -1823,7 +1831,11 @@ impl ShellTools {
   /// The guest, when it is offered (its plugin installed, its host
   /// ready).
   fn guest(&self) -> Option<&Arc<crate::guest::Guest>> {
-    self.guest.as_ref().filter(|g| g.available())
+    self
+      .guest
+      .as_ref()
+      .filter(|g| g.available())
+      .filter(|_| self.guest_switch.as_ref().is_none_or(|f| (f.0)()))
   }
 
   /// Why a command without `host` has nowhere to run: where the app lent
@@ -3727,6 +3739,7 @@ mod tests {
       notes: Default::default(),
       hazard: Some(g),
       guest: None,
+      guest_switch: None,
       guest_work: None,
       fresh_opened: Default::default(),
     };

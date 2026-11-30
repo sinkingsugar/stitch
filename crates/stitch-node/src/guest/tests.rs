@@ -67,6 +67,7 @@ fn tools_on(guest: Arc<Guest>, work: &Path, shells: Arc<Shells>) -> ShellTools {
     notes: Default::default(),
     hazard: None,
     guest: Some(guest),
+    guest_switch: None,
     guest_work: Some((work.to_owned(), false)),
     fresh_opened: Default::default(),
   }

@@ -165,8 +165,67 @@ pub(crate) fn for_node(data: &Path, config: &crate::config::Config) -> Option<Ar
   }
   let (host, options) = lent().or_else(|| desktop_host(data, config))?;
   let g = Guest::new(data, host, options);
+  let on = config.guest.as_ref().and_then(|g| g.enabled) != Some(false);
+  g.enabled.store(on, Ordering::SeqCst);
   all.push(g.clone());
   Some(g)
+}
+
+/// The node's guests (one per data directory; tests make their own).
+fn roots(data: &Path) -> Vec<Arc<Guest>> {
+  GUESTS
+    .lock()
+    .expect("guests lock")
+    .iter()
+    .filter(|g| g.data == data)
+    .cloned()
+    .collect()
+}
+
+/// Turns the guest on or off on this node (`[guest] enabled`, written by
+/// the caller): off, no guest is offered or started, and running ones
+/// stop, their sessions told why.
+pub async fn set_enabled(data: &Path, on: bool) {
+  for root in roots(data) {
+    root.enable(on).await;
+  }
+}
+
+/// A thread's Linux sandbox was turned off (`Shared::set_guest`): its
+/// guest stops, its sessions told why.
+pub(crate) async fn thread_off(data: &Path, thread: &str) {
+  for root in roots(data) {
+    let g = root
+      .threads
+      .lock()
+      .expect("threads lock")
+      .get(thread)
+      .cloned();
+    if let Some(g) = g {
+      g.shutdown("the user turned this thread's Linux sandbox off")
+        .await;
+    }
+  }
+}
+
+/// What a client shows of the guest (`Request::GuestInfo`): one JSON
+/// object, its status lines and the consent dialog's text with them.
+pub fn info(data: &Path, guest: Option<&Arc<Guest>>) -> Value {
+  let m = manifest();
+  json!({
+    "supported": guest.is_some(),
+    "installed": installed(data),
+    "enabled": guest.is_some_and(|g| g.enabled.load(Ordering::SeqCst)),
+    "available": guest.is_some_and(|g| g.available()),
+    "running": guest.map_or(0, |g| if g.per_thread() { g.live().len() } else { usize::from(g.vm_now().is_some()) }),
+    "status": status(data, guest),
+    "name": m.name,
+    "version": m.version,
+    "summary": m.summary,
+    "download_bytes": m.download_size(),
+    "installed_bytes": plugin::installed_size(),
+    "sources": m.sources.iter().map(|s| json!({"name": s.name, "about": s.about, "url": s.url, "license": s.license})).collect::<Vec<_>>(),
+  })
 }
 
 /// A desktop's host: headless Chrome, a guest per thread, with a
@@ -230,6 +289,16 @@ pub fn status(data: &Path, guest: Option<&Arc<Guest>>) -> Vec<String> {
   if let Err(e) = &ready {
     out.push(format!("  not ready: {e}"));
   }
+  out.push(format!(
+    "enabled: {}",
+    if g.enabled() && g.per_thread() {
+      "yes (`stitch guest off` turns it off); a thread has it once the user turns its Linux sandbox on (`stitch thread guest <id> on`)"
+    } else if g.enabled() {
+      "yes (`stitch guest off` turns it off)"
+    } else {
+      "no (`stitch guest on` turns it on)"
+    }
+  ));
   out.push(format!(
     "available: {}",
     if g.available() {
@@ -408,6 +477,8 @@ pub struct Guest {
   /// Its data disk's name (`disk`): none for a desktop's node guest,
   /// which never boots itself.
   disk: Option<String>,
+  /// The node has it on (`[guest] enabled`; the node's guest's counts).
+  enabled: AtomicBool,
 }
 
 impl Guest {
@@ -427,6 +498,7 @@ impl Guest {
       root: std::sync::Weak::new(),
       slots: tokio::sync::Mutex::new(()),
       disk: (!options_per_thread).then(|| "node".to_owned()),
+      enabled: AtomicBool::new(true),
     })
   }
 
@@ -446,6 +518,7 @@ impl Guest {
       root: Arc::downgrade(self),
       slots: tokio::sync::Mutex::new(()),
       disk: Some(disk),
+      enabled: AtomicBool::new(true),
     })
   }
 
@@ -622,7 +695,28 @@ impl Guest {
   /// Whether the guest can run here (its plugin installed, its host
   /// ready: on a desktop, a Chrome with JSPI).
   pub fn available(&self) -> bool {
-    self.assets().is_some() && self.host.ready().is_ok()
+    self.enabled() && self.assets().is_some() && self.host.ready().is_ok()
+  }
+
+  /// Whether the node has it on (`[guest] enabled`): the node's guest's
+  /// switch, which its threads' and fresh guests follow.
+  pub fn enabled(&self) -> bool {
+    match self.root.upgrade() {
+      Some(r) => r.enabled.load(Ordering::SeqCst),
+      None => self.enabled.load(Ordering::SeqCst),
+    }
+  }
+
+  /// Turns it on or off here; off, every guest of it stops.
+  pub async fn enable(self: &Arc<Self>, on: bool) {
+    self.enabled.store(on, Ordering::SeqCst);
+    if !on {
+      let why = "the Linux guest was turned off on this node (`stitch guest on` turns it on again)";
+      for g in self.children() {
+        g.shutdown(why).await;
+      }
+      self.shutdown(why).await;
+    }
   }
 
   /// Why it cannot run here, when it cannot.

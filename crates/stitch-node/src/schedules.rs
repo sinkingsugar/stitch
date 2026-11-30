@@ -1025,6 +1025,7 @@ pub(crate) async fn wake(
     remember: !untrusted,
     recall: true,
     read_only: sch.read_only,
+    guest: false,
     fixer: false,
     scheduled: Some(crate::detached::Scheduled {
       schedule: sch.id.clone(),

@@ -430,6 +430,9 @@ pub struct RepoPlace {
 /// installed (`stitch guest install`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestSettings {
+  /// `false` turns it off without removing it: no host `linux`, no guest
+  /// started (`stitch guest off`). On when installed.
+  pub enabled: Option<bool>,
   /// Guests running at once on a desktop (each thread's, and `fresh`
   /// sessions'): past it the least recently used idle one stops. Default 6.
   pub max_guests: Option<usize>,

@@ -858,6 +858,9 @@ pub(crate) struct Spec {
   pub recall: bool,
   /// Read-only: what the rules do not allow is refused, never asked.
   pub read_only: bool,
+  /// The Linux sandbox, handed on by the thread that spawned it (design
+  /// §2.32): written as the thread's `guest = true`.
+  pub guest: bool,
   /// A fixer of Stitch: in the fixers' approval mode, whatever the node's
   /// (`selfimprove::is_fixer`).
   pub fixer: bool,
@@ -1990,6 +1993,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
         no_tools: spec.no_tools,
         keep: spec.keep,
         read_only: spec.read_only,
+        guest: spec.guest,
         fixer: spec.fixer,
         scheduled_by: spec.scheduled.as_ref().map(|sc| sc.schedule.clone()),
         reports_to: spec.scheduled.as_ref().and_then(|sc| sc.reports_to.clone()),

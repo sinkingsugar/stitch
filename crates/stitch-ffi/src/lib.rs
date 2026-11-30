@@ -2155,6 +2155,35 @@ impl Stitch {
     }
   }
 
+  /// Whether a thread has the Linux sandbox (design §2.32: the shell
+  /// tools' `linux` host where programs run; the user's switch, off by
+  /// default; on the phone the guest is the local shell whatever it says).
+  pub async fn thread_guest(self: Arc<Self>, thread: String) -> Result<bool> {
+    let id: RecordId = thread.parse().map_err(StitchError::of)?;
+    self
+      .blocking(move |s| {
+        let index = s.index.lock().expect("index lock");
+        stitch_node::meta::guest_on(&index, &id)
+      })
+      .await
+  }
+
+  /// Turns a thread's Linux sandbox on or off, on every node: the user's
+  /// call (agents cannot). Returns whether it is on now.
+  pub async fn set_thread_guest(&self, thread: String, on: bool) -> Result<bool> {
+    match self
+      .request(Request::Guest {
+        thread,
+        on: Some(on),
+      })
+      .await?
+    {
+      Reply::Lines(lines) => Ok(lines.first().is_some_and(|l| l == "on")),
+      Reply::Error(e) => Err(StitchError::of(e)),
+      other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    }
+  }
+
   /// Your own instructions for a place (`place_key`: a thread's
   /// `place_key`; `None`: every thread's), synced to every node and told
   /// to its threads before the place's files: (the place as named, the
