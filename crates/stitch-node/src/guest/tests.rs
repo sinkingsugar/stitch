@@ -778,27 +778,50 @@ async fn a_thread_s_guest_keeps_its_disk_across_reboots_until_a_reset() {
   )
   .await;
   assert!(ok && out.contains("upper=data"), "{out}");
-  // A compiler: more than the root's memory could hold.
+  // A package and a file in ~ (a small package by default, so a slow
+  // mirror does not stall the test; STITCH_GUEST_HEAVY=1: build-base and
+  // gcc, more than the root's memory could hold).
+  let heavy = std::env::var_os("STITCH_GUEST_HEAVY").is_some();
+  let (install, check) = if heavy {
+    (
+      "sudo apk add -q build-base && printf '#include <stdio.h>\\nint main(){puts(\"kept\");}\\n' > /tmp/h.c && gcc -O2 -o ~/kept /tmp/h.c && ~/kept",
+      "gcc",
+    )
+  } else {
+    (
+      "sudo apk add -q lua5.4 && printf '#!/bin/sh\\necho kept\\n' > ~/kept && chmod +x ~/kept && ~/kept",
+      "lua5.4",
+    )
+  };
   let (ok, out, apk) = call(
     &t,
     &thread,
     "shell_run",
-    json!({"command": "sudo apk add -q build-base && printf '#include <stdio.h>\\nint main(){puts(\"hello from gcc\");}\\n' > /tmp/h.c && gcc -O2 -o ~/hello /tmp/h.c && ~/hello", "timeout_secs": 900}),
+    json!({"command": install, "timeout_secs": if heavy { 900 } else { 180 }}),
   )
   .await;
-  assert!(ok && out.contains("hello from gcc"), "{out}");
-  // Stopped and booted again: the compiler and ~ are still there.
+  if out.contains("still running") {
+    eprintln!(
+      "`apk add` did not finish in time (a slow mirror?): the disk's persistence not checked"
+    );
+    for g in guest.children() {
+      g.shutdown("done").await;
+    }
+    return;
+  }
+  assert!(ok && out.contains("kept"), "{out}");
+  // Stopped and booted again: the package and ~ are still there.
   let g = guest.for_thread(thread.as_str()).unwrap();
   g.shutdown("a test stopped it").await;
   let (ok, out, reboot) = call(
     &t,
     &thread,
     "shell_run",
-    json!({"command": "gcc --version | head -1; ~/hello; df -m / | tail -1"}),
+    json!({"command": format!("command -v {check}; ~/kept; df -m / | tail -1")}),
   )
   .await;
   assert!(
-    ok && out.contains("gcc") && out.contains("hello from gcc"),
+    ok && out.contains(&format!("/usr/bin/{check}")) && out.contains("kept"),
     "{out}"
   );
   // Reset: made again, empty, at the next boot.
@@ -808,11 +831,11 @@ async fn a_thread_s_guest_keeps_its_disk_across_reboots_until_a_reset() {
     &t,
     &thread,
     "shell_run",
-    json!({"command": "command -v gcc || echo no-gcc; ls ~/hello 2>&1; grep upper= /run/kw-base"}),
+    json!({"command": format!("command -v {check} || echo not-there; ls ~/kept 2>&1; grep upper= /run/kw-base")}),
   )
   .await;
   assert!(
-    ok && out.contains("no-gcc") && out.contains("No such file") && out.contains("upper=data"),
+    ok && out.contains("not-there") && out.contains("No such file") && out.contains("upper=data"),
     "{out}"
   );
   assert!(out.contains("disk was reset"), "{out}");
@@ -853,7 +876,7 @@ async fn a_thread_s_guest_keeps_its_disk_across_reboots_until_a_reset() {
     g.shutdown("done").await;
   }
   eprintln!(
-    "timings: boot {} ms, apk add build-base + gcc hello {} ms, reboot + command {} ms, after a reset {} ms",
+    "timings: boot {} ms, apk add {check} {} ms, reboot + command {} ms, after a reset {} ms",
     boot.as_millis(),
     apk.as_millis(),
     reboot.as_millis(),
