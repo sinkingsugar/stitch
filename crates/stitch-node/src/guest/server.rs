@@ -289,7 +289,22 @@ async fn file(path: &Path, range_header: Option<&str>) -> hyper::Response<Body> 
   .expect("a response")
 }
 
-async fn handle(ctx: &Ctx, mut req: hyper::Request<Incoming>) -> hyper::Response<Body> {
+/// A request's answer; a HEAD's with its headers and no body (no file
+/// read for it).
+async fn handle(ctx: &Ctx, req: hyper::Request<Incoming>) -> hyper::Response<Body> {
+  let head = req.method() == hyper::Method::HEAD;
+  let r = answer(ctx, req).await;
+  if !head {
+    return r;
+  }
+  let (parts, _) = r.into_parts();
+  hyper::Response::from_parts(
+    parts,
+    Full::new(Bytes::new()).map_err(|n| match n {}).boxed(),
+  )
+}
+
+async fn answer(ctx: &Ctx, mut req: hyper::Request<Incoming>) -> hyper::Response<Body> {
   let header = |r: &hyper::Request<Incoming>, n: &str| {
     r.headers()
       .get(n)
@@ -453,11 +468,29 @@ mod tests {
     assert!(head.starts_with("HTTP/1.1 404"), "{head}");
     let (head, _) = get(p, &format!("/{t}/sdk/%2e%2e/secret"), "").await;
     assert!(head.starts_with("HTTP/1.1 404"), "{head}");
-    // Another Host (a rebinding page): refused.
+    // HEAD: the length, no body.
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", p))
       .await
       .unwrap();
     use tokio::io::AsyncWriteExt;
+    s.write_all(
+      format!("HEAD /{t}/image.erofs HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nConnection: close\r\n\r\n")
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let out = String::from_utf8_lossy(&out).into_owned();
+    assert!(
+      out.starts_with("HTTP/1.1 200") && out.to_lowercase().contains("content-length: 10000"),
+      "{out}"
+    );
+    assert!(out.ends_with("\r\n\r\n"), "no body: {out}");
+    // Another Host (a rebinding page): refused.
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", p))
+      .await
+      .unwrap();
     s.write_all(
       format!("GET /{t}/ HTTP/1.1\r\nHost: evil.example:{p}\r\nConnection: close\r\n\r\n")
         .as_bytes(),

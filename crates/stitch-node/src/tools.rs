@@ -2797,6 +2797,13 @@ impl ShellTools {
         .guest
         .as_ref()
         .and_then(|g| g.unavailable())
+        .or_else(|| {
+          self.guest_switch.as_ref().filter(|f| !(f.0)()).map(|_| {
+            "this thread's Linux sandbox is off: only the user turns it on (the thread's menu, \
+               `/sandbox on` in the TUI, or `stitch thread guest <id> on`)"
+              .to_owned()
+          })
+        })
         .unwrap_or_else(|| "the Linux guest is not available here".into());
       return ToolOutcome::err(format!("no Linux guest here: {why}"));
     }

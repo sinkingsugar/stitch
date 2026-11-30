@@ -208,6 +208,7 @@ pub const DEFAULT_ALLOW: &[&str] = &[
   "stitch node status",
   "stitch node builds",
   "stitch memory status",
+  "stitch guest status",
   "stitch send",
   "stitch notify",
   "stitch issue list",
@@ -1395,6 +1396,9 @@ fn fixer_guarded_command(words: &[String], named: bool) -> bool {
       // lifting a thread's taint is the user's alone.
       "event" => matches!(sub(1), "subscribe" | "unsubscribe" | "untaint"),
       "model" => !matches!(sub(1), "ls" | ""),
+      // The Linux guest (design §2.32): installing, switching, resetting
+      // and removing it are the user's; its status reads.
+      "guest" => !matches!(sub(1), "status" | ""),
       "toolset" | "yolo" | "mode" | "key" | "secret" | "var" | "approve" | "ssh" | "peer"
       | "join" | "invite" => true,
       _ => false,
@@ -1901,8 +1905,15 @@ fn writes(words: &[String]) -> bool {
       // and so are deleting threads (`rm`) and importing another user's
       // (`import`, design §2.31). `share` writes a file where the shell
       // may write, as the sandbox has it.
+      // A thread's Linux sandbox switched (`stitch thread guest <id>
+      // on|off`) is the user's too; looking at it reads.
       "thread" => {
-        words.get(2).is_some_and(|w| w == "rm" || w == "import")
+        (words.get(2).is_some_and(|w| w == "guest")
+          && words
+            .iter()
+            .skip(3)
+            .any(|w| matches!(w.as_str(), "on" | "off")))
+          || words.get(2).is_some_and(|w| w == "rm" || w == "import")
           || words.get(2).is_some_and(|w| w != "share")
             && words.iter().skip(2).any(|w| {
               w.starts_with('+')
@@ -2586,6 +2597,8 @@ fn beyond(words: &[String], rules: &Rules) -> bool {
         // Looking at the node and its builds' health reads; the rest
         // (its service, stopping, restarting) is the user's.
         "node" => !matches!(what, "status" | "builds" | ""),
+        // The Linux guest: only its status reads (design §2.32).
+        "guest" => !matches!(what, "status" | ""),
         // Hosts, their keys and authorizing are the user's; looking is not.
         "ssh" => match what {
           "key" | "authorizations" | "" => false,
@@ -4206,5 +4219,27 @@ mod tests {
       assert!(!r.allows_sandboxed(line), "{line}");
     }
     assert!(r.allows("stitch thread t1"));
+  }
+
+  /// The Linux guest and a thread's sandbox are the user's to switch
+  /// (design §2.32): an agent's shell cannot turn its own on.
+  #[test]
+  fn switching_the_linux_guest_is_the_users() {
+    let r = sandboxed();
+    for line in [
+      "stitch guest on",
+      "stitch guest off",
+      "stitch guest install --yes",
+      "stitch guest reset",
+      "stitch guest remove",
+      "stitch thread guest t1 on",
+      "stitch thread guest last off",
+    ] {
+      assert!(!r.allows(line), "{line}");
+      assert!(!r.allows_sandboxed(line), "{line}");
+    }
+    assert!(r.allows("stitch guest status"));
+    assert!(r.allows_sandboxed("stitch guest status"));
+    assert!(r.allows("stitch thread guest t1"));
   }
 }

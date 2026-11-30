@@ -96,6 +96,12 @@ fn kind(mode: u32) -> &'static str {
   }
 }
 
+/// A regular file: what is opened, truncated or linked (never a FIFO, a
+/// device or a socket of the folder's).
+fn regular(mode: u32) -> bool {
+  rustix::fs::FileType::from_raw_mode(mode as _) == rustix::fs::FileType::RegularFile
+}
+
 fn attr(st: &rustix::fs::Stat) -> Value {
   let ms = |s: i64, ns: i64| s as f64 * 1000.0 + ns as f64 / 1e6;
   json!({
@@ -123,6 +129,55 @@ fn timestamp(ms: f64) -> rustix::fs::Timespec {
   rustix::fs::Timespec {
     tv_sec: secs as _,
     tv_nsec: ((ms - secs * 1000.0) * 1e6) as _,
+  }
+}
+
+/// `name` in `dir`, opened to act on it by descriptor: never through a
+/// link, never blocking (a FIFO), never as a controlling terminal. For
+/// writing when it can be (a size), else for reading; on Linux, a path
+/// descriptor when neither is allowed (a file of mode 000).
+fn pin(dir: &OwnedFd, name: &str) -> Result<OwnedFd, FsErr> {
+  let base = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+  let mut last = Errno::ACCESS;
+  for how in [OFlags::RDWR, OFlags::RDONLY] {
+    match rustix::fs::openat(dir, name, base | how, Mode::empty()) {
+      Ok(f) => return Ok(f),
+      // A directory opens for reading only.
+      Err(e)
+        if e == Errno::ACCESS
+          || e == Errno::ISDIR
+          || e == Errno::PERM
+          || e == Errno::TXTBSY
+          || e == Errno::ROFS =>
+      {
+        last = e
+      }
+      Err(e) if e == Errno::LOOP => return Err("ELOOP"),
+      Err(e) => return Err(errno(e)),
+    }
+  }
+  #[cfg(any(target_os = "linux", target_os = "android"))]
+  if let Ok(f) = rustix::fs::openat(
+    dir,
+    name,
+    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+    Mode::empty(),
+  ) {
+    return Ok(f);
+  }
+  Err(errno(last))
+}
+
+/// `fchmod` of a pinned entry; a path descriptor (Linux) through its
+/// `/proc/self/fd` name, which names that very inode.
+fn fchmod_pinned(fd: &OwnedFd, mode: Mode) -> Result<(), FsErr> {
+  match rustix::fs::fchmod(fd, mode) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Err(Errno::BADF) => {
+      use std::os::fd::AsRawFd;
+      rustix::fs::chmod(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode).map_err(errno)
+    }
+    r => r.map_err(errno),
   }
 }
 
@@ -260,7 +315,9 @@ impl WorkFs {
         if write || flag("truncate") {
           self.writable()?;
         }
-        let mut flags = OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        // Non-blocking: a FIFO (or a device) in the folder never holds a
+        // thread; anything but a file is refused once open.
+        let mut flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
         flags |= match (read, write) {
           (_, false) => OFlags::RDONLY,
           (false, true) => OFlags::WRONLY,
@@ -274,8 +331,10 @@ impl WorkFs {
         }
         let f = rustix::fs::openat(&fd, name, flags, Mode::empty()).map_err(errno)?;
         let st = rustix::fs::fstat(&f).map_err(errno)?;
-        if kind(st.st_mode as u32) != "file" {
-          return Err("EISDIR");
+        match kind(st.st_mode as u32) {
+          "dir" => return Err("EISDIR"),
+          _ if !regular(st.st_mode as u32) => return Err("EPERM"),
+          _ => {}
         }
         Ok(json!({"fh": self.keep(std::fs::File::from(f)), "attr": attr(&st)}))
       }
@@ -286,7 +345,13 @@ impl WorkFs {
         let f = rustix::fs::openat(
           &fd,
           name,
-          OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+          OFlags::CREATE
+            | OFlags::EXCL
+            | OFlags::RDWR
+            | OFlags::NOFOLLOW
+            | OFlags::CLOEXEC
+            | OFlags::NONBLOCK
+            | OFlags::NOCTTY,
           mode,
         )
         .map_err(errno)?;
@@ -334,7 +399,7 @@ impl WorkFs {
         let (t_fd, t) = self.entry(arg(v, "target")?)?;
         let (p_fd, p) = self.entry(arg(v, "path")?)?;
         let st = rustix::fs::statat(&t_fd, t, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
-        if kind(st.st_mode as u32) != "file" {
+        if !regular(st.st_mode as u32) {
           return Err("EPERM");
         }
         rustix::fs::linkat(&t_fd, t, &p_fd, p, AtFlags::empty()).map_err(errno)?;
@@ -349,33 +414,40 @@ impl WorkFs {
           None => rustix::fs::fstat(&fd),
         }
         .map_err(errno)?;
-        let link = kind(st.st_mode as u32) == "symlink";
-        let target = name.unwrap_or(".");
+        // A link's own times only (its mode means nothing): never through
+        // it.
+        if kind(st.st_mode as u32) == "symlink" {
+          if num(&a, "size").is_some() {
+            return Err("EINVAL");
+          }
+          return self
+            .times(&fd, name.unwrap_or("."), &a)
+            .map(|()| Value::Null);
+        }
+        // The entry pinned first (opened without following a link, not
+        // blocking), and acted on by its descriptor: a link swapped in
+        // after the look above is never followed out of the folder.
+        let pinned = match name {
+          Some(n) => pin(&fd, n)?,
+          None => fd,
+        };
+        let st = rustix::fs::fstat(&pinned).map_err(errno)?;
+        let k = kind(st.st_mode as u32);
+        if k != "dir" && !regular(st.st_mode as u32) {
+          return Err("EPERM");
+        }
         if let Some(size) = num(&a, "size") {
-          if kind(st.st_mode as u32) != "file" {
+          if k != "file" {
             return Err("EISDIR");
           }
-          let f = rustix::fs::openat(
-            &fd,
-            target,
-            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-          )
-          .map_err(errno)?;
-          rustix::fs::ftruncate(&f, size).map_err(errno)?;
+          rustix::fs::ftruncate(&pinned, size).map_err(errno)?;
         }
-        if let Some(mode) = num(&a, "mode")
-          && !link
-        {
-          rustix::fs::chmodat(
-            &fd,
-            target,
-            Mode::from_bits_truncate((mode & 0o7777) as _),
-            AtFlags::empty(),
-          )
-          .map_err(errno)?;
+        if let Some(mode) = num(&a, "mode") {
+          fchmod_pinned(&pinned, Mode::from_bits_truncate((mode & 0o7777) as _))?;
         }
-        self.times(&fd, target, &a)?;
+        if a.get("mtimeMs").is_some() || a.get("atimeMs").is_some() {
+          rustix::fs::futimens(&pinned, &Self::stamps(&a, &st)).map_err(errno)?;
+        }
         Ok(Value::Null)
       }
       "statfs" => Ok(json!({})),
@@ -530,6 +602,80 @@ mod tests {
     assert_eq!(a["mtimeMs"].as_f64(), Some(1_000_000.0));
     call(&fs, "remove", json!({"path": "/src", "dir": true})).unwrap();
     assert_eq!(call(&fs, "getattr", json!({"path": "/src"})), Err("ENOENT"));
+  }
+
+  /// A mode change never reaches through a link, even one swapped in
+  /// after the look (it acts on the pinned entry); a FIFO in the folder
+  /// is refused at once, never waited on.
+  #[test]
+  fn setattr_acts_on_the_entry_and_a_fifo_never_blocks() {
+    use std::os::unix::fs::PermissionsExt;
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret");
+    std::fs::write(&secret, "s").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let fs = WorkFs::new(dir.path(), false);
+    std::os::unix::fs::symlink(&secret, dir.path().join("s")).unwrap();
+    assert!(
+      call(
+        &fs,
+        "setattr",
+        json!({"path": "/s", "attr": {"mode": 0o777}})
+      )
+      .is_ok()
+    );
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&secret), 0o600, "the link's target untouched");
+    // Swapped under it, many times over, while it changes modes.
+    let f = dir.path().join("f");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let racer = {
+      let (f, secret, stop) = (f.clone(), secret.clone(), stop.clone());
+      std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+          let _ = std::fs::remove_file(&f);
+          let _ = std::fs::write(&f, "x");
+          let _ = std::fs::remove_file(&f);
+          let _ = std::os::unix::fs::symlink(&secret, &f);
+        }
+      })
+    };
+    for _ in 0..2000 {
+      let _ = call(
+        &fs,
+        "setattr",
+        json!({"path": "/f", "attr": {"mode": 0o777}}),
+      );
+    }
+    stop.store(true, Ordering::Relaxed);
+    racer.join().unwrap();
+    assert_eq!(mode(&secret), 0o600, "never chmod outside the folder");
+    // A mode-000 file still changes mode (by its path descriptor).
+    let z = dir.path().join("z");
+    std::fs::write(&z, "z").unwrap();
+    std::fs::set_permissions(&z, std::fs::Permissions::from_mode(0o000)).unwrap();
+    call(
+      &fs,
+      "setattr",
+      json!({"path": "/z", "attr": {"mode": 0o640}}),
+    )
+    .unwrap();
+    assert_eq!(mode(&z), 0o640);
+    // A FIFO: refused, at once.
+    rustix::fs::mknodat(
+      rustix::fs::CWD,
+      dir.path().join("p"),
+      rustix::fs::FileType::Fifo,
+      Mode::from_bits_truncate(0o644),
+      0,
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    assert!(call(&fs, "open", json!({"path": "/p", "read": true})).is_err());
+    assert!(call(&fs, "open", json!({"path": "/p", "write": true})).is_err());
+    assert!(call(&fs, "setattr", json!({"path": "/p", "attr": {"size": 0}})).is_err());
+    assert!(t.elapsed() < std::time::Duration::from_secs(2));
   }
 
   #[test]

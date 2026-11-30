@@ -122,14 +122,20 @@ export interface GuestInfo {
   download_bytes: number; installed_bytes: number; sources: GuestSource[];
 }
 export const guest = signal<GuestInfo | null>(null);
-export async function readGuest() {
+export async function readGuest(quiet = false) {
   try {
     guest.value = JSON.parse(linesOf(await S.rpc("GuestInfo"))[0] ?? "null") as GuestInfo;
   } catch (e) {
     guest.value = null;
-    fail(e);
+    if (!quiet) fail(e);
   }
 }
+/** Whether a thread's sandbox switch means anything here: the node has the
+ * guest installed, on, and a host for it. */
+export const guestUsable = () => {
+  const g = guest.value;
+  return !!g && g.supported && g.installed && g.enabled;
+};
 const guestDo = (what: string, r: Request) =>
   run(what, async () => {
     await S.rpc(r);

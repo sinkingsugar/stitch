@@ -29,8 +29,9 @@ export function HeaderLinks({ t }: { t: ThreadItem }) {
 /** The controls of the header (pin, mode, the menu button): one line. */
 export function HeaderExtras({ t }: { t: ThreadItem }) {
   const open = A.menuOpen.value;
-  useEffect(() => { void A.readSandbox(t.id); }, [t.id]);
-  const sandbox = A.sandbox.value[t.id];
+  useEffect(() => { void A.readSandbox(t.id); if (!A.guest.peek()) void A.readGuest(true); }, [t.id]);
+  // Shown only where the node has the guest to give.
+  const sandbox = A.guestUsable() ? A.sandbox.value[t.id] : undefined;
   const item = (label: string, f: () => void, cls = "") => (
     <button class={"mi " + cls} onClick={() => { A.menuOpen.value = false; f(); }}>{label}</button>
   );

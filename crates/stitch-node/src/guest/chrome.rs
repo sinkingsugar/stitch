@@ -27,6 +27,10 @@ pub struct ChromeHost {
   chrome: Arc<Chrome>,
   rt: tokio::runtime::Handle,
   page: Mutex<Option<Loaded>>,
+  /// The last page's close, awaited (5 s at most) before the next page
+  /// loads: its worker's OPFS disk is released before a page of the same
+  /// origin opens it again.
+  closing: Mutex<Option<tokio::task::JoinHandle<()>>>,
   /// Pages loaded so far (tests).
   pub(crate) loads: AtomicU32,
 }
@@ -56,6 +60,7 @@ impl ChromeHost {
       chrome,
       rt,
       page: Mutex::new(None),
+      closing: Mutex::new(None),
       loads: AtomicU32::new(0),
     }
   }
@@ -94,6 +99,11 @@ fn too_old(what: &str, major: u32) -> String {
 impl GuestHost for ChromeHost {
   fn load(&self, url: &str) -> Result<(), String> {
     self.unload();
+    if let Some(c) = self.closing.lock().expect("closing lock").take() {
+      let _ = self
+        .rt
+        .block_on(tokio::time::timeout(std::time::Duration::from_secs(5), c));
+    }
     let loaded = self.rt.block_on(self.open(url))?;
     *self.page.lock().expect("page lock") = Some(loaded);
     self.loads.fetch_add(1, Ordering::SeqCst);
@@ -102,11 +112,12 @@ impl GuestHost for ChromeHost {
 
   fn unload(&self) {
     if let Some(l) = self.page.lock().expect("page lock").take() {
-      self.rt.spawn(async move {
+      let closing = self.rt.spawn(async move {
         let Loaded { _browser, page } = l;
-        let _ = page.close().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), page.close()).await;
         drop(_browser);
       });
+      *self.closing.lock().expect("closing lock") = Some(closing);
     }
   }
 
@@ -128,6 +139,20 @@ impl GuestHost for ChromeHost {
       // Unknown (it did not say): the page's load checks it again.
       None => Ok(()),
     }
+  }
+
+  fn forget(&self, origin: &str) {
+    use chromiumoxide::cdp::browser_protocol::storage::ClearDataForOriginParams;
+    let chrome = self.chrome.clone();
+    let origin = origin.to_owned();
+    let _ = self.rt.block_on(async move {
+      let browser = chrome.browser().await?;
+      browser
+        .execute(ClearDataForOriginParams::new(origin, "all"))
+        .await
+        .map_err(|e| e.to_string())
+        .map(|_| ())
+    });
   }
 
   fn describe(&self) -> String {

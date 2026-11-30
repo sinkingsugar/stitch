@@ -17,8 +17,12 @@ summary = """A Linux machine on this device for the agent's shell: Linux compile
 WebAssembly runs unmodified Alpine Linux (aarch64) programs inside a hidden web view (on a \
 computer, headless Chrome 137 or newer). \
 Its tools: bash, coreutils, git, python3 with pip, Node.js with npm, jq, yq, ripgrep, fd, \
-sqlite, curl, wget, ssh, rsync, dig, vim and more; more with `apk add`. It reaches the internet for packages and downloads, sees only the \
-thread's working folder, and starts fresh when it restarts."""
+sqlite, curl, wget, ssh, rsync, dig, vim and more; more with `apk add`. It reaches the internet \
+and the local network (not this device itself) for packages and downloads, and sees only the \
+thread's working folder. What it installs is kept on a disk of its own (up to 8 GB, in the web \
+view's storage) across restarts, until you reset it."""
+# The summary is the consent text alone: changing it moves no hash, and
+# `version` (the install's directory) stays.
 
 [[source]]
 name = "unkernel"

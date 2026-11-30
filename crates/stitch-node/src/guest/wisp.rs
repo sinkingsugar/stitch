@@ -12,9 +12,11 @@
 //! closes the stream as refused, which the SDK turns into the guest's own
 //! port unreachable. Wisp has no half-close: a guest's `shutdown(WR)` does
 //! not reach the server (the SDK's client drops it), and the server's end
-//! of data closes the stream both ways. The only policy: this device's own
-//! loopback is not reachable (the node's servers live there), the LAN and
-//! beyond are.
+//! of data closes the stream both ways. The policy (`reachable`): this
+//! device itself is not reachable, by its loopback or any address of its
+//! own interfaces (the node's servers listen there), nor link-local
+//! addresses (169.254.0.0/16, fe80::/10: a cloud's metadata service);
+//! the LAN, a VPN's peers (Tailscale) and the internet are.
 //!
 //! **Real names** (`RESOLVER`): the SDK's stack answers the guest's DNS
 //! with placeholder addresses (198.18.0.0/15) and hands a stream the name
@@ -32,6 +34,7 @@
 //! CLOSE (4) `[reason u8]`.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -56,6 +59,13 @@ const REASON_UNREACHABLE: u8 = 66;
 const REASON_TIMEOUT: u8 = 67;
 const REASON_REFUSED: u8 = 68;
 const REASON_BLOCKED: u8 = 72;
+const REASON_THROTTLED: u8 = 73;
+/// Streams open at once on one connection, at most.
+const MAX_STREAMS: usize = 1024;
+/// Packets waiting for the page, at most.
+const OUT_PACKETS: usize = 1024;
+/// A UDP stream's queue of datagrams for its socket.
+const UDP_QUEUE: usize = 512;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -84,22 +94,111 @@ pub(crate) fn parse_connect(payload: &[u8]) -> Option<(bool, u16, String)> {
   Some((payload[0] == 1, port, host))
 }
 
-/// Whether the guest may reach `addr`: not this device's own loopback.
+/// Whether the guest may reach `addr` (the policy above).
 pub(crate) fn reachable(addr: &SocketAddr) -> bool {
-  let ip = addr.ip();
-  let ip = match ip {
-    std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+  let ip = canonical(addr.ip());
+  if never(ip) {
+    return false;
+  }
+  #[cfg(test)]
+  if EXCEPT
+    .lock()
+    .unwrap()
+    .contains(&SocketAddr::new(ip, addr.port()))
+  {
+    return true;
+  }
+  !own_addresses().contains(&ip)
+}
+
+/// Sockets of this device a test lets the guest reach (its echo server on
+/// the LAN address): there is no other machine to reach in a test.
+#[cfg(test)]
+pub(crate) static EXCEPT: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(Vec::new());
+
+fn canonical(ip: IpAddr) -> IpAddr {
+  match ip {
+    IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
     v4 => v4,
-  };
-  !(ip.is_loopback() || ip.is_unspecified())
+  }
+}
+
+/// Addresses never reached, whatever this device's: loopback, unspecified
+/// (`0.0.0.0/8` reaches this host on Linux), link-local.
+fn never(ip: IpAddr) -> bool {
+  match ip {
+    IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.octets()[0] == 0,
+    IpAddr::V6(v6) => {
+      v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+    }
+  }
+}
+
+/// This device's own interface addresses, read again every 30 seconds (an
+/// interface or a VPN comes and goes).
+fn own_addresses() -> Vec<IpAddr> {
+  type Seen = (std::time::Instant, Vec<IpAddr>);
+  static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+  let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+  if let Some((at, a)) = seen.as_ref()
+    && at.elapsed() < Duration::from_secs(30)
+  {
+    return a.clone();
+  }
+  let a = interface_addresses();
+  *seen = Some((std::time::Instant::now(), a.clone()));
+  a
+}
+
+/// `getifaddrs`: every address of every interface.
+#[allow(unsafe_code)]
+fn interface_addresses() -> Vec<IpAddr> {
+  let mut out = Vec::new();
+  let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+  // SAFETY: getifaddrs fills `head` with a list freed by freeifaddrs; each
+  // address is read by its family's struct, as the man page says.
+  unsafe {
+    if libc::getifaddrs(&mut head) != 0 {
+      return out;
+    }
+    let mut p = head;
+    while !p.is_null() {
+      let a = (*p).ifa_addr;
+      if !a.is_null() {
+        match i32::from((*a).sa_family) {
+          libc::AF_INET => {
+            let sin = &*(a as *const libc::sockaddr_in);
+            out.push(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+              sin.sin_addr.s_addr,
+            ))));
+          }
+          libc::AF_INET6 => {
+            let sin6 = &*(a as *const libc::sockaddr_in6);
+            out.push(IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+          }
+          _ => {}
+        }
+      }
+      p = (*p).ifa_next;
+    }
+    libc::freeifaddrs(head);
+  }
+  out.into_iter().map(canonical).collect()
 }
 
 struct Stream {
   /// Data for the socket; dropped to close it.
-  tx: mpsc::UnboundedSender<Vec<u8>>,
-  received: u32,
-  udp: bool,
+  tx: mpsc::Sender<Vec<u8>>,
+  /// Which stream of the connection (an ID is used again once closed).
+  n: u64,
   reader: tokio::task::AbortHandle,
+}
+
+impl Stream {
+  /// A UDP stream's queue is the larger one (`datagrams`).
+  fn udp(&self) -> bool {
+    self.tx.max_capacity() == UDP_QUEUE
+  }
 }
 
 /// Serves one Wisp connection until it closes; its streams' sockets close
@@ -109,7 +208,9 @@ where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
   let (mut sink, mut source) = ws.split();
-  let (out, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+  // Bounded: a socket that reads faster than the page takes waits, and
+  // its peer with it (TCP's own flow control).
+  let (out, mut out_rx) = mpsc::channel::<Vec<u8>>(OUT_PACKETS);
   let writer = tokio::spawn(async move {
     while let Some(p) = out_rx.recv().await {
       if sink.send(Message::Binary(p.into())).await.is_err() {
@@ -118,15 +219,19 @@ where
     }
     let _ = sink.close().await;
   });
-  let _ = out.send(packet(CONTINUE, 0, &CREDIT.to_le_bytes()));
+  let _ = out.send(packet(CONTINUE, 0, &CREDIT.to_le_bytes())).await;
   let mut streams: HashMap<u32, Stream> = HashMap::new();
   // Streams whose socket ended on its own, told by their tasks.
-  let (ended_tx, mut ended_rx) = mpsc::unbounded_channel::<u32>();
+  let (ended_tx, mut ended_rx) = mpsc::unbounded_channel::<(u32, u64)>();
+  let mut opened: u64 = 0;
   loop {
     let msg = tokio::select! {
       m = source.next() => m,
-      Some(id) = ended_rx.recv() => {
-        streams.remove(&id);
+      Some((id, n)) = ended_rx.recv() => {
+        // Not a stream that took its ID since.
+        if streams.get(&id).is_some_and(|s| s.n == n) {
+          streams.remove(&id);
+        }
         continue;
       }
     };
@@ -144,35 +249,50 @@ where
     match p[0] {
       CONNECT => {
         let Some((tcp, port, host)) = parse_connect(payload) else {
-          let _ = out.send(packet(CLOSE, id, &[REASON_INVALID]));
+          let _ = out.send(packet(CLOSE, id, &[REASON_INVALID])).await;
           continue;
         };
-        let (tx, rx) = mpsc::unbounded_channel();
+        // An ID in use: its stream ends first (never left running unseen).
+        if let Some(old) = streams.remove(&id) {
+          old.reader.abort();
+        }
+        if streams.len() >= MAX_STREAMS {
+          let _ = out.send(packet(CLOSE, id, &[REASON_THROTTLED])).await;
+          continue;
+        }
+        opened += 1;
+        // Room for what the client may send on its credit (twice the
+        // window: a CONTINUE goes once half of it was written).
+        let (tx, rx) = mpsc::channel(if tcp { 2 * CREDIT as usize } else { UDP_QUEUE });
+        let ended = (ended_tx.clone(), opened);
         let task = if tcp {
-          tokio::spawn(stream(id, host, port, rx, out.clone(), ended_tx.clone()))
+          tokio::spawn(stream(id, host, port, rx, out.clone(), ended))
         } else {
-          tokio::spawn(datagrams(id, host, port, rx, out.clone(), ended_tx.clone()))
+          tokio::spawn(datagrams(id, host, port, rx, out.clone(), ended))
         };
         streams.insert(
           id,
           Stream {
             tx,
-            received: 0,
-            udp: !tcp,
+            n: opened,
             reader: task.abort_handle(),
           },
         );
       }
       DATA => {
-        if let Some(s) = streams.get_mut(&id) {
-          let _ = s.tx.send(payload.to_vec());
-          // UDP streams take no credit (the SDK sends their datagrams as
-          // they come).
-          s.received += 1;
-          if !s.udp && s.received >= CREDIT / 2 {
-            s.received = 0;
-            let _ = out.send(packet(CONTINUE, id, &CREDIT.to_le_bytes()));
-          }
+        // Credit comes back as the socket takes the data (`stream`'s
+        // writer); a client past its credit loses the stream. UDP takes
+        // none (the SDK sends datagrams as they come): one too many is
+        // dropped, as a network would.
+        let full = streams.get(&id).is_some_and(|s| {
+          matches!(
+            s.tx.try_send(payload.to_vec()),
+            Err(mpsc::error::TrySendError::Full(_))
+          ) && !s.udp()
+        });
+        if full && let Some(s) = streams.remove(&id) {
+          s.reader.abort();
+          let _ = out.send(packet(CLOSE, id, &[REASON_THROTTLED])).await;
         }
       }
       CLOSE => {
@@ -229,28 +349,44 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, u8> {
   Err(last)
 }
 
+type Ended = (mpsc::UnboundedSender<(u32, u64)>, u64);
+
 async fn stream(
   id: u32,
   host: String,
   port: u16,
-  mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
-  out: mpsc::UnboundedSender<Vec<u8>>,
-  ended: mpsc::UnboundedSender<u32>,
+  mut rx: mpsc::Receiver<Vec<u8>>,
+  out: mpsc::Sender<Vec<u8>>,
+  (ended, n): Ended,
 ) {
   let sock = match connect(&host, port).await {
     Ok(s) => s,
     Err(reason) => {
-      let _ = out.send(packet(CLOSE, id, &[reason]));
-      let _ = ended.send(id);
+      let _ = out.send(packet(CLOSE, id, &[reason])).await;
+      let _ = ended.send((id, n));
       return;
     }
   };
   let (mut r, mut w) = sock.into_split();
-  // To the socket: what the guest sends, until it closes the stream.
+  // To the socket: what the guest sends, until it closes the stream; its
+  // credit renewed as the socket takes it (half the window written).
+  let credit = out.clone();
   tokio::spawn(async move {
+    let mut written = 0;
     while let Some(d) = rx.recv().await {
       if w.write_all(&d).await.is_err() {
         return;
+      }
+      written += 1;
+      if written >= CREDIT / 2 {
+        written = 0;
+        if credit
+          .send(packet(CONTINUE, id, &CREDIT.to_le_bytes()))
+          .await
+          .is_err()
+        {
+          return;
+        }
       }
     }
     let _ = w.shutdown().await;
@@ -259,21 +395,21 @@ async fn stream(
   loop {
     match r.read(&mut buf).await {
       Ok(0) => {
-        let _ = out.send(packet(CLOSE, id, &[REASON_DONE]));
+        let _ = out.send(packet(CLOSE, id, &[REASON_DONE])).await;
         break;
       }
-      Ok(n) => {
-        if out.send(packet(DATA, id, &buf[..n])).is_err() {
+      Ok(k) => {
+        if out.send(packet(DATA, id, &buf[..k])).await.is_err() {
           break;
         }
       }
       Err(_) => {
-        let _ = out.send(packet(CLOSE, id, &[REASON_UNREACHABLE]));
+        let _ = out.send(packet(CLOSE, id, &[REASON_UNREACHABLE])).await;
         break;
       }
     }
   }
-  let _ = ended.send(id);
+  let _ = ended.send((id, n));
 }
 
 /// Why a UDP send or receive failed, as a CLOSE's reason: refused for a
@@ -292,9 +428,9 @@ async fn datagrams(
   id: u32,
   host: String,
   port: u16,
-  mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
-  out: mpsc::UnboundedSender<Vec<u8>>,
-  ended: mpsc::UnboundedSender<u32>,
+  mut rx: mpsc::Receiver<Vec<u8>>,
+  out: mpsc::Sender<Vec<u8>>,
+  (ended, which): Ended,
 ) {
   if host == RESOLVER {
     if port == 53 {
@@ -302,15 +438,15 @@ async fn datagrams(
         let out = out.clone();
         tokio::spawn(async move {
           if let Some(r) = answer(&q).await {
-            let _ = out.send(packet(DATA, id, &r));
+            let _ = out.send(packet(DATA, id, &r)).await;
           }
         });
       }
-      let _ = out.send(packet(CLOSE, id, &[REASON_DONE]));
+      let _ = out.send(packet(CLOSE, id, &[REASON_DONE])).await;
     } else {
-      let _ = out.send(packet(CLOSE, id, &[REASON_REFUSED]));
+      let _ = out.send(packet(CLOSE, id, &[REASON_REFUSED])).await;
     }
-    let _ = ended.send(id);
+    let _ = ended.send((id, which));
     return;
   }
   let reason = async {
@@ -338,7 +474,7 @@ async fn datagrams(
         },
         r = sock.recv(&mut buf) => match r {
           Ok(n) => {
-            if out.send(packet(DATA, id, &buf[..n])).is_err() {
+            if out.send(packet(DATA, id, &buf[..n])).await.is_err() {
               return Ok(());
             }
           }
@@ -348,8 +484,10 @@ async fn datagrams(
     }
   }
   .await;
-  let _ = out.send(packet(CLOSE, id, &[reason.err().unwrap_or(REASON_DONE)]));
-  let _ = ended.send(id);
+  let _ = out
+    .send(packet(CLOSE, id, &[reason.err().unwrap_or(REASON_DONE)]))
+    .await;
+  let _ = ended.send((id, which));
 }
 
 /// A DNS query's name, type and class, and where its question ends; none
@@ -490,10 +628,26 @@ mod tests {
       ("[::1]:80", false),
       ("[::ffff:127.0.0.1]:80", false),
       ("0.0.0.0:80", false),
+      ("0.1.2.3:80", false),
+      ("169.254.169.254:80", false),
+      ("[fe80::1]:80", false),
+      ("[::ffff:169.254.169.254]:80", false),
       ("192.168.1.10:22", true),
+      ("10.0.0.5:22", true),
+      // Tailscale's CGNAT range and the internet.
+      ("100.101.102.103:22", true),
       ("151.101.2.132:443", true),
     ] {
       assert_eq!(reachable(&a.parse().unwrap()), ok, "{a}");
+    }
+    // This device's own addresses, whichever interface.
+    let own = interface_addresses();
+    assert!(own.iter().any(IpAddr::is_loopback), "{own:?}");
+    for ip in own {
+      assert!(!reachable(&SocketAddr::new(ip, 22)), "{ip}");
+    }
+    if let Some(ip) = lan_address() {
+      assert!(!reachable(&SocketAddr::new(ip, 22)), "{ip}");
     }
   }
 
@@ -546,6 +700,7 @@ mod tests {
     if let Some(ip) = lan_address() {
       let echo = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
       let port = echo.local_addr().unwrap().port();
+      EXCEPT.lock().unwrap().push(SocketAddr::new(ip, port));
       tokio::spawn(async move {
         let mut b = [0u8; 100];
         while let Ok((n, from)) = echo.recv_from(&mut b).await {
@@ -565,6 +720,10 @@ mod tests {
       let gone = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
       let closed_port = gone.local_addr().unwrap().port();
       drop(gone);
+      EXCEPT
+        .lock()
+        .unwrap()
+        .push(SocketAddr::new(ip, closed_port));
       ws.send(Message::Binary(
         packet(CONNECT, 9, &udp(closed_port, &ip.to_string())).into(),
       ))
@@ -610,5 +769,73 @@ mod tests {
     assert!(r.ends_with(&[127, 0, 0, 1]), "{r:?}");
     drop(ws);
     server.await.unwrap();
+  }
+
+  /// An ID used again ends the stream that had it (its socket closed, not
+  /// left running unseen); past `MAX_STREAMS` open, a stream is refused as
+  /// throttled.
+  #[tokio::test]
+  async fn a_reused_id_ends_its_stream_and_streams_are_capped() {
+    let (a, b) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+      let ws = WebSocketStream::from_raw_socket(
+        b,
+        tokio_tungstenite::tungstenite::protocol::Role::Server,
+        None,
+      )
+      .await;
+      serve(ws).await;
+    });
+    let mut ws = WebSocketStream::from_raw_socket(
+      a,
+      tokio_tungstenite::tungstenite::protocol::Role::Client,
+      None,
+    )
+    .await;
+    let _credit = ws.next().await;
+    if let Some(ip) = lan_address() {
+      let l = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+      let port = l.local_addr().unwrap().port();
+      EXCEPT.lock().unwrap().push(SocketAddr::new(ip, port));
+      let mut c = vec![1u8];
+      c.extend_from_slice(&port.to_le_bytes());
+      c.extend_from_slice(ip.to_string().as_bytes());
+      ws.send(Message::Binary(packet(CONNECT, 5, &c).into()))
+        .await
+        .unwrap();
+      let (mut first, _) = l.accept().await.unwrap();
+      ws.send(Message::Binary(packet(CONNECT, 5, &c).into()))
+        .await
+        .unwrap();
+      let (_second, _) = l.accept().await.unwrap();
+      let mut b = [0u8; 8];
+      let n = tokio::time::timeout(Duration::from_secs(5), first.read(&mut b))
+        .await
+        .expect("the first stream's socket closed")
+        .unwrap_or(0);
+      assert_eq!(n, 0, "the first stream ended");
+    }
+    let udp = {
+      let mut u = vec![2u8];
+      u.extend_from_slice(&53u16.to_le_bytes());
+      u.extend_from_slice(RESOLVER.as_bytes());
+      u
+    };
+    // One more than the cap (the TCP stream above may still be open).
+    for id in 100..=100 + MAX_STREAMS as u32 {
+      ws.send(Message::Binary(packet(CONNECT, id, &udp).into()))
+        .await
+        .unwrap();
+    }
+    loop {
+      let Some(Ok(Message::Binary(p))) = ws.next().await else {
+        panic!("no answer")
+      };
+      if p[0] == CLOSE && p[5] == REASON_THROTTLED {
+        let id = u32::from_le_bytes(p[1..5].try_into().unwrap());
+        assert!(id >= 99 + MAX_STREAMS as u32, "{id}");
+        break;
+      }
+    }
   }
 }

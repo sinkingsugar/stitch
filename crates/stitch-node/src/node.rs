@@ -2048,8 +2048,7 @@ impl Shared {
       }
     }
     if !stitch_shell::CAN_SPAWN {
-      let guest =
-        crate::guest::for_node(&self.data, &Default::default()).is_some_and(|g| g.available());
+      let guest = crate::guest::for_node(&self.data, &self.config).is_some_and(|g| g.available());
       if guest {
         out.push_str(crate::prompt::GUEST);
       } else {
@@ -2440,6 +2439,15 @@ impl Shared {
     for thread in self.shells.writable_threads().await {
       if self.read_only(&thread) {
         self.shells.close_sessions(&thread).await;
+      }
+    }
+    // A thread whose Linux sandbox was turned off elsewhere: its guest
+    // here stops (its sessions told), as when it is turned off here.
+    for thread in crate::guest::thread_guests_up(&self.data) {
+      if let Ok(t) = thread.parse::<RecordId>()
+        && !self.guest_on(&t)
+      {
+        crate::guest::thread_off(&self.data, &thread).await;
       }
     }
   }

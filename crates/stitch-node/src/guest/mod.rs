@@ -78,11 +78,18 @@ pub trait GuestHost: Send + Sync + 'static {
   fn ready(&self) -> Result<(), String> {
     Ok(())
   }
+  /// Forgets what pages of `origin` kept (a data disk left behind when its
+  /// port was taken): done where the host can (Chrome), else nothing.
+  fn forget(&self, _origin: &str) {}
   /// What it is, for the status (`stitch guest status`).
   fn describe(&self) -> String {
     "a web view the app lends".into()
   }
 }
+
+/// Why nothing runs in the guest: the node has it off.
+pub(crate) const OFF: &str = "the Linux guest is turned off on this node (`stitch guest on`, or \
+  the app's settings, turns it on)";
 
 /// Fresh guests (`Guest::fresh`) at once on a node, at most.
 pub const MAX_FRESH: usize = 3;
@@ -189,6 +196,22 @@ pub async fn set_enabled(data: &Path, on: bool) {
   for root in roots(data) {
     root.enable(on).await;
   }
+}
+
+/// The threads whose own guest runs here now (a desktop's).
+pub(crate) fn thread_guests_up(data: &Path) -> Vec<String> {
+  roots(data)
+    .iter()
+    .flat_map(|r| {
+      r.threads
+        .lock()
+        .expect("threads lock")
+        .iter()
+        .filter(|(_, g)| g.vm_now().is_some())
+        .map(|(t, _)| t.clone())
+        .collect::<Vec<_>>()
+    })
+    .collect()
 }
 
 /// A thread's Linux sandbox was turned off (`Shared::set_guest`): its
@@ -479,6 +502,10 @@ pub struct Guest {
   disk: Option<String>,
   /// The node has it on (`[guest] enabled`; the node's guest's counts).
   enabled: AtomicBool,
+  /// Bumped by every stop (`shutdown`, `died`): a boot that saw another
+  /// count when it began is not kept (stopped, turned off, removed or
+  /// reset meanwhile).
+  stops: AtomicU64,
 }
 
 impl Guest {
@@ -499,6 +526,7 @@ impl Guest {
       slots: tokio::sync::Mutex::new(()),
       disk: (!options_per_thread).then(|| "node".to_owned()),
       enabled: AtomicBool::new(true),
+      stops: AtomicU64::new(0),
     })
   }
 
@@ -519,6 +547,7 @@ impl Guest {
       slots: tokio::sync::Mutex::new(()),
       disk: Some(disk),
       enabled: AtomicBool::new(true),
+      stops: AtomicU64::new(0),
     })
   }
 
@@ -721,6 +750,9 @@ impl Guest {
 
   /// Why it cannot run here, when it cannot.
   pub fn unavailable(&self) -> Option<String> {
+    if !self.enabled() {
+      return Some(OFF.into());
+    }
     if self.assets().is_none() {
       return Some(
         "the Linux guest's plugin is not installed on this node (`stitch guest install`)".into(),
@@ -747,6 +779,10 @@ impl Guest {
     if let Some(v) = self.vm_now() {
       return Ok(v);
     }
+    if !self.enabled() {
+      return Err(OFF.into());
+    }
+    let stops = self.stops.load(Ordering::SeqCst);
     let assets = self
       .assets()
       .ok_or("the Linux shell plugin is not installed")?;
@@ -781,8 +817,29 @@ impl Guest {
     }
     match booted.map(|(v, _)| v) {
       Ok(v) => {
+        // Stopped, turned off or removed while it booted: not kept.
+        let kept = {
+          let mut current = self.current.lock().expect("vm lock");
+          let still =
+            self.stops.load(Ordering::SeqCst) == stops && self.enabled() && self.assets().is_some();
+          if still {
+            *current = Some(v.clone());
+          }
+          still
+        };
+        if !kept {
+          let why = self
+            .ended
+            .lock()
+            .expect("ended lock")
+            .clone()
+            .unwrap_or_else(|| "the Linux guest was stopped while it started".into());
+          v.kill(&why);
+          let host = self.host.clone();
+          let _ = tokio::task::spawn_blocking(move || host.unload()).await;
+          return Err(why);
+        }
         eprintln!("guest: booted in {} ms", started.elapsed().as_millis());
-        *self.current.lock().expect("vm lock") = Some(v.clone());
         self.reap();
         Ok(v)
       }
@@ -822,6 +879,9 @@ impl Guest {
         let name = disk.as_deref().unwrap_or_default();
         let other = disk::repick(&self.data, name, port);
         eprintln!("guest: port {port} of disk {name} is taken ({e}): a new disk on {other}");
+        // The disk left at the old origin is out of reach: its storage goes.
+        let (host, origin) = (self.host.clone(), format!("http://127.0.0.1:{port}"));
+        let _ = tokio::task::spawn_blocking(move || host.forget(&origin)).await;
         *self.ended.lock().expect("ended lock") = Some(format!(
           "the Linux guest's disk could not be reached (its port {port} is taken on this device): \
            it starts on a new, empty one"
@@ -934,7 +994,11 @@ impl Guest {
 
   /// Stops the guest: its sessions end, saying `why`.
   pub async fn shutdown(&self, why: &str) {
-    let vm = self.current.lock().expect("vm lock").take();
+    let vm = {
+      let mut current = self.current.lock().expect("vm lock");
+      self.stops.fetch_add(1, Ordering::SeqCst);
+      current.take()
+    };
     if let Some(vm) = vm {
       *vm.stopping.lock().expect("stopping lock") = Some(why.to_owned());
       let _ = vm
@@ -948,7 +1012,11 @@ impl Guest {
   }
 
   fn died(&self, why: &str) {
-    let vm = self.current.lock().expect("vm lock").take();
+    let vm = {
+      let mut current = self.current.lock().expect("vm lock");
+      self.stops.fetch_add(1, Ordering::SeqCst);
+      current.take()
+    };
     if let Some(vm) = vm {
       let said = format!(
         "the Linux guest's web view ended ({why}): its sessions and what ran in them are gone \
@@ -984,6 +1052,11 @@ impl Guest {
     };
     let vm = self.vm().await?;
     let mount = vm.mount_for(&o.work, o.read_only).await?;
+    let used = Arc::new(MountUse {
+      vm: Arc::downgrade(&vm),
+      key: (o.work.clone(), o.read_only),
+      done: AtomicBool::new(false),
+    });
     let nonce = nonce();
     let rc = stitch_shell::remote_rc(&nonce);
     let id = vm.next.fetch_add(1, Ordering::Relaxed);
@@ -1008,6 +1081,15 @@ exec unshare -m sh -c 'mount --bind "$1" {WORK} && {{ [ "$5" != 1 ] || mount --b
     );
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (end_tx, end_rx) = watch::channel(None);
+    {
+      // The mount is released when the session ends, however it ends (or
+      // when it never starts: its end's sender dropped).
+      let (used, mut end) = (used.clone(), end_rx.clone());
+      tokio::spawn(async move {
+        let _ = end.wait_for(Option::is_some).await;
+        used.release();
+      });
+    }
     vm.ptys.lock().expect("ptys lock").insert(
       id,
       PtyEnds {
@@ -1134,13 +1216,51 @@ struct PtyEnds {
   pid: u32,
 }
 
+/// A folder mounted in the guest.
+struct Mounted {
+  path: String,
+  /// Its file system's number (`Vm::fs`).
+  m: u32,
+  /// Sessions using it.
+  users: usize,
+}
+
+/// One session's use of a mount: released once (its session ended, or it
+/// never started).
+struct MountUse {
+  vm: std::sync::Weak<Vm>,
+  key: (PathBuf, bool),
+  done: AtomicBool,
+}
+
+impl MountUse {
+  fn release(&self) {
+    if !self.done.swap(true, Ordering::SeqCst)
+      && let Some(vm) = self.vm.upgrade()
+    {
+      vm.release(&self.key);
+    }
+  }
+}
+
+impl Drop for MountUse {
+  fn drop(&mut self) {
+    self.release();
+  }
+}
+
 /// One booted guest: its page's connection.
 struct Vm {
   out: mpsc::UnboundedSender<Message>,
   rid: AtomicU64,
   waiting: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
   ptys: Mutex<HashMap<u32, PtyEnds>>,
-  mounts: Mutex<HashMap<(PathBuf, bool), String>>,
+  /// The folders mounted, by folder and mode: where, and how many
+  /// sessions use each (unmounted, its file system dropped, when none).
+  mounts: Mutex<HashMap<(PathBuf, bool), Mounted>>,
+  /// One mount at a time (two sessions of a folder opening at once share
+  /// one).
+  mounting: tokio::sync::Mutex<()>,
   fs: Mutex<HashMap<u32, Arc<WorkFs>>>,
   next: AtomicU32,
   dead: watch::Sender<Option<String>>,
@@ -1176,6 +1296,7 @@ impl Vm {
       waiting: Mutex::new(HashMap::new()),
       ptys: Mutex::new(HashMap::new()),
       mounts: Mutex::new(HashMap::new()),
+      mounting: tokio::sync::Mutex::new(()),
       fs: Mutex::new(HashMap::new()),
       next: AtomicU32::new(1),
       dead,
@@ -1388,11 +1509,14 @@ impl Vm {
   }
 
   /// The guest path where `dir` is mounted (`read_only` or not), mounted
-  /// first when it is not yet.
+  /// first when it is not yet; counted as used by one more session until
+  /// `release`.
   async fn mount_for(&self, dir: &Path, read_only: bool) -> Result<String, String> {
     let key = (dir.to_owned(), read_only);
-    if let Some(p) = self.mounts.lock().expect("mounts lock").get(&key) {
-      return Ok(p.clone());
+    let _one = self.mounting.lock().await;
+    if let Some(m) = self.mounts.lock().expect("mounts lock").get_mut(&key) {
+      m.users += 1;
+      return Ok(m.path.clone());
     }
     if !dir.is_dir() {
       return Err(format!(
@@ -1407,19 +1531,70 @@ impl Vm {
       .lock()
       .expect("fs lock")
       .insert(m, Arc::new(WorkFs::new(dir, read_only)));
-    self
+    let mounted = self
       .request(
         json!({"t": "mount", "m": m, "path": path, "readOnly": read_only}),
         Duration::from_secs(30),
       )
-      .await
-      .map_err(|e| format!("mounting {} in the guest: {e}", dir.display()))?;
+      .await;
+    if let Err(e) = mounted {
+      // Nothing of it is kept.
+      if let Some(fs) = self.fs.lock().expect("fs lock").remove(&m) {
+        fs.close_all();
+      }
+      return Err(format!("mounting {} in the guest: {e}", dir.display()));
+    }
+    self.mounts.lock().expect("mounts lock").insert(
+      key,
+      Mounted {
+        path: path.clone(),
+        m,
+        users: 1,
+      },
+    );
+    Ok(path)
+  }
+
+  /// A session that used `key`'s mount ended: the last one gone, the
+  /// folder is unmounted and its file system dropped here, so nothing in
+  /// the guest reaches it any more (a thread switched to read-only keeps
+  /// no writable mount of its folder).
+  fn release(self: &Arc<Self>, key: &(PathBuf, bool)) {
+    let gone = {
+      let mut mounts = self.mounts.lock().expect("mounts lock");
+      match mounts.get_mut(key) {
+        Some(m) if m.users > 1 => {
+          m.users -= 1;
+          None
+        }
+        Some(_) => mounts.remove(key),
+        None => None,
+      }
+    };
+    let Some(gone) = gone else { return };
+    if let Some(fs) = self.fs.lock().expect("fs lock").remove(&gone.m) {
+      fs.close_all();
+    }
+    if self.alive() {
+      let vm = self.clone();
+      tokio::spawn(async move {
+        let _ = vm
+          .exec(&format!("umount -l {}", q(&gone.path)), "root", None)
+          .await;
+      });
+    }
+  }
+
+  /// The mounts there are now (tests).
+  #[cfg(test)]
+  pub(crate) fn mounted(&self) -> Vec<(PathBuf, bool)> {
     self
       .mounts
       .lock()
       .expect("mounts lock")
-      .insert(key, path.clone());
-    Ok(path)
+      .keys()
+      .cloned()
+      .collect()
   }
 
   /// Whether a command runs in any session (its terminal held by a group

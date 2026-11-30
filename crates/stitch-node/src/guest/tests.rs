@@ -284,6 +284,12 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
     let closed = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let closed_port = closed.local_addr().unwrap().port();
     drop(closed);
+    // This device is out of the guest's reach but for these two (no
+    // other machine to reach here); a third port of it is refused.
+    wisp::EXCEPT.lock().unwrap().extend([
+      std::net::SocketAddr::new(ip, port),
+      std::net::SocketAddr::new(ip, closed_port),
+    ]);
     let script = format!(
       "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.settimeout(5)\ns.connect(('{ip}',{port}))\ns.send(b'hi')\nprint(s.recv(100).decode())\nr=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\nr.settimeout(5)\nr.connect(('{ip}',{closed_port}))\ntry:\n  for _ in range(3):\n    r.send(b'x')\n    r.recv(10)\nexcept ConnectionRefusedError:\n  print('refused')\nexcept Exception as e:\n  print('other', type(e).__name__)\n"
     );
@@ -297,6 +303,27 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
     .await;
     assert!(
       ok && out.contains("echo:hi") && out.contains("refused"),
+      "{out}"
+    );
+    // This device's own LAN address, on a port not excepted: refused (the
+    // guest's stack accepts a connection itself, so what tells is that
+    // nothing of the server's comes back).
+    let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let own = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+      if let Ok((mut c, _)) = l.accept() {
+        let _ = std::io::Write::write_all(&mut c, b"hello-self\n");
+      }
+    });
+    let (ok, out, _) = call(
+      &t,
+      &thread,
+      "shell_run",
+      json!({"command": format!("nc -w 3 {ip} {own} </dev/null; echo done"), "timeout_secs": 30}),
+    )
+    .await;
+    assert!(
+      ok && out.contains("done") && !out.contains("hello-self"),
       "{out}"
     );
   } else {
@@ -945,4 +972,92 @@ async fn a_session_ended_under_a_command_says_why() {
   if ASSETS.read().unwrap().is_none() {
     assert!(!guest.available());
   }
+}
+
+/// The phone's shared guest: a thread switched to read-only keeps no
+/// writable mount of its folder (its writable session's mount goes with
+/// it, file system and all), not even for root in the guest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_made_read_only_keeps_no_writable_mount() {
+  let Some(dir) = assets_dir() else {
+    eprintln!("no Linux guest files: run `just guest-assets` first: skipped");
+    return;
+  };
+  let data = tempfile::tempdir().unwrap();
+  let Some(host) = chrome_host(data.path()) else {
+    return;
+  };
+  installed_from(data.path(), &dir);
+  let guest = Guest::new(data.path(), host.clone(), GuestOptions::default());
+  let work = tempfile::tempdir().unwrap();
+  let shells = Arc::new(Shells::default());
+  let t = tools_on(guest.clone(), work.path(), shells.clone());
+  let thread: stitch_records::RecordId = "2026-11-30T100000Z-desk-gurw".parse().unwrap();
+  let (ok, out, _) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "echo w > /work/w && ls /run/stitch/mnt"}),
+  )
+  .await;
+  assert!(ok && out.contains("exit 0"), "{out}");
+  assert!(work.path().join("w").exists());
+  // Switched to read-only: its next command starts it again, read-only.
+  let mut ro = tools_on(guest.clone(), work.path(), shells.clone());
+  ro.rules = Rules {
+    read_only: true,
+    ..Rules::default()
+  };
+  let (ok, out, _) = call(
+    &ro,
+    &thread,
+    "shell_run",
+    json!({"command": "touch /work/x; for m in /run/stitch/mnt/*; do sudo sh -c \"echo y > $m/y\" 2>&1 | tail -1; done; echo mounts=$(ls /run/stitch/mnt | wc -l)"}),
+  )
+  .await;
+  assert!(ok && out.contains("Read-only file system"), "{out}");
+  assert!(!work.path().join("x").exists());
+  assert!(!work.path().join("y").exists(), "no writable way in: {out}");
+  let vm = guest.vm_now().unwrap();
+  assert_eq!(vm.mounted(), vec![(work.path().to_owned(), true)]);
+  guest.shutdown("done").await;
+}
+
+/// A guest stopped (turned off, removed, reset) while it boots is not
+/// kept: the boot's result is thrown away, its page closed, and a guest
+/// turned off does not boot again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_stopped_while_it_boots_is_not_kept() {
+  let Some(dir) = assets_dir() else {
+    eprintln!("no Linux guest files: run `just guest-assets` first: skipped");
+    return;
+  };
+  let data = tempfile::tempdir().unwrap();
+  let Some(host) = chrome_host(data.path()) else {
+    return;
+  };
+  installed_from(data.path(), &dir);
+  let guest = Guest::new(data.path(), host.clone(), GuestOptions::default());
+  let work = tempfile::tempdir().unwrap();
+  let t = Arc::new(tools(guest.clone(), work.path()));
+  let thread: stitch_records::RecordId = "2026-11-30T100000Z-desk-gubt".parse().unwrap();
+  let booting = {
+    let (t, thread) = (t.clone(), thread.clone());
+    tokio::spawn(async move { call(&t, &thread, "shell_run", json!({"command": "echo up"})).await })
+  };
+  tokio::time::sleep(Duration::from_millis(150)).await;
+  guest.enable(false).await;
+  let (ok, out, _) = booting.await.unwrap();
+  assert!(!ok, "{out}");
+  assert!(guest.vm_now().is_none());
+  until("its page closed", || !host.loaded()).await;
+  // Off: nothing boots.
+  let (ok, out, _) = call(&t, &thread, "shell_run", json!({"command": "echo again"})).await;
+  assert!(!ok && out.contains("turned off"), "{out}");
+  assert!(guest.vm_now().is_none());
+  // On again: it boots.
+  guest.enable(true).await;
+  let (ok, out, _) = call(&t, &thread, "shell_run", json!({"command": "echo back"})).await;
+  assert!(ok && out.contains("back"), "{out}");
+  guest.shutdown("done").await;
 }
