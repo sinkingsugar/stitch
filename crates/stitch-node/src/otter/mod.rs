@@ -47,7 +47,7 @@ mod host;
 pub(crate) mod language;
 
 pub use host::OtterTools;
-pub(crate) use host::Scripts;
+pub(crate) use host::{Scripts, lazy_section};
 
 /// The catalog scripts compile against (a capability profile's shard rule
 /// is checked over it).

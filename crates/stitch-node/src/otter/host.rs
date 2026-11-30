@@ -330,6 +330,30 @@ impl Listed {
   }
 }
 
+/// What `read_skill` adds to a skill whose tools `defs` are lazy (its
+/// scripts', or a built-in group's behind it): how to call them, and each
+/// one's description and parameters. `None` for none.
+pub(crate) fn lazy_section<'a>(defs: impl IntoIterator<Item = &'a ToolDef>) -> Option<String> {
+  let defs: Vec<&ToolDef> = defs.into_iter().collect();
+  let first = defs.first()?;
+  let mut out = format!(
+    "\n\n[Its tools are lazy: not in your tool list. Call them with `Tool.Call` in \
+     `otter_run`, the arguments as a table, e.g. `{{...}} | Tool.Call(\"{}\")`: one call, or \
+     several in one run. Each is approved as if called directly (otter_run itself does not \
+     ask for them); the otter skill says more.]",
+    first.name
+  );
+  for d in defs {
+    out.push_str(&format!(
+      "\n\n## {}\n{}\nParameters (JSON Schema): {}",
+      d.name,
+      d.description.trim(),
+      d.input_schema
+    ));
+  }
+  Some(out)
+}
+
 /// What a call gets beyond its arguments: its `env`, and files it may read
 /// outside its directory.
 #[derive(Default)]
@@ -488,29 +512,6 @@ impl OtterTools {
     out
   }
 
-  /// What `read_skill` adds to a skill with lazy tools: how to call them,
-  /// and each one's description and parameters.
-  pub fn lazy_section(&self, skill: &str) -> Option<String> {
-    let defs = self.lazy_of(skill);
-    let first = defs.first()?;
-    let mut out = format!(
-      "\n\n[Its tools are lazy: not in your tool list. Call them with `Tool.Call` in \
-       `otter_run`, the arguments as a table, e.g. `{{...}} | Tool.Call(\"{}\")`: one call, or \
-       several in one run. Each is approved as if called directly (otter_run itself does not \
-       ask for them); the otter skill says more.]",
-      first.name
-    );
-    for d in defs {
-      out.push_str(&format!(
-        "\n\n## {}\n{}\nParameters (JSON Schema): {}",
-        d.name,
-        d.description.trim(),
-        d.input_schema
-      ));
-    }
-    Some(out)
-  }
-
   /// A listed tool's effects, and whether it is one of edge talk's.
   pub(crate) fn effects_of(&self, name: &str) -> Option<(Effects, bool)> {
     self
@@ -642,7 +643,9 @@ impl OtterTools {
     });
     let waiting = super::calls::Waiting::default();
     let mut ran = match (dispatch, served) {
-      (Some(d), Some(rx)) => super::calls::serve(running, rx, d, &waiting).await,
+      (Some(d), Some(rx)) => {
+        super::calls::serve(&thread.to_string(), running, rx, d, &waiting).await
+      }
       _ => running.await,
     }
     .unwrap_or_else(|e| Err(format!("the run's thread failed: {e}")));
@@ -1388,7 +1391,7 @@ mod tests {
       |t: &OtterTools| -> Vec<String> { t.definitions().into_iter().map(|d| d.name).collect() };
     // Without the otter skill, nothing could call them: listed.
     assert_eq!(names(&tools), ["hi", "work"]);
-    assert!(tools.lazy_skills().is_empty() && tools.lazy_section("demo").is_none());
+    assert!(tools.lazy_skills().is_empty() && lazy_section(tools.lazy_of("demo")).is_none());
     tools.language = true;
     assert_eq!(
       names(&tools),
@@ -1402,7 +1405,7 @@ mod tests {
         Some(dir.path().join("skills/demo/SKILL.md"))
       )]
     );
-    let section = tools.lazy_section("demo").unwrap();
+    let section = lazy_section(tools.lazy_of("demo")).unwrap();
     assert!(section.contains("Tool.Call(\"hi\")"), "{section}");
     assert!(
       section.contains("## work\nWorks.\nParameters (JSON Schema): {"),

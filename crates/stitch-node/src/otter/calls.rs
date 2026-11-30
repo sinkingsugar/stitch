@@ -142,11 +142,12 @@ impl ToolCalls {
 pub(crate) type Dispatch<'a> =
   dyn Fn(String, Value) -> BoxFuture<'a, ToolOutcome> + Send + Sync + 'a;
 
-/// Runs `work` (the script) while serving its calls through `dispatch`:
-/// several at once when the script makes them so. When `work` ends, calls
-/// still in flight are dropped. Those waiting on the user's approval when
-/// dropped stay in `waiting`.
+/// Runs `work` (the script of `thread`) while serving its calls through
+/// `dispatch`: several at once when the script makes them so. When `work`
+/// ends, calls still in flight are dropped. Those waiting on the user's
+/// approval when dropped stay in `waiting`.
 pub(crate) async fn serve<T>(
+  thread: &str,
   work: impl Future<Output = T>,
   mut calls: mpsc::UnboundedReceiver<Call>,
   dispatch: &Dispatch<'_>,
@@ -157,7 +158,7 @@ pub(crate) async fn serve<T>(
   loop {
     tokio::select! {
       done = &mut work => return done,
-      Some(call) = calls.recv() => inflight.push(answer(call, dispatch, waiting.clone())),
+      Some(call) = calls.recv() => inflight.push(answer(thread, call, dispatch, waiting.clone())),
       Some(()) = inflight.next(), if !inflight.is_empty() => {}
     }
   }
@@ -165,7 +166,7 @@ pub(crate) async fn serve<T>(
 
 /// One call: refused, or run with its questions marked, until the script
 /// stops waiting for it.
-async fn answer(call: Call, dispatch: &Dispatch<'_>, waiting: Waiting) {
+async fn answer(thread: &str, call: Call, dispatch: &Dispatch<'_>, waiting: Waiting) {
   let Call {
     name,
     input,
@@ -187,7 +188,24 @@ async fn answer(call: Call, dispatch: &Dispatch<'_>, waiting: Waiting) {
   if let Some(s) = out.spent.take() {
     crate::tools::also_spent(s);
   }
+  if let Some(w) = dropped(thread, &name, &out) {
+    eprintln!("{w}");
+  }
   let _ = reply.send(text_of(&name, out));
+}
+
+/// The node log's warning when a script's call of `name` loses images of
+/// its result: to see whether models call image-returning tools from
+/// scripts, now that most browser tools are lazy (design §2.17).
+fn dropped(thread: &str, name: &str, out: &ToolOutcome) -> Option<String> {
+  let images = out.images.len() + out.generated.len();
+  (images > 0).then(|| {
+    format!(
+      "otter: warning: thread {thread}: Tool.Call({name}) in otter_run dropped {images} \
+       image{} of its result (the script got a note)",
+      if images == 1 { "" } else { "s" }
+    )
+  })
 }
 
 /// What the script gets of an outcome: its text, without the note that
@@ -346,5 +364,19 @@ mod tests {
       Err("seen\n[2 images not shown: call view_file directly to see them]".into())
     );
     assert_eq!(text_of("x", ToolOutcome::ok("plain")), Ok("plain".into()));
+    // The node's log says so, naming the thread and the tool.
+    let mut shot = ToolOutcome::ok("seen");
+    shot.images.push(ToolImage {
+      path: "/x.png".into(),
+      media_type: "image/png".into(),
+    });
+    assert_eq!(
+      dropped("t1", "browser_screenshot", &shot).as_deref(),
+      Some(
+        "otter: warning: thread t1: Tool.Call(browser_screenshot) in otter_run dropped 1 image \
+         of its result (the script got a note)"
+      )
+    );
+    assert_eq!(dropped("t1", "x", &ToolOutcome::ok("plain")), None);
   }
 }

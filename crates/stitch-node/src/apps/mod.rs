@@ -1508,6 +1508,35 @@ pub struct BuiltInSkill {
   /// `Tool.Call` in `otter_run`, `read_skill` listing them (listed after
   /// all where the `otter` skill is off).
   pub lazy: bool,
+  /// A built-in tool group the skill is about, whose tools are its own:
+  /// lazy with it, but for those it keeps listed (design §2.17).
+  pub group: Option<SkillGroup>,
+}
+
+/// A built-in tool group behind a skill (`BuiltInSkill::group`).
+pub struct SkillGroup {
+  /// The group (`crate::toolset::GROUPS`).
+  pub name: &'static str,
+  /// Its tools that stay in the tool list when the skill's are lazy.
+  pub listed: &'static [&'static str],
+}
+
+impl BuiltInSkill {
+  /// The tools of its group that are lazy with it (none when its tools
+  /// are listed), in name order.
+  pub fn group_lazy(&self) -> Vec<&'static str> {
+    let Some(g) = self.group.as_ref().filter(|_| self.lazy) else {
+      return Vec::new();
+    };
+    let mut out: Vec<&'static str> = crate::toolset::GROUPS
+      .iter()
+      .filter(|(n, _)| *n == g.name)
+      .flat_map(|(_, tools)| tools.iter().copied())
+      .filter(|t| !g.listed.contains(t))
+      .collect();
+    out.sort_unstable();
+    out
+  }
 }
 
 /// Edge talk's skills for embeds, as apps: making them, and music.
@@ -1520,6 +1549,7 @@ pub const SKILLS: &[BuiltInSkill] = &[
     text: include_str!("SKILL.md"),
     files: &[],
     lazy: false,
+    group: None,
   },
   BuiltInSkill {
     name: "leadsheet",
@@ -1541,6 +1571,7 @@ pub const SKILLS: &[BuiltInSkill] = &[
       ),
     ],
     lazy: false,
+    group: None,
   },
   // Its tools are Otter scripts (`crate::otter`), offered where Otter is.
   BuiltInSkill {
@@ -1564,6 +1595,7 @@ pub const SKILLS: &[BuiltInSkill] = &[
       ),
     ],
     lazy: true,
+    group: None,
   },
   // Its tool is an Otter script over YouTube's innertube API.
   BuiltInSkill {
@@ -1583,6 +1615,7 @@ pub const SKILLS: &[BuiltInSkill] = &[
       ),
     ],
     lazy: true,
+    group: None,
   },
   // Its tools are Otter scripts over edge talk's database, listed only
   // where it is (`crate::otter::edge_talk`).
@@ -1617,6 +1650,7 @@ pub const SKILLS: &[BuiltInSkill] = &[
       ),
     ],
     lazy: true,
+    group: None,
   },
   // Its tools are the language's own (`otter_search`, `otter_describe`,
   // `otter_check`, `otter_run`), offered while it is on.
@@ -1628,6 +1662,7 @@ pub const SKILLS: &[BuiltInSkill] = &[
     text: include_str!("skills/otter/SKILL.md"),
     files: &[],
     lazy: false,
+    group: None,
   },
   // Stitch fixing itself (docs/self-improve.md §2.3): the procedure of
   // the fixers `self_improve` starts, and of any thread working on Stitch.
@@ -1640,6 +1675,7 @@ pub const SKILLS: &[BuiltInSkill] = &[
     text: include_str!("skills/stitch-dev/SKILL.md"),
     files: &[],
     lazy: false,
+    group: None,
   },
   // For meeting threads (the meeting bot's): the bot's brief names it.
   BuiltInSkill {
@@ -1651,9 +1687,12 @@ pub const SKILLS: &[BuiltInSkill] = &[
     text: include_str!("skills/meeting/SKILL.md"),
     files: &[],
     lazy: false,
+    group: None,
   },
   // For the `browser` tools (design §2.18), offered while a browser is
-  // connected: `Shared::skills` leaves it out of the list otherwise.
+  // connected: `Shared::skills` leaves it out of the list otherwise. Its
+  // group's tools are lazy but `browser_screenshot`, whose image a
+  // script's `Tool.Call` cannot pass on (design §2.17).
   BuiltInSkill {
     name: "browser",
     description: "Work in the user's own Chrome (their profile, logged in as them) with the \
@@ -1661,7 +1700,11 @@ pub const SKILLS: &[BuiltInSkill] = &[
       input, hand logins and payments to them.",
     text: include_str!("skills/browser/SKILL.md"),
     files: &[],
-    lazy: false,
+    lazy: true,
+    group: Some(SkillGroup {
+      name: "browser",
+      listed: &["browser_screenshot"],
+    }),
   },
 ];
 

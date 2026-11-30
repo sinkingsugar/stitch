@@ -338,6 +338,95 @@ fn tool_key(tools: &[ToolDef]) -> String {
   h.finalize().to_hex()[..16].to_owned()
 }
 
+/// The eager tool declarations agy is given at most, in characters (each
+/// tool's name, description and schema as JSON: `declared`). agy drops
+/// eager MCP tools past about 60,000 of them, silently and largest first:
+/// they are neither declared to the model nor listed as lazy (measured
+/// 2026-11-30, agy 1.5.20, with a stub server serving Stitch's real
+/// schemas: 58 tools at 59.4K all there; at 67.2K `spawn` and `subscribe`
+/// gone; Stitch's full set, 70.5K, lost `spawn`, `subscribe` and
+/// `schedule`). Past this budget the lowest-priority tools are configured
+/// lazy (`eager: false`): agy lists them, and the model calls them
+/// through its `call_mcp_tool`, after reading their schema (`hook`).
+pub const EAGER_BUDGET: usize = 55_000;
+
+/// Tools never made lazy: the core of every turn.
+const ALWAYS_EAGER: &[&str] = &[
+  "spawn",
+  "send",
+  "wait",
+  "shell_run",
+  "edit_file",
+  "write_file",
+  "view_file",
+  // The way to Stitch's own lazy tools (design §2.17).
+  "otter_run",
+  "read_skill",
+];
+
+/// Tools rarely needed in a turn, made lazy first (after the browser's),
+/// the largest first.
+const LAZY_FIRST: &[&str] = &[
+  "schedule",
+  "subscribe",
+  "event_reply",
+  "offer_actions",
+  "suggest_replies",
+  "call_user",
+  "self_improve",
+  "report_issue",
+  "generate_image",
+  "decide",
+  "web_eval",
+  "watch_file",
+  "unwatch",
+  "zoom_image",
+  "read_thread",
+  "models",
+  "cancel",
+];
+
+/// A tool's declaration, as counted against `EAGER_BUDGET`.
+fn declared(t: &ToolDef) -> usize {
+  t.name.chars().count()
+    + t.description.chars().count()
+    + t.input_schema.to_string().chars().count()
+}
+
+/// The tools of `tools` to make lazy so the eager ones declare at most
+/// `budget` characters, by name: the browser's first, then `LAZY_FIRST`,
+/// then any other, the largest first in each; never `ALWAYS_EAGER`.
+fn over_budget(tools: &[ToolDef], budget: usize) -> Vec<String> {
+  let mut total: usize = tools.iter().map(declared).sum();
+  if total <= budget {
+    return Vec::new();
+  }
+  let rank = |t: &ToolDef| {
+    if t.name.starts_with("browser_") {
+      0
+    } else if LAZY_FIRST.contains(&t.name.as_str()) {
+      1
+    } else {
+      2
+    }
+  };
+  let mut candidates: Vec<&ToolDef> = tools
+    .iter()
+    .filter(|t| !ALWAYS_EAGER.contains(&t.name.as_str()))
+    .collect();
+  candidates.sort_by_key(|t| (rank(t), std::cmp::Reverse(declared(t))));
+  let mut out = Vec::new();
+  for t in candidates {
+    if total <= budget {
+      break;
+    }
+    total -= declared(t);
+    out.push(t.name.clone());
+  }
+  out.sort();
+  out
+}
+
 fn io_error(p: &Path, e: std::io::Error) -> Error {
   protocol(format!("{}: {e}", p.display()))
 }
@@ -606,9 +695,20 @@ impl Bridge {
         {"type": "command", "command": self.opts.hook, "timeout": 10}
       ]}]}}),
     )?;
+    let lazy = over_budget(tools, EAGER_BUDGET);
+    if !lazy.is_empty() {
+      eprintln!(
+        "antigravity: the tool set {key} declares more than agy keeps ({EAGER_BUDGET} characters \
+         eager); listed as lazy, called through agy's call_mcp_tool: {}",
+        lazy.join(", ")
+      );
+    }
     let eager: serde_json::Map<String, Value> = tools
       .iter()
-      .map(|t| (t.name.clone(), json!({"eager": true})))
+      .map(|t| {
+        let eager = !lazy.contains(&t.name);
+        (t.name.clone(), json!({ "eager": eager }))
+      })
       .collect();
     write_json(
       config.join("mcp_config.json"),
@@ -1362,6 +1462,85 @@ mod tests {
       (u.input_tokens, u.cache_read_tokens, u.output_tokens),
       (10, 5, 5)
     );
+  }
+
+  fn tool(name: &str, size: usize) -> ToolDef {
+    ToolDef {
+      name: name.into(),
+      description: "d".repeat(size),
+      input_schema: json!({}),
+    }
+  }
+
+  /// Past the budget, the browser's tools go lazy first, then the rarely
+  /// used, then the rest, the largest first; the core never.
+  #[test]
+  fn the_lowest_priority_tools_go_lazy_past_the_budget() {
+    let tools = [
+      tool("spawn", 5000),
+      tool("shell_run", 4000),
+      tool("browser_act", 1000),
+      tool("browser_tabs", 500),
+      tool("schedule", 3000),
+      tool("subscribe", 3500),
+      tool("notify", 900),
+      tool("web_eval", 100),
+      tool("github__search", 2000),
+    ];
+    let total: usize = tools.iter().map(declared).sum();
+    assert!(over_budget(&tools, total).is_empty());
+    // A little over: the larger browser tool is enough.
+    assert_eq!(over_budget(&tools, total - 10), ["browser_act"]);
+    assert_eq!(
+      over_budget(&tools, total - 1600),
+      ["browser_act", "browser_tabs", "subscribe"]
+    );
+    // Then the other rarely used ones, then the rest by size.
+    assert_eq!(
+      over_budget(&tools, 9500),
+      [
+        "browser_act",
+        "browser_tabs",
+        "github__search",
+        "notify",
+        "schedule",
+        "subscribe",
+        "web_eval"
+      ]
+    );
+    // However small the budget, the core stays.
+    let all = over_budget(&tools, 0);
+    assert!(
+      !all.iter().any(|n| n == "spawn" || n == "shell_run"),
+      "{all:?}"
+    );
+    assert_eq!(all.len(), tools.len() - 2);
+  }
+
+  /// The configuration agy reads says which tools are lazy.
+  #[test]
+  fn a_set_over_the_budget_is_configured_with_lazy_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Bridge::new(Options::new(dir.path()));
+    let mut tools = vec![tool("spawn", 5000), tool("schedule", 4000)];
+    tools.extend((0..12).map(|i| tool(&format!("browser_{i:02}"), 4000)));
+    let home = bridge.write_home("k", &tools, 1234, "tok").unwrap();
+    let config: Value = serde_json::from_str(
+      &std::fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap(),
+    )
+    .unwrap();
+    let listed = &config["mcpServers"]["stitch"]["tools"];
+    assert_eq!(listed["spawn"], json!({"eager": true}));
+    assert_eq!(listed["schedule"], json!({"eager": true}));
+    let lazy: Vec<&String> = listed
+      .as_object()
+      .unwrap()
+      .iter()
+      .filter(|(_, v)| v["eager"] == false)
+      .map(|(k, _)| k)
+      .collect();
+    // 57K in all: one 4K browser tool is enough.
+    assert_eq!(lazy, ["browser_00"]);
   }
 
   #[test]

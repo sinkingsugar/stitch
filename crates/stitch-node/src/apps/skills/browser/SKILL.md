@@ -11,6 +11,30 @@ your own (a tab group named after this thread) and tabs the user shares with
 you. The user sees what you do (a glow, your cursor and labels) and can
 **Stop**, **Take over** and **Hand back** at any moment.
 
+### Calling the tools
+
+`browser_screenshot` is in your tool list: call it directly (a script
+cannot pass its image on to you). The other `browser_*` tools are lazy
+while the otter skill is on: not in your tool list, called with
+`Tool.Call` in `otter_run`, their parameters given below when you read this
+with `read_skill`. The result is each tool's text; several calls in one run
+go in order, so a navigation and the read after it are one step:
+
+```otter
+{url: "https://example.com/"} | Tool.Call("browser_navigate") = went
+{interactive: true} | Tool.Call("browser_snapshot") = page
+f"{went}\n\n{page}"
+```
+
+Each call is approved as when called directly: another site, and the
+consequential intents (`purchase`, `send`, `delete`, `account`), still ask
+the user, the question saying it comes from otter_run. A call waiting for
+the user waits only as long as the run may last (otter_run's time limit,
+two minutes unless `[otter] timeout_secs` says otherwise): for a long wait
+(`browser_handoff`, a question nobody is there to answer yet), call that
+tool directly, by its name, as if it were listed. A failed call fails the
+run with what the tool said: wrap it in `Maybe` to go on.
+
 ### The loop
 
 1. **`browser_context` first**: which profiles are connected, the tab the

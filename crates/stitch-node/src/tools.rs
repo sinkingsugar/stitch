@@ -366,6 +366,39 @@ impl NodeTools {
     self.groups.contains(&group)
   }
 
+  /// The skill a built-in group's tool `name` is lazy behind here, if it
+  /// is (design §2.17): one of Stitch's own skills with the group
+  /// (`BuiltInSkill::group`), read here with `read_skill`, its tools lazy
+  /// and not among those it keeps listed, and `otter_run` there to call
+  /// it (without the `otter` skill, they are listed as before).
+  fn lazy_behind(&self, name: &str) -> Option<&'static str> {
+    if !self.otter.language {
+      return None;
+    }
+    crate::apps::SKILLS
+      .iter()
+      .find(|b| {
+        b.group_lazy().contains(&name)
+          && self
+            .remote_skills
+            .iter()
+            .any(|k| k.name == b.name && k.node == crate::apps::BUILT_IN)
+      })
+      .map(|b| b.name)
+  }
+
+  /// The lazy tools of `skill` here: its scripts' and its group's.
+  fn lazy_defs(&self, skill: &str) -> Vec<ToolDef> {
+    let mut out: Vec<ToolDef> = self.otter.lazy_of(skill).into_iter().cloned().collect();
+    out.extend(
+      self
+        .offered()
+        .into_iter()
+        .filter(|d| self.lazy_behind(&d.name) == Some(skill)),
+    );
+    out
+  }
+
   /// `read_skill` is offered: skills not here, or with lazy tools.
   fn reads_skills(&self) -> bool {
     !self.remote_skills.is_empty() || !self.otter.lazy_skills().is_empty()
@@ -745,7 +778,7 @@ impl NodeTools {
       "read_skill" => {
         let wanted = input.get("name").and_then(Value::as_str).unwrap_or("");
         let file = input.get("file").and_then(Value::as_str);
-        let lazy = self.otter.lazy_section(wanted).unwrap_or_default();
+        let lazy = crate::otter::lazy_section(&self.lazy_defs(wanted)).unwrap_or_default();
         let here = self
           .otter
           .lazy_skills()
@@ -809,12 +842,10 @@ impl NodeTools {
   }
 }
 
-impl ToolRunner for NodeTools {
-  fn prepare(&self) -> BoxFuture<'_, ()> {
-    Box::pin(self.mcp.prepare())
-  }
-
-  fn definitions(&self) -> Vec<ToolDef> {
+impl NodeTools {
+  /// Every tool the loop offers, lazy ones included (`definitions` lists
+  /// the rest).
+  fn offered(&self) -> Vec<ToolDef> {
     let mut out = Vec::new();
     // Where no program can start (iOS, visionOS), only for SSH hosts
     // (`ShellTools::definitions` offers none without).
@@ -930,6 +961,19 @@ impl ToolRunner for NodeTools {
     if !profiles.is_empty() {
       out.retain(|d| profiles.iter().all(|p| p.allows_tool(&d.name)));
     }
+    out
+  }
+}
+
+impl ToolRunner for NodeTools {
+  fn prepare(&self) -> BoxFuture<'_, ()> {
+    Box::pin(self.mcp.prepare())
+  }
+
+  fn definitions(&self) -> Vec<ToolDef> {
+    let mut out = self.offered();
+    // A group's tools lazy behind its skill are called with `Tool.Call`.
+    out.retain(|d| self.lazy_behind(&d.name).is_none());
     out
   }
 

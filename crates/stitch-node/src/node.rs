@@ -1871,6 +1871,19 @@ impl Shared {
           .into_iter()
           .map(|d| d.name.clone())
           .collect();
+        // Stitch's own skill with a group's tools lazy behind it, as
+        // `NodeTools::lazy_behind` decides (an app's thread has no
+        // `otter_run`).
+        if otter.language
+          && selection.bound.is_none()
+          && s.from.as_deref() == Some(crate::apps::BUILT_IN)
+          && let Some(b) = crate::apps::SKILLS.iter().find(|b| b.name == s.name)
+          && let Some(g) = &b.group
+          && group_offered(selection, fixer, g.name)
+        {
+          s.lazy_tools
+            .extend(b.group_lazy().into_iter().map(str::to_owned));
+        }
         s
       })
       .collect();

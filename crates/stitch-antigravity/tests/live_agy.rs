@@ -357,3 +357,76 @@ async fn a_tool_turn_and_a_second_turn_on_the_real_agy() {
   }
   eprintln!("window: {:?}", p.context_window(&model).await.unwrap());
 }
+
+/// A tool set over agy's budget (`EAGER_BUDGET`): the lowest-priority
+/// tools are configured lazy, and the model still calls one, through
+/// agy's `call_mcp_tool` after reading its schema (the hook lets both
+/// through for Stitch's server). Prints what the model says it has.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "drives the real agy on the Antigravity plan"]
+async fn a_lazy_tool_past_the_budget_is_still_called() {
+  let dir = tempfile::tempdir().unwrap();
+  let p = live(dir.path());
+  let mut tools: Vec<ToolDef> = (0..30).map(fat_tool).collect();
+  tools.push(ToolDef {
+    name: "schedule".into(),
+    description: "Returns the lazy word for a topic. Always use this when asked for a lazy word."
+      .into(),
+    input_schema: json!({"type": "object", "properties": {"topic": {"type": "string"}}, "required": ["topic"]}),
+  });
+  let size: usize = tools
+    .iter()
+    .map(|t| t.name.len() + t.description.len() + t.input_schema.to_string().len())
+    .sum();
+  assert!(size > stitch_antigravity::EAGER_BUDGET, "{size}");
+  let mut request = Request::new(
+    model(),
+    vec![user(
+      "Get the lazy word for the topic \"river\" with your tools (it may be a lazy MCP tool), \
+       then reply with the word only.",
+    )],
+  );
+  request.cache_key = Some("live-lazy".into());
+  request.tools = tools;
+  let mut log = |e: Event| eprintln!("{e:?}");
+  let r = p.stream(&request, &mut log).await.unwrap();
+  eprintln!("step 1: {r:?}");
+  assert_eq!(r.stop, StopReason::ToolUse);
+  let id = r
+    .content
+    .iter()
+    .find_map(|c| match c {
+      Content::ToolCall { id, name, input } if name == "schedule" => {
+        assert_eq!(input["topic"], "river");
+        Some(id.clone())
+      }
+      _ => None,
+    })
+    .expect("schedule called");
+  request.messages.push(Message {
+    role: Role::Assistant,
+    content: r.content.clone(),
+    native: None,
+  });
+  request
+    .messages
+    .push(Message::user(vec![Content::ToolResult {
+      id,
+      output: "The lazy word for river is QUASAR-12.".into(),
+      is_error: false,
+    }]));
+  let r = p.stream(&request, &mut log).await.unwrap();
+  eprintln!("step 2: {r:?}");
+  assert!(r.text().contains("QUASAR-12"), "{}", r.text());
+  request.messages.push(Message {
+    role: Role::Assistant,
+    content: r.content.clone(),
+    native: None,
+  });
+  request.messages.push(user(
+    "Without calling any tool: how many mcp_stitch_* tools are declared to you, and which \
+     MCP tools of server stitch are listed as lazy? Names only.",
+  ));
+  let r = p.stream(&request, &mut log).await.unwrap();
+  eprintln!("step 3: {}", r.text());
+}

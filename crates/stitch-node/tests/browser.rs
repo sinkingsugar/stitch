@@ -486,3 +486,91 @@ async fn what_the_user_points_at_reaches_the_thread() {
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
+
+/// The browser's tools but `browser_screenshot` are lazy behind its skill
+/// (design §2.17): out of the tool list, named in the skill's line,
+/// described by `read_skill`, and called with `Tool.Call` in `otter_run`,
+/// where each still asks as it does when called directly: another site,
+/// and a consequential intent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_browser_tools_are_lazy_and_a_scripts_calls_still_ask() {
+  let dir = tempfile::tempdir().unwrap();
+  let data = dir.path().join("data");
+  let code = "{action: \"new\" url: \"https://shop.example/cart\"} | Tool.Call(\"browser_tabs\") = opened\n\
+    {intent: \"purchase\" actions: [{type: \"click\" ref: \"ref_2\"}]} | Tool.Call(\"browser_act\") = bought\n\
+    f\"{opened}\\n{bought}\"";
+  let (base, sent) = serve(vec![
+    tool_call("r1", "read_skill", json!({"name": "browser"})),
+    tool_call("o1", "otter_run", json!({ "code": code })),
+    answer("Bought."),
+  ])
+  .await;
+  setup(&data, &dir.path().join("home"), &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let fake = Arc::new(Mutex::new(Fake::default()));
+  let _events = fake_extension(&data, fake.clone()).await;
+  let mut c = Client::connect(&data).await.unwrap();
+  let mut asked = Vec::new();
+  let mut results = Vec::new();
+  let done = c
+    .chat(&chat(None, "Buy what is in my cart"), |r| match r {
+      Reply::Approve { command, .. } => {
+        asked.push(command.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(stitch_node::tools::Decision::allow()).unwrap();
+        Some(rx)
+      }
+      Reply::ToolResult { ok, output } => {
+        results.push((*ok, output.clone()));
+        None
+      }
+      _ => None,
+    })
+    .await
+    .unwrap();
+  assert!(matches!(done, Reply::ChatDone { .. }), "{done:?}");
+  {
+    let bodies = sent.lock().unwrap();
+    let names: Vec<&str> = bodies[0]["tools"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|t| t["name"].as_str().unwrap())
+      .collect();
+    assert!(names.contains(&"browser_screenshot"), "{names:?}");
+    assert!(names.contains(&"otter_run") && names.contains(&"read_skill"));
+    assert!(
+      !names
+        .iter()
+        .any(|n| n.starts_with("browser_") && *n != "browser_screenshot"),
+      "{names:?}"
+    );
+    let system = bodies[0]["system"].to_string();
+    assert!(
+      system.contains("its tools browser_act, browser_context, browser_dialog")
+        && system.contains("called with Tool.Call in otter_run"),
+      "{system}"
+    );
+  }
+  let (ok, skill) = &results[0];
+  assert!(*ok, "{skill}");
+  assert!(
+    skill.contains("Tool.Call(\"browser_context\")") && skill.contains("## browser_navigate"),
+    "{skill}"
+  );
+  assert!(!skill.contains("## browser_screenshot"), "{skill}");
+  assert_eq!(asked.len(), 2, "{asked:?}");
+  assert!(
+    asked[0].starts_with("[from otter_run, Tool.Call] ")
+      && asked[0].contains("open https://shop.example/cart"),
+    "{asked:?}"
+  );
+  assert!(
+    asked[1].starts_with("[from otter_run, Tool.Call] ") && asked[1].contains("purchase"),
+    "{asked:?}"
+  );
+  let (ok, ran) = &results[1];
+  assert!(*ok && ran.contains("done: click"), "{ran}");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
