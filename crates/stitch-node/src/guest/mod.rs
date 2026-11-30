@@ -552,6 +552,7 @@ impl Vm {
     let (mut sink, mut source) = ws.split();
     let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let (dead, _) = watch::channel(None);
+    let mut lost = server.lost.clone();
     let vm = Arc::new(Vm {
       out,
       rid: AtomicU64::new(1),
@@ -593,6 +594,20 @@ impl Vm {
       reader.kill(
         "the Linux guest's web view went away (its page closed, or its web content process ended)",
       );
+    });
+    // The bridge's listener reclaimed (iOS, while the app was suspended):
+    // the guest can no longer read its image, so it is over.
+    let weak = Arc::downgrade(&vm);
+    tokio::spawn(async move {
+      let why = match lost.wait_for(|l| l.is_some()).await {
+        Ok(l) => l.clone().unwrap_or_default(),
+        Err(_) => return,
+      };
+      if let Some(vm) = weak.upgrade() {
+        vm.kill(&format!(
+          "the Linux guest's loopback bridge was lost ({why})"
+        ));
+      }
     });
     vm
   }
