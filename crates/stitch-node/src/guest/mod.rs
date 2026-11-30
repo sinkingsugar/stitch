@@ -1586,7 +1586,7 @@ impl Vm {
   }
 
   /// The mounts there are now (tests).
-  #[cfg(test)]
+  #[cfg(all(test, not(mobile)))]
   pub(crate) fn mounted(&self) -> Vec<(PathBuf, bool)> {
     self
       .mounts
