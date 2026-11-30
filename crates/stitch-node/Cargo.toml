@@ -76,7 +76,7 @@ hyper = { version = "1.12.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 # The web client's WebSocket (design §2.24) and the guest's, over hyper's
 # upgrade.
-tokio-tungstenite = { version = "0.28", default-features = false }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 http-body-util = "0.1.5"
 # The guest's work folder, walked without following links (`guest::fs`).
 rustix = { version = "1.1.5", features = ["fs"] }
