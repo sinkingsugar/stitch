@@ -243,6 +243,55 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
   )
   .await;
   assert!(ok && out.contains("42"), "{out}");
+  // Names are real addresses (the node's resolver), not the SDK's
+  // placeholders; UDP reaches a real DNS server.
+  let (ok, out, dns) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "cat /etc/resolv.conf; getent hosts dl-cdn.alpinelinux.org; dig +short +time=5 +tries=2 @1.1.1.1 one.one.one.one A", "timeout_secs": 30}),
+  )
+  .await;
+  assert!(ok && out.contains(wisp::RESOLVER), "{out}");
+  assert!(
+    out.contains("dl-cdn.alpinelinux.org") && !out.contains(" 198.18."),
+    "{out}"
+  );
+  assert!(out.contains("1.1.1.1") || out.contains("1.0.0.1"), "{out}");
+  // UDP to a socket of this device's network, and a port that refuses
+  // (the guest's own ICMP port unreachable).
+  if let Some(ip) = wisp::lan_address() {
+    let echo = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+      let mut b = [0u8; 1500];
+      while let Ok((n, from)) = echo.recv_from(&mut b).await {
+        let mut r = b"echo:".to_vec();
+        r.extend_from_slice(&b[..n]);
+        let _ = echo.send_to(&r, from).await;
+      }
+    });
+    let closed = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let script = format!(
+      "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.settimeout(5)\ns.connect(('{ip}',{port}))\ns.send(b'hi')\nprint(s.recv(100).decode())\nr=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\nr.settimeout(5)\nr.connect(('{ip}',{closed_port}))\ntry:\n  for _ in range(3):\n    r.send(b'x')\n    r.recv(10)\nexcept ConnectionRefusedError:\n  print('refused')\nexcept Exception as e:\n  print('other', type(e).__name__)\n"
+    );
+    std::fs::write(work.path().join("udp.py"), script).unwrap();
+    let (ok, out, _) = call(
+      &t,
+      &thread,
+      "shell_run",
+      json!({"command": "python3 /work/udp.py", "timeout_secs": 30}),
+    )
+    .await;
+    assert!(
+      ok && out.contains("echo:hi") && out.contains("refused"),
+      "{out}"
+    );
+  } else {
+    eprintln!("no non-loopback address here: UDP to this device's network not checked");
+  }
   // A full-screen program's screen.
   let (ok, out, _) = call(
     &t,
@@ -292,11 +341,12 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
     "the web view is torn down"
   );
   eprintln!(
-    "timings: first command (boot) {} ms, a command {} ms, git+jq+python3 {} ms, apk add {} ms, after a death {} ms",
+    "timings: first command (boot) {} ms, a command {} ms, git+jq+python3 {} ms, apk add {} ms, getent+dig {} ms, after a death {} ms",
     first.as_millis(),
     again.as_millis(),
     tools_took.as_millis(),
     apk.as_millis(),
+    dns.as_millis(),
     reboot.as_millis()
   );
   use_assets_dir(None);

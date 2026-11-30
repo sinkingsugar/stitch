@@ -6,11 +6,24 @@
 //! TCP stack ends in the page, each connection a Wisp stream to here,
 //! where a `TcpStream` carries it. Names are resolved here, by the
 //! system's resolver (the SDK gives the guest placeholder addresses and
-//! passes the name on). No UDP beyond the guest's DNS (refused: the SDK
-//! answers DNS itself). Wisp has no half-close: a guest's `shutdown(WR)`
-//! does not reach the server, and the server's end of data closes the
-//! stream both ways. The only policy: this device's own loopback is not
-//! reachable (the node's servers live there), the LAN and beyond are.
+//! passes the name on). UDP flows are Wisp UDP streams, each a connected
+//! `UdpSocket` here (one datagram, one DATA packet), dropped after
+//! `UDP_IDLE` quiet; a port that refuses (ICMP port unreachable here)
+//! closes the stream as refused, which the SDK turns into the guest's own
+//! port unreachable. Wisp has no half-close: a guest's `shutdown(WR)` does
+//! not reach the server (the SDK's client drops it), and the server's end
+//! of data closes the stream both ways. The only policy: this device's own
+//! loopback is not reachable (the node's servers live there), the LAN and
+//! beyond are.
+//!
+//! **Real names** (`RESOLVER`): the SDK's stack answers the guest's DNS
+//! with placeholder addresses (198.18.0.0/15) and hands a stream the name
+//! back. A session's `/etc/resolv.conf` names `RESOLVER` instead, a
+//! TEST-NET address no network has: its UDP port 53 is answered here, A
+//! and AAAA queries from the system's resolver (`getaddrinfo`: the
+//! device's own DNS, VPN and LAN names included), so programs see real
+//! addresses. Other types (MX, TXT, SRV) answer NOTIMP; `dig @1.1.1.1`
+//! asks a real server for them.
 //!
 //! Packets: `[type u8][stream u32 LE][payload]`; CONNECT (1) `[kind u8:
 //! 1 TCP, 2 UDP][port u16 LE][host]`, DATA (2), CONTINUE (3) `[credit u32
@@ -46,6 +59,13 @@ const REASON_BLOCKED: u8 = 72;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// A UDP stream with no datagram either way for this long is closed.
+const UDP_IDLE: Duration = Duration::from_secs(120);
+
+/// The guest's resolver (`/etc/resolv.conf` in a session), answered here:
+/// TEST-NET-1, which no network routes.
+pub(crate) const RESOLVER: &str = "192.0.2.53";
+
 fn packet(kind: u8, id: u32, payload: &[u8]) -> Vec<u8> {
   let mut p = Vec::with_capacity(5 + payload.len());
   p.push(kind);
@@ -78,6 +98,7 @@ struct Stream {
   /// Data for the socket; dropped to close it.
   tx: mpsc::UnboundedSender<Vec<u8>>,
   received: u32,
+  udp: bool,
   reader: tokio::task::AbortHandle,
 }
 
@@ -126,17 +147,18 @@ where
           let _ = out.send(packet(CLOSE, id, &[REASON_INVALID]));
           continue;
         };
-        if !tcp {
-          let _ = out.send(packet(CLOSE, id, &[REASON_INVALID]));
-          continue;
-        }
         let (tx, rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(stream(id, host, port, rx, out.clone(), ended_tx.clone()));
+        let task = if tcp {
+          tokio::spawn(stream(id, host, port, rx, out.clone(), ended_tx.clone()))
+        } else {
+          tokio::spawn(datagrams(id, host, port, rx, out.clone(), ended_tx.clone()))
+        };
         streams.insert(
           id,
           Stream {
             tx,
             received: 0,
+            udp: !tcp,
             reader: task.abort_handle(),
           },
         );
@@ -144,8 +166,10 @@ where
       DATA => {
         if let Some(s) = streams.get_mut(&id) {
           let _ = s.tx.send(payload.to_vec());
+          // UDP streams take no credit (the SDK sends their datagrams as
+          // they come).
           s.received += 1;
-          if s.received >= CREDIT / 2 {
+          if !s.udp && s.received >= CREDIT / 2 {
             s.received = 0;
             let _ = out.send(packet(CONTINUE, id, &CREDIT.to_le_bytes()));
           }
@@ -169,7 +193,8 @@ where
   let _ = writer.await;
 }
 
-async fn connect(host: &str, port: u16) -> Result<TcpStream, u8> {
+/// The addresses of `host` the guest may reach; why not, when none.
+async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, u8> {
   let addrs: Vec<SocketAddr> =
     match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port))).await {
       Ok(Ok(a)) => a.collect(),
@@ -184,6 +209,11 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, u8> {
       REASON_BLOCKED
     });
   }
+  Ok(allowed)
+}
+
+async fn connect(host: &str, port: u16) -> Result<TcpStream, u8> {
+  let allowed = resolve(host, port).await?;
   let mut last = REASON_UNREACHABLE;
   for a in allowed {
     match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(a)).await {
@@ -246,6 +276,173 @@ async fn stream(
   let _ = ended.send(id);
 }
 
+/// Why a UDP send or receive failed, as a CLOSE's reason: refused for a
+/// port unreachable (the guest gets its own).
+fn udp_reason(e: &std::io::Error) -> u8 {
+  if e.kind() == std::io::ErrorKind::ConnectionRefused {
+    REASON_REFUSED
+  } else {
+    REASON_UNREACHABLE
+  }
+}
+
+/// A UDP stream: a connected socket here, or the guest's resolver
+/// (`RESOLVER`) answered here.
+async fn datagrams(
+  id: u32,
+  host: String,
+  port: u16,
+  mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+  out: mpsc::UnboundedSender<Vec<u8>>,
+  ended: mpsc::UnboundedSender<u32>,
+) {
+  if host == RESOLVER {
+    if port == 53 {
+      while let Ok(Some(q)) = tokio::time::timeout(UDP_IDLE, rx.recv()).await {
+        let out = out.clone();
+        tokio::spawn(async move {
+          if let Some(r) = answer(&q).await {
+            let _ = out.send(packet(DATA, id, &r));
+          }
+        });
+      }
+      let _ = out.send(packet(CLOSE, id, &[REASON_DONE]));
+    } else {
+      let _ = out.send(packet(CLOSE, id, &[REASON_REFUSED]));
+    }
+    let _ = ended.send(id);
+    return;
+  }
+  let reason = async {
+    let to = resolve(&host, port).await?[0];
+    let bind: SocketAddr = if to.is_ipv4() {
+      ([0, 0, 0, 0], 0).into()
+    } else {
+      (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let sock = tokio::net::UdpSocket::bind(bind)
+      .await
+      .map_err(|_| REASON_UNREACHABLE)?;
+    sock.connect(to).await.map_err(|_| REASON_UNREACHABLE)?;
+    let mut buf = vec![0u8; 65_536];
+    loop {
+      tokio::select! {
+        d = tokio::time::timeout(UDP_IDLE, rx.recv()) => match d {
+          Ok(Some(d)) => {
+            if let Err(e) = sock.send(&d).await {
+              return Err(udp_reason(&e));
+            }
+          }
+          // The guest closed it, or it went quiet.
+          Ok(None) | Err(_) => return Ok(()),
+        },
+        r = sock.recv(&mut buf) => match r {
+          Ok(n) => {
+            if out.send(packet(DATA, id, &buf[..n])).is_err() {
+              return Ok(());
+            }
+          }
+          Err(e) => return Err(udp_reason(&e)),
+        },
+      }
+    }
+  }
+  .await;
+  let _ = out.send(packet(CLOSE, id, &[reason.err().unwrap_or(REASON_DONE)]));
+  let _ = ended.send(id);
+}
+
+/// A DNS query's name, type and class, and where its question ends; none
+/// for what is not one plain question.
+fn question(q: &[u8]) -> Option<(String, u16, u16, usize)> {
+  if q.len() < 12 || q[2] & 0x80 != 0 || u16::from_be_bytes([q[4], q[5]]) != 1 {
+    return None;
+  }
+  let mut labels = Vec::new();
+  let mut i = 12;
+  loop {
+    let n = *q.get(i)? as usize;
+    if n == 0 {
+      break;
+    }
+    if n & 0xc0 != 0 {
+      return None;
+    }
+    labels.push(std::str::from_utf8(q.get(i + 1..i + 1 + n)?).ok()?);
+    i += 1 + n;
+  }
+  let t = u16::from_be_bytes([*q.get(i + 1)?, *q.get(i + 2)?]);
+  let c = u16::from_be_bytes([*q.get(i + 3)?, *q.get(i + 4)?]);
+  Some((labels.join("."), t, c, i + 5))
+}
+
+/// The answer to a query (`rcode`, and `addrs` as A or AAAA records as
+/// asked), its question echoed.
+fn reply(q: &[u8], end: usize, qtype: u16, rcode: u8, addrs: &[std::net::IpAddr]) -> Vec<u8> {
+  let records: Vec<Vec<u8>> = addrs
+    .iter()
+    .filter_map(|a| match (a, qtype) {
+      (std::net::IpAddr::V4(v4), 1) => Some(v4.octets().to_vec()),
+      (std::net::IpAddr::V6(v6), 28) => Some(v6.octets().to_vec()),
+      _ => None,
+    })
+    .collect();
+  let mut r = q[..end].to_vec();
+  // A response, recursion desired as asked, recursion available.
+  r[2] = 0x80 | (q[2] & 0x01);
+  r[3] = 0x80 | (rcode & 0x0f);
+  r[6..8].copy_from_slice(&u16::try_from(records.len()).unwrap_or(0).to_be_bytes());
+  r[8..12].fill(0);
+  for d in records {
+    r.extend_from_slice(&[0xc0, 0x0c]);
+    r.extend_from_slice(&qtype.to_be_bytes());
+    r.extend_from_slice(&1u16.to_be_bytes());
+    r.extend_from_slice(&60u32.to_be_bytes());
+    r.extend_from_slice(&u16::try_from(d.len()).unwrap_or(0).to_be_bytes());
+    r.extend_from_slice(&d);
+  }
+  r
+}
+
+/// Answers a query to the guest's resolver from the system's.
+async fn answer(q: &[u8]) -> Option<Vec<u8>> {
+  let (name, qtype, qclass, end) = question(q)?;
+  if qclass != 1 || !matches!(qtype, 1 | 28) {
+    // NOTIMP.
+    return Some(reply(q, end, qtype, 4, &[]));
+  }
+  let looked = tokio::time::timeout(
+    Duration::from_secs(10),
+    tokio::net::lookup_host((name.as_str(), 0)),
+  )
+  .await;
+  Some(match looked {
+    Ok(Ok(found)) => {
+      let mut addrs: Vec<std::net::IpAddr> = Vec::new();
+      for a in found {
+        if !addrs.contains(&a.ip()) {
+          addrs.push(a.ip());
+        }
+      }
+      reply(q, end, qtype, 0, &addrs)
+    }
+    // NXDOMAIN (getaddrinfo does not tell it from a failure).
+    Ok(Err(_)) => reply(q, end, qtype, 3, &[]),
+    // SERVFAIL.
+    Err(_) => reply(q, end, qtype, 2, &[]),
+  })
+}
+
+/// This device's address on its network (the route to the internet's),
+/// for tests that need one the guest may reach.
+#[cfg(test)]
+pub(crate) fn lan_address() -> Option<std::net::IpAddr> {
+  let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+  s.connect("192.0.2.1:9").ok()?;
+  let ip = s.local_addr().ok()?.ip();
+  (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -263,6 +460,30 @@ mod tests {
   }
 
   #[test]
+  fn queries_are_answered_with_the_records_asked() {
+    let mut q = vec![0xab, 0xcd, 0x01, 0x20, 0, 1, 0, 0, 0, 0, 0, 0];
+    q.extend_from_slice(b"\x07example\x03org\x00\x00\x1c\x00\x01");
+    let (name, t, c, end) = question(&q).unwrap();
+    assert_eq!((name.as_str(), t, c, end), ("example.org", 28, 1, q.len()));
+    let addrs = [
+      "93.184.215.14".parse().unwrap(),
+      "2606:2800::1".parse().unwrap(),
+    ];
+    let r = reply(&q, end, t, 0, &addrs);
+    // One AAAA, the A left out.
+    assert_eq!(u16::from_be_bytes([r[6], r[7]]), 1);
+    assert_eq!(r.len(), q.len() + 12 + 16);
+    assert_eq!((r[2], r[3]), (0x81, 0x80));
+    let nx = reply(&q, end, t, 3, &[]);
+    assert_eq!((nx[3] & 0x0f, nx[7]), (3, 0));
+    // A response, or a cut question, is no query.
+    let mut resp = q.clone();
+    resp[2] |= 0x80;
+    assert!(question(&resp).is_none());
+    assert!(question(&q[..14]).is_none());
+  }
+
+  #[test]
   fn this_device_s_loopback_is_out_of_reach() {
     for (a, ok) in [
       ("127.0.0.1:80", false),
@@ -276,8 +497,9 @@ mod tests {
     }
   }
 
-  /// A Wisp client over a WebSocket to `serve`: the first credit, and
-  /// refusals as CLOSE with their reason (the end-to-end test carries
+  /// A Wisp client over a WebSocket to `serve`: the first credit,
+  /// refusals as CLOSE with their reason, UDP both ways and refused, the
+  /// resolver (the end-to-end test carries
   /// real data: `apk add` in the guest).
   #[tokio::test]
   async fn streams_carry_data_and_closes() {
@@ -314,15 +536,78 @@ mod tests {
     let closed = next(ws.next().await);
     assert_eq!((closed[0], closed[5]), (CLOSE, REASON_BLOCKED));
     assert_eq!(u32::from_le_bytes(closed[1..5].try_into().unwrap()), 7);
-    // UDP is refused.
-    let mut u = vec![2u8];
-    u.extend_from_slice(&53u16.to_le_bytes());
-    u.extend_from_slice(b"1.1.1.1");
-    ws.send(Message::Binary(packet(CONNECT, 8, &u).into()))
+    let udp = |port: u16, host: &str| {
+      let mut u = vec![2u8];
+      u.extend_from_slice(&port.to_le_bytes());
+      u.extend_from_slice(host.as_bytes());
+      u
+    };
+    // UDP: an echo carries a datagram both ways; a closed port is refused.
+    if let Some(ip) = lan_address() {
+      let echo = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+      let port = echo.local_addr().unwrap().port();
+      tokio::spawn(async move {
+        let mut b = [0u8; 100];
+        while let Ok((n, from)) = echo.recv_from(&mut b).await {
+          let _ = echo.send_to(&b[..n], from).await;
+        }
+      });
+      ws.send(Message::Binary(
+        packet(CONNECT, 8, &udp(port, &ip.to_string())).into(),
+      ))
       .await
       .unwrap();
+      ws.send(Message::Binary(packet(DATA, 8, b"ping").into()))
+        .await
+        .unwrap();
+      let d = next(ws.next().await);
+      assert_eq!((d[0], &d[5..]), (DATA, &b"ping"[..]));
+      let gone = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+      let closed_port = gone.local_addr().unwrap().port();
+      drop(gone);
+      ws.send(Message::Binary(
+        packet(CONNECT, 9, &udp(closed_port, &ip.to_string())).into(),
+      ))
+      .await
+      .unwrap();
+      for d in [&b"x"[..], b"y", b"z"] {
+        ws.send(Message::Binary(packet(DATA, 9, d).into()))
+          .await
+          .unwrap();
+      }
+      let closed = next(ws.next().await);
+      assert_eq!(
+        (closed[0], closed[5]),
+        (CLOSE, REASON_REFUSED),
+        "{closed:?}"
+      );
+    } else {
+      eprintln!("no non-loopback address here: UDP to a socket not checked");
+    }
+    // Loopback is refused for UDP too.
+    ws.send(Message::Binary(
+      packet(CONNECT, 11, &udp(53, "127.0.0.1")).into(),
+    ))
+    .await
+    .unwrap();
     let closed = next(ws.next().await);
-    assert_eq!((closed[0], closed[5]), (CLOSE, REASON_INVALID));
+    assert_eq!((closed[0], closed[5]), (CLOSE, REASON_BLOCKED));
+    // The resolver answers from the system's.
+    ws.send(Message::Binary(
+      packet(CONNECT, 10, &udp(53, RESOLVER)).into(),
+    ))
+    .await
+    .unwrap();
+    let mut q = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    q.extend_from_slice(b"\x09localhost\x00\x00\x01\x00\x01");
+    ws.send(Message::Binary(packet(DATA, 10, &q).into()))
+      .await
+      .unwrap();
+    let d = next(ws.next().await);
+    assert_eq!(d[0], DATA);
+    let r = &d[5..];
+    assert_eq!((r[0], r[1], r[3] & 0x0f), (0x12, 0x34, 0));
+    assert!(r.ends_with(&[127, 0, 0, 1]), "{r:?}");
     drop(ws);
     server.await.unwrap();
   }

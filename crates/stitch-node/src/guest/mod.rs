@@ -18,7 +18,9 @@
 //!   the guest's pty is the terminal, so every shell tool works as it does
 //!   elsewhere. Each runs bash as the guest's `user` in a mount namespace
 //!   of its own, the thread's working folder at `/work` (`fs`, served from
-//!   here, confined to that folder).
+//!   here, confined to that folder), its `/etc/resolv.conf` the node's
+//!   resolver (`wisp::RESOLVER`: real addresses, not the SDK's
+//!   placeholders).
 //! - **One guest per node**, booted at the first command, shared by every
 //!   session, stopped after `idle` with no terminal traffic and no command
 //!   running (its memory is the web view's, given back only when the view
@@ -401,9 +403,12 @@ mkdir -p "$d" {WORK}
 printf '%s' {rc} > "$d/rc"
 chown -R 1000:1000 "$d"
 chmod 700 "$d"
+printf 'nameserver %s\n' {resolver} > /run/stitch/resolv.conf
 cd /
-exec unshare -m sh -c 'mount --bind "$1" {WORK} && cd "$2" && exec setpriv --reuid=1000 --regid=1000 --init-groups env -i HOME=/home/user USER=user LOGNAME=user SHELL=/bin/bash TERM=xterm-256color LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin STITCH_THREAD="$3" bash --noprofile --rcfile "$4/rc" --noediting -i' sh {mount} {start} {thread} "$d"
+exec unshare -m sh -c 'mount --bind "$1" {WORK} && {{ [ "$5" != 1 ] || mount --bind /run/stitch/resolv.conf /etc/resolv.conf; }} && cd "$2" && exec setpriv --reuid=1000 --regid=1000 --init-groups env -i HOME=/home/user USER=user LOGNAME=user SHELL=/bin/bash TERM=xterm-256color LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin STITCH_THREAD="$3" bash --noprofile --rcfile "$4/rc" --noediting -i' sh {mount} {start} {thread} "$d" {net}
 "#,
+      resolver = wisp::RESOLVER,
+      net = u8::from(self.options.net),
       rc = q(&rc),
       mount = q(&mount),
       start = q(&start),

@@ -142,8 +142,9 @@ pub const GUEST: &str = "\nThis device runs no programs itself, but it has a Lin
 tools without `host` run in a Linux guest on this device (aarch64 Alpine Linux in a small \
 virtual machine inside a hidden web view). Its sessions start in /work, which is this \
 thread's working folder (changes there are the folder's); nothing else of this device is in \
-it. Installed: bash, coreutils, git, jq, python3, ripgrep, sqlite, curl, make and more; it \
-reaches the network, and `sudo apk add <package>` installs others. Everything outside /work \
+it. Installed: bash, coreutils, git, python3 with pip, node with npm, jq, yq, ripgrep, fd, sqlite, \
+curl, wget, ssh, rsync, dig, nc, vim and more. It reaches the network (TCP and UDP, real DNS; \
+no ping), and `sudo apk add <package>` installs others (build-base for a compiler). Everything outside /work \
 (packages added, files in ~ or /tmp) is lost when the guest restarts (the app restarted, it \
 stopped after being idle, or the system ended it): add packages again then. Commands there run \
 without asking. It is slower than a computer: builds and long jobs still go to one of the \
