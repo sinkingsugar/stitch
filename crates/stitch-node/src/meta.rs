@@ -98,6 +98,21 @@ pub fn read_only(index: &stitch_store::Index, thread: &RecordId) -> bool {
   })
 }
 
+/// Whether a thread has the Linux sandbox (design §2.32: the shell tools'
+/// host `linux` on a desktop): the user's switch (a `set` of `guest`
+/// the user wrote), else as it was created (`guest = true`: spawned with
+/// it by a thread that had it). Off by default; agents never switch it.
+pub fn guest_on(index: &stitch_store::Index, thread: &RecordId) -> bool {
+  if let Some(v) = index.current_user_value(thread, "guest").ok().flatten() {
+    return v.value.as_bool() == Some(true);
+  }
+  index
+    .record(thread)
+    .ok()
+    .flatten()
+    .is_some_and(|r| r.fields.get("guest").and_then(serde_json::Value::as_bool) == Some(true))
+}
+
 /// The model a thread runs on (design §2.7, "A thread's model",
 /// `provider/model`): the latest `set` of `model` the user's turns wrote
 /// (a turn typed into it on a model its client picked), else its record's

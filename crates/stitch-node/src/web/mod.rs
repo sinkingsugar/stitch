@@ -12,7 +12,7 @@
 #![cfg_attr(mobile, allow(dead_code))]
 
 #[cfg(not(mobile))]
-mod chrome;
+pub(crate) mod chrome;
 pub(crate) mod files;
 pub mod hosted;
 #[cfg(all(test, not(mobile)))]

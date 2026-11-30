@@ -359,6 +359,9 @@ pub struct Shells {
   /// session: the command line the next Enter runs begins with it, and is
   /// judged whole (design §2.28).
   pub(crate) pending: std::sync::Mutex<HashMap<String, String>>,
+  /// Sessions in a throwaway Linux guest of their own (`fresh`, design
+  /// §2.32): the guest goes when the session closes.
+  pub(crate) fresh: std::sync::Mutex<HashSet<String>>,
 }
 
 pub(crate) fn session_key(thread: &RecordId, name: &str) -> String {
@@ -1626,6 +1629,11 @@ impl Shells {
         .once
         .lock()
         .expect("once lock")
+        .retain(|k| !k.starts_with(&prefix));
+      self
+        .fresh
+        .lock()
+        .expect("fresh lock")
         .retain(|k| !k.starts_with(&prefix));
       keys.iter().filter_map(|k| sessions.remove(k)).collect()
     };

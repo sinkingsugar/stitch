@@ -1,0 +1,51 @@
+# The Linux shell plugin (design §2.32): what the node downloads, with the
+# user's consent, to run shells in a Linux guest inside a web view the host
+# app lends (iOS, where no programs run), or headless Chrome on a computer
+# (the shell tools' host `linux`). Nothing of it is bundled: the
+# node fetches these files when the user installs it, checks each against
+# its size and SHA-256, and serves its installed copy to the web view.
+#
+# The SDK is the npm registry's tarball of the pinned version; the tool
+# image is built by `just guest-assets` (tools/guest/build.mjs, whose
+# manifest.json gives the size and hash) and published as a release asset
+# of this repository (`just guest-assets-upload`). A new version is a new
+# directory: the old one is removed when the new one is installed.
+
+name = "Linux shell"
+version = "0.3.0-261129-61519ce+tools2"
+summary = """A Linux machine on this device for the agent's shell: Linux compiled to \
+WebAssembly runs unmodified Alpine Linux (aarch64) programs inside a hidden web view (on a \
+computer, headless Chrome 137 or newer). \
+Its tools: bash, coreutils, git, python3 with pip, Node.js with npm, jq, yq, ripgrep, fd, \
+sqlite, curl, wget, ssh, rsync, dig, vim and more; more with `apk add`. It reaches the internet for packages and downloads, sees only the \
+thread's working folder, and starts fresh when it restarts."""
+
+[[source]]
+name = "unkernel"
+about = "Linux 7.x compiled to WebAssembly, with kwemu (an aarch64 CPU in the kernel), and its JavaScript SDK"
+url = "https://github.com/pithings/unkernel"
+license = "MIT (the SDK) and GPL-2.0-only (the kernel)"
+
+[[source]]
+name = "Alpine Linux"
+about = "The guest's distribution: Alpine 3.24's packages for aarch64, as unkernel's own Alpine image, with the tools above added"
+url = "https://alpinelinux.org"
+license = "Each package under its own license (mostly GPL, MIT and BSD): https://pkgs.alpinelinux.org"
+
+[[file]]
+name = "sdk"
+url = "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261129-61519ce.tgz"
+size = 6850595
+sha256 = "bc59260593b515412e072c9184256b758416d46c17f18609c5090019e2349f5c"
+# The npm tarball: its package/dist/ is the SDK the page loads.
+unpack = "npm"
+
+[[file]]
+name = "image"
+url = "https://github.com/sinkingsugar/stitch/releases/download/guest-tools2/alpine-3.24.4-stitch-tools2.erofs.gz"
+size = 82945505
+sha256 = "a935ca4023b9c493db0903f3720fd3d939c7b987d9fff223d6a4798a6e1fe6eb"
+# Gzipped erofs: unpacked to image.erofs, checked again.
+unpack = "gzip"
+unpacked_size = 243781632
+unpacked_sha256 = "afe29d3b79e165144d7e1d7b41162cefba3fe2b8dae07ece6a16b043fe81757f"

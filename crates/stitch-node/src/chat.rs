@@ -604,6 +604,8 @@ pub struct Detached {
   /// Read-only (`approval = "read-only"`): what the rules do not allow is
   /// refused, never asked.
   pub read_only: bool,
+  /// Spawned with its parent's Linux sandbox (`guest = true`).
+  pub guest: bool,
   /// A fixer of Stitch (`fixer = true`): its shells and tools in the
   /// fixers' mode, whatever the node's (`selfimprove::is_fixer`).
   pub fixer: bool,
@@ -2988,6 +2990,9 @@ pub async fn send(
       }
       if d.read_only {
         draft = draft.field("approval", "read-only")?;
+      }
+      if d.guest {
+        draft = draft.field("guest", true)?;
       }
       if let Some((t, name)) = &d.app {
         draft = draft

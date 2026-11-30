@@ -5053,3 +5053,127 @@ async fn a_failed_compactions_summary_is_spent_still() {
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
+
+/// A thread's Linux sandbox (design §2.32) is off by default and the
+/// user's switch: the `linux` host is not offered, an agent cannot give it
+/// to a child, the user turns it on (a `set` by the user, synced), then
+/// the thread is offered it (where the guest can run: its files and a
+/// Chrome) and hands it on with `spawn`'s `guest`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_s_linux_sandbox_is_off_until_the_user_turns_it_on() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let spawn = |id: &str| {
+    tool_call(
+      id,
+      "spawn",
+      json!({"model": "anthropic/claude-haiku-5-5", "goal": "Look around in the sandbox", "guest": true, "wake": false}),
+    )
+  };
+  let (base, sent) = serve_routed(
+    r#"{"data": [{"id": "claude-opus-5-5"}, {"id": "claude-haiku-5-5"}]}"#,
+    "claude-haiku-5-5",
+    answer("Looked."),
+    vec![
+      answer("Hello."),
+      spawn("g1"),
+      answer("Refused."),
+      spawn("g2"),
+      answer("Spawned."),
+    ],
+  )
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  // The guest's files, where `just guest-assets` made them: the host is
+  // then offered once the switch is on (and a Chrome with JSPI is here).
+  let assets = std::env::var_os("HOME")
+    .map(|h| Path::new(&h).join(".cache/stitch/guest"))
+    .filter(|d| stitch_node::guest::Assets::in_dir(d).is_some());
+  stitch_node::guest::use_assets_dir(assets.clone());
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::ChatDone { thread, .. } = c.chat(&chat(None, "Hi"), |_| None).await.unwrap() else {
+    panic!()
+  };
+  let switch = |on: Option<bool>| Request::Guest {
+    thread: thread.clone(),
+    on,
+  };
+  let lines = |r: Reply| match r {
+    Reply::Lines(l) => l.join(" "),
+    other => panic!("{other:?}"),
+  };
+  assert_eq!(lines(c.request(&switch(None)).await.unwrap()), "off");
+  let hosts = |i: usize| -> Vec<String> {
+    sent.lock().unwrap().1[i]["tools"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|t| t["name"] == "shell_run")
+      .and_then(|t| {
+        t["input_schema"]["properties"]["host"]["enum"]
+          .as_array()
+          .cloned()
+      })
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|h| h.as_str().map(str::to_owned))
+      .collect()
+  };
+  assert!(!hosts(0).contains(&"linux".to_owned()), "off by default");
+  // Without it, an agent cannot give it.
+  let mut results = Vec::new();
+  let done = c
+    .chat(
+      &chat(Some(&thread), "Spawn a child with the sandbox"),
+      |r| {
+        if let Reply::ToolResult { output, .. } = r {
+          results.push(output.clone());
+        }
+        None
+      },
+    )
+    .await
+    .unwrap();
+  assert!(matches!(done, Reply::ChatDone { .. }), "{done:?}");
+  assert!(
+    results[0].contains("refused") && results[0].contains("Linux sandbox"),
+    "{results:?}"
+  );
+  // The user turns it on: a `set` the user wrote.
+  assert_eq!(lines(c.request(&switch(Some(true))).await.unwrap()), "on");
+  let sets = home_records(&home, "set");
+  let set = sets.iter().find(|s| s.fields["field"] == "guest").unwrap();
+  assert!(set.by_user && set.fields["value"] == true);
+  results.clear();
+  let done = c
+    .chat(&chat(Some(&thread), "Now spawn it"), |r| {
+      if let Reply::ToolResult { output, .. } = r {
+        results.push(output.clone());
+      }
+      None
+    })
+    .await
+    .unwrap();
+  assert!(matches!(done, Reply::ChatDone { .. }), "{done:?}");
+  assert!(!results[0].contains("refused"), "{results:?}");
+  // The child was made with it.
+  let child = home_records(&home, "thread")
+    .into_iter()
+    .find(|t| t.fields.get("goal").and_then(Value::as_str) == Some("Look around in the sandbox"))
+    .expect("the child's record");
+  assert_eq!(child.fields.get("guest"), Some(&json!(true)));
+  // Offered now, where the guest can run here.
+  let status = lines(c.request(&Request::GuestStatus).await.unwrap());
+  if status.contains("available: yes") {
+    assert!(hosts(3).contains(&"linux".to_owned()), "{:?}", hosts(3));
+  } else {
+    eprintln!("the guest cannot run here ({status}): the offer not checked");
+  }
+  // Off again.
+  assert_eq!(lines(c.request(&switch(Some(false))).await.unwrap()), "off");
+  stitch_node::guest::use_assets_dir(None);
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}

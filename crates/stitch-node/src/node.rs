@@ -1032,6 +1032,14 @@ impl Shared {
     // without asking, sandbox or not (a phone has none).
     let own = (place == &Place::Global && start.starts_with(self.data.join(THREAD_FOLDERS)))
       .then(|| start.clone());
+    // What the Linux guest mounts at /work (design §2.32): the thread's
+    // place, else its own folder; never the client's directory (a home).
+    // Its own folder is made when a session first mounts it.
+    let guest_work = place_dir
+      .clone()
+      .or_else(|| own.clone())
+      .map(|d| (d, false))
+      .or_else(|| thread.map(|t| (self.thread_folder(t), true)));
     let edits = crate::edits::Editing {
       cwd: start.clone(),
       place: place_dir.or(own),
@@ -1093,6 +1101,28 @@ impl Shared {
       ssh: (!fixer).then(|| Arc::downgrade(self)),
       notes: Default::default(),
       hazard: hazard.or(fixers_guard),
+      // The Linux guest (design §2.32): where no programs run, in the web
+      // view the app lent (the default local shell); on a desktop, in
+      // headless Chrome (`host: "linux"`), not for a fixer nor an app's
+      // thread. Offered once its plugin is installed.
+      guest: if stitch_shell::CAN_SPAWN && (fixer || app.is_some() || thread.is_none()) {
+        None
+      } else {
+        crate::guest::for_node(&self.data, &self.config)
+      },
+      // On a desktop, the thread has it only once the user turned its
+      // Linux sandbox on (read at each call).
+      guest_switch: match thread {
+        Some(t) if stitch_shell::CAN_SPAWN => {
+          let (node, t) = (Arc::downgrade(self), t.clone());
+          Some(crate::tools::GuestSwitch(Arc::new(move || {
+            node.upgrade().is_some_and(|s| s.guest_on(&t))
+          })))
+        }
+        _ => None,
+      },
+      guest_work,
+      fresh_opened: Default::default(),
     };
     NodeTools {
       shell,
@@ -2018,11 +2048,17 @@ impl Shared {
       }
     }
     if !stitch_shell::CAN_SPAWN {
-      out.push_str(
-        "\nNo programs run here: no shells and no browser, whatever earlier turns had. Read \
-         files and list directories with view_file, change them with edit_file and write_file; \
-         work that needs a machine goes to one of the user's others with `spawn`.\n",
-      );
+      let guest =
+        crate::guest::for_node(&self.data, &Default::default()).is_some_and(|g| g.available());
+      if guest {
+        out.push_str(crate::prompt::GUEST);
+      } else {
+        out.push_str(
+          "\nNo programs run here: no shells and no browser, whatever earlier turns had. Read \
+           files and list directories with view_file, change them with edit_file and write_file; \
+           work that needs a machine goes to one of the user's others with `spawn`.\n",
+        );
+      }
     }
     out
   }
@@ -2367,6 +2403,33 @@ impl Shared {
     .map_err(|e| Error::Config(e.to_string()))??;
     if on {
       self.shells.close_sessions(thread).await;
+    }
+    Ok(())
+  }
+
+  /// Whether a thread has the Linux sandbox (`meta::guest_on`).
+  pub(crate) fn guest_on(&self, thread: &RecordId) -> bool {
+    crate::meta::guest_on(&self.state().index.lock().expect("index lock"), thread)
+  }
+
+  /// Turns the Linux sandbox on or off for a thread, for the user (the
+  /// CLI, the TUI, the app, the web client; never a tool). Off, its guest
+  /// here stops and its sessions there end, saying why.
+  pub(crate) async fn set_guest(self: &Arc<Self>, thread: &RecordId, on: bool) -> Result<()> {
+    let (s, t) = (self.clone(), thread.clone());
+    tokio::task::spawn_blocking(move || {
+      crate::meta::set(
+        &s,
+        &t,
+        "guest",
+        on.into(),
+        stitch_records::Author::user(s.state().node.clone()),
+      )
+    })
+    .await
+    .map_err(|e| Error::Config(e.to_string()))??;
+    if !on {
+      crate::guest::thread_off(&self.data, thread.as_str()).await;
     }
     Ok(())
   }
@@ -6698,6 +6761,60 @@ where
         }
       }
       Request::MemoryAudit => Ok(Reply::Lines(s.memory.audit())),
+      Request::GuestStatus => {
+        let guest = crate::guest::for_node(&s.data, &s.config);
+        Ok(Reply::Lines(crate::guest::status(&s.data, guest.as_ref())))
+      }
+      Request::GuestSet { on } => {
+        let mut config = Config::load(&s.data)?;
+        config.guest.get_or_insert_with(Default::default).enabled = (!on).then_some(false);
+        config.save(&s.data)?;
+        crate::guest::for_node(&s.data, &s.config);
+        crate::guest::set_enabled(&s.data, on).await;
+        Ok(Reply::Lines(vec![
+          if on { "the Linux guest is on" } else { "the Linux guest is off" }.to_owned(),
+        ]))
+      }
+      Request::GuestInfo => {
+        let guest = crate::guest::for_node(&s.data, &s.config);
+        Ok(Reply::Lines(vec![
+          crate::guest::info(&s.data, guest.as_ref()).to_string(),
+        ]))
+      }
+      Request::GuestInstall => {
+        crate::guest::install(&s.data, |_, _, _| {}).await?;
+        Ok(Reply::Lines(vec![
+          "installed the Linux guest's plugin".to_owned(),
+        ]))
+      }
+      Request::Guest { thread, on } => {
+        let t: RecordId = thread.parse()?;
+        if let Some(on) = on {
+          s.set_guest(&t, on).await?;
+          if let Ok((root, _)) = s.thread_place(&t) {
+            let (s, repo) = (s.clone(), root.repo().clone());
+            tokio::spawn(async move { sync_one(&s, &repo).await });
+          }
+        }
+        Ok(Reply::Lines(vec![
+          if s.guest_on(&t) { "on" } else { "off" }.to_owned(),
+        ]))
+      }
+      Request::GuestReset { thread } => {
+        let names = crate::guest::reset(&s.data, thread.as_deref()).await?;
+        Ok(Reply::Lines(vec![if names.is_empty() {
+          "no Linux guest disk here yet".to_owned()
+        } else {
+          format!(
+            "{} Linux guest disk(s) made again, empty, at their next boot",
+            names.len()
+          )
+        }]))
+      }
+      Request::GuestRemove => {
+        crate::guest::uninstall(&s.data).await?;
+        Ok(Reply::Lines(vec!["removed the Linux guest's plugin".into()]))
+      }
       // Every transcript parsed: off the runtime's workers.
       Request::MemoryNotes => {
         let s = s.clone();

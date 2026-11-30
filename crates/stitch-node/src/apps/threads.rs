@@ -1972,6 +1972,7 @@ async fn create(s: &Arc<Shared>, owner: &Owner, n: &ThreadNeeds, body: &[u8]) ->
     remember: false,
     recall: false,
     read_only: false,
+    guest: false,
     scheduled: None,
     fixer: false,
     app: Some((owner.thread.clone(), owner.name.clone())),

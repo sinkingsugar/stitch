@@ -1572,6 +1572,50 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
               }
             });
           }
+          Action::Sandbox { thread, on } => {
+            let (tx, data, exe) = (tx.clone(), store.data.clone(), exe.clone());
+            tokio::spawn(async move {
+              let asked = async {
+                Client::connect_or_start(&data, &exe)
+                  .await?
+                  .request(&Request::Guest { thread, on })
+                  .await
+              }
+              .await;
+              let said = match asked {
+                Ok(Reply::Lines(l)) if l.first().is_some_and(|w| w == "on") => {
+                  "This thread's Linux sandbox is on: its shell tools offer the host `linux` \
+                   (from its next turn)."
+                    .to_owned()
+                }
+                Ok(Reply::Lines(_)) => "This thread's Linux sandbox is off.".to_owned(),
+                Ok(Reply::Error(e)) => format!("Error: {e}"),
+                Ok(other) => format!("Error: unexpected reply: {other:?}"),
+                Err(e) => format!("Error: {e}"),
+              };
+              let _ = tx.send(UiEvent::Notice(said));
+            });
+          }
+          Action::Guest(crate::tui::app::GuestCmd::Consent) => {
+            app.out.push(Printed::Notice(guest_consent()));
+          }
+          Action::Guest(cmd) => {
+            use crate::tui::app::GuestCmd;
+            let req = match cmd {
+              GuestCmd::Status | GuestCmd::Consent => Request::GuestStatus,
+              GuestCmd::On => Request::GuestSet { on: true },
+              GuestCmd::Off => Request::GuestSet { on: false },
+              GuestCmd::Reset => Request::GuestReset { thread: None },
+              GuestCmd::Remove => Request::GuestRemove,
+              GuestCmd::Install => {
+                app.out.push(Printed::Notice(
+                  "Downloading the Linux guest's plugin (about 85 MB, each file checked)…".into(),
+                ));
+                Request::GuestInstall
+              }
+            };
+            side_request(&tx, &store, &exe, req);
+          }
           Action::OpenApp(what) => {
             side_request(&tx, &store, &exe, Request::AppOpen { what });
           }
@@ -2408,6 +2452,26 @@ fn mark_opened(store: &Store, exe: &std::path::Path, thread: Option<&str>) {
       let _ = c.request(&Request::Opened { thread }).await;
     }
   });
+}
+
+/// The consent dialog's text for `/guest install` (as the app's and
+/// `stitch guest install`'s).
+fn guest_consent() -> String {
+  let m = stitch_node::guest::manifest();
+  let mut out = format!("{} {}\n\n{}\n\nMade of:\n", m.name, m.version, m.summary);
+  for s in &m.sources {
+    out.push_str(&format!(
+      "  {}: {}\n    {}\n    License: {}\n",
+      s.name, s.about, s.url, s.license
+    ));
+  }
+  out.push_str(&format!(
+    "\nIt downloads {} MB ({} MB on disk), each file checked against its pinned SHA-256.\n\
+     Type `/guest install yes` to install it.",
+    m.download_size() >> 20,
+    stitch_node::guest::plugin::installed_size() >> 20
+  ));
+  out
 }
 
 fn side_request(

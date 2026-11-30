@@ -201,6 +201,9 @@ pub struct Outcome {
   /// The screen, when a full-screen program is showing.
   pub screen: Option<String>,
   pub elapsed: Duration,
+  /// How the shell ended, when the session has (`Status::Closed`): its
+  /// exit status, or what its remote end said (a guest stopped, and why).
+  pub ended: Option<String>,
 }
 
 /// What `wait_for` waits for.
@@ -1564,6 +1567,21 @@ impl Session {
         Err(_) => continue,
       }
     }
+    // Ended: how, once its backend said (a moment after its output ended).
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+      loop {
+        {
+          let s = self.inner.state.lock().expect("state lock");
+          if !s.ended || s.exited.is_some() {
+            return;
+          }
+        }
+        if rx.changed().await.is_err() {
+          return;
+        }
+      }
+    })
+    .await;
     Ok(self.outcome(from, prompts_before, started.elapsed()))
   }
 
@@ -1594,12 +1612,16 @@ impl Session {
     let screen = s.screen.screen();
     let shown = (screen.alternate_screen() && !matches!(status, Status::AtPrompt { .. }))
       .then(|| screen.contents());
+    let ended = (status == Status::Closed)
+      .then(|| s.exited.clone())
+      .flatten();
     Outcome {
       status,
       output,
       truncated,
       screen: shown,
       elapsed,
+      ended,
     }
   }
 
@@ -2163,6 +2185,23 @@ mod tests {
       .unwrap();
     assert_eq!(o.output, "built");
     s.close().await;
+  }
+
+  /// A session that ends under a command says how (`Outcome::ended`):
+  /// its shell's exit here, a remote end's reason elsewhere (a Linux
+  /// guest removed or its web view gone, issue 86sm), never a bare
+  /// "ended".
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_session_ended_under_a_command_says_how() {
+    let s = Session::spawn(Config::new(std::env::temp_dir()))
+      .await
+      .unwrap();
+    let o = s
+      .run("exit 3", Wait::prompt(Duration::from_secs(10)))
+      .await
+      .unwrap();
+    assert_eq!(o.status, Status::Closed);
+    assert_eq!(o.ended.as_deref(), Some("the shell exited with status 3"));
   }
 
   #[test]

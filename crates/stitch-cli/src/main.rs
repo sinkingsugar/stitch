@@ -559,6 +559,10 @@ enum Command {
   /// Memory: what was said and seen, recalled across conversations.
   #[command(subcommand)]
   Memory(MemoryCommand),
+  /// The Linux guest (an ephemeral Alpine VM in headless Chrome, the
+  /// shell tools' host `linux`): its plugin, installed with consent.
+  #[command(subcommand)]
+  Guest(GuestCommand),
   /// Folders outside git: the same `~` path is the same folder on every
   /// node; these join or part others.
   #[command(subcommand)]
@@ -1169,6 +1173,15 @@ enum ScheduleCommand {
 
 #[derive(Subcommand)]
 enum ThreadCommand {
+  /// A thread's Linux sandbox (the shell tools' host `linux`, an Alpine
+  /// VM in headless Chrome with only its folder): shown, or turned `on` or
+  /// `off`. Off by default; the user's switch, never an agent's.
+  Guest {
+    /// A thread ID, or `last`.
+    id: String,
+    /// `on` or `off`.
+    state: Option<String>,
+  },
   /// A thread's tools: listed, or changed first (`+github -web
   /// +github__get_*`; groups: shell, web, viewer, weave, memory).
   Tools {
@@ -1248,6 +1261,39 @@ enum ProjectCommand {
     /// The project, by name or ID, when several have this origin.
     #[arg(long)]
     project: Option<String>,
+  },
+}
+
+#[derive(Subcommand)]
+enum GuestCommand {
+  /// Its plugin, its host (headless Chrome here, 137 or newer), and
+  /// whether it runs.
+  Status,
+  /// Download its plugin (unkernel's SDK and an Alpine tool image, about
+  /// 80 MB), after showing what it is, its sources and licenses.
+  Install {
+    /// Do not ask.
+    #[arg(long, short)]
+    yes: bool,
+    /// Install from a directory holding the pinned files as they download
+    /// (`just guest-assets`' output), checked the same; nothing fetched.
+    #[arg(long)]
+    from: Option<PathBuf>,
+  },
+  /// Remove its plugin: running guests stop, their sessions ended.
+  Remove,
+  /// Turn it on for this node (`[guest] enabled`; on when installed).
+  On,
+  /// Turn it off without removing it: no `linux` host, no guest started,
+  /// running ones stopped.
+  Off,
+  /// Wipe the guests' disks (packages and files outside /work): every
+  /// one, or a thread's on a desktop; each is made again, empty, at its
+  /// next boot, and a running one stops.
+  Reset {
+    /// Only this thread's guest's disk.
+    #[arg(long)]
+    thread: Option<String>,
   },
 }
 
@@ -2454,6 +2500,26 @@ async fn attach(cli: &Cli, id: &str) -> Result<bool> {
   Ok(ended?)
 }
 
+/// The Linux guest's status: the node's, else as this process sees it.
+fn guest_status(data: &Path) -> Result<Vec<String>> {
+  let settings = Config::load(data)?;
+  runtime()?.block_on(async {
+    match Client::connect(data).await {
+      Ok(mut c) => match c.request(&Request::GuestStatus).await {
+        Ok(Reply::Lines(lines)) => Ok(lines),
+        Ok(_) => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+      },
+      Err(stitch_node::Error::NotRunning) => {
+        let mut lines = stitch_node::guest::status_here(data, &settings);
+        lines.push("(no node runs here)".into());
+        Ok(lines)
+      }
+      Err(e) => Err(e.into()),
+    }
+  })
+}
+
 fn stop_node(cli: &Cli) -> Result<bool> {
   let data = data_dir(cli)?;
   if !stitch_node::running(&data) {
@@ -2797,6 +2863,13 @@ fn run(cli: Cli) -> Result<()> {
               }
               println!("repositories: {}", repos.join(", "));
               println!("peers: {}", peers.join(", "));
+              // An older node does not know it: nothing said.
+              if let Ok(Reply::Lines(lines)) = c.request(&Request::GuestStatus).await {
+                println!("linux guest:");
+                for l in lines {
+                  println!("  {l}");
+                }
+              }
             }
           }
           Err(stitch_node::Error::NotRunning) => println!("no node runs"),
@@ -4243,13 +4316,46 @@ fn run(cli: Cli) -> Result<()> {
       })?;
     }
     Command::Thread {
+      action: Some(ThreadCommand::Guest { id, state }),
+      ..
+    } => {
+      let on = match state.as_deref() {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => return Err(format!("`{other}`: on or off").into()),
+      };
+      let id = match id.as_str() {
+        "last" => last_thread(&cli)?.to_string(),
+        _ => id.clone(),
+      };
+      let reply = runtime()?.block_on(async {
+        client(&cli)
+          .await?
+          .request(&Request::Guest {
+            thread: id.clone(),
+            on,
+          })
+          .await
+          .map_err(Box::<dyn Error>::from)
+      })?;
+      match reply {
+        Reply::Lines(lines) => println!("thread {id}: Linux sandbox {}", lines.join(" ")),
+        Reply::Error(e) => return Err(e.into()),
+        other => return Err(format!("unexpected reply: {other:?}").into()),
+      }
+    }
+    Command::Thread {
       action: Some(action),
       ..
     } => {
       let (id, changes, skills) = match action {
         ThreadCommand::Tools { id, changes } => (id, changes, false),
         ThreadCommand::Skills { id, changes } => (id, changes, true),
-        ThreadCommand::Rm { .. } | ThreadCommand::Share { .. } | ThreadCommand::Import { .. } => {
+        ThreadCommand::Rm { .. }
+        | ThreadCommand::Share { .. }
+        | ThreadCommand::Import { .. }
+        | ThreadCommand::Guest { .. } => {
           unreachable!("matched above")
         }
       };
@@ -5068,6 +5174,139 @@ fn run(cli: Cli) -> Result<()> {
         stop_node(&cli)?;
         println!("memory starts with the node's next start (the next command)");
       }
+    }
+    Command::Guest(GuestCommand::Status) => {
+      let data = data_dir(&cli)?;
+      for l in guest_status(&data)? {
+        println!("{l}");
+      }
+    }
+    Command::Guest(GuestCommand::Install { yes, from }) => {
+      let data = data_dir(&cli)?;
+      if stitch_node::guest::installed(&data) {
+        println!("the Linux guest's plugin is installed already");
+        return Ok(());
+      }
+      let m = stitch_node::guest::manifest();
+      println!("{} {}\n", m.name, m.version);
+      println!("{}\n", m.summary);
+      println!("Made of:");
+      for src in &m.sources {
+        println!(
+          "  {}: {}\n    {}\n    License: {}",
+          src.name, src.about, src.url, src.license
+        );
+      }
+      println!(
+        "\nIt downloads {} MB ({} MB on disk) into {}, each file checked against its pinned SHA-256.",
+        m.download_size() >> 20,
+        stitch_node::guest::plugin::installed_size() >> 20,
+        data.join("plugins").display()
+      );
+      if !*yes {
+        use std::io::{BufRead, IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+          return Err("not installed: read the above, then run again with --yes".into());
+        }
+        print!("Install it? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+          println!("not installed");
+          return Ok(());
+        }
+      }
+      let mut last = (String::new(), 0u64);
+      let progress = |name: &str, got: u64, total: u64| {
+        let mb = got >> 20;
+        if last.0 != name || mb >= last.1 + 10 || (total > 0 && got == total) {
+          last = (name.to_owned(), mb);
+          eprint!("\r{name}: {mb} / {} MB   ", total >> 20);
+        }
+      };
+      runtime()?.block_on(async {
+        match from {
+          Some(dir) => stitch_node::guest::plugin::install_from(&data, dir, progress).await,
+          None => stitch_node::guest::plugin::install(&data, progress).await,
+        }
+      })?;
+      eprintln!();
+      println!("installed: the shell tools offer the host `linux` from the next turn");
+      for l in guest_status(&data)? {
+        println!("  {l}");
+      }
+    }
+    Command::Guest(GuestCommand::Reset { thread }) => {
+      let data = data_dir(&cli)?;
+      runtime()?.block_on(async {
+        match Client::connect(&data).await {
+          Ok(mut c) => {
+            if let Reply::Lines(lines) = c
+              .request(&Request::GuestReset {
+                thread: thread.clone(),
+              })
+              .await?
+            {
+              for l in lines {
+                println!("{l}");
+              }
+            }
+          }
+          Err(stitch_node::Error::NotRunning) => {
+            let names = stitch_node::guest::reset(&data, thread.as_deref()).await?;
+            println!(
+              "{} Linux guest disk(s) made again, empty, at their next boot",
+              names.len()
+            );
+          }
+          Err(e) => return Err(Box::<dyn Error>::from(e)),
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Guest(c @ (GuestCommand::On | GuestCommand::Off)) => {
+      let on = matches!(c, GuestCommand::On);
+      let data = data_dir(&cli)?;
+      runtime()?.block_on(async {
+        match Client::connect(&data).await {
+          Ok(mut c) => {
+            if let Reply::Lines(lines) = c.request(&Request::GuestSet { on }).await? {
+              for l in lines {
+                println!("{l}");
+              }
+            }
+          }
+          Err(stitch_node::Error::NotRunning) => {
+            let mut config = Config::load(&data)?;
+            config.guest.get_or_insert_with(Default::default).enabled = (!on).then_some(false);
+            config.save(&data)?;
+            println!("the Linux guest is {}", if on { "on" } else { "off" });
+          }
+          Err(e) => return Err(Box::<dyn Error>::from(e)),
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Guest(GuestCommand::Remove) => {
+      let data = data_dir(&cli)?;
+      runtime()?.block_on(async {
+        match Client::connect(&data).await {
+          Ok(mut c) => {
+            if let Reply::Lines(lines) = c.request(&Request::GuestRemove).await? {
+              for l in lines {
+                println!("{l}");
+              }
+            }
+          }
+          Err(stitch_node::Error::NotRunning) => {
+            stitch_node::guest::plugin::uninstall(&data)?;
+            println!("removed the Linux guest's plugin");
+          }
+          Err(e) => return Err(Box::<dyn Error>::from(e)),
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
     }
     Command::Memory(MemoryCommand::Status) => {
       runtime()?.block_on(async {

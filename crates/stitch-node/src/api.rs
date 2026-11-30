@@ -243,6 +243,39 @@ pub enum Request {
   /// Every unasked note's memories with their measures and outcome, as
   /// tab-separated lines (header first): what recalibrating takes.
   MemoryNotes,
+  /// The Linux guest (design §2.32): its plugin, host and whether it runs,
+  /// as lines (`stitch guest status`).
+  GuestStatus,
+  /// Removes the Linux guest's plugin: running guests stop, their
+  /// sessions ended saying so.
+  GuestRemove,
+  /// Resets the Linux guest's data disks (`thread`'s on a desktop, else
+  /// all): made again, empty, at their next boot; running ones stop.
+  GuestReset {
+    thread: Option<String>,
+  },
+  /// Turns the Linux guest on or off on this node (`[guest] enabled`,
+  /// kept in its config): off, no `linux` host and no guest started,
+  /// running ones stopped.
+  GuestSet {
+    on: bool,
+  },
+  /// The Linux guest as a client shows it: `Reply::Lines([json])` (its
+  /// state, status lines, and the consent dialog's text: summary, sizes,
+  /// sources with their URLs and licenses).
+  GuestInfo,
+  /// Downloads and installs the Linux guest's plugin: the user agreed to
+  /// the consent text `GuestInfo` gave. Answers once it is installed.
+  GuestInstall,
+  /// A thread's Linux sandbox (the shell tools' `linux` host on a
+  /// desktop): switched on or off by the user (`on`), or just read.
+  /// `Reply::Lines(["on" | "off"])`.
+  Guest {
+    thread: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    on: Option<bool>,
+  },
   /// Takes a thread out of memory (`on: false`) or brings it back. The
   /// thread as for `Chat` (`last`: the latest of the place `cwd` is in).
   Remember {
@@ -1831,6 +1864,16 @@ mod wire_tests {
       },
       MemoryAudit,
       MemoryNotes,
+      GuestStatus,
+      GuestRemove,
+      GuestReset { thread: some("t") },
+      GuestSet { on: true },
+      GuestInfo,
+      GuestInstall,
+      Guest {
+        thread: s("t"),
+        on: Some(true),
+      },
       Remember {
         thread: s("t"),
         on: true,

@@ -188,6 +188,33 @@ hazard-eval:
 loose-ends-eval:
     GEMINI_API_KEY="$(stitch secret get gemini --reveal)" cargo test -p stitch-node --lib loose::eval -- --ignored --nocapture
 
+# The Linux guest plugin's files (design §2.32): the pinned unkernel SDK
+# from its npm tarball, and the tool image (unkernel's Alpine with the
+# tools agents use) built in a guest booted here, into ~/.cache/stitch/guest
+# (`out=` another directory). Needs Node 24 or newer (JSPI) and the
+# network. Its manifest.json gives what crates/stitch-node/src/guest/
+# plugin.toml pins; the guest's end-to-end test (`cargo test -p stitch-node
+# --lib guest::`, with a Chrome) runs against this directory
+# (STITCH_GUEST_ASSETS names another).
+guest-assets out="":
+    node tools/guest/build.mjs {{ if out != "" { "--out " + out } else { "" } }}
+
+# Publish the tool image `just guest-assets` built, as the release asset
+# plugin.toml's `image` URL names (`guest-tools<N>`, N the image's revision):
+# a maintainer's step, with `gh` signed in. Check plugin.toml's size and
+# sha256 against manifest.json first.
+guest-assets-upload dir="~/.cache/stitch/guest":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir="$(eval echo {{dir}})"
+    gz="$(node -e 'const m=require(process.argv[1]); console.log(m.image.gz.file)' "$dir/manifest.json")"
+    rev="$(echo "$gz" | sed -n 's/.*stitch-tools\([0-9]*\)\.erofs\.gz/\1/p')"
+    tag="guest-tools$rev"
+    grep -q "$(node -e 'const m=require(process.argv[1]); console.log(m.image.gz.sha256)' "$dir/manifest.json")" crates/stitch-node/src/guest/plugin.toml \
+      || { echo "plugin.toml does not pin $gz's sha256 (see $dir/manifest.json)"; exit 1; }
+    gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "Linux guest tools, revision $rev" --notes "The Linux guest plugin's tool image (design §2.32): unkernel's Alpine image with the tools agents use. Fetched by the node, with the user's consent, as plugin.toml pins it."
+    gh release upload "$tag" "$dir/$gz" --clobber
+
 # Build the web client (design §2.24) into apps/client/dist/, which is
 # committed and embedded in the node. The protocol version the client says in
 # `Request::Hello` is stamped from stitch-node's `VERSION` (crate version and
