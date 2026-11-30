@@ -1,6 +1,7 @@
 # The Linux shell plugin (design §2.32): what the node downloads, with the
 # user's consent, to run shells in a Linux guest inside a web view the host
-# app lends (iOS, where no programs run). Nothing of it is bundled: the
+# app lends (iOS, where no programs run), or headless Chrome on a computer
+# (the shell tools' host `linux`). Nothing of it is bundled: the
 # node fetches these files when the user installs it, checks each against
 # its size and SHA-256, and serves its installed copy to the web view.
 #
@@ -13,10 +14,11 @@
 name = "Linux shell"
 version = "0.3.0-261129-61519ce+tools2"
 summary = """A Linux machine on this device for the agent's shell: Linux compiled to \
-WebAssembly runs unmodified Alpine Linux (aarch64) programs inside a hidden web view. \
+WebAssembly runs unmodified Alpine Linux (aarch64) programs inside a hidden web view (on a \
+computer, headless Chrome 137 or newer). \
 Its tools: bash, coreutils, git, python3 with pip, Node.js with npm, jq, yq, ripgrep, fd, \
 sqlite, curl, wget, ssh, rsync, dig, vim and more; more with `apk add`. It reaches the internet for packages and downloads, sees only the \
-thread's working folder, and starts fresh when the app restarts."""
+thread's working folder, and starts fresh when it restarts."""
 
 [[source]]
 name = "unkernel"

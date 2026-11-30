@@ -139,8 +139,8 @@ not every step."
 /// Said each turn where no programs run but the Linux guest is installed
 /// (design §2.32): the shell tools without `host` run in it.
 pub const GUEST: &str = "\nThis device runs no programs itself, but it has a Linux shell: the shell \
-tools without `host` run in a Linux guest on this device (aarch64 Alpine Linux in a small \
-virtual machine inside a hidden web view). Its sessions start in /work, which is this \
+tools without `host` (or with `host: \"linux\"`, the same sessions) run in a Linux guest on \
+this device (aarch64 Alpine Linux in a small virtual machine inside a hidden web view). Its sessions start in /work, which is this \
 thread's working folder (changes there are the folder's); nothing else of this device is in \
 it. Installed: bash, coreutils, git, python3 with pip, node with npm, jq, yq, ripgrep, fd, sqlite, \
 curl, wget, ssh, rsync, dig, nc, vim and more. It reaches the network (TCP and UDP, real DNS; \

@@ -32,6 +32,9 @@ pub(crate) struct Chrome {
   /// The user agent to launch with, by executable: `None` when its own
   /// is already a windowed browser's.
   agent: Mutex<Option<(PathBuf, Option<String>)>>,
+  /// Launched under a windowed browser's user agent (pages read by the
+  /// web tools); not for the Linux guest's pages, which fetch nothing.
+  windowed: bool,
 }
 
 /// The page area pages are read and shot in: a laptop's.
@@ -126,6 +129,16 @@ impl Chrome {
       settings,
       live: Arc::new(Mutex::new(None)),
       agent: Mutex::new(None),
+      windowed: true,
+    }
+  }
+
+  /// A browser of its own, under its own agent (launched once): the Linux
+  /// guest's (design §2.32), apart from the web tools' pages.
+  pub fn plain(data: &Path, settings: BrowserSettings) -> Chrome {
+    Chrome {
+      windowed: false,
+      ..Chrome::new(data, settings)
     }
   }
 
@@ -157,6 +170,7 @@ impl Chrome {
       .filter(|(p, _)| *p == exe)
       .map(|(_, a)| a.clone());
     let started = match known {
+      _ if !self.windowed => launch(&exe, None).await?,
       Some(agent) => launch(&exe, agent.as_deref()).await?,
       None => {
         let (mut first, handler, profile) = launch(&exe, None).await?;
@@ -219,7 +233,7 @@ impl Chrome {
 
   /// The browser to run: configured, installed here, or found on the
   /// system.
-  fn executable(&self) -> Result<PathBuf, String> {
+  pub(crate) fn executable(&self) -> Result<PathBuf, String> {
     if let Some(p) = &self.settings.chrome {
       return if p.is_file() {
         Ok(p.clone())

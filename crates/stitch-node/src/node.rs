@@ -1032,6 +1032,14 @@ impl Shared {
     // without asking, sandbox or not (a phone has none).
     let own = (place == &Place::Global && start.starts_with(self.data.join(THREAD_FOLDERS)))
       .then(|| start.clone());
+    // What the Linux guest mounts at /work (design §2.32): the thread's
+    // place, else its own folder; never the client's directory (a home).
+    // Its own folder is made when a session first mounts it.
+    let guest_work = place_dir
+      .clone()
+      .or_else(|| own.clone())
+      .map(|d| (d, false))
+      .or_else(|| thread.map(|t| (self.thread_folder(t), true)));
     let edits = crate::edits::Editing {
       cwd: start.clone(),
       place: place_dir.or(own),
@@ -1093,13 +1101,17 @@ impl Shared {
       ssh: (!fixer).then(|| Arc::downgrade(self)),
       notes: Default::default(),
       hazard: hazard.or(fixers_guard),
-      // Where no programs run, the Linux guest (design §2.32), when the
-      // app lent it a web view; offered once its plugin is installed.
-      guest: if stitch_shell::CAN_SPAWN {
+      // The Linux guest (design §2.32): where no programs run, in the web
+      // view the app lent (the default local shell); on a desktop, in
+      // headless Chrome (`host: "linux"`), not for a fixer nor an app's
+      // thread. Offered once its plugin is installed.
+      guest: if stitch_shell::CAN_SPAWN && (fixer || app.is_some()) {
         None
       } else {
-        crate::guest::for_node(&self.data)
+        crate::guest::for_node(&self.data, &self.config.browser.clone().unwrap_or_default())
       },
+      guest_work,
+      fresh_opened: Default::default(),
     };
     NodeTools {
       shell,
@@ -2012,7 +2024,8 @@ impl Shared {
       }
     }
     if !stitch_shell::CAN_SPAWN {
-      let guest = crate::guest::for_node(&self.data).is_some_and(|g| g.available());
+      let guest =
+        crate::guest::for_node(&self.data, &Default::default()).is_some_and(|g| g.available());
       if guest {
         out.push_str(crate::prompt::GUEST);
       } else {
@@ -6697,6 +6710,14 @@ where
         }
       }
       Request::MemoryAudit => Ok(Reply::Lines(s.memory.audit())),
+      Request::GuestStatus => {
+        let guest = crate::guest::for_node(&s.data, &s.config.browser.clone().unwrap_or_default());
+        Ok(Reply::Lines(crate::guest::status(&s.data, guest.as_ref())))
+      }
+      Request::GuestRemove => {
+        crate::guest::uninstall(&s.data).await?;
+        Ok(Reply::Lines(vec!["removed the Linux guest's plugin".into()]))
+      }
       // Every transcript parsed: off the runtime's workers.
       Request::MemoryNotes => {
         let s = s.clone();

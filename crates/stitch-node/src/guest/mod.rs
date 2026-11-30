@@ -26,6 +26,8 @@
 //!   running (its memory is the web view's, given back only when the view
 //!   goes), started again after its web content process died.
 
+#[cfg(not(mobile))]
+pub mod chrome;
 mod fs;
 pub mod plugin;
 mod server;
@@ -64,7 +66,25 @@ pub trait GuestHost: Send + Sync + 'static {
   fn load(&self, url: &str) -> Result<(), String>;
   /// Tears the web view down, which frees the guest's memory.
   fn unload(&self);
+  /// A host of its own for another guest (a `fresh` session's): another
+  /// page or view. `None` (the default): this host lends one view, so
+  /// there is only the shared guest.
+  fn another(&self) -> Option<Arc<dyn GuestHost>> {
+    None
+  }
+  /// Whether it can run the guest now; why not (no Chrome, one without
+  /// JSPI).
+  fn ready(&self) -> Result<(), String> {
+    Ok(())
+  }
+  /// What it is, for the status (`stitch guest status`).
+  fn describe(&self) -> String {
+    "a web view the app lends".into()
+  }
 }
+
+/// Fresh guests (`Guest::fresh`) at once on a node, at most.
+pub const MAX_FRESH: usize = 3;
 
 /// How the guest runs.
 #[derive(Clone, Debug)]
@@ -120,16 +140,96 @@ pub fn content_died(why: &str) {
   }
 }
 
-/// The node's guest, when a host lent a web view; `None` otherwise.
-pub(crate) fn for_node(data: &Path) -> Option<Arc<Guest>> {
-  let (host, options) = lent()?;
+/// The node's guest: in the web view a host lent (iOS, visionOS), else,
+/// on a desktop, in headless Chrome (`chrome::ChromeHost`, found as the
+/// web tools find theirs, `browser`); `None` where neither is.
+pub(crate) fn for_node(
+  data: &Path,
+  browser: &crate::config::BrowserSettings,
+) -> Option<Arc<Guest>> {
   let mut all = GUESTS.lock().expect("guests lock");
   if let Some(g) = all.iter().find(|g| g.data == data) {
     return Some(g.clone());
   }
+  let (host, options) = lent().or_else(|| desktop_host(data, browser))?;
   let g = Guest::new(data, host, options);
   all.push(g.clone());
   Some(g)
+}
+
+/// A desktop's host: headless Chrome, with a desktop's memory.
+#[cfg(not(mobile))]
+fn desktop_host(data: &Path, browser: &crate::config::BrowserSettings) -> Option<Lent> {
+  if !stitch_shell::CAN_SPAWN {
+    return None;
+  }
+  let rt = tokio::runtime::Handle::try_current().ok()?;
+  let host: Arc<dyn GuestHost> = Arc::new(chrome::ChromeHost::new(data, browser.clone(), rt));
+  Some((
+    host,
+    GuestOptions {
+      memory_mib: 512,
+      ..GuestOptions::default()
+    },
+  ))
+}
+
+#[cfg(mobile)]
+fn desktop_host(_: &Path, _: &crate::config::BrowserSettings) -> Option<Lent> {
+  None
+}
+
+/// The status as this process sees it (`stitch guest status` with no
+/// node running): within a Tokio runtime.
+pub fn status_here(data: &Path, browser: &crate::config::BrowserSettings) -> Vec<String> {
+  let guest = for_node(data, browser);
+  status(data, guest.as_ref())
+}
+
+/// What the status says of the guest (`stitch guest status`, `stitch node
+/// status`): the plugin, the host, whether it is available and runs.
+pub fn status(data: &Path, guest: Option<&Arc<Guest>>) -> Vec<String> {
+  let m = manifest();
+  let mut out = Vec::new();
+  let dir = ASSETS.read().unwrap_or_else(|e| e.into_inner()).clone();
+  out.push(if let Some(dir) = dir {
+    format!("plugin: served from {}", dir.display())
+  } else if installed(data) {
+    format!("plugin: {} {} installed", m.name, m.version)
+  } else {
+    format!(
+      "plugin: not installed ({} MB to download: `stitch guest install`)",
+      m.download_size() >> 20
+    )
+  });
+  let Some(g) = guest else {
+    out.push("host: none (no web view lent, and no Chrome on this kind of device)".into());
+    out.push("available: no".into());
+    return out;
+  };
+  out.push(format!("host: {}", g.host.describe()));
+  let ready = g.host.ready();
+  if let Err(e) = &ready {
+    out.push(format!("  not ready: {e}"));
+  }
+  out.push(format!(
+    "available: {}",
+    if g.available() {
+      "yes (shell tools: `host: \"linux\"`)"
+    } else {
+      "no"
+    }
+  ));
+  out.push(format!(
+    "running: shared guest {}, {} fresh of at most {MAX_FRESH}",
+    if g.vm_now().is_some() {
+      "up"
+    } else {
+      "stopped"
+    },
+    g.fresh_count()
+  ));
+  out
 }
 
 /// Whether a host lent a web view for the guest (it can run here).
@@ -165,6 +265,9 @@ pub async fn uninstall(data: &Path) -> crate::Result<()> {
     .cloned()
     .collect();
   for g in guests {
+    for f in g.fresh_guests() {
+      f.shutdown("the Linux shell plugin was removed").await;
+    }
     g.shutdown("the Linux shell plugin was removed").await;
   }
   plugin::uninstall(data)
@@ -208,6 +311,10 @@ pub struct Guest {
   reaping: AtomicBool,
   /// Why the last guest ended, said with the next boot.
   ended: Mutex<Option<String>>,
+  /// The fresh guests started from this one, while they live.
+  fresh: Mutex<Vec<std::sync::Weak<Guest>>>,
+  /// One session's own guest (`fresh`), stopped when the session ends.
+  is_fresh: bool,
 }
 
 impl Guest {
@@ -220,7 +327,62 @@ impl Guest {
       current: Mutex::new(None),
       reaping: AtomicBool::new(false),
       ended: Mutex::new(None),
+      fresh: Mutex::new(Vec::new()),
+      is_fresh: false,
     })
+  }
+
+  /// A throwaway guest of its own for one session (`fresh`), in another
+  /// page of the host: booted with the session, stopped when it ends.
+  /// Refused past `MAX_FRESH` at once, and where the host lends one view.
+  pub fn fresh(&self) -> Result<Arc<Guest>, String> {
+    let host = self.host.another().ok_or(
+      "this device lends one web view for the Linux guest, so it has no fresh guests: use the \
+       shared one (without `fresh`)",
+    )?;
+    let mut list = self.fresh.lock().expect("fresh lock");
+    list.retain(|w| w.strong_count() > 0);
+    if list.len() >= MAX_FRESH {
+      return Err(format!(
+        "{} fresh Linux guests run on this node already, at most {MAX_FRESH}: close the session \
+         of one you are done with (shell_close), or use the shared guest (without `fresh`)",
+        list.len()
+      ));
+    }
+    let g = Arc::new(Guest {
+      data: self.data.clone(),
+      host,
+      options: self.options.clone(),
+      booting: tokio::sync::Mutex::new(()),
+      current: Mutex::new(None),
+      reaping: AtomicBool::new(false),
+      ended: Mutex::new(None),
+      fresh: Mutex::new(Vec::new()),
+      is_fresh: true,
+    });
+    list.push(Arc::downgrade(&g));
+    Ok(g)
+  }
+
+  /// The fresh guests alive now.
+  fn fresh_guests(&self) -> Vec<Arc<Guest>> {
+    self
+      .fresh
+      .lock()
+      .expect("fresh lock")
+      .iter()
+      .filter_map(std::sync::Weak::upgrade)
+      .collect()
+  }
+
+  /// How many fresh guests live now.
+  pub fn fresh_count(&self) -> usize {
+    self.fresh_guests().len()
+  }
+
+  /// Whether this is a session's own guest.
+  pub fn is_fresh(&self) -> bool {
+    self.is_fresh
   }
 
   /// The plugin's files: the directory `use_assets_dir` named, else the
@@ -232,9 +394,20 @@ impl Guest {
     plugin::installed_assets(&self.data)
   }
 
-  /// Whether the guest can run here (its plugin installed).
+  /// Whether the guest can run here (its plugin installed, its host
+  /// ready: on a desktop, a Chrome with JSPI).
   pub fn available(&self) -> bool {
-    self.assets().is_some()
+    self.assets().is_some() && self.host.ready().is_ok()
+  }
+
+  /// Why it cannot run here, when it cannot.
+  pub fn unavailable(&self) -> Option<String> {
+    if self.assets().is_none() {
+      return Some(
+        "the Linux guest's plugin is not installed on this node (`stitch guest install`)".into(),
+      );
+    }
+    self.host.ready().err()
   }
 
   fn vm_now(&self) -> Option<Arc<Vm>> {
@@ -472,6 +645,15 @@ exec unshare -m sh -c 'mount --bind "$1" {WORK} && {{ [ "$5" != 1 ] || mount --b
         }
       }
     });
+    let owner = self.is_fresh.then(|| self.clone());
+    if let Some(g) = owner.clone() {
+      // A fresh guest goes with its session, however it ends.
+      let mut end = end_rx.clone();
+      tokio::spawn(async move {
+        let _ = end.wait_for(Option::is_some).await;
+        g.shutdown("its session ended").await;
+      });
+    }
     let pty = Arc::new(GuestPty {
       vm: vm.clone(),
       id,
@@ -479,6 +661,7 @@ exec unshare -m sh -c 'mount --bind "$1" {WORK} && {{ [ "$5" != 1 ] || mount --b
       dir,
       end: end_rx,
       closed: AtomicBool::new(false),
+      owner,
     });
     let session = Session::remote(RemoteConfig {
       nonce,
@@ -825,6 +1008,8 @@ pub struct GuestPty {
   dir: String,
   end: watch::Receiver<Option<String>>,
   closed: AtomicBool,
+  /// A fresh guest's: stopped when this session closes.
+  owner: Option<Arc<Guest>>,
 }
 
 impl Remote for GuestPty {
@@ -887,6 +1072,9 @@ impl Remote for GuestPty {
         .await;
       let mut end = self.end.clone();
       let _ = tokio::time::timeout(Duration::from_secs(2), end.wait_for(Option::is_some)).await;
+      if let Some(g) = &self.owner {
+        g.shutdown("its session was closed").await;
+      }
     })
   }
 

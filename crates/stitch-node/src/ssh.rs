@@ -70,6 +70,18 @@ pub fn check_name(name: &str) -> Result<()> {
   }
 }
 
+/// A name for a host to add: as `check_name`, and not `linux`, the shell
+/// tools' name for the node's Linux guest (design §2.32).
+fn check_new_name(name: &str) -> Result<()> {
+  check_name(name)?;
+  if name.eq_ignore_ascii_case(crate::tools::LINUX) {
+    return Err(Error::Config(format!(
+      "`{name}` is the shell tools' name for the node's Linux guest: give the host another name"
+    )));
+  }
+  Ok(())
+}
+
 fn host_of_record(r: &IndexedRecord) -> Option<SshHost> {
   Some(SshHost {
     name: str_of(r, "name")?.to_owned(),
@@ -808,7 +820,7 @@ pub(crate) async fn request(s: &Arc<Shared>, op: SshOp) -> Result<Reply> {
   match op {
     SshOp::Hosts => Ok(Reply::SshHosts(hosts(s))),
     SshOp::HostSet(h) => {
-      check_name(&h.name)?;
+      check_new_name(&h.name)?;
       if !h.jump.is_empty() {
         check_name(&h.jump)?;
       }
@@ -947,6 +959,9 @@ mod tests {
     assert!(check_name("pi.lan").is_ok());
     assert!(check_name("a b").is_err());
     assert!(check_name("").is_err());
+    assert!(check_name("linux").is_ok());
+    assert!(check_new_name("linux").is_err() && check_new_name("Linux").is_err());
+    assert!(check_new_name("linux-box").is_ok());
   }
 
   #[test]

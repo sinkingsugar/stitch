@@ -12,7 +12,7 @@
 #![cfg_attr(mobile, allow(dead_code))]
 
 #[cfg(not(mobile))]
-mod chrome;
+pub(crate) mod chrome;
 pub(crate) mod files;
 pub mod hosted;
 #[cfg(all(test, not(mobile)))]
@@ -57,15 +57,6 @@ pub(crate) struct Web {
   http: reqwest::Client,
   /// For app threads: public addresses only (`public`).
   public_http: reqwest::Client,
-}
-
-/// A headless Chrome for tests elsewhere in the node (the Linux guest's,
-/// `guest::tests`), with the `Web` that keeps it running.
-#[cfg(all(test, not(mobile)))]
-pub(crate) async fn test_browser(dir: &Path) -> Result<(Web, Arc<chromiumoxide::Browser>), String> {
-  let web = Web::new(dir, BrowserSettings::default(), SearchSettings::default());
-  let b = web.chrome.browser().await?;
-  Ok((web, b))
 }
 
 /// The HTTP client for downloads and searches: a browser's user agent,

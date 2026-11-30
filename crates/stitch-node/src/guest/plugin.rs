@@ -278,6 +278,31 @@ fn unpack(file: &File, from: &Path, dir: &Path) -> Result<(), String> {
 /// removed. `progress(file, got, total)` as each one downloads.
 pub async fn install(
   data: &Path,
+  progress: impl FnMut(&str, u64, u64) + Send,
+) -> crate::Result<Assets> {
+  install_with(data, None, progress).await
+}
+
+/// Installs the plugin from a directory holding its pinned files as they
+/// download (each named as its URL's last part: `just guest-assets`'
+/// output has them), each checked against its size and SHA-256 as a
+/// download is; nothing is fetched.
+pub async fn install_from(
+  data: &Path,
+  from: &Path,
+  progress: impl FnMut(&str, u64, u64) + Send,
+) -> crate::Result<Assets> {
+  install_with(data, Some(from), progress).await
+}
+
+/// A pinned file's name as it downloads (its URL's last part).
+pub fn file_name(file: &File) -> &str {
+  file.url.rsplit('/').next().unwrap_or(&file.name)
+}
+
+async fn install_with(
+  data: &Path,
+  from: Option<&Path>,
   mut progress: impl FnMut(&str, u64, u64) + Send,
 ) -> crate::Result<Assets> {
   if let Some(a) = installed_assets(data) {
@@ -290,6 +315,39 @@ pub async fn install(
   std::fs::create_dir_all(&downloads).map_err(crate::Error::io(downloads.display()))?;
   let http = crate::web::http_client();
   for file in &m.files {
+    if let Some(from) = from {
+      let local = from.join(file_name(file));
+      let size = std::fs::metadata(&local)
+        .map_err(|e| err(format!("{}: {e}", local.display())))?
+        .len();
+      if size != file.size {
+        return Err(err(format!(
+          "{}: {size} bytes, pinned {}",
+          local.display(),
+          file.size
+        )));
+      }
+      progress(&file.name, 0, file.size);
+      let p = local.clone();
+      let got = tokio::task::spawn_blocking(move || sha256_of(&p))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+      if got != file.sha256 {
+        return Err(err(format!(
+          "{}: sha256 {got}, pinned {}",
+          local.display(),
+          file.sha256
+        )));
+      }
+      progress(&file.name, file.size, file.size);
+      let (f, d) = (file.clone(), dir.clone());
+      tokio::task::spawn_blocking(move || unpack(&f, &local, &d))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+      continue;
+    }
     let partial = downloads.join(format!("{}-{}.partial", file.name, &file.sha256[..16]));
     let mut last = String::new();
     let mut ok = false;
@@ -437,6 +495,49 @@ mod tests {
     // The second started where the first stopped.
     assert!(seen.contains(&half));
     assert_eq!(seen.last(), Some(&(body.len() as u64)));
+  }
+
+  /// From `just guest-assets`' output (the pinned downloads beside its
+  /// build), checked as downloads are; skipped without it.
+  #[tokio::test]
+  async fn it_installs_from_a_directory_of_its_pinned_files() {
+    let Some(from) = std::env::var_os("STITCH_GUEST_ASSETS")
+      .map(PathBuf::from)
+      .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/stitch/guest")))
+      .filter(|d| {
+        manifest()
+          .files
+          .iter()
+          .all(|f| d.join(file_name(f)).is_file())
+      })
+    else {
+      eprintln!("no pinned plugin files (run `just guest-assets`): skipped");
+      return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    // A file that is not the pinned one is refused.
+    let bad = tempfile::tempdir().unwrap();
+    for f in &manifest().files {
+      std::fs::write(bad.path().join(file_name(f)), b"not it").unwrap();
+    }
+    let e = install_from(data.path(), bad.path(), |_, _, _| {})
+      .await
+      .unwrap_err();
+    assert!(e.to_string().contains("pinned"), "{e}");
+    assert!(!installed(data.path()));
+    let started = std::time::Instant::now();
+    let a = install_from(data.path(), &from, |_, _, _| {})
+      .await
+      .unwrap();
+    eprintln!(
+      "installed from {} in {} ms",
+      from.display(),
+      started.elapsed().as_millis()
+    );
+    assert!(installed(data.path()));
+    assert!(a.sdk.join("web.mjs").is_file() && a.image.is_file());
+    uninstall(data.path()).unwrap();
+    assert!(!installed(data.path()));
   }
 
   #[test]

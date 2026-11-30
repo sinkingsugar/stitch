@@ -243,6 +243,12 @@ pub enum Request {
   /// Every unasked note's memories with their measures and outcome, as
   /// tab-separated lines (header first): what recalibrating takes.
   MemoryNotes,
+  /// The Linux guest (design §2.32): its plugin, host and whether it runs,
+  /// as lines (`stitch guest status`).
+  GuestStatus,
+  /// Removes the Linux guest's plugin: running guests stop, their
+  /// sessions ended saying so.
+  GuestRemove,
   /// Takes a thread out of memory (`on: false`) or brings it back. The
   /// thread as for `Chat` (`last`: the latest of the place `cwd` is in).
   Remember {
@@ -1831,6 +1837,8 @@ mod wire_tests {
       },
       MemoryAudit,
       MemoryNotes,
+      GuestStatus,
+      GuestRemove,
       Remember {
         thread: s("t"),
         on: true,

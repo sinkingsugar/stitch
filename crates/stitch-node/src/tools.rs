@@ -1593,10 +1593,53 @@ pub struct ShellTools {
   /// The hazard guard (design §2.28): the user's own threads (judging in
   /// auto mode), or a fixer's (in self-improvement's auto mode).
   pub(crate) hazard: Option<Arc<crate::hazard::Guard>>,
-  /// The local Linux guest (design §2.32), where no programs run here:
-  /// sessions without `host` run in it, once its plugin is installed.
+  /// The Linux guest (design §2.32), once its plugin is installed: the
+  /// host `linux`, and where no programs run here, the sessions without
+  /// `host` too.
   pub(crate) guest: Option<Arc<crate::guest::Guest>>,
+  /// What the guest mounts at /work: the thread's place, or its own
+  /// folder (made when first mounted: `true`). None: where no programs
+  /// run, the directory this loop's sessions start in.
+  pub(crate) guest_work: Option<(PathBuf, bool)>,
+  /// The sessions in fresh guests this loop opened: those idle when it
+  /// ends are closed, their guests with them.
+  pub(crate) fresh_opened: std::sync::Mutex<Vec<String>>,
 }
+
+impl Drop for ShellTools {
+  /// The turn ended: its fresh guests' sessions that are idle (nothing
+  /// running in them) close, and their guests go.
+  fn drop(&mut self) {
+    let keys = std::mem::take(&mut *self.fresh_opened.lock().expect("fresh lock"));
+    if keys.is_empty() {
+      return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+      return;
+    };
+    let shells = self.shells.clone();
+    rt.spawn(async move {
+      for key in keys {
+        let idle = {
+          let mut sessions = shells.sessions.lock().await;
+          match sessions.get(&key) {
+            Some(s) if !matches!(s.status(), Status::Running { .. }) => sessions.remove(&key),
+            _ => None,
+          }
+        };
+        if let Some(s) = idle {
+          shells.fresh.lock().expect("fresh lock").remove(&key);
+          s.close().await;
+        }
+      }
+    });
+  }
+}
+
+/// The host that names the Linux guest (design §2.32). Where the guest is
+/// offered, an SSH host of the same name is left out of the tools (the
+/// guest's name wins), and none can be added by that name.
+pub(crate) const LINUX: &str = "linux";
 
 /// What a place's shells get over the node's environment, as it is now.
 #[derive(Clone)]
@@ -1623,6 +1666,23 @@ enum Local {
   Guest,
   /// Nowhere: only SSH hosts.
   None,
+}
+
+/// Where a guest session starts, as a path of this device (`Guest::open`
+/// maps it to /work): `cwd` as the call gives it (`/work/…` or relative,
+/// in the guest's terms; a path of this device inside the folder), else
+/// this loop's directory when it is in the folder, else the folder.
+fn guest_start(work: &Path, here: &Path, cwd: Option<&str>) -> PathBuf {
+  match cwd {
+    Some(c) => match c.strip_prefix(crate::guest::WORK) {
+      Some("") => work.to_owned(),
+      Some(rest) if rest.starts_with('/') => work.join(rest.trim_start_matches('/')),
+      _ if Path::new(c).is_absolute() => PathBuf::from(c),
+      _ => work.join(c),
+    },
+    None if here.starts_with(work) => here.to_owned(),
+    None => work.to_owned(),
+  }
 }
 
 /// A job's time limit, as the call gives it (`max_secs`, at most a week;
@@ -1757,25 +1817,54 @@ fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
 }
 
 impl ShellTools {
-  /// The guest, when local sessions run in it (its plugin installed).
+  /// The guest, when it is offered (its plugin installed, its host
+  /// ready).
   fn guest(&self) -> Option<&Arc<crate::guest::Guest>> {
     self.guest.as_ref().filter(|g| g.available())
   }
 
   /// Where local sessions run.
   fn local(&self) -> Local {
-    if self.guest().is_some() {
-      Local::Guest
-    } else if stitch_shell::CAN_SPAWN {
+    if stitch_shell::CAN_SPAWN {
       Local::Native
+    } else if self.guest().is_some() {
+      Local::Guest
     } else {
       Local::None
     }
   }
 
-  /// Whether session `name` runs in the guest.
+  /// Whether session `name` (its key name, `main@linux`) runs in the
+  /// guest.
   fn in_guest(&self, name: &str) -> bool {
-    remote_of(name).is_none() && self.local() == Local::Guest
+    match remote_of(name) {
+      Some((host, _)) => host == LINUX && self.guest().is_some(),
+      None => self.local() == Local::Guest,
+    }
+  }
+
+  /// The call's `host`: `linux` where the guest is the local shell names
+  /// the sessions without `host` (the same sessions).
+  fn host_in<'a>(&self, input: &'a Value) -> Option<&'a str> {
+    input
+      .get("host")
+      .and_then(Value::as_str)
+      .filter(|h| !(*h == LINUX && self.local() == Local::Guest))
+  }
+
+  /// What the guest mounts at /work, made when it is the thread's own
+  /// folder and not there yet.
+  fn guest_work(&self) -> Result<PathBuf, String> {
+    match &self.guest_work {
+      None if !stitch_shell::CAN_SPAWN => Ok(self.cwd.clone()),
+      None => Err("this turn has no working folder for the Linux guest".into()),
+      Some((dir, make)) => {
+        if *make && !dir.exists() {
+          std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        Ok(dir.clone())
+      }
+    }
   }
 
   /// A session to run a command in: the thread's of that name, or a new
@@ -1786,12 +1875,17 @@ impl ShellTools {
     name: &str,
     cwd: Option<&str>,
     outside: bool,
+    fresh: bool,
   ) -> Result<(Session, bool), String> {
+    if self.in_guest(name)
+      && let Some(g) = self.guest()
+    {
+      return self
+        .guest_session(g.clone(), thread, name, cwd, fresh)
+        .await;
+    }
     if let Some((host, there)) = remote_of(name) {
       return self.remote_session(thread, name, host, there).await;
-    }
-    if let Some(g) = self.guest() {
-      return self.guest_session(g.clone(), thread, name, cwd).await;
     }
     let key = format!("{thread}:{name}");
     // A read-only room participant's command the user allowed once runs
@@ -1930,6 +2024,7 @@ impl ShellTools {
     // A session on a host whose connection dropped is made again: in tmux
     // the same one, picked up where it was.
     if let Some((host, there)) = remote_of(name)
+      && !self.in_guest(name)
       && let Some(s) = self.ssh.as_ref().and_then(std::sync::Weak::upgrade)
       && s.ssh.dropped(&session_key(thread, name))
     {
@@ -1957,21 +2052,30 @@ impl ShellTools {
 
   /// A session in the Linux guest (design §2.32): the thread's of that
   /// name, or one opened (the guest booted first when it is not running),
-  /// the working folder at `/work`, read-only for a read-only thread.
+  /// the working folder at `/work`, read-only for a read-only thread;
+  /// `fresh`, in a throwaway guest of its own.
   async fn guest_session(
     &self,
     guest: Arc<crate::guest::Guest>,
     thread: &RecordId,
     name: &str,
     cwd: Option<&str>,
+    fresh: bool,
   ) -> Result<(Session, bool), String> {
     let key = session_key(thread, name);
     let read_only = self.rules.is_read_only();
+    let was_fresh = self.shells.fresh.lock().expect("fresh lock").contains(&key);
     {
       let mut sessions = self.shells.sessions.lock().await;
       if let Some(s) = sessions.get(&key)
         && s.status() != Status::Closed
       {
+        if fresh && !was_fresh {
+          return Err(format!(
+            "session \"{name}\" runs in the shared Linux guest: `fresh` is for a session as it \
+             is created (name another session, or close this one first)"
+          ));
+        }
         let started_read_only = self
           .shells
           .read_only
@@ -1990,11 +2094,24 @@ impl ShellTools {
         }
       }
     }
-    let opened = guest
+    let work = self
+      .guest_work()
+      .map_err(|e| format!("session \"{name}\": {e}"))?;
+    let start = guest_start(&work, &self.cwd, cwd);
+    // Started again (read-only now), a fresh session stays fresh.
+    let fresh = fresh || was_fresh;
+    let target = if fresh {
+      guest
+        .fresh()
+        .map_err(|e| format!("session \"{name}\": {e}"))?
+    } else {
+      guest.clone()
+    };
+    let opened = target
       .open(crate::guest::Open {
         thread: thread.to_string(),
-        work: self.cwd.clone(),
-        start: self.start_dir(cwd),
+        work,
+        start,
         read_only,
         rows: 40,
         cols: 120,
@@ -2002,7 +2119,11 @@ impl ShellTools {
         redact: self.redact.clone(),
       })
       .await;
-    if let Some(why) = guest.take_ended() {
+    if fresh {
+      if opened.is_err() {
+        target.shutdown("its session did not start").await;
+      }
+    } else if let Some(why) = guest.take_ended() {
       self
         .notes
         .lock()
@@ -2025,6 +2146,19 @@ impl ShellTools {
         started.insert(key.clone());
       } else {
         started.remove(&key);
+      }
+    }
+    {
+      let mut own = self.shells.fresh.lock().expect("fresh lock");
+      if fresh {
+        own.insert(key.clone());
+        self
+          .fresh_opened
+          .lock()
+          .expect("fresh lock")
+          .push(key.clone());
+      } else {
+        own.remove(&key);
       }
     }
     sessions.insert(key, s.clone());
@@ -2465,7 +2599,7 @@ impl ShellTools {
       });
     let id = input.get("job").and_then(Value::as_u64);
     let session = input.get("session").and_then(Value::as_str);
-    let on_host = session.zip(input.get("host").and_then(Value::as_str));
+    let on_host = session.zip(self.host_in(input));
     let on_host = on_host.map(|(s, h)| format!("{s}@{h}"));
     let session = on_host.as_deref().or(session);
     let r = match (id, session) {
@@ -2531,10 +2665,7 @@ impl ShellTools {
       .get("session")
       .and_then(Value::as_str)
       .unwrap_or("main");
-    let remote_name = input
-      .get("host")
-      .and_then(Value::as_str)
-      .map(|h| format!("{session_name}@{h}"));
+    let remote_name = self.host_in(input).map(|h| format!("{session_name}@{h}"));
     let session_name = remote_name.as_deref().unwrap_or(session_name);
     let session = self
       .shells
@@ -2571,10 +2702,31 @@ impl ShellTools {
     }
     let background =
       name == "shell_run" && input.get("background").and_then(Value::as_bool) == Some(true);
-    let host = input.get("host").and_then(Value::as_str);
+    let host = self.host_in(input);
+    let linux = host == Some(LINUX) && self.guest().is_some();
+    // A session in a throwaway guest of its own (design §2.32).
+    let fresh_guest =
+      name == "shell_run" && input.get("fresh").and_then(Value::as_bool) == Some(true);
+    if fresh_guest && !linux && !(host.is_none() && self.local() == Local::Guest) {
+      return ToolOutcome::err(
+        "`fresh` is for the Linux guest: give `host: \"linux\"` (where the guest is offered)",
+      );
+    }
+    if host == Some(LINUX) && !linux && self.guest.is_some() {
+      let why = self
+        .guest
+        .as_ref()
+        .and_then(|g| g.unavailable())
+        .unwrap_or_else(|| "the Linux guest is not available here".into());
+      return ToolOutcome::err(format!("no Linux guest here: {why}"));
+    }
     if let Some(h) = host {
-      if self.ssh.is_none() {
-        return ToolOutcome::err("SSH is not available here");
+      if self.ssh.is_none() && !linux {
+        return ToolOutcome::err(if h == LINUX {
+          "no Linux guest here (its plugin is not installed, or this kind of thread has none)"
+        } else {
+          "SSH is not available here"
+        });
       }
       if name == "watch_file" {
         return ToolOutcome::err(format!(
@@ -2632,7 +2784,10 @@ impl ShellTools {
           Err(e) => return ToolOutcome::err(e),
         };
         let restarted = self.restart(thread, session_name, restart).await;
-        let (session, created) = match self.session(thread, session_name, cwd, !sandboxed).await {
+        let (session, created) = match self
+          .session(thread, session_name, cwd, !sandboxed, fresh_guest)
+          .await
+        {
           Ok(s) => s,
           Err(e) => return ToolOutcome::err(e),
         };
@@ -2867,7 +3022,10 @@ impl ShellTools {
           Err(e) => return ToolOutcome::err(e),
         };
         let restarted = self.restart(thread, session_name, restart).await;
-        let (session, created) = match self.session(thread, session_name, cwd, !sandboxed).await {
+        let (session, created) = match self
+          .session(thread, session_name, cwd, !sandboxed, fresh_guest)
+          .await
+        {
           Ok(s) => s,
           Err(e) => return ToolOutcome::err(e),
         };
@@ -2950,7 +3108,9 @@ impl ShellTools {
         let at_prompt = matches!(session.status(), Status::AtPrompt { .. });
         let pkey = session_key(thread, session_name);
         let editing = keys.iter().any(|b| *b != b'\r');
-        let guarded = self.hazard.as_ref().is_some_and(|g| !g.off());
+        // In the guest everything runs unasked, typed input too.
+        let guarded =
+          self.hazard.as_ref().is_some_and(|g| !g.off()) && !self.in_guest(session_name);
         let line = if at_prompt {
           let mut pending = self.shells.pending.lock().expect("pending lock");
           if enter {
@@ -3121,6 +3281,7 @@ impl ShellTools {
         let key = format!("{thread}:{session_name}");
         self.shells.forget(thread, session_name);
         self.shells.unmark_auto(thread, session_name);
+        self.shells.fresh.lock().expect("fresh lock").remove(&key);
         let s = self.shells.sessions.lock().await.remove(&key);
         if let Some(shared) = self.ssh.as_ref().and_then(std::sync::Weak::upgrade) {
           shared.ssh.forget(&key);
@@ -3149,7 +3310,17 @@ impl ShellTools {
 /// The session tools given `host` (design §2.20): which hosts, and how
 /// sessions and approvals go there. Without a local shell (a phone),
 /// `host` is required and what is only local goes.
-fn with_hosts(defs: &mut Vec<ToolDef>, hosts: &[crate::api::SshHost], local: bool) {
+fn with_hosts(
+  defs: &mut Vec<ToolDef>,
+  hosts: &[crate::api::SshHost],
+  local: bool,
+  linux: Option<&str>,
+) {
+  let shadowed = linux.is_some() && hosts.iter().any(|h| h.name == LINUX);
+  let hosts: Vec<&crate::api::SshHost> = hosts
+    .iter()
+    .filter(|h| linux.is_none() || h.name != LINUX)
+    .collect();
   let listed: Vec<String> = hosts
     .iter()
     .map(|h| {
@@ -3181,15 +3352,29 @@ fn with_hosts(defs: &mut Vec<ToolDef>, hosts: &[crate::api::SshHost], local: boo
       s
     })
     .collect();
-  let names: Vec<&str> = hosts.iter().map(|h| h.name.as_str()).collect();
-  let host = json!({
-    "type": "string",
-    "enum": names,
-    "description": format!(
+  let mut names: Vec<&str> = hosts.iter().map(|h| h.name.as_str()).collect();
+  let mut said = Vec::new();
+  if !hosts.is_empty() {
+    said.push(format!(
       "{} this SSH host: {}. A session there is keyed by host and session name (the same name on two hosts is two sessions); in tmux where the host has it, it outlives a dropped connection and is picked up where it was, the result saying it reconnected.",
       if local { "Instead of this machine, on" } else { "On" },
       listed.join("; ")
-    ),
+    ));
+  }
+  if let Some(linux) = linux {
+    names.push(LINUX);
+    said.push(linux.to_owned());
+    if shadowed {
+      said.push(
+        "(An SSH host also named `linux` is not reachable from these tools here: the name is the guest's.)"
+          .to_owned(),
+      );
+    }
+  }
+  let host = json!({
+    "type": "string",
+    "enum": names,
+    "description": said.join(" "),
   });
   for d in defs.iter_mut() {
     let session_tool = matches!(
@@ -3232,15 +3417,45 @@ fn with_hosts(defs: &mut Vec<ToolDef>, hosts: &[crate::api::SshHost], local: boo
         .description
         .replace("on this machine", "on an SSH host (`host`)");
     }
-    if d.name == "shell_run" {
+    if d.name == "shell_run" && !hosts.is_empty() {
       d.description.push_str(
         " With `host`, it runs on that SSH host: what reaches beyond asks as in the sandbox (pushing, `rm -r` of anything but relative paths below where it runs, `sudo`, `systemctl`, packages, disks, the firewall), the rest runs, unless the host is trusted whole or kept to asking. A machine that runs Stitch is better reached by spawning a thread on its node.",
+      );
+    }
+    if d.name == "shell_run"
+      && linux.is_some()
+      && let Some(props) = d
+        .input_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+      props.insert(
+        "fresh".into(),
+        json!({"type": "boolean", "description": format!("In the Linux guest, when the session is created: a throwaway guest of its own instead of the shared one (its own /tmp, packages and processes; the same /work), gone when the session closes or the turn ends with it idle. At most {} at once on this device.", crate::guest::MAX_FRESH)}),
       );
     }
   }
   if !local {
     defs.retain(|d| d.name != "watch_file");
   }
+}
+
+/// What the host list says of `linux`, the guest (design §2.32).
+fn linux_said(local: Local) -> String {
+  let (how, when) = if local == Local::Guest {
+    (
+      "in a hidden web view",
+      "Without `host` it runs there too (the same sessions).",
+    )
+  } else {
+    (
+      "emulated in headless Chrome",
+      "Only with `host: \"linux\"`; without it, this machine.",
+    )
+  };
+  format!(
+    "Or `linux`: an ephemeral Linux VM on this device, {how} (Alpine Linux, aarch64; slower than native). Only this thread's folder of this device is in it, at /work (read-only for a read-only thread); it reaches the network, `sudo apk add <package>` installs more, and everything outside /work is lost when it restarts (after it sat idle, or the node restarted). Commands there run without approval questions. {when} One guest is shared by this node's threads; `fresh` gives a session its own."
+  )
 }
 
 impl ToolRunner for ShellTools {
@@ -3262,8 +3477,9 @@ impl ToolRunner for ShellTools {
       }
       // What runs without asking, as it stands: the model can steer toward it.
       let mut defs = definitions();
-      if !hosts.is_empty() {
-        with_hosts(&mut defs, &hosts, local != Local::None);
+      let linux = self.guest().map(|_| linux_said(local));
+      if !hosts.is_empty() || linux.is_some() {
+        with_hosts(&mut defs, &hosts, local != Local::None, linux.as_deref());
       }
       if let Some(run) = defs.iter_mut().find(|d| d.name == "shell_run") {
         run.description = run.description.replace(
@@ -3325,6 +3541,79 @@ impl ToolRunner for ShellTools {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_guest_session_starts_in_the_folder_it_mounts() {
+    let work = Path::new("/data/threads/t");
+    assert_eq!(guest_start(work, Path::new("/home/u"), None), work);
+    assert_eq!(
+      guest_start(work, Path::new("/data/threads/t/sub"), None),
+      work.join("sub")
+    );
+    assert_eq!(guest_start(work, Path::new("/home/u"), Some("/work")), work);
+    assert_eq!(
+      guest_start(work, Path::new("/home/u"), Some("/work/a/b")),
+      work.join("a/b")
+    );
+    assert_eq!(
+      guest_start(work, Path::new("/home/u"), Some("a")),
+      work.join("a")
+    );
+    // Outside it: refused when the session opens (`Guest::open`).
+    assert_eq!(
+      guest_start(work, Path::new("/home/u"), Some("/etc")),
+      PathBuf::from("/etc")
+    );
+    assert_eq!(
+      guest_start(work, Path::new("/home/u"), Some("/workshop")),
+      PathBuf::from("/workshop")
+    );
+  }
+
+  #[test]
+  fn the_guest_s_name_wins_over_an_ssh_host_s() {
+    let host = |name: &str| crate::api::SshHost {
+      name: name.into(),
+      address: "10.0.0.2".into(),
+      user: "u".into(),
+      ..Default::default()
+    };
+    let mut defs = definitions();
+    with_hosts(
+      &mut defs,
+      &[host("linux"), host("devbox")],
+      true,
+      Some(&linux_said(Local::Native)),
+    );
+    let run = defs.iter().find(|d| d.name == "shell_run").unwrap();
+    let h = &run.input_schema["properties"]["host"];
+    assert_eq!(h["enum"], json!(["devbox", "linux"]));
+    let said = h["description"].as_str().unwrap();
+    assert!(said.contains("devbox (u@10.0.0.2)"), "{said}");
+    assert!(
+      said.contains("ephemeral Linux VM") && said.contains("not reachable"),
+      "{said}"
+    );
+    assert!(run.input_schema["properties"]["fresh"].is_object());
+    // Without the guest, the SSH host of that name is a host.
+    let mut defs = definitions();
+    with_hosts(&mut defs, &[host("linux")], true, None);
+    let run = defs.iter().find(|d| d.name == "shell_run").unwrap();
+    assert_eq!(
+      run.input_schema["properties"]["host"]["enum"],
+      json!(["linux"])
+    );
+    assert!(run.input_schema["properties"].get("fresh").is_none());
+    // The guest alone, where there are no SSH hosts.
+    let mut defs = definitions();
+    with_hosts(&mut defs, &[], true, Some(&linux_said(Local::Native)));
+    let run = defs.iter().find(|d| d.name == "shell_run").unwrap();
+    assert_eq!(
+      run.input_schema["properties"]["host"]["enum"],
+      json!(["linux"])
+    );
+    assert!(!run.description.contains("SSH host"), "{}", run.description);
+  }
 
   #[test]
   fn a_refused_write_is_told_not_to_be_worked_around() {
@@ -3416,6 +3705,8 @@ mod tests {
       notes: Default::default(),
       hazard: Some(g),
       guest: None,
+      guest_work: None,
+      fresh_opened: Default::default(),
     };
     (tools, asked)
   }
@@ -3503,7 +3794,10 @@ mod tests {
     t.rules.room_ask = Some(ask.clone());
     let participant = thread();
     ask.allow_once(&session_key(&participant, "main"));
-    let (once, created) = t.session(&participant, "main", None, false).await.unwrap();
+    let (once, created) = t
+      .session(&participant, "main", None, false, false)
+      .await
+      .unwrap();
     assert!(created);
     assert!(
       t.shells.writable_threads().await.is_empty(),
@@ -3514,10 +3808,16 @@ mod tests {
     w.hazard = None;
     w.shells = t.shells.clone();
     let writer: RecordId = "2026-11-13T100000Z-gamer-wxyz".parse().unwrap();
-    let (writable, _) = w.session(&writer, "main", None, false).await.unwrap();
+    let (writable, _) = w
+      .session(&writer, "main", None, false, false)
+      .await
+      .unwrap();
     assert_eq!(t.shells.writable_threads().await, vec![writer.clone()]);
     // The participant's next call starts its session again read-only.
-    let (again, created) = t.session(&participant, "main", None, false).await.unwrap();
+    let (again, created) = t
+      .session(&participant, "main", None, false, false)
+      .await
+      .unwrap();
     assert!(created);
     assert_eq!(once.status(), Status::Closed);
     assert!(

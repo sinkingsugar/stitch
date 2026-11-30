@@ -1,43 +1,30 @@
-//! The Linux guest end to end, where no iPhone is: a `GuestHost` made of
-//! headless Chrome's pages (Chrome has JSPI too), the plugin's files from
-//! `just guest-assets` (`STITCH_GUEST_ASSETS`, else
-//! `~/.cache/stitch/guest`), and the shell tools driving it as an agent
-//! would. Skipped, saying why, without the files or a Chrome.
+//! The Linux guest end to end, as a desktop node runs it: the production
+//! host (`chrome::ChromeHost`, headless Chrome's pages, each guest in a
+//! browser context of its own), the plugin's files from `just
+//! guest-assets` (`STITCH_GUEST_ASSETS`, else `~/.cache/stitch/guest`),
+//! and the shell tools driving it as an agent would, with `host:
+//! "linux"`. Skipped, saying why, without the files or a Chrome with JSPI.
 
-use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::json;
 
+use super::chrome::ChromeHost;
 use super::*;
 use crate::tools::{Rules, ShellTools, Shells, ToolRunner};
 
-/// A host made of Chrome's pages: `load` opens one, `unload` closes it.
-struct ChromeHost {
-  browser: Arc<chromiumoxide::Browser>,
-  rt: tokio::runtime::Handle,
-  page: Mutex<Option<chromiumoxide::Page>>,
-  loads: AtomicU32,
-}
-
-impl GuestHost for ChromeHost {
-  fn load(&self, url: &str) -> Result<(), String> {
-    self.unload();
-    let page = self
-      .rt
-      .block_on(self.browser.new_page(url))
-      .map_err(|e| e.to_string())?;
-    *self.page.lock().unwrap() = Some(page);
-    self.loads.fetch_add(1, Ordering::SeqCst);
-    Ok(())
-  }
-
-  fn unload(&self) {
-    if let Some(p) = self.page.lock().unwrap().take() {
-      let rt = self.rt.clone();
-      std::thread::spawn(move || {
-        let _ = rt.block_on(p.close());
-      });
+/// The node's host, when this machine has a Chrome that runs the guest.
+fn chrome_host(data: &Path) -> Option<Arc<ChromeHost>> {
+  let host = Arc::new(ChromeHost::new(
+    data,
+    crate::config::BrowserSettings::default(),
+    tokio::runtime::Handle::current(),
+  ));
+  match host.ready() {
+    Ok(()) => Some(host),
+    Err(e) => {
+      eprintln!("no Chrome for the guest here ({e}): skipped");
+      None
     }
   }
 }
@@ -50,8 +37,12 @@ fn assets_dir() -> Option<PathBuf> {
 }
 
 fn tools(guest: Arc<Guest>, work: &Path) -> ShellTools {
+  tools_on(guest, work, Arc::new(Shells::default()))
+}
+
+fn tools_on(guest: Arc<Guest>, work: &Path, shells: Arc<Shells>) -> ShellTools {
   ShellTools {
-    shells: Arc::new(Shells::default()),
+    shells,
     rules: Rules::default(),
     approver: None,
     cwd: work.to_owned(),
@@ -66,6 +57,8 @@ fn tools(guest: Arc<Guest>, work: &Path) -> ShellTools {
     notes: Default::default(),
     hazard: None,
     guest: Some(guest),
+    guest_work: Some((work.to_owned(), false)),
+    fresh_opened: Default::default(),
   }
 }
 
@@ -73,8 +66,12 @@ async fn call(
   t: &ShellTools,
   thread: &stitch_records::RecordId,
   name: &str,
-  input: Value,
+  mut input: Value,
 ) -> (bool, String, Duration) {
+  // On a desktop the guest is the host `linux`.
+  if (name.starts_with("shell_") || name == "job_stop") && input.get("host").is_none() {
+    input["host"] = json!("linux");
+  }
   let started = Instant::now();
   let out = t.call(thread, "", name, &input).await;
   let took = started.elapsed();
@@ -95,20 +92,10 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
     return;
   };
   let data = tempfile::tempdir().unwrap();
-  let (_web, browser) = match crate::web::test_browser(data.path()).await {
-    Ok(b) => b,
-    Err(e) => {
-      eprintln!("no Chrome here ({e}): skipped");
-      return;
-    }
+  let Some(host) = chrome_host(data.path()) else {
+    return;
   };
   use_assets_dir(Some(dir));
-  let host = Arc::new(ChromeHost {
-    browser,
-    rt: tokio::runtime::Handle::current(),
-    page: Mutex::new(None),
-    loads: AtomicU32::new(0),
-  });
   let guest = Guest::new(data.path(), host.clone(), GuestOptions::default());
   assert!(guest.available());
   let work = tempfile::tempdir().unwrap();
@@ -116,14 +103,24 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
   let t = tools(guest.clone(), work.path());
   let thread: stitch_records::RecordId = "2026-11-30T100000Z-gamer-gues".parse().unwrap();
 
-  // The tools are offered, saying where they run.
+  // The tools are offered with the host `linux`, saying what it is, and
+  // `fresh`.
   let defs = t.definitions();
   let run = defs.iter().find(|d| d.name == "shell_run").unwrap();
+  let host_prop = &run.input_schema["properties"]["host"];
   assert!(
-    run.description.contains("Linux guest"),
-    "{}",
-    run.description
+    host_prop["enum"]
+      .as_array()
+      .unwrap()
+      .contains(&json!("linux")),
+    "{host_prop}"
   );
+  let said = host_prop["description"].as_str().unwrap();
+  assert!(
+    said.contains("ephemeral Linux VM") && said.contains("/work") && said.contains("apk add"),
+    "{said}"
+  );
+  assert!(run.input_schema["properties"]["fresh"].is_object());
 
   // The first command boots the guest.
   let (ok, out, first) = call(
@@ -336,10 +333,7 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
   guest.shutdown("the Linux shell plugin was removed").await;
   let (ok, out, _) = call(&t, &thread, "shell_send", json!({"text": "echo x\n"})).await;
   assert!(!ok && out.contains("ended"), "{out}");
-  assert!(
-    host.page.lock().unwrap().is_none(),
-    "the web view is torn down"
-  );
+  assert!(!host.loaded(), "the web view is torn down");
   eprintln!(
     "timings: first command (boot) {} ms, a command {} ms, git+jq+python3 {} ms, apk add {} ms, getent+dig {} ms, after a death {} ms",
     first.as_millis(),
@@ -359,8 +353,7 @@ async fn an_idle_guest_stops_and_a_read_only_thread_writes_nothing() {
     return;
   };
   let data = tempfile::tempdir().unwrap();
-  let Ok((_web, browser)) = crate::web::test_browser(data.path()).await else {
-    eprintln!("no Chrome here: skipped");
+  let Some(host) = chrome_host(data.path()) else {
     return;
   };
   // Its own data directory's assets: this test runs beside the other.
@@ -373,12 +366,6 @@ async fn an_idle_guest_stops_and_a_read_only_thread_writes_nothing() {
   std::os::unix::fs::symlink(&found.sdk, assets_here.join("sdk")).unwrap();
   std::os::unix::fs::symlink(&found.image, assets_here.join("image.erofs")).unwrap();
   std::fs::write(assets_here.join("installed.toml"), "").unwrap();
-  let host = Arc::new(ChromeHost {
-    browser,
-    rt: tokio::runtime::Handle::current(),
-    page: Mutex::new(None),
-    loads: AtomicU32::new(0),
-  });
   let guest = Guest::new(
     data.path(),
     host.clone(),
@@ -425,4 +412,182 @@ async fn an_idle_guest_stops_and_a_read_only_thread_writes_nothing() {
   let (ok, out, _) = call(&t, &thread, "shell_run", json!({"command": "echo back"})).await;
   assert!(ok && out.contains("back") && out.contains("idle"), "{out}");
   guest.shutdown("done").await;
+}
+
+/// The proportional memory (PSS) of every Chrome process a node launched
+/// here (profiles `stitch-chrome-*`), in MiB; Linux only.
+fn chrome_pss_mib() -> Option<u64> {
+  let mut kib = 0u64;
+  for e in std::fs::read_dir("/proc").ok()?.flatten() {
+    let p = e.path();
+    let Ok(cmd) = std::fs::read(p.join("cmdline")) else {
+      continue;
+    };
+    if !String::from_utf8_lossy(&cmd).contains("stitch-chrome-") {
+      continue;
+    }
+    let Ok(roll) = std::fs::read_to_string(p.join("smaps_rollup")) else {
+      continue;
+    };
+    kib += roll
+      .lines()
+      .find_map(|l| l.strip_prefix("Pss:"))
+      .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+      .unwrap_or(0);
+  }
+  Some(kib >> 10)
+}
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+  for _ in 0..100 {
+    if ok() {
+      return;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  panic!("{what}: not within 10 s");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_session_has_a_guest_of_its_own_gone_with_it() {
+  let Some(dir) = assets_dir() else {
+    eprintln!("no Linux guest files: run `just guest-assets` first: skipped");
+    return;
+  };
+  let data = tempfile::tempdir().unwrap();
+  let Some(host) = chrome_host(data.path()) else {
+    return;
+  };
+  // Its own data directory's assets: this test runs beside the others.
+  let here = data
+    .path()
+    .join("plugins/linux-guest")
+    .join(&manifest().version);
+  std::fs::create_dir_all(&here).unwrap();
+  let found = Assets::in_dir(&dir).unwrap();
+  std::os::unix::fs::symlink(&found.sdk, here.join("sdk")).unwrap();
+  std::os::unix::fs::symlink(&found.image, here.join("image.erofs")).unwrap();
+  std::fs::write(here.join("installed.toml"), "").unwrap();
+  let guest = Guest::new(data.path(), host.clone(), GuestOptions::default());
+  let work = tempfile::tempdir().unwrap();
+  let shells = Arc::new(Shells::default());
+  let t = tools_on(guest.clone(), work.path(), shells.clone());
+  let thread: stitch_records::RecordId = "2026-11-30T100000Z-gamer-guef".parse().unwrap();
+
+  let before = chrome_pss_mib();
+  let (ok, out, shared_boot) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "echo shared > /tmp/mark && echo ok"}),
+  )
+  .await;
+  assert!(ok && out.contains("ok"), "{out}");
+  let one = chrome_pss_mib();
+  // A fresh session: its own guest, the same /work.
+  let (ok, out, fresh_boot) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "cat /tmp/mark; echo own > /tmp/own; echo here > /work/both; uname -m", "session": "f1", "fresh": true}),
+  )
+  .await;
+  assert!(
+    ok && out.contains("No such file") && out.contains("aarch64"),
+    "{out}"
+  );
+  assert_eq!(guest.fresh_count(), 1);
+  let two = chrome_pss_mib();
+  let (ok, out, _) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "cat /tmp/own; cat /work/both"}),
+  )
+  .await;
+  assert!(
+    ok && out.contains("No such file") && out.contains("here"),
+    "{out}"
+  );
+  // Fresh only as a session is created.
+  let (ok, out, _) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "true", "fresh": true}),
+  )
+  .await;
+  assert!(!ok && out.contains("shared Linux guest"), "{out}");
+  // Without the guest's host, `fresh` means nothing.
+  let (ok, out, _) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "true", "fresh": true, "host": "devbox"}),
+  )
+  .await;
+  assert!(
+    !ok && out.contains("`fresh` is for the Linux guest"),
+    "{out}"
+  );
+  // At most three at once.
+  for s in ["f2", "f3"] {
+    let (ok, out, _) = call(
+      &t,
+      &thread,
+      "shell_run",
+      json!({"command": "echo up", "session": s, "fresh": true}),
+    )
+    .await;
+    assert!(ok && out.contains("up"), "{out}");
+  }
+  let (ok, out, _) = call(
+    &t,
+    &thread,
+    "shell_run",
+    json!({"command": "echo up", "session": "f4", "fresh": true}),
+  )
+  .await;
+  assert!(!ok && out.contains("at most 3"), "{out}");
+  assert_eq!(guest.fresh_count(), 3);
+  // Closed, its guest goes (its page with it), and its /tmp.
+  let (ok, out, _) = call(&t, &thread, "shell_close", json!({"session": "f1"})).await;
+  assert!(ok, "{out}");
+  until("the closed session's guest gone", || {
+    guest.fresh_count() == 2
+  })
+  .await;
+  // A turn that ends with its fresh session idle takes it along.
+  {
+    let turn = tools_on(guest.clone(), work.path(), shells.clone());
+    let (ok, out, _) = call(
+      &turn,
+      &thread,
+      "shell_run",
+      json!({"command": "echo again; cat /tmp/own", "session": "f1", "fresh": true}),
+    )
+    .await;
+    assert!(
+      ok && out.contains("again") && out.contains("No such file"),
+      "{out}"
+    );
+    assert_eq!(guest.fresh_count(), 3);
+  }
+  until("the ended turn's fresh guest gone", || {
+    guest.fresh_count() == 2
+  })
+  .await;
+  for s in ["f2", "f3"] {
+    let _ = call(&t, &thread, "shell_close", json!({"session": s})).await;
+  }
+  until("every fresh guest gone", || guest.fresh_count() == 0).await;
+  guest.shutdown("done").await;
+  eprintln!(
+    "timings: shared guest boot+command {} ms, fresh guest boot+command {} ms; Chrome PSS: {:?} MiB before, {:?} with the shared guest, {:?} with a fresh one too",
+    shared_boot.as_millis(),
+    fresh_boot.as_millis(),
+    before,
+    one,
+    two
+  );
 }
