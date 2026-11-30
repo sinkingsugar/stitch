@@ -11,11 +11,11 @@
 # directory: the old one is removed when the new one is installed.
 
 name = "Linux shell"
-version = "0.3.0-261129-61519ce+tools1"
+version = "0.3.0-261129-61519ce+tools2"
 summary = """A Linux machine on this device for the agent's shell: Linux compiled to \
 WebAssembly runs unmodified Alpine Linux (aarch64) programs inside a hidden web view. \
-Its tools: bash, coreutils, git, jq, python3, ripgrep, sqlite, curl, make and more; more \
-with `apk add`. It reaches the internet for packages and downloads, sees only the \
+Its tools: bash, coreutils, git, python3 with pip, Node.js with npm, jq, yq, ripgrep, fd, \
+sqlite, curl, wget, ssh, rsync, dig, vim and more; more with `apk add`. It reaches the internet for packages and downloads, sees only the \
 thread's working folder, and starts fresh when the app restarts."""
 
 [[source]]
@@ -40,10 +40,10 @@ unpack = "npm"
 
 [[file]]
 name = "image"
-url = "https://github.com/sinkingsugar/stitch/releases/download/guest-tools1/alpine-3.24.4-stitch-tools1.erofs.gz"
-size = 32095023
-sha256 = "db679ea3dd20c8232c632286da140fc32bd305001641e0e29c0af492933faf2e"
+url = "https://github.com/sinkingsugar/stitch/releases/download/guest-tools2/alpine-3.24.4-stitch-tools2.erofs.gz"
+size = 82945505
+sha256 = "a935ca4023b9c493db0903f3720fd3d939c7b987d9fff223d6a4798a6e1fe6eb"
 # Gzipped erofs: unpacked to image.erofs, checked again.
 unpack = "gzip"
-unpacked_size = 96227328
-unpacked_sha256 = "2702b681278fa0d357a64dee826b46750d98d0ea7e8fc8edaf45aabe0720a91c"
+unpacked_size = 243781632
+unpacked_sha256 = "afe29d3b79e165144d7e1d7b41162cefba3fe2b8dae07ece6a16b043fe81757f"

@@ -30,12 +30,15 @@ import { pathToFileURL } from "node:url";
 const SDK_VERSION = "0.3.0-261129-61519ce";
 const SDK_SHA256 = "bc59260593b515412e072c9184256b758416d46c17f18609c5090019e2349f5c";
 // The tool image's own revision: bumped when the package set changes.
-const TOOLS_REVISION = 1;
+const TOOLS_REVISION = 2;
 const PACKAGES = [
   "bash", "coreutils", "findutils", "grep", "sed", "gawk", "diffutils",
   "git", "jq", "python3", "ripgrep", "sqlite", "curl", "ca-certificates",
   "patch", "tar", "unzip", "zip", "xz", "file", "less", "tree", "make",
   "setpriv",
+  "openssh-client", "rsync", "wget", "openssl", "bind-tools", "netcat-openbsd",
+  "iproute2", "procps-ng", "htop", "bc", "vim", "nano", "fd", "yq-go",
+  "py3-pip", "nodejs", "npm",
 ];
 
 const args = process.argv.slice(2);
