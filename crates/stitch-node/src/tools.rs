@@ -1593,6 +1593,9 @@ pub struct ShellTools {
   /// The hazard guard (design §2.28): the user's own threads (judging in
   /// auto mode), or a fixer's (in self-improvement's auto mode).
   pub(crate) hazard: Option<Arc<crate::hazard::Guard>>,
+  /// The local Linux guest (design §2.32), where no programs run here:
+  /// sessions without `host` run in it, once its plugin is installed.
+  pub(crate) guest: Option<Arc<crate::guest::Guest>>,
 }
 
 /// What a place's shells get over the node's environment, as it is now.
@@ -1609,6 +1612,17 @@ impl std::fmt::Debug for PlaceEnv {
 /// there.
 fn remote_of(name: &str) -> Option<(&str, &str)> {
   name.rsplit_once('@').map(|(s, h)| (h, s))
+}
+
+/// Where the shell tools' local sessions run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Local {
+  /// Here, as a desktop's.
+  Native,
+  /// In the Linux guest (design §2.32).
+  Guest,
+  /// Nowhere: only SSH hosts.
+  None,
 }
 
 /// A job's time limit, as the call gives it (`max_secs`, at most a week;
@@ -1743,6 +1757,27 @@ fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
 }
 
 impl ShellTools {
+  /// The guest, when local sessions run in it (its plugin installed).
+  fn guest(&self) -> Option<&Arc<crate::guest::Guest>> {
+    self.guest.as_ref().filter(|g| g.available())
+  }
+
+  /// Where local sessions run.
+  fn local(&self) -> Local {
+    if self.guest().is_some() {
+      Local::Guest
+    } else if stitch_shell::CAN_SPAWN {
+      Local::Native
+    } else {
+      Local::None
+    }
+  }
+
+  /// Whether session `name` runs in the guest.
+  fn in_guest(&self, name: &str) -> bool {
+    remote_of(name).is_none() && self.local() == Local::Guest
+  }
+
   /// A session to run a command in: the thread's of that name, or a new
   /// one (`true`), which the result says.
   async fn session(
@@ -1754,6 +1789,9 @@ impl ShellTools {
   ) -> Result<(Session, bool), String> {
     if let Some((host, there)) = remote_of(name) {
       return self.remote_session(thread, name, host, there).await;
+    }
+    if let Some(g) = self.guest() {
+      return self.guest_session(g.clone(), thread, name, cwd).await;
     }
     let key = format!("{thread}:{name}");
     // A read-only room participant's command the user allowed once runs
@@ -1917,6 +1955,82 @@ impl ShellTools {
     }
   }
 
+  /// A session in the Linux guest (design §2.32): the thread's of that
+  /// name, or one opened (the guest booted first when it is not running),
+  /// the working folder at `/work`, read-only for a read-only thread.
+  async fn guest_session(
+    &self,
+    guest: Arc<crate::guest::Guest>,
+    thread: &RecordId,
+    name: &str,
+    cwd: Option<&str>,
+  ) -> Result<(Session, bool), String> {
+    let key = session_key(thread, name);
+    let read_only = self.rules.is_read_only();
+    {
+      let mut sessions = self.shells.sessions.lock().await;
+      if let Some(s) = sessions.get(&key)
+        && s.status() != Status::Closed
+      {
+        let started_read_only = self
+          .shells
+          .read_only
+          .lock()
+          .expect("read-only lock")
+          .contains(&key);
+        let running = matches!(s.status(), Status::Running { .. });
+        // Its folder mounted as the thread is now, once it is idle.
+        if started_read_only == read_only || running {
+          return Ok((s.clone(), false));
+        }
+        let old = sessions.remove(&key);
+        drop(sessions);
+        if let Some(old) = old {
+          old.close().await;
+        }
+      }
+    }
+    let opened = guest
+      .open(crate::guest::Open {
+        thread: thread.to_string(),
+        work: self.cwd.clone(),
+        start: self.start_dir(cwd),
+        read_only,
+        rows: 40,
+        cols: 120,
+        max_output: 30_000,
+        redact: self.redact.clone(),
+      })
+      .await;
+    if let Some(why) = guest.take_ended() {
+      self
+        .notes
+        .lock()
+        .expect("notes lock")
+        .push(format!("(Before this: {why}.)"));
+    }
+    let (s, _) = opened.map_err(|e| format!("session \"{name}\": {e}"))?;
+    let mut sessions = self.shells.sessions.lock().await;
+    if let Some(other) = sessions.get(&key)
+      && other.status() != Status::Closed
+    {
+      let other = other.clone();
+      drop(sessions);
+      s.close().await;
+      return Ok((other, false));
+    }
+    {
+      let mut started = self.shells.read_only.lock().expect("read-only lock");
+      if read_only {
+        started.insert(key.clone());
+      } else {
+        started.remove(&key);
+      }
+    }
+    sessions.insert(key, s.clone());
+    Ok((s, true))
+  }
+
   /// A session on a host: the thread's of that name, or one opened (a
   /// connection made, or made again after it dropped), what happened said
   /// in `notes`.
@@ -1976,8 +2090,8 @@ impl ShellTools {
     name: &str,
     outside: bool,
   ) -> Result<(bool, Restart), String> {
-    // A host has no sandbox of this node's.
-    if remote_of(name).is_some() {
+    // A host has no sandbox of this node's, nor the guest (its own machine).
+    if remote_of(name).is_some() || self.in_guest(name) {
       return Ok((false, Restart::No));
     }
     let key = session_key(thread, name);
@@ -2133,6 +2247,12 @@ impl ShellTools {
     lift: bool,
     kept: &mut Option<crate::hazard::Verdict>,
   ) -> Result<bool, String> {
+    // The guest is isolated (its own machine, only the working folder of
+    // this device, read-only for a read-only thread): what runs there runs
+    // without asking, as in a sandbox (design §2.32).
+    if self.in_guest(session) {
+      return Ok(false);
+    }
     // A read-only thread's sandboxed session writes only temporary
     // directories: its rules there refuse only what acts beyond it
     // (`Rules::allows_sandboxed`); unsandboxed, its allowlist holds.
@@ -2463,7 +2583,7 @@ impl ShellTools {
            pattern)"
         ));
       }
-    } else if !stitch_shell::CAN_SPAWN && name.starts_with("shell_") {
+    } else if self.local() == Local::None && name.starts_with("shell_") {
       return ToolOutcome::err(
         "no shell runs on this device: give `host` (one of the SSH hosts) to run there",
       );
@@ -3029,8 +3149,7 @@ impl ShellTools {
 /// The session tools given `host` (design §2.20): which hosts, and how
 /// sessions and approvals go there. Without a local shell (a phone),
 /// `host` is required and what is only local goes.
-fn with_hosts(defs: &mut Vec<ToolDef>, hosts: &[crate::api::SshHost]) {
-  let local = stitch_shell::CAN_SPAWN;
+fn with_hosts(defs: &mut Vec<ToolDef>, hosts: &[crate::api::SshHost], local: bool) {
   let listed: Vec<String> = hosts
     .iter()
     .map(|h| {
@@ -3135,19 +3254,25 @@ impl ToolRunner for ShellTools {
         .and_then(std::sync::Weak::upgrade)
         .map(|s| crate::ssh::hosts(&s))
         .unwrap_or_default();
-      // No local shell (a phone): the tools are for hosts, when there are.
-      if !stitch_shell::CAN_SPAWN && hosts.is_empty() {
+      let local = self.local();
+      // No local shell (a phone without the guest): the tools are for
+      // hosts, when there are.
+      if local == Local::None && hosts.is_empty() {
         return Vec::new();
       }
       // What runs without asking, as it stands: the model can steer toward it.
       let mut defs = definitions();
       if !hosts.is_empty() {
-        with_hosts(&mut defs, &hosts);
+        with_hosts(&mut defs, &hosts, local != Local::None);
       }
       if let Some(run) = defs.iter_mut().find(|d| d.name == "shell_run") {
         run.description = run.description.replace(
           "Commands outside the allowed set wait for the user's approval.",
-          &self.rules.describe(),
+          &if local == Local::Guest {
+            "Without `host` it runs in this device's Linux guest (aarch64 Alpine, the working folder at /work), where every command runs without asking.".to_owned()
+          } else {
+            self.rules.describe()
+          },
         );
         if self.sandbox.is_none()
           && let Some(props) = run
@@ -3290,6 +3415,7 @@ mod tests {
       ssh: None,
       notes: Default::default(),
       hazard: Some(g),
+      guest: None,
     };
     (tools, asked)
   }

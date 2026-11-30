@@ -36,6 +36,7 @@ mod fixer;
 pub mod folders;
 pub mod fork;
 pub mod github;
+pub mod guest;
 mod hazard;
 mod imagegen;
 mod images;

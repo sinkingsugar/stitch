@@ -1267,6 +1267,92 @@ pub fn set_personal_data(data: Arc<dyn PersonalData>) {
   stitch_node::personal::set_host(Arc::new(LentPersonal(data)));
 }
 
+/// The app's hidden web view, lent to the node for the Linux guest
+/// (design §2.32): the local shell where no programs run. The node serves
+/// the page, the SDK and the image itself (its installed plugin) on a
+/// loopback address, and drives the guest over a WebSocket; the app only
+/// shows a page and takes it down. The web view must run in the app's
+/// window (hidden: 1×1 or behind the app's views, so its timers are not
+/// throttled), allow loopback HTTP, and call `guest_web_content_died`
+/// from `webViewWebContentProcessDidTerminate`. Called on the node's
+/// threads, never the main one.
+#[uniffi::export(with_foreign)]
+pub trait GuestView: Send + Sync {
+  /// Loads `url` in a fresh hidden web view (tearing down any earlier
+  /// one); returns once asked, or why it cannot.
+  fn load(&self, url: String) -> Option<String>;
+  /// Tears the web view down, freeing the guest's memory.
+  fn unload(&self);
+}
+
+struct LentGuest(Arc<dyn GuestView>);
+
+impl stitch_node::guest::GuestHost for LentGuest {
+  fn load(&self, url: &str) -> std::result::Result<(), String> {
+    match self.0.load(url.to_owned()) {
+      Some(e) => Err(e),
+      None => Ok(()),
+    }
+  }
+
+  fn unload(&self) {
+    self.0.unload();
+  }
+}
+
+/// Lends the node a web view for the Linux guest (`GuestView`), before
+/// `Stitch.open`, with the guest's memory in MiB (0: the default, 256).
+/// The guest's tools are offered once its plugin is installed
+/// (`Stitch.install_guest`).
+#[uniffi::export]
+pub fn set_guest_view(view: Arc<dyn GuestView>, memory_mib: u32) {
+  let mut options = stitch_node::guest::GuestOptions::default();
+  if memory_mib > 0 {
+    options.memory_mib = memory_mib;
+  }
+  stitch_node::guest::set_host(Arc::new(LentGuest(view)), options);
+}
+
+/// The guest's web content process ended (`webViewWebContentProcessDidTerminate`):
+/// its sessions end, saying why, and it starts again at the next command.
+#[uniffi::export]
+pub fn guest_web_content_died(reason: String) {
+  stitch_node::guest::content_died(&reason);
+}
+
+/// A project the Linux shell plugin is made of, for the consent dialog.
+#[derive(uniffi::Record)]
+pub struct GuestSource {
+  pub name: String,
+  /// What it is.
+  pub about: String,
+  /// Where its source is.
+  pub url: String,
+  pub license: String,
+}
+
+/// The Linux shell plugin on this device (`Stitch.guest`), as memory's
+/// model is (`MemoryInfo`): what Settings shows, and the consent dialog
+/// before `install_guest`.
+#[derive(uniffi::Record)]
+pub struct GuestInfo {
+  /// Its files are downloaded and checked: the shell tools run in it.
+  pub installed: bool,
+  /// The guest runs now (booted in its web view).
+  pub running: bool,
+  /// The app lent a web view (`set_guest_view`): it can run here.
+  pub supported: bool,
+  pub name: String,
+  pub version: String,
+  /// What it is, for the dialog.
+  pub summary: String,
+  /// What it downloads, in bytes.
+  pub download_bytes: u64,
+  /// What it takes on disk once installed, in bytes.
+  pub installed_bytes: u64,
+  pub sources: Vec<GuestSource>,
+}
+
 /// A chat running for the app: the thread it runs on once known, and
 /// where requests for it (`Interrupt`, `Suspend`) go.
 struct RunningChat {
@@ -3200,6 +3286,63 @@ impl Stitch {
   pub async fn remove_memory(&self, images: bool) -> Result<()> {
     stitch_node::memory::uninstall(&self.data, images).map_err(StitchError::of)?;
     self.restart().await
+  }
+
+  /// The Linux shell plugin (design §2.32): installed or not, running,
+  /// and what the consent dialog says of it (its sources and licenses).
+  pub fn guest(&self) -> GuestInfo {
+    let m = stitch_node::guest::manifest();
+    GuestInfo {
+      installed: stitch_node::guest::installed(&self.data),
+      running: stitch_node::guest::running(&self.data),
+      supported: stitch_node::guest::supported(),
+      name: m.name.clone(),
+      version: m.version.clone(),
+      summary: m.summary.clone(),
+      download_bytes: m.download_size(),
+      installed_bytes: stitch_node::guest::plugin::installed_size(),
+      sources: m
+        .sources
+        .iter()
+        .map(|s| GuestSource {
+          name: s.name.clone(),
+          about: s.about.clone(),
+          url: s.url.clone(),
+          license: s.license.clone(),
+        })
+        .collect(),
+    }
+  }
+
+  /// Downloads the Linux shell plugin (the user agreed, in the dialog
+  /// that shows `guest()`'s sources and licenses), each file checked
+  /// against its pinned hash; an interrupted download resumes. The shell
+  /// tools run in it from the next turn on; no restart.
+  pub async fn install_guest(&self, progress: Arc<dyn InstallProgress>) -> Result<()> {
+    let data = self.data.clone();
+    self
+      .rt
+      .spawn(async move {
+        stitch_node::guest::install(&data, |name, got, total| {
+          progress.progress(name.to_owned(), got, total)
+        })
+        .await
+      })
+      .await
+      .map_err(StitchError::of)?
+      .map_err(StitchError::of)
+  }
+
+  /// Removes the Linux shell plugin: a guest running stops, its sessions
+  /// ended saying so, and the shell tools are no longer offered here.
+  pub async fn remove_guest(&self) -> Result<()> {
+    let data = self.data.clone();
+    self
+      .rt
+      .spawn(async move { stitch_node::guest::uninstall(&data).await })
+      .await
+      .map_err(StitchError::of)?
+      .map_err(StitchError::of)
   }
 
   /// Whether a thread is in memory; `None` where memory does not run.

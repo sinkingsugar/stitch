@@ -59,6 +59,15 @@ pub(crate) struct Web {
   public_http: reqwest::Client,
 }
 
+/// A headless Chrome for tests elsewhere in the node (the Linux guest's,
+/// `guest::tests`), with the `Web` that keeps it running.
+#[cfg(all(test, not(mobile)))]
+pub(crate) async fn test_browser(dir: &Path) -> Result<(Web, Arc<chromiumoxide::Browser>), String> {
+  let web = Web::new(dir, BrowserSettings::default(), SearchSettings::default());
+  let b = web.chrome.browser().await?;
+  Ok((web, b))
+}
+
 /// The HTTP client for downloads and searches: a browser's user agent,
 /// redirects followed.
 pub(crate) fn http_client() -> reqwest::Client {

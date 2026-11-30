@@ -70,6 +70,18 @@ otter-text = { git = "https://github.com/sinkingsugar/otter" }
 # 0.41, the line stitch-store links.
 otter-sqlite = { git = "https://github.com/sinkingsugar/otter" }
 serde_ignored = "0.1.14"
+# The desktop's server of apps (`apps::http`), and on every target the
+# Linux guest's loopback bridge (`guest::server`, design §2.32).
+hyper = { version = "1.12.0", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+# The web client's WebSocket (design §2.24) and the guest's, over hyper's
+# upgrade.
+tokio-tungstenite = { version = "0.28", default-features = false }
+http-body-util = "0.1.5"
+# The guest's work folder, walked without following links (`guest::fs`).
+rustix = { version = "1.1.5", features = ["fs"] }
+# The Linux guest plugin's SDK, from its npm tarball (`guest::plugin`).
+tar = { version = "0.4", default-features = false }
 
 # What iOS and visionOS cannot have: a Chrome to start, and the `keyring`
 # crate's stores.
@@ -79,12 +91,6 @@ serde_ignored = "0.1.14"
 stitch-antigravity = { version = "0.1.0", path = "../stitch-antigravity" }
 chromiumoxide = "0.9.1"
 keyring = "4.2.0"
-# The desktop's server of apps (`apps::http`).
-hyper = { version = "1.12.0", features = ["server", "http1"] }
-hyper-util = { version = "0.1.21", features = ["tokio"] }
-# The web client's WebSocket (design §2.24), over hyper's upgrade.
-tokio-tungstenite = { version = "0.28", default-features = false }
-http-body-util = "0.1.5"
 # Desktop notifications (`toasts`): D-Bus `org.freedesktop.Notifications`
 # on Linux (through zbus, which `keyring` links already), the
 # Notification Center on macOS, toasts on Windows. Its default zbus on

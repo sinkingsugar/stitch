@@ -1,0 +1,904 @@
+//! A local Linux shell where no programs run (design §2.32): the node runs
+//! shell sessions in a Linux guest, unkernel's (Linux compiled to
+//! WebAssembly, running unmodified aarch64 Alpine programs), inside a web
+//! view the host app lends, as it lends a browser for `browse_web`
+//! (`web::hosted`).
+//!
+//! - **An external plugin, fetched with consent** (`plugin`): nothing of it
+//!   ships with the node or the app; the user installs it from Settings,
+//!   the node downloads and checks the pinned files, and serves its own
+//!   installed copy. Until then the guest does not exist for the node: no
+//!   tools, nothing said in the prompt.
+//! - **The host is kept dumb** (`GuestHost`): it loads a URL in a hidden
+//!   web view, tears it down, and says when its web content process died.
+//!   The node owns the rest: a loopback bridge (`server`) serving the page,
+//!   the SDK and the image, one WebSocket to the page for everything the
+//!   guest does, and the guest's network (`wisp`).
+//! - **Sessions are `stitch_shell::Session::remote`**, as an SSH host's:
+//!   the guest's pty is the terminal, so every shell tool works as it does
+//!   elsewhere. Each runs bash as the guest's `user` in a mount namespace
+//!   of its own, the thread's working folder at `/work` (`fs`, served from
+//!   here, confined to that folder).
+//! - **One guest per node**, booted at the first command, shared by every
+//!   session, stopped after `idle` with no terminal traffic and no command
+//!   running (its memory is the web view's, given back only when the view
+//!   goes), started again after its web content process died.
+
+mod fs;
+pub mod plugin;
+mod server;
+mod wisp;
+
+#[cfg(all(test, not(mobile)))]
+mod tests;
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use stitch_shell::{BoxFuture, Remote, RemoteConfig, Session, StopSignal};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_tungstenite::tungstenite::Message;
+
+pub use plugin::{Assets, Manifest, Source, installed, manifest};
+
+use fs::WorkFs;
+
+/// Where the work folder is in the guest.
+pub const WORK: &str = "/work";
+
+/// A web view the host app lends the node for the guest: hidden (in its
+/// window, so its timers run), loopback allowed, JSPI (WebKit 27+). The
+/// calls come on the node's threads and may block briefly.
+pub trait GuestHost: Send + Sync + 'static {
+  /// Loads `url` in a fresh hidden web view (any earlier one torn down);
+  /// returns once asked: the page connects back to the node.
+  fn load(&self, url: &str) -> Result<(), String>;
+  /// Tears the web view down, which frees the guest's memory.
+  fn unload(&self);
+}
+
+/// How the guest runs.
+#[derive(Clone, Debug)]
+pub struct GuestOptions {
+  /// The guest's memory, in MiB (what a runaway program can take before
+  /// it fails in the guest).
+  pub memory_mib: u32,
+  /// Stopped after this long without terminal traffic and with no
+  /// command running.
+  pub idle: Duration,
+  /// The guest reaches the network (`wisp`).
+  pub net: bool,
+}
+
+impl Default for GuestOptions {
+  fn default() -> GuestOptions {
+    GuestOptions {
+      memory_mib: 256,
+      idle: Duration::from_secs(10 * 60),
+      net: true,
+    }
+  }
+}
+
+type Lent = (Arc<dyn GuestHost>, GuestOptions);
+
+static HOST: RwLock<Option<Lent>> = RwLock::new(None);
+static ASSETS: RwLock<Option<PathBuf>> = RwLock::new(None);
+static GUESTS: Mutex<Vec<Arc<Guest>>> = Mutex::new(Vec::new());
+
+/// Lends the node a web view for the guest (the app does, before it opens
+/// the node).
+pub fn set_host(host: Arc<dyn GuestHost>, options: GuestOptions) {
+  *HOST.write().unwrap_or_else(|e| e.into_inner()) = Some((host, options));
+}
+
+fn lent() -> Option<Lent> {
+  HOST.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Serves the plugin's files from `dir` (`just guest-assets`' output)
+/// instead of an installed copy: for desktops and tests.
+pub fn use_assets_dir(dir: Option<PathBuf>) {
+  *ASSETS.write().unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
+/// The host's web content process died (iOS ended it: memory): sessions
+/// end, saying so, and the guest starts again at the next command.
+pub fn content_died(why: &str) {
+  let guests: Vec<Arc<Guest>> = GUESTS.lock().expect("guests lock").clone();
+  for g in guests {
+    g.died(why);
+  }
+}
+
+/// The node's guest, when a host lent a web view; `None` otherwise.
+pub(crate) fn for_node(data: &Path) -> Option<Arc<Guest>> {
+  let (host, options) = lent()?;
+  let mut all = GUESTS.lock().expect("guests lock");
+  if let Some(g) = all.iter().find(|g| g.data == data) {
+    return Some(g.clone());
+  }
+  let g = Guest::new(data, host, options);
+  all.push(g.clone());
+  Some(g)
+}
+
+/// Whether a host lent a web view for the guest (it can run here).
+pub fn supported() -> bool {
+  lent().is_some()
+}
+
+/// Whether the guest runs now (booted, in its web view).
+pub fn running(data: &Path) -> bool {
+  GUESTS
+    .lock()
+    .expect("guests lock")
+    .iter()
+    .any(|g| g.data == data && g.vm_now().is_some())
+}
+
+/// Downloads and installs the plugin (`plugin::install`): the user agreed.
+pub async fn install(
+  data: &Path,
+  progress: impl FnMut(&str, u64, u64) + Send,
+) -> crate::Result<()> {
+  plugin::install(data, progress).await.map(|_| ())
+}
+
+/// Removes the plugin: a guest running stops first, its sessions ended
+/// saying why.
+pub async fn uninstall(data: &Path) -> crate::Result<()> {
+  let guests: Vec<Arc<Guest>> = GUESTS
+    .lock()
+    .expect("guests lock")
+    .iter()
+    .filter(|g| g.data == data)
+    .cloned()
+    .collect();
+  for g in guests {
+    g.shutdown("the Linux shell plugin was removed").await;
+  }
+  plugin::uninstall(data)
+}
+
+/// Single-quoted for sh.
+fn q(s: &str) -> String {
+  format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The guest's own processes' groups: `tpgid` of a pid, from `/proc`.
+const TPGID: &str = r#"tpgid() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f6; }
+"#;
+
+// ---------------------------------------------------------------------
+
+/// A session to open (`Guest::open`).
+pub struct Open {
+  /// For `STITCH_THREAD`.
+  pub thread: String,
+  /// The thread's working folder, mounted at `/work`.
+  pub work: PathBuf,
+  /// Where the session starts: in the work folder (`work` itself, or
+  /// below it).
+  pub start: PathBuf,
+  /// The folder is mounted read-only (a read-only thread's).
+  pub read_only: bool,
+  pub rows: u16,
+  pub cols: u16,
+  pub max_output: usize,
+  pub redact: Option<stitch_shell::Redact>,
+}
+
+/// The node's guest: booted when first needed, one for every session.
+pub struct Guest {
+  data: PathBuf,
+  host: Arc<dyn GuestHost>,
+  options: GuestOptions,
+  booting: tokio::sync::Mutex<()>,
+  current: Mutex<Option<Arc<Vm>>>,
+  reaping: AtomicBool,
+  /// Why the last guest ended, said with the next boot.
+  ended: Mutex<Option<String>>,
+}
+
+impl Guest {
+  pub fn new(data: &Path, host: Arc<dyn GuestHost>, options: GuestOptions) -> Arc<Guest> {
+    Arc::new(Guest {
+      data: data.to_owned(),
+      host,
+      options,
+      booting: tokio::sync::Mutex::new(()),
+      current: Mutex::new(None),
+      reaping: AtomicBool::new(false),
+      ended: Mutex::new(None),
+    })
+  }
+
+  /// The plugin's files: the directory `use_assets_dir` named, else the
+  /// installed copy.
+  pub fn assets(&self) -> Option<Assets> {
+    if let Some(dir) = ASSETS.read().unwrap_or_else(|e| e.into_inner()).clone() {
+      return Assets::in_dir(&dir);
+    }
+    plugin::installed_assets(&self.data)
+  }
+
+  /// Whether the guest can run here (its plugin installed).
+  pub fn available(&self) -> bool {
+    self.assets().is_some()
+  }
+
+  fn vm_now(&self) -> Option<Arc<Vm>> {
+    self
+      .current
+      .lock()
+      .expect("vm lock")
+      .clone()
+      .filter(|v| v.alive())
+  }
+
+  /// The running guest, booted when there is none.
+  async fn vm(self: &Arc<Self>) -> Result<Arc<Vm>, String> {
+    if let Some(v) = self.vm_now() {
+      return Ok(v);
+    }
+    let _booting = self.booting.lock().await;
+    if let Some(v) = self.vm_now() {
+      return Ok(v);
+    }
+    let assets = self
+      .assets()
+      .ok_or("the Linux shell plugin is not installed")?;
+    let started = Instant::now();
+    match self.boot(assets).await {
+      Ok(v) => {
+        eprintln!("guest: booted in {} ms", started.elapsed().as_millis());
+        *self.current.lock().expect("vm lock") = Some(v.clone());
+        self.reap();
+        Ok(v)
+      }
+      Err(e) => {
+        let host = self.host.clone();
+        let _ = tokio::task::spawn_blocking(move || host.unload()).await;
+        Err(format!("the Linux guest did not start: {e}"))
+      }
+    }
+  }
+
+  async fn boot(&self, assets: Assets) -> Result<Arc<Vm>, String> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = server::start(assets, tx)
+      .await
+      .map_err(|e| format!("its loopback bridge: {e}"))?;
+    let url = server.url();
+    let host = self.host.clone();
+    tokio::task::spawn_blocking(move || host.load(&url))
+      .await
+      .map_err(|e| e.to_string())??;
+    let ws = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+      .await
+      .ok()
+      .flatten()
+      .ok_or("its page did not connect back within 30 s (a web view without JSPI? the guest needs WebKit 27 or newer)")?;
+    let vm = Vm::start(ws, server);
+    let booted = vm
+      .request(
+        json!({"t": "boot", "memoryMiB": self.options.memory_mib, "net": self.options.net}),
+        Duration::from_secs(90),
+      )
+      .await;
+    match booted {
+      Ok(b) => {
+        eprintln!("guest: kernel up in {} ms ({})", b["ms"], b["transport"]);
+        Ok(vm)
+      }
+      Err(e) => {
+        vm.kill(&e);
+        let page = vm.hello.lock().expect("hello lock").clone();
+        Err(match page {
+          Some(h) if h["isolated"] == false => {
+            format!("{e} (the page is not cross-origin isolated)")
+          }
+          _ => e,
+        })
+      }
+    }
+  }
+
+  /// Stops the idle guest now and then (one task, while one runs).
+  fn reap(self: &Arc<Self>) {
+    if self.reaping.swap(true, Ordering::SeqCst) {
+      return;
+    }
+    let weak = Arc::downgrade(self);
+    let every = (self.options.idle / 4).clamp(Duration::from_millis(200), Duration::from_secs(30));
+    tokio::spawn(async move {
+      loop {
+        tokio::time::sleep(every).await;
+        let Some(g) = weak.upgrade() else { return };
+        let Some(vm) = g.vm_now() else {
+          g.reaping.store(false, Ordering::SeqCst);
+          return;
+        };
+        if vm.quiet_for() < g.options.idle || vm.busy().await {
+          continue;
+        }
+        g.shutdown(&format!(
+          "the Linux guest was stopped after {} idle, to give its memory back",
+          crate::jobs::spoken(g.options.idle)
+        ))
+        .await;
+      }
+    });
+  }
+
+  /// Stops the guest: its sessions end, saying `why`.
+  pub async fn shutdown(&self, why: &str) {
+    let vm = self.current.lock().expect("vm lock").take();
+    if let Some(vm) = vm {
+      let _ = vm
+        .request(json!({"t": "stop"}), Duration::from_secs(3))
+        .await;
+      vm.kill(why);
+      let host = self.host.clone();
+      let _ = tokio::task::spawn_blocking(move || host.unload()).await;
+      *self.ended.lock().expect("ended lock") = Some(why.to_owned());
+    }
+  }
+
+  fn died(&self, why: &str) {
+    let vm = self.current.lock().expect("vm lock").take();
+    if let Some(vm) = vm {
+      let said = format!(
+        "the Linux guest's web view ended ({why}): its sessions and what they had (installed \
+         packages, files outside /work) are gone; it starts again at the next command"
+      );
+      vm.kill(&said);
+      *self.ended.lock().expect("ended lock") = Some(said);
+    }
+    self.host.unload();
+  }
+
+  /// Opens a session: bash as `user` in the guest, the work folder at
+  /// `/work`, started in `o.start`.
+  pub async fn open(self: &Arc<Self>, o: Open) -> Result<(Session, Arc<GuestPty>), String> {
+    let rel = o
+      .start
+      .strip_prefix(&o.work)
+      .map_err(|_| {
+        format!(
+          "{} is outside the working folder ({}): in the Linux guest only it is there, at {WORK}",
+          o.start.display(),
+          o.work.display()
+        )
+      })?
+      .to_owned();
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+      return Err(format!("{}: not a plain path", o.start.display()));
+    }
+    let start = if rel.as_os_str().is_empty() {
+      WORK.to_owned()
+    } else {
+      format!("{WORK}/{}", rel.to_string_lossy())
+    };
+    let vm = self.vm().await?;
+    let mount = vm.mount_for(&o.work, o.read_only).await?;
+    let nonce = nonce();
+    let rc = stitch_shell::remote_rc(&nonce);
+    let id = vm.next.fetch_add(1, Ordering::Relaxed);
+    let dir = format!("/run/stitch/s/{id}");
+    let script = format!(
+      r#"set -e
+d={dir}
+mkdir -p "$d" {WORK}
+printf '%s' {rc} > "$d/rc"
+chown -R 1000:1000 "$d"
+chmod 700 "$d"
+cd /
+exec unshare -m sh -c 'mount --bind "$1" {WORK} && cd "$2" && exec setpriv --reuid=1000 --regid=1000 --init-groups env -i HOME=/home/user USER=user LOGNAME=user SHELL=/bin/bash TERM=xterm-256color LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin STITCH_THREAD="$3" bash --noprofile --rcfile "$4/rc" --noediting -i' sh {mount} {start} {thread} "$d"
+"#,
+      rc = q(&rc),
+      mount = q(&mount),
+      start = q(&start),
+      thread = q(&o.thread),
+    );
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (end_tx, end_rx) = watch::channel(None);
+    vm.ptys.lock().expect("ptys lock").insert(
+      id,
+      PtyEnds {
+        output: out_tx,
+        end: end_tx,
+        pid: 0,
+      },
+    );
+    let spawned = vm
+      .request(
+        json!({"t": "spawn", "p": id, "file": "/bin/sh", "args": ["-c", script],
+          "opts": {"user": "root", "cwd": "/", "cols": o.cols, "rows": o.rows}}),
+        Duration::from_secs(30),
+      )
+      .await;
+    let pid = match spawned {
+      Ok(v) => v["pid"].as_u64().unwrap_or(0) as u32,
+      Err(e) => {
+        vm.ptys.lock().expect("ptys lock").remove(&id);
+        return Err(format!("the Linux guest started no shell: {e}"));
+      }
+    };
+    if let Some(p) = vm.ptys.lock().expect("ptys lock").get_mut(&id) {
+      p.pid = pid;
+    }
+    vm.touch();
+    // What the shell prints, to the session.
+    let (mut out_w, out_r) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+      while let Some(d) = out_rx.recv().await {
+        if out_w.write_all(&d).await.is_err() {
+          break;
+        }
+      }
+    });
+    // What the session types, to the shell.
+    let (in_w, mut in_r) = tokio::io::duplex(64 * 1024);
+    let to = vm.clone();
+    tokio::spawn(async move {
+      let mut buf = vec![0u8; 16 * 1024];
+      loop {
+        match in_r.read(&mut buf).await {
+          Ok(0) | Err(_) => break,
+          Ok(n) => {
+            to.touch();
+            let mut f = Vec::with_capacity(5 + n);
+            f.push(2u8);
+            f.extend_from_slice(&id.to_le_bytes());
+            f.extend_from_slice(&buf[..n]);
+            if to.out.send(Message::Binary(f.into())).is_err() {
+              break;
+            }
+          }
+        }
+      }
+    });
+    let pty = Arc::new(GuestPty {
+      vm: vm.clone(),
+      id,
+      pid,
+      dir,
+      end: end_rx,
+      closed: AtomicBool::new(false),
+    });
+    let session = Session::remote(RemoteConfig {
+      nonce,
+      output: Box::new(out_r),
+      input: Box::new(in_w),
+      remote: pty.clone(),
+      rows: o.rows,
+      cols: o.cols,
+      max_output: o.max_output,
+      redact: o.redact,
+      resumed: None,
+    })
+    .await;
+    match session {
+      Ok(s) => Ok((s, pty)),
+      Err(e) => {
+        pty.close().await;
+        Err(format!("the Linux guest's shell did not start: {e}"))
+      }
+    }
+  }
+
+  /// What the last guest ended with, once (said with the next session).
+  pub fn take_ended(&self) -> Option<String> {
+    self.ended.lock().expect("ended lock").take()
+  }
+}
+
+fn nonce() -> String {
+  let t = server::token();
+  t[..24].to_owned()
+}
+
+// ---------------------------------------------------------------------
+
+struct PtyEnds {
+  output: mpsc::UnboundedSender<Vec<u8>>,
+  end: watch::Sender<Option<String>>,
+  pid: u32,
+}
+
+/// One booted guest: its page's connection.
+struct Vm {
+  out: mpsc::UnboundedSender<Message>,
+  rid: AtomicU64,
+  waiting: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+  ptys: Mutex<HashMap<u32, PtyEnds>>,
+  mounts: Mutex<HashMap<(PathBuf, bool), String>>,
+  fs: Mutex<HashMap<u32, Arc<WorkFs>>>,
+  next: AtomicU32,
+  dead: watch::Sender<Option<String>>,
+  last_io: Mutex<Instant>,
+  hello: Mutex<Option<Value>>,
+  _server: server::Server,
+}
+
+fn ended_as(end: &Value) -> String {
+  match end["type"].as_str() {
+    Some("exit") => format!("the shell exited with status {}", end["code"]),
+    Some("signal") => format!("the shell was killed by signal {}", end["signal"]),
+    Some("closed") => "the session was closed".into(),
+    _ => match end["error"].as_str() {
+      Some(e) => format!("the guest lost the session: {e}"),
+      None => "the guest lost the session".into(),
+    },
+  }
+}
+
+impl Vm {
+  fn start(ws: server::Control, server: server::Server) -> Arc<Vm> {
+    let (mut sink, mut source) = ws.split();
+    let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (dead, _) = watch::channel(None);
+    let vm = Arc::new(Vm {
+      out,
+      rid: AtomicU64::new(1),
+      waiting: Mutex::new(HashMap::new()),
+      ptys: Mutex::new(HashMap::new()),
+      mounts: Mutex::new(HashMap::new()),
+      fs: Mutex::new(HashMap::new()),
+      next: AtomicU32::new(1),
+      dead,
+      last_io: Mutex::new(Instant::now()),
+      hello: Mutex::new(None),
+      _server: server,
+    });
+    tokio::spawn(async move {
+      while let Some(m) = out_rx.recv().await {
+        let close = matches!(m, Message::Close(_));
+        if sink.send(m).await.is_err() || close {
+          break;
+        }
+      }
+      let _ = sink.close().await;
+    });
+    let reader = vm.clone();
+    tokio::spawn(async move {
+      while let Some(Ok(m)) = source.next().await {
+        match m {
+          Message::Text(t) => reader.text(&t),
+          Message::Binary(b) if b.len() >= 5 && b[0] == 1 => {
+            let id = u32::from_le_bytes([b[1], b[2], b[3], b[4]]);
+            reader.touch();
+            if let Some(p) = reader.ptys.lock().expect("ptys lock").get(&id) {
+              let _ = p.output.send(b[5..].to_vec());
+            }
+          }
+          Message::Close(_) => break,
+          _ => {}
+        }
+      }
+      reader.kill(
+        "the Linux guest's web view went away (its page closed, or its web content process ended)",
+      );
+    });
+    vm
+  }
+
+  fn alive(&self) -> bool {
+    self.dead.borrow().is_none()
+  }
+
+  fn touch(&self) {
+    *self.last_io.lock().expect("io lock") = Instant::now();
+  }
+
+  fn quiet_for(&self) -> Duration {
+    self.last_io.lock().expect("io lock").elapsed()
+  }
+
+  fn text(self: &Arc<Self>, t: &str) {
+    let Ok(v) = serde_json::from_str::<Value>(t) else {
+      return;
+    };
+    match v["t"].as_str() {
+      Some("re") => {
+        let rid = v["rid"].as_u64().unwrap_or(0);
+        if let Some(tx) = self.waiting.lock().expect("waiting lock").remove(&rid) {
+          let _ = tx.send(match v["err"].as_str() {
+            Some(e) => Err(e.to_owned()),
+            None => Ok(v["ok"].clone()),
+          });
+        }
+      }
+      Some("fs") => {
+        let fs = v["m"]
+          .as_u64()
+          .and_then(|m| self.fs.lock().expect("fs lock").get(&(m as u32)).cloned());
+        let out = self.out.clone();
+        tokio::task::spawn_blocking(move || {
+          let rid = v["rid"].clone();
+          let r = match fs {
+            Some(fs) => fs.call(v["op"].as_str().unwrap_or(""), &v),
+            None => Err("ENODEV"),
+          };
+          let reply = match r {
+            Ok(ok) => json!({"t": "fsr", "rid": rid, "ok": ok}),
+            Err(e) => json!({"t": "fsr", "rid": rid, "err": e}),
+          };
+          let _ = out.send(Message::Text(reply.to_string().into()));
+        });
+      }
+      Some("end") => {
+        let id = v["p"].as_u64().unwrap_or(0) as u32;
+        if let Some(p) = self.ptys.lock().expect("ptys lock").remove(&id) {
+          let _ = p.end.send(Some(ended_as(&v["end"])));
+        }
+        self.touch();
+      }
+      Some("exited") => {
+        let console = v["console"].as_str().unwrap_or("");
+        let tail: String = console
+          .lines()
+          .rev()
+          .take(5)
+          .collect::<Vec<_>>()
+          .into_iter()
+          .rev()
+          .collect::<Vec<_>>()
+          .join("\n");
+        self.kill(&format!(
+          "the Linux guest's kernel stopped ({}){}",
+          v["how"],
+          if tail.is_empty() {
+            String::new()
+          } else {
+            format!(":\n{tail}")
+          }
+        ));
+      }
+      Some("log") => eprintln!("guest: {}", v["msg"].as_str().unwrap_or("")),
+      Some("hello") => *self.hello.lock().expect("hello lock") = Some(v),
+      _ => {}
+    }
+  }
+
+  /// Ends it: its sessions end saying `why`, what waits on it fails.
+  fn kill(&self, why: &str) {
+    let first = self.dead.send_if_modified(|d| {
+      if d.is_none() {
+        *d = Some(why.to_owned());
+        true
+      } else {
+        false
+      }
+    });
+    if !first {
+      return;
+    }
+    for (_, p) in self.ptys.lock().expect("ptys lock").drain() {
+      let _ = p.end.send(Some(why.to_owned()));
+    }
+    for (_, w) in self.waiting.lock().expect("waiting lock").drain() {
+      let _ = w.send(Err(why.to_owned()));
+    }
+    for (_, fs) in self.fs.lock().expect("fs lock").drain() {
+      fs.close_all();
+    }
+    let _ = self.out.send(Message::Close(None));
+  }
+
+  /// Sends a request; its answer.
+  async fn request(&self, mut v: Value, timeout: Duration) -> Result<Value, String> {
+    if let Some(why) = self.dead.borrow().clone() {
+      return Err(why);
+    }
+    let rid = self.rid.fetch_add(1, Ordering::Relaxed);
+    v["rid"] = json!(rid);
+    let (tx, rx) = oneshot::channel();
+    self.waiting.lock().expect("waiting lock").insert(rid, tx);
+    if self.out.send(Message::Text(v.to_string().into())).is_err() {
+      self.waiting.lock().expect("waiting lock").remove(&rid);
+      return Err("the guest's page is gone".into());
+    }
+    match tokio::time::timeout(timeout, rx).await {
+      Ok(Ok(r)) => r,
+      Ok(Err(_)) => Err("the guest's page is gone".into()),
+      Err(_) => {
+        self.waiting.lock().expect("waiting lock").remove(&rid);
+        Err(format!(
+          "the guest did not answer `{}` within {} s",
+          v["t"].as_str().unwrap_or("?"),
+          timeout.as_secs()
+        ))
+      }
+    }
+  }
+
+  fn send(&self, v: Value) {
+    let _ = self.out.send(Message::Text(v.to_string().into()));
+  }
+
+  /// Runs a program to its end: its status and outputs.
+  async fn exec(
+    &self,
+    script: &str,
+    user: &str,
+    input: Option<&[u8]>,
+  ) -> Result<(i64, Vec<u8>, Vec<u8>), String> {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut v = json!({"t": "exec", "file": "/bin/sh", "args": ["-c", script], "opts": {"user": user, "cwd": "/"}});
+    if let Some(i) = input {
+      v["input"] = json!(b64.encode(i));
+    }
+    let r = self.request(v, Duration::from_secs(30)).await?;
+    let dec = |k: &str| b64.decode(r[k].as_str().unwrap_or("")).unwrap_or_default();
+    Ok((
+      r["code"].as_i64().unwrap_or(-1),
+      dec("stdout"),
+      dec("stderr"),
+    ))
+  }
+
+  /// The guest path where `dir` is mounted (`read_only` or not), mounted
+  /// first when it is not yet.
+  async fn mount_for(&self, dir: &Path, read_only: bool) -> Result<String, String> {
+    let key = (dir.to_owned(), read_only);
+    if let Some(p) = self.mounts.lock().expect("mounts lock").get(&key) {
+      return Ok(p.clone());
+    }
+    if !dir.is_dir() {
+      return Err(format!(
+        "the working folder {} is not a directory",
+        dir.display()
+      ));
+    }
+    let m = self.next.fetch_add(1, Ordering::Relaxed);
+    let path = format!("/run/stitch/mnt/{m}");
+    self
+      .fs
+      .lock()
+      .expect("fs lock")
+      .insert(m, Arc::new(WorkFs::new(dir, read_only)));
+    self
+      .request(
+        json!({"t": "mount", "m": m, "path": path, "readOnly": read_only}),
+        Duration::from_secs(30),
+      )
+      .await
+      .map_err(|e| format!("mounting {} in the guest: {e}", dir.display()))?;
+    self
+      .mounts
+      .lock()
+      .expect("mounts lock")
+      .insert(key, path.clone());
+    Ok(path)
+  }
+
+  /// Whether a command runs in any session (its terminal held by a group
+  /// other than the shell's).
+  async fn busy(&self) -> bool {
+    let pids: Vec<u32> = self
+      .ptys
+      .lock()
+      .expect("ptys lock")
+      .values()
+      .map(|p| p.pid)
+      .filter(|p| *p > 0)
+      .collect();
+    if pids.is_empty() {
+      return false;
+    }
+    let list = pids
+      .iter()
+      .map(u32::to_string)
+      .collect::<Vec<_>>()
+      .join(" ");
+    let script = format!(
+      "{TPGID}for p in {list}; do g=$(tpgid $p); if [ -n \"$g\" ] && [ \"$g\" != \"$p\" ] && [ \"$g\" -gt 0 ]; then echo busy; fi; done"
+    );
+    match self.exec(&script, "root", None).await {
+      Ok((_, out, _)) => !out.is_empty(),
+      // Unknown: not stopped on a guess.
+      Err(_) => true,
+    }
+  }
+}
+
+/// A session's terminal in the guest, as `Session::remote` needs it.
+pub struct GuestPty {
+  vm: Arc<Vm>,
+  id: u32,
+  pid: u32,
+  dir: String,
+  end: watch::Receiver<Option<String>>,
+  closed: AtomicBool,
+}
+
+impl Remote for GuestPty {
+  fn resize(&self, rows: u16, cols: u16) {
+    self
+      .vm
+      .send(json!({"t": "resize", "p": self.id, "cols": cols, "rows": rows}));
+  }
+
+  fn put_file(&self, name: String, data: Vec<u8>) -> BoxFuture<'_, std::io::Result<String>> {
+    Box::pin(async move {
+      let path = format!("{}/{name}", self.dir);
+      let (code, _, err) = self
+        .vm
+        .exec(
+          &format!("umask 077; cat > {}", q(&path)),
+          "user",
+          Some(&data),
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+      if code != 0 {
+        return Err(std::io::Error::other(format!(
+          "writing {path} in the guest failed: {}",
+          String::from_utf8_lossy(&err).trim()
+        )));
+      }
+      Ok(path)
+    })
+  }
+
+  fn signal(&self, signal: StopSignal) -> BoxFuture<'_, Option<i32>> {
+    Box::pin(async move {
+      let sig = match signal {
+        StopSignal::Term => "TERM",
+        StopSignal::Kill => "KILL",
+      };
+      let p = self.pid;
+      let script = format!(
+        "{TPGID}g=$(tpgid {p}); if [ -n \"$g\" ] && [ \"$g\" != {p} ] && [ \"$g\" -gt 1 ]; then kill -{sig} \"-$g\" && echo \"$g\"; fi"
+      );
+      let (_, out, _) = self.vm.exec(&script, "root", None).await.ok()?;
+      String::from_utf8_lossy(&out).trim().parse().ok()
+    })
+  }
+
+  fn close(&self) -> BoxFuture<'_, ()> {
+    Box::pin(async move {
+      if self.closed.swap(true, Ordering::SeqCst) {
+        return;
+      }
+      let _ = self
+        .vm
+        .request(json!({"t": "close", "p": self.id}), Duration::from_secs(5))
+        .await;
+      let dir = self.dir.clone();
+      let _ = self
+        .vm
+        .exec(&format!("rm -rf {}", q(&dir)), "root", None)
+        .await;
+      let mut end = self.end.clone();
+      let _ = tokio::time::timeout(Duration::from_secs(2), end.wait_for(Option::is_some)).await;
+    })
+  }
+
+  fn ended(&self) -> BoxFuture<'_, String> {
+    Box::pin(async move {
+      let mut end = self.end.clone();
+      match end.wait_for(Option::is_some).await {
+        Ok(v) => v.clone().unwrap_or_default(),
+        Err(_) => "the guest went away".into(),
+      }
+    })
+  }
+}
+
+impl GuestPty {
+  /// The shell's pid in the guest.
+  pub fn pid(&self) -> u32 {
+    self.pid
+  }
+}

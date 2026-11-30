@@ -1093,6 +1093,13 @@ impl Shared {
       ssh: (!fixer).then(|| Arc::downgrade(self)),
       notes: Default::default(),
       hazard: hazard.or(fixers_guard),
+      // Where no programs run, the Linux guest (design §2.32), when the
+      // app lent it a web view; offered once its plugin is installed.
+      guest: if stitch_shell::CAN_SPAWN {
+        None
+      } else {
+        crate::guest::for_node(&self.data)
+      },
     };
     NodeTools {
       shell,
@@ -2005,11 +2012,16 @@ impl Shared {
       }
     }
     if !stitch_shell::CAN_SPAWN {
-      out.push_str(
-        "\nNo programs run here: no shells and no browser, whatever earlier turns had. Read \
-         files and list directories with view_file, change them with edit_file and write_file; \
-         work that needs a machine goes to one of the user's others with `spawn`.\n",
-      );
+      let guest = crate::guest::for_node(&self.data).is_some_and(|g| g.available());
+      if guest {
+        out.push_str(crate::prompt::GUEST);
+      } else {
+        out.push_str(
+          "\nNo programs run here: no shells and no browser, whatever earlier turns had. Read \
+           files and list directories with view_file, change them with edit_file and write_file; \
+           work that needs a machine goes to one of the user's others with `spawn`.\n",
+        );
+      }
     }
     out
   }
