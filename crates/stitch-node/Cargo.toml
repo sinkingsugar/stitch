@@ -75,7 +75,8 @@ serde_ignored = "0.1.14"
 hyper = { version = "1.12.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 # The web client's WebSocket (design §2.24) and the guest's, over hyper's
-# upgrade.
+# upgrade (`handshake`: the guest's bridge derives the upgrade's accept
+# key; on desktops another crate turned it on, not on iOS).
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 http-body-util = "0.1.5"
 # The guest's work folder, walked without following links (`guest::fs`).

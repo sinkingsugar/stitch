@@ -49,6 +49,9 @@ pub(crate) struct Server {
   pub port: u16,
   pub token: String,
   stop: watch::Sender<bool>,
+  /// Why the listener stopped accepting (reclaimed by the system), once
+  /// it did.
+  pub lost: watch::Receiver<Option<String>>,
 }
 
 impl Server {
@@ -98,6 +101,7 @@ pub(crate) async fn start(
   let port = listener.local_addr()?.port();
   let token = token();
   let (stop, mut stopped) = watch::channel(false);
+  let (lost_tx, lost) = watch::channel(None);
   let ctx = Arc::new(Ctx {
     port,
     token: token.clone(),
@@ -105,11 +109,31 @@ pub(crate) async fn start(
     control,
   });
   tokio::spawn(async move {
+    let mut failing = 0u32;
     loop {
       let stream = tokio::select! {
         a = listener.accept() => match a {
-          Ok((s, _)) => s,
-          Err(_) => continue,
+          Ok((s, _)) => {
+            failing = 0;
+            s
+          }
+          Err(e) => {
+            // One connection's trouble (aborted, out of descriptors for a
+            // moment), or the listener's own: iOS reclaims a suspended
+            // app's listening sockets ("defunct"), after which every
+            // accept fails at once. Never spun on: a listener failing for
+            // a second on end is lost, and the guest with it (it reads its
+            // image through this bridge), so the next command boots a
+            // fresh one.
+            failing += 1;
+            if failing >= 20 {
+              eprintln!("guest: its loopback bridge stopped accepting: {e}");
+              let _ = lost_tx.send(Some(format!("its loopback listener failed: {e}")));
+              break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+          }
         },
         _ = stopped.changed() => break,
       };
@@ -130,7 +154,12 @@ pub(crate) async fn start(
       });
     }
   });
-  Ok(Server { port, token, stop })
+  Ok(Server {
+    port,
+    token,
+    stop,
+    lost,
+  })
 }
 
 fn full(status: u16, mime: &str, body: impl Into<Bytes>) -> hyper::Response<Body> {

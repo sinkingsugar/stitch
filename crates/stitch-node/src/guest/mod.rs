@@ -315,9 +315,9 @@ pub async fn uninstall(data: &Path) -> crate::Result<()> {
     .collect();
   for g in guests {
     for f in g.children() {
-      f.shutdown("the Linux shell plugin was removed").await;
+      f.shutdown(REMOVED).await;
     }
-    g.shutdown("the Linux shell plugin was removed").await;
+    g.shutdown(REMOVED).await;
   }
   plugin::uninstall(data)
 }
@@ -350,6 +350,11 @@ fn disk_names(data: &Path, thread: Option<&str>) -> Vec<String> {
     None => disk::names(data),
   }
 }
+
+/// Why a guest's sessions ended when its plugin was removed.
+pub(crate) const REMOVED: &str = "the Linux machine was removed from this device (Settings → \
+  Linux Machine): its sessions ended, and commands without `host` no longer run here until it \
+  is downloaded again";
 
 /// Single-quoted for sh.
 fn q(s: &str) -> String {
@@ -837,6 +842,7 @@ impl Guest {
   pub async fn shutdown(&self, why: &str) {
     let vm = self.current.lock().expect("vm lock").take();
     if let Some(vm) = vm {
+      *vm.stopping.lock().expect("stopping lock") = Some(why.to_owned());
       let _ = vm
         .request(json!({"t": "stop"}), Duration::from_secs(3))
         .await;
@@ -1046,6 +1052,9 @@ struct Vm {
   dead: watch::Sender<Option<String>>,
   last_io: Mutex<Instant>,
   hello: Mutex<Option<Value>>,
+  /// Why the node is stopping it (`Guest::shutdown`): the sessions the
+  /// stop ends say so, rather than how their shells went.
+  stopping: Mutex<Option<String>>,
   _server: server::Server,
 }
 
@@ -1066,6 +1075,7 @@ impl Vm {
     let (mut sink, mut source) = ws.split();
     let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let (dead, _) = watch::channel(None);
+    let mut lost = server.lost.clone();
     let vm = Arc::new(Vm {
       out,
       rid: AtomicU64::new(1),
@@ -1077,6 +1087,7 @@ impl Vm {
       dead,
       last_io: Mutex::new(Instant::now()),
       hello: Mutex::new(None),
+      stopping: Mutex::new(None),
       _server: server,
     });
     tokio::spawn(async move {
@@ -1107,6 +1118,20 @@ impl Vm {
       reader.kill(
         "the Linux guest's web view went away (its page closed, or its web content process ended)",
       );
+    });
+    // The bridge's listener reclaimed (iOS, while the app was suspended):
+    // the guest can no longer read its image, so it is over.
+    let weak = Arc::downgrade(&vm);
+    tokio::spawn(async move {
+      let why = match lost.wait_for(|l| l.is_some()).await {
+        Ok(l) => l.clone().unwrap_or_default(),
+        Err(_) => return,
+      };
+      if let Some(vm) = weak.upgrade() {
+        vm.kill(&format!(
+          "the Linux guest's loopback bridge was lost ({why})"
+        ));
+      }
     });
     vm
   }
@@ -1158,7 +1183,8 @@ impl Vm {
       Some("end") => {
         let id = v["p"].as_u64().unwrap_or(0) as u32;
         if let Some(p) = self.ptys.lock().expect("ptys lock").remove(&id) {
-          let _ = p.end.send(Some(ended_as(&v["end"])));
+          let why = self.stopping.lock().expect("stopping lock").clone();
+          let _ = p.end.send(Some(why.unwrap_or_else(|| ended_as(&v["end"]))));
         }
         self.touch();
       }
