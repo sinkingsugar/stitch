@@ -663,14 +663,12 @@ mod tests {
     .unwrap();
     assert_eq!(mode(&z), 0o640);
     // A FIFO: refused, at once.
-    rustix::fs::mknodat(
-      rustix::fs::CWD,
-      dir.path().join("p"),
-      rustix::fs::FileType::Fifo,
-      Mode::from_bits_truncate(0o644),
-      0,
-    )
-    .unwrap();
+    // `mkfifo` (rustix has no mknodat on Apple targets).
+    let made = std::process::Command::new("mkfifo")
+      .arg(dir.path().join("p"))
+      .status()
+      .unwrap();
+    assert!(made.success());
     let t = std::time::Instant::now();
     assert!(call(&fs, "open", json!({"path": "/p", "read": true})).is_err());
     assert!(call(&fs, "open", json!({"path": "/p", "write": true})).is_err());
