@@ -3318,6 +3318,12 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     let s = shared.clone();
     tokio::spawn(async move { crate::secrets::after_sync(&s).await });
   }
+  // Replies the rooms here were owed when the node stopped (design
+  // §2.27): settled, or kept for the syncs to come.
+  {
+    let s = shared.clone();
+    tokio::spawn(async move { crate::rooms::sweep(&s).await });
+  }
   // What this node shares, published: its shared servers start for it;
   // published again as their tools change or a failed one is retried.
   tokio::spawn(crate::remote::follow(shared.clone(), shutdown.subscribe()));

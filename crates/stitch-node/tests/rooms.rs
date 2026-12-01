@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 
 /// What the mock answers: by participant handle (from the room note in
 /// the last message), else `plain` (a 1:1 turn); `SLOW` holds the answer
-/// for a minute.
+/// for a minute, `WAIT:<secs>:<text>` for that long.
 type Scripts = Arc<Mutex<HashMap<String, VecDeque<String>>>>;
 /// Each request: the handle it was for (`plain` without a room note) and
 /// its body.
@@ -219,6 +219,14 @@ async fn serve(scripts: Scripts) -> (String, Seen) {
         let said = match said.strip_prefix("LATE:") {
           Some(t) => {
             tokio::time::sleep(Duration::from_millis(1500)).await;
+            t.to_owned()
+          }
+          None => said,
+        };
+        // `WAIT:<secs>:<text>`: the text, after that long.
+        let said = match said.strip_prefix("WAIT:").and_then(|t| t.split_once(':')) {
+          Some((secs, t)) => {
+            tokio::time::sleep(Duration::from_secs(secs.parse().unwrap())).await;
             t.to_owned()
           }
           None => said,
@@ -1767,6 +1775,177 @@ async fn a_read_only_participant_relayed_to_another_node_asks_too() {
   for want in ["Wrote ra.", "Wrote rb and rc.", "Make ra", "Two more"] {
     assert!(said.iter().any(|t| t.contains(want)), "{want}: {said:?}");
   }
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
+/// The texts of a transcript's entries that are not notes, in order.
+fn said_in(es: &[Value]) -> Vec<String> {
+  es.iter()
+    .filter(|e| e["kind"] != "note")
+    .filter_map(|e| e["text"].as_str().map(str::to_owned))
+    .collect()
+}
+
+/// A reply owed by a participant on another node, whose turn the room
+/// stopped following before it ended (live: a room on the phone, its
+/// participant a thread of another machine that worked for 22 minutes
+/// while the phone's app slept, and its reply never reached the room until
+/// the user asked again): kept owed in the room, written into it once it
+/// is here (the phone's node back), exactly once, before the next message,
+/// so the next round's relay carries it in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_owed_by_another_node_reaches_the_room_once_it_comes() {
+  let mac_scripts = scripts(&[("opus", &["WAIT:4:Opus late answer.", "Opus round two."])]);
+  let (phone_api, phone_seen) =
+    serve(scripts(&[("sonnet", &["Sonnet one.", "Sonnet two."])])).await;
+  let (mac_api, mac_seen) = serve(mac_scripts).await;
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (phone, mac) = (d.join("phone"), d.join("mac"));
+  let (phone_port, mac_port) = (free_port(), free_port());
+  paired_config(&phone, "phone", phone_port, &phone_api);
+  paired_config(&mac, "mac", mac_port, &mac_api);
+  let phone_home = d.join("phone-home");
+  let home = RecordRoot::init(&phone_home, "home".parse().unwrap(), Role::Home).unwrap();
+  Index::open(&phone.join("index.sqlite"))
+    .unwrap()
+    .refresh(&home)
+    .unwrap();
+  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let mut p = Client::connect(&phone).await.unwrap();
+  let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
+    panic!()
+  };
+  join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
+  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mut m = Client::connect(&mac).await.unwrap();
+
+  let mut remote = model("claude-opus-5-5");
+  remote.node = Some("mac".into());
+  let info = json_of(
+    &mut p,
+    &Request::RoomCreate {
+      title: Some("Owed".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![remote, model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let opus_t = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+
+  // Round one: Opus works on the Mac; the phone's node stops meanwhile
+  // (its app killed while it slept), its round with it.
+  let mut talker = Client::connect(&phone).await.unwrap();
+  let room = r.clone();
+  let round = tokio::spawn(async move {
+    let _ = talker
+      .chat(&chat(Some(&room), "Plan it", None), |_| None)
+      .await;
+  });
+  for _ in 0..600 {
+    if !of(&mac_seen, "opus").is_empty() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert_eq!(
+    of(&mac_seen, "opus").len(),
+    1,
+    "Opus's turn runs on the Mac"
+  );
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  let _ = round.await;
+
+  // Its turn ends there, answered in its own thread.
+  let mut answered = false;
+  for _ in 0..400 {
+    let (es, _) = entries(&mut m, &opus_t).await;
+    if said_in(&es).iter().any(|t| t == "Opus late answer.") {
+      answered = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(answered, "Opus answered on the Mac");
+
+  // The phone back: the owed reply comes into the room, once.
+  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let mut p = Client::connect(&phone).await.unwrap();
+  let mut got = Vec::new();
+  for _ in 0..1200 {
+    let (es, _) = entries(&mut p, &r).await;
+    got = said_in(&es);
+    if got.iter().any(|t| t == "Opus late answer.") {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  // (Sonnet may have spoken before the phone's node stopped: its round
+  // lost touch with the Mac first.)
+  assert_eq!(got.first().map(String::as_str), Some("Plan it"), "{got:?}");
+  assert_eq!(
+    got.last().map(String::as_str),
+    Some("Opus late answer."),
+    "{got:?}"
+  );
+  // The round went on: the room keeps the note of why Opus's reply came
+  // late, not only its live line.
+  if got.iter().any(|t| t == "Sonnet one.") {
+    assert_eq!(
+      notes(&mut p, &r, 1).await,
+      [
+        "[Opus did not answer in time: it runs on mac, and its reply is written here when it comes]"
+      ]
+    );
+  }
+  let (es, _) = entries(&mut p, &r).await;
+  let late = es
+    .iter()
+    .find(|e| e["text"] == "Opus late answer.")
+    .unwrap();
+  assert_eq!(late["speaker"]["slug"], "opus", "{late}");
+
+  // The next round: the late reply before the new message in Sonnet's
+  // relay, never in Opus's own; written once.
+  let (_, stop) = tokio::time::timeout(Duration::from_secs(90), say(&mut p, &r, "Next?"))
+    .await
+    .expect("round two ends");
+  assert_eq!(stop, "end_turn");
+  let sonnet = of(&phone_seen, "sonnet")
+    .iter()
+    .map(last_user)
+    .find(|t| t.contains("Next?"))
+    .expect("Sonnet relayed round two");
+  let (late_at, next_at) = (
+    sonnet.find("Opus late answer.").expect("{sonnet}"),
+    sonnet.find("Next?").unwrap(),
+  );
+  assert!(late_at < next_at, "{sonnet}");
+  let opus2 = last_user(&of(&mac_seen, "opus")[1]);
+  assert!(opus2.contains("Next?"), "{opus2}");
+  assert!(!opus2.contains("Opus late answer."), "not its own: {opus2}");
+  let (es, _) = entries(&mut p, &r).await;
+  let said = said_in(&es);
+  assert_eq!(
+    said.iter().filter(|t| *t == "Opus late answer.").count(),
+    1,
+    "{said:?}"
+  );
+  let at = |want: &str| said.iter().position(|t| t == want).expect(want);
+  assert!(at("Opus late answer.") < at("Next?"), "{said:?}");
+  assert!(at("Next?") < at("Opus round two."), "{said:?}");
   p.request(&Request::Stop).await.unwrap();
   phone_node.wait().await.unwrap();
   mac_node.stop().await.unwrap();

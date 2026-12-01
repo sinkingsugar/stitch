@@ -2348,16 +2348,24 @@ pub(crate) fn append_messages(
   thread: &RecordId,
   build: impl FnOnce(usize) -> Vec<Msg>,
 ) -> Result<Vec<String>> {
+  append_messages_and(ctx, thread, build, Vec::new())
+}
+
+/// `append_messages`, with `then` after them in the same step (a room's
+/// owed reply written with the event that settles it, design §2.27).
+pub(crate) fn append_messages_and(
+  ctx: &ChatContext<'_>,
+  thread: &RecordId,
+  build: impl FnOnce(usize) -> Vec<Msg>,
+  then: Vec<Event>,
+) -> Result<Vec<String>> {
   let line = line_to(ctx, thread, None)?;
   let n = next_msg_n(ctx, thread, &line)?;
   let msgs = build(n);
   let ids = msgs.iter().map(|m| m.id.clone()).collect();
-  append_line(
-    ctx,
-    thread,
-    line,
-    msgs.into_iter().map(Event::Msg).collect(),
-  )?;
+  let mut events: Vec<Event> = msgs.into_iter().map(Event::Msg).collect();
+  events.extend(then);
+  append_line(ctx, thread, line, events)?;
   Ok(ids)
 }
 

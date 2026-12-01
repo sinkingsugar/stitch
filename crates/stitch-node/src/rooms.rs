@@ -340,6 +340,9 @@ pub(crate) struct Rooms {
   /// The questions whose note is written in their room (`note_question`):
   /// once each, however the asking saw it settled.
   noted: std::sync::Mutex<HashSet<String>>,
+  /// The rooms owed a reply this node relayed for (`Owed`): settled after
+  /// each sync.
+  owed: std::sync::Mutex<HashSet<String>>,
 }
 
 /// A room's rounds running here (one coordinator per room).
@@ -701,6 +704,9 @@ pub(crate) async fn chat(
     room: room.to_string(),
     run: run.clone(),
   };
+  // A reply owed from an earlier round comes before this message, so
+  // everyone's relay has it in its place (design §2.27, owed replies).
+  settle(s, room, true).await;
   write(
     s,
     room,
@@ -891,6 +897,8 @@ async fn drive(
       break;
     }
   }
+  // A reply this round stopped following that came meanwhile.
+  settle(s, room, false).await;
   after(s, room, since, first, last_reply);
   totals
 }
@@ -1291,7 +1299,9 @@ async fn speak(
     Ok(spoke) => spoke,
     Err(e) => {
       eprintln!("room {room}: {} did not answer: {e}", member.slug);
-      out.note(format!("[{} did not answer: {e}]", member.name));
+      let text = format!("[{} did not answer: {e}]", member.name);
+      out.note(text.clone());
+      keep_note(s, room, &text).await;
       Spoke::Nothing
     }
   }
@@ -1362,22 +1372,72 @@ async fn speak_inner(
       .then(|| crate::weave::owner_elsewhere(s, &thread))
       .flatten()
   });
+  // A participant run by another node: its reply is owed to the room
+  // until written into it (or it ended saying nothing), however long
+  // that node takes and whatever becomes of this round meanwhile.
+  let mut owed = None;
   let outcome = match elsewhere {
-    Some(node) => turn_there(s, room, run, out, &thread, &node, &d, &part, live).await?,
+    Some(node) => {
+      let o = Owed {
+        thread: thread.clone(),
+        slug: member.slug.clone(),
+        upto: d.upto.clone(),
+        node: s.state().node.to_string(),
+        at: jiff::Timestamp::now(),
+      };
+      owe(s, room, &o).await?;
+      match turn_there(s, room, run, out, &thread, &node, &d, &part, live).await {
+        Ok(Some(outcome)) => {
+          owed = Some(o);
+          outcome
+        }
+        Ok(None) => {
+          // Not followed to its end: it stays owed (`settle`).
+          let text = format!(
+            "[{} did not answer in time: it runs on {node}, and its reply is written here \
+             when it comes]",
+            member.name
+          );
+          out.note(text.clone());
+          keep_note(s, room, &text).await;
+          return Ok(Spoke::Nothing);
+        }
+        Err(e) => {
+          if let Err(e) = pay(s, room, &o, None, "failed").await {
+            eprintln!("room {room}: {}'s owed reply not settled: {e}", member.slug);
+          }
+          return Err(e);
+        }
+      }
+    }
     None => turn_here(s, room, run, out, &thread, &member.name, &d, part, live).await?,
+  };
+  // Owed, and ended with nothing for the room: settled so.
+  let settled = |how: &'static str| {
+    let owed = owed.clone();
+    async move {
+      if let Some(o) = owed
+        && let Err(e) = pay(s, room, &o, None, how).await
+      {
+        eprintln!("room {room}: {}'s owed reply not settled: {e}", o.slug);
+      }
+    }
   };
   let interrupted = outcome.end == chat::End::Interrupted || run.interrupted();
   // Its reply as written in its own thread: the text and what it made.
   let (text, attachments) = reply_of(s, &outcome.thread, room, &d.upto, &outcome.text);
   if interrupted {
+    settled("stopped").await;
     out.note(format!("[{} was stopped]", member.name));
     return Ok(Spoke::Passed { outcome });
   }
   if can_pass && is_pass(&text) && attachments.is_empty() {
+    settled("passed").await;
     out.note(format!("[{} passed]", member.name));
     return Ok(Spoke::Passed { outcome });
   }
   if text.trim().is_empty() && attachments.is_empty() {
+    settled("nothing").await;
     out.note(format!("[{} said nothing]", member.name));
     return Ok(Spoke::Passed { outcome });
   }
@@ -1388,17 +1448,21 @@ async fn speak_inner(
   .unwrap_or_else(|| outcome.model.clone());
   let mut parts = vec![Part::Text { text: text.clone() }];
   parts.extend(attachments.into_iter().map(|att| Part::Attachment { att }));
-  write(
-    s,
-    room,
-    vec![MsgDraft {
-      role: Role::Assistant,
-      from: speaker_from(&member.slug, &outcome.thread),
-      model: Some(model.clone()),
-      parts,
-    }],
-  )
-  .await?;
+  let draft = MsgDraft {
+    role: Role::Assistant,
+    from: speaker_from(&member.slug, &outcome.thread),
+    model: Some(model.clone()),
+    parts,
+  };
+  match &owed {
+    // Written with what settles it, unless `settle` wrote it already.
+    Some(o) => {
+      pay(s, room, o, Some(draft), "replied").await?;
+    }
+    None => {
+      write(s, room, vec![draft]).await?;
+    }
+  }
   if !live {
     // A council's replies come whole, each as it is written.
     out.note(format!("[{} · {model}]", member.name));
@@ -1503,6 +1567,404 @@ pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg])
   .await;
   if let Err(e) = written {
     eprintln!("room {room}: {thread}'s reply not written there: {e}");
+  }
+}
+
+// ---------------------------------------------------------------------
+// Owed replies (design §2.27): a participant run by another node answers
+// in its own thread there; the room writes that reply into itself when it
+// followed the turn to its end. When it did not (the app hosting the node
+// suspended or killed, that node out of reach, the turn not taken in
+// time), the reply stays owed, kept in the room, and is written into it
+// once it is here.
+
+/// The event of a reply owed to a room, and of its settling (`paid`).
+pub const OWED_EVENT: &str = "room-owed";
+
+/// How long an owed reply is waited for; then given up, with a note.
+const OWED_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// How long settling before a round waits for each participant's thread
+/// to be caught up from the peers.
+const OWED_FETCH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A reply owed to a room: the participant's turn on the relay up to
+/// `upto`, relayed by `node` (the one that settles it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Owed {
+  pub thread: RecordId,
+  pub slug: String,
+  pub upto: String,
+  pub node: String,
+  pub at: jiff::Timestamp,
+}
+
+impl Owed {
+  fn event(&self) -> Event {
+    Event::Other(json!({
+      "t": OWED_EVENT,
+      "at": self.at.to_string(),
+      "thread": self.thread.to_string(),
+      "slug": self.slug,
+      "upto": self.upto,
+      "node": self.node,
+    }))
+  }
+
+  /// Settled: `replied` (its reply written with it), `passed`, `nothing`,
+  /// `stopped`, `failed` or `expired`.
+  fn paid(&self, how: &str) -> Event {
+    Event::Other(json!({
+      "t": OWED_EVENT,
+      "at": jiff::Timestamp::now().to_string(),
+      "thread": self.thread.to_string(),
+      "upto": self.upto,
+      "paid": how,
+    }))
+  }
+
+  fn same(&self, o: &Owed) -> bool {
+    self.thread == o.thread && self.upto == o.upto
+  }
+}
+
+/// The replies a room's `events` are owed still, in order: each
+/// `room-owed` event no later one settles (the same thread and `upto`,
+/// with `paid`).
+pub(crate) fn owed_in(events: &[Event]) -> Vec<Owed> {
+  let mut open: Vec<Owed> = Vec::new();
+  for e in events {
+    let Event::Other(v) = e else { continue };
+    if v.get("t").and_then(Value::as_str) != Some(OWED_EVENT) {
+      continue;
+    }
+    let str_of = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default();
+    let Ok(thread) = str_of("thread").parse::<RecordId>() else {
+      continue;
+    };
+    let o = Owed {
+      thread,
+      slug: str_of("slug").to_owned(),
+      upto: str_of("upto").to_owned(),
+      node: str_of("node").to_owned(),
+      at: str_of("at").parse().unwrap_or(jiff::Timestamp::UNIX_EPOCH),
+    };
+    open.retain(|x| !x.same(&o));
+    if v.get("paid").is_none() {
+      open.push(o);
+    }
+  }
+  open
+}
+
+/// Where a participant's turn on a room's relay stands, by its thread's
+/// events.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Due {
+  /// Not there yet (the relay not synced, or not taken), still running,
+  /// or suspended with its app (resumed there later).
+  Running,
+  /// Ended: its reply (empty: it said nothing, passed, or was stopped).
+  Ended(String, Vec<Attachment>),
+}
+
+/// The turn `events` (a participant's thread's, its compaction chain's)
+/// took on the relay of `room` up to `upto`: ended when an assistant
+/// message, or a stop, closes it, or when another turn began after it.
+pub(crate) fn due(events: &[Event], room: &RecordId, upto: &str) -> Due {
+  let carries = |m: &Msg| {
+    m.parts
+      .iter()
+      .any(|p| matches!(p, Part::RoomTurn { room: r, upto: u, .. } if r == room && u == upto))
+  };
+  let Some(at) = events
+    .iter()
+    .rposition(|e| matches!(e, Event::Msg(m) if carries(m)))
+  else {
+    return Due::Running;
+  };
+  let mut turn = &events[at + 1..];
+  // A message from the user or a room began another turn after it.
+  let next = turn.iter().position(|e| {
+    matches!(e, Event::Msg(m) if m.role == Role::User
+      && !matches!(m.from.as_deref(), Some("tool" | "memory"))
+      && !chat::unshown(m))
+  });
+  if let Some(n) = next {
+    turn = &turn[..n];
+  }
+  let mut ended = next.is_some();
+  let mut stopped = false;
+  for e in turn.iter().rev() {
+    match e {
+      Event::Usage(_) => continue,
+      Event::Other(v) => match v.get("t").and_then(Value::as_str) {
+        Some("interrupted") => {
+          let suspended = v.get("why").and_then(Value::as_str) == Some(chat::SUSPENDED);
+          if suspended && !ended {
+            return Due::Running;
+          }
+          ended = true;
+          stopped = true;
+          break;
+        }
+        _ => continue,
+      },
+      Event::Msg(m) => {
+        ended |= m.role == Role::Assistant;
+        break;
+      }
+      _ => break,
+    }
+  }
+  if !ended {
+    return Due::Running;
+  }
+  if stopped {
+    return Due::Ended(String::new(), Vec::new());
+  }
+  let msgs: Vec<Msg> = turn
+    .iter()
+    .filter_map(|e| match e {
+      Event::Msg(m) => Some(m.clone()),
+      _ => None,
+    })
+    .collect();
+  let (text, atts) = reply_from(&msgs);
+  if atts.is_empty() && is_pass(&text) {
+    return Due::Ended(String::new(), Vec::new());
+  }
+  Due::Ended(text, atts)
+}
+
+/// Keeps `o` owed in the room, before its turn is relayed.
+async fn owe(s: &Arc<Shared>, room: &RecordId, o: &Owed) -> Result<()> {
+  {
+    let lock = s.detached.locks.of(room);
+    let _held = lock.lock().await;
+    let (root, _) = s.thread_place(room)?;
+    chat::append_events(&ctx_of(s, &root), room, vec![o.event()])?;
+  }
+  s.rooms
+    .owed
+    .lock()
+    .expect("owed lock")
+    .insert(room.to_string());
+  Ok(())
+}
+
+/// Settles `o`: its reply (when it has one for the room) and what settles
+/// it written into the room in one step, under its lock, unless it was
+/// settled already (no reply written twice). Whether it was settled now.
+async fn pay(
+  s: &Arc<Shared>,
+  room: &RecordId,
+  o: &Owed,
+  reply: Option<MsgDraft>,
+  how: &str,
+) -> Result<bool> {
+  {
+    let lock = s.detached.locks.of(room);
+    let _held = lock.lock().await;
+    let (root, _) = s.thread_place(room)?;
+    let ctx = ctx_of(s, &root);
+    let events = chat::thread_events(&ctx, room)?;
+    if !owed_in(&events).iter().any(|x| x.same(o)) {
+      return Ok(false);
+    }
+    let paid = vec![o.paid(how)];
+    match reply {
+      Some(d) => {
+        chat::append_messages_and(
+          &ctx,
+          room,
+          |n| {
+            vec![Msg {
+              id: format!("m{}", n + 1),
+              at: jiff::Timestamp::now(),
+              role: d.role,
+              from: Some(d.from),
+              model: d.model,
+              parts: d.parts,
+              native: None,
+            }]
+          },
+          paid,
+        )?;
+      }
+      None => chat::append_events(&ctx, room, paid)?,
+    }
+  }
+  s.apps.live.bump(&["threads"]);
+  Ok(true)
+}
+
+/// A note kept in the room's transcript (`NOTE_EVENT`), as the live one
+/// said: never relayed, nor read by a model.
+async fn keep_note(s: &Arc<Shared>, room: &RecordId, text: &str) {
+  let event = Event::Other(json!({
+    "t": NOTE_EVENT,
+    "at": jiff::Timestamp::now().to_string(),
+    "text": text,
+  }));
+  let lock = s.detached.locks.of(room);
+  let _held = lock.lock().await;
+  let written = s
+    .thread_place(room)
+    .and_then(|(root, _)| chat::append_events(&ctx_of(s, &root), room, vec![event]));
+  if let Err(e) = written {
+    eprintln!("room {room}: a note not kept: {e}");
+  }
+}
+
+/// Settles the replies `room` is owed that this node relayed: each whose
+/// turn ended is written into the room (or settled with nothing, when it
+/// said nothing, passed or was stopped); one still running stays owed,
+/// until `OWED_FOR` has passed (then given up, with a note). With `fetch`,
+/// each participant's thread is caught up from the peers first (not after
+/// a sync, which just did).
+pub(crate) async fn settle(s: &Arc<Shared>, room: &RecordId, fetch: bool) {
+  let me = s.state().node.to_string();
+  let Ok(events) = s
+    .thread_place(room)
+    .and_then(|(root, _)| chat::thread_events(&ctx_of(s, &root), room))
+  else {
+    return;
+  };
+  let owed: Vec<Owed> = owed_in(&events)
+    .into_iter()
+    .filter(|o| o.node == me)
+    .collect();
+  let members = roster(&s.state().index.lock().expect("index lock"), room);
+  let mut left = false;
+  let mut wrote = false;
+  for o in owed {
+    if fetch {
+      let _ = tokio::time::timeout(OWED_FETCH, crate::weave::catch_up(s, &o.thread, true)).await;
+    }
+    let thread = crate::fork::current(s, &o.thread);
+    let mut chain = crate::fork::lineage(s, &o.thread);
+    if !chain.contains(&thread) {
+      chain.push(thread.clone());
+    }
+    let mut evs = Vec::new();
+    for t in &chain {
+      if let Ok((root, _)) = s.thread_place(t)
+        && let Ok(e) = chat::thread_events(&ctx_of(s, &root), t)
+      {
+        evs.extend(e);
+      }
+    }
+    let name = members
+      .iter()
+      .find(|m| m.slug == o.slug)
+      .map_or_else(|| capitalized(&o.slug), |m| m.name.clone());
+    let paid = match due(&evs, room, &o.upto) {
+      Due::Running => {
+        let waited = jiff::Timestamp::now().as_second() - o.at.as_second();
+        if waited < OWED_FOR.as_secs() as i64 {
+          left = true;
+          continue;
+        }
+        let paid = pay(s, room, &o, None, "expired").await;
+        if matches!(paid, Ok(true)) {
+          let text = format!(
+            "[{name}'s reply did not come within a day: what it says is in its own thread]"
+          );
+          keep_note(s, room, &text).await;
+          s.live
+            .push(room.as_str(), crate::live::LiveEvent::Note(text));
+        }
+        paid
+      }
+      Due::Ended(text, atts) if text.trim().is_empty() && atts.is_empty() => {
+        pay(s, room, &o, None, "nothing").await
+      }
+      Due::Ended(text, atts) => {
+        let model =
+          crate::meta::thread_model(&s.state().index.lock().expect("index lock"), &thread)
+            .unwrap_or_else(|| "default".into());
+        let mut parts = vec![Part::Text { text }];
+        parts.extend(atts.into_iter().map(|att| Part::Attachment { att }));
+        let draft = MsgDraft {
+          role: Role::Assistant,
+          from: speaker_from(&o.slug, &thread),
+          model: Some(model),
+          parts,
+        };
+        let paid = pay(s, room, &o, Some(draft), "replied").await;
+        if matches!(paid, Ok(true)) {
+          eprintln!("room {room}: {}'s owed reply written into it", o.slug);
+        }
+        paid
+      }
+    };
+    match paid {
+      Ok(true) => wrote = true,
+      Ok(false) => {}
+      Err(e) => {
+        eprintln!("room {room}: {}'s owed reply not settled: {e}", o.slug);
+        left = true;
+      }
+    }
+  }
+  {
+    let mut owed = s.rooms.owed.lock().expect("owed lock");
+    if left {
+      owed.insert(room.to_string());
+    } else {
+      owed.remove(room.as_str());
+    }
+  }
+  if wrote {
+    crate::digests::after_turn(s, room);
+    let s = s.clone();
+    tokio::spawn(async move { crate::node::sync_all(&s, None).await });
+  }
+}
+
+/// After a sync: the rooms owed a reply here, settled with what came
+/// (not one whose round runs here: that round settles it).
+pub(crate) fn after_sync(s: &Arc<Shared>) {
+  let rooms: Vec<String> = s
+    .rooms
+    .owed
+    .lock()
+    .expect("owed lock")
+    .iter()
+    .cloned()
+    .collect();
+  for room in rooms {
+    let Ok(room) = room.parse::<RecordId>() else {
+      continue;
+    };
+    if s.rooms.running(&room) {
+      continue;
+    }
+    let s = s.clone();
+    tokio::spawn(async move { settle(&s, &room, false).await });
+  }
+}
+
+/// At the node's start: the rooms active within `OWED_FOR` owed a reply
+/// this node relayed (its round cut short by the node stopping: the app
+/// killed while it waited), settled, or kept for the syncs to come.
+pub(crate) async fn sweep(s: &Arc<Shared>) {
+  let since = jiff::Timestamp::now().as_second() - OWED_FOR.as_secs() as i64;
+  let rooms: Vec<RecordId> = {
+    let index = s.state().index.lock().expect("index lock");
+    index
+      .threads()
+      .unwrap_or_default()
+      .into_iter()
+      .filter(|(r, at)| at.as_second() >= since && r.fields.get("room") == Some(&Value::Bool(true)))
+      .map(|(r, _)| r.id)
+      .collect()
+  };
+  for room in rooms {
+    if !s.rooms.running(&room) {
+      settle(s, &room, true).await;
+    }
   }
 }
 
@@ -1876,7 +2338,9 @@ async fn turn_here(
 }
 
 /// A participant's turn on the node that runs it (pinned there): passed
-/// on as a chat, followed live, its reply read once synced here.
+/// on as a chat, followed live, its reply read once synced here. `None`
+/// when it was not followed to its end here (that node not reached, its
+/// turn not taken in time, touch lost): its reply is owed (`settle`).
 #[allow(clippy::too_many_arguments)]
 async fn turn_there(
   s: &Arc<Shared>,
@@ -1888,7 +2352,7 @@ async fn turn_there(
   d: &Delta,
   part: &Part,
   live: bool,
-) -> Result<ChatOutcome> {
+) -> Result<Option<ChatOutcome>> {
   let (root, _) = s.thread_place(thread)?;
   let steer = chat::Steer::open();
   run
@@ -1937,9 +2401,8 @@ async fn turn_there(
     _ => String::new(),
   };
   if stop == "queued" || stop == "elsewhere" {
-    return Err(Error::Config(format!(
-      "it runs on {node}, which did not answer in time; its reply shows in its thread there"
-    )));
+    // Not followed to its end: its reply is owed (`settle`).
+    return Ok(None);
   }
   crate::weave::catch_up(s, thread, true).await;
   let thread = crate::fork::current(s, thread);
@@ -1950,10 +2413,13 @@ async fn turn_there(
     Part::RoomTurn { upto, .. } => upto.clone(),
     _ => String::new(),
   };
-  let text = relay_at(&msgs, room, &upto)
-    .map(|i| reply_from(&msgs[i + 1..]).0)
-    .unwrap_or_default();
-  Ok(ChatOutcome {
+  // Ended there but not synced here yet: owed too, rather than read as
+  // having said nothing.
+  let Some(at) = relay_at(&msgs, room, &upto) else {
+    return Ok(None);
+  };
+  let text = reply_from(&msgs[at + 1..]).0;
+  Ok(Some(ChatOutcome {
     thread: thread.clone(),
     segment: thread.clone(),
     model: crate::meta::thread_model(&s.state().index.lock().expect("index lock"), &thread)
@@ -1971,7 +2437,7 @@ async fn turn_there(
     text,
     calls: 0,
     failed_calls: 0,
-  })
+  }))
 }
 
 // ---------------------------------------------------------------------
@@ -2506,6 +2972,118 @@ mod tests {
 
   fn id(s: &str) -> RecordId {
     format!("2026-11-13T10000{s}Z-gamer-aaaa").parse().unwrap()
+  }
+
+  fn owed(thread: &str, upto: &str) -> Owed {
+    Owed {
+      thread: id(thread),
+      slug: "gemini".into(),
+      upto: upto.into(),
+      node: "phone".into(),
+      at: "2026-12-01T18:44:00Z".parse().unwrap(),
+    }
+  }
+
+  /// What a room is owed: each owed event until one settles it (the same
+  /// thread and relay), however many times either was written.
+  #[test]
+  fn owed_replies_are_open_until_settled() {
+    let (a, b, c) = (owed("2", "m3"), owed("2", "m5"), owed("3", "m3"));
+    assert_eq!(owed_in(&[]), Vec::<Owed>::new());
+    let events = vec![
+      a.event(),
+      Event::Msg(msg(4, Role::Assistant, "participant:opus:x", "hi")),
+      b.event(),
+      c.event(),
+      a.paid("replied"),
+      // Written twice (two nodes caught up), and a stray settling.
+      c.event(),
+      owed("4", "m1").paid("nothing"),
+    ];
+    assert_eq!(owed_in(&events), vec![b.clone(), c.clone()]);
+    let mut more = events.clone();
+    more.extend([b.paid("stopped"), c.paid("expired")]);
+    assert_eq!(owed_in(&more), Vec::<Owed>::new());
+    // Its fields as written.
+    let read = &owed_in(&[b.event()])[0];
+    assert_eq!(
+      (read.slug.as_str(), read.node.as_str()),
+      ("gemini", "phone")
+    );
+    assert_eq!(read.at, b.at);
+  }
+
+  /// Where a participant's turn on a relay stands, from its thread.
+  #[test]
+  fn a_turn_is_due_once_it_ended_there() {
+    let room = id("1");
+    let relay = |n: usize, upto: &str| {
+      let mut m = msg(n, Role::User, "user@phone", "[User]: plan it");
+      m.parts.push(Part::RoomTurn {
+        room: room.clone(),
+        upto: upto.into(),
+        slug: "gemini".into(),
+        roster: String::new(),
+        can_pass: false,
+        note: ROOM_NOTE_NUMBER,
+      });
+      Event::Msg(m)
+    };
+    let said = |n: usize, t: &str| Event::Msg(msg(n, Role::Assistant, "x", t));
+    let call = Event::ToolCall(stitch_records::ToolCall {
+      id: "c1".into(),
+      at: jiff::Timestamp::now(),
+      name: "view_file".into(),
+      input: json!({}),
+    });
+    let ended = |t: &str| Due::Ended(t.into(), Vec::new());
+    let nothing = Due::Ended(String::new(), Vec::new());
+    // Not synced here yet; or another relay's.
+    assert_eq!(due(&[], &room, "m3"), Due::Running);
+    assert_eq!(due(&[relay(1, "m2")], &room, "m3"), Due::Running);
+    // Taken, working: its first step's text, then a tool call.
+    let working = vec![relay(1, "m3"), said(2, "Looking."), call.clone()];
+    assert_eq!(due(&working, &room, "m3"), Due::Running);
+    assert_eq!(due(&[relay(1, "m3")], &room, "m3"), Due::Running);
+    // Ended: every step's text, as the room writes a whole turn.
+    let mut done = working.clone();
+    done.push(said(3, "Results table."));
+    assert_eq!(due(&done, &room, "m3"), ended("Looking.\n\nResults table."));
+    // Then the user wrote to it alone: that turn is not the room's.
+    let mut later = done.clone();
+    later.extend([
+      Event::Msg(msg(4, Role::User, "user@phone", "and you?")),
+      said(5, "Just me."),
+    ]);
+    assert_eq!(
+      due(&later, &room, "m3"),
+      ended("Looking.\n\nResults table.")
+    );
+    // A pass, or nothing said: settled with nothing.
+    assert_eq!(
+      due(&[relay(1, "m3"), said(2, "[pass]")], &room, "m3"),
+      nothing
+    );
+    // Stopped: nothing for the room; suspended with its app: resumed
+    // there later, so still running.
+    let stop = |why: Option<&str>| {
+      let mut v = json!({"t": "interrupted", "at": "2026-12-01T19:00:00Z"});
+      if let Some(w) = why {
+        v["why"] = json!(w);
+      }
+      Event::Other(v)
+    };
+    let mut stopped = working.clone();
+    stopped.push(stop(None));
+    assert_eq!(due(&stopped, &room, "m3"), nothing);
+    let mut suspended = working.clone();
+    suspended.push(stop(Some(chat::SUSPENDED)));
+    assert_eq!(due(&suspended, &room, "m3"), Due::Running);
+    // Its later relay is another turn of its own.
+    let mut next = done.clone();
+    next.extend([relay(4, "m7"), said(5, "Round two.")]);
+    assert_eq!(due(&next, &room, "m3"), ended("Looking.\n\nResults table."));
+    assert_eq!(due(&next, &room, "m7"), ended("Round two."));
   }
 
   #[test]

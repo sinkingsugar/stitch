@@ -2845,6 +2845,8 @@ pub(crate) async fn after_sync(s: &Arc<Shared>) {
   claim_all(s).await;
   crate::remote::claim_calls(s);
   deliver(s);
+  // Replies rooms here are owed by participants elsewhere, come now.
+  crate::rooms::after_sync(s);
   // Schedules made or changed elsewhere, pinned here.
   s.schedules.changed();
   // A phone's clones of projects, fetched (in the background).
