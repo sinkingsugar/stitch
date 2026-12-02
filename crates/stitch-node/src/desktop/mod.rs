@@ -50,6 +50,71 @@ pub fn decode_b64(s: &str) -> Option<Vec<u8>> {
   base64::engine::general_purpose::STANDARD.decode(s).ok()
 }
 
+/// Runs `cmd` with stdin closed and stdout/stderr piped, waiting up to `timeout`
+/// for exit. On timeout or wait failure, kills and reaps the child process before
+/// returning so no subprocess can keep executing after its caller releases an
+/// `AgentOpGuard`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn run_command_output(
+  cmd: &mut tokio::process::Command,
+  timeout: Duration,
+  label: &str,
+) -> Result<std::process::Output, String> {
+  use std::process::Stdio;
+  use tokio::io::AsyncReadExt;
+
+  let mut child = cmd
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .map_err(|e| format!("{label}: {e}"))?;
+
+  let mut stdout = child.stdout.take();
+  let mut stderr = child.stderr.take();
+  let stdout_task = tokio::spawn(async move {
+    let mut buf = Vec::new();
+    if let Some(mut out) = stdout.take() {
+      let _ = out.read_to_end(&mut buf).await;
+    }
+    buf
+  });
+  let stderr_task = tokio::spawn(async move {
+    let mut buf = Vec::new();
+    if let Some(mut err) = stderr.take() {
+      let _ = err.read_to_end(&mut buf).await;
+    }
+    buf
+  });
+
+  match tokio::time::timeout(timeout, child.wait()).await {
+    Ok(Ok(status)) => {
+      let stdout = stdout_task.await.unwrap_or_default();
+      let stderr = stderr_task.await.unwrap_or_default();
+      Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+      })
+    }
+    Ok(Err(e)) => {
+      let _ = child.start_kill();
+      let _ = child.wait().await;
+      stdout_task.abort();
+      stderr_task.abort();
+      Err(format!("{label}: {e}"))
+    }
+    Err(_) => {
+      let _ = child.start_kill();
+      let _ = child.wait().await;
+      stdout_task.abort();
+      stderr_task.abort();
+      Err(format!("{label} timed out"))
+    }
+  }
+}
+
 /// `[desktop]`: desktop screen streaming, agent desktop tools and pluggable
 /// external surface providers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1739,5 +1804,146 @@ for line in sys.stdin:
         ..
       } if key == "ctrl"
     )));
+  }
+
+  /// Regression test for timed-out desktop subprocesses (macOS `osascript`,
+  /// `screencapture`, Linux helpers): on timeout, `run_command_output` must
+  /// kill and reap the child process BEFORE returning (and therefore before
+  /// `act_for_agent` releases `AgentOpGuard` to a waiting `start_handoff`).
+  #[cfg(any(target_os = "linux", target_os = "macos"))]
+  #[tokio::test]
+  async fn timed_out_subprocess_is_killed_and_reaped_before_handoff_guard_releases() {
+    struct SlowSubprocessBackend {
+      pid_file: std::path::PathBuf,
+      late_file: std::path::PathBuf,
+      started: Arc<Notify>,
+    }
+
+    impl SurfaceBackend for SlowSubprocessBackend {
+      fn list_targets(&self) -> BackendFuture<'_, Result<Vec<ScreenTarget>, String>> {
+        Box::pin(async {
+          Ok(vec![ScreenTarget {
+            id: "display:0".into(),
+            title: "Main".into(),
+            kind: "display".into(),
+            width: 1280,
+            height: 720,
+            interactive: true,
+          }])
+        })
+      }
+
+      fn capture(
+        &self,
+        _target_id: &str,
+        _max_width: u32,
+        _quality: u8,
+      ) -> BackendFuture<'_, Result<CapturedFrame, String>> {
+        Box::pin(async {
+          Ok(CapturedFrame {
+            width: 1280,
+            height: 720,
+            encoded_width: 1280,
+            encoded_height: 720,
+            codec: ScreenCodec::Jpeg,
+            data: vec![0xff, 0xd8, 0xff, 0xd9],
+          })
+        })
+      }
+
+      fn send_input(
+        &self,
+        _target_id: &str,
+        _input: &ScreenInput,
+      ) -> BackendFuture<'_, Result<(), String>> {
+        let pid_file = self.pid_file.clone();
+        let late_file = self.late_file.clone();
+        let started = self.started.clone();
+        Box::pin(async move {
+          let script = r#"echo $$ > "$1"; sleep 0.5; echo late > "$2""#;
+          let mut cmd = tokio::process::Command::new("/bin/sh");
+          cmd
+            .args(["-c", script, "sh"])
+            .arg(&pid_file)
+            .arg(&late_file);
+          started.notify_waiters();
+          run_command_output(&mut cmd, Duration::from_millis(120), "test input")
+            .await
+            .map(|_| ())
+        })
+      }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let late_file = dir.path().join("late.txt");
+    let started = Arc::new(Notify::new());
+    let backend = Arc::new(SlowSubprocessBackend {
+      pid_file: pid_file.clone(),
+      late_file: late_file.clone(),
+      started: started.clone(),
+    });
+    let engine = DesktopEngine::with_backend(DesktopSettings::default(), backend);
+
+    let e_act = engine.clone();
+    let act_task = tokio::spawn(async move {
+      e_act
+        .act_for_agent(
+          Some("display:0"),
+          &ScreenInput::Text {
+            text: "slow".into(),
+          },
+        )
+        .await
+    });
+
+    started.notified().await;
+    // Wait until the shell has written its PID before starting the handoff drain.
+    let mut pid: Option<i32> = None;
+    for _ in 0..40 {
+      if let Ok(s) = std::fs::read_to_string(&pid_file)
+        && let Ok(p) = s.trim().parse::<i32>()
+      {
+        pid = Some(p);
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let pid = pid.expect("subprocess should record its PID before timeout");
+
+    // Start handoff while the subprocess is running: it must stay Draining until
+    // the subprocess times out, is killed, AND is reaped.
+    let mut handoff = engine
+      .start_handoff("t1", Some("display:0"), "log in")
+      .await
+      .expect("handoff should succeed once timed-out subprocess finishes");
+
+    // Immediately upon handoff activation, the child PID must already be gone
+    // (killed AND reaped; an unreaped zombie still responds 0 to `kill -0`).
+    let alive = std::process::Command::new("kill")
+      .args(["-0", &pid.to_string()])
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .status()
+      .expect("run kill -0")
+      .success();
+    assert!(
+      !alive,
+      "timed-out subprocess (pid {pid}) must be killed and reaped before handoff releases guard"
+    );
+
+    let act_err = act_task.await.unwrap().unwrap_err();
+    assert!(
+      act_err.contains("timed out"),
+      "expected timeout error, got {act_err}"
+    );
+
+    // Wait past the subprocess's 500ms sleep to verify it never wrote the late file.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(
+      !late_file.exists(),
+      "killed subprocess must not perform work after timeout"
+    );
+    handoff.finish(true, None, "done".into());
   }
 }

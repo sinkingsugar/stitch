@@ -32,9 +32,16 @@ use super::{CapturedFrame, DesktopProviderConfig};
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct ChildConn {
-  _child: Child,
+  child: Child,
   stdin: ChildStdin,
   stdout: BufReader<ChildStdout>,
+}
+
+impl ChildConn {
+  async fn terminate(mut self) {
+    let _ = self.child.start_kill();
+    let _ = self.child.wait().await;
+  }
 }
 
 pub(crate) struct ExternalProvider {
@@ -85,7 +92,7 @@ impl ExternalProvider {
       .take()
       .ok_or_else(|| format!("provider {} stdout unavailable", self.name))?;
     Ok(ChildConn {
-      _child: child,
+      child,
       stdin,
       stdout: BufReader::new(stdout),
     })
@@ -102,8 +109,10 @@ impl ExternalProvider {
       .rpc_once(guard.as_mut().expect("just spawned"), req)
       .await;
     if res.is_err() {
-      // One restart attempt if the child exited.
-      *guard = None;
+      // Terminate and reap the failed child before starting a replacement.
+      if let Some(conn) = guard.take() {
+        conn.terminate().await;
+      }
       *guard = Some(self.spawn()?);
       return self.rpc_once(guard.as_mut().expect("respawned"), req).await;
     }
@@ -120,8 +129,10 @@ impl ExternalProvider {
     let res = self
       .rpc_once(guard.as_mut().expect("just spawned"), req)
       .await;
-    if res.is_err() {
-      *guard = None;
+    if res.is_err()
+      && let Some(conn) = guard.take()
+    {
+      conn.terminate().await;
     }
     res
   }

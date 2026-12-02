@@ -5,7 +5,6 @@
 //! zero `unsafe` Rust code.
 
 use std::io::Cursor;
-use std::process::Stdio;
 use std::time::Duration;
 
 use image::ImageReader;
@@ -172,16 +171,9 @@ impl MacosBackend {
   }
 
   async fn list_raw() -> Result<Vec<MacTarget>, String> {
-    let out = tokio::time::timeout(
-      CMD_TIMEOUT,
-      Command::new("osascript")
-        .args(["-l", "JavaScript", "-e", LIST_JXA])
-        .stdin(Stdio::null())
-        .output(),
-    )
-    .await
-    .map_err(|_| "macOS target listing timed out".to_string())?
-    .map_err(|e| format!("osascript: {e}"))?;
+    let mut cmd = Command::new("osascript");
+    cmd.args(["-l", "JavaScript", "-e", LIST_JXA]);
+    let out = super::run_command_output(&mut cmd, CMD_TIMEOUT, "osascript").await?;
     if !out.status.success() {
       return Err(format!(
         "osascript list failed: {}",
@@ -256,16 +248,9 @@ impl SurfaceBackend for MacosBackend {
         args.push(d.to_owned());
       }
       args.push(path.to_string_lossy().into_owned());
-      let out = tokio::time::timeout(
-        CMD_TIMEOUT,
-        Command::new("/usr/sbin/screencapture")
-          .args(&args)
-          .stdin(Stdio::null())
-          .output(),
-      )
-      .await
-      .map_err(|_| "screencapture timed out".to_string())?
-      .map_err(|e| format!("screencapture: {e}"))?;
+      let mut cmd = Command::new("/usr/sbin/screencapture");
+      cmd.args(&args);
+      let out = super::run_command_output(&mut cmd, CMD_TIMEOUT, "screencapture").await?;
       if !out.status.success() {
         return Err(format!(
           "screencapture failed (grant Screen Recording permission to Stitch): {}",
@@ -358,17 +343,11 @@ impl SurfaceBackend for MacosBackend {
           "op": "text", "text": text
         }),
       };
-      let out = tokio::time::timeout(
-        CMD_TIMEOUT,
-        Command::new("osascript")
-          .args(["-l", "JavaScript", "-e", INPUT_JXA])
-          .env("STITCH_INPUT_JSON", payload.to_string())
-          .stdin(Stdio::null())
-          .output(),
-      )
-      .await
-      .map_err(|_| "macOS input timed out".to_string())?
-      .map_err(|e| format!("osascript input: {e}"))?;
+      let mut cmd = Command::new("osascript");
+      cmd
+        .args(["-l", "JavaScript", "-e", INPUT_JXA])
+        .env("STITCH_INPUT_JSON", payload.to_string());
+      let out = super::run_command_output(&mut cmd, CMD_TIMEOUT, "osascript input").await?;
       if !out.status.success() {
         return Err(format!(
           "macOS input failed (grant Accessibility permission to Stitch): {}",

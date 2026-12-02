@@ -10,7 +10,7 @@
 //!   `/dev/uinput` is writable (injecting real kernel pointer + keyboard events
 //!   without `unsafe` Rust or external daemons), combined with
 //!   `hyprctl dispatch movecursor` on Hyprland for pixel-exact multi-monitor
-//!   positioning; falls back to `ydotool` / `wtype` / `xdotool` when available.
+//!   positioning.
 
 use std::io::Cursor;
 use std::process::Stdio;
@@ -243,9 +243,16 @@ struct Geometry {
 }
 
 struct UinputProc {
-  _child: Child,
+  child: Child,
   stdin: ChildStdin,
   stdout: BufReader<ChildStdout>,
+}
+
+impl UinputProc {
+  async fn terminate(mut self) {
+    let _ = self.child.start_kill();
+    let _ = self.child.wait().await;
+  }
 }
 
 pub(crate) struct LinuxBackend {
@@ -260,13 +267,9 @@ impl LinuxBackend {
   }
 
   async fn run_cmd(prog: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = tokio::time::timeout(
-      CMD_TIMEOUT,
-      Command::new(prog).args(args).stdin(Stdio::null()).output(),
-    )
-    .await
-    .map_err(|_| format!("{prog} timed out"))?
-    .map_err(|e| format!("{prog}: {e}"))?;
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    let out = super::run_command_output(&mut cmd, CMD_TIMEOUT, prog).await?;
     if !out.status.success() {
       let err = String::from_utf8_lossy(&out.stderr);
       return Err(format!("{prog} failed: {}", err.trim()));
@@ -384,8 +387,10 @@ impl LinuxBackend {
       *guard = Some(spawn().await?);
     }
     let res = Self::send_uinput_once(guard.as_mut().expect("uinput spawned"), &payload).await;
-    if res.is_err() {
-      *guard = None;
+    if res.is_err()
+      && let Some(proc) = guard.take()
+    {
+      proc.terminate().await;
     }
     res
   }
@@ -402,17 +407,29 @@ impl LinuxBackend {
     let stdin = child.stdin.take().ok_or("uinput stdin missing")?;
     let mut stdout = BufReader::new(child.stdout.take().ok_or("uinput stdout missing")?);
     let mut ready = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(3), stdout.read_line(&mut ready))
-      .await
-      .map_err(|_| "uinput helper timed out starting".to_string())?
-      .map_err(|e| format!("uinput helper read: {e}"))?;
+    let read_res = tokio::time::timeout(Duration::from_secs(3), stdout.read_line(&mut ready)).await;
+    let n = match read_res {
+      Ok(Ok(n)) => n,
+      Ok(Err(e)) => {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(format!("uinput helper read: {e}"));
+      }
+      Err(_) => {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err("uinput helper timed out starting".to_string());
+      }
+    };
     if n == 0 || !ready.contains("\"ready\"") {
+      let _ = child.start_kill();
+      let _ = child.wait().await;
       return Err(
         "uinput helper could not open /dev/uinput (check input group permissions)".into(),
       );
     }
     Ok(UinputProc {
-      _child: child,
+      child,
       stdin,
       stdout,
     })
@@ -460,18 +477,29 @@ impl LinuxBackend {
       .stdin(Stdio::piped())
       .stdout(Stdio::null())
       .stderr(Stdio::null())
+      .kill_on_drop(true)
       .spawn()
       .map_err(|e| format!("wl-copy: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-      stdin
-        .write_all(text.as_bytes())
-        .await
-        .map_err(|e| format!("wl-copy write: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take()
+      && let Err(e) = stdin.write_all(text.as_bytes()).await
+    {
+      let _ = child.start_kill();
+      let _ = child.wait().await;
+      return Err(format!("wl-copy write: {e}"));
     }
-    let status = child
-      .wait()
-      .await
-      .map_err(|e| format!("wl-copy wait: {e}"))?;
+    let status = match tokio::time::timeout(CMD_TIMEOUT, child.wait()).await {
+      Ok(Ok(s)) => s,
+      Ok(Err(e)) => {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(format!("wl-copy wait: {e}"));
+      }
+      Err(_) => {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err("wl-copy timed out".into());
+      }
+    };
     if !status.success() {
       return Err("wl-copy failed".into());
     }
@@ -777,7 +805,7 @@ for line in sys.stdin:
         let mut ready = String::new();
         stdout.read_line(&mut ready).await.unwrap();
         Ok(UinputProc {
-          _child: child,
+          child,
           stdin,
           stdout,
         })

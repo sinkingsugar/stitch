@@ -6853,6 +6853,7 @@ where
                     }
                     sender.close();
                   });
+                  let mut saw_end = false;
                   while let Ok(msg) = receiver.recv_server().await {
                     let done = matches!(
                       msg,
@@ -6871,8 +6872,12 @@ where
                       }
                     }
                     if done {
+                      saw_end = true;
                       break;
                     }
+                  }
+                  if !saw_end {
+                    let _ = tx_fwd.send(Reply::ScreenEnded("remote screen disconnected".into()));
                   }
                   writer.abort();
                 });
