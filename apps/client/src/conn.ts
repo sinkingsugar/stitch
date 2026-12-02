@@ -14,6 +14,11 @@ import type { Runner } from "./runs/state";
 export type TranscriptAt = { after?: number; before?: number; tail?: number };
 export type TranscriptRead = { entries: Entry[]; forked_from: ForkedFrom; current?: string; room?: RoomInfo | null; start: number; earlier: boolean };
 
+export interface ScreenConn {
+  send(req: Request): void;
+  close(): void;
+}
+
 export interface Api {
   /** A protocol request and its (one) reply (`Reply::Error` rejects; so does
    * no reply within `timeoutMs`, when given). */
@@ -21,6 +26,13 @@ export interface Api {
   /** A request that streams replies (`Chat`): each one to `onReply`, until
    * `ChatDone` or an error (which rejects). */
   stream(req: Request, onReply: (r: Reply) => void): Promise<void>;
+  /** Attach to a local or remote desktop screen stream (`ScreenAttach`). */
+  openScreen?(
+    req: Extract<Request, { ScreenAttach: unknown }>,
+    onReply: (r: Reply) => void,
+    onError: (err: string) => void,
+    onDone: () => void,
+  ): ScreenConn;
   /** Stream a thread's turn events; returns the unfollow function. */
   follow(thread: string, onEvent: (e: Followed) => void): () => void;
   /** The thread list (every node's, through this one): `Request::Threads`. */
@@ -78,7 +90,7 @@ export type ConnState = "connecting" | "open" | "restarting" | `mismatch:${strin
 //                   { changed: true }                        re-list the threads
 // Unit variants of Request/Reply are strings, struct variants { "Name": {..} }.
 type Out =
-  | { id: number; request: Request }
+  | { id: number; request: Request; to?: number }
   | { follow: { thread: string; after: number | null } }
   | { unfollow: { thread: string } }
   | { watch: { limit: number } }
@@ -249,6 +261,59 @@ export class WsConn implements Api {
         return false;
       });
     });
+  }
+  openScreen(
+    request: Extract<Request, { ScreenAttach: unknown }>,
+    onReply: (r: Reply) => void,
+    onError: (err: string) => void,
+    onDone: () => void,
+  ): ScreenConn {
+    let closed = false;
+    let started = false;
+    const laneId = this.run(request, (f) => {
+      if ("error" in f) {
+        if (!closed) {
+          closed = true;
+          onError(f.error);
+          onDone();
+        }
+        return true;
+      }
+      const r = f.reply;
+      if (typeof r === "object" && "Error" in r) {
+        onError(r.Error);
+        if (!started) {
+          closed = true;
+          onDone();
+          return true;
+        }
+        return false;
+      }
+      if (typeof r === "object" && "ScreenEnded" in r) {
+        onReply(r);
+        if (!closed) {
+          closed = true;
+          onDone();
+        }
+        return true;
+      }
+      started = true;
+      onReply(r);
+      return false;
+    });
+    return {
+      send: (r: Request) => {
+        if (closed) return;
+        this.send({ id: this.next++, request: r, to: laneId });
+      },
+      close: () => {
+        if (closed) return;
+        closed = true;
+        this.send({ id: this.next++, request: "ScreenDetach", to: laneId });
+        this.pending.delete(laneId);
+        onDone();
+      },
+    };
   }
   follow(thread: string, onEvent: (e: Followed) => void) {
     let set = this.followers.get(thread);

@@ -4,6 +4,7 @@ import type { ThreadItem } from "../model";
 import * as H from "./state";
 import type { AutoMode, LiveJob, LooseAuto, Schedule, Question } from "./payload";
 import { ago, dayOf, dotOf, hhmm, lastOf, outcomeOf, sentence, spoken, titleOf, until, useTick, when, now, type Dot } from "./util";
+import { openScreen, parseDesktopHandoff } from "../screen/state";
 
 export const Dotc = ({ c }: { c: Dot | "paused" | "sched" }) => <i class={"dot " + c} />;
 const GOOD = /exit 0|matched|quiet/;
@@ -34,21 +35,38 @@ export function Section({ title, sub, cls, children, action }: { title: string; 
 const Quiet = ({ children }: { children: preact.ComponentChildren }) => <div class="meta quiet">{children}</div>;
 
 function Ask({ q }: { q: Question }) {
+  const handoff = parseDesktopHandoff(q.command || q.title);
   return (
     <div class="hrow ask">
       <Dotc c="waiting" />
       <div class="ht">
         <div><TLink id={q.thread}>{q.thread_title || q.title || "A question"}</TLink></div>
         <div class="meta">
-          {q.approval ? "wants to run" : "asks"}, on {q.node}{q.place ? `, in ${q.place}` : ""}{q.session ? ` (${q.session})` : ""} · {ago(q.asked)}
+          {handoff ? "handed off desktop" : q.approval ? "wants to run" : "asks"}, on {q.node}{q.place ? `, in ${q.place}` : ""}{q.session ? ` (${q.session})` : ""} · {ago(q.asked)}
         </div>
         {q.command ? <pre>{q.command}</pre> : !q.approval && <div class="qtext">{q.title}</div>}
         {!src.answer ? (
           <div class="meta hint">Answer it in the Stitch client or app, the TUI (Ctrl+T), or <Cmd>{`stitch answer ${q.id} y`}</Cmd></div>
         ) : q.approval ? (
           <div class="btns">
-            <button class="primary" onClick={() => void src.answer!(q.id, true, false)}>Allow</button>
-            <button title={q.grant.length ? "Allow, and from then on: " + q.grant.join(", ") : "Allow, and remember"} onClick={() => void src.answer!(q.id, true, true)}>Always</button>
+            {handoff && (
+              <button
+                class="primary"
+                onClick={() =>
+                  openScreen({
+                    node: handoff.node,
+                    handoff: handoff.handoff,
+                    target: handoff.target,
+                    reason: q.command || q.title,
+                    thread: q.thread,
+                  })
+                }
+              >
+                Open screen
+              </button>
+            )}
+            <button class={handoff ? "" : "primary"} onClick={() => void src.answer!(q.id, true, false)}>{handoff ? "Done" : "Allow"}</button>
+            {!handoff && <button title={q.grant.length ? "Allow, and from then on: " + q.grant.join(", ") : "Allow, and remember"} onClick={() => void src.answer!(q.id, true, true)}>Always</button>}
             <button class="danger" onClick={() => void src.answer!(q.id, false, false)}>Decline</button>
             {q.thread && <button onClick={() => open(q.thread)}>Open thread</button>}
           </div>

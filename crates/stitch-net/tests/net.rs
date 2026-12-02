@@ -513,3 +513,167 @@ async fn a_kept_connection_refreshes_the_seen_path() {
     Some(stitch_net::PathKind::Direct)
   );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn screen_stream_transfers_frames_and_rejects_untrusted() {
+  use stitch_net::{
+    SCREEN_VERSION, ScreenButton, ScreenClientMsg, ScreenCodec, ScreenInput, ScreenServerMsg,
+    ScreenTarget,
+  };
+
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  for name in ["phone-root", "desktop-root", "stranger-root"] {
+    RecordRoot::init(&d.join(name), "proj".parse().unwrap(), Role::Project).unwrap();
+  }
+  let (pk, dk, sk) = (
+    SecretKey::generate(),
+    SecretKey::generate(),
+    SecretKey::generate(),
+  );
+  let phone = node(
+    d,
+    "phone",
+    &d.join("phone-root"),
+    PHONE,
+    pk.clone(),
+    &[("desktop", &dk)],
+  )
+  .await;
+  let desktop = node(
+    d,
+    "desktop",
+    &d.join("desktop-root"),
+    LAPTOP,
+    dk.clone(),
+    &[("phone", &pk)],
+  )
+  .await;
+  let stranger = node(
+    d,
+    "stranger",
+    &d.join("stranger-root"),
+    PHONE,
+    sk,
+    &[("desktop", &dk)],
+  )
+  .await;
+
+  desktop
+    .state()
+    .set_screen_handler(Box::new(|peer, mut stream| {
+      Box::pin(async move {
+        assert_eq!(peer, "phone");
+        let hello = stream.recv_client().await.unwrap();
+        assert!(matches!(hello, ScreenClientMsg::Hello { version: 1, .. }));
+        stream
+          .send_server(&ScreenServerMsg::Welcome {
+            version: SCREEN_VERSION,
+            node: "desktop".into(),
+            target: ScreenTarget {
+              id: "display:0".into(),
+              title: "Main".into(),
+              kind: "display".into(),
+              width: 1920,
+              height: 1080,
+              interactive: true,
+            },
+            handoff: Some("dh-1".into()),
+            reason: Some("log in".into()),
+          })
+          .await
+          .unwrap();
+        stream
+          .send_server(&ScreenServerMsg::Frame {
+            seq: 1,
+            width: 1920,
+            height: 1080,
+            encoded_width: 960,
+            encoded_height: 540,
+            codec: ScreenCodec::Jpeg,
+            data: vec![0xff, 0xd8, 0xff, 0xd9],
+          })
+          .await
+          .unwrap();
+        let input = stream.recv_client().await.unwrap();
+        assert!(matches!(
+          input,
+          ScreenClientMsg::Input(ScreenInput::Click {
+            button: ScreenButton::Left,
+            ..
+          })
+        ));
+        let back = stream.recv_client().await.unwrap();
+        assert!(matches!(back, ScreenClientMsg::HandBack { done: true, .. }));
+        stream
+          .send_server(&ScreenServerMsg::Ended {
+            reason: "handed back".into(),
+          })
+          .await
+          .unwrap();
+        stream.finish().await;
+      })
+    }));
+
+  // Trusted peer connects, receives frame, sends input and hands back.
+  let mut s = phone.net.open_screen(desktop.addr()).await.unwrap();
+  s.send_client(&ScreenClientMsg::Hello {
+    version: SCREEN_VERSION,
+    handoff: Some("dh-1".into()),
+    target: None,
+    fps: 8,
+    max_width: 1280,
+    quality: 70,
+  })
+  .await
+  .unwrap();
+  let welcome = s.recv_server().await.unwrap();
+  assert!(matches!(
+    welcome,
+    ScreenServerMsg::Welcome {
+      handoff: Some(ref h),
+      ..
+    } if h == "dh-1"
+  ));
+  let frame = s.recv_server().await.unwrap();
+  assert!(matches!(
+    frame,
+    ScreenServerMsg::Frame {
+      seq: 1,
+      codec: ScreenCodec::Jpeg,
+      ..
+    }
+  ));
+  s.send_client(&ScreenClientMsg::Input(ScreenInput::Click {
+    x: 100.0,
+    y: 200.0,
+    button: ScreenButton::Left,
+    count: 1,
+  }))
+  .await
+  .unwrap();
+  s.send_client(&ScreenClientMsg::HandBack {
+    done: true,
+    note: Some("logged in".into()),
+  })
+  .await
+  .unwrap();
+  let ended = s.recv_server().await.unwrap();
+  assert!(matches!(ended, ScreenServerMsg::Ended { .. }));
+  s.close();
+
+  // Untrusted peer cannot stream.
+  if let Ok(mut bad) = stranger.net.open_screen(desktop.addr()).await {
+    let _ = bad
+      .send_client(&ScreenClientMsg::Hello {
+        version: SCREEN_VERSION,
+        handoff: None,
+        target: None,
+        fps: 5,
+        max_width: 800,
+        quality: 60,
+      })
+      .await;
+    assert!(bad.recv_server().await.is_err());
+  }
+}

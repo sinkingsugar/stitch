@@ -538,6 +538,49 @@ impl Client {
       detached = writer => detached,
     }
   }
+
+  /// Attaches to a local or remote desktop screen stream (`Request::ScreenAttach`),
+  /// forwarding control requests (`ScreenInput`, `ScreenHandBack`, `ScreenSelect`,
+  /// `ScreenTune`) and calling `on_reply` for each reply until `ScreenEnded`,
+  /// an error or `control` closing.
+  pub async fn screen_attach(
+    &mut self,
+    attach: Request,
+    mut control: tokio::sync::mpsc::UnboundedReceiver<Request>,
+    mut on_reply: impl FnMut(Reply),
+  ) -> Result<String> {
+    api::write(&mut self.w, &attach).await?;
+    let (r, w) = (&mut self.r, &mut self.w);
+    let reader = async move {
+      let mut started = false;
+      loop {
+        match api::read::<Reply, _>(r).await? {
+          Some(Reply::ScreenEnded(reason)) => return Ok(reason),
+          Some(Reply::Error(e)) => {
+            if !started {
+              return Err(Error::Remote(e));
+            }
+            on_reply(Reply::Error(e));
+          }
+          Some(rep) => {
+            started = true;
+            on_reply(rep);
+          }
+          None => return Err(Error::Protocol("the node went away".into())),
+        }
+      }
+    };
+    let writer = async move {
+      while let Some(req) = control.recv().await {
+        api::write(w, &req).await?;
+      }
+      Ok::<String, Error>("closed".into())
+    };
+    tokio::select! {
+      ended = reader => ended,
+      closed = writer => closed,
+    }
+  }
 }
 
 /// The next request on `outgoing`; never when there is none.

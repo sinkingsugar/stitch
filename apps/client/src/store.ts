@@ -138,6 +138,12 @@ export function setNewPlace(key: string | null) {
 let api: Api;
 /** A request on the connection, for the thread actions (src/actions). */
 export const rpc = (r: Request): Promise<Reply> => api.call(r);
+export const openScreenStream = (
+  req: Extract<Request, { ScreenAttach: unknown }>,
+  onReply: (r: Reply) => void,
+  onError: (err: string) => void,
+  onDone: () => void,
+) => api.openScreen?.(req, onReply, onError, onDone) ?? null;
 /** The model picked for a thread's next turns (`Chat.model`); none: the node's choice. */
 export const picks = signal<Record<string, string>>({});
 /** Reads the open thread's transcript again (after a rewind). */

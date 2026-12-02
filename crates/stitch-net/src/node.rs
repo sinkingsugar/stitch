@@ -15,6 +15,7 @@ use stitch_store::{BlobStore, Index, RecordRoot, Role};
 
 use crate::pair::{Invitation, PAIR_ALPN};
 use crate::proto::ALPN;
+use crate::screen::{SCREEN_ALPN, ScreenHandler};
 use crate::seen::SeenPeers;
 use crate::{Error, Peer, Peers, Result};
 
@@ -92,6 +93,8 @@ pub struct NodeState {
   pub observer: Option<Observer>,
   /// Set once the host can answer; until then questions are refused.
   pub(crate) answerer: OnceLock<Answerer>,
+  /// Set once the host can serve live screen streams (`stitch/screen/1`).
+  pub(crate) screen_handler: OnceLock<ScreenHandler>,
   pub(crate) invitation: Mutex<Option<Invitation>>,
   /// When each peer was last reached, and how (`peers-seen.toml`).
   seen: Mutex<SeenPeers>,
@@ -127,6 +130,7 @@ impl NodeState {
       policy,
       observer: None,
       answerer: OnceLock::new(),
+      screen_handler: OnceLock::new(),
       invitation: Mutex::new(None),
       seen: Mutex::new(SeenPeers::default()),
       seen_saved: Mutex::new(None),
@@ -512,6 +516,11 @@ impl NodeState {
     let _ = self.answerer.set(answerer);
   }
 
+  /// Who serves live screen streams (`stitch/screen/1`); only the first set counts.
+  pub fn set_screen_handler(&self, handler: ScreenHandler) {
+    let _ = self.screen_handler.set(handler);
+  }
+
   pub(crate) fn emit(&self, event: Event) {
     if let Some(observe) = &self.observer {
       observe(&event);
@@ -546,9 +555,11 @@ pub async fn bind(key: SecretKey, discovery: Discovery, port: Option<u16>) -> Re
     Discovery::N0 => Endpoint::builder(presets::N0),
     Discovery::Local => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
   };
-  builder = builder
-    .secret_key(key)
-    .alpns(vec![ALPN.to_vec(), PAIR_ALPN.to_vec()]);
+  builder = builder.secret_key(key).alpns(vec![
+    ALPN.to_vec(),
+    PAIR_ALPN.to_vec(),
+    SCREEN_ALPN.to_vec(),
+  ]);
   if let Some(port) = port {
     builder = builder
       .bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))

@@ -775,6 +775,27 @@ impl NodeTools {
           out
         })
       }
+      n if n.starts_with("desktop_") => {
+        let shared = self.shared.upgrade();
+        let asker = self.shell.asker();
+        let scratch = self.scratch.clone();
+        let (thread, name, input) = (thread.clone(), name.to_owned(), input.clone());
+        Box::pin(async move {
+          let Some(s) = shared else {
+            return ToolOutcome::err("the node is stopping");
+          };
+          let read_only = s.read_only(&thread);
+          let node = s.state().node.to_string();
+          let ctx = crate::desktop::tools::CallCtx {
+            node: &node,
+            thread: &thread,
+            asker: &asker,
+            read_only,
+            scratch: &scratch,
+          };
+          crate::desktop::tools::call(&s.desktop, &ctx, &name, &input).await
+        })
+      }
       "read_skill" => {
         let wanted = input.get("name").and_then(Value::as_str).unwrap_or("");
         let file = input.get("file").and_then(Value::as_str);
@@ -898,6 +919,12 @@ impl NodeTools {
       && s.browsers.any_enabled()
     {
       out.extend(crate::browser::engine::definitions());
+    }
+    if self.on("desktop")
+      && let Some(s) = self.shared.upgrade()
+      && s.desktop.enabled()
+    {
+      out.extend(crate::desktop::tools::definitions());
     }
     if self.on("memory") && self.memory.available() {
       out.push(crate::memory::Memory::definition());

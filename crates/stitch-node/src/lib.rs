@@ -25,6 +25,7 @@ pub mod context;
 pub mod cron;
 mod decide;
 mod delete;
+pub mod desktop;
 mod detached;
 mod digests;
 mod edits;
@@ -98,7 +99,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// The version local clients and the node must agree on: the package's,
 /// and the local protocol's, bumped whenever `api` changes shape.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/local-78");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/local-79");
 
 /// The format of the store (records, segments, the index) this build
 /// writes: bumped by a migration an older build cannot read after
@@ -128,7 +129,7 @@ pub fn build() -> &'static str {
 /// same version but another shape misreads every message (an old
 /// browser-host retried for hours against a node with two new requests).
 #[cfg(test)]
-const API_SHAPE: &str = "eb4db43454d1f470";
+const API_SHAPE: &str = "42d0eaffe97335a5";
 
 /// What `STORE_FORMAT` stands for: a hash of the code that reads and
 /// writes the store's files (the migrations, the record and segment

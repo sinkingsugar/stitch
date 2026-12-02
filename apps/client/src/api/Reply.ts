@@ -3,6 +3,8 @@ import type { AppInfo } from "./AppInfo";
 import type { Compaction } from "./Compaction";
 import type { EventState } from "./EventState";
 import type { Job } from "./Job";
+import type { ScreenHandoffInfo } from "./ScreenHandoffInfo";
+import type { ScreenTargetInfo } from "./ScreenTargetInfo";
 import type { SearchHit } from "./SearchHit";
 import type { SecretInfo } from "./SecretInfo";
 import type { SetItem } from "./SetItem";
@@ -72,4 +74,4 @@ thread: string | null, tools: Array<SetItem>, skills: Array<SetItem>, } } | { "T
 /**
  * The place, as lists name it (`global`, a project, a folder).
  */
-place: string, text: string | null, } } | { "BrowserMsg": string } | { "Secrets": Array<SecretInfo> } | { "Vars": Array<VarInfo> } | { "Secret": string } | { "SshHosts": Array<SshHost> } | { "SshHostKeys": Array<SshHostKey> } | { "SshKey": { line: string, fingerprint: string, kind: string, } } | { "SshAuthorizations": Array<SshAuthorization> } | "Kept" | { "AppFiles": { name: string, version: string, files: Array<[string, string]>, } } | { "Event": EventState };
+place: string, text: string | null, } } | { "BrowserMsg": string } | { "Secrets": Array<SecretInfo> } | { "Vars": Array<VarInfo> } | { "Secret": string } | { "SshHosts": Array<SshHost> } | { "SshHostKeys": Array<SshHostKey> } | { "SshKey": { line: string, fingerprint: string, kind: string, } } | { "SshAuthorizations": Array<SshAuthorization> } | "Kept" | { "AppFiles": { name: string, version: string, files: Array<[string, string]>, } } | { "Event": EventState } | { "ScreenTargets": Array<ScreenTargetInfo> } | { "ScreenHandoffs": Array<ScreenHandoffInfo> } | { "ScreenWelcome": { node: string, target: ScreenTargetInfo, handoff: string | null, reason: string | null, } } | { "ScreenFrame": { seq: number, width: number, height: number, encoded_width: number, encoded_height: number, mime: string, data_b64: string, } } | { "ScreenNotice": string } | { "ScreenEnded": string };

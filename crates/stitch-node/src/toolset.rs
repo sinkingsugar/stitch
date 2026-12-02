@@ -73,6 +73,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
   ("decide", &["decide"]),
   ("apps", &["show_app"]),
   ("browser", crate::browser::engine::TOOLS),
+  ("desktop", crate::desktop::tools::TOOLS),
   ("calendar", crate::personal::CALENDAR_TOOLS),
   ("maps", crate::personal::MAPS_TOOLS),
 ];

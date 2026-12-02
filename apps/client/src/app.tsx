@@ -22,6 +22,8 @@ import { actionBlocks, replyBlocks } from "./transcript/suggested";
 import { Actions } from "./transcript/Actions";
 import { ScopeChips } from "./transcript/ScopePicker";
 import { chipsOf } from "./scopes";
+import { ScreenModal } from "./screen/ScreenModal";
+import { openScreen, parseDesktopHandoff } from "./screen/state";
 import * as O from "./transcript/outbox";
 import { attention } from "./home/state";
 import { loadRunners, runners, unreached } from "./runs/state";
@@ -217,13 +219,30 @@ function EarlierPart() {
 function Approval({ t }: { t: ThreadItem }) {
   const q = t.question;
   if (!q) return null;
+  const handoff = parseDesktopHandoff(q.command);
   return (
     <div class="approval">
-      <div class="q">Allow this command?</div>
+      <div class="q">{handoff ? "Desktop handoff — your turn" : "Allow this command?"}</div>
       <code>{q.command}</code>
       <div class="btns">
-        <button class="primary" onClick={() => void S.answer(q.id, true)}>Allow</button>
-        <button onClick={() => void S.answer(q.id, true, true)}>Always</button>
+        {handoff && (
+          <button
+            class="primary"
+            onClick={() =>
+              openScreen({
+                node: handoff.node,
+                handoff: handoff.handoff,
+                target: handoff.target,
+                reason: q.command,
+                thread: t.id,
+              })
+            }
+          >
+            Open screen
+          </button>
+        )}
+        <button class={handoff ? "" : "primary"} onClick={() => void S.answer(q.id, true)}>{handoff ? "Done" : "Allow"}</button>
+        {!handoff && <button onClick={() => void S.answer(q.id, true, true)}>Always</button>}
         <button class="danger" onClick={() => void S.answer(q.id, false)}>Decline</button>
       </div>
     </div>
@@ -356,6 +375,7 @@ function ThreadView() {
         <div class="hctl">
           <span class="meta">{t.place} · {t.node} · {t.state}{t.cost != null ? ` · $${t.cost.toFixed(2)}` : ""}</span>
           <RunsOn t={t} />
+          <button title={`Open live remote screen on ${t.node}`} onClick={() => openScreen({ node: t.node, thread: t.id })}>Screen</button>
           {(t.state === "working" || S.turn.value || S.turnStatus.value?.running || S.room.value?.running) && <button class="danger" title={S.room.value ? "Stop the room's round: every participant speaking now" : undefined} onClick={() => void S.cancel()}>{S.room.value ? "Stop round" : "Cancel"}</button>}
           <HeaderExtras t={t} />
         </div>
@@ -433,6 +453,7 @@ export function App() {
       <Lightbox />
       <ActionDialogs />
       <NewRoomDialog />
+      <ScreenModal />
     </>
   );
 }

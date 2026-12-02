@@ -11,6 +11,7 @@ mod link;
 mod node;
 mod pair;
 mod proto;
+mod screen;
 mod seen;
 
 pub use error::Error;
@@ -21,6 +22,11 @@ pub use node::{
 };
 pub use pair::{Joined, PAIR_ALPN, Ticket};
 pub use proto::ALPN;
+pub use screen::{
+  SCREEN_ALPN, SCREEN_VERSION, ScreenButton, ScreenClientMsg, ScreenCodec, ScreenHandler,
+  ScreenInput, ScreenKeyAction, ScreenReceiver, ScreenSender, ScreenServerMsg, ScreenStream,
+  ScreenTarget,
+};
 pub use seen::{PathKind, Seen, SeenPeers, ago, is_local_ip};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

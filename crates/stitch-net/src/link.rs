@@ -20,6 +20,7 @@ use crate::pair::{PAIR_ALPN, PairHandler};
 use crate::proto::{
   ALPN, Frame, LEGACY, VERSION, read_frame, read_frame_idle, unexpected, write_frame,
 };
+use crate::screen::{SCREEN_ALPN, ScreenProtocolHandler};
 use crate::{Error, Result};
 
 /// How long a kept connection has to bring the first answer before it is
@@ -142,6 +143,12 @@ impl Net {
         PairHandler {
           state: state.clone(),
           id,
+        },
+      )
+      .accept(
+        SCREEN_ALPN,
+        ScreenProtocolHandler {
+          state: state.clone(),
         },
       )
       .spawn();

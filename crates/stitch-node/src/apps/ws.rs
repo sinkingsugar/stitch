@@ -233,17 +233,25 @@ enum Kind {
   Chat,
   /// A shell's output, to `ShellEnded`.
   Shell,
+  /// A desktop screen stream, to `ScreenEnded`.
+  Screen,
 }
 
 fn kind(r: &Request) -> Kind {
   match r {
     Request::Chat { .. } | Request::Resume { .. } => Kind::Chat,
     Request::ShellAttach { .. } => Kind::Shell,
+    Request::ScreenAttach { .. } => Kind::Screen,
     Request::Interject { .. }
     | Request::Retract { .. }
     | Request::Interrupt
     | Request::Suspend
     | Request::ShellInput(_)
+    | Request::ScreenInput(_)
+    | Request::ScreenHandBack { .. }
+    | Request::ScreenSelect { .. }
+    | Request::ScreenTune { .. }
+    | Request::ScreenDetach
     | Request::Approval { .. }
     | Request::BrowserLink { .. } => Kind::Silent,
     _ => Kind::One,
@@ -261,6 +269,8 @@ struct Lanes {
   chats: Vec<(u64, mpsc::UnboundedSender<Request>)>,
   /// Shell attachments, oldest first.
   shells: Vec<(u64, mpsc::UnboundedSender<Request>)>,
+  /// Desktop screen attachments, oldest first.
+  screens: Vec<(u64, mpsc::UnboundedSender<Request>)>,
   /// The approvals asked and not answered: approval id, its lane.
   approvals: HashMap<u64, (u64, mpsc::UnboundedSender<Request>)>,
 }
@@ -269,6 +279,7 @@ impl Lanes {
   fn end(&mut self, lane: u64) {
     self.chats.retain(|(i, _)| *i != lane);
     self.shells.retain(|(i, _)| *i != lane);
+    self.screens.retain(|(i, _)| *i != lane);
     self.approvals.retain(|_, (i, _)| *i != lane);
   }
 
@@ -288,6 +299,11 @@ impl Lanes {
         .map(|(_, tx)| tx.clone())
         .or_else(|| newest(&self.chats)),
       Request::ShellInput(_) => newest(&self.shells),
+      Request::ScreenInput(_)
+      | Request::ScreenHandBack { .. }
+      | Request::ScreenSelect { .. }
+      | Request::ScreenTune { .. }
+      | Request::ScreenDetach => newest(&self.screens),
       Request::BrowserLink { .. } => None,
       _ => newest(&self.chats),
     }
@@ -311,7 +327,11 @@ async fn lane(
   let say_error = |why: String| {
     let _ = out.send(text(&json!({"id": id, "error": why})));
   };
-  let (ours, theirs) = tokio::io::duplex(1 << 16);
+  let (ours, theirs) = tokio::io::duplex(if kind == Kind::Screen {
+    1 << 18
+  } else {
+    1 << 16
+  });
   {
     let s = s.clone();
     tokio::spawn(async move {
@@ -344,6 +364,7 @@ async fn lane(
     return;
   }
   let mut shell_output = false;
+  let mut screen_started = false;
   loop {
     let reply = tokio::select! {
       r = api::read::<Reply, _>(&mut from_node) => match r {
@@ -351,7 +372,7 @@ async fn lane(
         _ => {
           // The node closed this connection (a stop): a request waiting
           // on a reply hears it.
-          if kind != Kind::Shell {
+          if kind != Kind::Shell && kind != Kind::Screen {
             say_error("the node closed the connection".into());
           }
           break;
@@ -393,6 +414,15 @@ async fn lane(
       }
       // An attach that failed answers once and nothing follows.
       (Reply::Error(_), Kind::Shell) => !shell_output,
+      (Reply::ScreenEnded(_), Kind::Screen) => true,
+      (
+        Reply::ScreenWelcome { .. } | Reply::ScreenFrame { .. } | Reply::ScreenNotice(_),
+        Kind::Screen,
+      ) => {
+        screen_started = true;
+        false
+      }
+      (Reply::Error(_), Kind::Screen) => !screen_started,
       (_, Kind::One) => true,
       _ => false,
     };
@@ -653,6 +683,7 @@ where
         match kind(&request) {
           Kind::Chat => l.chats.push((id, tx)),
           Kind::Shell => l.shells.push((id, tx)),
+          Kind::Screen => l.screens.push((id, tx)),
           _ => {}
         }
       }

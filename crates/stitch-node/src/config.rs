@@ -58,6 +58,9 @@ pub struct Config {
   /// The web tools' browser on this node.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub browser: Option<BrowserSettings>,
+  /// Desktop screen streaming, agent desktop tools and external surface providers.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub desktop: Option<crate::desktop::DesktopSettings>,
   /// The web search behind `search_web`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub search: Option<SearchSettings>,

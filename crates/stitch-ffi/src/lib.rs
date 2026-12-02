@@ -1050,6 +1050,156 @@ pub trait InstallProgress: Send + Sync {
   fn progress(&self, file: String, got: u64, total: u64);
 }
 
+/// A capturable display, window or external surface on a node.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ScreenTargetFfi {
+  pub id: String,
+  pub title: String,
+  pub kind: String,
+  pub width: u32,
+  pub height: u32,
+  pub interactive: bool,
+}
+
+/// Options for opening a live desktop screen stream (`Stitch::screen_open`).
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ScreenOpenOpts {
+  pub node: Option<String>,
+  pub handoff: Option<String>,
+  pub target: Option<String>,
+  pub fps: Option<u8>,
+  pub max_width: Option<u32>,
+  pub quality: Option<u8>,
+}
+
+/// One encoded screen frame delivered to `ScreenListener::frame`.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ScreenFrameFfi {
+  pub seq: u64,
+  pub width: u32,
+  pub height: u32,
+  pub encoded_width: u32,
+  pub encoded_height: u32,
+  pub mime: String,
+  pub data: Vec<u8>,
+}
+
+/// Live events from an attached desktop screen stream (`Stitch::screen_open`).
+#[uniffi::export(with_foreign)]
+pub trait ScreenListener: Send + Sync {
+  fn welcome(
+    &self,
+    node: String,
+    target: ScreenTargetFfi,
+    handoff: Option<String>,
+    reason: Option<String>,
+  );
+  fn frame(&self, frame: ScreenFrameFfi);
+  fn notice(&self, message: String);
+  fn error(&self, message: String);
+  fn ended(&self, reason: String);
+}
+
+/// Handle for sending input and control commands to a live screen stream.
+#[derive(uniffi::Object)]
+pub struct ScreenSessionHandle {
+  tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Request>>>,
+}
+
+#[uniffi::export]
+impl ScreenSessionHandle {
+  pub fn send_move(&self, x: f64, y: f64) {
+    self.send(Request::ScreenInput(
+      stitch_node::api::ScreenInputApi::Move { x, y },
+    ));
+  }
+
+  pub fn send_click(&self, x: f64, y: f64, button: String, count: u8) {
+    self.send(Request::ScreenInput(
+      stitch_node::api::ScreenInputApi::Click {
+        x,
+        y,
+        button: parse_screen_button(&button),
+        count,
+      },
+    ));
+  }
+
+  pub fn send_button(&self, x: f64, y: f64, button: String, down: bool) {
+    self.send(Request::ScreenInput(
+      stitch_node::api::ScreenInputApi::Button {
+        x,
+        y,
+        button: parse_screen_button(&button),
+        down,
+      },
+    ));
+  }
+
+  pub fn send_scroll(&self, x: f64, y: f64, dx: f64, dy: f64) {
+    self.send(Request::ScreenInput(
+      stitch_node::api::ScreenInputApi::Scroll { x, y, dx, dy },
+    ));
+  }
+
+  pub fn send_key(&self, key: String, action: String, modifiers: Vec<String>) {
+    let act = match action.as_str() {
+      "down" => stitch_node::api::ScreenKeyActionApi::Down,
+      "up" => stitch_node::api::ScreenKeyActionApi::Up,
+      _ => stitch_node::api::ScreenKeyActionApi::Press,
+    };
+    self.send(Request::ScreenInput(
+      stitch_node::api::ScreenInputApi::Key {
+        key,
+        action: act,
+        modifiers,
+      },
+    ));
+  }
+
+  pub fn send_text(&self, text: String) {
+    self.send(Request::ScreenInput(
+      stitch_node::api::ScreenInputApi::Text { text },
+    ));
+  }
+
+  pub fn select_target(&self, target: String) {
+    self.send(Request::ScreenSelect { target });
+  }
+
+  pub fn tune(&self, fps: u8, max_width: u32, quality: u8) {
+    self.send(Request::ScreenTune {
+      fps,
+      max_width,
+      quality,
+    });
+  }
+
+  pub fn hand_back(&self, done: bool, note: Option<String>) {
+    self.send(Request::ScreenHandBack { done, note });
+  }
+
+  pub fn close(&self) {
+    self.tx.lock().expect("screen session lock").take();
+  }
+}
+
+impl ScreenSessionHandle {
+  fn send(&self, req: Request) {
+    if let Some(tx) = self.tx.lock().expect("screen session lock").as_ref() {
+      let _ = tx.send(req);
+    }
+  }
+}
+
+fn parse_screen_button(name: &str) -> stitch_node::api::ScreenButtonApi {
+  match name {
+    "right" => stitch_node::api::ScreenButtonApi::Right,
+    "middle" => stitch_node::api::ScreenButtonApi::Middle,
+    _ => stitch_node::api::ScreenButtonApi::Left,
+  }
+}
+
 /// The node's name when `data_dir` holds one set up; `None` before the
 /// first start.
 #[uniffi::export]
@@ -4021,6 +4171,110 @@ impl Stitch {
       .await
       .map_err(StitchError::of)?
       .map_err(StitchError::of)
+  }
+}
+
+#[uniffi::export]
+impl Stitch {
+  /// Lists capturable desktop targets on `node` (a trusted desktop peer, or
+  /// this node when `None`).
+  pub async fn screen_targets(&self, node: Option<String>) -> Result<Vec<ScreenTargetFfi>> {
+    match self.request(Request::ScreenTargets { node }).await? {
+      Reply::ScreenTargets(list) => Ok(
+        list
+          .into_iter()
+          .map(|t| ScreenTargetFfi {
+            id: t.id,
+            title: t.title,
+            kind: t.kind,
+            width: t.width,
+            height: t.height,
+            interactive: t.interactive,
+          })
+          .collect(),
+      ),
+      Reply::Error(e) => Err(StitchError::of(e)),
+      _ => Err(StitchError::of("unexpected reply to screen_targets")),
+    }
+  }
+
+  /// Opens a live remote desktop screen stream (`stitch/screen/1`) to `node`,
+  /// delivering frames and lifecycle events to `listener` until closed or ended.
+  pub async fn screen_open(
+    &self,
+    opts: ScreenOpenOpts,
+    listener: Arc<dyn ScreenListener>,
+  ) -> Result<Arc<ScreenSessionHandle>> {
+    let mut client = self.client().await?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = Arc::new(ScreenSessionHandle {
+      tx: std::sync::Mutex::new(Some(tx)),
+    });
+    let attach = Request::ScreenAttach {
+      node: opts.node,
+      handoff: opts.handoff,
+      target: opts.target,
+      fps: opts.fps,
+      max_width: opts.max_width,
+      quality: opts.quality,
+    };
+    self.rt.spawn(async move {
+      let l = listener.clone();
+      let res = client
+        .screen_attach(attach, rx, move |reply| match reply {
+          Reply::ScreenWelcome {
+            node,
+            target,
+            handoff,
+            reason,
+          } => l.welcome(
+            node,
+            ScreenTargetFfi {
+              id: target.id,
+              title: target.title,
+              kind: target.kind,
+              width: target.width,
+              height: target.height,
+              interactive: target.interactive,
+            },
+            handoff,
+            reason,
+          ),
+          Reply::ScreenFrame {
+            seq,
+            width,
+            height,
+            encoded_width,
+            encoded_height,
+            mime,
+            data_b64,
+          } => {
+            if let Some(data) = stitch_node::desktop::decode_b64(&data_b64) {
+              l.frame(ScreenFrameFfi {
+                seq,
+                width,
+                height,
+                encoded_width,
+                encoded_height,
+                mime,
+                data,
+              });
+            }
+          }
+          Reply::ScreenNotice(m) => l.notice(m),
+          Reply::Error(e) => l.error(e),
+          _ => {}
+        })
+        .await;
+      match res {
+        Ok(reason) => listener.ended(reason),
+        Err(e) => {
+          listener.error(e.to_string());
+          listener.ended(e.to_string());
+        }
+      }
+    });
+    Ok(handle)
   }
 }
 

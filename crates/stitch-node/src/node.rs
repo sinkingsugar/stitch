@@ -424,6 +424,8 @@ pub(crate) struct Shared {
   web: Arc<crate::web::Web>,
   /// The user's browsers, linked through Stitch's extension (§2.18).
   pub(crate) browsers: Arc<crate::browser::Browsers>,
+  /// Desktop screen streaming, agent desktop tools and handoffs (`stitch/screen/1`).
+  pub(crate) desktop: Arc<crate::desktop::DesktopEngine>,
   pub(crate) memory: Arc<crate::memory::Memory>,
   /// The MCP servers, started on first use.
   pub(crate) mcp: Arc<crate::mcp::Mcp>,
@@ -3079,6 +3081,7 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     config.search.clone().unwrap_or_default(),
   ));
   let browsers = crate::browser::Browsers::new(data, config.browser.clone().unwrap_or_default());
+  let desktop = crate::desktop::DesktopEngine::new(config.desktop.clone().unwrap_or_default());
   let memory = Arc::new(crate::memory::Memory::new(
     data,
     &config.memory.clone().unwrap_or_default(),
@@ -3129,6 +3132,7 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     checkouts: Mutex::new(place::Checkouts::load(data)),
     web,
     browsers,
+    desktop,
     memory,
     mcp: crate::mcp::Mcp::with_vault(data, vault.clone()),
     scripts: Default::default(),
@@ -3231,6 +3235,18 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
       }
     })
   }));
+  let weak_screen = Arc::downgrade(&shared);
+  shared
+    .state()
+    .set_screen_handler(Box::new(move |_peer, stream| {
+      let s = weak_screen.clone();
+      Box::pin(async move {
+        if let Some(s) = s.upgrade() {
+          let node_name = s.state().node.to_string();
+          s.desktop.clone().serve_remote(node_name, stream).await;
+        }
+      })
+    }));
   // Memory folds what the records hold, then sleeps once a day fleet-wide.
   if shared.memory.available() {
     let s = shared.clone();
@@ -3559,6 +3575,58 @@ fn held_repos(s: &Shared) -> Vec<RepoId> {
   let mut roots = s.state().roots();
   roots.sort_by_key(|r| r.config().role != Role::Home);
   roots.into_iter().map(|r| r.repo().clone()).collect()
+}
+
+async fn screen_peer_addr(s: &Shared, name: &str) -> Result<iroh::EndpointAddr> {
+  let peers = known_peers(s).await;
+  let peer = peers
+    .into_iter()
+    .find(|p| p.name == name)
+    .ok_or_else(|| Error::Config(format!("no trusted peer named `{name}`")))?;
+  peer
+    .addr()
+    .map_err(|e| Error::Config(format!("peer `{name}` address: {e}")))
+}
+
+fn screen_msg_to_reply(msg: stitch_net::ScreenServerMsg) -> Option<Reply> {
+  use base64::Engine as _;
+  match msg {
+    stitch_net::ScreenServerMsg::Welcome {
+      node,
+      target,
+      handoff,
+      reason,
+      ..
+    } => Some(Reply::ScreenWelcome {
+      node,
+      target: target.into(),
+      handoff,
+      reason,
+    }),
+    stitch_net::ScreenServerMsg::Targets(list) => Some(Reply::ScreenTargets(
+      list.into_iter().map(Into::into).collect(),
+    )),
+    stitch_net::ScreenServerMsg::Frame {
+      seq,
+      width,
+      height,
+      encoded_width,
+      encoded_height,
+      codec,
+      data,
+    } => Some(Reply::ScreenFrame {
+      seq,
+      width,
+      height,
+      encoded_width,
+      encoded_height,
+      mime: codec.mime().into(),
+      data_b64: base64::engine::general_purpose::STANDARD.encode(&data),
+    }),
+    stitch_net::ScreenServerMsg::Notice { message } => Some(Reply::ScreenNotice(message)),
+    stitch_net::ScreenServerMsg::Error { message, .. } => Some(Reply::Error(message)),
+    stitch_net::ScreenServerMsg::Ended { reason } => Some(Reply::ScreenEnded(reason)),
+  }
 }
 
 /// Syncs `repos` with each peer, all at once; each peer's report, in the
@@ -5783,6 +5851,11 @@ where
   let mut steer = chat::Steer::default();
   // The shell session this connection is attached to, and its stream.
   let mut attached: Option<(RecordId, String, stitch_shell::Session, Streaming)> = None;
+  // The desktop screen stream this connection is attached to.
+  let mut screen_attached: Option<(
+    tokio::sync::mpsc::Sender<stitch_net::ScreenClientMsg>,
+    Streaming,
+  )> = None;
   // The browser profile this connection links, if it is one (`stitch
   // browser-host`).
   let mut browser_link: Option<Arc<crate::browser::Link>> = None;
@@ -6585,6 +6658,206 @@ where
           && let Err(e) = s.shells.typed(thread, name, session, &bytes).await
         {
           let _ = tx.send(Reply::Error(e.to_string()));
+        }
+        return Ok(None);
+      }
+      Request::ScreenTargets { node } => {
+        let local = node.as_deref().is_none_or(|n| n.is_empty() || n == s.state().node.as_str());
+        if local {
+          s.desktop
+            .list_targets()
+            .await
+            .map(|list| Reply::ScreenTargets(list.into_iter().map(Into::into).collect()))
+            .map_err(Error::Config)
+        } else {
+          let wanted = node.unwrap_or_default();
+          match screen_peer_addr(s, &wanted).await {
+            Err(e) => Err(e),
+            Ok(addr) => match s.net.open_screen(addr).await {
+              Err(e) => Err(Error::Config(format!("cannot reach {wanted} for screen: {e}"))),
+              Ok(mut stream) => {
+                let res = async {
+                  stream
+                    .send_client(&stitch_net::ScreenClientMsg::ListTargets)
+                    .await
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                  match stream
+                    .recv_server()
+                    .await
+                    .map_err(|e| Error::Config(e.to_string()))?
+                  {
+                    stitch_net::ScreenServerMsg::Targets(list) => Ok(Reply::ScreenTargets(
+                      list.into_iter().map(Into::into).collect(),
+                    )),
+                    stitch_net::ScreenServerMsg::Error { message, .. } => Err(Error::Config(message)),
+                    _ => Err(Error::Config("unexpected reply from remote screen".into())),
+                  }
+                }
+                .await;
+                stream.close();
+                res
+              }
+            },
+          }
+        }
+      }
+      Request::ScreenHandoffs => {
+        let node = s.state().node.to_string();
+        let list = s
+          .desktop
+          .active_handoffs()
+          .into_iter()
+          .map(|h| api::ScreenHandoffInfo {
+            id: h.id,
+            node: node.clone(),
+            thread: h.thread,
+            target_id: h.target_id,
+            target_title: h.target_title,
+            reason: h.reason,
+          })
+          .collect();
+        Ok(Reply::ScreenHandoffs(list))
+      }
+      Request::ScreenAttach {
+        node,
+        handoff,
+        target,
+        fps,
+        max_width,
+        quality,
+      } => {
+        drop(screen_attached.take());
+        let local = node.as_deref().is_none_or(|n| n.is_empty() || n == s.state().node.as_str());
+        let fps = fps.unwrap_or(0);
+        let max_width = max_width.unwrap_or(0);
+        let quality = quality.unwrap_or(0);
+        if local {
+          let (in_tx, in_rx) = tokio::sync::mpsc::channel(32);
+          let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
+          let desktop = s.desktop.clone();
+          let node_name = s.state().node.to_string();
+          let params = crate::desktop::AttachParams {
+            handoff,
+            target,
+            fps,
+            max_width,
+            quality,
+          };
+          let tx_fwd = tx.clone();
+          let task = tokio::spawn(async move {
+            let srv = tokio::spawn(async move {
+              desktop.serve_session(node_name, params, out_tx, in_rx).await;
+            });
+            while let Some(msg) = out_rx.recv().await {
+              if let Some(reply) = screen_msg_to_reply(msg)
+                && tx_fwd.send(reply).is_err()
+              {
+                break;
+              }
+            }
+            srv.abort();
+          });
+          screen_attached = Some((in_tx, Streaming(task)));
+          return Ok(None);
+        } else {
+          let wanted = node.unwrap_or_default();
+          match screen_peer_addr(s, &wanted).await {
+            Err(e) => Err(e),
+            Ok(addr) => match s.net.open_screen(addr).await {
+              Err(e) => Err(Error::Config(format!("cannot reach {wanted} for screen: {e}"))),
+              Ok(mut stream) => {
+                if let Err(e) = stream
+                  .send_client(&stitch_net::ScreenClientMsg::Hello {
+                    version: stitch_net::SCREEN_VERSION,
+                    handoff,
+                    target,
+                    fps,
+                    max_width,
+                    quality,
+                  })
+                  .await
+                {
+                  stream.close();
+                  return Ok(Some(Reply::Error(format!("screen handshake failed: {e}"))));
+                }
+                let (mut sender, mut receiver) = stream.split();
+                let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<stitch_net::ScreenClientMsg>(32);
+                let tx_fwd = tx.clone();
+                let task = tokio::spawn(async move {
+                  let writer = tokio::spawn(async move {
+                    while let Some(msg) = in_rx.recv().await {
+                      let bye = matches!(msg, stitch_net::ScreenClientMsg::Bye);
+                      if sender.send_client(&msg).await.is_err() || bye {
+                        break;
+                      }
+                    }
+                    sender.close();
+                  });
+                  while let Ok(msg) = receiver.recv_server().await {
+                    let done = matches!(
+                      msg,
+                      stitch_net::ScreenServerMsg::Ended { .. }
+                        | stitch_net::ScreenServerMsg::Error { fatal: true, .. }
+                    );
+                    if let Some(reply) = screen_msg_to_reply(msg)
+                      && tx_fwd.send(reply).is_err()
+                    {
+                      break;
+                    }
+                    if done {
+                      break;
+                    }
+                  }
+                  writer.abort();
+                });
+                screen_attached = Some((in_tx, Streaming(task)));
+                return Ok(None);
+              }
+            },
+          }
+        }
+      }
+      Request::ScreenInput(ev) => {
+        if let Some((in_tx, _)) = &screen_attached {
+          let _ = in_tx.try_send(stitch_net::ScreenClientMsg::Input(ev.into()));
+        }
+        return Ok(None);
+      }
+      Request::ScreenHandBack { done, note } => {
+        if let Some((in_tx, _)) = &screen_attached {
+          let _ = in_tx
+            .send(stitch_net::ScreenClientMsg::HandBack { done, note })
+            .await;
+        }
+        return Ok(None);
+      }
+      Request::ScreenSelect { target } => {
+        if let Some((in_tx, _)) = &screen_attached {
+          let _ = in_tx
+            .send(stitch_net::ScreenClientMsg::SelectTarget { target })
+            .await;
+        }
+        return Ok(None);
+      }
+      Request::ScreenTune {
+        fps,
+        max_width,
+        quality,
+      } => {
+        if let Some((in_tx, _)) = &screen_attached {
+          let _ = in_tx
+            .send(stitch_net::ScreenClientMsg::Tune {
+              fps,
+              max_width,
+              quality,
+            })
+            .await;
+        }
+        return Ok(None);
+      }
+      Request::ScreenDetach => {
+        if let Some((in_tx, _)) = &screen_attached {
+          let _ = in_tx.send(stitch_net::ScreenClientMsg::Bye).await;
         }
         return Ok(None);
       }

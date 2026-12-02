@@ -1,0 +1,729 @@
+//! Linux desktop capture and input backend.
+//!
+//! - **Discovery:** queries Hyprland (`hyprctl monitors -j`, `hyprctl clients -j`)
+//!   when present for per-display and per-window targets; otherwise exposes
+//!   `display:default`.
+//! - **Capture:** uses `grim` on Wayland (fast JPEG capture with native `-s`
+//!   downscaling and `-o`/`-g` region selection), falling back to ImageMagick
+//!   `import` on X11.
+//! - **Input:** uses a lightweight persistent Python 3 `/dev/uinput` helper when
+//!   `/dev/uinput` is writable (injecting real kernel pointer + keyboard events
+//!   without `unsafe` Rust or external daemons), combined with
+//!   `hyprctl dispatch movecursor` on Hyprland for pixel-exact multi-monitor
+//!   positioning; falls back to `ydotool` / `wtype` / `xdotool` when available.
+
+use std::io::Cursor;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use image::ImageReader;
+use serde::Deserialize;
+use serde_json::json;
+use stitch_net::{ScreenButton, ScreenCodec, ScreenInput, ScreenKeyAction, ScreenTarget};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+
+use super::{BackendFuture, CapturedFrame, SurfaceBackend};
+
+const CMD_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Embedded Python 3 `/dev/uinput` input helper: creates one virtual mouse and
+/// keyboard via Linux `uinput` ioctls and reads JSON commands from stdin.
+const UINPUT_HELPER: &str = r##"
+import fcntl, json, os, struct, sys, time
+
+UI_SET_EVBIT   = 0x40045564
+UI_SET_KEYBIT  = 0x40045565
+UI_SET_RELBIT  = 0x40045566
+UI_SET_ABSBIT  = 0x40045567
+UI_DEV_SETUP   = 0x405c5503
+UI_ABS_SETUP   = 0x401c5504
+UI_DEV_CREATE  = 0x5501
+UI_DEV_DESTROY = 0x5502
+
+EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
+SYN_REPORT = 0
+REL_WHEEL, REL_HWHEEL = 8, 6
+ABS_X, ABS_Y = 0, 1
+BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
+
+KEYMAP = {
+  "escape": 1, "esc": 1,
+  "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+  "-": 12, "minus": 12, "=": 13, "equal": 13, "backspace": 14, "tab": 15,
+  "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24, "p": 25,
+  "[": 26, "]": 27, "enter": 28, "return": 28, "ctrl": 29, "control": 29, "lctrl": 29,
+  "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38,
+  ";": 39, "'": 40, "`": 41, "shift": 42, "lshift": 42, "\\": 43,
+  "z": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50,
+  ",": 51, ".": 52, "/": 53, "rshift": 54, "alt": 56, "lalt": 56, " ": 57, "space": 57,
+  "capslock": 58,
+  "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64,
+  "f7": 65, "f8": 66, "f9": 67, "f10": 68, "f11": 87, "f12": 88,
+  "rctrl": 97, "ralt": 100, "home": 102, "up": 103, "arrowup": 103,
+  "pageup": 104, "left": 105, "arrowleft": 105, "right": 106, "arrowright": 106,
+  "end": 107, "down": 108, "arrowdown": 108, "pagedown": 109,
+  "insert": 110, "delete": 111, "del": 111, "meta": 125, "super": 125, "cmd": 125,
+}
+SHIFTED = {
+  "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+  "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "~": "`",
+  "<": ",", ">": ".", "?": "/",
+}
+
+fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+for ev in (EV_SYN, EV_KEY, EV_REL, EV_ABS):
+  fcntl.ioctl(fd, UI_SET_EVBIT, ev)
+for k in set(KEYMAP.values()) | {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE}:
+  fcntl.ioctl(fd, UI_SET_KEYBIT, k)
+for r in (REL_WHEEL, REL_HWHEEL):
+  fcntl.ioctl(fd, UI_SET_RELBIT, r)
+for a in (ABS_X, ABS_Y):
+  fcntl.ioctl(fd, UI_SET_ABSBIT, a)
+  # struct uinput_abs_setup { __u16 code; struct input_absinfo { value, min, max, fuzz, flat, res } }
+  abs_setup = struct.pack("=H2xiiiiii", a, 0, 0, 65535, 0, 0, 0)
+  fcntl.ioctl(fd, UI_ABS_SETUP, abs_setup)
+
+# struct uinput_setup { struct input_id (4x u16); char name[80]; __u32 ff_effects_max; }
+dev_setup = struct.pack("=HHHH80sI", 0x03, 0x1234, 0x5678, 1, b"stitch-virtual-input", 0)
+fcntl.ioctl(fd, UI_DEV_SETUP, dev_setup)
+fcntl.ioctl(fd, UI_DEV_CREATE)
+time.sleep(0.05)
+
+def emit(etype, code, val):
+  now = time.time()
+  sec = int(now)
+  usec = int((now - sec) * 1_000_000)
+  os.write(fd, struct.pack("=qqHHi", sec, usec, etype, code, val))
+
+def syn():
+  emit(EV_SYN, SYN_REPORT, 0)
+
+def move_abs(nx, ny):
+  ax = max(0, min(65535, int(nx * 65535)))
+  ay = max(0, min(65535, int(ny * 65535)))
+  emit(EV_ABS, ABS_X, ax)
+  emit(EV_ABS, ABS_Y, ay)
+  syn()
+
+def btn_code(name):
+  return {"left": BTN_LEFT, "right": BTN_RIGHT, "middle": BTN_MIDDLE}.get(name, BTN_LEFT)
+
+def key_code(name):
+  return KEYMAP.get(name.lower())
+
+def tap_key(code, mods=()):
+  m_codes = [key_code(m) for m in mods if key_code(m) is not None]
+  for m in m_codes:
+    emit(EV_KEY, m, 1)
+  if m_codes:
+    syn()
+  emit(EV_KEY, code, 1)
+  syn()
+  time.sleep(0.008)
+  emit(EV_KEY, code, 0)
+  syn()
+  for m in reversed(m_codes):
+    emit(EV_KEY, m, 0)
+  if m_codes:
+    syn()
+
+print(json.dumps({"ready": True}), flush=True)
+
+for line in sys.stdin:
+  line = line.strip()
+  if not line:
+    continue
+  try:
+    msg = json.loads(line)
+    op = msg.get("op")
+    if op == "move_abs":
+      move_abs(msg["nx"], msg["ny"])
+    elif op == "button":
+      if "nx" in msg and "ny" in msg:
+        move_abs(msg["nx"], msg["ny"])
+      emit(EV_KEY, btn_code(msg["button"]), 1 if msg["down"] else 0)
+      syn()
+    elif op == "click":
+      if "nx" in msg and "ny" in msg:
+        move_abs(msg["nx"], msg["ny"])
+      c = btn_code(msg["button"])
+      for _ in range(max(1, int(msg.get("count", 1)))):
+        emit(EV_KEY, c, 1); syn(); time.sleep(0.015)
+        emit(EV_KEY, c, 0); syn(); time.sleep(0.02)
+    elif op == "scroll":
+      if "nx" in msg and "ny" in msg:
+        move_abs(msg["nx"], msg["ny"])
+      dy = int(round(msg.get("dy", 0)))
+      dx = int(round(msg.get("dx", 0)))
+      if dy != 0:
+        emit(EV_REL, REL_WHEEL, -dy); syn()
+      if dx != 0:
+        emit(EV_REL, REL_HWHEEL, dx); syn()
+    elif op == "key":
+      c = key_code(msg["key"])
+      if c is None:
+        raise ValueError(f"unknown key: {msg['key']}")
+      action = msg.get("action", "press")
+      mods = msg.get("modifiers", [])
+      if action == "press":
+        tap_key(c, mods)
+      elif action == "down":
+        emit(EV_KEY, c, 1); syn()
+      elif action == "up":
+        emit(EV_KEY, c, 0); syn()
+    elif op == "text":
+      for ch in msg.get("text", ""):
+        if ch == "\n":
+          tap_key(KEYMAP["enter"])
+        elif ch == "\t":
+          tap_key(KEYMAP["tab"])
+        elif ch in SHIFTED:
+          tap_key(KEYMAP[SHIFTED[ch]], ("shift",))
+        elif "A" <= ch <= "Z":
+          tap_key(KEYMAP[ch.lower()], ("shift",))
+        elif ch in KEYMAP:
+          tap_key(KEYMAP[ch])
+        else:
+          raise ValueError(f"non-ascii char {ch!r}")
+        time.sleep(0.005)
+    print(json.dumps({"ok": True}), flush=True)
+  except Exception as e:
+    print(json.dumps({"error": str(e)}), flush=True)
+
+try:
+  fcntl.ioctl(fd, UI_DEV_DESTROY)
+except Exception:
+  pass
+os.close(fd)
+"##;
+
+#[derive(Debug, Deserialize)]
+struct HyprMonitor {
+  name: String,
+  description: Option<String>,
+  x: i32,
+  y: i32,
+  width: u32,
+  height: u32,
+  #[serde(default = "one_f64")]
+  scale: f64,
+}
+
+fn one_f64() -> f64 {
+  1.0
+}
+
+#[derive(Debug, Deserialize)]
+struct HyprClient {
+  address: String,
+  title: String,
+  class: String,
+  mapped: bool,
+  hidden: bool,
+  at: [i32; 2],
+  size: [i32; 2],
+  workspace: HyprWorkspace,
+}
+
+#[derive(Debug, Deserialize)]
+struct HyprWorkspace {
+  name: String,
+}
+
+struct Geometry {
+  x: i32,
+  y: i32,
+  w: u32,
+  h: u32,
+  output: Option<String>,
+  window_addr: Option<String>,
+}
+
+struct UinputProc {
+  _child: Child,
+  stdin: ChildStdin,
+  stdout: BufReader<ChildStdout>,
+}
+
+pub(crate) struct LinuxBackend {
+  uinput: Arc<Mutex<Option<UinputProc>>>,
+}
+
+impl LinuxBackend {
+  pub fn new() -> Self {
+    Self {
+      uinput: Arc::new(Mutex::new(None)),
+    }
+  }
+
+  async fn run_cmd(prog: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = tokio::time::timeout(
+      CMD_TIMEOUT,
+      Command::new(prog).args(args).stdin(Stdio::null()).output(),
+    )
+    .await
+    .map_err(|_| format!("{prog} timed out"))?
+    .map_err(|e| format!("{prog}: {e}"))?;
+    if !out.status.success() {
+      let err = String::from_utf8_lossy(&out.stderr);
+      return Err(format!("{prog} failed: {}", err.trim()));
+    }
+    Ok(out.stdout)
+  }
+
+  async fn hypr_monitors() -> Option<Vec<HyprMonitor>> {
+    let out = Self::run_cmd("hyprctl", &["monitors", "-j"]).await.ok()?;
+    serde_json::from_slice(&out).ok()
+  }
+
+  async fn hypr_clients() -> Option<Vec<HyprClient>> {
+    let out = Self::run_cmd("hyprctl", &["clients", "-j"]).await.ok()?;
+    serde_json::from_slice(&out).ok()
+  }
+
+  async fn desktop_bounds() -> (i32, i32, u32, u32) {
+    if let Some(monitors) = Self::hypr_monitors().await
+      && !monitors.is_empty()
+    {
+      let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0);
+      let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0);
+      let max_x = monitors
+        .iter()
+        .map(|m| m.x + ((m.width as f64 / m.scale).round() as i32))
+        .max()
+        .unwrap_or(1920);
+      let max_y = monitors
+        .iter()
+        .map(|m| m.y + ((m.height as f64 / m.scale).round() as i32))
+        .max()
+        .unwrap_or(1080);
+      return (
+        min_x,
+        min_y,
+        (max_x - min_x).max(1) as u32,
+        (max_y - min_y).max(1) as u32,
+      );
+    }
+    (0, 0, 1920, 1080)
+  }
+
+  async fn resolve_geometry(&self, target_id: &str) -> Result<Geometry, String> {
+    if let Some(name) = target_id.strip_prefix("display:") {
+      if name == "default" {
+        let (x, y, w, h) = Self::desktop_bounds().await;
+        return Ok(Geometry {
+          x,
+          y,
+          w,
+          h,
+          output: None,
+          window_addr: None,
+        });
+      }
+      if let Some(monitors) = Self::hypr_monitors().await
+        && let Some(m) = monitors.into_iter().find(|m| m.name == name)
+      {
+        let w = (m.width as f64 / m.scale).round().max(1.0) as u32;
+        let h = (m.height as f64 / m.scale).round().max(1.0) as u32;
+        return Ok(Geometry {
+          x: m.x,
+          y: m.y,
+          w,
+          h,
+          output: Some(m.name),
+          window_addr: None,
+        });
+      }
+      return Err(format!("unknown display {target_id}"));
+    }
+    if let Some(addr) = target_id.strip_prefix("window:") {
+      let clients = Self::hypr_clients()
+        .await
+        .ok_or_else(|| "window targets require hyprctl".to_string())?;
+      let c = clients
+        .into_iter()
+        .find(|c| c.address == addr)
+        .ok_or_else(|| format!("window {addr} is no longer open"))?;
+      if c.size[0] <= 0 || c.size[1] <= 0 {
+        return Err(format!("window {addr} has zero size"));
+      }
+      return Ok(Geometry {
+        x: c.at[0],
+        y: c.at[1],
+        w: c.size[0] as u32,
+        h: c.size[1] as u32,
+        output: None,
+        window_addr: Some(c.address),
+      });
+    }
+    Err(format!("unknown Linux desktop target {target_id}"))
+  }
+
+  async fn uinput_cmd(&self, payload: serde_json::Value) -> Result<(), String> {
+    let mut guard = self.uinput.lock().await;
+    if guard.is_none() {
+      *guard = Some(Self::spawn_uinput().await?);
+    }
+    let res = Self::send_uinput_once(guard.as_mut().expect("uinput spawned"), &payload).await;
+    if res.is_err() {
+      *guard = None;
+      *guard = Some(Self::spawn_uinput().await?);
+      return Self::send_uinput_once(guard.as_mut().expect("uinput respawned"), &payload).await;
+    }
+    res
+  }
+
+  async fn spawn_uinput() -> Result<UinputProc, String> {
+    let mut child = Command::new("python3")
+      .args(["-u", "-c", UINPUT_HELPER])
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .kill_on_drop(true)
+      .spawn()
+      .map_err(|e| format!("failed to start uinput helper: {e}"))?;
+    let stdin = child.stdin.take().ok_or("uinput stdin missing")?;
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("uinput stdout missing")?);
+    let mut ready = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(3), stdout.read_line(&mut ready))
+      .await
+      .map_err(|_| "uinput helper timed out starting".to_string())?
+      .map_err(|e| format!("uinput helper read: {e}"))?;
+    if n == 0 || !ready.contains("\"ready\"") {
+      return Err(
+        "uinput helper could not open /dev/uinput (check input group permissions)".into(),
+      );
+    }
+    Ok(UinputProc {
+      _child: child,
+      stdin,
+      stdout,
+    })
+  }
+
+  async fn send_uinput_once(
+    proc: &mut UinputProc,
+    payload: &serde_json::Value,
+  ) -> Result<(), String> {
+    let mut line = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    line.push('\n');
+    tokio::time::timeout(Duration::from_secs(5), async {
+      proc
+        .stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("uinput write: {e}"))?;
+      proc
+        .stdin
+        .flush()
+        .await
+        .map_err(|e| format!("uinput flush: {e}"))?;
+      let mut resp = String::new();
+      let n = proc
+        .stdout
+        .read_line(&mut resp)
+        .await
+        .map_err(|e| format!("uinput read: {e}"))?;
+      if n == 0 {
+        return Err("uinput helper exited".into());
+      }
+      let v: serde_json::Value =
+        serde_json::from_str(resp.trim()).map_err(|e| format!("uinput response: {e}"))?;
+      if let Some(err) = v.get("error").and_then(serde_json::Value::as_str) {
+        return Err(err.to_owned());
+      }
+      Ok(())
+    })
+    .await
+    .map_err(|_| "uinput helper timed out".to_string())?
+  }
+
+  async fn paste_text_wayland(&self, text: &str) -> Result<(), String> {
+    let mut child = Command::new("wl-copy")
+      .stdin(Stdio::piped())
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .spawn()
+      .map_err(|e| format!("wl-copy: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+      stdin
+        .write_all(text.as_bytes())
+        .await
+        .map_err(|e| format!("wl-copy write: {e}"))?;
+    }
+    let status = child
+      .wait()
+      .await
+      .map_err(|e| format!("wl-copy wait: {e}"))?;
+    if !status.success() {
+      return Err("wl-copy failed".into());
+    }
+    self
+      .uinput_cmd(json!({
+        "op": "key",
+        "key": "v",
+        "action": "press",
+        "modifiers": ["ctrl"],
+      }))
+      .await
+  }
+}
+
+fn button_name(b: ScreenButton) -> &'static str {
+  match b {
+    ScreenButton::Left => "left",
+    ScreenButton::Right => "right",
+    ScreenButton::Middle => "middle",
+  }
+}
+
+fn key_action_name(a: ScreenKeyAction) -> &'static str {
+  match a {
+    ScreenKeyAction::Down => "down",
+    ScreenKeyAction::Up => "up",
+    ScreenKeyAction::Press => "press",
+  }
+}
+
+fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+  ImageReader::new(Cursor::new(data))
+    .with_guessed_format()
+    .ok()?
+    .into_dimensions()
+    .ok()
+}
+
+impl SurfaceBackend for LinuxBackend {
+  fn list_targets(&self) -> BackendFuture<'_, Result<Vec<ScreenTarget>, String>> {
+    Box::pin(async move {
+      let mut out = Vec::new();
+      if let Some(monitors) = Self::hypr_monitors().await {
+        for m in monitors {
+          let w = (m.width as f64 / m.scale).round().max(1.0) as u32;
+          let h = (m.height as f64 / m.scale).round().max(1.0) as u32;
+          let desc = m
+            .description
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|d| format!("{} ({d})", m.name))
+            .unwrap_or_else(|| m.name.clone());
+          out.push(ScreenTarget {
+            id: format!("display:{}", m.name),
+            title: desc,
+            kind: "display".into(),
+            width: w,
+            height: h,
+            interactive: true,
+          });
+        }
+      }
+      if let Some(clients) = Self::hypr_clients().await {
+        for c in clients {
+          if !c.mapped || c.hidden || c.size[0] <= 0 || c.size[1] <= 0 {
+            continue;
+          }
+          let title = if c.title.is_empty() {
+            c.class.clone()
+          } else if c.class.is_empty() {
+            c.title.clone()
+          } else {
+            format!("{} — {} [ws {}]", c.title, c.class, c.workspace.name)
+          };
+          out.push(ScreenTarget {
+            id: format!("window:{}", c.address),
+            title,
+            kind: "window".into(),
+            width: c.size[0] as u32,
+            height: c.size[1] as u32,
+            interactive: true,
+          });
+        }
+      }
+      if out.is_empty() {
+        out.push(ScreenTarget {
+          id: "display:default".into(),
+          title: "Default display".into(),
+          kind: "display".into(),
+          width: 1920,
+          height: 1080,
+          interactive: true,
+        });
+      }
+      Ok(out)
+    })
+  }
+
+  fn capture(
+    &self,
+    target_id: &str,
+    max_width: u32,
+    quality: u8,
+  ) -> BackendFuture<'_, Result<CapturedFrame, String>> {
+    let target_id = target_id.to_owned();
+    Box::pin(async move {
+      let geom = self.resolve_geometry(&target_id).await?;
+      let q = quality.clamp(10, 95).to_string();
+      let mut args: Vec<String> = vec!["-t".into(), "jpeg".into(), "-q".into(), q];
+      if max_width > 0 && geom.w > max_width {
+        let scale = (max_width as f64 / geom.w as f64).clamp(0.1, 1.0);
+        args.push("-s".into());
+        args.push(format!("{scale:.3}"));
+      }
+      if let Some(out_name) = &geom.output {
+        args.push("-o".into());
+        args.push(out_name.clone());
+      } else if geom.window_addr.is_some() {
+        args.push("-g".into());
+        args.push(format!("{},{} {}x{}", geom.x, geom.y, geom.w, geom.h));
+      }
+      args.push("-".into());
+      let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+      let data = match Self::run_cmd("grim", &arg_refs).await {
+        Ok(bytes) => bytes,
+        Err(grim_err) => {
+          // X11 fallback via ImageMagick `import`.
+          let x_args = ["-window", "root", "jpeg:-"];
+          Self::run_cmd("import", &x_args)
+            .await
+            .map_err(|_| format!("screen capture failed ({grim_err}); install `grim` (Wayland) or ImageMagick `import` (X11)"))?
+        }
+      };
+      let (ew, eh) = jpeg_dimensions(&data).unwrap_or((geom.w, geom.h));
+      let (lw, lh) = if target_id == "display:default" && geom.w == 1920 && geom.h == 1080 {
+        (ew, eh)
+      } else {
+        (geom.w, geom.h)
+      };
+      Ok(CapturedFrame {
+        width: lw,
+        height: lh,
+        encoded_width: ew,
+        encoded_height: eh,
+        codec: ScreenCodec::Jpeg,
+        data,
+      })
+    })
+  }
+
+  fn send_input(
+    &self,
+    target_id: &str,
+    input: &ScreenInput,
+  ) -> BackendFuture<'_, Result<(), String>> {
+    let target_id = target_id.to_owned();
+    let input = input.clone();
+    Box::pin(async move {
+      let geom = self.resolve_geometry(&target_id).await?;
+      let has_hypr = Self::hypr_monitors().await.is_some();
+      let (min_x, min_y, total_w, total_h) = Self::desktop_bounds().await;
+
+      // Focus Hyprland window before clicking or typing into it.
+      if let Some(addr) = &geom.window_addr
+        && !matches!(input, ScreenInput::Move { .. })
+      {
+        let target = format!("address:{addr}");
+        let _ = Self::run_cmd("hyprctl", &["dispatch", "focuswindow", &target]).await;
+      }
+
+      let to_global = |lx: f64, ly: f64| -> (i32, i32, f64, f64) {
+        let gx = geom.x + lx.round() as i32;
+        let gy = geom.y + ly.round() as i32;
+        let nx = ((gx - min_x) as f64 / total_w as f64).clamp(0.0, 1.0);
+        let ny = ((gy - min_y) as f64 / total_h as f64).clamp(0.0, 1.0);
+        (gx, gy, nx, ny)
+      };
+
+      let move_cursor = |gx: i32, gy: i32| async move {
+        if has_hypr {
+          let xs = gx.to_string();
+          let ys = gy.to_string();
+          let _ = Self::run_cmd("hyprctl", &["dispatch", "movecursor", &xs, &ys]).await;
+        }
+      };
+
+      match input {
+        ScreenInput::Move { x, y } => {
+          let (gx, gy, nx, ny) = to_global(x, y);
+          if has_hypr {
+            move_cursor(gx, gy).await;
+          } else {
+            self
+              .uinput_cmd(json!({"op": "move_abs", "nx": nx, "ny": ny}))
+              .await?;
+          }
+        }
+        ScreenInput::Button { x, y, button, down } => {
+          let (gx, gy, nx, ny) = to_global(x, y);
+          if has_hypr {
+            move_cursor(gx, gy).await;
+            self
+              .uinput_cmd(json!({"op": "button", "button": button_name(button), "down": down}))
+              .await?;
+          } else {
+            self
+              .uinput_cmd(json!({"op": "button", "nx": nx, "ny": ny, "button": button_name(button), "down": down}))
+              .await?;
+          }
+        }
+        ScreenInput::Click {
+          x,
+          y,
+          button,
+          count,
+        } => {
+          let (gx, gy, nx, ny) = to_global(x, y);
+          if has_hypr {
+            move_cursor(gx, gy).await;
+            self
+              .uinput_cmd(
+                json!({"op": "click", "button": button_name(button), "count": count.max(1)}),
+              )
+              .await?;
+          } else {
+            self
+              .uinput_cmd(json!({"op": "click", "nx": nx, "ny": ny, "button": button_name(button), "count": count.max(1)}))
+              .await?;
+          }
+        }
+        ScreenInput::Scroll { x, y, dx, dy } => {
+          let (gx, gy, nx, ny) = to_global(x, y);
+          if has_hypr {
+            move_cursor(gx, gy).await;
+            self
+              .uinput_cmd(json!({"op": "scroll", "dx": dx, "dy": dy}))
+              .await?;
+          } else {
+            self
+              .uinput_cmd(json!({"op": "scroll", "nx": nx, "ny": ny, "dx": dx, "dy": dy}))
+              .await?;
+          }
+        }
+        ScreenInput::Key {
+          key,
+          action,
+          modifiers,
+        } => {
+          self
+            .uinput_cmd(json!({
+              "op": "key",
+              "key": key,
+              "action": key_action_name(action),
+              "modifiers": modifiers,
+            }))
+            .await?;
+        }
+        ScreenInput::Text { text } => {
+          if text.is_ascii() {
+            self.uinput_cmd(json!({"op": "text", "text": text})).await?;
+          } else {
+            self.paste_text_wayland(&text).await?;
+          }
+        }
+      }
+      Ok(())
+    })
+  }
+}

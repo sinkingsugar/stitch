@@ -1013,6 +1013,50 @@ pub enum Request {
     peer: String,
     repo: String,
   },
+  /// Lists capturable desktop targets on this node (or another trusted node).
+  ScreenTargets {
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    node: Option<String>,
+  },
+  /// Lists active desktop handoffs on this node.
+  ScreenHandoffs,
+  /// Attaches this connection to a live desktop screen stream (local or on
+  /// another trusted node via `stitch/screen/1`): streams `ScreenWelcome`,
+  /// `ScreenFrame`, `ScreenNotice` until `ScreenEnded` (or `Error`).
+  ScreenAttach {
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    node: Option<String>,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    handoff: Option<String>,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    target: Option<String>,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    fps: Option<u8>,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    max_width: Option<u32>,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    quality: Option<u8>,
+  },
+  /// Sends pointer or keyboard input to the attached screen stream.
+  ScreenInput(ScreenInputApi),
+  /// Completes or cancels the handoff on the attached screen stream.
+  ScreenHandBack {
+    done: bool,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    note: Option<String>,
+  },
+  /// Switches the target of the attached screen stream.
+  ScreenSelect {
+    target: String,
+  },
+  /// Adjusts frame rate, max width or quality of the attached screen stream.
+  ScreenTune {
+    fps: u8,
+    max_width: u32,
+    quality: u8,
+  },
+  /// Detaches from the attached screen stream without completing any handoff.
+  ScreenDetach,
 }
 
 /// An event's question (docs/events.md §3): answered by a thread's
@@ -1465,6 +1509,31 @@ pub enum Reply {
   },
   /// What became of an event (`Event`, `EventStatus`).
   Event(EventState),
+  /// Desktop targets on the requested node.
+  ScreenTargets(Vec<ScreenTargetInfo>),
+  /// Active desktop handoffs on this node.
+  ScreenHandoffs(Vec<ScreenHandoffInfo>),
+  /// First message of an attached screen stream.
+  ScreenWelcome {
+    node: String,
+    target: ScreenTargetInfo,
+    handoff: Option<String>,
+    reason: Option<String>,
+  },
+  /// One encoded screen frame on an attached screen stream.
+  ScreenFrame {
+    seq: u64,
+    width: u32,
+    height: u32,
+    encoded_width: u32,
+    encoded_height: u32,
+    mime: String,
+    data_b64: String,
+  },
+  /// Non-fatal notice on an attached screen stream.
+  ScreenNotice(String),
+  /// The attached screen stream ended.
+  ScreenEnded(String),
 }
 
 /// A secret as `Reply::Secrets` lists it: never its value.
@@ -1643,6 +1712,153 @@ pub struct Job {
   pub state: String,
   /// When it started (RFC 3339).
   pub since: String,
+}
+
+/// A capturable display, window or external surface on a node.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenTargetInfo {
+  pub id: String,
+  pub title: String,
+  pub kind: String,
+  pub width: u32,
+  pub height: u32,
+  pub interactive: bool,
+}
+
+impl From<stitch_net::ScreenTarget> for ScreenTargetInfo {
+  fn from(t: stitch_net::ScreenTarget) -> Self {
+    Self {
+      id: t.id,
+      title: t.title,
+      kind: t.kind,
+      width: t.width,
+      height: t.height,
+      interactive: t.interactive,
+    }
+  }
+}
+
+/// An active `desktop_handoff` awaiting the user.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenHandoffInfo {
+  pub id: String,
+  pub node: String,
+  pub thread: String,
+  pub target_id: String,
+  pub target_title: String,
+  pub reason: String,
+}
+
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenButtonApi {
+  Left,
+  Right,
+  Middle,
+}
+
+impl From<ScreenButtonApi> for stitch_net::ScreenButton {
+  fn from(b: ScreenButtonApi) -> Self {
+    match b {
+      ScreenButtonApi::Left => Self::Left,
+      ScreenButtonApi::Right => Self::Right,
+      ScreenButtonApi::Middle => Self::Middle,
+    }
+  }
+}
+
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenKeyActionApi {
+  Down,
+  Up,
+  Press,
+}
+
+impl From<ScreenKeyActionApi> for stitch_net::ScreenKeyAction {
+  fn from(a: ScreenKeyActionApi) -> Self {
+    match a {
+      ScreenKeyActionApi::Down => Self::Down,
+      ScreenKeyActionApi::Up => Self::Up,
+      ScreenKeyActionApi::Press => Self::Press,
+    }
+  }
+}
+
+/// Pointer or keyboard input event for an attached screen stream.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ScreenInputApi {
+  Move {
+    x: f64,
+    y: f64,
+  },
+  Button {
+    x: f64,
+    y: f64,
+    button: ScreenButtonApi,
+    down: bool,
+  },
+  Click {
+    x: f64,
+    y: f64,
+    button: ScreenButtonApi,
+    count: u8,
+  },
+  Scroll {
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+  },
+  Key {
+    key: String,
+    action: ScreenKeyActionApi,
+    modifiers: Vec<String>,
+  },
+  Text {
+    text: String,
+  },
+}
+
+impl From<ScreenInputApi> for stitch_net::ScreenInput {
+  fn from(i: ScreenInputApi) -> Self {
+    match i {
+      ScreenInputApi::Move { x, y } => Self::Move { x, y },
+      ScreenInputApi::Button { x, y, button, down } => Self::Button {
+        x,
+        y,
+        button: button.into(),
+        down,
+      },
+      ScreenInputApi::Click {
+        x,
+        y,
+        button,
+        count,
+      } => Self::Click {
+        x,
+        y,
+        button: button.into(),
+        count,
+      },
+      ScreenInputApi::Scroll { x, y, dx, dy } => Self::Scroll { x, y, dx, dy },
+      ScreenInputApi::Key {
+        key,
+        action,
+        modifiers,
+      } => Self::Key {
+        key,
+        action: action.into(),
+        modifiers,
+      },
+      ScreenInputApi::Text { text } => Self::Text { text },
+    }
+  }
 }
 
 /// An item of a tool or skill set, as `/tools` and `stitch thread tools`
@@ -2019,6 +2235,35 @@ mod wire_tests {
       Interrupt,
       ShellAttach { id: s("t/s") },
       ShellInput(vec![1, 2, 3]),
+      ScreenTargets { node: Some(s("n")) },
+      ScreenHandoffs,
+      ScreenAttach {
+        node: Some(s("n")),
+        handoff: Some(s("dh-1")),
+        target: Some(s("display:0")),
+        fps: Some(8),
+        max_width: Some(1280),
+        quality: Some(72),
+      },
+      ScreenInput(ScreenInputApi::Click {
+        x: 10.0,
+        y: 20.0,
+        button: ScreenButtonApi::Left,
+        count: 1,
+      }),
+      ScreenHandBack {
+        done: true,
+        note: Some(s("ok")),
+      },
+      ScreenSelect {
+        target: s("display:0"),
+      },
+      ScreenTune {
+        fps: 10,
+        max_width: 1440,
+        quality: 75,
+      },
+      ScreenDetach,
       Jobs,
       StopJob { id: s("job:1") },
       Approval {
@@ -2252,6 +2497,46 @@ mod wire_tests {
       }]),
       ShellOutput(vec![27, 91]),
       ShellEnded,
+      ScreenTargets(vec![ScreenTargetInfo {
+        id: s("display:0"),
+        title: s("Main"),
+        kind: s("display"),
+        width: 1920,
+        height: 1080,
+        interactive: true,
+      }]),
+      ScreenHandoffs(vec![ScreenHandoffInfo {
+        id: s("dh-1"),
+        node: s("n"),
+        thread: s("t"),
+        target_id: s("display:0"),
+        target_title: s("Main"),
+        reason: s("log in"),
+      }]),
+      ScreenWelcome {
+        node: s("n"),
+        target: ScreenTargetInfo {
+          id: s("display:0"),
+          title: s("Main"),
+          kind: s("display"),
+          width: 1920,
+          height: 1080,
+          interactive: true,
+        },
+        handoff: Some(s("dh-1")),
+        reason: Some(s("log in")),
+      },
+      ScreenFrame {
+        seq: 1,
+        width: 1920,
+        height: 1080,
+        encoded_width: 960,
+        encoded_height: 540,
+        mime: s("image/jpeg"),
+        data_b64: s("AA=="),
+      },
+      ScreenNotice(s("switched")),
+      ScreenEnded(s("done")),
       ChatDone {
         thread: s("t"),
         segment: s("s"),
