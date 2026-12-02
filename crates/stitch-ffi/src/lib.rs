@@ -495,6 +495,21 @@ pub struct Question {
   /// A file with it (the whole diff, when `detail` cuts it): open it with
   /// `attachment(hash, name)`.
   pub detail_file: Option<QuestionFile>,
+  /// Typed question kind (`"desktop_handoff"` for a live desktop handoff;
+  /// `None` for ordinary approvals/questions). Clients must branch on this
+  /// field rather than inferring handoffs from `text`.
+  #[uniffi(default = None)]
+  pub kind: Option<String>,
+  /// Node serving the desktop handoff when `kind == Some("desktop_handoff")`.
+  #[uniffi(default = None)]
+  pub handoff_node: Option<String>,
+  /// Unique handoff ID (`dh-...`) when `kind == Some("desktop_handoff")`.
+  #[uniffi(default = None)]
+  pub handoff_id: Option<String>,
+  /// Target surface ID (`display:...`, `window:...`, `ext:...`) when
+  /// `kind == Some("desktop_handoff")`.
+  #[uniffi(default = None)]
+  pub handoff_target: Option<String>,
 }
 
 /// A file a question carries.
@@ -3918,6 +3933,26 @@ impl Stitch {
               .unwrap_or("diff.txt")
               .to_owned(),
           }),
+        kind: r
+          .fields
+          .get("kind")
+          .and_then(|k| k.as_str())
+          .map(str::to_owned),
+        handoff_node: r
+          .fields
+          .get("handoff_node")
+          .and_then(|v| v.as_str())
+          .map(str::to_owned),
+        handoff_id: r
+          .fields
+          .get("handoff_id")
+          .and_then(|v| v.as_str())
+          .map(str::to_owned),
+        handoff_target: r
+          .fields
+          .get("handoff_target")
+          .and_then(|v| v.as_str())
+          .map(str::to_owned),
         id: id.to_string(),
       });
     }
