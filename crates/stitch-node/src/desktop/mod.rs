@@ -229,6 +229,9 @@ pub struct HandoffResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandoffPhase {
+  /// Reserved on the domain while draining in-flight backend operations.
+  /// Never listed by `active_handoffs()` and never attachable by viewers.
+  Draining,
   Active,
   Ended(HandoffResult),
 }
@@ -475,10 +478,19 @@ impl DesktopEngine {
     max_width: Option<u32>,
   ) -> Result<(ScreenTarget, CapturedFrame), String> {
     let target = self.resolve_target(target_id).await?;
-    let _guard = self.enter_agent_op(&target.id)?;
+    let guard = self.enter_agent_op(&target.id)?;
     let mw = max_width.unwrap_or_else(|| self.default_max_width());
     let q = self.default_quality();
-    let frame = self.backend.capture(&target.id, mw, q).await?;
+    let backend = self.backend.clone();
+    let tid = target.id.clone();
+    // Own `guard` inside the spawned backend task so cancelling the caller's
+    // future never releases `in_flight` before the backend work finishes.
+    let frame = tokio::spawn(async move {
+      let _guard = guard;
+      backend.capture(&tid, mw, q).await
+    })
+    .await
+    .map_err(|e| format!("desktop capture task failed: {e}"))??;
     Ok((target, frame))
   }
 
@@ -488,19 +500,30 @@ impl DesktopEngine {
     input: &ScreenInput,
   ) -> Result<ScreenTarget, String> {
     let target = self.resolve_target(target_id).await?;
-    let _guard = self.enter_agent_op(&target.id)?;
+    let guard = self.enter_agent_op(&target.id)?;
     if !target.interactive {
       return Err(format!("target `{}` is view-only", target.id));
     }
-    self.backend.send_input(&target.id, input).await?;
+    let backend = self.backend.clone();
+    let tid = target.id.clone();
+    let input = input.clone();
+    // Own `guard` inside the spawned backend task so cancelling `desktop_act`
+    // cannot allow a handoff to become Active while the backend is still typing.
+    tokio::spawn(async move {
+      let _guard = guard;
+      backend.send_input(&tid, &input).await
+    })
+    .await
+    .map_err(|e| format!("desktop input task failed: {e}"))??;
     Ok(target)
   }
 
   /// Starts a handoff with single-owner semantics on `target`'s privacy domain:
   /// - Rejects overlapping handoffs on the same domain.
-  /// - Immediately blocks new agent capture/input on the domain.
-  /// - Drains any already in-flight agent operations on that domain before
-  ///   returning `StartedHandoff` (so privacy holds before the user is invited).
+  /// - Immediately reserves the domain in a non-attachable `Draining` state,
+  ///   blocking new agent capture/input on the domain.
+  /// - Drains all in-flight backend operations (even if their calling futures
+  ///   were cancelled) before publishing `HandoffPhase::Active` and returning.
   pub async fn start_handoff(
     self: &Arc<Self>,
     thread: &str,
@@ -511,7 +534,7 @@ impl DesktopEngine {
     let domain = PrivacyDomain::of(&target.id);
     let n = self.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("dh-{n}");
-    let (phase_tx, phase_rx) = watch::channel(HandoffPhase::Active);
+    let (phase_tx, phase_rx) = watch::channel(HandoffPhase::Draining);
 
     let drained = {
       let mut st = self.state.lock().expect("desktop state lock");
@@ -542,15 +565,15 @@ impl DesktopEngine {
     // Build the RAII guard BEFORE awaiting drain so cancelling `start_handoff`
     // while waiting for in-flight ops still releases the hold cleanly.
     let started = StartedHandoff {
-      id,
+      id: id.clone(),
       target,
       phase: phase_rx,
       engine: self.clone(),
       finished: false,
     };
 
-    // Drain any in-flight agent operations on this domain before announcing
-    // that the user has exclusive private control.
+    // Drain any in-flight backend operations on this domain before publishing
+    // `Active` and announcing that the user has exclusive private control.
     loop {
       let notified = drained.notified();
       let remaining = {
@@ -561,6 +584,14 @@ impl DesktopEngine {
         break;
       }
       notified.await;
+    }
+
+    // Publish `Active` only once the backend drain has completed.
+    {
+      let st = self.state.lock().expect("desktop state lock");
+      if let Some(h) = st.handoffs.get(&id) {
+        let _ = h.phase_tx.send(HandoffPhase::Active);
+      }
     }
 
     Ok(started)
@@ -863,6 +894,9 @@ impl DesktopEngine {
         ended = wait_handoff_ended(&mut handoff_phase) => {
           break ended;
         }
+        _ = sink.control.closed() => {
+          break "client disconnected".to_string();
+        }
         msg = in_rx.recv() => {
           let Some(msg) = msg else {
             break "client disconnected".to_string();
@@ -1066,6 +1100,9 @@ mod tests {
     /// Optional gate to pause a capture in flight (for drain testing).
     capture_started: Option<Arc<Notify>>,
     capture_release: Option<Arc<Notify>>,
+    /// Optional gate to pause input in flight after accepting a command.
+    input_started: Option<Arc<Notify>>,
+    input_release: Option<Arc<Notify>>,
   }
 
   impl FakeBackend {
@@ -1101,6 +1138,8 @@ mod tests {
         inputs: Mutex::new(Vec::new()),
         capture_started: None,
         capture_release: None,
+        input_started: None,
+        input_release: None,
       })
     }
 
@@ -1108,6 +1147,13 @@ mod tests {
       let mut base = Arc::try_unwrap(Self::new()).ok().unwrap();
       base.capture_started = Some(started);
       base.capture_release = Some(release);
+      Arc::new(base)
+    }
+
+    fn gated_input(started: Arc<Notify>, release: Arc<Notify>) -> Arc<Self> {
+      let mut base = Arc::try_unwrap(Self::new()).ok().unwrap();
+      base.input_started = Some(started);
+      base.input_release = Some(release);
       Arc::new(base)
     }
   }
@@ -1155,7 +1201,17 @@ mod tests {
         .lock()
         .unwrap()
         .push((target_id.to_owned(), input.clone()));
-      Box::pin(async { Ok(()) })
+      let started = self.input_started.clone();
+      let release = self.input_release.clone();
+      Box::pin(async move {
+        if let Some(s) = started {
+          s.notify_waiters();
+        }
+        if let Some(r) = release {
+          r.notified().await;
+        }
+        Ok(())
+      })
     }
   }
 
@@ -1482,5 +1538,206 @@ for line in sys.stdin:
       1,
       "failed input must never be replayed"
     );
+  }
+
+  /// Regression test: stall a fake input backend AFTER it accepts a command,
+  /// cancel the agent call, start a handoff, and verify that BOTH
+  /// `active_handoffs()` and `serve_session()` refuse to list or attach to it
+  /// while the cancelled backend work is still in flight.
+  #[tokio::test]
+  async fn handoff_stays_unlisted_and_unattachable_until_cancelled_agent_backend_op_finishes() {
+    let in_started = Arc::new(Notify::new());
+    let in_release = Arc::new(Notify::new());
+    let backend = FakeBackend::gated_input(in_started.clone(), in_release.clone());
+    let engine = DesktopEngine::with_backend(DesktopSettings::default(), backend);
+
+    let e1 = engine.clone();
+    let act_task = tokio::spawn(async move {
+      e1.act_for_agent(
+        Some("display:0"),
+        &ScreenInput::Text {
+          text: "still-typing".into(),
+        },
+      )
+      .await
+    });
+    in_started.notified().await;
+
+    // Cancel the caller's future while the backend task is still stalled.
+    act_task.abort();
+    let _ = act_task.await;
+
+    // Begin handoff: it must reserve `dh-1` in `Draining` and wait for the
+    // backend task to finish.
+    let e2 = engine.clone();
+    let handoff_task =
+      tokio::spawn(async move { e2.start_handoff("t1", Some("window:0x1"), "log in").await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert!(
+      !handoff_task.is_finished(),
+      "start_handoff must still be draining after caller cancellation"
+    );
+    assert!(
+      engine.active_handoffs().is_empty(),
+      "draining handoff must NOT be listed by active_handoffs()"
+    );
+
+    // Attempting to attach a viewer to `dh-1` while Draining must fail.
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+    let (frame_tx, _frame_rx) = watch::channel(None);
+    let (_in_tx, in_rx) = mpsc::channel(8);
+    engine
+      .clone()
+      .serve_session(
+        "desktop".into(),
+        AttachParams {
+          handoff: Some("dh-1".into()),
+          target: None,
+          fps: 5,
+          max_width: 1280,
+          quality: 70,
+        },
+        ScreenSink {
+          control: ctrl_tx,
+          frame: frame_tx,
+        },
+        in_rx,
+      )
+      .await;
+    assert!(
+      matches!(
+        ctrl_rx.recv().await,
+        Some(ScreenServerMsg::Error { fatal: true, .. })
+      ),
+      "draining handoff must reject viewer attachment"
+    );
+
+    // Now release the stalled backend op: handoff transitions to Active.
+    in_release.notify_waiters();
+    let mut started = tokio::time::timeout(Duration::from_secs(2), handoff_task)
+      .await
+      .expect("handoff should complete once backend drains")
+      .unwrap()
+      .unwrap();
+    assert_eq!(engine.active_handoffs().len(), 1);
+    assert_eq!(engine.active_handoffs()[0].id, started.id);
+
+    // Now a viewer can attach cleanly.
+    let (ctrl_tx2, mut ctrl_rx2) = mpsc::channel(8);
+    let (frame_tx2, _frame_rx2) = watch::channel(None);
+    let (in_tx2, in_rx2) = mpsc::channel(8);
+    let e3 = engine.clone();
+    let hid = started.id.clone();
+    let viewer = tokio::spawn(async move {
+      e3.serve_session(
+        "desktop".into(),
+        AttachParams {
+          handoff: Some(hid),
+          target: None,
+          fps: 5,
+          max_width: 1280,
+          quality: 70,
+        },
+        ScreenSink {
+          control: ctrl_tx2,
+          frame: frame_tx2,
+        },
+        in_rx2,
+      )
+      .await;
+    });
+    assert!(matches!(
+      ctrl_rx2.recv().await,
+      Some(ScreenServerMsg::Welcome { .. })
+    ));
+    drop(in_tx2);
+    let _ = viewer.await;
+    started.finish(true, None, "done".into());
+  }
+
+  /// Regression test: closing the outbound control sink (socket disconnect
+  /// while `in_tx` is still alive) must exit `serve_session` gracefully and
+  /// release held pointer buttons and keys without aborting cleanup.
+  #[tokio::test]
+  async fn dropping_outbound_sink_runs_release_held_gracefully() {
+    let backend = FakeBackend::new();
+    let engine = DesktopEngine::with_backend(DesktopSettings::default(), backend.clone());
+
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(16);
+    let (frame_tx, frame_rx) = watch::channel(None);
+    let (in_tx, in_rx) = mpsc::channel(16);
+
+    let e = engine.clone();
+    let srv = tokio::spawn(async move {
+      e.serve_session(
+        "desktop".into(),
+        AttachParams {
+          handoff: None,
+          target: Some("display:0".into()),
+          fps: 10,
+          max_width: 1280,
+          quality: 70,
+        },
+        ScreenSink {
+          control: ctrl_tx,
+          frame: frame_tx,
+        },
+        in_rx,
+      )
+      .await;
+    });
+
+    assert!(matches!(
+      ctrl_rx.recv().await,
+      Some(ScreenServerMsg::Welcome { .. })
+    ));
+
+    in_tx
+      .send(ScreenClientMsg::Input(ScreenInput::Button {
+        x: 12.0,
+        y: 34.0,
+        button: ScreenButton::Right,
+        down: true,
+      }))
+      .await
+      .unwrap();
+    in_tx
+      .send(ScreenClientMsg::Input(ScreenInput::Key {
+        key: "ctrl".into(),
+        action: ScreenKeyAction::Down,
+        modifiers: vec![],
+      }))
+      .await
+      .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Simulate client socket dying: drop outbound receivers while keeping `in_tx` alive.
+    drop(ctrl_rx);
+    drop(frame_rx);
+
+    tokio::time::timeout(Duration::from_secs(2), srv)
+      .await
+      .expect("serve_session must exit promptly when outbound sink closes")
+      .unwrap();
+    drop(in_tx);
+
+    let inputs = backend.inputs.lock().unwrap();
+    assert!(inputs.iter().any(|(_, ev)| matches!(
+      ev,
+      ScreenInput::Button {
+        button: ScreenButton::Right,
+        down: false,
+        ..
+      }
+    )));
+    assert!(inputs.iter().any(|(_, ev)| matches!(
+      ev,
+      ScreenInput::Key {
+        key,
+        action: ScreenKeyAction::Up,
+        ..
+      } if key == "ctrl"
+    )));
   }
 }

@@ -363,15 +363,29 @@ impl LinuxBackend {
   }
 
   async fn uinput_cmd(&self, payload: serde_json::Value) -> Result<(), String> {
-    let mut guard = self.uinput.lock().await;
+    Self::uinput_cmd_with(&self.uinput, payload, Self::spawn_uinput).await
+  }
+
+  /// Sends a single non-idempotent input command to the persistent helper.
+  /// Never respawns and replays after an error whose outcome is unknown (so
+  /// partial text or clicks are never duplicated); drops the dead child so
+  /// the next fresh input starts cleanly.
+  async fn uinput_cmd_with<F, Fut>(
+    slot: &Mutex<Option<UinputProc>>,
+    payload: serde_json::Value,
+    spawn: F,
+  ) -> Result<(), String>
+  where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<UinputProc, String>>,
+  {
+    let mut guard = slot.lock().await;
     if guard.is_none() {
-      *guard = Some(Self::spawn_uinput().await?);
+      *guard = Some(spawn().await?);
     }
     let res = Self::send_uinput_once(guard.as_mut().expect("uinput spawned"), &payload).await;
     if res.is_err() {
       *guard = None;
-      *guard = Some(Self::spawn_uinput().await?);
-      return Self::send_uinput_once(guard.as_mut().expect("uinput respawned"), &payload).await;
     }
     res
   }
@@ -725,5 +739,58 @@ impl SurfaceBackend for LinuxBackend {
       }
       Ok(())
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn uinput_helper_never_replays_failed_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("uinput.log");
+    let script = format!(
+      r#"
+import json, sys
+print(json.dumps({{"ready": True}}), flush=True)
+for line in sys.stdin:
+  with open({:?}, "a") as f:
+    f.write(line)
+  sys.exit(1)
+"#,
+      log.to_string_lossy()
+    );
+    let slot = Mutex::new(None);
+    let err =
+      LinuxBackend::uinput_cmd_with(&slot, json!({"op": "text", "text": "secret"}), || async {
+        let mut child = Command::new("python3")
+          .args(["-u", "-c", &script])
+          .stdin(Stdio::piped())
+          .stdout(Stdio::piped())
+          .stderr(Stdio::piped())
+          .kill_on_drop(true)
+          .spawn()
+          .map_err(|e| e.to_string())?;
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        stdout.read_line(&mut ready).await.unwrap();
+        Ok(UinputProc {
+          _child: child,
+          stdin,
+          stdout,
+        })
+      })
+      .await
+      .unwrap_err();
+    assert!(!err.is_empty());
+    assert!(slot.lock().await.is_none(), "failed helper must be dropped");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+      logged.lines().count(),
+      1,
+      "uinput input command must never be replayed after an error"
+    );
   }
 }

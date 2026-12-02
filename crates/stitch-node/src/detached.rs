@@ -1097,6 +1097,26 @@ impl Drop for Prompted {
   }
 }
 
+/// Whether an already-open question record `fields` may be reused for `req`.
+///
+/// Desktop handoff questions carry a unique `handoff_id` and `kind =
+/// "desktop_handoff"`; a new handoff with the same display text must never
+/// reuse an earlier handoff's question record, and an ordinary approval must
+/// never match a desktop handoff question.
+fn question_matches_request(fields: &Value, req: &ApprovalRequest) -> bool {
+  let q_kind = fields.get("kind").and_then(Value::as_str);
+  match &req.desktop_handoff {
+    Some(dh) => {
+      q_kind == Some("desktop_handoff")
+        && fields.get("handoff_id").and_then(Value::as_str) == Some(dh.handoff.as_str())
+    }
+    None => {
+      q_kind != Some("desktop_handoff")
+        && fields.get("command").and_then(Value::as_str) == Some(req.command.as_str())
+    }
+  }
+}
+
 async fn ask_and_wait_inner(
   s: &Arc<Shared>,
   root: &RecordRoot,
@@ -1111,7 +1131,7 @@ async fn ask_and_wait_inner(
   };
   let question = match open
     .iter()
-    .find(|q| q.fields.get("command").and_then(Value::as_str) == Some(req.command.as_str()))
+    .find(|q| question_matches_request(&q.fields, &req))
   {
     Some(q) => q.id.clone(),
     None => {
@@ -1123,7 +1143,7 @@ async fn ask_and_wait_inner(
         for q in open.iter().filter(|q| {
           q.created < *since
             && q.node == node.as_str()
-            && q.fields.get("command").and_then(Value::as_str) != Some(req.command.as_str())
+            && !question_matches_request(&q.fields, &req)
         }) {
           withdraw(
             s,
@@ -1339,13 +1359,15 @@ async fn ask_and_wait_inner(
     question: question.clone(),
     pushed: peer.is_none(),
   };
-  // Answered, it withdraws nothing.
+  // Answered, it withdraws nothing. Desktop handoffs always withdraw on end
+  // or node stop because in-memory handoff IDs do not survive restarts.
   let _withdraw = Withdraw {
     s,
     root,
     question: question.clone(),
     reason: peer.as_ref().map_or(WITHDRAWN, |p| p.withdrawn),
     peer: peer.as_ref().map(|p| p.peer.clone()),
+    always: req.desktop_handoff.is_some(),
   };
   // Asked on the client's connection too, while it is there.
   let mut decided = None;
@@ -1443,18 +1465,21 @@ struct Withdraw<'a> {
   reason: &'static str,
   /// The node to tell at once, for a call run for it; every node else.
   peer: Option<String>,
+  /// Withdraw even while the node is stopping (e.g. ephemeral desktop handoffs
+  /// whose in-memory handoff ID cannot survive a restart).
+  always: bool,
 }
 
 impl Drop for Withdraw<'_> {
   fn drop(&mut self) {
     // A stopping node's loops resume at its next start and ask again;
-    // a call for another node does not resume.
+    // a call for another node (or an ephemeral desktop handoff) does not.
     let stopping = self
       .s
       .detached
       .stopping
       .load(std::sync::atomic::Ordering::SeqCst);
-    if (stopping && self.peer.is_none())
+    if (!self.always && stopping && self.peer.is_none())
       || !matches!(answer_of(self.s, self.root, &self.question), Ok(None))
     {
       return;
@@ -4222,5 +4247,51 @@ mod chat_steps_tests {
     let l = with_chat_steps(budget, 200);
     assert_eq!(l.steps, Some(200));
     assert_eq!((l.usd, l.tokens), (Some(1.5), Some(1000)));
+  }
+
+  #[test]
+  fn question_reuse_matches_typed_handoff_id_only() {
+    use crate::tools::DesktopHandoffAsk;
+    use serde_json::json;
+
+    let thread: RecordId = "2026-12-02T140000Z-desktop-test".parse().unwrap();
+    let old_handoff_fields = json!({
+      "approval": true,
+      "kind": "desktop_handoff",
+      "handoff_node": "desktop",
+      "handoff_id": "dh-1",
+      "handoff_target": "window:0x1",
+      "command": "Your turn on desktop (`window:0x1` — Launcher): log in.",
+    });
+
+    // A new handoff with identical text/target/reason must NOT reuse dh-1's question.
+    let mut new_handoff = ApprovalRequest::new(
+      thread.clone(),
+      "desktop".into(),
+      "Your turn on desktop (`window:0x1` — Launcher): log in.".into(),
+    );
+    new_handoff.desktop_handoff = Some(DesktopHandoffAsk {
+      node: "desktop".into(),
+      handoff: "dh-2".into(),
+      target: "window:0x1".into(),
+    });
+    assert!(!question_matches_request(&old_handoff_fields, &new_handoff));
+
+    // The exact same handoff ID matches.
+    let mut same_handoff = new_handoff.clone();
+    same_handoff.desktop_handoff = Some(DesktopHandoffAsk {
+      node: "desktop".into(),
+      handoff: "dh-1".into(),
+      target: "window:0x1".into(),
+    });
+    assert!(question_matches_request(&old_handoff_fields, &same_handoff));
+
+    // An ordinary approval with identical command text must NOT match a handoff question.
+    let ordinary = ApprovalRequest::new(
+      thread,
+      "shell".into(),
+      "Your turn on desktop (`window:0x1` — Launcher): log in.".into(),
+    );
+    assert!(!question_matches_request(&old_handoff_fields, &ordinary));
   }
 }

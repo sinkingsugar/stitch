@@ -5777,11 +5777,27 @@ where
     return crate::events::serve(s, r, w).await;
   }
   let (tx, mut rx) = mpsc::unbounded_channel::<Reply>();
+  let (screen_frame_tx, mut screen_frame_rx) = tokio::sync::watch::channel::<Option<Reply>>(None);
   let writer = tokio::spawn(async move {
     let mut w = w;
-    while let Some(reply) = rx.recv().await {
-      if api::write(&mut w, &reply).await.is_err() {
-        break;
+    loop {
+      tokio::select! {
+        biased;
+        reply = rx.recv() => {
+          let Some(reply) = reply else { break };
+          if api::write(&mut w, &reply).await.is_err() {
+            break;
+          }
+        }
+        res = screen_frame_rx.changed() => {
+          if res.is_err() {
+            continue;
+          }
+          let frame = screen_frame_rx.borrow_and_update().clone();
+          if let Some(reply) = frame && api::write(&mut w, &reply).await.is_err() {
+            break;
+          }
+        }
       }
     }
   });
@@ -6745,20 +6761,25 @@ where
             quality,
           };
           let tx_fwd = tx.clone();
+          let sf_fwd = screen_frame_tx.clone();
+          // Spawn `serve_session` independently of the forwarder task so
+          // disconnecting or dropping `screen_attached` closes its channels
+          // and lets `serve_session` exit gracefully and run `release_held`
+          // instead of being hard-aborted mid-input.
+          tokio::spawn(async move {
+            desktop
+              .serve_session(
+                node_name,
+                params,
+                crate::desktop::ScreenSink {
+                  control: ctrl_tx,
+                  frame: frame_tx,
+                },
+                in_rx,
+              )
+              .await;
+          });
           let task = tokio::spawn(async move {
-            let srv = tokio::spawn(async move {
-              desktop
-                .serve_session(
-                  node_name,
-                  params,
-                  crate::desktop::ScreenSink {
-                    control: ctrl_tx,
-                    frame: frame_tx,
-                  },
-                  in_rx,
-                )
-                .await;
-            });
             loop {
               tokio::select! {
                 biased;
@@ -6785,14 +6806,15 @@ where
                   let frame = frame_rx.borrow_and_update().clone();
                   if let Some(msg) = frame
                     && let Some(reply) = screen_msg_to_reply(msg)
-                    && tx_fwd.send(reply).is_err()
                   {
-                    break;
+                    if tx_fwd.is_closed() {
+                      break;
+                    }
+                    sf_fwd.send_replace(Some(reply));
                   }
                 }
               }
             }
-            srv.abort();
           });
           screen_attached = Some((in_tx, Streaming(task)));
           return Ok(None);
@@ -6818,8 +6840,9 @@ where
                   return Ok(Some(Reply::Error(format!("screen handshake failed: {e}"))));
                 }
                 let (mut sender, mut receiver) = stream.split();
-                let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<stitch_net::ScreenClientMsg>(32);
+                let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<stitch_net::ScreenClientMsg>(64);
                 let tx_fwd = tx.clone();
+                let sf_fwd = screen_frame_tx.clone();
                 let task = tokio::spawn(async move {
                   let writer = tokio::spawn(async move {
                     while let Some(msg) = in_rx.recv().await {
@@ -6836,10 +6859,16 @@ where
                       stitch_net::ScreenServerMsg::Ended { .. }
                         | stitch_net::ScreenServerMsg::Error { fatal: true, .. }
                     );
-                    if let Some(reply) = screen_msg_to_reply(msg)
-                      && tx_fwd.send(reply).is_err()
-                    {
-                      break;
+                    let is_frame = matches!(msg, stitch_net::ScreenServerMsg::Frame { .. });
+                    if let Some(reply) = screen_msg_to_reply(msg) {
+                      if is_frame {
+                        if tx_fwd.is_closed() {
+                          break;
+                        }
+                        sf_fwd.send_replace(Some(reply));
+                      } else if tx_fwd.send(reply).is_err() {
+                        break;
+                      }
                     }
                     if done {
                       break;
