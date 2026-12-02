@@ -1191,6 +1191,13 @@ async fn ask_and_wait_inner(
           draft = draft.field("place", place.key())?;
         }
       }
+      if let Some(dh) = &req.desktop_handoff {
+        draft = draft
+          .field("kind", "desktop_handoff")?
+          .field("handoff_node", dh.node.as_str())?
+          .field("handoff_id", dh.handoff.as_str())?
+          .field("handoff_target", dh.target.as_str())?;
+      }
       // A browser question shows what the agent wants to do, with the
       // tab as it is (the target outlined), on every client and the phone.
       if let Some(image) = req.browser.as_ref().and_then(|b| b.image.as_ref())

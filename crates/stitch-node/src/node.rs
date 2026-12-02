@@ -6732,8 +6732,9 @@ where
         let max_width = max_width.unwrap_or(0);
         let quality = quality.unwrap_or(0);
         if local {
-          let (in_tx, in_rx) = tokio::sync::mpsc::channel(32);
-          let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
+          let (in_tx, in_rx) = tokio::sync::mpsc::channel(64);
+          let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel(16);
+          let (frame_tx, mut frame_rx) = tokio::sync::watch::channel(None);
           let desktop = s.desktop.clone();
           let node_name = s.state().node.to_string();
           let params = crate::desktop::AttachParams {
@@ -6746,13 +6747,49 @@ where
           let tx_fwd = tx.clone();
           let task = tokio::spawn(async move {
             let srv = tokio::spawn(async move {
-              desktop.serve_session(node_name, params, out_tx, in_rx).await;
+              desktop
+                .serve_session(
+                  node_name,
+                  params,
+                  crate::desktop::ScreenSink {
+                    control: ctrl_tx,
+                    frame: frame_tx,
+                  },
+                  in_rx,
+                )
+                .await;
             });
-            while let Some(msg) = out_rx.recv().await {
-              if let Some(reply) = screen_msg_to_reply(msg)
-                && tx_fwd.send(reply).is_err()
-              {
-                break;
+            loop {
+              tokio::select! {
+                biased;
+                ctrl = ctrl_rx.recv() => {
+                  let Some(msg) = ctrl else { break };
+                  let done = matches!(
+                    msg,
+                    stitch_net::ScreenServerMsg::Ended { .. }
+                      | stitch_net::ScreenServerMsg::Error { fatal: true, .. }
+                  );
+                  if let Some(reply) = screen_msg_to_reply(msg)
+                    && tx_fwd.send(reply).is_err()
+                  {
+                    break;
+                  }
+                  if done {
+                    break;
+                  }
+                }
+                res = frame_rx.changed() => {
+                  if res.is_err() {
+                    continue;
+                  }
+                  let frame = frame_rx.borrow_and_update().clone();
+                  if let Some(msg) = frame
+                    && let Some(reply) = screen_msg_to_reply(msg)
+                    && tx_fwd.send(reply).is_err()
+                  {
+                    break;
+                  }
+                }
               }
             }
             srv.abort();
@@ -6819,7 +6856,15 @@ where
       }
       Request::ScreenInput(ev) => {
         if let Some((in_tx, _)) = &screen_attached {
-          let _ = in_tx.try_send(stitch_net::ScreenClientMsg::Input(ev.into()));
+          // Coalesce/drop only replaceable pointer motion under backpressure;
+          // discrete button, click, scroll, key and text events are never dropped.
+          let replaceable = matches!(ev, api::ScreenInputApi::Move { .. });
+          let msg = stitch_net::ScreenClientMsg::Input(ev.into());
+          if replaceable {
+            let _ = in_tx.try_send(msg);
+          } else {
+            let _ = in_tx.send(msg).await;
+          }
         }
         return Ok(None);
       }

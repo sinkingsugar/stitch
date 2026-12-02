@@ -4,7 +4,7 @@ import type { ThreadItem } from "../model";
 import * as H from "./state";
 import type { AutoMode, LiveJob, LooseAuto, Schedule, Question } from "./payload";
 import { ago, dayOf, dotOf, hhmm, lastOf, outcomeOf, sentence, spoken, titleOf, until, useTick, when, now, type Dot } from "./util";
-import { openScreen, parseDesktopHandoff } from "../screen/state";
+import { desktopHandoffOf, openScreen } from "../screen/state";
 
 export const Dotc = ({ c }: { c: Dot | "paused" | "sched" }) => <i class={"dot " + c} />;
 const GOOD = /exit 0|matched|quiet/;
@@ -35,7 +35,7 @@ export function Section({ title, sub, cls, children, action }: { title: string; 
 const Quiet = ({ children }: { children: preact.ComponentChildren }) => <div class="meta quiet">{children}</div>;
 
 function Ask({ q }: { q: Question }) {
-  const handoff = parseDesktopHandoff(q.command || q.title);
+  const handoff = desktopHandoffOf(q);
   return (
     <div class="hrow ask">
       <Dotc c="waiting" />

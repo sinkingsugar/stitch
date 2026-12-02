@@ -1,6 +1,12 @@
 // Payloads of `Request::Live` (apps/live.rs, schedules.rs, loose.rs build them
 // with `json!`, so these are written by hand to match; see ../payload.ts).
 
+export interface DesktopHandoffField {
+  node: string;
+  handoff: string;
+  target: string;
+}
+
 export interface Question {
   id: string;
   title: string;
@@ -11,6 +17,7 @@ export interface Question {
   session: string | null;
   command: string | null;
   approval: boolean;
+  desktop_handoff?: DesktopHandoffField | null;
   grant: string[];
   asked: string;
 }

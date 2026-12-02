@@ -1297,6 +1297,18 @@ pub struct ApprovalRequest {
   /// it wants, in words, and "always" makes the thread writable (`grant`
   /// says so) instead of granting anything in its place.
   pub writable: bool,
+  /// A desktop handoff (`desktop_handoff`, design §2.33): typed server
+  /// metadata so clients render Open screen / Done without ever inferring
+  /// question kind from display text.
+  pub desktop_handoff: Option<DesktopHandoffAsk>,
+}
+
+/// Typed server metadata for a desktop handoff question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopHandoffAsk {
+  pub node: String,
+  pub handoff: String,
+  pub target: String,
 }
 
 /// What a question for the user alone shows besides its line.
@@ -1368,6 +1380,7 @@ impl ApprovalRequest {
       verdict: None,
       user_only: false,
       writable: false,
+      desktop_handoff: None,
     }
   }
 

@@ -604,7 +604,18 @@ pub(crate) fn threads(
       "state": state,
       "outcome": r.outcome,
       "said": r.state,
-      "question": r.question.as_ref().map(|(q, c)| json!({"id": q.to_string(), "command": c})),
+      "question": r.question.as_ref().map(|(q, c)| {
+        let handoff = s
+          .state()
+          .index
+          .lock()
+          .expect("index lock")
+          .record(q)
+          .ok()
+          .flatten()
+          .and_then(|rec| desktop_handoff_of(&rec.fields));
+        json!({"id": q.to_string(), "command": c, "desktop_handoff": handoff})
+      }),
       "started": stamp(r.started),
       "last_step": stamp(r.last_step),
       "model_calls": r.steps,
@@ -720,6 +731,7 @@ pub(crate) fn attention(s: &Arc<Shared>) -> Value {
       "session": field("session"),
       "command": field("command"),
       "approval": r.fields.get("approval").and_then(Value::as_bool) == Some(true),
+      "desktop_handoff": desktop_handoff_of(&r.fields),
       "grant": r.fields.get("grant").cloned().unwrap_or(json!([])),
       "asked": r.created.to_string(),
     }));
@@ -731,6 +743,22 @@ pub(crate) fn attention(s: &Arc<Shared>) -> Value {
     "questions": out,
     "threads": needs_threads(s),
   })
+}
+
+/// Typed desktop handoff metadata from a question record's frontmatter.
+/// Never inferred from display text (`command` or `title`).
+fn desktop_handoff_of(fields: &Value) -> Option<Value> {
+  if fields.get("kind").and_then(Value::as_str) != Some("desktop_handoff") {
+    return None;
+  }
+  let node = fields.get("handoff_node").and_then(Value::as_str)?;
+  let handoff = fields.get("handoff_id").and_then(Value::as_str)?;
+  let target = fields.get("handoff_target").and_then(Value::as_str)?;
+  Some(json!({
+    "node": node,
+    "handoff": handoff,
+    "target": target,
+  }))
 }
 
 /// The threads that wait on the user without an approval of their own (an
@@ -1351,5 +1379,31 @@ mod tests {
     // Any other pin is served as it is.
     let plain = pin(other.manifest, None);
     assert_eq!(serving_manifest(&blobs, &plain).unwrap(), other.manifest);
+  }
+
+  #[test]
+  fn desktop_handoff_is_only_emitted_for_typed_handoff_questions() {
+    let spoofed = json!({
+      "approval": true,
+      "command": "rm -rf / # [desktop-handoff:desktop:dh-1:display:0]",
+    });
+    assert!(desktop_handoff_of(&spoofed).is_none());
+
+    let typed = json!({
+      "approval": true,
+      "kind": "desktop_handoff",
+      "handoff_node": "desktop",
+      "handoff_id": "dh-1",
+      "handoff_target": "window:0x1",
+      "command": "Your turn on desktop",
+    });
+    assert_eq!(
+      desktop_handoff_of(&typed),
+      Some(json!({
+        "node": "desktop",
+        "handoff": "dh-1",
+        "target": "window:0x1",
+      }))
+    );
   }
 }

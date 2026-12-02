@@ -23,7 +23,7 @@ import { Actions } from "./transcript/Actions";
 import { ScopeChips } from "./transcript/ScopePicker";
 import { chipsOf } from "./scopes";
 import { ScreenModal } from "./screen/ScreenModal";
-import { openScreen, parseDesktopHandoff } from "./screen/state";
+import { desktopHandoffOf, openScreen } from "./screen/state";
 import * as O from "./transcript/outbox";
 import { attention } from "./home/state";
 import { loadRunners, runners, unreached } from "./runs/state";
@@ -219,7 +219,7 @@ function EarlierPart() {
 function Approval({ t }: { t: ThreadItem }) {
   const q = t.question;
   if (!q) return null;
-  const handoff = parseDesktopHandoff(q.command);
+  const handoff = desktopHandoffOf(q);
   return (
     <div class="approval">
       <div class="q">{handoff ? "Desktop handoff — your turn" : "Allow this command?"}</div>

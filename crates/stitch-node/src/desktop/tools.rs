@@ -8,8 +8,8 @@ use stitch_net::{ScreenButton, ScreenInput, ScreenKeyAction};
 use stitch_providers::ToolDef;
 use stitch_records::RecordId;
 
-use super::DesktopEngine;
-use crate::tools::{ApprovalRequest, Asker, ToolImage, ToolOutcome};
+use super::{DesktopEngine, HandoffPhase};
+use crate::tools::{ApprovalRequest, Asker, DesktopHandoffAsk, ToolImage, ToolOutcome};
 
 /// The tools of the `desktop` group.
 pub const TOOLS: &[&str] = &[
@@ -32,7 +32,7 @@ pub fn definitions() -> Vec<ToolDef> {
     },
     ToolDef {
       name: "desktop_capture".into(),
-      description: "Capture a screenshot of a desktop target (display, window or surface ID from desktop_list; omit target for the default display). Returns the image and its logical pixel dimensions for desktop_act. Refused while the user holds the target in a handoff or takeover.".into(),
+      description: "Capture a screenshot of a desktop target (display, window or surface ID from desktop_list; omit target for the default display). Returns the image and its logical pixel dimensions for desktop_act. Refused while the user holds the desktop/surface in a handoff or takeover.".into(),
       input_schema: json!({
         "type": "object",
         "additionalProperties": false,
@@ -67,7 +67,7 @@ pub fn definitions() -> Vec<ToolDef> {
     },
     ToolDef {
       name: "desktop_handoff".into(),
-      description: "Hand a desktop display, window or surface to the user so they can perform a step only they can do (login, 2FA, CAPTCHA, or stubborn UI) via Stitch's live remote screen viewer. No screenshots or actions are allowed on that target until the user hands back. Waits until the user finishes or timeout_minutes passes (default 30).".into(),
+      description: "Hand a desktop display, window or surface to the user so they can perform a step only they can do (login, 2FA, CAPTCHA, or stubborn UI) via Stitch's live remote screen viewer. No screenshots or actions are allowed on that desktop/surface until the user hands back. Waits until the user finishes or timeout_minutes passes (default 30).".into(),
       input_schema: json!({
         "type": "object",
         "additionalProperties": false,
@@ -91,7 +91,7 @@ pub(crate) struct CallCtx<'a> {
 }
 
 pub(crate) async fn call(
-  engine: &DesktopEngine,
+  engine: &std::sync::Arc<DesktopEngine>,
   ctx: &CallCtx<'_>,
   name: &str,
   input: &Value,
@@ -176,9 +176,14 @@ pub(crate) async fn call(
         Ok(e) => e,
         Err(e) => return ToolOutcome::err(e),
       };
-      if !ctx.asker.yolo
-        && let Some(approver) = &ctx.asker.approver
-      {
+      // Fail closed: when approval is required (`!yolo`), never fall through
+      // to backend input if no approver is available.
+      if !ctx.asker.yolo {
+        let Some(approver) = &ctx.asker.approver else {
+          return ToolOutcome::err(
+            "desktop_act requires user approval, but no approver is available in this context",
+          );
+        };
         let summary = format!(
           "Desktop action on {} ({}): {}",
           ctx.node,
@@ -210,7 +215,11 @@ pub(crate) async fn call(
   }
 }
 
-async fn handoff(engine: &DesktopEngine, ctx: &CallCtx<'_>, input: &Value) -> ToolOutcome {
+async fn handoff(
+  engine: &std::sync::Arc<DesktopEngine>,
+  ctx: &CallCtx<'_>,
+  input: &Value,
+) -> ToolOutcome {
   let target = input.get("target").and_then(Value::as_str);
   let reason = input
     .get("reason")
@@ -223,7 +232,10 @@ async fn handoff(engine: &DesktopEngine, ctx: &CallCtx<'_>, input: &Value) -> To
     .unwrap_or(30)
     .clamp(1, 30);
 
-  let started = match engine
+  // `started` owns an RAII `HandoffGuard`: if this future is cancelled before
+  // completing, dropping `started` releases the domain hold and wakes every
+  // attached viewer with `Ended("cancelled")`.
+  let mut started = match engine
     .start_handoff(&ctx.thread.to_string(), target, reason)
     .await
   {
@@ -231,21 +243,22 @@ async fn handoff(engine: &DesktopEngine, ctx: &CallCtx<'_>, input: &Value) -> To
     Err(e) => return ToolOutcome::err(e),
   };
 
-  // Structured tag lets any client (web, iOS, visionOS) render an "Open screen"
-  // action straight to this node and handoff ID, while staying readable in CLI/TUI.
   let question_text = format!(
-    "Your turn on {} (`{}` — {}): {reason}. Open the remote screen to take control; answer Allow when done (or press Hand back in the viewer), or Decline to cancel. [desktop-handoff:{}:{}:{}]",
-    ctx.node, started.target.id, started.target.title, ctx.node, started.id, started.target.id
+    "Your turn on {} (`{}` — {}): {reason}. Open the remote screen to take control; press Hand back (or Done) when finished, or Decline to cancel.",
+    ctx.node, started.target.id, started.target.title
   );
+
+  let mut req = ApprovalRequest::new(ctx.thread.clone(), "desktop".into(), question_text);
+  req.user_only = true;
+  req.desktop_handoff = Some(DesktopHandoffAsk {
+    node: ctx.node.to_owned(),
+    handoff: started.id.clone(),
+    target: started.target.id.clone(),
+  });
 
   let ask = async {
     if let Some(approver) = &ctx.asker.approver {
-      let d = approver(ApprovalRequest::new(
-        ctx.thread.clone(),
-        "desktop".into(),
-        question_text,
-      ))
-      .await;
+      let d = approver(req).await;
       Some(d.allow)
     } else {
       std::future::pending::<Option<bool>>().await
@@ -254,16 +267,22 @@ async fn handoff(engine: &DesktopEngine, ctx: &CallCtx<'_>, input: &Value) -> To
 
   let wait_viewer = async {
     loop {
-      if let Some(res) = engine.handoff_result(&started.id) {
+      if let HandoffPhase::Ended(res) = started.phase.borrow().clone() {
         return res;
       }
-      started.notify.notified().await;
+      if started.phase.changed().await.is_err() {
+        return super::HandoffResult {
+          done: false,
+          note: None,
+          reason: "handoff ended".into(),
+        };
+      }
     }
   };
 
   let timeout = tokio::time::sleep(Duration::from_secs(minutes * 60));
 
-  let outcome = tokio::select! {
+  tokio::select! {
     res = wait_viewer => {
       if res.done {
         let note = res.note.as_deref().filter(|s| !s.is_empty()).map(|s| format!(" Note: {s}")).unwrap_or_default();
@@ -280,13 +299,13 @@ async fn handoff(engine: &DesktopEngine, ctx: &CallCtx<'_>, input: &Value) -> To
     }
     ans = ask => {
       if ans == Some(true) {
-        engine.complete_handoff(&started.id, true, None);
+        started.finish(true, None, "handed back".into());
         ToolOutcome::ok(format!(
           "The user marked the desktop handoff on `{}` ({}) as done. Capture a fresh screenshot with desktop_capture before acting.",
           started.target.id, started.target.title
         ))
       } else {
-        engine.complete_handoff(&started.id, false, None);
+        started.finish(false, None, "handoff declined".into());
         ToolOutcome::err(format!(
           "The user declined the desktop handoff on `{}`.",
           started.target.id
@@ -294,16 +313,13 @@ async fn handoff(engine: &DesktopEngine, ctx: &CallCtx<'_>, input: &Value) -> To
       }
     }
     _ = timeout => {
-      engine.release_handoff(&started.id);
+      started.finish(false, None, format!("timed out after {minutes} minute(s)"));
       ToolOutcome::err(format!(
         "Desktop handoff on `{}` timed out after {minutes} minute(s); control is released back to Stitch.",
         started.target.id
       ))
     }
-  };
-
-  engine.release_handoff(&started.id);
-  outcome
+  }
 }
 
 fn parse_action(input: &Value) -> Result<ScreenInput, String> {

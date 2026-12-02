@@ -36,7 +36,11 @@ export interface ThreadRow {
   outcome: string | null;
   said: string;
   /** An approval waiting: `Request::Answer { question: id, .. }` answers it. */
-  question: { id: string; command: string } | null;
+  question: {
+    id: string;
+    command: string;
+    desktop_handoff?: { node: string; handoff: string; target: string } | null;
+  } | null;
   started: string | null;
   last_step: string | null;
   model_calls: number;

@@ -91,7 +91,9 @@ impl ExternalProvider {
     })
   }
 
-  async fn rpc(&self, req: &Value) -> Result<Value, String> {
+  /// Runs a read-only RPC (`list`, `capture`), respawning and retrying once if
+  /// the provider child exited.
+  async fn rpc_read(&self, req: &Value) -> Result<Value, String> {
     let mut guard = self.conn.lock().await;
     if guard.is_none() {
       *guard = Some(self.spawn()?);
@@ -104,6 +106,22 @@ impl ExternalProvider {
       *guard = None;
       *guard = Some(self.spawn()?);
       return self.rpc_once(guard.as_mut().expect("respawned"), req).await;
+    }
+    res
+  }
+
+  /// Runs a non-idempotent input RPC once. Never retries after an ambiguous
+  /// write/read failure so a click or text submission is never replayed twice.
+  async fn rpc_input(&self, req: &Value) -> Result<Value, String> {
+    let mut guard = self.conn.lock().await;
+    if guard.is_none() {
+      *guard = Some(self.spawn()?);
+    }
+    let res = self
+      .rpc_once(guard.as_mut().expect("just spawned"), req)
+      .await;
+    if res.is_err() {
+      *guard = None;
     }
     res
   }
@@ -143,7 +161,7 @@ impl ExternalProvider {
   }
 
   pub async fn list_targets(&self) -> Result<Vec<ScreenTarget>, String> {
-    let v = self.rpc(&json!({"op": "list"})).await?;
+    let v = self.rpc_read(&json!({"op": "list"})).await?;
     let arr = v
       .get("targets")
       .and_then(Value::as_array)
@@ -190,7 +208,7 @@ impl ExternalProvider {
     quality: u8,
   ) -> Result<CapturedFrame, String> {
     let v = self
-      .rpc(&json!({
+      .rpc_read(&json!({
         "op": "capture",
         "id": local_id,
         "max_width": max_width,
@@ -233,7 +251,7 @@ impl ExternalProvider {
 
   pub async fn send_input(&self, local_id: &str, input: &ScreenInput) -> Result<(), String> {
     let _ = self
-      .rpc(&json!({
+      .rpc_input(&json!({
         "op": "input",
         "id": local_id,
         "event": input,

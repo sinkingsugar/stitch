@@ -5,9 +5,22 @@
 //! - Live interactive remote viewing & takeover over `stitch/screen/1` (iroh) and
 //!   the local client API (`Request::ScreenAttach`).
 //!
-//! Privacy invariant: while a target is held by an active `desktop_handoff` or a
-//! live user takeover, agent capture and input on that target are refused so
-//! passwords, 2FA codes and CAPTCHAs never reach the model or transcript.
+//! Privacy & ownership invariants:
+//! - All native desktop targets (`display:*`, `window:*`, etc.) share ONE
+//!   `PrivacyDomain::NativeDesktop` boundary because displays contain windows
+//!   and native targets share a keyboard and pointer. External isolated
+//!   surfaces (`ext:<provider>:<id>`) each get their own `PrivacyDomain::Isolated`.
+//! - Starting a handoff rejects overlapping holds on the same domain, blocks new
+//!   agent ops immediately, and drains all in-flight agent ops on that domain
+//!   before returning control to the user.
+//! - Each handoff has one RAII owner (`StartedHandoff`); dropping/cancelling it
+//!   releases the hold and flips its shared `watch<HandoffPhase>` to `Ended`,
+//!   immediately closing every attached viewer.
+//! - Outbound frames use a single-slot latest-frame `watch` channel separate
+//!   from guaranteed control/termination delivery, preventing unbounded frame
+//!   buildup for slow viewers.
+//! - Held pointer buttons and keys are tracked per viewer and automatically
+//!   released if the viewer disconnects unexpectedly.
 
 #[cfg(not(mobile))]
 pub mod external;
@@ -17,7 +30,7 @@ pub mod linux;
 pub mod macos;
 pub mod tools;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,10 +39,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use stitch_net::{
-  SCREEN_VERSION, ScreenClientMsg, ScreenCodec, ScreenInput, ScreenServerMsg, ScreenStream,
-  ScreenTarget,
+  SCREEN_VERSION, ScreenButton, ScreenClientMsg, ScreenCodec, ScreenInput, ScreenKeyAction,
+  ScreenServerMsg, ScreenStream, ScreenTarget,
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 /// Decodes standard base64 frame bytes (used by FFI clients without adding a direct base64 dep).
 pub fn decode_b64(s: &str) -> Option<Vec<u8>> {
@@ -178,10 +191,46 @@ impl SurfaceBackend for CompositeBackend {
   }
 }
 
-#[derive(Clone, Debug)]
+/// Privacy boundary for desktop handoffs and user takeover.
+///
+/// All native displays and windows share `NativeDesktop` because displays
+/// capture windows and native targets share the host pointer and keyboard.
+/// Configured external surfaces (`ext:<provider>:<id>`) are isolated per
+/// surface ID.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PrivacyDomain {
+  NativeDesktop,
+  Isolated(String),
+}
+
+impl PrivacyDomain {
+  pub fn of(target_id: &str) -> Self {
+    if target_id.starts_with("ext:") {
+      Self::Isolated(target_id.to_owned())
+    } else {
+      Self::NativeDesktop
+    }
+  }
+
+  fn label(&self) -> &str {
+    match self {
+      Self::NativeDesktop => "the native desktop",
+      Self::Isolated(id) => id.as_str(),
+    }
+  }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandoffResult {
   pub done: bool,
   pub note: Option<String>,
+  pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffPhase {
+  Active,
+  Ended(HandoffResult),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -193,33 +242,99 @@ pub struct HandoffSummary {
   pub reason: String,
 }
 
+/// Single owner of an active desktop handoff. Dropping this guard without
+/// calling `finish()` automatically cancels the handoff, releases the domain
+/// hold, and closes every attached viewer.
 pub struct StartedHandoff {
   pub id: String,
   pub target: ScreenTarget,
-  pub notify: Arc<Notify>,
+  pub phase: watch::Receiver<HandoffPhase>,
+  engine: Arc<DesktopEngine>,
+  finished: bool,
+}
+
+impl StartedHandoff {
+  pub fn finish(&mut self, done: bool, note: Option<String>, reason: String) {
+    if !self.finished {
+      self.finished = true;
+      self.engine.end_handoff(&self.id, done, note, reason);
+    }
+  }
+}
+
+impl Drop for StartedHandoff {
+  fn drop(&mut self) {
+    if !self.finished {
+      self.finished = true;
+      self
+        .engine
+        .end_handoff(&self.id, false, None, "handoff cancelled".into());
+    }
+  }
 }
 
 struct ActiveHandoff {
   id: String,
   thread: String,
+  domain: PrivacyDomain,
   target_id: String,
   target_title: String,
   reason: String,
-  notify: Arc<Notify>,
-  result: Option<HandoffResult>,
+  phase_tx: watch::Sender<HandoffPhase>,
 }
 
-#[derive(Default)]
-struct TargetHold {
+struct DomainHold {
   handoff_id: Option<String>,
   viewers: usize,
   last_user_input: Option<Instant>,
+  in_flight: usize,
+  drained: Arc<Notify>,
+}
+
+impl Default for DomainHold {
+  fn default() -> Self {
+    Self {
+      handoff_id: None,
+      viewers: 0,
+      last_user_input: None,
+      in_flight: 0,
+      drained: Arc::new(Notify::new()),
+    }
+  }
 }
 
 #[derive(Default)]
 struct State {
   handoffs: HashMap<String, ActiveHandoff>,
-  holds: HashMap<String, TargetHold>,
+  holds: HashMap<PrivacyDomain, DomainHold>,
+}
+
+/// RAII guard for an in-flight agent capture or input operation on a domain.
+struct AgentOpGuard {
+  engine: Arc<DesktopEngine>,
+  domain: PrivacyDomain,
+}
+
+impl Drop for AgentOpGuard {
+  fn drop(&mut self) {
+    let mut st = self.engine.state.lock().expect("desktop state lock");
+    if let Some(hold) = st.holds.get_mut(&self.domain) {
+      hold.in_flight = hold.in_flight.saturating_sub(1);
+      if hold.in_flight == 0 {
+        hold.drained.notify_waiters();
+      }
+    }
+  }
+}
+
+/// Outbound channels for a live screen session: guaranteed ordered delivery for
+/// control/lifecycle messages (`Welcome`, `Targets`, `Notice`, `Error`, `Ended`),
+/// and a single-slot latest-frame `watch` channel for video frames so slow
+/// viewers never accumulate unbounded frame buffers.
+#[derive(Clone)]
+pub struct ScreenSink {
+  pub control: mpsc::Sender<ScreenServerMsg>,
+  pub frame: watch::Sender<Option<ScreenServerMsg>>,
 }
 
 /// Parameters for opening a local or remote screen stream.
@@ -326,36 +441,41 @@ impl DesktopEngine {
     }
   }
 
-  /// Enforces the handoff/takeover privacy boundary: while the user holds a
-  /// target in a handoff or just interacted with it over the live stream, the
-  /// agent cannot capture or send input to it.
-  fn check_agent_access(&self, target_id: &str) -> Result<(), String> {
-    let st = self.state.lock().expect("desktop state lock");
-    if let Some(hold) = st.holds.get(target_id) {
-      if hold.handoff_id.is_some() {
-        return Err(format!(
-          "the user holds `{target_id}` in an active desktop handoff: no screenshots or actions until they hand back"
-        ));
-      }
-      if let Some(at) = hold.last_user_input
-        && at.elapsed() < self.resume_after()
-      {
-        return Err(format!(
-          "the user is actively interacting with `{target_id}` (input within the last {}s): wait briefly before acting",
-          self.resume_after().as_secs()
-        ));
-      }
+  /// Atomically checks the domain's privacy boundary and acquires an in-flight
+  /// agent operation guard so a handoff cannot start until this op finishes.
+  fn enter_agent_op(self: &Arc<Self>, target_id: &str) -> Result<AgentOpGuard, String> {
+    let domain = PrivacyDomain::of(target_id);
+    let mut st = self.state.lock().expect("desktop state lock");
+    let hold = st.holds.entry(domain.clone()).or_default();
+    if hold.handoff_id.is_some() {
+      return Err(format!(
+        "the user holds {} in an active desktop handoff: no screenshots or actions until they hand back",
+        domain.label()
+      ));
     }
-    Ok(())
+    if let Some(at) = hold.last_user_input
+      && at.elapsed() < self.resume_after()
+    {
+      return Err(format!(
+        "the user is actively interacting with {} (input within the last {}s): wait briefly before acting",
+        domain.label(),
+        self.resume_after().as_secs()
+      ));
+    }
+    hold.in_flight += 1;
+    Ok(AgentOpGuard {
+      engine: self.clone(),
+      domain,
+    })
   }
 
   pub async fn capture_for_agent(
-    &self,
+    self: &Arc<Self>,
     target_id: Option<&str>,
     max_width: Option<u32>,
   ) -> Result<(ScreenTarget, CapturedFrame), String> {
     let target = self.resolve_target(target_id).await?;
-    self.check_agent_access(&target.id)?;
+    let _guard = self.enter_agent_op(&target.id)?;
     let mw = max_width.unwrap_or_else(|| self.default_max_width());
     let q = self.default_quality();
     let frame = self.backend.capture(&target.id, mw, q).await?;
@@ -363,12 +483,12 @@ impl DesktopEngine {
   }
 
   pub async fn act_for_agent(
-    &self,
+    self: &Arc<Self>,
     target_id: Option<&str>,
     input: &ScreenInput,
   ) -> Result<ScreenTarget, String> {
     let target = self.resolve_target(target_id).await?;
-    self.check_agent_access(&target.id)?;
+    let _guard = self.enter_agent_op(&target.id)?;
     if !target.interactive {
       return Err(format!("target `{}` is view-only", target.id));
     }
@@ -376,70 +496,105 @@ impl DesktopEngine {
     Ok(target)
   }
 
+  /// Starts a handoff with single-owner semantics on `target`'s privacy domain:
+  /// - Rejects overlapping handoffs on the same domain.
+  /// - Immediately blocks new agent capture/input on the domain.
+  /// - Drains any already in-flight agent operations on that domain before
+  ///   returning `StartedHandoff` (so privacy holds before the user is invited).
   pub async fn start_handoff(
-    &self,
+    self: &Arc<Self>,
     thread: &str,
     target_id: Option<&str>,
     reason: &str,
   ) -> Result<StartedHandoff, String> {
     let target = self.resolve_target(target_id).await?;
+    let domain = PrivacyDomain::of(&target.id);
     let n = self.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("dh-{n}");
-    let notify = Arc::new(Notify::new());
-    let mut st = self.state.lock().expect("desktop state lock");
-    st.handoffs.insert(
-      id.clone(),
-      ActiveHandoff {
-        id: id.clone(),
-        thread: thread.to_owned(),
-        target_id: target.id.clone(),
-        target_title: target.title.clone(),
-        reason: reason.to_owned(),
-        notify: notify.clone(),
-        result: None,
-      },
-    );
-    st.holds.entry(target.id.clone()).or_default().handoff_id = Some(id.clone());
-    Ok(StartedHandoff { id, target, notify })
+    let (phase_tx, phase_rx) = watch::channel(HandoffPhase::Active);
+
+    let drained = {
+      let mut st = self.state.lock().expect("desktop state lock");
+      let hold = st.holds.entry(domain.clone()).or_default();
+      if let Some(existing) = &hold.handoff_id {
+        return Err(format!(
+          "a desktop handoff ({existing}) is already active on {}",
+          domain.label()
+        ));
+      }
+      hold.handoff_id = Some(id.clone());
+      let drained = hold.drained.clone();
+      st.handoffs.insert(
+        id.clone(),
+        ActiveHandoff {
+          id: id.clone(),
+          thread: thread.to_owned(),
+          domain: domain.clone(),
+          target_id: target.id.clone(),
+          target_title: target.title.clone(),
+          reason: reason.to_owned(),
+          phase_tx,
+        },
+      );
+      drained
+    };
+
+    // Build the RAII guard BEFORE awaiting drain so cancelling `start_handoff`
+    // while waiting for in-flight ops still releases the hold cleanly.
+    let started = StartedHandoff {
+      id,
+      target,
+      phase: phase_rx,
+      engine: self.clone(),
+      finished: false,
+    };
+
+    // Drain any in-flight agent operations on this domain before announcing
+    // that the user has exclusive private control.
+    loop {
+      let notified = drained.notified();
+      let remaining = {
+        let st = self.state.lock().expect("desktop state lock");
+        st.holds.get(&domain).map(|h| h.in_flight).unwrap_or(0)
+      };
+      if remaining == 0 {
+        break;
+      }
+      notified.await;
+    }
+
+    Ok(started)
   }
 
-  pub fn complete_handoff(&self, handoff_id: &str, done: bool, note: Option<String>) -> bool {
+  /// Ends a handoff, releases its domain hold, and broadcasts `Ended` to every
+  /// waiting owner and attached viewer.
+  pub fn end_handoff(
+    &self,
+    handoff_id: &str,
+    done: bool,
+    note: Option<String>,
+    reason: String,
+  ) -> bool {
     let mut st = self.state.lock().expect("desktop state lock");
-    let Some(h) = st.handoffs.get_mut(handoff_id) else {
+    let Some(h) = st.handoffs.remove(handoff_id) else {
       return false;
     };
-    let target_id = h.target_id.clone();
-    let notify = h.notify.clone();
-    h.result = Some(HandoffResult { done, note });
-    if let Some(hold) = st.holds.get_mut(&target_id)
+    if let Some(hold) = st.holds.get_mut(&h.domain)
       && hold.handoff_id.as_deref() == Some(handoff_id)
     {
       hold.handoff_id = None;
     }
-    notify.notify_waiters();
+    let _ = h
+      .phase_tx
+      .send(HandoffPhase::Ended(HandoffResult { done, note, reason }));
     true
-  }
-
-  pub fn handoff_result(&self, handoff_id: &str) -> Option<HandoffResult> {
-    let st = self.state.lock().expect("desktop state lock");
-    st.handoffs.get(handoff_id).and_then(|h| h.result.clone())
-  }
-
-  pub fn release_handoff(&self, handoff_id: &str) {
-    let mut st = self.state.lock().expect("desktop state lock");
-    if let Some(h) = st.handoffs.remove(handoff_id)
-      && let Some(hold) = st.holds.get_mut(&h.target_id)
-      && hold.handoff_id.as_deref() == Some(handoff_id)
-    {
-      hold.handoff_id = None;
-    }
   }
 
   pub fn active_handoffs(&self) -> Vec<HandoffSummary> {
     let st = self.state.lock().expect("desktop state lock");
     st.handoffs
       .values()
-      .filter(|h| h.result.is_none())
+      .filter(|h| matches!(*h.phase_tx.borrow(), HandoffPhase::Active))
       .map(|h| HandoffSummary {
         id: h.id.clone(),
         thread: h.thread.clone(),
@@ -451,8 +606,9 @@ impl DesktopEngine {
   }
 
   fn note_viewer(&self, target_id: &str, delta: isize) {
+    let domain = PrivacyDomain::of(target_id);
     let mut st = self.state.lock().expect("desktop state lock");
-    let hold = st.holds.entry(target_id.to_owned()).or_default();
+    let hold = st.holds.entry(domain).or_default();
     if delta > 0 {
       hold.viewers = hold.viewers.saturating_add(delta as usize);
     } else {
@@ -461,11 +617,9 @@ impl DesktopEngine {
   }
 
   fn note_user_input(&self, target_id: &str) {
+    let domain = PrivacyDomain::of(target_id);
     let mut st = self.state.lock().expect("desktop state lock");
-    st.holds
-      .entry(target_id.to_owned())
-      .or_default()
-      .last_user_input = Some(Instant::now());
+    st.holds.entry(domain).or_default().last_user_input = Some(Instant::now());
   }
 
   /// Serves an incoming `stitch/screen/1` stream from a trusted peer node.
@@ -512,8 +666,9 @@ impl DesktopEngine {
           return;
         }
         let (mut sender, mut receiver) = stream.split();
-        let (out_tx, mut out_rx) = mpsc::channel::<ScreenServerMsg>(8);
-        let (in_tx, in_rx) = mpsc::channel::<ScreenClientMsg>(32);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ScreenServerMsg>(16);
+        let (frame_tx, mut frame_rx) = watch::channel::<Option<ScreenServerMsg>>(None);
+        let (in_tx, in_rx) = mpsc::channel::<ScreenClientMsg>(64);
 
         let reader = tokio::spawn(async move {
           while let Ok(msg) = receiver.recv_client().await {
@@ -525,13 +680,28 @@ impl DesktopEngine {
         });
 
         let writer = tokio::spawn(async move {
-          while let Some(msg) = out_rx.recv().await {
-            let ended = matches!(
-              msg,
-              ScreenServerMsg::Ended { .. } | ScreenServerMsg::Error { fatal: true, .. }
-            );
-            if sender.send_server(&msg).await.is_err() || ended {
-              break;
+          loop {
+            tokio::select! {
+              biased;
+              ctrl = ctrl_rx.recv() => {
+                let Some(msg) = ctrl else { break };
+                let ended = matches!(
+                  msg,
+                  ScreenServerMsg::Ended { .. } | ScreenServerMsg::Error { fatal: true, .. }
+                );
+                if sender.send_server(&msg).await.is_err() || ended {
+                  break;
+                }
+              }
+              res = frame_rx.changed() => {
+                if res.is_err() {
+                  continue;
+                }
+                let frame = frame_rx.borrow_and_update().clone();
+                if let Some(msg) = frame && sender.send_server(&msg).await.is_err() {
+                  break;
+                }
+              }
             }
           }
           sender.finish().await;
@@ -547,7 +717,10 @@ impl DesktopEngine {
               max_width,
               quality,
             },
-            out_tx,
+            ScreenSink {
+              control: ctrl_tx,
+              frame: frame_tx,
+            },
             in_rx,
           )
           .await;
@@ -572,11 +745,12 @@ impl DesktopEngine {
     self: Arc<Self>,
     node_name: String,
     params: AttachParams,
-    out_tx: mpsc::Sender<ScreenServerMsg>,
+    sink: ScreenSink,
     mut in_rx: mpsc::Receiver<ScreenClientMsg>,
   ) {
     if !self.enabled {
-      let _ = out_tx
+      let _ = sink
+        .control
         .send(ScreenServerMsg::Error {
           message: "desktop screen streaming is disabled on this node".into(),
           fatal: true,
@@ -585,36 +759,45 @@ impl DesktopEngine {
       return;
     }
 
-    let (handoff_id, handoff_target, handoff_reason) = if let Some(hid) = params.handoff.as_deref()
-    {
-      let found = {
-        let st = self.state.lock().expect("desktop state lock");
-        st.handoffs
-          .get(hid)
-          .filter(|h| h.result.is_none())
-          .map(|h| (h.id.clone(), h.target_id.clone(), h.reason.clone()))
-      };
-      match found {
-        Some((id, tid, reason)) => (Some(id), Some(tid), Some(reason)),
-        None => {
-          let _ = out_tx
-            .send(ScreenServerMsg::Error {
-              message: format!("handoff `{hid}` is no longer active"),
-              fatal: true,
+    let (handoff_id, handoff_target, handoff_reason, mut handoff_phase) =
+      if let Some(hid) = params.handoff.as_deref() {
+        let found = {
+          let st = self.state.lock().expect("desktop state lock");
+          st.handoffs
+            .get(hid)
+            .filter(|h| matches!(*h.phase_tx.borrow(), HandoffPhase::Active))
+            .map(|h| {
+              (
+                h.id.clone(),
+                h.target_id.clone(),
+                h.reason.clone(),
+                h.phase_tx.subscribe(),
+              )
             })
-            .await;
-          return;
+        };
+        match found {
+          Some((id, tid, reason, rx)) => (Some(id), Some(tid), Some(reason), Some(rx)),
+          None => {
+            let _ = sink
+              .control
+              .send(ScreenServerMsg::Error {
+                message: format!("handoff `{hid}` is no longer active"),
+                fatal: true,
+              })
+              .await;
+            return;
+          }
         }
-      }
-    } else {
-      (None, None, None)
-    };
+      } else {
+        (None, None, None, None)
+      };
 
     let wanted = handoff_target.as_deref().or(params.target.as_deref());
     let mut current_target = match self.resolve_target(wanted).await {
       Ok(t) => t,
       Err(message) => {
-        let _ = out_tx
+        let _ = sink
+          .control
           .send(ScreenServerMsg::Error {
             message,
             fatal: true,
@@ -640,7 +823,8 @@ impl DesktopEngine {
       params.quality.clamp(10, 95)
     };
 
-    if out_tx
+    if sink
+      .control
       .send(ScreenServerMsg::Welcome {
         version: SCREEN_VERSION,
         node: node_name,
@@ -656,6 +840,11 @@ impl DesktopEngine {
 
     self.note_viewer(&current_target.id, 1);
 
+    // Track held pointer buttons and keys so they are released cleanly if the
+    // viewer disconnects or switches targets mid-drag/mid-chord.
+    let mut held_buttons: HashMap<ScreenButton, (f64, f64)> = HashMap::new();
+    let mut held_keys: HashSet<String> = HashSet::new();
+
     let mut seq: u64 = 0;
     let mut last_hash: Option<[u8; 32]> = None;
     let mut force_next = true;
@@ -663,15 +852,17 @@ impl DesktopEngine {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let end_reason = loop {
-      // If attached to a handoff that got resolved elsewhere (e.g. phone), end cleanly.
-      if let Some(hid) = &handoff_id
-        && self.handoff_result(hid).is_some()
+      if let Some(rx) = &handoff_phase
+        && let HandoffPhase::Ended(res) = rx.borrow().clone()
       {
-        break "handoff completed".to_string();
+        break res.reason;
       }
 
       tokio::select! {
         biased;
+        ended = wait_handoff_ended(&mut handoff_phase) => {
+          break ended;
+        }
         msg = in_rx.recv() => {
           let Some(msg) = msg else {
             break "client disconnected".to_string();
@@ -680,25 +871,35 @@ impl DesktopEngine {
             ScreenClientMsg::Bye => break "closed by client".to_string(),
             ScreenClientMsg::ListTargets => {
               if let Ok(list) = self.list_targets().await
-                && out_tx.send(ScreenServerMsg::Targets(list)).await.is_err()
+                && sink.control.send(ScreenServerMsg::Targets(list)).await.is_err()
               {
                 break "client disconnected".to_string();
               }
             }
             ScreenClientMsg::SelectTarget { target } => {
+              if handoff_id.is_some()
+                && PrivacyDomain::of(&target) != PrivacyDomain::of(&current_target.id)
+              {
+                let _ = sink.control.send(ScreenServerMsg::Error {
+                  message: "cannot switch outside the active handoff's privacy boundary".into(),
+                  fatal: false,
+                }).await;
+                continue;
+              }
               match self.resolve_target(Some(&target)).await {
                 Ok(next) => {
+                  release_held(&*self.backend, &current_target.id, &mut held_buttons, &mut held_keys).await;
                   self.note_viewer(&current_target.id, -1);
                   current_target = next;
                   self.note_viewer(&current_target.id, 1);
                   last_hash = None;
                   force_next = true;
-                  let _ = out_tx.send(ScreenServerMsg::Notice {
+                  let _ = sink.control.send(ScreenServerMsg::Notice {
                     message: format!("switched to {} ({})", current_target.id, current_target.title),
                   }).await;
                 }
                 Err(message) => {
-                  let _ = out_tx.send(ScreenServerMsg::Error { message, fatal: false }).await;
+                  let _ = sink.control.send(ScreenServerMsg::Error { message, fatal: false }).await;
                 }
               }
             }
@@ -721,22 +922,45 @@ impl DesktopEngine {
             }
             ScreenClientMsg::Input(ev) => {
               self.note_user_input(&current_target.id);
+              match &ev {
+                ScreenInput::Button { x, y, button, down: true } => {
+                  held_buttons.insert(*button, (*x, *y));
+                }
+                ScreenInput::Button { button, down: false, .. } => {
+                  held_buttons.remove(button);
+                }
+                ScreenInput::Key { key, action: ScreenKeyAction::Down, .. } => {
+                  held_keys.insert(key.clone());
+                }
+                ScreenInput::Key { key, action: ScreenKeyAction::Up, .. } => {
+                  held_keys.remove(key);
+                }
+                _ => {}
+              }
               if let Err(message) = self.backend.send_input(&current_target.id, &ev).await {
-                let _ = out_tx.send(ScreenServerMsg::Error { message, fatal: false }).await;
+                let _ = sink.control.send(ScreenServerMsg::Error { message, fatal: false }).await;
               } else {
                 force_next = true;
               }
             }
             ScreenClientMsg::HandBack { done, note } => {
+              let reason = if done {
+                "handed back".to_string()
+              } else {
+                "handoff cancelled".to_string()
+              };
               if let Some(hid) = &handoff_id {
-                self.complete_handoff(hid, done, note);
+                self.end_handoff(hid, done, note, reason.clone());
               }
-              break if done { "handed back".to_string() } else { "handoff cancelled".to_string() };
+              break reason;
             }
             ScreenClientMsg::Hello { .. } => {}
           }
         }
         _ = tick.tick() => {
+          if sink.control.is_closed() {
+            break "client disconnected".to_string();
+          }
           match self.backend.capture(&current_target.id, max_width, quality).await {
             Ok(frame) => {
               let h = *blake3::hash(&frame.data).as_bytes();
@@ -753,13 +977,13 @@ impl DesktopEngine {
                   codec: frame.codec,
                   data: frame.data,
                 };
-                if out_tx.send(msg).await.is_err() {
-                  break "client disconnected".to_string();
-                }
+                // Overwrite the single latest-frame slot: never piles up
+                // frames if the viewer is slow.
+                sink.frame.send_replace(Some(msg));
               }
             }
             Err(message) => {
-              if out_tx.send(ScreenServerMsg::Error { message, fatal: false }).await.is_err() {
+              if sink.control.send(ScreenServerMsg::Error { message, fatal: false }).await.is_err() {
                 break "client disconnected".to_string();
               }
             }
@@ -768,9 +992,64 @@ impl DesktopEngine {
       }
     };
 
+    release_held(
+      &*self.backend,
+      &current_target.id,
+      &mut held_buttons,
+      &mut held_keys,
+    )
+    .await;
     self.note_viewer(&current_target.id, -1);
-    let _ = out_tx
+    let _ = sink
+      .control
       .send(ScreenServerMsg::Ended { reason: end_reason })
+      .await;
+  }
+}
+
+async fn wait_handoff_ended(phase: &mut Option<watch::Receiver<HandoffPhase>>) -> String {
+  let Some(rx) = phase.as_mut() else {
+    return std::future::pending().await;
+  };
+  loop {
+    if let HandoffPhase::Ended(res) = rx.borrow().clone() {
+      return res.reason;
+    }
+    if rx.changed().await.is_err() {
+      return "handoff ended".into();
+    }
+  }
+}
+
+async fn release_held(
+  backend: &dyn SurfaceBackend,
+  target_id: &str,
+  held_buttons: &mut HashMap<ScreenButton, (f64, f64)>,
+  held_keys: &mut HashSet<String>,
+) {
+  for (button, (x, y)) in held_buttons.drain() {
+    let _ = backend
+      .send_input(
+        target_id,
+        &ScreenInput::Button {
+          x,
+          y,
+          button,
+          down: false,
+        },
+      )
+      .await;
+  }
+  for key in held_keys.drain() {
+    let _ = backend
+      .send_input(
+        target_id,
+        &ScreenInput::Key {
+          key,
+          action: ScreenKeyAction::Up,
+          modifiers: Vec::new(),
+        },
+      )
       .await;
   }
 }
@@ -778,34 +1057,65 @@ impl DesktopEngine {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use stitch_net::ScreenButton;
+  use std::sync::atomic::AtomicUsize;
 
   struct FakeBackend {
-    frames: Mutex<Vec<Vec<u8>>>,
+    targets: Vec<ScreenTarget>,
+    frame_counter: AtomicUsize,
     inputs: Mutex<Vec<(String, ScreenInput)>>,
+    /// Optional gate to pause a capture in flight (for drain testing).
+    capture_started: Option<Arc<Notify>>,
+    capture_release: Option<Arc<Notify>>,
   }
 
   impl FakeBackend {
-    fn new(frame: Vec<u8>) -> Arc<Self> {
+    fn new() -> Arc<Self> {
       Arc::new(Self {
-        frames: Mutex::new(vec![frame]),
+        targets: vec![
+          ScreenTarget {
+            id: "display:0".into(),
+            title: "Main Display".into(),
+            kind: "display".into(),
+            width: 1920,
+            height: 1080,
+            interactive: true,
+          },
+          ScreenTarget {
+            id: "window:0x1".into(),
+            title: "Launcher".into(),
+            kind: "window".into(),
+            width: 800,
+            height: 600,
+            interactive: true,
+          },
+          ScreenTarget {
+            id: "ext:iso:1".into(),
+            title: "Isolated Surface".into(),
+            kind: "surface".into(),
+            width: 1280,
+            height: 720,
+            interactive: true,
+          },
+        ],
+        frame_counter: AtomicUsize::new(0),
         inputs: Mutex::new(Vec::new()),
+        capture_started: None,
+        capture_release: None,
       })
+    }
+
+    fn gated(started: Arc<Notify>, release: Arc<Notify>) -> Arc<Self> {
+      let mut base = Arc::try_unwrap(Self::new()).ok().unwrap();
+      base.capture_started = Some(started);
+      base.capture_release = Some(release);
+      Arc::new(base)
     }
   }
 
   impl SurfaceBackend for FakeBackend {
     fn list_targets(&self) -> BackendFuture<'_, Result<Vec<ScreenTarget>, String>> {
-      Box::pin(async {
-        Ok(vec![ScreenTarget {
-          id: "display:0".into(),
-          title: "Fake Display".into(),
-          kind: "display".into(),
-          width: 1280,
-          height: 720,
-          interactive: true,
-        }])
-      })
+      let targets = self.targets.clone();
+      Box::pin(async move { Ok(targets) })
     }
 
     fn capture(
@@ -814,15 +1124,23 @@ mod tests {
       _max_width: u32,
       _quality: u8,
     ) -> BackendFuture<'_, Result<CapturedFrame, String>> {
-      let data = self.frames.lock().unwrap()[0].clone();
+      let n = self.frame_counter.fetch_add(1, Ordering::SeqCst) as u8;
+      let started = self.capture_started.clone();
+      let release = self.capture_release.clone();
       Box::pin(async move {
+        if let Some(s) = started {
+          s.notify_waiters();
+        }
+        if let Some(r) = release {
+          r.notified().await;
+        }
         Ok(CapturedFrame {
           width: 1280,
           height: 720,
           encoded_width: 1280,
           encoded_height: 720,
           codec: ScreenCodec::Jpeg,
-          data,
+          data: vec![0xff, 0xd8, n, 0xff, 0xd9],
         })
       })
     }
@@ -842,115 +1160,173 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn handoff_blocks_agent_capture_and_input_until_hand_back() {
-    let backend = FakeBackend::new(vec![0xff, 0xd8, 0x01, 0xff, 0xd9]);
+  async fn window_handoff_protects_entire_native_desktop_while_isolated_surface_stays_separate() {
+    let backend = FakeBackend::new();
     let engine = DesktopEngine::with_backend(DesktopSettings::default(), backend.clone());
 
-    // Before handoff, agent can capture and act.
-    assert!(engine.capture_for_agent(None, None).await.is_ok());
+    // Start a handoff on a native window.
+    let mut started = engine
+      .start_handoff("t1", Some("window:0x1"), "log in")
+      .await
+      .unwrap();
+
+    // Capturing the containing display or acting on any native target is refused.
+    let disp_err = engine
+      .capture_for_agent(Some("display:0"), None)
+      .await
+      .unwrap_err();
+    assert!(disp_err.contains("handoff"), "unexpected: {disp_err}");
+    let act_err = engine
+      .act_for_agent(Some("display:0"), &ScreenInput::Text { text: "no".into() })
+      .await
+      .unwrap_err();
+    assert!(act_err.contains("handoff"), "unexpected: {act_err}");
+
+    // Starting a second handoff on the native desktop is rejected (single owner).
+    let overlap = engine
+      .start_handoff("t2", Some("display:0"), "second")
+      .await
+      .err()
+      .expect("overlapping native handoff must fail");
+    assert!(overlap.contains("already active"), "unexpected: {overlap}");
+
+    // An isolated external surface has its own privacy boundary and remains accessible.
     assert!(
       engine
-        .act_for_agent(
-          None,
-          &ScreenInput::Click {
-            x: 10.0,
-            y: 20.0,
-            button: ScreenButton::Left,
-            count: 1,
-          }
-        )
+        .capture_for_agent(Some("ext:iso:1"), None)
         .await
         .is_ok()
     );
 
-    // During handoff, agent capture and input are strictly refused.
-    let started = engine.start_handoff("t1", None, "log in").await.unwrap();
-    let cap_err = engine.capture_for_agent(None, None).await.unwrap_err();
-    assert!(cap_err.contains("handoff"), "unexpected err: {cap_err}");
-    let act_err = engine
-      .act_for_agent(None, &ScreenInput::Text { text: "hi".into() })
-      .await
-      .unwrap_err();
-    assert!(act_err.contains("handoff"), "unexpected err: {act_err}");
-
-    // Streaming session receives Welcome + Frame, accepts user input, and HandBack releases hold.
-    let (out_tx, mut out_rx) = mpsc::channel(16);
-    let (in_tx, in_rx) = mpsc::channel(16);
-    let e = engine.clone();
-    let hid = started.id.clone();
-    let srv = tokio::spawn(async move {
-      e.serve_session(
-        "desktop".into(),
-        AttachParams {
-          handoff: Some(hid),
-          target: None,
-          fps: 20,
-          max_width: 1280,
-          quality: 70,
-        },
-        out_tx,
-        in_rx,
-      )
-      .await;
-    });
-
-    assert!(matches!(
-      out_rx.recv().await,
-      Some(ScreenServerMsg::Welcome { .. })
-    ));
-    assert!(matches!(
-      out_rx.recv().await,
-      Some(ScreenServerMsg::Frame { seq: 1, .. })
-    ));
-
-    in_tx
-      .send(ScreenClientMsg::Input(ScreenInput::Text {
-        text: "secret".into(),
-      }))
-      .await
-      .unwrap();
-    in_tx
-      .send(ScreenClientMsg::HandBack {
-        done: true,
-        note: Some("logged in".into()),
-      })
-      .await
-      .unwrap();
-
-    loop {
-      match out_rx.recv().await {
-        Some(ScreenServerMsg::Ended { reason }) => {
-          assert_eq!(reason, "handed back");
-          break;
-        }
-        Some(_) => continue,
-        None => panic!("stream ended without Ended"),
-      }
-    }
-    srv.await.unwrap();
-
-    let res = engine.handoff_result(&started.id).unwrap();
-    assert!(res.done);
-    assert_eq!(res.note.as_deref(), Some("logged in"));
-    engine.release_handoff(&started.id);
-    assert_eq!(backend.inputs.lock().unwrap().len(), 2);
+    started.finish(true, None, "done".into());
+    // After finishing, native desktop is accessible again.
+    assert!(
+      engine
+        .capture_for_agent(Some("display:0"), None)
+        .await
+        .is_ok()
+    );
   }
 
   #[tokio::test]
-  async fn desktop_tools_enforce_read_only_and_capture_to_scratch() {
+  async fn start_handoff_drains_in_flight_agent_capture_before_returning() {
+    let cap_started = Arc::new(Notify::new());
+    let cap_release = Arc::new(Notify::new());
+    let backend = FakeBackend::gated(cap_started.clone(), cap_release.clone());
+    let engine = DesktopEngine::with_backend(DesktopSettings::default(), backend);
+
+    let e1 = engine.clone();
+    let cap_task = tokio::spawn(async move { e1.capture_for_agent(Some("display:0"), None).await });
+    cap_started.notified().await;
+
+    let e2 = engine.clone();
+    let handoff_task =
+      tokio::spawn(async move { e2.start_handoff("t1", Some("window:0x1"), "log in").await });
+
+    // Give start_handoff time to set the hold and block on drain.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+      !handoff_task.is_finished(),
+      "start_handoff must wait for in-flight capture to drain"
+    );
+    // New agent captures are already blocked while draining.
+    assert!(
+      engine
+        .capture_for_agent(Some("display:0"), None)
+        .await
+        .is_err()
+    );
+
+    // Release the in-flight capture: both tasks now complete.
+    cap_release.notify_waiters();
+    assert!(cap_task.await.unwrap().is_ok());
+    let mut started = handoff_task.await.unwrap().unwrap();
+    started.finish(true, None, "done".into());
+  }
+
+  #[tokio::test]
+  async fn cancelling_handoff_releases_hold_and_closes_all_attached_viewers() {
+    let backend = FakeBackend::new();
+    let engine = DesktopEngine::with_backend(DesktopSettings::default(), backend);
+
+    let started = engine
+      .start_handoff("t1", Some("window:0x1"), "log in")
+      .await
+      .unwrap();
+    let hid = started.id.clone();
+
+    // Attach two viewers to the same handoff.
+    let spawn_viewer = |e: Arc<DesktopEngine>, hid: String| {
+      let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
+      let (frame_tx, _frame_rx) = watch::channel(None);
+      let (_in_tx, in_rx) = mpsc::channel(16);
+      let h = tokio::spawn(async move {
+        e.serve_session(
+          "desktop".into(),
+          AttachParams {
+            handoff: Some(hid),
+            target: None,
+            fps: 10,
+            max_width: 1280,
+            quality: 70,
+          },
+          ScreenSink {
+            control: ctrl_tx,
+            frame: frame_tx,
+          },
+          in_rx,
+        )
+        .await;
+      });
+      (h, ctrl_rx, _in_tx)
+    };
+
+    let (v1, mut rx1, _tx1) = spawn_viewer(engine.clone(), hid.clone());
+    let (v2, mut rx2, _tx2) = spawn_viewer(engine.clone(), hid);
+    assert!(matches!(
+      rx1.recv().await,
+      Some(ScreenServerMsg::Welcome { .. })
+    ));
+    assert!(matches!(
+      rx2.recv().await,
+      Some(ScreenServerMsg::Welcome { .. })
+    ));
+
+    // Drop `started` (simulating tool future cancellation).
+    drop(started);
+
+    // Both viewers immediately receive Ended, and the hold is released.
+    assert!(matches!(
+      tokio::time::timeout(Duration::from_secs(2), rx1.recv()).await,
+      Ok(Some(ScreenServerMsg::Ended { .. }))
+    ));
+    assert!(matches!(
+      tokio::time::timeout(Duration::from_secs(2), rx2.recv()).await,
+      Ok(Some(ScreenServerMsg::Ended { .. }))
+    ));
+    v1.await.unwrap();
+    v2.await.unwrap();
+    assert!(
+      engine
+        .capture_for_agent(Some("display:0"), None)
+        .await
+        .is_ok()
+    );
+  }
+
+  #[tokio::test]
+  async fn desktop_act_fails_closed_with_zero_backend_calls_when_approver_absent() {
     use crate::tools::Asker;
 
-    let backend = FakeBackend::new(vec![0xff, 0xd8, 0x01, 0xff, 0xd9]);
+    let backend = FakeBackend::new();
     let engine = DesktopEngine::with_backend(DesktopSettings::default(), backend.clone());
     let dir = tempfile::tempdir().unwrap();
     let thread: stitch_records::RecordId = "2026-12-02T140000Z-desktop-test".parse().unwrap();
     let asker = Asker {
       approver: None,
       read_only: false,
-      yolo: true,
+      yolo: false,
     };
-
-    // desktop_list
     let ctx = tools::CallCtx {
       node: "desktop",
       thread: &thread,
@@ -958,79 +1334,153 @@ mod tests {
       read_only: false,
       scratch: dir.path(),
     };
-    let listed = tools::call(&engine, &ctx, "desktop_list", &serde_json::json!({})).await;
-    assert!(listed.ok);
-    assert!(listed.output.contains("display:0"));
-
-    // desktop_capture writes image file into scratch
-    let cap = tools::call(&engine, &ctx, "desktop_capture", &serde_json::json!({})).await;
-    assert!(cap.ok);
-    assert_eq!(cap.images.len(), 1);
-    assert!(cap.images[0].path.exists());
-
-    // desktop_act refused in read-only thread
-    let ro_ctx = tools::CallCtx {
-      node: "desktop",
-      thread: &thread,
-      asker: &asker,
-      read_only: true,
-      scratch: dir.path(),
-    };
-    let denied = tools::call(
-      &engine,
-      &ro_ctx,
-      "desktop_act",
-      &serde_json::json!({"action": "click", "x": 10, "y": 20}),
-    )
-    .await;
-    assert!(!denied.ok);
-    assert!(denied.output.contains("read-only"));
-
-    // desktop_act succeeds when writable
-    let acted = tools::call(
+    let res = tools::call(
       &engine,
       &ctx,
       "desktop_act",
       &serde_json::json!({"action": "click", "x": 10, "y": 20}),
     )
     .await;
-    assert!(acted.ok);
-    assert_eq!(backend.inputs.lock().unwrap().len(), 1);
+    assert!(!res.ok);
+    assert!(res.output.contains("approval"));
+    assert_eq!(
+      backend.inputs.lock().unwrap().len(),
+      0,
+      "backend must receive zero calls when approver is absent"
+    );
+  }
+
+  #[tokio::test]
+  async fn viewer_disconnect_releases_held_buttons_and_keys_and_bounds_frames() {
+    let backend = FakeBackend::new();
+    let engine = DesktopEngine::with_backend(DesktopSettings::default(), backend.clone());
+
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(16);
+    let (frame_tx, mut frame_rx) = watch::channel(None);
+    let (in_tx, in_rx) = mpsc::channel(16);
+
+    let e = engine.clone();
+    let srv = tokio::spawn(async move {
+      e.serve_session(
+        "desktop".into(),
+        AttachParams {
+          handoff: None,
+          target: Some("display:0".into()),
+          fps: 20,
+          max_width: 1280,
+          quality: 70,
+        },
+        ScreenSink {
+          control: ctrl_tx,
+          frame: frame_tx,
+        },
+        in_rx,
+      )
+      .await;
+    });
+
+    assert!(matches!(
+      ctrl_rx.recv().await,
+      Some(ScreenServerMsg::Welcome { .. })
+    ));
+
+    // Hold down left mouse button and Shift key, then disconnect abruptly.
+    in_tx
+      .send(ScreenClientMsg::Input(ScreenInput::Button {
+        x: 50.0,
+        y: 60.0,
+        button: ScreenButton::Left,
+        down: true,
+      }))
+      .await
+      .unwrap();
+    in_tx
+      .send(ScreenClientMsg::Input(ScreenInput::Key {
+        key: "shift".into(),
+        action: ScreenKeyAction::Down,
+        modifiers: vec![],
+      }))
+      .await
+      .unwrap();
+
+    // Pause reading frames while several capture ticks run: only the single
+    // latest frame is retained (never an unbounded backlog).
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let latest = frame_rx.borrow_and_update().clone();
+    assert!(matches!(
+      latest,
+      Some(ScreenServerMsg::Frame { seq, .. }) if seq >= 2
+    ));
+
+    // Disconnect abruptly without sending Button up or Key up.
+    drop(in_tx);
+    assert!(matches!(
+      ctrl_rx.recv().await,
+      Some(ScreenServerMsg::Ended { .. })
+    ));
+    srv.await.unwrap();
+
+    let inputs = backend.inputs.lock().unwrap();
+    assert!(
+      inputs.iter().any(|(_, ev)| matches!(
+        ev,
+        ScreenInput::Button {
+          button: ScreenButton::Left,
+          down: false,
+          ..
+        }
+      )),
+      "disconnect must release held mouse button; got {inputs:?}"
+    );
+    assert!(
+      inputs.iter().any(|(_, ev)| matches!(
+        ev,
+        ScreenInput::Key {
+          key,
+          action: ScreenKeyAction::Up,
+          ..
+        } if key == "shift"
+      )),
+      "disconnect must release held key; got {inputs:?}"
+    );
   }
 
   #[cfg(all(unix, not(mobile)))]
   #[tokio::test]
-  async fn external_provider_lists_captures_and_takes_input() {
-    let script = r#"
-import base64, json, sys
+  async fn external_provider_never_replays_failed_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls.log");
+    let script = format!(
+      r#"
+import json, sys
 for line in sys.stdin:
   req = json.loads(line)
-  op = req["op"]
-  if op == "list":
-    print(json.dumps({"targets":[{"id":"s1","title":"Iso Surface","kind":"surface","width":800,"height":600,"interactive":True}]}), flush=True)
-  elif op == "capture":
-    print(json.dumps({"width":800,"height":600,"encoded_width":800,"encoded_height":600,"codec":"jpeg","data_b64":base64.b64encode(b"\xff\xd8\xff\xd9").decode()}), flush=True)
-  elif op == "input":
-    print(json.dumps({"ok": True}), flush=True)
-"#;
+  if req["op"] == "input":
+    with open({:?}, "a") as f:
+      f.write("input\n")
+    sys.exit(1)
+"#,
+      log.to_string_lossy()
+    );
     let mut providers = BTreeMap::new();
     providers.insert(
-      "demo".into(),
+      "once".into(),
       DesktopProviderConfig {
-        command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+        command: vec!["python3".into(), "-u".into(), "-c".into(), script],
         env: BTreeMap::new(),
       },
     );
-    let list = external::build_providers(&providers);
-    let p = &list[0];
-    let targets = p.list_targets().await.unwrap();
-    assert_eq!(targets.len(), 1);
-    assert_eq!(targets[0].id, "ext:demo:s1");
-    let frame = p.capture("s1", 800, 70).await.unwrap();
-    assert_eq!(frame.width, 800);
-    assert_eq!(frame.data, vec![0xff, 0xd8, 0xff, 0xd9]);
-    p.send_input("s1", &ScreenInput::Text { text: "ok".into() })
+    let p = &external::build_providers(&providers)[0];
+    let err = p
+      .send_input("s1", &ScreenInput::Text { text: "abc".into() })
       .await
-      .unwrap();
+      .unwrap_err();
+    assert!(!err.is_empty());
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+      logged.lines().count(),
+      1,
+      "failed input must never be replayed"
+    );
   }
 }

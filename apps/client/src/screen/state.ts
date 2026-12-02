@@ -8,7 +8,11 @@ export interface ScreenOpenOpts {
   thread?: string | null;
 }
 
-export interface ParsedHandoff {
+/**
+ * Typed server-supplied metadata for a desktop handoff question.
+ * Display text (`command` / `title`) is never parsed to classify approvals.
+ */
+export interface DesktopHandoffRef {
   node: string;
   handoff: string;
   target: string;
@@ -25,12 +29,13 @@ export function closeScreen() {
 }
 
 /**
- * Parses the structured marker emitted by `desktop_handoff`:
- * `[desktop-handoff:<node>:<handoff_id>:<target_id>]`
+ * Extracts typed server-supplied desktop handoff metadata from a question
+ * object. Returns null for any ordinary approval regardless of its text.
  */
-export function parseDesktopHandoff(text?: string | null): ParsedHandoff | null {
-  if (!text) return null;
-  const m = text.match(/\[desktop-handoff:([^:\]]+):([^:\]]+):([^\]]+)\]/);
-  if (!m || !m[1] || !m[2] || !m[3]) return null;
-  return { node: m[1], handoff: m[2], target: m[3] };
+export function desktopHandoffOf(
+  q: { desktop_handoff?: DesktopHandoffRef | null } | null | undefined,
+): DesktopHandoffRef | null {
+  const h = q?.desktop_handoff;
+  if (!h || !h.node || !h.handoff || !h.target) return null;
+  return h;
 }

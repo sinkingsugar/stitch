@@ -311,6 +311,10 @@ impl Lanes {
 }
 
 type Out = mpsc::UnboundedSender<Message>;
+/// Single-slot latest-frame channel for `Reply::ScreenFrame` so a slow
+/// WebSocket viewer never accumulates unbounded frames, while control and
+/// termination frames keep ordered delivery on `Out`.
+type ScreenFrameOut = tokio::sync::watch::Sender<Option<Message>>;
 
 /// Serves one request on a lane of its own: a connection to the node's
 /// handler, greeted, the request written, every reply tagged `id`. Ends
@@ -320,6 +324,7 @@ async fn lane(
   id: u64,
   first: Request,
   out: Out,
+  screen_frame: ScreenFrameOut,
   lanes: Arc<Mutex<Lanes>>,
   mut more: mpsc::UnboundedReceiver<Request>,
 ) {
@@ -401,7 +406,12 @@ async fn lane(
     }
     match serde_json::to_value(&reply) {
       Ok(r) => {
-        let _ = out.send(text(&json!({"id": id, "reply": r})));
+        let msg = text(&json!({"id": id, "reply": r}));
+        if kind == Kind::Screen && matches!(&reply, Reply::ScreenFrame { .. }) {
+          screen_frame.send_replace(Some(msg));
+        } else {
+          let _ = out.send(msg);
+        }
       }
       Err(e) => say_error(e.to_string()),
     }
@@ -609,11 +619,27 @@ where
 {
   let (mut sink, mut incoming) = ws.split();
   let (out, mut queue) = mpsc::unbounded_channel::<Message>();
+  let (screen_frame, mut screen_frame_rx) = tokio::sync::watch::channel::<Option<Message>>(None);
   let writer = tokio::spawn(async move {
-    while let Some(m) = queue.recv().await {
-      let close = matches!(m, Message::Close(_));
-      if sink.send(m).await.is_err() || close {
-        break;
+    loop {
+      tokio::select! {
+        biased;
+        m = queue.recv() => {
+          let Some(m) = m else { break };
+          let close = matches!(m, Message::Close(_));
+          if sink.send(m).await.is_err() || close {
+            break;
+          }
+        }
+        res = screen_frame_rx.changed() => {
+          if res.is_err() {
+            continue;
+          }
+          let m = screen_frame_rx.borrow_and_update().clone();
+          if let Some(m) = m && sink.send(m).await.is_err() {
+            break;
+          }
+        }
       }
     }
     let _ = sink.close().await;
@@ -709,7 +735,7 @@ where
           );
           continue;
         }
-        let (s, out, lanes) = (s.clone(), out.clone(), lanes.clone());
+        let (s, out, sf, lanes) = (s.clone(), out.clone(), screen_frame.clone(), lanes.clone());
         let (gate, count) = (gate.clone(), count.clone());
         running.spawn(async move {
           let permit = if gated {
@@ -717,12 +743,20 @@ where
           } else {
             None
           };
-          lane(s, id, request, out, lanes, rx).await;
+          lane(s, id, request, out, sf, lanes, rx).await;
           drop(permit);
           count.fetch_sub(1, SeqCst);
         });
       } else {
-        running.spawn(lane(s.clone(), id, request, out.clone(), lanes.clone(), rx));
+        running.spawn(lane(
+          s.clone(),
+          id,
+          request,
+          out.clone(),
+          screen_frame.clone(),
+          lanes.clone(),
+          rx,
+        ));
       }
     } else if let Some(f) = m.follow {
       if !greeted {
