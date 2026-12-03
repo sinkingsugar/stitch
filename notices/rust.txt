@@ -7,9 +7,9 @@ LICENSE file at the root of the repository. Other bundled components are
 listed in notices/README.md.
 
 Licenses used:
-  MIT License (605)
+  MIT License (606)
   ISC License (29)
-  Apache License 2.0 (23)
+  Apache License 2.0 (24)
   Unicode License v3 (20)
   BSD 3-Clause "New" or "Revised" License (10)
   Mozilla Public License 2.0 (7)
@@ -1771,6 +1771,7 @@ Apache License 2.0 (Apache-2.0)
 Used by:
   blake3 1.8.7 <https://github.com/BLAKE3-team/BLAKE3>
   constant_time_eq 0.4.2 <https://github.com/cesarb/constant_time_eq>
+  constant_time_eq 0.6.2 <https://codeberg.org/cesarb/constant_time_eq>
   dunce 1.0.5 <https://gitlab.com/kornelski/dunce>
   rmcp 3.11.0 <https://github.com/modelcontextprotocol/rust-sdk/>
   rpassword 7.5.4 <https://github.com/conradkleinespel/rpassword>
@@ -8759,6 +8760,35 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
+  cfb 0.16.0 <https://github.com/mdsteele/rust-cfb>
+
+MIT License
+
+Copyright (c) 2017 Matthew D. Steele
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+Used by:
   static_assertions 1.1.0 <https://github.com/nvzqz/static-assertions-rs>
 
 MIT License
@@ -9256,6 +9286,35 @@ Used by:
 MIT License
 
 Copyright (c) 2022-2025 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+Used by:
+  web-time 1.1.0 <https://github.com/daxpedda/web-time>
+
+MIT License
+
+Copyright (c) 2023 dAxpeDDa
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -9908,7 +9967,7 @@ Used by:
   parking 2.2.1 <https://github.com/smol-rs/parking>
   paste 1.0.15 <https://github.com/dtolnay/paste>
   pin-project-internal 1.1.13 <https://github.com/taiki-e/pin-project>
-  pin-project-lite 0.2.17 <https://github.com/taiki-e/pin-project-lite>
+  pin-project-lite 0.2.19 <https://github.com/taiki-e/pin-project-lite>
   pin-project 1.1.13 <https://github.com/taiki-e/pin-project>
   piper 0.2.5 <https://github.com/smol-rs/piper>
   polling 3.11.0 <https://github.com/smol-rs/polling>
@@ -9926,12 +9985,11 @@ Used by:
   serde_ignored 0.1.14 <https://github.com/dtolnay/serde-ignored>
   serde_json 1.0.154 <https://github.com/serde-rs/json>
   serde_repr 0.1.21 <https://github.com/dtolnay/serde-repr>
-  syn 1.0.109 <https://github.com/dtolnay/syn>
   syn 2.0.119 <https://github.com/dtolnay/syn>
   syn 3.0.9 <https://github.com/dtolnay/syn>
   thiserror-impl 2.0.21 <https://github.com/dtolnay/thiserror>
   thiserror 2.0.21 <https://github.com/dtolnay/thiserror>
-  typed-path 0.12.3 <https://github.com/chipsenkbeil/typed-path>
+  typed-path 0.13.0 <https://github.com/chipsenkbeil/typed-path>
   unicode-ident 1.0.27 <https://github.com/dtolnay/unicode-ident>
   utf-8 0.7.6 <https://github.com/SimonSapin/rust-utf8>
   zmij 1.0.23 <https://github.com/dtolnay/zmij>
@@ -10201,7 +10259,7 @@ MIT License (MIT)
 
 Used by:
   tracing-core 0.1.36 <https://github.com/tokio-rs/tracing>
-  zip 9.0.5 <https://github.com/zip-rs/zip2>
+  zip 9.9.0 <https://github.com/zip-rs/zip2>
 
 The MIT License (MIT)
 
@@ -10654,7 +10712,7 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  calamine 0.38.0 <https://github.com/tafia/calamine>
+  calamine 0.39.0 <https://github.com/tafia/calamine>
   quick-xml 0.42.0 <https://github.com/tafia/quick-xml>
 
 The MIT License (MIT)
