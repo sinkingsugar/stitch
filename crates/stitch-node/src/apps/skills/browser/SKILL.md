@@ -13,9 +13,10 @@ you. The user sees what you do (a glow, your cursor and labels) and can
 
 ### Calling the tools
 
-`browser_screenshot` is in your tool list: call it directly (a script
-cannot pass its image on to you). The other `browser_*` tools are lazy
-while the otter skill is on: not in your tool list, called with
+`browser_screenshot` is in your tool list: call it directly (from a
+script, its image comes back with otter_run's result). The other
+`browser_*` tools are lazy while the otter skill is on: not in your tool
+list, called with
 `Tool.Call` in `otter_run`, their parameters given below when you read this
 with `read_skill`. The result is each tool's text; several calls in one run
 go in order, so a navigation and the read after it are one step:

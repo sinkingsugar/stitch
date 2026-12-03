@@ -1519,6 +1519,11 @@ pub struct SkillGroup {
   pub name: &'static str,
   /// Its tools that stay in the tool list when the skill's are lazy.
   pub listed: &'static [&'static str],
+  /// Its tools that join the tool list once the skill is read with
+  /// `read_skill` in the thread (`NodeTools::activated`): tools that wait
+  /// on the user longer than a script may run. Discovery only: a tool the
+  /// thread is not offered (its group off, a profile, the node) stays out.
+  pub on_read: &'static [&'static str],
 }
 
 impl BuiltInSkill {
@@ -1691,8 +1696,8 @@ pub const SKILLS: &[BuiltInSkill] = &[
   },
   // For the `browser` tools (design §2.18), offered while a browser is
   // connected: `Shared::skills` leaves it out of the list otherwise. Its
-  // group's tools are lazy but `browser_screenshot`, whose image a
-  // script's `Tool.Call` cannot pass on (design §2.17).
+  // group's tools are lazy but `browser_screenshot`, kept at hand for the
+  // first look at a page (design §2.17).
   BuiltInSkill {
     name: "browser",
     description: "Work in the user's own Chrome (their profile, logged in as them) with the \
@@ -1704,6 +1709,26 @@ pub const SKILLS: &[BuiltInSkill] = &[
     group: Some(SkillGroup {
       name: "browser",
       listed: &["browser_screenshot"],
+      on_read: &[],
+    }),
+  },
+  // For the `desktop` tools (design §2.33), offered where the node's
+  // desktop is enabled: `Shared::skills` leaves it out otherwise. All its
+  // group's tools are lazy (a script's `Tool.Call` passes images on, design
+  // §2.17); `desktop_handoff`, which waits up to 30 minutes for the user,
+  // joins the tool list once the skill is read.
+  BuiltInSkill {
+    name: "desktop",
+    description: "See and act on this machine's screens (displays, windows, external surfaces) \
+      with the desktop_* tools: capture, click and type in logical coordinates, and hand the \
+      screen to the user for logins, 2FA, CAPTCHAs and stubborn UI.",
+    text: include_str!("skills/desktop/SKILL.md"),
+    files: &[],
+    lazy: true,
+    group: Some(SkillGroup {
+      name: "desktop",
+      listed: &[],
+      on_read: &["desktop_handoff"],
     }),
   },
 ];

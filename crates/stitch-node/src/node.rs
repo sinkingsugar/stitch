@@ -426,6 +426,9 @@ pub(crate) struct Shared {
   pub(crate) browsers: Arc<crate::browser::Browsers>,
   /// Desktop screen streaming, agent desktop tools and handoffs (`stitch/screen/1`).
   pub(crate) desktop: Arc<crate::desktop::DesktopEngine>,
+  /// The tools each thread's reading of a skill put in its tool list
+  /// (`SkillGroup::on_read`), kept for its next turns while the node runs.
+  pub(crate) activated: Mutex<HashMap<String, crate::tools::Activated>>,
   pub(crate) memory: Arc<crate::memory::Memory>,
   /// The MCP servers, started on first use.
   pub(crate) mcp: Arc<crate::mcp::Mcp>,
@@ -1154,6 +1157,18 @@ impl Shared {
         .filter(|g| group_offered(selection, fixer, g))
         .collect(),
       remote_skills: selection.remote_skills.clone(),
+      // A thread's: what reading a skill listed stays for its next turns;
+      // a call outside a thread starts with nothing.
+      activated: match thread {
+        Some(t) => self
+          .activated
+          .lock()
+          .expect("activated lock")
+          .entry(t.to_string())
+          .or_default()
+          .clone(),
+        None => Default::default(),
+      },
       edits,
       started: std::time::Instant::now(),
       attended: client_env.is_some(),
@@ -1462,14 +1477,19 @@ impl Shared {
     out.extend(own);
     // Stitch's own, unless the user's or the place's takes the name;
     // `edge-talk` only where edge talk's database is, `browser` only while
-    // a browser is linked and enabled (its tools are offered then only).
+    // a browser is linked and enabled, `desktop` only where the node's
+    // desktop is enabled (their tools are offered then only).
     let edge_talk = crate::otter::edge_talk::db().is_some();
     let browser = self.browsers.any_enabled();
+    let desktop = self.desktop.enabled();
     for b in crate::apps::SKILLS {
       if b.name == crate::otter::edge_talk::SKILL && !edge_talk {
         continue;
       }
       if b.name == "browser" && !browser {
+        continue;
+      }
+      if b.name == "desktop" && !desktop {
         continue;
       }
       if !out.iter().any(|s| s.name == b.name) {
@@ -1885,17 +1905,22 @@ impl Shared {
     let top = self.place_dir(place);
     // A skill's lazy tools are named in its line (design §2.17).
     let otter = self.otter_tools(place, selection);
-    // Stitch's own `browser` skill goes with the tools it is about: not
-    // listed where the thread is never given them (group off, a fixer).
+    // Stitch's own skills about a group (`browser`, `desktop`) go with the
+    // tools they are about: not listed where the thread is never given
+    // them (group off, a fixer for the browser).
     let fixer = selection.bound.is_none()
       && thread.is_some_and(|t| crate::selfimprove::in_fixer_mode(self, t));
-    let browser = group_offered(selection, fixer, "browser");
     let skills: Vec<crate::context::Skill> = self
       .skills_for(place, selection)
       .into_iter()
       .filter(|s| selection.skill_on(&s.name))
       .filter(|s| {
-        browser || !(s.name == "browser" && s.from.as_deref() == Some(crate::apps::BUILT_IN))
+        s.from.as_deref() != Some(crate::apps::BUILT_IN)
+          || crate::apps::SKILLS
+            .iter()
+            .find(|b| b.name == s.name)
+            .and_then(|b| b.group.as_ref())
+            .is_none_or(|g| group_offered(selection, fixer, g.name))
       })
       .map(|mut s| {
         s.lazy_tools = otter
@@ -3133,6 +3158,7 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     web,
     browsers,
     desktop,
+    activated: Default::default(),
     memory,
     mcp: crate::mcp::Mcp::with_vault(data, vault.clone()),
     scripts: Default::default(),

@@ -190,10 +190,11 @@ five dates, a search then a read of each hit.
   rest of the code asks for its own effects as usual.
 - A failed call fails the shard with the tool's message: `Maybe` catches
   it (Maybe may log, so a run with it asks once for itself).
-- Images a tool returns are left out, with a note: call that tool directly
-  to see them.
+- Images a tool returns (a screenshot, a capture) come back with
+  `otter_run`'s result, at most 8 a run (the latest); the String says so.
 - Not callable: `otter_run`, `spawn`, `send`, `wait`, `cancel`, `wake_at`,
-  `schedule`. Only in `otter_run`: a skill's tool script has no tools to
+  `schedule`, and `desktop_handoff` (it waits for the user longer than a
+  run lasts: call it directly). Only in `otter_run`: a skill's tool script has no tools to
   call.
 - A Tool.Call takes the previous output as its arguments: start its line
   with the table (`{} | Tool.Call("x")`), not after a `Log`.

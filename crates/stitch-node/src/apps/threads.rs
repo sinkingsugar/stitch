@@ -36,10 +36,10 @@ use crate::{Error, Result};
 pub const NEEDS_FILE: &str = "stitch-app.json";
 /// Built-in tool groups an app may not declare: they reach outside its
 /// family (`weave`), into every conversation (`memory`), act as the user
-/// (`browser`, `apps`), or reach the node itself (`shell`: any process of
-/// the user's account can talk to the node's socket and read its records,
-/// and a command line cannot be confined to the family).
-const UNDECLARABLE: &[&str] = &["weave", "memory", "apps", "browser", "shell"];
+/// (`browser`, `desktop`, `apps`), or reach the node itself (`shell`: any
+/// process of the user's account can talk to the node's socket and read
+/// its records, and a command line cannot be confined to the family).
+const UNDECLARABLE: &[&str] = &["weave", "memory", "apps", "browser", "desktop", "shell"];
 /// The Otter tools that run code a thread writes: never granted unasked.
 const OTTER_LANGUAGE: &[&str] = &["otter_run", "otter_check", "otter_describe", "otter_search"];
 /// Defaults, filled in when the manifest says nothing, so the grant lists
@@ -263,10 +263,15 @@ impl ThreadNeeds {
           "tools: `{t}` turns something off; list only what the threads need (the rest is off)"
         ));
       }
-      if let Some(g) = UNDECLARABLE
-        .iter()
-        .find(|g| crate::toolset::matches_group(&e.pattern, g))
-      {
+      // The group, or any of its tools (`desktop_capture`, `browser_*`).
+      if let Some(g) = UNDECLARABLE.iter().find(|g| {
+        crate::toolset::matches_group(&e.pattern, g)
+          || crate::toolset::GROUPS
+            .iter()
+            .filter(|(n, _)| n == *g)
+            .flat_map(|(_, tools)| tools.iter())
+            .any(|t| crate::mcp::glob(&e.pattern, t))
+      }) {
         return Err(format!(
           "tools: `{t}` would give the app's threads `{g}`, which an app may not have (design \
            §2.22: {})",
@@ -3012,6 +3017,13 @@ mod tests {
       (json!({"threads": {"tools": ["memory"]}}), "memory"),
       (json!({"threads": {"tools": ["*"]}}), "may not have"),
       (json!({"threads": {"tools": ["browser"]}}), "browser"),
+      (json!({"threads": {"tools": ["desktop"]}}), "desktop"),
+      (json!({"threads": {"tools": ["browser_act"]}}), "browser"),
+      (json!({"threads": {"tools": ["desktop_*"]}}), "desktop"),
+      (
+        json!({"threads": {"tools": ["desktop_capture"]}}),
+        "desktop",
+      ),
       (
         json!({"threads": {"tools": ["-shell"]}}),
         "turns something off",
@@ -3058,7 +3070,7 @@ mod tests {
     };
     assert!(sel.group_on("viewer"));
     for g in [
-      "shell", "weave", "memory", "web", "files", "browser", "apps",
+      "shell", "weave", "memory", "web", "files", "browser", "desktop", "apps",
     ] {
       assert!(!sel.group_on(g), "{g}");
     }

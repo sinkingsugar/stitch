@@ -642,9 +642,10 @@ impl OtterTools {
       language::run(&req, &cwd, read_only, timeout, &cancel, calls)
     });
     let waiting = super::calls::Waiting::default();
+    let passed = super::calls::Passed::default();
     let mut ran = match (dispatch, served) {
       (Some(d), Some(rx)) => {
-        super::calls::serve(&thread.to_string(), running, rx, d, &waiting).await
+        super::calls::serve(&thread.to_string(), running, rx, d, &waiting, &passed).await
       }
       _ => running.await,
     }
@@ -665,6 +666,10 @@ impl OtterTools {
         t
       }
     }));
+    // The images its calls returned (`desktop_capture`'s, a screenshot's),
+    // at most `MAX_IMAGES`, the latest: the model sees them, as when it
+    // calls those tools directly.
+    std::mem::take(&mut *passed.lock().unwrap()).pass_on(&mut out);
     if approved {
       out.output = format!("(approved by the user)\n{}", out.output);
     }
@@ -1148,6 +1153,93 @@ mod tests {
     assert!(!out.ok, "{}", out.output);
     assert!(out.output.contains("timed out"), "{}", out.output);
     assert!(!out.output.contains("approval"), "{}", out.output);
+  }
+
+  /// Images a script's calls return (`desktop_capture`'s screenshots) go
+  /// on with `otter_run`'s result, the latest `MAX_IMAGES`, a note saying
+  /// how many were left out; `desktop_handoff` is refused, never run, the
+  /// model told to call it directly.
+  #[tokio::test]
+  async fn tool_call_images_go_on_with_otter_run_capped_and_handoffs_are_direct() {
+    use super::super::calls::MAX_IMAGES;
+    let mut s = setup(Default::default());
+    s.tools.language = true;
+    let t = thread();
+    let seen: Arc<StdMutex<Vec<String>>> = Arc::default();
+    let kept = seen.clone();
+    let d: &super::super::calls::Dispatch<'static> = &move |n: String, i: Value| {
+      kept.lock().unwrap().push(n.clone());
+      Box::pin(async move {
+        let k = i["n"].as_i64().unwrap_or(0);
+        let mut o = ToolOutcome::ok(format!("captured {k}"));
+        if n == "desktop_capture" {
+          o.images.push(crate::tools::ToolImage {
+            path: format!("/tmp/shot-{k}.png").into(),
+            media_type: "image/png".into(),
+          });
+        }
+        o
+      }) as BoxFuture<'static, ToolOutcome>
+    };
+    let run = |c: String| {
+      let (tools, t) = (&s.tools, &t);
+      async move { tools.call_with(t, "otter_run", &code(&c), Some(d)).await }
+    };
+    // One capture: its image is otter_run's, the script told so.
+    let out = run("{target: \"display:0\" n: 1} | Tool.Call(\"desktop_capture\")".into()).await;
+    assert!(out.ok, "{}", out.output);
+    assert_eq!(
+      out.output,
+      "root: \"captured 1\\n[1 image passed on with otter_run's result]\""
+    );
+    let paths: Vec<String> = out
+      .images
+      .iter()
+      .map(|i| i.path.display().to_string())
+      .collect();
+    assert_eq!(paths, ["/tmp/shot-1.png"]);
+    // More than the cap: the latest kept, in order, and a note.
+    let total = MAX_IMAGES + 2;
+    let mut c: String = (1..=total)
+      .map(|k| format!("{{n: {k}}} | Tool.Call(\"desktop_capture\") = s{k}\n"))
+      .collect();
+    c.push_str(&format!("s{total}"));
+    let out = run(c).await;
+    assert!(out.ok, "{}", out.output);
+    let paths: Vec<String> = out
+      .images
+      .iter()
+      .map(|i| i.path.display().to_string())
+      .collect();
+    let want: Vec<String> = (3..=total).map(|k| format!("/tmp/shot-{k}.png")).collect();
+    assert_eq!(paths, want);
+    assert!(
+      out.output.contains(&format!(
+        "[2 earlier images from Tool.Call left out: otter_run passes on at most {MAX_IMAGES} \
+         images, the latest"
+      )),
+      "{}",
+      out.output
+    );
+    // A tool without images adds nothing.
+    let out = run("{n: 1} | Tool.Call(\"desktop_list\")".into()).await;
+    assert!(out.ok && out.images.is_empty(), "{}", out.output);
+    assert_eq!(out.output, "root: \"captured 1\"");
+    // desktop_handoff: refused before it runs, the model told to call it
+    // directly (a handoff waits up to 30 minutes, past otter_run's limit).
+    seen.lock().unwrap().clear();
+    let out = run("{reason: \"log in\"} | Tool.Call(\"desktop_handoff\")".into()).await;
+    assert!(!out.ok, "{}", out.output);
+    assert!(
+      out
+        .output
+        .contains("desktop_handoff cannot be called from a script")
+        && out.output.contains("Call desktop_handoff directly")
+        && out.output.contains("read_skill"),
+      "{}",
+      out.output
+    );
+    assert!(seen.lock().unwrap().is_empty(), "the handoff never ran");
   }
 
   #[tokio::test]

@@ -1246,9 +1246,16 @@ mod tests {
           Some(calls),
         )
       });
-      super::super::calls::serve("t", running, rx, &dispatch, &Default::default())
-        .await
-        .unwrap()
+      super::super::calls::serve(
+        "t",
+        running,
+        rx,
+        &dispatch,
+        &Default::default(),
+        &Default::default(),
+      )
+      .await
+      .unwrap()
     })
   }
 

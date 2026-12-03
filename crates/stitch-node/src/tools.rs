@@ -202,6 +202,10 @@ pub const STEPS_SESSION: &str = "steps";
 /// No tools: a plain chat.
 pub struct NoTools;
 
+/// Lazy tools of a thread listed after all, its skill read
+/// (`NodeTools::activated`), shared by its turns (`Shared::activated`).
+pub(crate) type Activated = Arc<std::sync::Mutex<std::collections::BTreeSet<&'static str>>>;
+
 /// The node's built-in tools, shared by attached and detached threads.
 pub(crate) struct NodeTools {
   pub shell: ShellTools,
@@ -230,6 +234,9 @@ pub(crate) struct NodeTools {
   pub groups: Vec<&'static str>,
   /// Its skills whose files are another node's, for `read_skill`.
   pub remote_skills: Vec<crate::toolset::RemoteSkill>,
+  /// Lazy tools the thread's reading of their skill put in its tool list
+  /// (`SkillGroup::on_read`): discovery only, never what it is offered.
+  pub activated: Activated,
   /// `write_file` and `edit_file`: where they run at once, and the asking.
   pub edits: crate::edits::Editing,
   /// When this loop started: a Stop pressed in the browser after it ends
@@ -372,7 +379,7 @@ impl NodeTools {
   /// and not among those it keeps listed, and `otter_run` there to call
   /// it (without the `otter` skill, they are listed as before).
   fn lazy_behind(&self, name: &str) -> Option<&'static str> {
-    if !self.otter.language {
+    if !self.otter.language || self.activated.lock().expect("activated").contains(name) {
       return None;
     }
     crate::apps::SKILLS
@@ -397,6 +404,39 @@ impl NodeTools {
         .filter(|d| self.lazy_behind(&d.name) == Some(skill)),
     );
     out
+  }
+
+  /// Lists the tools `skill`'s group brings when read
+  /// (`SkillGroup::on_read`), for this turn's next steps and the thread's
+  /// next turns: those that are lazy behind it here, so only tools the
+  /// thread is offered (its group on, the node's, a profile's) and never
+  /// more than discovery. The ones listed so (now or by an earlier read).
+  fn activate(&self, skill: &str) -> Vec<&'static str> {
+    let Some(b) = crate::apps::SKILLS.iter().find(|b| b.name == skill) else {
+      return Vec::new();
+    };
+    let Some(g) = &b.group else {
+      return Vec::new();
+    };
+    if g.on_read.is_empty() || !self.on(g.name) {
+      return Vec::new();
+    }
+    let offered: Vec<String> = self.offered().into_iter().map(|d| d.name).collect();
+    let now: Vec<&'static str> = g
+      .on_read
+      .iter()
+      .copied()
+      .filter(|t| offered.iter().any(|o| o == t))
+      .filter(|t| {
+        self.lazy_behind(t) == Some(b.name) || self.activated.lock().expect("activated").contains(t)
+      })
+      .collect();
+    self
+      .activated
+      .lock()
+      .expect("activated")
+      .extend(now.iter().copied());
+    now
   }
 
   /// `read_skill` is offered: skills not here, or with lazy tools.
@@ -799,7 +839,27 @@ impl NodeTools {
       "read_skill" => {
         let wanted = input.get("name").and_then(Value::as_str).unwrap_or("");
         let file = input.get("file").and_then(Value::as_str);
-        let lazy = crate::otter::lazy_section(&self.lazy_defs(wanted)).unwrap_or_default();
+        // Stitch's own skill read whole: the tools its group brings when
+        // read join the tool list (discovery only), and leave its lazy
+        // section.
+        let listed = match self.remote_skills.iter().find(|k| k.name == wanted) {
+          Some(k) if k.node == crate::apps::BUILT_IN && file.is_none() => self.activate(wanted),
+          _ => Vec::new(),
+        };
+        let mut lazy = crate::otter::lazy_section(&self.lazy_defs(wanted)).unwrap_or_default();
+        if !listed.is_empty() {
+          lazy.push_str(&format!(
+            "\n\n[Now in your tool list: {}. Call {} directly, by name, never with Tool.Call: \
+             {} for the user longer than a script may run.]",
+            listed.join(", "),
+            if listed.len() == 1 { "it" } else { "them" },
+            if listed.len() == 1 {
+              "it waits"
+            } else {
+              "they wait"
+            },
+          ));
+        }
         let here = self
           .otter
           .lazy_skills()

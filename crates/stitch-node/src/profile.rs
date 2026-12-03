@@ -113,11 +113,12 @@ fn entry_takes(entry: &str, tool: &str) -> bool {
 }
 
 /// The tools of the groups that reach past the turn, never allowed to an
-/// untrusted profile: `NEVER_UNTRUSTED`, the shell's and the browser's.
+/// untrusted profile: `NEVER_UNTRUSTED`, the shell's, the browser's and the
+/// desktop's (they act on the user's machine as the user).
 fn never_untrusted() -> Vec<&'static str> {
   let mut out: Vec<&'static str> = NEVER_UNTRUSTED.to_vec();
   for (g, tools) in GROUPS {
-    if matches!(*g, "shell" | "browser") {
+    if matches!(*g, "shell" | "browser" | "desktop") {
       out.extend(tools.iter().copied());
     }
   }
@@ -507,6 +508,11 @@ mod tests {
       "*",
       "sub*",
       "browser",
+      "desktop",
+      "desktop_capture",
+      "desktop_act",
+      "desktop_handoff",
+      "desktop_*",
     ] {
       assert!(
         p(serde_json::json!({"tools": [bad]})).is_err(),

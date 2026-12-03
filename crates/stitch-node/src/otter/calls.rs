@@ -3,7 +3,8 @@
 //! - **The shard** takes the arguments (a table, or none) as its input and
 //!   the tool's name as its parameter, and outputs the tool's text result.
 //!   A failed call fails the shard with what the tool said, so `Maybe`
-//!   catches it. Images are left out, with a note.
+//!   catches it. Images it returns go on with `otter_run`'s result
+//!   ([`MAX_IMAGES`], the latest), the String noting them.
 //! - **Dispatch:** `otter_run` inserts a [`ToolCalls`] service into its
 //!   mesh: the sending end of a channel. The shard sends each call on it
 //!   and waits for the answer; `otter_run`'s own call, still running in
@@ -45,7 +46,7 @@ use otter_io::IoTask;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::tools::{BoxFuture, ToolOutcome};
+use crate::tools::{BoxFuture, ToolImage, ToolOutcome};
 
 /// The shard's name.
 pub(crate) const NAME: &str = "Tool.Call";
@@ -64,6 +65,53 @@ pub(crate) const REFUSED: [&str; 9] = [
   "schedule",
   "subscribe",
 ];
+
+/// Tools a script may not call because they wait on the user far longer
+/// than `otter_run` may run (a handoff waits up to 30 minutes): called
+/// directly, they keep their own wait, approval and cancellation.
+pub(crate) const DIRECT_ONLY: [&str; 1] = ["desktop_handoff"];
+
+/// Images a script's calls return, passed on with `otter_run`'s result at
+/// most: the latest kept, a note for the rest.
+pub(crate) const MAX_IMAGES: usize = 8;
+
+/// The images a script's calls returned, for `otter_run`'s result: the
+/// latest [`MAX_IMAGES`], and how many were left out.
+#[derive(Debug, Default)]
+pub(crate) struct Images {
+  pub kept: std::collections::VecDeque<ToolImage>,
+  pub dropped: usize,
+}
+
+/// [`Images`], filled by the calls a run serves.
+pub(crate) type Passed = Arc<std::sync::Mutex<Images>>;
+
+impl Images {
+  /// Keeps `images`, the oldest left out past the cap.
+  fn add(&mut self, images: Vec<ToolImage>) {
+    for i in images {
+      self.kept.push_back(i);
+      if self.kept.len() > MAX_IMAGES {
+        self.kept.pop_front();
+        self.dropped += 1;
+      }
+    }
+  }
+
+  /// Puts the kept images on `out` (`otter_run`'s outcome), with a note
+  /// when some were left out.
+  pub(crate) fn pass_on(self, out: &mut ToolOutcome) {
+    if self.dropped > 0 {
+      out.output.push_str(&format!(
+        "\n[{} earlier image{} from Tool.Call left out: otter_run passes on at most {MAX_IMAGES} \
+         images, the latest; capture again, or split the work over several runs, to see more]",
+        self.dropped,
+        if self.dropped == 1 { "" } else { "s" },
+      ));
+    }
+    out.images.extend(self.kept);
+  }
+}
 
 tokio::task_local! {
   /// Set while a script's call runs: questions it asks say so
@@ -145,20 +193,24 @@ pub(crate) type Dispatch<'a> =
 /// Runs `work` (the script of `thread`) while serving its calls through
 /// `dispatch`: several at once when the script makes them so. When `work`
 /// ends, calls still in flight are dropped. Those waiting on the user's
-/// approval when dropped stay in `waiting`.
+/// approval when dropped stay in `waiting`; the images calls return go to
+/// `passed`, for `otter_run`'s result.
 pub(crate) async fn serve<T>(
   thread: &str,
   work: impl Future<Output = T>,
   mut calls: mpsc::UnboundedReceiver<Call>,
   dispatch: &Dispatch<'_>,
   waiting: &Waiting,
+  passed: &Passed,
 ) -> T {
   let mut work = std::pin::pin!(work);
   let mut inflight = FuturesUnordered::new();
   loop {
     tokio::select! {
       done = &mut work => return done,
-      Some(call) = calls.recv() => inflight.push(answer(thread, call, dispatch, waiting.clone())),
+      Some(call) = calls.recv() => {
+        inflight.push(answer(thread, call, dispatch, waiting.clone(), passed.clone()));
+      }
       Some(()) = inflight.next(), if !inflight.is_empty() => {}
     }
   }
@@ -166,18 +218,20 @@ pub(crate) async fn serve<T>(
 
 /// One call: refused, or run with its questions marked, until the script
 /// stops waiting for it.
-async fn answer(thread: &str, call: Call, dispatch: &Dispatch<'_>, waiting: Waiting) {
+async fn answer(
+  thread: &str,
+  call: Call,
+  dispatch: &Dispatch<'_>,
+  waiting: Waiting,
+  passed: Passed,
+) {
   let Call {
     name,
     input,
     mut reply,
   } = call;
-  if REFUSED.contains(&name.as_str()) {
-    let _ = reply.send(Err(format!(
-      "{name} cannot be called from a script (Tool.Call): call it directly. A script may call \
-       any other tool the thread has, but not otter_run, nor spawn, self_improve, send, wait, cancel, wake_at \
-       or schedule"
-    )));
+  if let Some(why) = refused(&name) {
+    let _ = reply.send(Err(why));
     return;
   }
   let mut out = tokio::select! {
@@ -188,17 +242,40 @@ async fn answer(thread: &str, call: Call, dispatch: &Dispatch<'_>, waiting: Wait
   if let Some(s) = out.spent.take() {
     crate::tools::also_spent(s);
   }
+  // Its images go on with `otter_run`'s result (at most `MAX_IMAGES`).
+  let images = std::mem::take(&mut out.images);
+  let shown = images.len();
+  passed.lock().unwrap().add(images);
   if let Some(w) = dropped(thread, &name, &out) {
     eprintln!("{w}");
   }
-  let _ = reply.send(text_of(&name, out));
+  let _ = reply.send(text_of(&name, out, shown));
+}
+
+/// Why a script may not call `name`, if it may not.
+fn refused(name: &str) -> Option<String> {
+  if REFUSED.contains(&name) {
+    return Some(format!(
+      "{name} cannot be called from a script (Tool.Call): call it directly. A script may call \
+       any other tool the thread has, but not otter_run, nor spawn, self_improve, send, wait, \
+       cancel, wake_at, schedule or subscribe"
+    ));
+  }
+  if DIRECT_ONLY.contains(&name) {
+    return Some(format!(
+      "{name} cannot be called from a script (Tool.Call): it waits for the user (up to 30 \
+       minutes), longer than otter_run may run. Call {name} directly, by name, so it can wait \
+       for the user: it is in your tool list once you read its skill with read_skill"
+    ));
+  }
+  None
 }
 
 /// The node log's warning when a script's call of `name` loses images of
-/// its result: to see whether models call image-returning tools from
-/// scripts, now that most browser tools are lazy (design §2.17).
+/// its result: those it made for the reply (`generate_image`), which
+/// `otter_run` does not pass on, as it does the others (design §2.17).
 fn dropped(thread: &str, name: &str, out: &ToolOutcome) -> Option<String> {
-  let images = out.images.len() + out.generated.len();
+  let images = out.generated.len();
   (images > 0).then(|| {
     format!(
       "otter: warning: thread {thread}: Tool.Call({name}) in otter_run dropped {images} \
@@ -209,13 +286,20 @@ fn dropped(thread: &str, name: &str, out: &ToolOutcome) -> Option<String> {
 }
 
 /// What the script gets of an outcome: its text, without the note that
-/// the user approved it, and a note for the images it cannot have.
-fn text_of(name: &str, out: ToolOutcome) -> std::result::Result<String, String> {
+/// the user approved it, a note for the `passed` images that go on with
+/// `otter_run`'s result, and one for those it cannot have.
+fn text_of(name: &str, out: ToolOutcome, passed: usize) -> std::result::Result<String, String> {
   let mut text = out
     .output
     .strip_prefix("(approved by the user)\n")
     .map(str::to_owned)
     .unwrap_or(out.output);
+  if passed > 0 {
+    text.push_str(&format!(
+      "\n[{passed} image{} passed on with otter_run's result]",
+      if passed == 1 { "" } else { "s" },
+    ));
+  }
   let images = out.images.len() + out.generated.len();
   if images > 0 {
     text.push_str(&format!(
@@ -247,8 +331,10 @@ const HELP: &str = "`{video: \"dQw4w9WgXcQ\"} | Tool.Call(\"youtube_video\")`: t
   fails the shard with the tool's message, so `Maybe` catches it. Each call is approved as \
   the tool is when the model calls it (the rules, yolo, `[otter] allow`, \"always\" answers, \
   read-only threads), the question saying it comes from otter_run; otter_run itself never \
-  asks because of Tool.Call. Images a tool returns are left out, with a note. Not callable: \
-  otter_run, spawn, self_improve, send, wait, cancel, wake_at, schedule. Only in otter_run: elsewhere (a \
+  asks because of Tool.Call. Images a tool returns go on with otter_run's result (at most 8 a \
+  run, the latest), the String noting them. Not callable: otter_run, spawn, self_improve, send, \
+  wait, cancel, wake_at, schedule, subscribe, and desktop_handoff (it waits for the user longer \
+  than a run lasts: call it directly). Only in otter_run: elsewhere (a \
   skill's tool, a schedule's check) it fails, there being no tools there. Calls on several \
   wires run at once.";
 
@@ -344,39 +430,148 @@ pub(crate) static APPROVAL_CATALOG: &[&ShardType] =
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::tools::ToolImage;
+
+  fn image(n: usize) -> ToolImage {
+    ToolImage {
+      path: format!("/x{n}.png").into(),
+      media_type: "image/png".into(),
+    }
+  }
 
   #[test]
-  fn a_script_gets_the_text_without_images_or_the_approval_note() {
-    let mut out = ToolOutcome::ok("(approved by the user)\nseen");
-    out.images.push(ToolImage {
-      path: "/x.png".into(),
+  fn a_script_gets_the_text_without_the_approval_note_and_a_note_for_images() {
+    let out = ToolOutcome::ok("(approved by the user)\nseen");
+    // Its images passed on with otter_run's result.
+    assert_eq!(
+      text_of("view_file", out.clone(), 1),
+      Ok("seen\n[1 image passed on with otter_run's result]".into())
+    );
+    let mut failed = out.clone();
+    failed.ok = false;
+    assert_eq!(
+      text_of("view_file", failed, 2),
+      Err("seen\n[2 images passed on with otter_run's result]".into())
+    );
+    assert_eq!(
+      text_of("x", ToolOutcome::ok("plain"), 0),
+      Ok("plain".into())
+    );
+    // Images made for the reply are not passed on: a note, and the node's
+    // log says so, naming the thread and the tool.
+    let mut made = ToolOutcome::ok("made");
+    made.generated.push(stitch_records::Attachment {
+      hash: stitch_records::BlobHash::of(b"png"),
       media_type: "image/png".into(),
+      name: None,
+      bytes: 3,
     });
     assert_eq!(
-      text_of("view_file", out.clone()),
-      Ok("seen\n[1 image not shown: call view_file directly to see it]".into())
+      text_of("generate_image", made.clone(), 0),
+      Ok("made\n[1 image not shown: call generate_image directly to see it]".into())
     );
-    out.images.push(out.images[0].clone());
-    out.ok = false;
     assert_eq!(
-      text_of("view_file", out),
-      Err("seen\n[2 images not shown: call view_file directly to see them]".into())
-    );
-    assert_eq!(text_of("x", ToolOutcome::ok("plain")), Ok("plain".into()));
-    // The node's log says so, naming the thread and the tool.
-    let mut shot = ToolOutcome::ok("seen");
-    shot.images.push(ToolImage {
-      path: "/x.png".into(),
-      media_type: "image/png".into(),
-    });
-    assert_eq!(
-      dropped("t1", "browser_screenshot", &shot).as_deref(),
+      dropped("t1", "generate_image", &made).as_deref(),
       Some(
-        "otter: warning: thread t1: Tool.Call(browser_screenshot) in otter_run dropped 1 image \
+        "otter: warning: thread t1: Tool.Call(generate_image) in otter_run dropped 1 image \
          of its result (the script got a note)"
       )
     );
+    let mut shot = ToolOutcome::ok("seen");
+    shot.images.push(image(0));
+    assert_eq!(dropped("t1", "browser_screenshot", &shot), None);
     assert_eq!(dropped("t1", "x", &ToolOutcome::ok("plain")), None);
+  }
+
+  #[test]
+  fn images_are_capped_to_the_latest_with_a_note() {
+    let mut kept = Images::default();
+    kept.add(vec![image(1), image(2)]);
+    let mut out = ToolOutcome::ok("root: 1");
+    std::mem::take(&mut kept).pass_on(&mut out);
+    assert_eq!(out.output, "root: 1");
+    assert_eq!(out.images, vec![image(1), image(2)]);
+    for n in 0..MAX_IMAGES + 3 {
+      kept.add(vec![image(n)]);
+    }
+    assert_eq!(kept.dropped, 3);
+    let mut out = ToolOutcome::ok("root: 1");
+    kept.pass_on(&mut out);
+    assert_eq!(
+      out.images,
+      (3..MAX_IMAGES + 3).map(image).collect::<Vec<_>>()
+    );
+    assert_eq!(
+      out.output,
+      format!(
+        "root: 1\n[3 earlier images from Tool.Call left out: otter_run passes on at most \
+         {MAX_IMAGES} images, the latest; capture again, or split the work over several runs, \
+         to see more]"
+      )
+    );
+  }
+
+  #[test]
+  fn handoffs_are_refused_with_how_to_call_them() {
+    let why = refused("desktop_handoff").unwrap();
+    assert!(
+      why.contains("Call desktop_handoff directly") && why.contains("read_skill"),
+      "{why}"
+    );
+    assert!(refused("spawn").unwrap().contains("call it directly"));
+    assert_eq!(refused("desktop_capture"), None);
+    assert_eq!(refused("browser_handoff"), None);
+  }
+
+  /// `serve`: an image-returning call's images reach `passed` (capped),
+  /// and a refused call never reaches the dispatcher.
+  #[tokio::test]
+  async fn serve_passes_images_on_and_never_dispatches_a_handoff() {
+    let (calls, rx) = ToolCalls::new();
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let kept = seen.clone();
+    let dispatch = move |n: String, i: Value| -> BoxFuture<'static, ToolOutcome> {
+      kept.lock().unwrap().push(n);
+      Box::pin(async move {
+        let k = i["n"].as_u64().unwrap_or(0) as usize;
+        let mut o = ToolOutcome::ok(format!("shot {k}"));
+        o.images.push(image(k));
+        o
+      })
+    };
+    let passed = Passed::default();
+    let work = async {
+      let mut got = Vec::new();
+      for (name, n) in std::iter::once(("desktop_handoff", 0))
+        .chain((1..=MAX_IMAGES + 1).map(|n| ("desktop_capture", n)))
+      {
+        let (reply, answer) = oneshot::channel();
+        calls
+          .tx
+          .send(Call {
+            name: name.into(),
+            input: serde_json::json!({"n": n}),
+            reply,
+          })
+          .unwrap();
+        got.push(answer.await.unwrap());
+      }
+      got
+    };
+    let got = serve("t", work, rx, &dispatch, &Default::default(), &passed).await;
+    assert!(
+      got[0].as_ref().is_err_and(|e| e.contains("directly")),
+      "{got:?}"
+    );
+    assert_eq!(
+      got[1],
+      Ok("shot 1\n[1 image passed on with otter_run's result]".into())
+    );
+    assert!(!seen.lock().unwrap().iter().any(|n| n == "desktop_handoff"));
+    let p = std::mem::take(&mut *passed.lock().unwrap());
+    assert_eq!(p.dropped, 1);
+    assert_eq!(
+      p.kept.into_iter().collect::<Vec<_>>(),
+      (2..=MAX_IMAGES + 1).map(image).collect::<Vec<_>>()
+    );
   }
 }
