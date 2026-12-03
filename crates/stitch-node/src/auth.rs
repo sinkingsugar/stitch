@@ -283,7 +283,83 @@ pub async fn login(
   let code = tokio::time::timeout(Duration::from_secs(600), callback(&listener, &flow))
     .await
     .map_err(|_| Error::Config("OAuth login timed out after 10 minutes".into()))??;
-  let c = flow.exchange(&code).await?;
+  finish(data, service, store, &flow, &code).await
+}
+
+/// Sign-in without a callback listener, for a headless or remote node: the
+/// browser runs anywhere, lands on a localhost page that fails to load, and
+/// the user pastes that URL back. `paste` shows the authorize URL and returns
+/// what was pasted; it runs before the lock is taken.
+pub async fn login_pasted<F, Fut>(
+  data: &Path,
+  service: Service,
+  store: Store,
+  paste: F,
+) -> Result<Store>
+where
+  F: FnOnce(String) -> Fut,
+  Fut: Future<Output = Result<String>>,
+{
+  let flow = Login::new(service);
+  let pasted = paste(flow.authorize_url()).await?;
+  let code = pasted_code(&flow, service, &pasted)?;
+  let _guard = lock(data, service).await?;
+  finish(data, service, store, &flow, &code).await
+}
+
+/// The code from what the browser ended on: the whole callback URL, its
+/// path and query, the query alone, or `code#state`. The state is checked by
+/// `Login::callback_code`, as for the listener.
+pub fn pasted_code(flow: &Login, service: Service, pasted: &str) -> Result<String> {
+  let pasted = pasted.trim();
+  let invalid = || {
+    Error::Config(format!(
+      "not a {} callback: paste the whole URL the browser ended on ({}?code=…&state=…)",
+      service.name(),
+      service.redirect_uri()
+    ))
+  };
+  if pasted.is_empty() {
+    return Err(Error::Config("no callback URL given".into()));
+  }
+  let target = if pasted.contains("://") {
+    let url = url::Url::parse(pasted).map_err(|_| invalid())?;
+    match url.query() {
+      Some(query) => format!("{}?{query}", url.path()),
+      None => return Err(invalid()),
+    }
+  } else if pasted.starts_with('/') {
+    pasted.to_owned()
+  } else if let Some(query) = pasted.strip_prefix('?') {
+    format!("{}?{query}", service.callback_path())
+  } else if pasted.contains("code=") {
+    format!("{}?{pasted}", service.callback_path())
+  } else if let Some((code, state)) = pasted.split_once('#') {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+      .append_pair("code", code)
+      .append_pair("state", state)
+      .finish();
+    format!("{}?{query}", service.callback_path())
+  } else {
+    return Err(invalid());
+  };
+  flow.callback_code(&target).map_err(|e| {
+    Error::Config(format!(
+      "{e}; start `stitch auth login {} --remote` again if the sign-in was not this one",
+      service.name()
+    ))
+  })
+}
+
+/// Exchange and save, under the caller's lock: shared by both sign-ins.
+async fn finish(
+  data: &Path,
+  service: Service,
+  store: Store,
+  flow: &Login,
+  code: &str,
+) -> Result<Store> {
+  let c = flow.exchange(code).await?;
   save(data, service, &c, store)
 }
 async fn callback(listener: &TcpListener, flow: &Login) -> Result<String> {
@@ -656,6 +732,78 @@ mod callback_tests {
       assert!(!result.contains(&state));
     }
     assert_eq!(task.await.unwrap().unwrap(), "right");
+  }
+  fn state_of(flow: &Login) -> String {
+    let url = url::Url::parse(&flow.authorize_url()).unwrap();
+    url
+      .query_pairs()
+      .find(|(k, _)| k == "state")
+      .unwrap()
+      .1
+      .into_owned()
+  }
+  #[test]
+  fn pasted_callback_urls_give_the_code() {
+    for service in [Service::Anthropic, Service::OpenAi, Service::Grok] {
+      let flow = Login::new(service);
+      let state = state_of(&flow);
+      let enc: String = url::form_urlencoded::byte_serialize(state.as_bytes()).collect();
+      let query = format!("code=c%2B1&state={enc}");
+      let path = service.callback_path();
+      let full = format!("{}?{query}", service.redirect_uri());
+      for pasted in [
+        full.clone(),
+        format!("  {full}\n"),
+        format!("{path}?{query}"),
+        format!("?{query}"),
+        query.clone(),
+        format!("c+1#{state}"),
+      ] {
+        assert_eq!(
+          pasted_code(&flow, service, &pasted).unwrap(),
+          "c+1",
+          "{pasted}"
+        );
+      }
+    }
+  }
+  #[test]
+  fn pasted_callbacks_are_checked() {
+    let flow = Login::new(Service::OpenAi);
+    let state = state_of(&flow);
+    let other = state_of(&Login::new(Service::OpenAi));
+    for pasted in [
+      format!("http://localhost:1455/auth/callback?code=c&state={other}"),
+      format!("c#{other}"),
+      format!("http://localhost:1455/wrong?code=c&state={state}"),
+      format!("http://localhost:1455/auth/callback?state={state}"),
+      format!("http://localhost:1455/auth/callback?error=access_denied&state={state}"),
+      "http://localhost:1455/auth/callback".to_owned(),
+      "just-a-code".to_owned(),
+      String::new(),
+    ] {
+      assert!(
+        pasted_code(&flow, Service::OpenAi, &pasted).is_err(),
+        "{pasted}"
+      );
+    }
+    let err = pasted_code(&flow, Service::OpenAi, &format!("c#{other}")).unwrap_err();
+    assert!(err.to_string().contains("state mismatch"), "{err}");
+  }
+  #[tokio::test]
+  async fn a_mismatched_paste_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = login_pasted(dir.path(), Service::Grok, Store::File, |url| async move {
+      assert!(url.contains("state="));
+      Ok("http://127.0.0.1:53694/callback?code=c&state=forged".to_owned())
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("state mismatch"), "{err}");
+    assert_eq!(
+      status(dir.path(), Service::Grok).await.unwrap(),
+      "signed out"
+    );
   }
   #[tokio::test]
   async fn empty_directory_is_signed_out_without_keychain_access() {

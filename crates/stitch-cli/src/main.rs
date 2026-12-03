@@ -1617,14 +1617,20 @@ enum ApnsCommand {
 #[derive(Subcommand)]
 enum AuthCommand {
   /// Sign in: a subscription (`anthropic`, `openai`, `grok`: a browser
-  /// sign-in URL, then the local callback), `antigravity` (Google's `agy`
-  /// signs in: a URL to open anywhere, then the code pasted here; works
-  /// over SSH), or `github` (a code to enter at github.com/login/device).
+  /// sign-in URL, then the local callback; `--remote` on a headless or
+  /// remote node), `antigravity` (Google's `agy` signs in: a URL to open
+  /// anywhere, then the code pasted here; works over SSH), or `github` (a
+  /// code to enter at github.com/login/device).
   Login {
     provider: String,
     /// Store tokens in an owner-only file instead of the keychain.
     #[arg(long)]
     file: bool,
+    /// No local callback: open the URL in a browser anywhere, then paste
+    /// back the localhost URL it ended on (the page fails to load; that is
+    /// expected). For a headless node or over SSH, without port forwarding.
+    #[arg(long)]
+    remote: bool,
   },
   /// Remove the local subscription session (API keys are separate).
   /// `antigravity`: says how (agy's sign-in is agy's: its `/logout`).
@@ -1900,6 +1906,33 @@ enum PeerCommand {
   Remove {
     name: String,
   },
+}
+
+/// `stitch auth login --remote`: the callback URL the browser ended on, from
+/// the terminal, or one line of standard input when it is not one.
+fn read_pasted_callback(service: stitch_providers::oauth::Service) -> stitch_node::Result<String> {
+  use std::io::BufRead;
+  let terminal = std::io::stdin().is_terminal();
+  if terminal {
+    print!(
+      "Paste the URL your browser ended on ({}?code=…&state=…): ",
+      service.redirect_uri()
+    );
+    let _ = std::io::stdout().flush();
+  }
+  let mut line = String::new();
+  std::io::stdin()
+    .lock()
+    .read_line(&mut line)
+    .map_err(|e| stitch_node::Error::Config(format!("reading the callback URL: {e}")))?;
+  if line.trim().is_empty() {
+    return Err(stitch_node::Error::Config(if terminal {
+      "no callback URL given: sign-in cancelled".into()
+    } else {
+      "no callback URL on standard input, which is not a terminal: run `stitch auth login <provider> --remote` on a terminal".into()
+    }));
+  }
+  Ok(line)
 }
 
 fn data_dir(cli: &Cli) -> Result<PathBuf> {
@@ -4829,7 +4862,10 @@ fn run(cli: Cli) -> Result<()> {
       let data = data_dir(&cli)?;
       runtime()?.block_on(async {
         match action {
-          AuthCommand::Login {provider,file} if provider == "github" => {
+          AuthCommand::Login {provider,remote: true,..} if provider == "github" || provider == stitch_node::antigravity::KIND => {
+            return Err(format!("--remote is for the sign-ins with a localhost callback (anthropic, openai, grok); `stitch auth login {provider}` works on a remote node as it is").into());
+          }
+          AuthCommand::Login {provider,file,..} if provider == "github" => {
             let store = if *file { Store::File } else { Store::Keychain };
             let account = stitch_node::github::login(&data, store, |p| {
               println!("Enter the code {} at {} (valid {} minutes).\nWaiting for sign-in…", p.user_code, p.verification_uri, p.expires_in.as_secs() / 60);
@@ -4845,10 +4881,24 @@ fn run(cli: Cli) -> Result<()> {
           AuthCommand::Logout {provider} if provider == stitch_node::antigravity::KIND => {
             println!("{}", stitch_node::antigravity::LOGOUT);
           }
-          AuthCommand::Login {provider,file} => {
+          AuthCommand::Login {provider,file,remote: true} => {
             let service = Service::parse(provider)?;
+            let store = auth::login_pasted(&data,service,if *file { Store::File } else { Store::Keychain }, |url| async move {
+              println!("Open this URL in a browser, on any machine, and sign in:\n{url}\n\nThe browser then ends on a localhost page that does not load: that is expected.");
+              tokio::task::spawn_blocking(move || read_pasted_callback(service))
+                .await
+                .map_err(|e| stitch_node::Error::Config(e.to_string()))?
+            }).await?;
+            println!("Signed in to {} ({}). This subscription is used over any API key for {}.",service.name(),if store == Store::File {"private file"} else {"keychain"},service.name());
+          }
+          AuthCommand::Login {provider,file,..} => {
+            let service = Service::parse(provider)?;
+            let ssh = std::env::var_os("SSH_CONNECTION").is_some();
             let store = auth::login(&data,service,if *file { Store::File } else { Store::Keychain }, |url| {
               println!("Open this URL in your browser:\n{url}\n\nWaiting for sign-in (10 minutes). For a remote node, forward localhost port {}.",service.port());
+              if ssh {
+                println!("Over SSH without forwarding: stop this and run `stitch auth login {} --remote`, which takes the callback URL pasted instead.",service.name());
+              }
             }).await?;
             println!("Signed in to {} ({}). This subscription is used over any API key for {}.",service.name(),if store == Store::File {"private file"} else {"keychain"},service.name());
           }
