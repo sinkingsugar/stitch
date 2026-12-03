@@ -813,6 +813,11 @@ pub(crate) async fn fire(s: &Arc<Shared>, sch: Schedule, due: Timestamp, manual:
         l.skipped += 1;
         l.last_said = Some(format!("skipped: {why}"));
       });
+      // A one-shot has no later firing to make up for it: left active it
+      // would wait for ever (issue 2026-12-03T180632Z-beast-xyui).
+      if sch.one_shot() {
+        end(s, &sch, &format!("skipped: {why}"));
+      }
       format!("skipped: {why}")
     }
     Err(e) => {
@@ -2596,5 +2601,63 @@ mod tests {
       m.contains("\n\ng\n\nWhat its check found:\nCI failed"),
       "{m}"
     );
+  }
+}
+
+/// A one-shot whose firing is skipped has no later firing: it ends
+/// (issue 2026-12-03T180632Z-beast-xyui).
+#[cfg(test)]
+mod skipped_one_shot_tests {
+  use super::*;
+  use stitch_records::{Author, Draft};
+  use stitch_store::{RecordRoot, Role};
+
+  #[tokio::test]
+  async fn a_skipped_one_shot_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+    crate::config::Config {
+      node: Some("mbp".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings { port: Some(0) }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let root = RecordRoot::init(&home, "home".parse().unwrap(), Role::Home).unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    // One time, in an hour, under a daily cap of nothing: its firing is
+    // skipped before anything runs.
+    let at = Timestamp::now() + SignedDuration::from_secs(3600);
+    let draft = Draft::new(kinds::SCHEDULE, Author::node(me.clone()))
+      .unwrap()
+      .field("name", "once")
+      .unwrap()
+      .field("goal", "g")
+      .unwrap()
+      .field("node", me.as_str())
+      .unwrap()
+      .field("state", "active")
+      .unwrap()
+      .field("at", toml_time(at))
+      .unwrap()
+      .field("daily_cap", 0.0)
+      .unwrap();
+    let id = root.publish(&me, draft).unwrap().id;
+    s.state().index.lock().unwrap().refresh(&root).unwrap();
+    let sch = all(&s).into_iter().find(|x| x.id == id).unwrap();
+    assert!(sch.one_shot() && sch.state == "active");
+    let said = fire(&s, sch, at, false).await;
+    assert!(said.starts_with("skipped:"), "{said}");
+    let now = all(&s).into_iter().find(|x| x.id == id).unwrap();
+    assert_eq!(now.state, "ended", "a skipped one-shot waits for ever");
+    node.stop().await.unwrap();
   }
 }

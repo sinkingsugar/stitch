@@ -122,6 +122,26 @@ fn chain(s: &Shared, thread: &RecordId) -> Vec<RecordId> {
   out
 }
 
+/// `thread` and the threads it continues, nearest first (only `continues`
+/// edges).
+fn continued(s: &Shared, thread: &RecordId) -> Vec<RecordId> {
+  let index = s.state().index.lock().expect("index lock");
+  let mut out = vec![thread.clone()];
+  for _ in 0..32 {
+    let up = index
+      .edges_from(out.last().expect("one"))
+      .unwrap_or_default()
+      .into_iter()
+      .find(|e| e.rel == "continues")
+      .map(|e| e.dst.id);
+    match up {
+      Some(p) if !out.contains(&p) => out.push(p),
+      _ => break,
+    }
+  }
+  out
+}
+
 /// The issue fixer `root` fixes (the one naming it its fixer).
 pub(crate) fn issue_of(s: &Shared, root: &RecordId) -> Option<RecordId> {
   crate::issues::all(s)
@@ -163,7 +183,17 @@ pub(crate) fn may_send(s: &Shared, from: &RecordId, to: &RecordId) -> Result<()>
     return Ok(());
   }
   if in_fixer_mode(s, to) {
-    if chain(s, from).contains(to) || chain(s, to).contains(from) {
+    let (above_from, above_to) = (chain(s, from), chain(s, to));
+    if above_from.contains(to) || above_to.contains(from) {
+      return Ok(());
+    }
+    // A continuation (a compaction, a fork) of a triage thread is that
+    // thread: it reaches the fixers its original started, and they it.
+    // Only `continues` edges count, so a fixer's child never reaches
+    // another issue's fixers through the shared triage thread.
+    if continued(s, from).iter().any(|t| above_to.contains(t))
+      || continued(s, to).iter().any(|t| above_from.contains(t))
+    {
       return Ok(());
     }
     if let (Some(fr), Some(tr)) = (fixer_root(s, from), fixer_root(s, to))
@@ -1576,9 +1606,21 @@ fn thread_alive(s: &Arc<Shared>, fixer: &RecordId) -> bool {
   if crate::detached::is_running(s, fixer) {
     return true;
   }
-  let waits = crate::schedules::all(s)
-    .iter()
-    .any(|sch| sch.self_wake && sch.state == "active" && sch.thread.as_ref() == Some(fixer));
+  // Only a wake-up with a firing still to come, or in flight (the ticker
+  // marks it `pending` before `fire` waits for the thread's turn to end):
+  // a one-shot whose time has gone (skipped, or fired) waits for nothing.
+  let now = Timestamp::now();
+  let waits = crate::schedules::all(s).iter().any(|sch| {
+    sch.self_wake && sch.thread.as_ref() == Some(fixer) && {
+      let local = s.schedules.get(&sch.id);
+      let last = local.last.unwrap_or(sch.created);
+      (sch.state == "active" && local.pending.is_some())
+        || !matches!(
+          crate::schedules::due(sch, last, now),
+          crate::schedules::Due::Never
+        )
+    }
+  });
   if waits {
     return true;
   }
@@ -3890,5 +3932,180 @@ mod tests {
   fn the_day_is_utc() {
     let t: Timestamp = "2026-10-28T23:30:00-05:00".parse().unwrap();
     assert_eq!(day_start(t).to_string(), "2026-10-29T00:00:00Z");
+  }
+}
+
+/// Liveness of a fixer with a wake-up, and who a triage thread's
+/// continuation may send to (issue 2026-12-03T180632Z-beast-xyui).
+#[cfg(test)]
+mod xyui_tests {
+  use super::*;
+  use stitch_store::{RecordRoot, Role};
+
+  struct Rig {
+    s: Arc<Shared>,
+    root: RecordRoot,
+    me: stitch_records::NodeName,
+    _node: crate::node::NodeHandle,
+    _dir: tempfile::TempDir,
+  }
+
+  async fn rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+    crate::config::Config {
+      node: Some("mbp".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings { port: Some(0) }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let root = RecordRoot::init(&home, "home".parse().unwrap(), Role::Home).unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    Rig {
+      s,
+      root,
+      me,
+      _node: node,
+      _dir: dir,
+    }
+  }
+
+  impl Rig {
+    fn publish(&self, d: Draft) -> RecordId {
+      let id = self.root.publish(&self.me, d).unwrap().id;
+      self
+        .s
+        .state()
+        .index
+        .lock()
+        .unwrap()
+        .refresh(&self.root)
+        .unwrap();
+      id
+    }
+
+    /// A thread, with edges (`rel`, target), and `fixer` when it is one.
+    fn thread(&self, fixer: bool, edges: &[(&str, &RecordId)]) -> RecordId {
+      let mut d = Draft::new(kinds::THREAD, Author::user(self.me.clone()))
+        .unwrap()
+        .field("title", "t")
+        .unwrap();
+      if fixer {
+        d = d.field("fixer", true).unwrap();
+      }
+      for (rel, to) in edges {
+        d = d.reference(rel, Ref::to((*to).clone())).unwrap();
+      }
+      self.publish(d)
+    }
+
+    fn report(&self, thread: &RecordId) {
+      self.publish(
+        Draft::new(kinds::REPORT, Author::node(self.me.clone()))
+          .unwrap()
+          .field("outcome", "done")
+          .unwrap()
+          .reference("thread", Ref::to(thread.clone()))
+          .unwrap()
+          .body("# done\n".to_owned()),
+      );
+    }
+
+    fn wake(&self, thread: &RecordId, at: Timestamp) -> RecordId {
+      self.publish(
+        Draft::new(kinds::SCHEDULE, Author::node(self.me.clone()))
+          .unwrap()
+          .field("name", "wake-up")
+          .unwrap()
+          .field("goal", "g")
+          .unwrap()
+          .field("node", self.me.as_str())
+          .unwrap()
+          .field("state", "active")
+          .unwrap()
+          .field("self_wake", true)
+          .unwrap()
+          .field("at", crate::schedules::toml_time(at))
+          .unwrap()
+          .reference("thread", Ref::to(thread.clone()))
+          .unwrap(),
+      )
+    }
+  }
+
+  /// A reported fixer with a wake-up still to come is alive; with one whose
+  /// time has gone (active in its record, but nothing to fire) it is not.
+  #[tokio::test]
+  async fn a_wake_up_with_no_firing_left_keeps_no_fixer_alive() {
+    let r = rig().await;
+    let (stale, waiting) = (r.thread(true, &[]), r.thread(true, &[]));
+    r.report(&stale);
+    r.report(&waiting);
+    let hour = jiff::SignedDuration::from_secs(3600);
+    let spent = r.wake(&stale, Timestamp::now() - hour);
+    r.wake(&waiting, Timestamp::now() + hour);
+    assert!(
+      !thread_alive(&r.s, &stale),
+      "a spent one-shot waits for nothing"
+    );
+    // Its firing in flight (the ticker marks it before `fire` waits for
+    // the turn to end): `due` says never, but it is about to continue it.
+    r.s.schedules.update(&r.s.data, &spent, |l| {
+      l.pending = Some(Timestamp::now() - hour)
+    });
+    assert!(thread_alive(&r.s, &stale), "a firing in flight keeps it");
+    r.s
+      .schedules
+      .update(&r.s.data, &spent, |l| l.pending = None);
+    assert!(!thread_alive(&r.s, &stale), "done: dead again");
+    assert!(thread_alive(&r.s, &waiting), "a wake-up to come keeps it");
+  }
+
+  /// A triage thread's continuation sends to the fixers its original
+  /// started (and they to it); another issue's fixer's child still sends to
+  /// no other issue's fixer.
+  #[tokio::test]
+  async fn a_triage_continuation_reaches_its_originals_fixers() {
+    let r = rig().await;
+    let triage_schedule = r.publish(
+      Draft::new(kinds::SCHEDULE, Author::node(r.me.clone()))
+        .unwrap()
+        .field("name", "triage")
+        .unwrap()
+        .field("goal", "g")
+        .unwrap()
+        .field("node", r.me.as_str())
+        .unwrap()
+        .field("check", format!("{}open-issues", crate::schedules::BUILTIN))
+        .unwrap()
+        .field("every", "1d")
+        .unwrap(),
+    );
+    let triage = r.thread(false, &[("scheduled-by", &triage_schedule)]);
+    let cont = r.thread(false, &[("continues", &triage)]);
+    let fixer1 = r.thread(true, &[("spawned-by", &triage)]);
+    let fixer2 = r.thread(true, &[("spawned-by", &triage)]);
+    let child2 = r.thread(false, &[("spawned-by", &fixer2)]);
+    assert!(in_fixer_mode(&r.s, &cont));
+    assert!(may_send(&r.s, &triage, &fixer1).is_ok());
+    assert!(
+      may_send(&r.s, &cont, &fixer1).is_ok(),
+      "continuation to fixer"
+    );
+    assert!(
+      may_send(&r.s, &fixer1, &cont).is_ok(),
+      "fixer to continuation"
+    );
+    assert!(may_send(&r.s, &child2, &fixer1).is_err(), "another issue's");
+    assert!(may_send(&r.s, &fixer2, &fixer1).is_err(), "another issue's");
   }
 }
