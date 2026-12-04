@@ -3,7 +3,7 @@
 //! fixer node, in the Stitch checkout there, with the `stitch-dev` skill
 //! and a budget, within a daily cap; the harness-issues schedule's check
 //! (`@stitch:open-issues`) wakes a triage thread only when the open issues
-//! changed.
+//! changed, and while a fixer lives only for an issue filed since.
 //!
 //! **Settings** are the user's, synced: `self-improve` records in the home
 //! workspace (`stitch issue settings`), the latest of the user's standing,
@@ -1609,19 +1609,7 @@ fn thread_alive(s: &Arc<Shared>, fixer: &RecordId) -> bool {
   // Only a wake-up with a firing still to come, or in flight (the ticker
   // marks it `pending` before `fire` waits for the thread's turn to end):
   // a one-shot whose time has gone (skipped, or fired) waits for nothing.
-  let now = Timestamp::now();
-  let waits = crate::schedules::all(s).iter().any(|sch| {
-    sch.self_wake && sch.thread.as_ref() == Some(fixer) && {
-      let local = s.schedules.get(&sch.id);
-      let last = local.last.unwrap_or(sch.created);
-      (sch.state == "active" && local.pending.is_some())
-        || !matches!(
-          crate::schedules::due(sch, last, now),
-          crate::schedules::Due::Never
-        )
-    }
-  });
-  if waits {
+  if crate::schedules::wake_up_to_come(s, fixer, None) {
     return true;
   }
   let index = s.state().index.lock().expect("index lock");
@@ -2466,6 +2454,112 @@ fn seen_path(s: &Shared) -> std::path::PathBuf {
   s.data.join("self-improve-check.json")
 }
 
+/// What the open-issues check said at the triage's last wake: the
+/// fingerprint of what it looked at, and the issues open then (`None`
+/// from a file written before they were kept, which held only the
+/// fingerprint's hex).
+#[derive(Debug, Default, serde::Serialize, Deserialize)]
+struct Seen {
+  fingerprint: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  open: Option<Vec<String>>,
+}
+
+impl Seen {
+  fn read(s: &Shared) -> Seen {
+    let text = std::fs::read_to_string(seen_path(s)).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_else(|_| Seen {
+      fingerprint: text.trim().to_owned(),
+      open: None,
+    })
+  }
+
+  fn write(&self, s: &Shared) {
+    if let Ok(text) = serde_json::to_string(self) {
+      let _ = std::fs::write(seen_path(s), text);
+    }
+  }
+}
+
+/// What wakes the triage (`open_issues_look`).
+struct Looked {
+  issues: Vec<crate::issues::Issue>,
+  /// The `fixing` issues whose fixer ended.
+  stale: Vec<RecordId>,
+  spent: f64,
+  daily: f64,
+}
+
+/// The open-issues check's decision, before its message: `None` when it
+/// wakes nobody. Only what changed since the triage's last wake wakes it:
+/// the open issues and their states, the stale fixers, the ledger. While a
+/// fixer lives (one at a time: the triage could start nothing, `admission`)
+/// only an issue filed since, open and not open at that wake, wakes it;
+/// what it was woken for is not marked seen meanwhile, so the triage wakes
+/// once after the fixer ends, if things changed.
+fn open_issues_look(s: &Arc<Shared>) -> Result<Option<Looked>> {
+  let cfg = settings(s);
+  if !cfg.on {
+    return Ok(None);
+  }
+  let issues = crate::issues::all(s)?;
+  let now = Timestamp::now();
+  let ledger = ledger(s, now);
+  let open: Vec<&crate::issues::Issue> = issues.iter().filter(|i| i.state == "open").collect();
+  // Fixers that ended with their issue still `fixing`.
+  let stale: Vec<&crate::issues::Issue> = issues
+    .iter()
+    .filter(|i| i.state == "fixing")
+    .filter(|i| {
+      i.fixer
+        .as_deref()
+        .and_then(|f| f.parse::<RecordId>().ok())
+        .is_some_and(|f| fixer_ended(s, &f))
+    })
+    .collect();
+  let print: String = open
+    .iter()
+    .chain(stale.iter())
+    .map(|i| format!("{}:{}:{}", i.id, i.state, i.fixer.as_deref().unwrap_or("")))
+    .chain(ledger.iter().map(|r| r.id.to_string()))
+    .collect::<Vec<_>>()
+    .join(",");
+  let seen = Seen {
+    fingerprint: blake3::hash(print.as_bytes()).to_hex().to_string(),
+    open: Some(open.iter().map(|i| i.id.to_string()).collect()),
+  };
+  let before = Seen::read(s);
+  if open.is_empty() && stale.is_empty() {
+    seen.write(s);
+    return Ok(None);
+  }
+  if before.fingerprint == seen.fingerprint {
+    return Ok(None);
+  }
+  let fixing = ledger.iter().any(|r| !r.released && r.alive);
+  if fixing
+    && let Some(was) = &before.open
+    && open.iter().all(|i| was.iter().any(|w| w == i.id.as_str()))
+  {
+    return Ok(None);
+  }
+  let daily = cfg.daily();
+  let spent = spent_today(s, now);
+  if spent >= daily {
+    // Nothing can start today: no model call either (and it is looked at
+    // again tomorrow, unchanged or not).
+    return Ok(None);
+  }
+  seen.write(s);
+  let stale = stale.iter().map(|i| i.id.clone()).collect();
+  Ok(Some(Looked {
+    issues,
+    stale,
+    spent,
+    daily,
+  }))
+}
+
 /// The built-in checks a schedule can name (`@stitch:<name>`).
 pub(crate) const BUILTINS: [&str; 1] = ["open-issues"];
 
@@ -2475,50 +2569,18 @@ pub(crate) async fn builtin_check(
 ) -> std::result::Result<Option<String>, String> {
   match name {
     "open-issues" => {
-      let cfg = settings(s);
-      if !cfg.on {
+      let Some(Looked {
+        issues,
+        stale,
+        spent,
+        daily,
+      }) = open_issues_look(s).map_err(|e| e.to_string())?
+      else {
         return Ok(None);
-      }
-      let issues = crate::issues::all(s).map_err(|e| e.to_string())?;
-      let ledger = reservations(s);
+      };
       let open: Vec<&crate::issues::Issue> = issues.iter().filter(|i| i.state == "open").collect();
-      // Fixers that ended with their issue still `fixing`.
-      let stale: Vec<&crate::issues::Issue> = issues
-        .iter()
-        .filter(|i| i.state == "fixing")
-        .filter(|i| {
-          i.fixer
-            .as_deref()
-            .and_then(|f| f.parse::<RecordId>().ok())
-            .is_some_and(|f| fixer_ended(s, &f))
-        })
-        .collect();
-      // Only what changed wakes the thread: the open issues and their
-      // states, the stale fixers, the ledger.
-      let print: String = open
-        .iter()
-        .chain(stale.iter())
-        .map(|i| format!("{}:{}:{}", i.id, i.state, i.fixer.as_deref().unwrap_or("")))
-        .chain(ledger.iter().map(|r| r.id.to_string()))
-        .collect::<Vec<_>>()
-        .join(",");
-      let fingerprint = blake3::hash(print.as_bytes()).to_hex().to_string();
-      let before = std::fs::read_to_string(seen_path(s)).unwrap_or_default();
-      if open.is_empty() && stale.is_empty() {
-        let _ = std::fs::write(seen_path(s), &fingerprint);
-        return Ok(None);
-      }
-      if before.trim() == fingerprint {
-        return Ok(None);
-      }
-      let daily = cfg.daily();
-      let spent = spent_today(s, Timestamp::now());
-      if spent >= daily {
-        // Nothing can start today: no model call either (and it is looked
-        // at again tomorrow, unchanged or not).
-        return Ok(None);
-      }
-      let _ = std::fs::write(seen_path(s), &fingerprint);
+      let stale: Vec<&crate::issues::Issue> =
+        issues.iter().filter(|i| stale.contains(&i.id)).collect();
       let mut out = format!(
         "{} open harness issue(s); ${:.2} of today's ${daily:.2} (UTC) for fixes left:\n{}",
         open.len(),
@@ -2574,20 +2636,11 @@ pub(crate) async fn builtin_check(
   }
 }
 
-/// Whether a fixer here has ended: not running, and a final report of it
-/// written.
+/// Whether a fixer here has ended: not running, a final report of it
+/// written, and no wake-up of its own to come (`thread_alive`: one waiting
+/// on its CI, canary or rollout between its turns has not ended).
 fn fixer_ended(s: &Arc<Shared>, fixer: &RecordId) -> bool {
-  if crate::detached::is_running(s, fixer) {
-    return false;
-  }
-  let index = s.state().index.lock().expect("index lock");
-  index.record(fixer).ok().flatten().is_some_and(|_| {
-    index
-      .sources(kinds::REPORT, "thread", fixer, None)
-      .unwrap_or_default()
-      .iter()
-      .any(|r| r.fields.get("outcome").is_some())
-  })
+  !thread_alive(s, fixer)
 }
 
 /// The harness-issues schedule's `create` input, from the settings.
@@ -4068,6 +4121,105 @@ mod xyui_tests {
       .update(&r.s.data, &spent, |l| l.pending = None);
     assert!(!thread_alive(&r.s, &stale), "done: dead again");
     assert!(thread_alive(&r.s, &waiting), "a wake-up to come keeps it");
+  }
+
+  /// A fixer between its own turns (reported, a wake-up of its own to
+  /// come: CI, the canary, the rollout) has not ended, so its issue is not
+  /// listed as left `fixing` by a fixer that ended; one with nothing to
+  /// come is (issue 2026-12-04T211555Z-beast-94h8).
+  #[tokio::test]
+  async fn a_fixer_waiting_on_its_own_wake_up_is_not_stale() {
+    let r = rig().await;
+    let (ended, waiting) = (r.thread(true, &[]), r.thread(true, &[]));
+    r.report(&ended);
+    r.report(&waiting);
+    r.wake(
+      &waiting,
+      Timestamp::now() + jiff::SignedDuration::from_secs(3600),
+    );
+    assert!(fixer_ended(&r.s, &ended));
+    assert!(
+      !fixer_ended(&r.s, &waiting),
+      "waits on its wake-up: not stale"
+    );
+  }
+
+  /// While a fixer lives the triage could start nothing: the open-issues
+  /// check wakes it only for an issue filed since its last wake, not for
+  /// states that changed; once the fixer ends, it wakes once for what
+  /// changed meanwhile (issue 2026-12-04T211555Z-beast-94h8: the triage
+  /// woken ~25 times a day to answer that a fixer runs already).
+  #[tokio::test]
+  async fn the_open_issues_check_waits_while_a_fixer_lives() {
+    let r = rig().await;
+    let user = Author::user(r.me.clone());
+    let node = Author::node(r.me.clone());
+    r.publish(
+      Draft::new(SETTINGS_KIND, user.clone())
+        .unwrap()
+        .field("on", true)
+        .unwrap(),
+    );
+    let file = |title: &str| {
+      crate::issues::report(
+        &r.s,
+        None,
+        crate::issues::Report {
+          title: title.into(),
+          what_happened: format!("{title} happened"),
+          expected: "nothing".into(),
+          evidence: None,
+          area: None,
+        },
+        node.clone(),
+      )
+      .unwrap()
+      .0
+    };
+    let a = file("The relay drops frames over the tunnel");
+    let b = file("Compaction loses the attachments");
+    let c = file("A schedule's check runs twice at midnight");
+    // A's fixer: reported once, its wake-up in flight (alive).
+    let fixer = r.thread(true, &[]);
+    r.report(&fixer);
+    let hour = jiff::SignedDuration::from_secs(3600);
+    let wake = r.wake(&fixer, Timestamp::now() - hour);
+    r.s.schedules.update(&r.s.data, &wake, |l| {
+      l.pending = Some(Timestamp::now() - hour)
+    });
+    r.publish(
+      Draft::new(RESERVATION_KIND, node.clone())
+        .unwrap()
+        .field("issue", a.as_str())
+        .unwrap()
+        .field("fixer", fixer.as_str())
+        .unwrap()
+        .field("usd", 1.0)
+        .unwrap(),
+    );
+    crate::issues::set(&r.s, &a, "state", "fixing", node.clone()).unwrap();
+    crate::issues::set(&r.s, &a, "fixer", fixer.as_str(), node.clone()).unwrap();
+    let look = || open_issues_look(&r.s).unwrap().is_some();
+    assert!(look(), "never looked before: it wakes");
+    assert!(!look(), "nothing changed");
+    // Only states change while the fixer lives: nothing to triage.
+    crate::issues::set(&r.s, &c, "state", "fixed", node.clone()).unwrap();
+    assert!(!look(), "a state changed while a fixer lives");
+    assert!(!look(), "still not");
+    // A new issue needs triage, fixer or not.
+    let d = file("The phone's picker forgets the node");
+    assert!(look(), "a new open issue {d}");
+    assert!(!look(), "said once");
+    crate::issues::set(&r.s, &b, "state", "dropped", node.clone()).unwrap();
+    assert!(!look(), "B dropped while the fixer lives");
+    // The fixer ends: what changed meanwhile wakes it, once.
+    r.s.schedules.update(&r.s.data, &wake, |l| l.pending = None);
+    assert!(look(), "the fixer ended (A left `fixing`)");
+    assert!(!look(), "once");
+    // A file from before kept the fingerprint alone.
+    std::fs::write(seen_path(&r.s), "abc123\n").unwrap();
+    let old = Seen::read(&r.s);
+    assert_eq!((old.fingerprint.as_str(), old.open), ("abc123", None));
   }
 
   /// A triage thread's continuation sends to the fixers its original

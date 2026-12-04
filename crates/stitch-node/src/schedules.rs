@@ -353,6 +353,38 @@ pub(crate) fn due(sch: &Schedule, last: Timestamp, now: Timestamp) -> Due {
   }
 }
 
+/// Whether `thread` has a wake-up of its own to come: a self-wake schedule
+/// (`wake_at`) for it, active, with a firing still due by its time, or one
+/// in flight (the ticker marks it `pending`, and sets its `last`, before
+/// `fire` waits for the thread's turn to end and wakes it).
+///
+/// `after`: only a firing that comes after a turn that began then counts.
+/// A firing in flight that began before it is the one that woke that turn
+/// (its schedule ends only once `fire` has woken it, and is `pending`
+/// until `fire` returns), not one to come; one that began during it waits
+/// for it to end. `None`: any firing in flight counts (a thread that waits
+/// on it is alive).
+pub(crate) fn wake_up_to_come(s: &Shared, thread: &RecordId, after: Option<Timestamp>) -> bool {
+  let now = Timestamp::now();
+  let thread = crate::fork::current(s, thread);
+  all(s).iter().any(|sch| {
+    sch.self_wake
+      && sch.state == "active"
+      && sch
+        .thread
+        .as_ref()
+        .is_some_and(|t| *t == thread || crate::fork::current(s, t) == thread)
+      && {
+        let local = s.schedules.get(&sch.id);
+        let last = local.last.unwrap_or(sch.created);
+        match local.pending {
+          Some(_) => after.is_none_or(|a| last >= a),
+          None => !matches!(due(sch, last, now), Due::Never),
+        }
+      }
+  })
+}
+
 /// The pinned node's own state of a schedule.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Local {

@@ -70,6 +70,11 @@ fn tool_use(id: &str, command: &str) -> String {
 
 /// `tool_use`, its prompt `input_tokens` long (what it costs).
 fn tool_use_in(id: &str, command: &str, input_tokens: u64) -> String {
+  call_in(id, "shell_run", json!({"command": command}), input_tokens)
+}
+
+/// A call of tool `name` with `input`.
+fn call_in(id: &str, name: &str, input: Value, input_tokens: u64) -> String {
   sse(vec![
     (
       "message_start",
@@ -77,11 +82,11 @@ fn tool_use_in(id: &str, command: &str, input_tokens: u64) -> String {
     ),
     (
       "content_block_start",
-      json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": id, "name": "shell_run", "input": {}}}),
+      json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
     ),
     (
       "content_block_delta",
-      json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json!({"command": command}).to_string()}}),
+      json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
     ),
     (
       "content_block_stop",
@@ -348,6 +353,96 @@ async fn a_detached_thread_asks_works_reports_and_wakes_its_parent() {
       .unwrap()
       .contains("running detached")
   );
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// A spawned thread that ends a turn waiting on its own wake-up (CI, say)
+/// has not said its last word: that report is kept, waking nobody. The
+/// turn its wake-up fires, setting none, wakes the parent, once, with that
+/// report alone (issue 2026-12-04T211555Z-beast-94h8: a fixer's parent
+/// woken by every interim turn, to answer `[nothing new]`).
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_threads_turn_with_no_wake_up_to_come_wakes_its_parent() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, sent) = serve(vec![
+    answer("Parent here."),
+    call_in(
+      "w1",
+      "wake_at",
+      json!({"minutes": 0.03, "note": "See whether CI passed."}),
+      50,
+    ),
+    answer("Waiting for CI."),
+    answer("CI passed: landed."),
+    answer("Noted."),
+  ])
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let parent_chat = Request::Chat {
+    thread: None,
+    text: "I am the parent".into(),
+    attachments: vec![],
+    model: None,
+    repo: None,
+    cwd: None,
+    global: false,
+    env: Vec::new(),
+    tools: Vec::new(),
+    skills: Vec::new(),
+    place: None,
+    memory: None,
+    end_user: None,
+    node: None,
+    spoken: false,
+    scopes: Vec::new(),
+  };
+  let Reply::ChatDone { thread: parent, .. } = c.chat(&parent_chat, |_| None).await.unwrap() else {
+    panic!()
+  };
+  let Reply::Detached(child) = c
+    .request(&detach("Land the fix", Some(&parent), None))
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let reports = || {
+    let mut r: Vec<IndexedRecord> = records(&home, "report")
+      .into_iter()
+      .filter(|r| refs(&home, r, "thread").as_deref() == Some(child.as_str()))
+      .collect();
+    r.sort_by_key(|r| r.created);
+    r
+  };
+  let two = until("both reports", || {
+    let r = reports();
+    (r.len() >= 2).then_some(r)
+  })
+  .await;
+  assert_eq!(two[0].fields["outcome"], "done");
+  assert_eq!(
+    two[0].fields.get("wake"),
+    Some(&json!(false)),
+    "waiting on its wake-up: kept"
+  );
+  assert_eq!(two[1].fields["outcome"], "done");
+  assert_eq!(two[1].fields.get("wake"), None, "its last word wakes");
+  // The parent is woken once, with the last report alone.
+  until("the parent's wake", || {
+    (sent.lock().unwrap().len() >= 5).then_some(())
+  })
+  .await;
+  let wake = sent.lock().unwrap()[4].to_string();
+  assert!(wake.contains("CI passed: landed."), "{wake}");
+  assert!(!wake.contains("Waiting for CI."), "{wake}");
+  tokio::time::sleep(Duration::from_secs(1)).await;
+  assert_eq!(sent.lock().unwrap().len(), 5, "woken once");
 
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();

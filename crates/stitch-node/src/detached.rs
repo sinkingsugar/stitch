@@ -2096,9 +2096,9 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       );
       match midway {
         Midway::Spent(outcome, text) => {
-          finish_said(&s2, &root, &t, (outcome, text, true), None, false).await
+          finish_said(&s2, &root, &t, (outcome, text, true), None, false, since).await
         }
-        _ => finish(&s2, &root, &t, result).await,
+        _ => finish(&s2, &root, &t, result, since).await,
       }
     }
   });
@@ -2254,7 +2254,16 @@ async fn goes_on_compacted(
     Compacted::SpentOn(new, outcome, text) => {
       match s.thread_place(&new) {
         Ok((root, _)) => {
-          finish_said(s, &root, &new, (outcome, text, true), report_to, keep).await;
+          finish_said(
+            s,
+            &root,
+            &new,
+            (outcome, text, true),
+            report_to,
+            keep,
+            since,
+          )
+          .await;
         }
         Err(e) => eprintln!("thread {new}: no report: {e}"),
       }
@@ -2642,8 +2651,9 @@ async fn finish(
   root: &RecordRoot,
   thread: &RecordId,
   result: Result<ChatOutcome>,
+  began: jiff::Timestamp,
 ) {
-  finish_to(s, root, thread, result, None, false, false).await;
+  finish_to(s, root, thread, result, None, false, false, began).await;
 }
 
 /// A loop ended: its report goes to `to` (whoever started the thread, when
@@ -2652,6 +2662,7 @@ async fn finish(
 /// sessions and what runs in them. A turn with nothing new (`quiet_ok`,
 /// `outcome_of`) writes a report that is not delivered, keeping the
 /// outcome its last one had.
+#[allow(clippy::too_many_arguments)]
 async fn finish_to(
   s: &Arc<Shared>,
   root: &RecordRoot,
@@ -2660,12 +2671,23 @@ async fn finish_to(
   to: Option<RecordId>,
   quiet_ok: bool,
   keep: bool,
+  began: jiff::Timestamp,
 ) {
-  finish_said(s, root, thread, outcome_of(&result, quiet_ok), to, keep).await;
+  finish_said(
+    s,
+    root,
+    thread,
+    outcome_of(&result, quiet_ok),
+    to,
+    keep,
+    began,
+  )
+  .await;
 }
 
 /// `finish_to`, with its report's outcome, words and whether they are news
-/// said (`outcome_of`, or a limit's when a loop could not go on).
+/// said (`outcome_of`, or a limit's when a loop could not go on); `began`:
+/// when the turn began (`interim`).
 async fn finish_said(
   s: &Arc<Shared>,
   root: &RecordRoot,
@@ -2673,6 +2695,7 @@ async fn finish_said(
   said: (&'static str, String, bool),
   to: Option<RecordId>,
   keep: bool,
+  began: jiff::Timestamp,
 ) {
   let (mut outcome, text, news) = said;
   // Kept for the user, waking nothing: asked so for this message, or, for
@@ -2684,7 +2707,8 @@ async fn finish_said(
       && root
         .read_record(thread)
         .is_ok_and(|r| r.field_bool("wake") == Some(false)))
-    || !crate::profile::taint_of(&s.state().index.lock().expect("index lock"), thread).is_empty();
+    || !crate::profile::taint_of(&s.state().index.lock().expect("index lock"), thread).is_empty()
+    || (news && to.is_none() && interim(s, thread, outcome, began));
   if !news && let Some(last) = last_outcome(s, thread) {
     outcome = last;
   }
@@ -2710,6 +2734,18 @@ async fn finish_said(
   }
   // All of a detached thread happened here: memory observes it.
   remember(s, root, thread, thread.timestamp(), &text);
+}
+
+/// Whether a turn that began at `began` and ends with `outcome` is not
+/// its thread's last word (design §2.7): it is done, and a wake-up of its
+/// own comes after it (a `wake_at` it set, or one that began firing while
+/// it ran and waits for it to end). Its report is kept for the user rather
+/// than waking whoever started it; the turn that ends with none to come
+/// wakes them. The firing that woke this turn is not one to come: it
+/// began before the turn did (`schedules::wake_up_to_come`). A blocked,
+/// not-done, failed or stopped turn always wakes.
+fn interim(s: &Shared, thread: &RecordId, outcome: &str, began: jiff::Timestamp) -> bool {
+  outcome == "done" && crate::schedules::wake_up_to_come(s, thread, Some(began))
 }
 
 /// The outcome of a thread's latest report, as one of the known ones.
@@ -3612,7 +3648,7 @@ pub(crate) fn turn_with(
           Some((outcome, text)) => (outcome, text, true),
           None => outcome_of(&result, quiet_ok),
         };
-        finish_said(&s, &root, &thread, said, report_to.clone(), keep).await;
+        finish_said(&s, &root, &thread, said, report_to.clone(), keep, since).await;
         None
       } else {
         Some(result)
@@ -3785,9 +3821,9 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
           answer(&result);
           match midway {
             Midway::Spent(outcome, text) => {
-              finish_said(s, root, &t.id, (outcome, text, true), to, keep).await
+              finish_said(s, root, &t.id, (outcome, text, true), to, keep, since).await
             }
-            _ => finish_to(s, root, &t.id, result, to, false, keep).await,
+            _ => finish_to(s, root, &t.id, result, to, false, keep, since).await,
           }
         }
       };
@@ -4210,6 +4246,133 @@ mod tests {
     assert!(!said.contains("OLD-WORDS"), "said again: {said}");
     // A third with nothing new runs nothing.
     assert!(take_reports(&s, &parent, "again".into(), &[old, new]).is_none());
+    node.stop().await.unwrap();
+  }
+
+  /// A turn that ends done with a wake-up of its own to come is not its
+  /// thread's last word: its report is kept, waking nobody; the turn its
+  /// wake-up fired (that firing in flight, its schedule not ended yet) and
+  /// that sets none wakes its parent, and so does a blocked turn with one
+  /// to come (issue 2026-12-04T211555Z-beast-94h8: a fixer's parent woken
+  /// on every CI or canary check, to answer `[nothing new]`).
+  #[tokio::test]
+  async fn a_turn_with_a_wake_up_to_come_does_not_wake_its_parent() {
+    use stitch_records::{Author, Draft, Ref};
+    let dir = tempfile::tempdir().unwrap();
+    let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+    crate::config::Config {
+      node: Some("mbp".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings { port: Some(0) }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let root = RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home).unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    let publish = |d: Draft| {
+      let id = root.publish(&me, d).unwrap().id;
+      s.state().index.lock().unwrap().refresh(&root).unwrap();
+      id
+    };
+    let parent = publish(
+      Draft::new(kinds::THREAD, Author::user(me.clone()))
+        .unwrap()
+        .field("title", "Parent")
+        .unwrap(),
+    );
+    let child = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("title", "Child")
+        .unwrap()
+        .field("detached", true)
+        .unwrap()
+        .reference("spawned-by", Ref::to(parent.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+    );
+    let wake_up = |at: jiff::Timestamp| {
+      publish(
+        Draft::new(kinds::SCHEDULE, Author::node(me.clone()))
+          .unwrap()
+          .field("name", "wake-up")
+          .unwrap()
+          .field("goal", "g")
+          .unwrap()
+          .field("node", me.as_str())
+          .unwrap()
+          .field("state", "active")
+          .unwrap()
+          .field("self_wake", true)
+          .unwrap()
+          .field("at", crate::schedules::toml_time(at))
+          .unwrap()
+          .reference("thread", Ref::to(child.clone()))
+          .unwrap(),
+      )
+    };
+    // Whether the report a turn that began at `began` writes wakes.
+    let wakes = |outcome: &'static str, began: jiff::Timestamp| {
+      let (s, root, child) = (s.clone(), root.clone(), child.clone());
+      async move {
+        finish_said(
+          &s,
+          &root,
+          &child,
+          (outcome, format!("{outcome} words"), true),
+          None,
+          false,
+          began,
+        )
+        .await;
+        let report = s
+          .state()
+          .index
+          .lock()
+          .unwrap()
+          .sources(kinds::REPORT, "thread", &child, None)
+          .unwrap()
+          .into_iter()
+          .max_by_key(|r| (r.created, r.id.clone()))
+          .unwrap();
+        report.fields.get("wake").and_then(Value::as_bool) != Some(false)
+      }
+    };
+    let minute = jiff::SignedDuration::from_secs(60);
+    let began = jiff::Timestamp::now() - minute;
+    assert!(wakes("done", began).await, "no wake-up: its last word");
+    // It set a wake-up for later (waiting on CI).
+    let later = wake_up(jiff::Timestamp::now() + 60 * minute);
+    assert!(!wakes("done", began).await, "interim: kept");
+    assert!(wakes("blocked", began).await, "blocked wakes all the same");
+    assert!(wakes("not-done", began).await, "not done too");
+    // That wake-up fires: in flight while its turn runs (`pending`, its
+    // `last` set as the ticker began it, before the turn did), not ended
+    // yet. The turn sets none: its last word.
+    let fired = jiff::Timestamp::now();
+    s.schedules.update(&s.data, &later, |l| {
+      l.last = Some(fired);
+      l.pending = Some(fired);
+    });
+    let began = fired + jiff::SignedDuration::from_millis(5);
+    assert!(wakes("done", began).await, "its own firing is not to come");
+    // A wake-up that began firing during the turn waits for it to end.
+    let waiting = wake_up(jiff::Timestamp::now() - minute);
+    let during = began + jiff::SignedDuration::from_millis(5);
+    s.schedules.update(&s.data, &waiting, |l| {
+      l.last = Some(during);
+      l.pending = Some(during);
+    });
+    assert!(!wakes("done", began).await, "one fires after it: kept");
     node.stop().await.unwrap();
   }
 
