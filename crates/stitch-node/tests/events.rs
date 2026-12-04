@@ -2329,6 +2329,46 @@ async fn an_untrusted_ask_woven_into_work_holds_the_running_turn() {
   node.wait().await.unwrap();
 }
 
+/// Subscribing with an untrusted profile tells the agent that the first
+/// event taints the thread for every later turn, and how it is lifted;
+/// a trusted profile and no profile say nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untrusted_subscription_warns_that_it_taints_its_thread() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, _sent) = serve(Box::new(move |_| (0, answer("Fine.")))).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::Detached(t) = c.request(&detach("Idle")).await.unwrap() else {
+    panic!()
+  };
+  let sub = |topic: &str, profile: Option<Value>| {
+    let mut i = json!({"action": "subscribe", "topic": topic, "thread": t,
+      "debounce_secs": 0.0});
+    if let Some(p) = profile {
+      i["profile"] = p;
+    }
+    Request::Events {
+      input: i.to_string(),
+      cwd: None,
+    }
+  };
+  let untrusted = lines(&mut c, sub("w/u", Some(json!({"tools": ["notify"]})))).await;
+  assert!(untrusted.contains("stitch event untaint"), "{untrusted}");
+  let trusted = lines(
+    &mut c,
+    sub("w/t", Some(json!({"tools": ["notify"], "trusted": true}))),
+  )
+  .await;
+  assert!(!trusted.contains("untaint"), "{trusted}");
+  let none = lines(&mut c, sub("w/n", None)).await;
+  assert!(!none.contains("untaint"), "{none}");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 /// A trusted profile on an event schedule: a ceiling for the turn it
 /// starts, its shard entries a denylist (`-FS.*` refused when the code is
 /// compiled, what else it uses allowed); no fence, no taint; and a profile

@@ -2090,10 +2090,21 @@ pub(crate) async fn subscribe(
   if let Some(p) = &profile {
     limits.push(format!("held to its profile, {}", p.said()));
   }
+  let taint = if profile.as_ref().is_some_and(|p| !p.trusted) {
+    format!(
+      " Warning: the first event that reaches thread {thread} taints it: every later turn of \
+       it, the user's own included, is held to this profile (no shell, browser, spawn...) \
+       until the user runs `stitch event untaint {thread}`; for a thread that does other \
+       work, subscribe a dedicated thread for these events instead, or give a trusted \
+       profile when the publisher is the user's own program."
+    )
+  } else {
+    String::new()
+  };
   Ok(format!(
     "Subscribed (subscription {}): events on `{pattern}` published to {node} wake thread \
      {thread}{}{}, within its own budget{}. Asks among them come with an id: answer with \
-     event_reply{}. `subscribe` with action unsubscribe and subscription {} ends it.",
+     event_reply{}. `subscribe` with action unsubscribe and subscription {} ends it.{taint}",
     record.id,
     if filter.is_some() || filter_file.is_some() {
       ", when its filter returns something"

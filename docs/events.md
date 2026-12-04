@@ -141,7 +141,7 @@ An untrusted profile is written on the thread its events reach (`profile::taint`
 - **Lifting it** is the user's: `stitch event untaint <thread>` (`Request::Events` `{"action": "untaint", "thread"}`). From a thread's shell it asks the user (`rules.rs`), as `stitch event subscribe` does. The history is unchanged; the user decides they trust what is in it.
 - **What it does not cover:** a thread that reads events by other ways (`stitch event ls` in its shell, `stitch.live.events` in an app) reads payloads unfenced and untainted, as it would read a web page; `read_thread` and attached scopes of a tainted thread carry what its model wrote. A trusted profile taints nothing and holds only the turns it starts: an ask from a trusted subscription woven into a running turn leaves that turn as it was.
 
-Use a **dedicated thread** for untrusted events (the support desk's own): once tainted it stays held, which is what such a thread should be.
+Use a **dedicated thread** for untrusted events (the support desk's own): once tainted it stays held, which is what such a thread should be. `subscribe`'s reply says so when the profile is untrusted, so the agent knows at subscribe time (a subscription with no `profile` is not held and taints nothing).
 
 ### The payload, fenced as data
 
