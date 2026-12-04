@@ -38,7 +38,9 @@ pub fn definitions() -> Vec<ToolDef> {
         "additionalProperties": false,
         "properties": {
           "target": { "type": "string", "description": "Target ID from desktop_list; defaults to the first target." },
-          "max_width": { "type": "integer", "description": "Optional max image width in pixels (default 1440)." }
+          "max_width": { "type": "integer", "description": "Optional max image width in pixels (default 1440)." },
+          "wait_change_ms": { "type": "integer", "description": "Wait up to this long (at most 60000 ms) for the target's pixels to change from this thread's previous capture of it (else from the screen when the call starts), then capture: instead of sleeping a guessed time on a slow UI. Says whether it changed." },
+          "settle_ms": { "type": "integer", "description": "With wait_change_ms: once changed, also wait until the pixels held still this long (at most 10000 ms), within the same timeout." }
         }
       }),
     },
@@ -60,7 +62,10 @@ pub fn definitions() -> Vec<ToolDef> {
           "dy": { "type": "number", "description": "Vertical scroll delta (for scroll; positive scrolls down)." },
           "key": { "type": "string", "description": "Key name (for key, e.g. enter, tab, escape, a, f5)." },
           "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Optional modifiers (ctrl, alt, shift, meta/cmd)." },
-          "text": { "type": "string", "description": "UTF-8 text to type (for text)." }
+          "text": { "type": "string", "description": "UTF-8 text to type (for text)." },
+          "wait_change_ms": { "type": "integer", "description": "Capture the target before the action, then wait up to this long (at most 60000 ms) for its pixels to change, and return that capture (as desktop_capture does): one call for an action and the screen it leads to." },
+          "settle_ms": { "type": "integer", "description": "With wait_change_ms: once changed, also wait until the pixels held still this long (at most 10000 ms), within the same timeout." },
+          "max_width": { "type": "integer", "description": "With wait_change_ms: the capture's max image width (default 1440)." }
         },
         "required": ["action"]
       }),
@@ -125,45 +130,34 @@ pub(crate) async fn call(
     },
     "desktop_capture" => {
       let target = input.get("target").and_then(Value::as_str);
-      let max_width = input
-        .get("max_width")
-        .and_then(Value::as_u64)
-        .map(|n| n.clamp(320, 3840) as u32);
-      match engine.capture_for_agent(target, max_width).await {
-        Ok((t, frame)) => {
-          let ext = match frame.codec {
-            stitch_net::ScreenCodec::Png => "png",
-            stitch_net::ScreenCodec::Webp => "webp",
-            _ => "jpg",
-          };
-          let hash = blake3::hash(&frame.data).to_hex();
-          let _ = std::fs::create_dir_all(ctx.scratch);
-          let path = ctx.scratch.join(format!("desktop-{}.{ext}", &hash[..12]));
-          if let Err(e) = std::fs::write(&path, &frame.data) {
-            return ToolOutcome::err(format!("failed to save desktop capture: {e}"));
-          }
-          let note = format!(
-            "Captured `{}` ({}) on {}: logical {}x{} px (image {}x{} px, {}). Use logical coordinates (0..{}, 0..{}) for desktop_act.",
-            t.id,
-            t.title,
-            ctx.node,
-            frame.width,
-            frame.height,
-            frame.encoded_width,
-            frame.encoded_height,
-            frame.codec.mime(),
-            frame.width,
-            frame.height,
-          );
-          let mut out = ToolOutcome::ok(note);
-          out.images.push(ToolImage {
-            path,
-            media_type: frame.codec.mime().into(),
-          });
-          out
-        }
-        Err(e) => ToolOutcome::err(e),
-      }
+      let max_width = max_width_of(input);
+      let key = seen_key(ctx, target);
+      let Some(wait) = wait_of(input) else {
+        return match engine.capture_keyed(&key, target, max_width).await {
+          Ok((t, frame, _)) => frame_outcome(ctx, &t, &frame, ""),
+          Err(e) => ToolOutcome::err(e),
+        };
+      };
+      // Against this thread's latest capture of the target, else the screen
+      // as it is when the call starts.
+      let baseline = match engine.last_seen(&key) {
+        Some(fp) => fp,
+        None => match engine.capture_keyed(&key, target, max_width).await {
+          Ok((_, _, fp)) => fp,
+          Err(e) => return ToolOutcome::err(e),
+        },
+      };
+      waited(
+        engine,
+        ctx,
+        &key,
+        target,
+        max_width,
+        &baseline,
+        wait,
+        "your previous capture",
+      )
+      .await
     }
     "desktop_act" => {
       if ctx.read_only {
@@ -200,19 +194,164 @@ pub(crate) async fn call(
           return ToolOutcome::err("the user declined the desktop action");
         }
       }
-      match engine.act_for_agent(target, &event).await {
-        Ok(t) => ToolOutcome::ok(format!(
+      let wait = wait_of(input);
+      let max_width = max_width_of(input);
+      let key = seen_key(ctx, target);
+      // With wait_change_ms: the screen before the action, the baseline.
+      let baseline = match wait {
+        Some(_) => match engine.capture_keyed(&key, target, max_width).await {
+          Ok((_, _, fp)) => Some(fp),
+          Err(e) => return ToolOutcome::err(e),
+        },
+        None => None,
+      };
+      let sent = match engine.act_for_agent(target, &event).await {
+        Ok(t) => format!(
           "Sent {} to `{}` ({}).",
           describe_input(&event),
           t.id,
           t.title
-        )),
-        Err(e) => ToolOutcome::err(e),
+        ),
+        Err(e) => return ToolOutcome::err(e),
+      };
+      match (wait, baseline) {
+        (Some(wait), Some(baseline)) => {
+          let mut out = waited(
+            engine,
+            ctx,
+            &key,
+            target,
+            max_width,
+            &baseline,
+            wait,
+            "the screen before the action",
+          )
+          .await;
+          out.output = format!("{sent}\n{}", out.output);
+          out
+        }
+        _ => ToolOutcome::ok(sent),
       }
     }
     "desktop_handoff" => handoff(engine, ctx, input).await,
     _ => ToolOutcome::err(format!("no desktop tool {name}")),
   }
+}
+
+/// `max_width`, clamped as the tools document it.
+fn max_width_of(input: &Value) -> Option<u32> {
+  input
+    .get("max_width")
+    .and_then(Value::as_u64)
+    .map(|n| n.clamp(320, 3840) as u32)
+}
+
+/// `wait_change_ms` and `settle_ms`, when a wait is asked for.
+fn wait_of(input: &Value) -> Option<(Duration, Duration)> {
+  let ms = input.get("wait_change_ms").and_then(Value::as_u64)?;
+  if ms == 0 {
+    return None;
+  }
+  let settle = input.get("settle_ms").and_then(Value::as_u64).unwrap_or(0);
+  Some((
+    Duration::from_millis(ms).min(super::MAX_WAIT_CHANGE),
+    Duration::from_millis(settle.min(10_000)),
+  ))
+}
+
+/// Where this thread's latest capture of a target is kept.
+fn seen_key(ctx: &CallCtx<'_>, target: Option<&str>) -> String {
+  format!("{}|{}", ctx.thread, target.unwrap_or(""))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn waited(
+  engine: &std::sync::Arc<DesktopEngine>,
+  ctx: &CallCtx<'_>,
+  key: &str,
+  target: Option<&str>,
+  max_width: Option<u32>,
+  baseline: &super::change::Fingerprint,
+  (timeout, settle): (Duration, Duration),
+  against: &str,
+) -> ToolOutcome {
+  match engine
+    .wait_for_change(key, target, max_width, baseline, timeout, settle)
+    .await
+  {
+    Ok((t, frame, outcome)) => {
+      let secs = |d: Duration| format!("{:.1}", d.as_secs_f64());
+      let said = match outcome {
+        super::ChangeOutcome::Changed { after } if settle.is_zero() => {
+          format!("The screen changed {} s after {against}. ", secs(after))
+        }
+        super::ChangeOutcome::Changed { after } => format!(
+          "The screen changed {} s after {against}, then held still {} s. ",
+          secs(after),
+          secs(settle)
+        ),
+        super::ChangeOutcome::StillMoving { after } => format!(
+          "The screen changed {} s after {against} and was still moving at the {} s timeout: this is its latest frame. ",
+          secs(after),
+          secs(timeout)
+        ),
+        super::ChangeOutcome::Unchanged => format!(
+          "No change from {against} within {} s: this is the screen as it is now. ",
+          secs(timeout)
+        ),
+      };
+      frame_outcome(ctx, &t, &frame, &said)
+    }
+    Err(e) => ToolOutcome::err(e),
+  }
+}
+
+/// A capture's result: the image saved in the thread's scratch directory,
+/// the logical size to act in, `before` said first.
+fn frame_outcome(
+  ctx: &CallCtx<'_>,
+  t: &stitch_net::ScreenTarget,
+  frame: &super::CapturedFrame,
+  before: &str,
+) -> ToolOutcome {
+  let ext = match frame.codec {
+    stitch_net::ScreenCodec::Png => "png",
+    stitch_net::ScreenCodec::Webp => "webp",
+    _ => "jpg",
+  };
+  let hash = blake3::hash(&frame.data).to_hex();
+  let _ = std::fs::create_dir_all(ctx.scratch);
+  let path = ctx.scratch.join(format!("desktop-{}.{ext}", &hash[..12]));
+  if let Err(e) = std::fs::write(&path, &frame.data) {
+    return ToolOutcome::err(format!("failed to save desktop capture: {e}"));
+  }
+  let note = format!(
+    "{before}Captured `{}` ({}) on {}: logical {}x{} px (image {}x{} px, {}). Use logical coordinates (0..{}, 0..{}) for desktop_act{}.",
+    t.id,
+    t.title,
+    ctx.node,
+    frame.width,
+    frame.height,
+    frame.encoded_width,
+    frame.encoded_height,
+    frame.codec.mime(),
+    frame.width,
+    frame.height,
+    if frame.encoded_width != frame.width && frame.encoded_width > 0 {
+      format!(
+        ": an image pixel times {:.4} is a logical one",
+        frame.width as f64 / frame.encoded_width as f64
+      )
+    } else {
+      String::new()
+    },
+  );
+  let mut out = ToolOutcome::ok(note);
+  out.images.push(ToolImage {
+    path,
+    media_type: frame.codec.mime().into(),
+  });
+  out
 }
 
 async fn handoff(

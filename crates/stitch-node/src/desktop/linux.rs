@@ -257,13 +257,71 @@ impl UinputProc {
 
 pub(crate) struct LinuxBackend {
   uinput: Arc<Mutex<Option<UinputProc>>>,
+  /// Without Hyprland: the screen's size as the last capture of
+  /// `display:default` measured it (unknown before: 1920x1080), so input is
+  /// normalised over the same size the capture reported.
+  native: std::sync::Mutex<Option<(u32, u32)>>,
+}
+
+/// Where a point in a target's logical pixels lands: the global layout's
+/// pixel (Hyprland's `movecursor`), and the same point normalised over the
+/// whole desktop `(min_x, min_y, width, height)` (uinput's absolute axes).
+/// The target's logical size is what `desktop_capture` reports, so a point
+/// read off its capture (scaled back by logical / image width) is the point
+/// clicked, whatever a nested compositor in the window (gamescope, a VM
+/// viewer) does with it inside.
+fn map_point(
+  geom: &Geometry,
+  bounds: (i32, i32, u32, u32),
+  lx: f64,
+  ly: f64,
+) -> (i32, i32, f64, f64) {
+  let (min_x, min_y, total_w, total_h) = bounds;
+  let gx = geom.x + lx.round() as i32;
+  let gy = geom.y + ly.round() as i32;
+  let nx = ((gx - min_x) as f64 / total_w.max(1) as f64).clamp(0.0, 1.0);
+  let ny = ((gy - min_y) as f64 / total_h.max(1) as f64).clamp(0.0, 1.0);
+  (gx, gy, nx, ny)
+}
+
+/// grim's arguments for a capture of `geom` at most `max_width` wide, and
+/// the scale it asks for (1 when none).
+fn grim_args(geom: &Geometry, max_width: u32, quality: u8) -> (Vec<String>, f64) {
+  let q = quality.clamp(10, 95).to_string();
+  let mut args: Vec<String> = vec!["-t".into(), "jpeg".into(), "-q".into(), q];
+  let mut scale = 1.0;
+  if max_width > 0 && geom.w > max_width {
+    scale = (max_width as f64 / geom.w as f64).clamp(0.1, 1.0);
+    // (the scale as grim reads it, so the size measured back agrees)
+    scale = format!("{scale:.3}").parse().unwrap_or(scale);
+    args.push("-s".into());
+    args.push(format!("{scale:.3}"));
+  }
+  if let Some(out_name) = &geom.output {
+    args.push("-o".into());
+    args.push(out_name.clone());
+  } else if geom.window_addr.is_some() {
+    args.push("-g".into());
+    args.push(format!("{},{} {}x{}", geom.x, geom.y, geom.w, geom.h));
+  }
+  args.push("-".into());
+  (args, scale)
 }
 
 impl LinuxBackend {
   pub fn new() -> Self {
     Self {
       uinput: Arc::new(Mutex::new(None)),
+      native: std::sync::Mutex::new(None),
     }
+  }
+
+  fn native_size(&self) -> (u32, u32) {
+    self
+      .native
+      .lock()
+      .expect("native size lock")
+      .unwrap_or((1920, 1080))
   }
 
   async fn run_cmd(prog: &str, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -287,7 +345,7 @@ impl LinuxBackend {
     serde_json::from_slice(&out).ok()
   }
 
-  async fn desktop_bounds() -> (i32, i32, u32, u32) {
+  async fn desktop_bounds(&self) -> (i32, i32, u32, u32) {
     if let Some(monitors) = Self::hypr_monitors().await
       && !monitors.is_empty()
     {
@@ -310,13 +368,14 @@ impl LinuxBackend {
         (max_y - min_y).max(1) as u32,
       );
     }
-    (0, 0, 1920, 1080)
+    let (w, h) = self.native_size();
+    (0, 0, w, h)
   }
 
   async fn resolve_geometry(&self, target_id: &str) -> Result<Geometry, String> {
     if let Some(name) = target_id.strip_prefix("display:") {
       if name == "default" {
-        let (x, y, w, h) = Self::desktop_bounds().await;
+        let (x, y, w, h) = self.desktop_bounds().await;
         return Ok(Geometry {
           x,
           y,
@@ -585,12 +644,13 @@ impl SurfaceBackend for LinuxBackend {
         }
       }
       if out.is_empty() {
+        let (width, height) = self.native_size();
         out.push(ScreenTarget {
           id: "display:default".into(),
           title: "Default display".into(),
           kind: "display".into(),
-          width: 1920,
-          height: 1080,
+          width,
+          height,
           interactive: true,
         });
       }
@@ -607,35 +667,29 @@ impl SurfaceBackend for LinuxBackend {
     let target_id = target_id.to_owned();
     Box::pin(async move {
       let geom = self.resolve_geometry(&target_id).await?;
-      let q = quality.clamp(10, 95).to_string();
-      let mut args: Vec<String> = vec!["-t".into(), "jpeg".into(), "-q".into(), q];
-      if max_width > 0 && geom.w > max_width {
-        let scale = (max_width as f64 / geom.w as f64).clamp(0.1, 1.0);
-        args.push("-s".into());
-        args.push(format!("{scale:.3}"));
-      }
-      if let Some(out_name) = &geom.output {
-        args.push("-o".into());
-        args.push(out_name.clone());
-      } else if geom.window_addr.is_some() {
-        args.push("-g".into());
-        args.push(format!("{},{} {}x{}", geom.x, geom.y, geom.w, geom.h));
-      }
-      args.push("-".into());
+      let (args, scale) = grim_args(&geom, max_width, quality);
       let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-      let data = match Self::run_cmd("grim", &arg_refs).await {
-        Ok(bytes) => bytes,
+      let (data, scale) = match Self::run_cmd("grim", &arg_refs).await {
+        Ok(bytes) => (bytes, scale),
         Err(grim_err) => {
-          // X11 fallback via ImageMagick `import`.
+          // X11 fallback via ImageMagick `import` (the whole screen, unscaled).
           let x_args = ["-window", "root", "jpeg:-"];
-          Self::run_cmd("import", &x_args)
+          let bytes = Self::run_cmd("import", &x_args)
             .await
-            .map_err(|_| format!("screen capture failed ({grim_err}); install `grim` (Wayland) or ImageMagick `import` (X11)"))?
+            .map_err(|_| format!("screen capture failed ({grim_err}); install `grim` (Wayland) or ImageMagick `import` (X11)"))?;
+          (bytes, 1.0)
         }
       };
       let (ew, eh) = jpeg_dimensions(&data).unwrap_or((geom.w, geom.h));
-      let (lw, lh) = if target_id == "display:default" && geom.w == 1920 && geom.h == 1080 {
-        (ew, eh)
+      let (lw, lh) = if target_id == "display:default" && Self::hypr_monitors().await.is_none() {
+        // No layout to ask: the screen is what the capture measured, and
+        // input is normalised over that size from now on.
+        let native = (
+          ((ew as f64) / scale).round().max(1.0) as u32,
+          ((eh as f64) / scale).round().max(1.0) as u32,
+        );
+        *self.native.lock().expect("native size lock") = Some(native);
+        native
       } else {
         (geom.w, geom.h)
       };
@@ -660,7 +714,7 @@ impl SurfaceBackend for LinuxBackend {
     Box::pin(async move {
       let geom = self.resolve_geometry(&target_id).await?;
       let has_hypr = Self::hypr_monitors().await.is_some();
-      let (min_x, min_y, total_w, total_h) = Self::desktop_bounds().await;
+      let bounds = self.desktop_bounds().await;
 
       // Focus Hyprland window before clicking or typing into it.
       if let Some(addr) = &geom.window_addr
@@ -670,13 +724,7 @@ impl SurfaceBackend for LinuxBackend {
         let _ = Self::run_cmd("hyprctl", &["dispatch", "focuswindow", &target]).await;
       }
 
-      let to_global = |lx: f64, ly: f64| -> (i32, i32, f64, f64) {
-        let gx = geom.x + lx.round() as i32;
-        let gy = geom.y + ly.round() as i32;
-        let nx = ((gx - min_x) as f64 / total_w as f64).clamp(0.0, 1.0);
-        let ny = ((gy - min_y) as f64 / total_h as f64).clamp(0.0, 1.0);
-        (gx, gy, nx, ny)
-      };
+      let to_global = |lx: f64, ly: f64| map_point(&geom, bounds, lx, ly);
 
       let move_cursor = |gx: i32, gy: i32| async move {
         if has_hypr {
@@ -773,6 +821,75 @@ impl SurfaceBackend for LinuxBackend {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A window target (a nested gamescope's frame, as on a two-4K-display
+  /// Hyprland desktop, 2026-12-04): captured at its logical size whatever
+  /// the image's, and a point read off the image, scaled back by logical /
+  /// image width, is clicked at the window's own pixel. What gamescope
+  /// draws inside (a smaller app window, scaled and offset) does not enter:
+  /// the frame's pixels are the coordinates, gamescope maps them inside.
+  #[test]
+  fn a_window_target_captures_and_acts_in_the_same_logical_pixels() {
+    let geom = Geometry {
+      x: 1926,
+      y: 68,
+      w: 1906,
+      h: 2084,
+      output: None,
+      window_addr: Some("0x55c32ab59e50".into()),
+    };
+    let bounds = (0, 0, 7680, 2160);
+    let (args, scale) = grim_args(&geom, 1440, 72);
+    assert!(
+      args.windows(2).any(|a| a == ["-g", "1926,68 1906x2084"]),
+      "{args:?}"
+    );
+    assert!(args.windows(2).any(|a| a == ["-s", "0.756"]), "{args:?}");
+    assert_eq!(scale, 0.756);
+    // The image grim makes is ~1441 px wide; the capture says 1906x2084
+    // logical. A button at image pixel (825, 1547) is logical
+    // (825 * 1906 / 1441, ...) ≈ (1091, 2046): clicked at the window's
+    // (1091, 2046), the global (3017, 2114).
+    let image_w = (1906.0 * scale).round();
+    let lx = 825.0 * 1906.0 / image_w;
+    let ly = 1547.0 * 1906.0 / image_w;
+    let (gx, gy, nx, ny) = map_point(&geom, bounds, lx, ly);
+    assert_eq!(
+      (gx - geom.x, gy - geom.y),
+      (lx.round() as i32, ly.round() as i32)
+    );
+    assert_eq!((gx, gy), (1926 + 1091, 68 + 2046));
+    assert!((nx - gx as f64 / 7680.0).abs() < 1e-9 && (ny - gy as f64 / 2160.0).abs() < 1e-9);
+    // The window's corners are its own, not the display's.
+    assert_eq!(map_point(&geom, bounds, 0.0, 0.0).0, 1926);
+    assert_eq!(map_point(&geom, bounds, 1906.0, 2084.0).1, 68 + 2084);
+    // Small enough: no scale asked, the image is the logical size.
+    let (args, scale) = grim_args(&geom, 3840, 72);
+    assert!(
+      !args.contains(&"-s".to_string()) && scale == 1.0,
+      "{args:?}"
+    );
+  }
+
+  /// Without Hyprland the screen's size is measured by the capture (the
+  /// image size over the scale asked), and input is normalised over it: a
+  /// 1280x720 screen captured at 0.75 still clicks where its image says.
+  #[test]
+  fn without_a_layout_input_is_normalised_over_the_measured_screen() {
+    let b = LinuxBackend::new();
+    assert_eq!(b.native_size(), (1920, 1080));
+    *b.native.lock().unwrap() = Some((1280, 720));
+    let geom = Geometry {
+      x: 0,
+      y: 0,
+      w: 1280,
+      h: 720,
+      output: None,
+      window_addr: None,
+    };
+    let (_, _, nx, ny) = map_point(&geom, (0, 0, 1280, 720), 640.0, 180.0);
+    assert_eq!((nx, ny), (0.5, 0.25));
+  }
 
   #[tokio::test]
   async fn uinput_helper_never_replays_failed_input() {

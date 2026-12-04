@@ -22,6 +22,7 @@
 //! - Held pointer buttons and keys are tracked per viewer and automatically
 //!   released if the viewer disconnects unexpectedly.
 
+pub(crate) mod change;
 #[cfg(not(mobile))]
 pub mod external;
 #[cfg(target_os = "linux")]
@@ -421,7 +422,27 @@ pub struct DesktopEngine {
   backend: Arc<dyn SurfaceBackend>,
   state: Mutex<State>,
   next_id: AtomicU64,
+  /// The latest agent capture's fingerprint per caller and target (`key`
+  /// of `capture_keyed`), what `wait_change_ms` compares with when it has
+  /// no fresher baseline.
+  seen: Mutex<HashMap<String, change::Fingerprint>>,
 }
+
+/// How a capture waiting for a change ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeOutcome {
+  /// The pixels changed (and, with a settle time, then held still).
+  Changed { after: Duration },
+  /// They changed but kept moving until the timeout: the latest frame.
+  StillMoving { after: Duration },
+  /// Nothing changed within the timeout: the screen as it is.
+  Unchanged,
+}
+
+/// The poll interval of a capture waiting for a change.
+const CHANGE_POLL: Duration = Duration::from_millis(250);
+/// The longest an agent's capture waits for a change.
+pub const MAX_WAIT_CHANGE: Duration = Duration::from_secs(60);
 
 impl DesktopEngine {
   pub fn new(settings: DesktopSettings) -> Arc<Self> {
@@ -454,6 +475,7 @@ impl DesktopEngine {
       backend,
       state: Mutex::new(State::default()),
       next_id: AtomicU64::new(1),
+      seen: Mutex::new(HashMap::new()),
     })
   }
 
@@ -465,6 +487,7 @@ impl DesktopEngine {
       backend,
       state: Mutex::new(State::default()),
       next_id: AtomicU64::new(1),
+      seen: Mutex::new(HashMap::new()),
     })
   }
 
@@ -559,6 +582,85 @@ impl DesktopEngine {
     Ok((target, frame))
   }
 
+  /// An agent's capture whose fingerprint is kept under `key` (the caller
+  /// and the target): what a later `wait_for_change` without a baseline
+  /// compares with.
+  pub(crate) async fn capture_keyed(
+    self: &Arc<Self>,
+    key: &str,
+    target_id: Option<&str>,
+    max_width: Option<u32>,
+  ) -> Result<(ScreenTarget, CapturedFrame, change::Fingerprint), String> {
+    let (t, frame) = self.capture_for_agent(target_id, max_width).await?;
+    let fp = change::Fingerprint::of(&frame.data);
+    self
+      .seen
+      .lock()
+      .expect("desktop seen lock")
+      .insert(key.to_owned(), fp.clone());
+    Ok((t, frame, fp))
+  }
+
+  /// The fingerprint of the latest capture kept under `key`.
+  pub(crate) fn last_seen(&self, key: &str) -> Option<change::Fingerprint> {
+    self
+      .seen
+      .lock()
+      .expect("desktop seen lock")
+      .get(key)
+      .cloned()
+  }
+
+  /// Captures `target` until its pixels differ from `baseline` (then, with
+  /// `settle`, until they held still that long), or `timeout` passed: the
+  /// frame, and how it ended. Each capture is an agent's (a handoff stops
+  /// it with its error); the latest is kept under `key`.
+  pub(crate) async fn wait_for_change(
+    self: &Arc<Self>,
+    key: &str,
+    target_id: Option<&str>,
+    max_width: Option<u32>,
+    baseline: &change::Fingerprint,
+    timeout: Duration,
+    settle: Duration,
+  ) -> Result<(ScreenTarget, CapturedFrame, ChangeOutcome), String> {
+    let start = Instant::now();
+    let deadline = start + timeout.min(MAX_WAIT_CHANGE);
+    let mut changed: Option<Duration> = None;
+    let mut prev = baseline.clone();
+    let mut still_since = Instant::now();
+    loop {
+      let (t, frame, fp) = self.capture_keyed(key, target_id, max_width).await?;
+      let now = Instant::now();
+      match changed {
+        None if baseline.differs(&fp) => {
+          changed = Some(now - start);
+          if settle.is_zero() {
+            return Ok((t, frame, ChangeOutcome::Changed { after: now - start }));
+          }
+          still_since = now;
+        }
+        None => {}
+        Some(after) => {
+          if prev.differs(&fp) {
+            still_since = now;
+          } else if now - still_since >= settle {
+            return Ok((t, frame, ChangeOutcome::Changed { after }));
+          }
+        }
+      }
+      prev = fp;
+      if now >= deadline {
+        let outcome = match changed {
+          Some(after) => ChangeOutcome::StillMoving { after },
+          None => ChangeOutcome::Unchanged,
+        };
+        return Ok((t, frame, outcome));
+      }
+      tokio::time::sleep(CHANGE_POLL.min(deadline - now)).await;
+    }
+  }
+
   pub async fn act_for_agent(
     self: &Arc<Self>,
     target_id: Option<&str>,
@@ -569,6 +671,7 @@ impl DesktopEngine {
     if !target.interactive {
       return Err(format!("target `{}` is view-only", target.id));
     }
+    check_in_bounds(&target, input)?;
     let backend = self.backend.clone();
     let tid = target.id.clone();
     let input = input.clone();
@@ -1106,6 +1209,30 @@ impl DesktopEngine {
   }
 }
 
+/// A pointer action's point must be inside the target's logical size (what
+/// `desktop_list` and `desktop_capture` report): outside it, the input would
+/// land on whatever is beside the target (another window, another display).
+fn check_in_bounds(target: &ScreenTarget, input: &ScreenInput) -> Result<(), String> {
+  let (x, y) = match input {
+    ScreenInput::Move { x, y }
+    | ScreenInput::Button { x, y, .. }
+    | ScreenInput::Click { x, y, .. }
+    | ScreenInput::Scroll { x, y, .. } => (*x, *y),
+    ScreenInput::Key { .. } | ScreenInput::Text { .. } => return Ok(()),
+  };
+  if target.width == 0 || target.height == 0 {
+    return Ok(());
+  }
+  let (w, h) = (target.width as f64, target.height as f64);
+  if !(x.is_finite() && y.is_finite() && (0.0..=w).contains(&x) && (0.0..=h).contains(&y)) {
+    return Err(format!(
+      "({x}, {y}) is outside `{}`, whose logical size is {}x{}: x and y are its logical pixels (0..{}, 0..{}), as desktop_capture reports them; a point read off a scaled-down image is multiplied by logical width / image width first",
+      target.id, target.width, target.height, target.width, target.height
+    ));
+  }
+  Ok(())
+}
+
 async fn wait_handoff_ended(phase: &mut Option<watch::Receiver<HandoffPhase>>) -> String {
   let Some(rx) = phase.as_mut() else {
     return std::future::pending().await;
@@ -1433,6 +1560,186 @@ mod tests {
         .await
         .is_ok()
     );
+  }
+
+  /// A screen that changes only when input reaches it, after `lag` more
+  /// captures (a slow UI): its frames are the count of inputs it showed.
+  struct SlowScreen {
+    inputs: AtomicUsize,
+    shown: AtomicUsize,
+    lag: usize,
+    captures_since: AtomicUsize,
+  }
+
+  impl SurfaceBackend for SlowScreen {
+    fn list_targets(&self) -> BackendFuture<'_, Result<Vec<ScreenTarget>, String>> {
+      Box::pin(async move {
+        Ok(vec![ScreenTarget {
+          id: "window:0x2".into(),
+          title: "Launcher".into(),
+          kind: "window".into(),
+          width: 1906,
+          height: 2084,
+          interactive: true,
+        }])
+      })
+    }
+
+    fn capture(
+      &self,
+      _target_id: &str,
+      _max_width: u32,
+      _quality: u8,
+    ) -> BackendFuture<'_, Result<CapturedFrame, String>> {
+      let inputs = self.inputs.load(Ordering::SeqCst);
+      if self.shown.load(Ordering::SeqCst) < inputs
+        && self.captures_since.fetch_add(1, Ordering::SeqCst) >= self.lag
+      {
+        self.shown.store(inputs, Ordering::SeqCst);
+      }
+      let n = self.shown.load(Ordering::SeqCst) as u8;
+      Box::pin(async move {
+        Ok(CapturedFrame {
+          width: 1906,
+          height: 2084,
+          encoded_width: 1317,
+          encoded_height: 1440,
+          codec: ScreenCodec::Jpeg,
+          data: vec![0xff, 0xd8, n, 0xff, 0xd9],
+        })
+      })
+    }
+
+    fn send_input(
+      &self,
+      _target_id: &str,
+      _input: &ScreenInput,
+    ) -> BackendFuture<'_, Result<(), String>> {
+      self.inputs.fetch_add(1, Ordering::SeqCst);
+      self.captures_since.store(0, Ordering::SeqCst);
+      Box::pin(async move { Ok(()) })
+    }
+  }
+
+  fn yolo_ctx<'a>(
+    thread: &'a stitch_records::RecordId,
+    asker: &'a crate::tools::Asker,
+    dir: &'a std::path::Path,
+  ) -> tools::CallCtx<'a> {
+    tools::CallCtx {
+      node: "desktop",
+      thread,
+      asker,
+      read_only: false,
+      scratch: dir,
+    }
+  }
+
+  /// desktop_act with wait_change_ms: the screen before, the action, then
+  /// the capture once the pixels changed (three captures later here), with
+  /// the logical size to act in; desktop_capture with wait_change_ms on a
+  /// screen that does not move says so at its timeout.
+  #[tokio::test]
+  async fn an_action_returns_the_screen_once_it_changed() {
+    use crate::tools::Asker;
+    let backend = Arc::new(SlowScreen {
+      inputs: AtomicUsize::new(0),
+      shown: AtomicUsize::new(0),
+      lag: 3,
+      captures_since: AtomicUsize::new(0),
+    });
+    let engine = DesktopEngine::with_backend(DesktopSettings::default(), backend.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let thread: stitch_records::RecordId = "2026-12-04T120000Z-desktop-test".parse().unwrap();
+    let asker = Asker {
+      approver: None,
+      read_only: false,
+      yolo: true,
+    };
+    let ctx = yolo_ctx(&thread, &asker, dir.path());
+    let res = tools::call(
+      &engine,
+      &ctx,
+      "desktop_act",
+      &serde_json::json!({"target": "window:0x2", "action": "click", "x": 1092, "y": 2046, "wait_change_ms": 5000}),
+    )
+    .await;
+    assert!(res.ok, "{}", res.output);
+    assert!(res.output.contains("Sent click"), "{}", res.output);
+    assert!(res.output.contains("The screen changed"), "{}", res.output);
+    assert!(res.output.contains("logical 1906x2084"), "{}", res.output);
+    assert_eq!(res.images.len(), 1);
+    assert_eq!(backend.shown.load(Ordering::SeqCst), 1);
+
+    // Nothing moves: the capture after its timeout, said unchanged.
+    let started = Instant::now();
+    let res = tools::call(
+      &engine,
+      &ctx,
+      "desktop_capture",
+      &serde_json::json!({"target": "window:0x2", "wait_change_ms": 600}),
+    )
+    .await;
+    assert!(res.ok, "{}", res.output);
+    assert!(
+      res
+        .output
+        .contains("No change from your previous capture within 0.6 s"),
+      "{}",
+      res.output
+    );
+    assert!(started.elapsed() >= Duration::from_millis(600));
+    assert_eq!(res.images.len(), 1);
+  }
+
+  /// A pointer action outside the target's logical size (a point read off a
+  /// scaled image, not scaled back) is refused before any input is sent, so
+  /// it cannot land beside the window.
+  #[tokio::test]
+  async fn a_point_outside_the_targets_logical_size_is_refused() {
+    use crate::tools::Asker;
+    let backend = FakeBackend::new();
+    let engine = DesktopEngine::with_backend(DesktopSettings::default(), backend.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let thread: stitch_records::RecordId = "2026-12-04T120000Z-desktop-test".parse().unwrap();
+    let asker = Asker {
+      approver: None,
+      read_only: false,
+      yolo: true,
+    };
+    let ctx = yolo_ctx(&thread, &asker, dir.path());
+    let res = tools::call(
+      &engine,
+      &ctx,
+      "desktop_act",
+      &serde_json::json!({"target": "window:0x1", "action": "click", "x": 900, "y": 20}),
+    )
+    .await;
+    assert!(!res.ok);
+    assert!(
+      res.output.contains("logical size is 800x600"),
+      "{}",
+      res.output
+    );
+    assert_eq!(backend.inputs.lock().unwrap().len(), 0);
+    let res = tools::call(
+      &engine,
+      &ctx,
+      "desktop_act",
+      &serde_json::json!({"target": "window:0x1", "action": "click", "x": 799.5, "y": 600}),
+    )
+    .await;
+    assert!(res.ok, "{}", res.output);
+    // Keys and text have no point.
+    let res = tools::call(
+      &engine,
+      &ctx,
+      "desktop_act",
+      &serde_json::json!({"target": "window:0x1", "action": "key", "key": "enter"}),
+    )
+    .await;
+    assert!(res.ok, "{}", res.output);
+    assert_eq!(backend.inputs.lock().unwrap().len(), 2);
   }
 
   #[tokio::test]

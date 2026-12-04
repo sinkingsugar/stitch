@@ -53,14 +53,22 @@ on.
 - **`desktop_list`** `{}`: the targets, each `` `id` (kind, WxH,
   interactive|view-only): title ``. Use the IDs it gives (`display:…`,
   `window:…`, `ext:<provider>:<id>`); never guess one.
-- **`desktop_capture`** `{target?: String, max_width?: Integer}`: a
-  screenshot of the target (the first display when omitted), `max_width`
-  between 320 and 3840 (default 1440). Its text gives the target's
-  **logical** size (`logical WxH px`) and the image's size, which may be
-  smaller.
+- **`desktop_capture`** `{target?: String, max_width?: Integer,
+  wait_change_ms?: Integer, settle_ms?: Integer}`: a screenshot of the
+  target (the first display when omitted), `max_width` between 320 and
+  3840 (default 1440). Its text gives the target's **logical** size
+  (`logical WxH px`) and the image's size, which may be smaller (with the
+  factor from image to logical pixels). With `wait_change_ms` (at most
+  60000) it first waits for the target's pixels to change from your
+  previous capture of it (from the screen as the call starts when there is
+  none), and says whether they did.
 - **`desktop_act`** `{action: String, target?: String, x?: Number, y?:
   Number, dx?: Number, dy?: Number, key?: String, modifiers?: [String],
-  text?: String}`, one input at a time. `action` is one of:
+  text?: String, wait_change_ms?: Integer, settle_ms?: Integer,
+  max_width?: Integer}`, one input at a time. With `wait_change_ms` it
+  captures the target before the input, sends it, waits up to that long
+  for the pixels to change, and returns that capture as `desktop_capture`
+  does. `action` is one of:
   - `move`, `click`, `double_click`, `right_click`, `down`, `up` (left
     button): with `x` and `y`;
   - `scroll`: with `x`, `y`, and `dx` / `dy` (positive `dy` scrolls down);
@@ -78,10 +86,41 @@ on.
 
 `x` and `y` are the target's **logical** pixels, from `0` to the logical
 width and height `desktop_capture` reported: not the image's pixels when
-the image was scaled down (scale by logical width / image width), and not
-another target's. Capture again after anything changes (an action, a
-handoff, a window moving) before acting by coordinates; zoom in
-(`zoom_image`) before clicking anything small.
+the image was scaled down (multiply by logical width / image width, the
+factor the capture's text gives), and not another target's. A point
+outside the logical size is refused, so a click cannot land beside a
+window. Capture again after anything changes (an action, a handoff, a
+window moving) before acting by coordinates; zoom in (`zoom_image`) before
+clicking anything small.
+
+**Nested compositors and scaled windows** (gamescope, a VM's or remote
+desktop's viewer): a `window:` target is the outer window as the desktop
+draws it, and its capture and `desktop_act` use the same pixels of it. The
+compositor inside maps them to the app it draws, even when that app's own
+window is smaller and drawn scaled or offset (a 1906x2084 launcher drawn
+×1.036, 932 px in, in a 3840x2160 gamescope frame): aim at what the
+capture shows and it lands there. Do not mix in the inner app's own
+coordinates (its X11 window's pixels from `xdotool`, `xwininfo` or another
+tool driving the nested display): they differ from the capture's wherever
+the app is scaled or offset (outer = offset + inner × scale).
+
+### Waiting for slow UIs
+
+Do not sleep a guessed time after a click that loads something: give the
+action `wait_change_ms` (a page that takes 5 to 20 s: `20000`), and its
+result is the screen once it changed. When a spinner or an animation
+changes the screen before the content is there, add `settle_ms` (e.g.
+`1500`: changed, then still that long), or call `desktop_capture` with
+`wait_change_ms` again, which waits for a change from that capture. A
+clock or a video in the target changes it all the time: capture a window
+rather than the display.
+
+```otter
+{target: "window:0x55c32ab59e50" action: "click" x: 1092 y: 2046
+ wait_change_ms: 20000 settle_ms: 1000} | Tool.Call("desktop_act")
+```
+
+Otherwise, `Pause(2.0)` waits in `otter_run` (seconds, a Float).
 
 ### Hand these to the user (`desktop_handoff`)
 

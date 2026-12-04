@@ -198,6 +198,12 @@ five dates, a search then a read of each hit.
   call.
 - A Tool.Call takes the previous output as its arguments: start its line
   with the table (`{} | Tool.Call("x")`), not after a `Log`.
+- **Waiting between calls:** `Pause(seconds)` (a Float, `Pause(2.0)`)
+  suspends the run that long and passes its input through; there is no
+  `Sleep`. It counts against the run's time limit (two minutes unless the
+  node says otherwise). Prefer a tool's own wait when it has one
+  (`desktop_capture`'s and `desktop_act`'s `wait_change_ms`) to a guessed
+  pause.
 
 ```otter
 // Two dates in one run; their results together.
