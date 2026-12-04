@@ -7,7 +7,8 @@
 //!   the shared conversation: the user's messages (text, attachments,
 //!   scopes, said in a call) and each participant's reply, its whole turn
 //!   (`Role::Assistant`, `from = "participant:<slug>:<thread>"`, `model`),
-//!   also of a turn the room did not start (`post_reply`).
+//!   also of a turn the room did not start (`post_reply`), whether the
+//!   participant was spawned by the room or joined as it was.
 //! - **Its roster and policy** are `set` records on it: `roster`, an ordered
 //!   list of `{slug, name, thread, muted}`; `room-policy`, `{mode, hop_cap}`
 //!   (`sequential`, 2 by default).
@@ -1510,15 +1511,18 @@ pub(crate) fn reply_from(msgs: &[Msg]) -> (String, Vec<Attachment>) {
 }
 
 /// The room `thread` takes part in, and its handle there: the `in_room` of
-/// its chain (a compaction does not copy the field), while the roster
-/// still has it.
+/// its chain (a compaction does not copy the field) while the roster still
+/// has it; else, for a thread that joined as it was (invited, or the 1:1
+/// thread a room was promoted from: neither has `in_room`), the most
+/// recently active room whose roster lists a thread of its chain (issue
+/// 2026-12-03T095305Z-gamer-7k6i). That scan runs only without `in_room`.
 pub(crate) fn room_of(s: &Shared, thread: &RecordId) -> Option<(RecordId, String)> {
   let chain: Vec<RecordId> = crate::fork::lineage(s, thread)
     .into_iter()
     .chain(std::iter::once(thread.clone()))
     .collect();
   let index = s.state().index.lock().expect("index lock");
-  let room: RecordId = chain.iter().rev().find_map(|t| {
+  let marked: Option<RecordId> = chain.iter().rev().find_map(|t| {
     index
       .record(t)
       .ok()
@@ -1528,11 +1532,32 @@ pub(crate) fn room_of(s: &Shared, thread: &RecordId) -> Option<(RecordId, String
       .as_str()?
       .parse()
       .ok()
-  })?;
-  let member = roster(&index, &room)
-    .into_iter()
-    .find(|m| chain.contains(&m.thread))?;
-  Some((room, member.slug))
+  });
+  let found = |room: &RecordId| {
+    roster(&index, room)
+      .into_iter()
+      .find(|m| chain.contains(&m.thread))
+      .map(|m| (room.clone(), m.slug))
+  };
+  if let Some(room) = &marked {
+    return found(room);
+  }
+  // The rooms (the cached list of thread records, no query per thread)
+  // whose roster has a thread of the chain; among those, usually one, the
+  // most recently active.
+  let rooms = index.records_shared(kinds::THREAD).ok()?;
+  rooms
+    .iter()
+    .filter(|r| r.fields.get("room") == Some(&Value::Bool(true)))
+    .filter_map(|r| found(&r.id).map(|f| (r, f)))
+    .max_by_key(|(r, _)| {
+      index
+        .last_segment_at(&r.id)
+        .ok()
+        .flatten()
+        .unwrap_or(r.created)
+    })
+    .map(|(_, f)| f)
 }
 
 /// A participant's turn the room did not start (a report woke it, a

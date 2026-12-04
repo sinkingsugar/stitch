@@ -849,6 +849,79 @@ async fn a_participants_reply_to_a_report_reaches_the_room() {
   node.stop().await;
 }
 
+/// The same for the thread a room was promoted from: it is a participant
+/// by the roster only (no `in_room` on it), and its reply to a report
+/// still reaches the room (issue 2026-12-03T095305Z-gamer-7k6i).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promoted_threads_reply_to_a_report_reaches_the_room() {
+  let spawn = format!(
+    "TOOL:spawn:{}",
+    json!({"goal": "Check the build.", "model": "anthropic/claude-haiku-5-5", "tools": false})
+  );
+  let s = scripts(&[
+    // The 1:1 turn, the spawned thread's, then the one woken by its report
+    // (a turn without the room's note: no handle).
+    (
+      "plain",
+      &[
+        "Hello.",
+        "The build is green.",
+        "The check says the build is green.",
+      ],
+    ),
+    // Its room turn spawns a thread; the report wakes it, not the room.
+    ("opus", &[&spawn, "I asked a thread to check."]),
+    ("sonnet", &["Sonnet waits."]),
+  ]);
+  let (base, _seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let done = c
+    .chat(
+      &chat(
+        None,
+        "Is the build fine?",
+        Some("anthropic/claude-opus-5-5"),
+      ),
+      |_| None,
+    )
+    .await
+    .unwrap();
+  let Reply::ChatDone { thread: t, .. } = done else {
+    panic!()
+  };
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: None,
+      place: None,
+      from_thread: Some(t.clone()),
+      participants: vec![model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  say(&mut c, &r, "Check it, @opus.").await;
+  let woken = "The check says the build is green.";
+  let mut posted = None;
+  for _ in 0..40 {
+    let (es, _) = entries(&mut c, &r).await;
+    if let Some(e) = es.iter().find(|e| e["text"] == woken) {
+      posted = Some(e.clone());
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+  }
+  let posted = posted.expect("the woken reply reached the room");
+  assert_eq!(posted["speaker"]["slug"], "opus");
+  assert_eq!(posted["speaker"]["thread"], json!(t));
+  node.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pulling_in_a_model_keeps_the_thread_and_briefs_the_newcomer() {
   let s = scripts(&[
