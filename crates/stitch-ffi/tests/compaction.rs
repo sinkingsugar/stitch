@@ -232,9 +232,95 @@ fn a_compacted_chat_reads_as_one_conversation_in_the_app() {
   );
   assert!(entries[d + 1..].iter().any(|e| e.text.contains("Second.")));
   assert!(entries.iter().filter(|e| e.compaction.is_some()).count() == 1);
+  // What a chat shows first: the transcript's last entries, read from the
+  // newest thread of the chain back (`lineage_tail`), entry for entry the
+  // whole one's end, at every length; and whether more come before.
+  let key = |e: &stitch_ffi::Entry| (e.who.clone(), e.text.clone(), e.id.clone());
+  for n in 1..=entries.len() + 1 {
+    let tail = wait(stitch.clone().transcript_tail(new.clone(), n as u32)).unwrap();
+    let from = entries.len().saturating_sub(n);
+    assert_eq!(
+      tail.entries.iter().map(key).collect::<Vec<_>>(),
+      entries[from..].iter().map(key).collect::<Vec<_>>(),
+      "the last {n}"
+    );
+    assert_eq!(tail.earlier, n < entries.len(), "the last {n}: earlier");
+  }
   // The old thread as it was: no divider, nothing after it.
   let before = wait(stitch.clone().transcript(old)).unwrap();
   assert!(before.iter().all(|e| e.who != "compacted"));
   assert!(!before.iter().any(|e| e.text.contains("Second.")));
+  wait(stitch.stop()).unwrap();
+}
+
+/// A chat opens on its transcript's last entries (`transcript_tail`),
+/// and whether more come before them, read again as the thread moves.
+#[test]
+fn a_chat_reads_its_transcripts_tail_as_it_moves() {
+  let dir = tempfile::tempdir().unwrap();
+  let data = dir.path().join("data");
+  let base = serve(vec![answer("Hi."), answer("Second.")]);
+  let mut config = Config {
+    discovery: Some("local".into()),
+    sync_interval_secs: Some(0),
+    apps: Some(AppsSettings { port: Some(0) }),
+    default_model: Some("anthropic/claude-opus-5-5".into()),
+    threads: Some(ThreadSettings {
+      titles: Some(false),
+      ..Default::default()
+    }),
+    ..Config::default()
+  };
+  config.providers.insert(
+    "anthropic".into(),
+    ProviderConfig {
+      kind: "anthropic".into(),
+      base_url: Some(base),
+      ..ProviderConfig::default()
+    },
+  );
+  config.save(&data).unwrap();
+  keys::set(&data, "anthropic", "sk-test", Store::File).unwrap();
+  let stitch = Stitch::open(data.display().to_string(), "phone".into()).unwrap();
+  let chat = |thread: Option<String>, text: &str| {
+    wait(stitch.chat(
+      thread,
+      None,
+      None,
+      text.into(),
+      Vec::new(),
+      None,
+      false,
+      Vec::new(),
+      Arc::new(Heard::default()),
+    ))
+    .unwrap()
+  };
+  let thread = chat(None, "hello").thread;
+  let whole = wait(stitch.clone().transcript(thread.clone())).unwrap();
+  let tail = wait(stitch.clone().transcript_tail(thread.clone(), 1)).unwrap();
+  assert_eq!(tail.entries.len(), 1);
+  assert!(tail.earlier);
+  assert_eq!(tail.entries[0].text, whole.last().unwrap().text);
+  assert!(
+    tail.entries[0].text.contains("Hi."),
+    "{}",
+    tail.entries[0].text
+  );
+  // More of it than it has: all of it.
+  let all = wait(stitch.clone().transcript_tail(thread.clone(), 1000)).unwrap();
+  assert_eq!(all.entries.len(), whole.len());
+  assert!(!all.earlier);
+
+  chat(Some(thread.clone()), "again");
+  let after = wait(stitch.clone().transcript_tail(thread.clone(), 1)).unwrap();
+  assert!(
+    after.entries[0].text.contains("Second."),
+    "{}",
+    after.entries[0].text
+  );
+  let whole = wait(stitch.clone().transcript(thread.clone())).unwrap();
+  let again = wait(stitch.clone().transcript_tail(thread, 1000)).unwrap();
+  assert_eq!(again.entries.len(), whole.len());
   wait(stitch.stop()).unwrap();
 }

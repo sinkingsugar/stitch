@@ -4624,6 +4624,73 @@ pub fn lineage_shown(
   Ok(out)
 }
 
+/// `lineage_shown`'s last `last` entries, and whether any come before
+/// them, reading the compaction chain from its newest thread back only as
+/// far as they reach: a long conversation (tens of compactions, a fork's
+/// history) read whole for its tail held well over a hundred megabytes at
+/// once (160 MB for 17,915 entries), in an app iOS ends by its footprint.
+/// What it gives is `lineage_shown`'s end, entry for entry.
+pub fn lineage_tail(
+  ctx: &ChatContext<'_>,
+  thread: &RecordId,
+  last: usize,
+) -> Result<(Vec<Shown>, bool)> {
+  let chain = {
+    let index = ctx.index.lock().expect("index lock");
+    let mut chain = index.compaction_lineage(thread);
+    if let Some(at) = chain.iter().position(|t| t == thread) {
+      chain.truncate(at + 1);
+    }
+    chain
+  };
+  let mut parts: Vec<Vec<Shown>> = Vec::new();
+  let mut n = 0;
+  for (i, t) in chain.iter().enumerate().rev() {
+    // The oldest thread: its start is the conversation's, or a fork's
+    // history before it (`lineage_shown` drops its fork notice then).
+    // Read whole unless more than its tail is cut anyway.
+    if i == 0 {
+      break;
+    }
+    let newest = i + 1 == chain.len();
+    let mut shown = match transcript_shown(ctx, t, None) {
+      Ok(s) => s,
+      Err(_) if !newest => Vec::new(),
+      Err(e) => return Err(e),
+    };
+    if shown.first().is_some_and(|e| e.who == "fork") {
+      shown.remove(0);
+    }
+    let (c, at) = {
+      let index = ctx.index.lock().expect("index lock");
+      (
+        crate::fork::compaction_of(&index, t).unwrap_or_default(),
+        index.record(t).ok().flatten().map(|r| r.created),
+      )
+    };
+    shown.insert(0, compacted_shown(c, at));
+    if !newest {
+      for e in &mut shown {
+        e.id = None;
+      }
+    }
+    n += shown.len();
+    parts.push(shown);
+    if n >= last {
+      // The divider at least comes before: the oldest thread's.
+      let mut out: Vec<Shown> = parts.into_iter().rev().flatten().collect();
+      out.drain(..out.len() - last);
+      return Ok((out, true));
+    }
+  }
+  // Up to the oldest thread: as `lineage_shown` reads it (its fork's
+  // history, its notice), the conversation's start.
+  let mut all = lineage_shown(ctx, thread, None)?;
+  let earlier = all.len() > last;
+  all.drain(..all.len().saturating_sub(last));
+  Ok((all, earlier))
+}
+
 /// A `compacted` divider.
 fn compacted_shown(c: crate::api::Compaction, at: Option<Timestamp>) -> Shown {
   let line = c.said();

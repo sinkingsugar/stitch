@@ -559,6 +559,14 @@ pub struct PlaceInfo {
   pub label: String,
 }
 
+/// A transcript's last entries (`Stitch::transcript_tail`).
+#[derive(uniffi::Record)]
+pub struct TranscriptTail {
+  pub entries: Vec<Entry>,
+  /// Entries come before these (more to read as the user scrolls up).
+  pub earlier: bool,
+}
+
 /// One entry of a transcript: who (`you`, a model, `tool`, `output`,
 /// `error`, …) and what.
 #[derive(uniffi::Record)]
@@ -1616,7 +1624,26 @@ impl Stitch {
 
   /// A thread's transcript, as it reads now.
   pub async fn transcript(self: Arc<Self>, thread: String) -> Result<Vec<Entry>> {
-    self.blocking(move |s| s.transcript_now(thread)).await?
+    self
+      .blocking(move |s| s.transcript_now(thread, None).map(|t| t.entries))
+      .await?
+  }
+
+  /// A thread's transcript's last `last` entries, and whether more come
+  /// before them: what a chat shows first. A long conversation (a compaction
+  /// chain, a fork's history) is tens of thousands of entries and tens of
+  /// megabytes; read whole, lifted into Swift and compared there, it held
+  /// a chat's opening for seconds. The compaction chain is read from its
+  /// newest thread back, only as far as the entries asked for reach
+  /// (`chat::lineage_tail`).
+  pub async fn transcript_tail(
+    self: Arc<Self>,
+    thread: String,
+    last: u32,
+  ) -> Result<TranscriptTail> {
+    self
+      .blocking(move |s| s.transcript_now(thread, Some(last as usize)))
+      .await?
   }
 
   /// Fetches the attachments of a thread this node lacks, from whichever
@@ -2436,8 +2463,7 @@ impl Stitch {
     *node = Some(started.map_err(StitchError::of)?);
     drop(node);
     let joined = joined.map_err(StitchError::of)?;
-    let mut index = self.index.lock().expect("index lock");
-    refresh_roots(&mut index);
+    self.scan_roots();
     Ok(Joined {
       inviter: joined.inviter.name.to_string(),
       fleet: joined.fleet.iter().map(|p| p.name.to_string()).collect(),
@@ -3645,20 +3671,41 @@ impl Stitch {
   }
 
   fn revision_now(&self) -> u64 {
-    let mut index = self.index.lock().expect("index lock");
-    let mut seen = self.seen.lock().expect("seen lock");
-    let version = index.data_version().ok();
-    if version != seen.version {
-      seen.version = version;
-      seen.revision += 1;
-    }
-    if seen.scanned.is_none_or(|t| t.elapsed() >= Seen::SCAN_EVERY) {
-      seen.scanned = Some(std::time::Instant::now());
-      if refresh_roots(&mut index) {
+    let version = self.index.lock().expect("index lock").data_version().ok();
+    let scan = {
+      let mut seen = self.seen.lock().expect("seen lock");
+      if version != seen.version {
+        seen.version = version;
         seen.revision += 1;
       }
+      let due = seen.scanned.is_none_or(|t| t.elapsed() >= Seen::SCAN_EVERY);
+      if due {
+        seen.scanned = Some(std::time::Instant::now());
+      }
+      due
+    };
+    // The scan takes the index lock one root at a time: every file of
+    // every root, hundreds of milliseconds on a phone's store, which a
+    // chat opening meanwhile (its transcript, `newest`) waited behind.
+    let changed = scan && self.scan_roots();
+    let mut seen = self.seen.lock().expect("seen lock");
+    if changed {
+      seen.revision += 1;
     }
     seen.revision
+  }
+
+  /// Every record root, scanned for files the index lacks; whether any
+  /// came or went. The index lock is held for one root at a time.
+  fn scan_roots(&self) -> bool {
+    let all = roots(&self.index.lock().expect("index lock"));
+    let mut changed = false;
+    for r in all {
+      if let Ok(report) = self.index.lock().expect("index lock").refresh(&r) {
+        changed |= report.records + report.segments + report.removed > 0;
+      }
+    }
+    changed
   }
 
   /// The thread list. The index lock is held to list the rows, then
@@ -3753,8 +3800,16 @@ impl Stitch {
     )
   }
 
-  fn transcript_now(&self, thread: String) -> Result<Vec<Entry>> {
-    let shown = self.shown(&thread)?;
+  /// The transcript (its last `last` entries, when given) and whether
+  /// entries come before those.
+  fn transcript_now(&self, thread: String, last: Option<usize>) -> Result<TranscriptTail> {
+    let (shown, earlier) = match last {
+      // Read from its end, only as far back as the entries asked for.
+      Some(n) => self.reading(&thread, |ctx, id| {
+        stitch_node::chat::lineage_tail(ctx, id, n).map_err(StitchError::of)
+      })?,
+      None => (self.shown(&thread)?, false),
+    };
     // A room's roster: its replies' speakers (design §2.27).
     let roster = thread
       .parse::<RecordId>()
@@ -3768,73 +3823,72 @@ impl Stitch {
         }
       })
       .unwrap_or_default();
-    Ok(
-      shown
-        .into_iter()
-        .map(|e| Entry {
-          speaker: speaker_of(&e.who, &roster),
-          scopes: e
-            .scopes
-            .iter()
-            .map(|s| ScopeInfo {
-              kind: s.kind.as_str().into(),
-              id: s.id.to_string(),
-              title: s.title.clone(),
-              threads: s.threads as u32,
-            })
-            .collect(),
-          compaction: e.compaction.as_ref().map(CompactionInfo::of),
-          fork: e.fork.as_ref().map(ForkInfo::of),
-          ancestor: e.ancestor,
-          source_thread: e.source.as_ref().map(|(t, _)| t.to_string()),
-          source_id: e.source.as_ref().and_then(|(_, m)| m.clone()),
-          in_context: e.context,
-          shared: e.shared,
-          replies: e
-            .replies
-            .iter()
-            .map(|r| SuggestedReply {
-              label: r.label.clone(),
-              text: r.text.clone(),
-            })
-            .collect(),
-          actions: e
-            .actions
-            .iter()
-            .map(|a| ActionInfo {
-              label: a.label.clone(),
-              tool: a.tool.clone(),
-              call: a.call(),
-              wake: a.wake,
-            })
-            .collect(),
-          call: e.call.clone(),
-          press: e.press.as_ref().map(|p| PressInfo {
-            set: p.set.clone(),
-            item: p.item as u32,
-            label: p.label.clone(),
-            ok: p.ok,
-            output: p.output.clone(),
-          }),
-          who: e.who,
-          text: e.said,
-          typed: e.typed,
-          spoken: e.spoken,
-          id: e.id,
-          attachments: e
-            .attachments
-            .into_iter()
-            .map(|a| AttachmentInfo {
-              here: self.blobs.contains(&a.hash),
-              hash: a.hash.to_string(),
-              name: a.name,
-              media_type: a.media_type,
-              bytes: a.bytes,
-            })
-            .collect(),
-        })
-        .collect(),
-    )
+    let entries = shown
+      .into_iter()
+      .map(|e| Entry {
+        speaker: speaker_of(&e.who, &roster),
+        scopes: e
+          .scopes
+          .iter()
+          .map(|s| ScopeInfo {
+            kind: s.kind.as_str().into(),
+            id: s.id.to_string(),
+            title: s.title.clone(),
+            threads: s.threads as u32,
+          })
+          .collect(),
+        compaction: e.compaction.as_ref().map(CompactionInfo::of),
+        fork: e.fork.as_ref().map(ForkInfo::of),
+        ancestor: e.ancestor,
+        source_thread: e.source.as_ref().map(|(t, _)| t.to_string()),
+        source_id: e.source.as_ref().and_then(|(_, m)| m.clone()),
+        in_context: e.context,
+        shared: e.shared,
+        replies: e
+          .replies
+          .iter()
+          .map(|r| SuggestedReply {
+            label: r.label.clone(),
+            text: r.text.clone(),
+          })
+          .collect(),
+        actions: e
+          .actions
+          .iter()
+          .map(|a| ActionInfo {
+            label: a.label.clone(),
+            tool: a.tool.clone(),
+            call: a.call(),
+            wake: a.wake,
+          })
+          .collect(),
+        call: e.call.clone(),
+        press: e.press.as_ref().map(|p| PressInfo {
+          set: p.set.clone(),
+          item: p.item as u32,
+          label: p.label.clone(),
+          ok: p.ok,
+          output: p.output.clone(),
+        }),
+        who: e.who,
+        text: e.said,
+        typed: e.typed,
+        spoken: e.spoken,
+        id: e.id,
+        attachments: e
+          .attachments
+          .into_iter()
+          .map(|a| AttachmentInfo {
+            here: self.blobs.contains(&a.hash),
+            hash: a.hash.to_string(),
+            name: a.name,
+            media_type: a.media_type,
+            bytes: a.bytes,
+          })
+          .collect(),
+      })
+      .collect();
+    Ok(TranscriptTail { entries, earlier })
   }
 
   fn unfinished_now(&self, thread: String) -> Result<Option<UnfinishedTurn>> {
@@ -4370,16 +4424,4 @@ fn roots(index: &Index) -> Vec<RecordRoot> {
     .into_values()
     .filter_map(|dir| RecordRoot::open(Path::new(&dir)).ok())
     .collect()
-}
-
-/// Every record root, scanned for files the index lacks; whether any came
-/// or went.
-fn refresh_roots(index: &mut Index) -> bool {
-  let mut changed = false;
-  for r in roots(index) {
-    if let Ok(report) = index.refresh(&r) {
-      changed |= report.records + report.segments + report.removed > 0;
-    }
-  }
-  changed
 }
