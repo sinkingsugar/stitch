@@ -1484,6 +1484,69 @@ async fn summarize_and_truncate_compacts_the_thread() {
   node.wait().await.unwrap();
 }
 
+/// The schedule listings name a compacted thread's successor, as delivery
+/// does, not the thread as it was stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn schedule_listings_name_the_compacted_threads_successor() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, _sent) = serve(Box::new(move |body| {
+    let text = last_text(body);
+    if text == "Watch ops" {
+      return (
+        0,
+        tool_use(
+          "s1",
+          "subscribe",
+          json!({"topic": "ops/**", "debounce_secs": 0.0}),
+        ),
+      );
+    }
+    if text.contains("Subscribed (subscription") {
+      return (0, answer("Watching."));
+    }
+    (0, answer("SUMMARY-WORDS"))
+  }))
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::ChatDone { thread, .. } = c.chat(&chat("Watch ops"), |_| None).await.unwrap() else {
+    panic!()
+  };
+  c.chat(&chat_in(&thread, "And more"), |_| None)
+    .await
+    .unwrap();
+  let Reply::Forked(new) = c
+    .request(&Request::Fork {
+      thread: thread.clone(),
+      upto: None,
+      last: Some(2),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let act = |input: Value| Request::Schedule {
+    input: input.to_string(),
+    cwd: None,
+  };
+  let list = lines(&mut c, act(json!({"action": "list"}))).await;
+  assert!(list.contains(&format!("(subscription of {new})")), "{list}");
+  assert!(!list.contains(&thread), "{list}");
+  let id = list.split_whitespace().next().unwrap().to_owned();
+  let shown = lines(&mut c, act(json!({"action": "show", "schedule": id}))).await;
+  assert!(!shown.contains(&thread), "{shown}");
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 /// Quotas: open asks per topic, a subscription's queue behind its slow
 /// filter, the events/1 frame size and connections, each refused as
 /// `overloaded` (or an error) before anything is kept; unsubscribing drops

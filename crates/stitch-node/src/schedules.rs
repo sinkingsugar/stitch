@@ -1814,6 +1814,16 @@ fn one_line(s: &str) -> String {
   }
 }
 
+/// The thread a schedule's `thread` is as it goes on now (the newest
+/// compacted from it), as delivery resolves it; the stored record keeps
+/// the thread it was made under.
+fn now_thread(s: &Shared, sch: &Schedule) -> String {
+  sch
+    .thread
+    .as_ref()
+    .map_or("?".to_owned(), |t| crate::fork::current(s, t).to_string())
+}
+
 /// A schedule in a line.
 fn line(s: &Shared, sch: &Schedule) -> String {
   let me = s.state().node.as_str();
@@ -1831,15 +1841,9 @@ fn line(s: &Shared, sch: &Schedule) -> String {
     String::new()
   };
   let kind = if sch.self_wake {
-    format!(
-      " (self-wake of {})",
-      sch.thread.as_ref().map_or("?", |t| t.as_str())
-    )
+    format!(" (self-wake of {})", now_thread(s, sch))
   } else if sch.subscription() {
-    format!(
-      " (subscription of {})",
-      sch.thread.as_ref().map_or("?", |t| t.as_str())
-    )
+    format!(" (subscription of {})", now_thread(s, sch))
   } else {
     String::new()
   };
@@ -2017,7 +2021,7 @@ pub(crate) fn live(s: &Arc<Shared>, ended_too: bool) -> Vec<Value> {
       "threads": threads.len(),
       "latest_thread": latest.as_ref().map(|t| t.to_string()),
       "latest_title": latest.as_ref().and_then(&title),
-      "reports_to": sch.reports_to.as_ref().map(|t| t.to_string()),
+      "reports_to": sch.reports_to.as_ref().map(|t| crate::fork::current(s, t).to_string()),
       "fresh": sch.fresh,
       "check": match &sch.check {
         Some(Check::Code(_)) => json!("code"),
@@ -2109,7 +2113,11 @@ fn show(s: &Arc<Shared>, id: &str) -> Result<String> {
       "one, continued at each firing"
     },
     match &sch.reports_to {
-      Some(r) => format!("; reports to {r}{}", if sch.wake { "" } else { " (kept)" }),
+      Some(r) => format!(
+        "; reports to {}{}",
+        crate::fork::current(s, r),
+        if sch.wake { "" } else { " (kept)" }
+      ),
       None => String::new(),
     }
   ));
