@@ -17,8 +17,9 @@
 //!   it on the thread (a user `set` of `profile`) before the payload
 //!   reaches the model, so a turn running on it (a woven ask) is held to it
 //!   from its next call, and so is every later turn of that thread, its
-//!   forks and compactions, until the user lifts it (`stitch event
-//!   untaint`). Its shards are allowed by effect class (pure ones, plus
+//!   forks and compactions, but those the user starts with his own message
+//!   (`UserTurn`), until the user lifts it (`stitch event untaint`). Its
+//!   shards are allowed by effect class (pure ones, plus
 //!   `effects` and those named), so a shard added to the catalog later is
 //!   not silently allowed; tools that would carry its reach past the turn
 //!   (the shell, the browser, spawning, sending, schedules, wake-ups,
@@ -26,7 +27,9 @@
 //! - **Trusted:** a ceiling for the turns it starts only; its shard entries
 //!   are a denylist on top of everything (`-FS.*`).
 
-use std::sync::{Arc, Weak};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use otter_core::ShardType;
 use otter_core::signature::Effects;
@@ -366,42 +369,128 @@ pub(crate) fn untaint(s: &Shared, thread: &RecordId) -> Result<String> {
   ))
 }
 
+/// A turn the user started with his own message (docs/events.md, decided
+/// 2026-12-04): a chat he typed, his typed send, his press. Its thread's
+/// taint does not hold it: he is there, reading what the turn does. Held
+/// from its next call once an untrusted ask is woven into it (`hold`):
+/// new text he has not read. Kept for the whole turn, compactions midway
+/// included.
+#[derive(Clone, Default)]
+pub struct UserTurn(Arc<AtomicBool>);
+
+impl UserTurn {
+  fn held(&self) -> bool {
+    self.0.load(Ordering::SeqCst)
+  }
+}
+
+impl PartialEq for UserTurn {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.0, &other.0)
+  }
+}
+
+impl Eq for UserTurn {}
+
+impl std::fmt::Debug for UserTurn {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "UserTurn(held: {})", self.held())
+  }
+}
+
+/// The user's turns running on each thread (`UserTurn`), so an untrusted
+/// ask woven into one holds it.
+#[derive(Default)]
+pub(crate) struct UserTurns(Mutex<HashMap<String, Vec<Weak<AtomicBool>>>>);
+
+impl UserTurns {
+  fn register(&self, thread: &RecordId, turn: &UserTurn) {
+    let mut map = self.0.lock().expect("user turns lock");
+    let list = map.entry(thread.to_string()).or_default();
+    list.retain(|w| w.strong_count() > 0);
+    if !list
+      .iter()
+      .any(|w| w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, &turn.0)))
+    {
+      list.push(Arc::downgrade(&turn.0));
+    }
+  }
+}
+
+/// An untrusted ask is woven into what runs on `thread`: the user's turns
+/// there are held from their next call, whatever the taint was before
+/// (a second ask of the same subscription leaves it unchanged).
+pub(crate) fn hold(s: &Shared, thread: &RecordId) {
+  let mut map = s.detached.user_turns.0.lock().expect("user turns lock");
+  if let Some(list) = map.get_mut(thread.as_str()) {
+    list.retain(|w| match w.upgrade() {
+      Some(a) => {
+        a.store(true, Ordering::SeqCst);
+        true
+      }
+      None => false,
+    });
+  }
+}
+
 /// What holds a loop's calls: the profiles of the turn (`fixed`, from the
 /// schedule that started it), and its thread's taint, read at each call so
-/// an untrusted ask woven into the turn holds it from its next call.
+/// an untrusted ask woven into the turn holds it from its next call. The
+/// user's own turn (`user`) is not held by the taint until such an ask.
 #[derive(Clone, Default)]
 pub struct Ceiling {
   fixed: Vec<Profile>,
   thread: Option<(Weak<Shared>, RecordId)>,
+  user: Option<UserTurn>,
 }
 
 impl std::fmt::Debug for Ceiling {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     write!(
       f,
-      "Ceiling({:?}, {:?})",
+      "Ceiling({:?}, {:?}, {:?})",
       self.fixed,
-      self.thread.as_ref().map(|t| &t.1)
+      self.thread.as_ref().map(|t| &t.1),
+      self.user
     )
   }
 }
 
 impl Ceiling {
-  pub(crate) fn new(fixed: Vec<Profile>, s: &Arc<Shared>, thread: Option<&RecordId>) -> Ceiling {
+  pub(crate) fn new(
+    fixed: Vec<Profile>,
+    s: &Arc<Shared>,
+    thread: Option<&RecordId>,
+    user: Option<UserTurn>,
+  ) -> Ceiling {
+    // Listed under the thread it runs on now (after a compaction, the
+    // new one), so an ask woven there finds it.
+    if let (Some(t), Some(u)) = (thread, &user) {
+      s.detached.user_turns.register(t, u);
+    }
     Ceiling {
       fixed,
       thread: thread.map(|t| (Arc::downgrade(s), t.clone())),
+      user,
     }
   }
 
   /// Every profile holding it now.
   pub fn profiles(&self) -> Vec<Profile> {
     let mut out = self.fixed.clone();
+    // The user's own turn, no ask woven into it since: not held by the
+    // taint untrusted events left, only by an import's (its fork is how
+    // the user goes on with tools, design §2.31).
+    let unheld = self.user.as_ref().is_some_and(|u| !u.held());
     if let Some((s, t)) = &self.thread
       && let Some(s) = s.upgrade()
     {
       for p in taint_of(&s.state().index.lock().expect("index lock"), t) {
-        if !out.contains(&p) {
+        let imported = p
+          .from
+          .as_deref()
+          .is_some_and(|f| f.starts_with(crate::share::PROFILE_PREFIX));
+        if (!unheld || imported) && !out.contains(&p) {
           out.push(p);
         }
       }
@@ -435,7 +524,8 @@ pub fn refusal(name: &str, p: &Profile) -> String {
     if p.trusted {
       ""
     } else {
-      " Only the user lifts it (`stitch event untaint <thread>`)."
+      " The user's own messages run unheld; only the user lifts it for every turn (`stitch \
+       event untaint <thread>`)."
     }
   )
 }

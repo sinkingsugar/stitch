@@ -645,7 +645,9 @@ async fn offers_are_checked_and_a_tainted_turn_offers_none() {
     "{refused}"
   );
   assert!(refused.contains("suggest_replies"), "{refused}");
-  // Wait for that turn's end, then the user's own turn is held too.
+  // Wait for that turn's end: the user's own turn on the tainted thread is
+  // not held (docs/events.md, decided 2026-12-04): it offers buttons, and
+  // a press, the user's own action, runs unheld too.
   until("the woken turn's end", || {
     sent
       .lock()
@@ -660,7 +662,10 @@ async fn offers_are_checked_and_a_tainted_turn_offers_none() {
   tokio::time::sleep(Duration::from_millis(500)).await;
   chat_done(&mut c, Some(&thread), "Offer again").await;
   let r = latest(&sent);
-  assert!(r.contains("offer_actions is refused in this turn"), "{r}");
+  assert!(r.starts_with("Shown: [▶ Echo]"), "{r}");
+  let p = press(&mut c, &thread, "t2", 0).await.unwrap();
+  assert_eq!(p["ok"], true, "{p}");
+  assert!(p["output"].as_str().unwrap().contains("hi"), "{p}");
 
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();

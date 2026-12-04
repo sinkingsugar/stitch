@@ -1071,6 +1071,11 @@ async fn weave_ask(s: &Arc<Shared>, sch: &Schedule, ev: &Routed, rev: u64) -> bo
   }
   let mut text = message(sch, std::slice::from_ref(ev), true);
   if let Some(p) = sch.profile.as_ref().filter(|p| !p.trusted) {
+    // A turn of the user's own is not held by the taint as it stood: this
+    // is new text he has not read, so it is held from its next call too
+    // (whether or not the taint changed).
+    crate::profile::hold(s, &t);
+    crate::profile::hold(s, &crate::fork::current(s, &t));
     text = format!("{text}\n\n{}", schedules::held_note(p));
   }
   // Not taken before its loop ends: the wake given back, the ask batched.
@@ -2092,11 +2097,8 @@ pub(crate) async fn subscribe(
   }
   let taint = if profile.as_ref().is_some_and(|p| !p.trusted) {
     format!(
-      " Warning: the first event that reaches thread {thread} taints it: every later turn of \
-       it, the user's own included, is held to this profile (no shell, browser, spawn...) \
-       until the user runs `stitch event untaint {thread}`; for a thread that does other \
-       work, subscribe a dedicated thread for these events instead, or give a trusted \
-       profile when the publisher is the user's own program."
+      " Its events' turns, and from the first event every later turn of thread {thread} not \
+       started by the user, are held to this profile; the user's own messages run unheld."
     )
   } else {
     String::new()
@@ -2662,7 +2664,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
           "schedule": {"type": "string", "description": "subscribe: a schedule (ID or name) the events fire instead (asks the user; no filter or until: its check filters)."},
           "profile": {
             "type": "object", "additionalProperties": false,
-            "description": "subscribe: a capability profile, the ceiling of the turns its events start, enforced by the node (event_reply is always in it). Untrusted (the default, for events from strangers): it also holds this thread from the moment an event reaches it, until the user lifts it, its payloads are fenced as untrusted data, and the shell, the browser, spawn, send, schedule, wake_at and subscribe cannot be in it. Set only here; nothing widens it later.",
+            "description": "subscribe: a capability profile, the ceiling of the turns its events start, enforced by the node (event_reply is always in it). Untrusted (the default, for events from strangers): it also holds this thread's turns not started by the user from the moment an event reaches it, its payloads are fenced as untrusted data, and the shell, the browser, spawn, send, schedule, wake_at and subscribe cannot be in it. Set only here; nothing widens it later.",
             "properties": {
               "tools": {"type": "array", "items": {"type": "string"}, "description": "Allowed tools: a group (viewer), a name (notify), or a pattern (support_*: a skill's tools)."},
               "shards": {"type": "array", "items": {"type": "string"}, "description": "Otter shard entries, the last matching deciding: +Http.Get allows, -FS.* denies."},

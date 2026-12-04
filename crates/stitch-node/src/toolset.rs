@@ -245,6 +245,10 @@ pub struct Selection {
   /// (docs/events.md): a ceiling on its tools and Otter shards, on top of
   /// its thread's taint (read at each call, `crate::profile::Ceiling`).
   pub profiles: Vec<crate::profile::Profile>,
+  /// The turn is the user's own (his message, his press): its thread's
+  /// taint does not hold it until an untrusted ask is woven into it
+  /// (`crate::profile::UserTurn`, docs/events.md).
+  pub user: Option<crate::profile::UserTurn>,
 }
 
 /// The skills an app's grant binds, as they stand: their SKILL.md files

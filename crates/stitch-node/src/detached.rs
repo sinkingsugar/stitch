@@ -109,6 +109,9 @@ pub(crate) struct Detachments {
   pub(crate) stopping: std::sync::atomic::AtomicBool,
   /// Reports for idle threads, gathered before they wake them once.
   gathering: Mutex<HashMap<String, Gathered>>,
+  /// The user's own turns running here, by thread: an untrusted ask woven
+  /// into one holds it (`crate::profile::hold`).
+  pub(crate) user_turns: crate::profile::UserTurns,
 }
 
 /// Reports gathered for an idle thread, and when the last came.
@@ -3008,6 +3011,11 @@ pub(crate) struct TurnOpts {
   /// the user for more (an approval any client answers); its budget stays
   /// the thread's. A chat's (`chat`) is so already.
   pub(crate) typed: bool,
+  /// A chat (`chat`) that is not the user's own: an end user's, or from a
+  /// process the node that took it did not tell is the user (`not_user`
+  /// on its assignment). It keeps a chat's step limit, but its thread's
+  /// taint holds it (docs/events.md, "Taint").
+  pub(crate) not_user: bool,
 }
 
 /// Whether a loop runs on `thread` here now: on it, or on the thread it
@@ -3045,9 +3053,16 @@ pub(crate) fn turn_with(
     room_turn,
     profile,
     typed,
+    not_user,
   } = opts;
   // The user's own message: a chat's step limit.
   let chat_steps = chat.is_some() || typed;
+  // And a turn its thread's taint does not hold (docs/events.md, "Taint"),
+  // one for the whole turn, through a compaction midway. Not a room's
+  // turn: what the room relays is not only the user's; nor a chat passed
+  // on as not the user's (`not_user`).
+  let user_turn =
+    (chat_steps && room_turn.is_none() && !not_user).then(crate::profile::UserTurn::default);
   // At it, the user is asked for more. Not in a room's turn, which a
   // thread's `send` can start too: locally it does not ask either (rooms.rs
   // `turn_here`).
@@ -3187,6 +3202,7 @@ pub(crate) fn turn_with(
               model: picked.as_deref(),
               spoken,
               room_turn: room_turn.as_ref(),
+              not_user,
             }),
             (from == crate::loose::FROM).then_some(crate::loose::FROM),
             scope.as_ref().map_or(&[][..], |sc| sc.targets.as_slice()),
@@ -3406,6 +3422,7 @@ pub(crate) fn turn_with(
             let start = s.start_dir(&place, cwd.as_deref().map(Path::new), Some(&thread));
             let mut selection = s.selection(&place, start.as_deref(), Some(&thread));
             selection.profiles.extend(profile.clone());
+            selection.user = user_turn.clone();
             let context = s.context(&place, start.as_deref(), &selection, Some(&thread));
             let read_only = s.read_only(&thread);
             // A room's turn relayed here by the node that runs the room: a

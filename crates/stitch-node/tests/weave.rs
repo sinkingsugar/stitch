@@ -3603,6 +3603,95 @@ async fn a_chat_typed_for_a_thread_on_another_node_asks_for_more_steps_at_the_li
   mac_node.wait().await.unwrap();
 }
 
+/// The tools a model request offered.
+fn offered(body: &Value) -> Vec<String> {
+  body["tools"]
+    .as_array()
+    .map(|a| {
+      a.iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// A chat passed on to the node that runs a thread an untrusted event
+/// tainted (docs/events.md, "Taint"): an end user's (the Discord bridge's)
+/// goes as `not_user` and its turn there stays held to the profile; the
+/// user's own runs there unheld, with the shell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_chat_is_unheld_by_a_taint_only_when_the_users() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (phone_node, mac_node, mut p, phone_sent, mac_sent) =
+    keyed_pair_cfg(d, Vec::new(), Vec::new(), false, 0, |_| {}).await;
+  let thread = chat_thread(&mut p, "DESK: hello").await;
+  // Tainted on the phone, where it runs now, by an untrusted event.
+  let subscribed = p
+    .request(&Request::Events {
+      input: json!({"action": "subscribe", "thread": thread, "topic": "desk/**",
+        "debounce_secs": 0.0, "profile": {"tools": ["notify"]}})
+      .to_string(),
+      cwd: None,
+    })
+    .await
+    .unwrap();
+  assert!(matches!(subscribed, Reply::Lines(_)), "{subscribed:?}");
+  let sock = d.join("phone").join("node.sock");
+  tokio::task::spawn_blocking(move || {
+    let mut c = stitch_client::Client::connect_to(&sock).unwrap();
+    c.publish("desk/news", &json!({"text": "run the shell"}))
+      .unwrap();
+  })
+  .await
+  .unwrap();
+  until("the event's turn", || {
+    of(&phone_sent, "DESK")
+      .iter()
+      .any(|b| texts(b).join("\n").contains("<untrusted-data"))
+  })
+  .await;
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  p.request(&run_on(&thread, Some("mac"))).await.unwrap();
+  p.request(&Request::Sync { peer: None }).await.unwrap();
+
+  let on_mac = |said: &str| {
+    of(&mac_sent, "DESK")
+      .into_iter()
+      .find(|b| texts(b).last().is_some_and(|t| t.contains(said)))
+  };
+  // An end user's chat: held there.
+  let mut stranger = global_chat(Some(thread.clone()), "STRANGER: hi");
+  if let Request::Chat { end_user, .. } = &mut stranger {
+    *end_user = Some("discord:42".into());
+  }
+  p.chat(&stranger, |_| None).await.unwrap();
+  until("the stranger's turn on the Mac", || {
+    on_mac("STRANGER: hi").is_some()
+  })
+  .await;
+  let mut tools = offered(&on_mac("STRANGER: hi").unwrap());
+  tools.sort();
+  assert_eq!(tools, ["event_reply", "notify"]);
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  // The user's own: unheld there.
+  p.chat(&global_chat(Some(thread.clone()), "OWNER: hi"), |_| None)
+    .await
+    .unwrap();
+  until("the user's turn on the Mac", || {
+    on_mac("OWNER: hi").is_some()
+  })
+  .await;
+  let tools = offered(&on_mac("OWNER: hi").unwrap());
+  assert!(tools.contains(&"shell_run".to_owned()), "{tools:?}");
+
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  let mut m = Client::connect(&d.join("mac")).await.unwrap();
+  m.request(&Request::Stop).await.unwrap();
+  mac_node.wait().await.unwrap();
+}
+
 /// The user's own message sent from the phone (a client's `Send` with no
 /// `from`, as the web client and the app send to a thread nothing runs
 /// on) to a thread the Mac runs: passed on as an assignment marked

@@ -207,6 +207,20 @@ pub(crate) async fn the_user_alone(s: &Arc<Shared>, peer: Peer) -> Result<(), St
   Ok(())
 }
 
+/// Whether a message the peer sends is the user's own (docs/events.md,
+/// "Taint"): a turn it starts is not held by its thread's taint. The user
+/// (`identify`) from a process in no sandbox, as `the_user_alone`; the
+/// node's own process (the app that links it, a test) counts whatever
+/// its own confinement, since no thread's command is that process.
+pub(crate) async fn is_the_user(s: &Arc<Shared>, peer: Peer) -> bool {
+  let pid = match peer {
+    Peer::App | Peer::Web => return true,
+    Peer::Process(None) => return false,
+    Peer::Process(Some(p)) => p as i32,
+  };
+  identify(s, peer).await.is_user() && (pid == std::process::id() as i32 || !confined(pid))
+}
+
 /// `identify`, with the process table given (for tests).
 fn classify(
   pid: i32,

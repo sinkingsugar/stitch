@@ -2387,6 +2387,8 @@ async fn turn_there(
     spoken: d.spoken,
     scopes: &targets,
     room_turn: Some(part),
+    // A room's turn is held by a taint there all the same (`room_turn`).
+    not_user: false,
   };
   let done = crate::elsewhere::chat(s, thread, &root, node, typed, &tx, &steer).await;
   drop(tx);

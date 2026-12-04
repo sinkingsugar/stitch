@@ -726,6 +726,10 @@ pub(crate) struct Typed<'a> {
   pub(crate) scopes: &'a [crate::api::ScopeTarget],
   /// A room's messages relayed to a participant that runs there.
   pub(crate) room_turn: Option<&'a stitch_records::Part>,
+  /// Not the user's own (an end user's chat, a process the node does not
+  /// tell is the user): its turn there stays held by the thread's taint
+  /// (`not_user` on the assignment, docs/events.md).
+  pub(crate) not_user: bool,
 }
 
 /// A chat on `thread`, which runs on `node` (another): passed on there
@@ -768,6 +772,7 @@ pub(crate) async fn chat(
       model: typed.model,
       spoken: typed.spoken,
       room_turn: typed.room_turn,
+      not_user: typed.not_user,
     }),
     None,
     typed.scopes,
@@ -823,6 +828,7 @@ pub(crate) async fn chat(
           model: typed.model,
           spoken: false,
           room_turn: None,
+          not_user: typed.not_user,
         }),
         None,
         i.scope.as_ref().map_or(&[][..], |sc| sc.targets.as_slice()),

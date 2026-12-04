@@ -1704,6 +1704,9 @@ pub(crate) fn forward(
     if c.spoken {
       draft = draft.field("spoken", true)?;
     }
+    if c.not_user {
+      draft = draft.field("not_user", true)?;
+    }
     if let Some(p) = c.room_turn
       && let Some(t) = crate::rooms::turn_field(p)
     {
@@ -1730,6 +1733,12 @@ pub(crate) struct AsChat<'a> {
   /// A room's messages relayed to this participant (`room_turn` on the
   /// assignment, design §2.27): written with the message there.
   pub(crate) room_turn: Option<&'a stitch_records::Part>,
+  /// Not the user's own (an end user's chat, a process the node does not
+  /// tell is the user): `not_user` on the assignment, so the node that
+  /// runs it leaves its turn held by the thread's taint (docs/events.md,
+  /// "Taint"). A node that does not know the field holds every turn on a
+  /// tainted thread anyway.
+  pub(crate) not_user: bool,
 }
 
 /// Before a turn on a thread: its repository is synced with the peers, so
@@ -2567,6 +2576,10 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     // Typed into the thread on another node, which follows it live
     // (design §2.7, "Continue on another node").
     let chat = record.field_bool("chat") == Some(true);
+    // A chat that is not the user's own (an end user's, a process the
+    // sending node did not tell is the user): its turn stays held by the
+    // thread's taint (docs/events.md, "Taint").
+    let not_user = chat && record.field_bool("not_user") == Some(true);
     // The user's own message, sent there with nobody following it
     // (`send_as`): a chat's step limit all the same.
     let typed = !chat
@@ -2577,8 +2590,8 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     let asker = chat::Asker {
       thread: to.clone(),
       keep,
-      // A chat's left untaken is the user's too.
-      typed: typed || (chat && to.is_none()),
+      // A chat's left untaken is the user's too (not one that is not).
+      typed: typed || (chat && to.is_none() && !not_user),
     };
     // Its files, here before its turn reads them (they sync lazily).
     let attachments = record.attachments.clone();
@@ -2629,6 +2642,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
           .filter(|_| chat)
           .and_then(crate::rooms::turn_of_field),
         typed,
+        not_user,
         ..Default::default()
       },
     );

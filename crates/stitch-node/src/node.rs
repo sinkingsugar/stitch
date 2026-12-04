@@ -1077,8 +1077,14 @@ impl Shared {
     otter.cwd = start.clone();
     otter.scratch = self.data.join("downloads");
     // The turn's capability profiles, and its thread's taint read at each
-    // call (docs/events.md, "Capability profiles").
-    let ceiling = crate::profile::Ceiling::new(selection.profiles.clone(), self, thread);
+    // call (docs/events.md, "Capability profiles"); the user's own turn is
+    // not held by the taint.
+    let ceiling = crate::profile::Ceiling::new(
+      selection.profiles.clone(),
+      self,
+      thread,
+      selection.user.clone(),
+    );
     otter.ceiling = Some(ceiling.clone());
     let shell = ShellTools {
       shells: self.shells.clone(),
@@ -1623,6 +1629,7 @@ impl Shared {
       read_only_switch: thread.and_then(|t| self.read_only_switch(t)),
       bound: None,
       profiles: Vec::new(),
+      user: None,
     };
     sel.tools.extend(files.tool_entries());
     if let Some(t) = thread {
@@ -4493,6 +4500,7 @@ async fn chat(
   approver: Approver,
   steer: chat::Steer,
   owner_default: bool,
+  user: bool,
 ) -> Result<Reply> {
   // A turn for someone a client serves (the Discord bridge): its model
   // calls say who, for a key-holding proxy to account by (design §2.21);
@@ -4508,11 +4516,11 @@ async fn chat(
       let headers = vec![("x-stitch-end-user".to_owned(), u)];
       stitch_providers::with_attribution(
         headers,
-        chat_steered(s, req, tx, approver, &steer, owner_default),
+        chat_steered(s, req, tx, approver, &steer, owner_default, false),
       )
       .await
     }
-    None => chat_steered(s, req, tx, approver, &steer, owner_default).await,
+    None => chat_steered(s, req, tx, approver, &steer, owner_default, user).await,
   };
   // What it did not take is the client's to send.
   steer.close();
@@ -4526,6 +4534,7 @@ async fn chat_steered(
   approver: Approver,
   steer: &chat::Steer,
   owner_default: bool,
+  user: bool,
 ) -> Result<Reply> {
   // Resuming is a chat with no message, on a thread, whose loop goes on
   // from what is written (`chat::resume`).
@@ -4689,6 +4698,9 @@ async fn chat_steered(
       spoken,
       scopes: &scopes,
       room_turn: None,
+      // Its turn there is the user's only when this one is (the node
+      // there cannot tell who typed it).
+      not_user: !user || end_user.is_some(),
     };
     return crate::elsewhere::chat(s, t, &root, &node, typed, tx, steer).await;
   }
@@ -4814,7 +4826,13 @@ async fn chat_steered(
     }
     None => s.place_memory(&place, &root, this)?,
   }
-  let selection = s.selection(&place, start.as_deref(), Some(this));
+  let mut selection = s.selection(&place, start.as_deref(), Some(this));
+  // The user's own message (the node told the peer is the user; not a
+  // resumed turn, nor an end user's): its thread's taint does not hold
+  // the turn (docs/events.md, "Taint").
+  if user && !resuming && end_user.is_none() {
+    selection.user = Some(crate::profile::UserTurn::default());
+  }
   // The client's environment, for the shells this chat starts.
   let mut tools = s.shell_tools(
     &root,
@@ -5976,7 +5994,9 @@ where
           s.chats.fetch_add(1, Ordering::SeqCst);
           running = Some(tokio::spawn(async move {
             let approve = approver(s.clone(), tx.clone(), waiting);
-            let reply = chat(&s, req, &tx, approve, steer, owner_default)
+            // Told from the connecting process, never from what it says.
+            let user = crate::peer::is_the_user(&s, peer).await;
+            let reply = chat(&s, req, &tx, approve, steer, owner_default, user)
               .await
               .unwrap_or_else(|e| {
                 if matches!(e, Error::Kept { .. }) {
@@ -6068,8 +6088,11 @@ where
             None,
             &scopes,
             // With no `from`: the user's own, typed in a client (the web
-            // client's and the app's message to a thread nothing runs on).
-            true,
+            // client's and the app's message to a thread nothing runs on),
+            // when the node tells the peer is the user (a thread's shell
+            // that leaves `from` out is not: its turn stays held by a
+            // taint, docs/events.md).
+            crate::peer::is_the_user(s, peer).await,
           )
           .await?;
           Ok(Reply::Lines(vec![format!(
