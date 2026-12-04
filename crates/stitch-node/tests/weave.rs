@@ -978,6 +978,117 @@ async fn a_thread_spawned_on_another_node_is_reachable_at_once() {
   mac_node.stop().await.unwrap();
 }
 
+/// One step of several tool calls (a model's parallel calls).
+fn tool_calls(calls: &[(&str, &str, Value)]) -> String {
+  let mut events = vec![(
+    "message_start",
+    json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50}}}),
+  )];
+  for (i, (id, name, input)) in calls.iter().enumerate() {
+    events.push((
+      "content_block_start",
+      json!({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+    ));
+    events.push((
+      "content_block_delta",
+      json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+    ));
+    events.push((
+      "content_block_stop",
+      json!({"type": "content_block_stop", "index": i}),
+    ));
+  }
+  events.push((
+    "message_delta",
+    json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}),
+  ));
+  events.push(("message_stop", json!({"type": "message_stop"})));
+  sse(events)
+}
+
+/// Issue 2026-11-30T133603Z-gamer-4w2e: a thread spawned a thread on
+/// another node and, in the same step, waited for it by an ID the model
+/// made up (it cannot know the child's yet): `2026-11-30T120706Z-mbp-r2tm`
+/// for `…120523Z-mbp-yr3a`. The wait waited for a thread that does not
+/// exist, with no end, and held the child's report (a report for a thread
+/// in `wait` is the wait's to take) until the thread was cancelled an
+/// hour and a half later. A thread this one never spawned or sent to is
+/// not waited for: the wait says so at once and names those still out,
+/// and the child's report then wakes the thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_for_a_thread_never_spawned_ends_at_once_and_the_report_wakes() {
+  let dir = tempfile::tempdir().unwrap();
+  let made_up = "2026-11-30T120706Z-mac-r2tm";
+  let (phone_node, mac_node, mut p, _m, phone_sent, mac_sent) = pair(
+    dir.path(),
+    vec![
+      tool_calls(&[
+        (
+          "s1",
+          "spawn",
+          json!({"node": "mac", "goal": "Run the Apple checks."}),
+        ),
+        ("w1", "wait", json!({"threads": [made_up]})),
+      ]),
+      answer("Its report will wake me."),
+      answer("The checks passed."),
+    ],
+    vec![format!("SLOW {}", answer("The Apple checks passed."))],
+  )
+  .await;
+  let mut results = Vec::new();
+  let done = tokio::time::timeout(
+    Duration::from_secs(20),
+    p.chat(&global_chat(None, "Have the Mac run the checks."), |r| {
+      if let Reply::ToolResult { output, .. } = r {
+        results.push(output.clone());
+      }
+      None
+    }),
+  )
+  .await;
+  let done = done.unwrap_or_else(|_| {
+    panic!(
+      "the wait never ended: results {results:?}, model calls {}",
+      phone_sent.lock().unwrap().len()
+    )
+  });
+  let Reply::ChatDone { .. } = done.unwrap() else {
+    panic!()
+  };
+  let spawned = results
+    .iter()
+    .find_map(|r| r.strip_prefix("Spawned thread "))
+    .and_then(|r| r.split_whitespace().next())
+    .unwrap_or_else(|| panic!("{results:?}"))
+    .to_owned();
+  let waited = results.last().unwrap();
+  assert!(
+    waited.contains(made_up) && waited.contains("not a thread this one spawned or sent to"),
+    "{waited}"
+  );
+  assert!(
+    waited.contains(&spawned),
+    "names the one still out: {waited}"
+  );
+  // The child's report, not taken by the wait, wakes the thread.
+  until("the report to wake the phone's thread", || {
+    phone_sent.lock().unwrap().len() >= 3
+  })
+  .await;
+  assert_eq!(mac_sent.lock().unwrap().len(), 1);
+  assert!(
+    texts(&phone_sent.lock().unwrap()[2])
+      .iter()
+      .any(|t| t.contains("[Report ") && t.contains("The Apple checks passed.")),
+    "the report wakes the spawning thread"
+  );
+
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
 /// A model answering each conversation (its first message starts with a
 /// key) from its own script, in order; "SLOW " before a response delays
 /// it 2.5 seconds. Records every request.

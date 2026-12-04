@@ -4141,9 +4141,45 @@ pub(crate) async fn wait(
     .cloned()
     .unwrap_or_default();
   let targets = wait_targets(&asked, threads);
+  // Only threads this one spawned or sent to report to it: any other (an
+  // ID the model made up, issue 2026-11-30T133603Z-gamer-4w2e) would be
+  // waited for with no end, holding the reports that do come.
+  let known = mine(s, parent);
+  let (targets, strangers): (Vec<_>, Vec<_>) = targets
+    .into_iter()
+    .partition(|(t, _)| known.contains(t) || known.contains(&crate::fork::origin(s, t)));
+  let strangers = if strangers.is_empty() {
+    String::new()
+  } else {
+    let out: Vec<String> = wait_targets(&asked, Vec::new())
+      .into_iter()
+      .map(|(t, _)| t.to_string())
+      .collect();
+    format!(
+      "Not waited for: {}: not a thread this one spawned or sent to (nothing of it would \
+       report here). {}",
+      strangers
+        .iter()
+        .map(|(t, _)| t.to_string())
+        .collect::<Vec<_>>()
+        .join(", "),
+      if out.is_empty() {
+        "No thread this one spawned or sent to is still out.".to_owned()
+      } else {
+        format!(
+          "Still out (`wait` for them by these IDs, or with no threads): {}.",
+          out.join(", ")
+        )
+      }
+    )
+  };
   if targets.is_empty() {
     return Waited {
-      text: "Nothing to wait for: no thread this one spawned or sent to is still out.".into(),
+      text: if strangers.is_empty() {
+        "Nothing to wait for: no thread this one spawned or sent to is still out.".into()
+      } else {
+        strangers
+      },
       spent: None,
     };
   }
@@ -4337,6 +4373,9 @@ pub(crate) async fn wait(
     }
   }
   drop(waiting);
+  if !strangers.is_empty() {
+    text = format!("{text}\n\n{strangers}");
+  }
   if cut {
     text = format!("Cut short: something came for this thread (it follows this result).\n\n{text}");
   }
