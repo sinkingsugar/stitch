@@ -12,6 +12,10 @@
 //! the web client's protocol through the relay (Hello, Threads, blobs both
 //! ways, the token redacted, the remote browser's refusals); read-only;
 //! revocation and signing out cutting the connection at once.
+//!
+//! Not on iOS and visionOS, where the node serves no web client (the relay's
+//! engine and `web_relay_over` are not built there).
+#![cfg(not(any(target_os = "ios", target_os = "visionos")))]
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
