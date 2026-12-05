@@ -1057,6 +1057,38 @@ pub enum Request {
   },
   /// Detaches from the attached screen stream without completing any handoff.
   ScreenDetach,
+  /// A remote browser waiting to sign in on `node` (design §2.24, "Remote
+  /// browser login"), by the challenge its QR code shows: `Reply::Lines`
+  /// with the `apps::remote::WebLoginPending` as JSON. The user's alone.
+  WebLoginInspect {
+    node: String,
+    challenge: String,
+  },
+  /// Lets it in for `ttl_secs` (clamped to a minute .. 30 days), read-only
+  /// or not, or denies it (`ttl_secs` 0): `Reply::Lines` with the
+  /// `apps::remote::WebSessionInfo` as JSON, `Reply::Ok` for a denial. The
+  /// user's alone.
+  WebLoginApprove {
+    node: String,
+    challenge: String,
+    ttl_secs: u64,
+    label: Option<String>,
+    read_only: bool,
+  },
+  /// The remote browser sessions of `node`, or of every node that answers
+  /// (`None`): `Reply::Lines`, one JSON array of
+  /// `apps::remote::WebSessionInfo`.
+  WebSessions {
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    node: Option<String>,
+  },
+  /// Revokes a remote browser session of `node` by its ID, or all of them
+  /// (`None`); their WebSockets close. `Reply::Lines`: how many.
+  WebSessionRevoke {
+    node: String,
+    id: Option<String>,
+  },
 }
 
 /// An event's question (docs/events.md §3): answered by a thread's
@@ -2264,6 +2296,22 @@ mod wire_tests {
         quality: 75,
       },
       ScreenDetach,
+      WebLoginInspect {
+        node: s("n"),
+        challenge: s("c"),
+      },
+      WebLoginApprove {
+        node: s("n"),
+        challenge: s("c"),
+        ttl_secs: 3600,
+        label: some("l"),
+        read_only: true,
+      },
+      WebSessions { node: None },
+      WebSessionRevoke {
+        node: s("n"),
+        id: some("rs-1"),
+      },
       Jobs,
       StopJob { id: s("job:1") },
       Approval {

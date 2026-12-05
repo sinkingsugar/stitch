@@ -23,6 +23,13 @@ aside { position: relative; width: var(--side-w, 320px); flex: none; background:
 .side-head .order { padding: 4px 9px; background: none; color: var(--ink2); }
 .side-head .order:hover { color: var(--ink); }
 .rows { overflow-y: auto; flex: 1; padding: 0 6px 12px; }
+/* A remote browser's session (design §2.24): its name, read-only, signing out. */
+.side-remote { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--edge); font-size: 12px; color: var(--ink2); }
+.side-remote .remote-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.side-remote .grow { flex: 1; }
+.side-remote .pill.readonly { flex: none; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--apricot); color: var(--apricot); font-size: 11px; }
+.side-remote .signout { flex: none; padding: 4px 10px; font-size: 12px; }
+.appwait.remote-app { color: var(--ink2); font-size: 13px; }
 .row { display: flex; gap: 10px; width: 100%; text-align: left; background: none; border: 1px solid transparent; padding: 9px 10px; margin-bottom: 2px; }
 .row:hover { background: var(--panel2); }
 .row.sel { background: var(--panel2); border-color: var(--edge); }

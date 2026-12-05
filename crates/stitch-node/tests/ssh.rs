@@ -154,7 +154,10 @@ mod t {
         ..Default::default()
       }),
       port: Some(free_port()),
-      apps: Some(AppsSettings { port: Some(0) }),
+      apps: Some(AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
       ..Config::default()
     };
     c.providers.insert(

@@ -11,6 +11,7 @@ import { ago } from "../home/util";
 import { cardTop, resetSideWidth, setSideWidth, sideWidth, toggleSide } from "./width";
 import { mapShown } from "../nav";
 import type { ThreadItem } from "../model";
+import { remoteSession, signOut } from "../remote";
 
 /** The card beside the sidebar: a row hovered for 400 ms or focused by keyboard. */
 const card = signal<{ t: ThreadItem; top: number; left: number } | null>(null);
@@ -271,6 +272,22 @@ export function Sidebar({ onNew, onNewRoom }: { onNew: () => void; onNewRoom?: (
         })}
         {q && !g.pinned.length && !g.sections.length && <div class="meta" style="padding:12px">No thread matches.</div>}
       </div>
+      <RemoteFoot />
     </aside>
+  );
+}
+
+/** A remote browser's session: what it is, and signing out. */
+function RemoteFoot() {
+  const r = remoteSession.value;
+  if (!r) return null;
+  const until = new Date(r.expires_at);
+  return (
+    <div class="side-remote" title={`Signed in remotely until ${until.toLocaleString()}`}>
+      <span class="remote-label">{r.label}</span>
+      {r.read_only && <span class="pill readonly">Read-only</span>}
+      <span class="grow" />
+      <button class="signout" onClick={() => void signOut()}>Sign out</button>
+    </div>
   );
 }

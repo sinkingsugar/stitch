@@ -84,6 +84,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use super::Host;
 use super::live::is_client;
+use super::remote::RemoteGuard;
 use super::serve::Response;
 use crate::api::{self, Reply, Request};
 use crate::live::LiveEvent;
@@ -107,19 +108,21 @@ fn refused(why: &str) -> Response {
   Response::text(403, why)
 }
 
-/// Why the upgrade is not let through, if it is not: `host` is the Host
-/// header (with its port), `name` it without; `origin` and `site` are the
-/// `Origin` and `Sec-Fetch-Site` headers.
+/// Why the upgrade is not let through, if it is not: `name` is the app's
+/// host (the Host header without its port, or the client's pin for the
+/// remote web client), `expected_origin` the page's own origin
+/// (`http://<host>`, or `https://<remote host>`); `origin` and `site` are
+/// the `Origin` and `Sec-Fetch-Site` headers.
 pub(crate) fn refusal(
   s: &Arc<Shared>,
   name: &str,
-  host: &str,
+  expected_origin: &str,
   origin: Option<&str>,
   site: Option<&str>,
 ) -> Option<Response> {
   // A browser always sends Origin on a WebSocket; one that does not is no
   // browser page, and a cookie alone is not enough.
-  if origin != Some(format!("http://{host}").as_str()) {
+  if origin != Some(expected_origin) {
     return Some(refused("not from this app"));
   }
   if site.is_some_and(|f| f != "same-origin") {
@@ -148,10 +151,13 @@ pub(crate) fn is_client_host(s: &Arc<Shared>, name: &str) -> bool {
 }
 
 /// Answers the upgrade (the checks already passed) and serves the
-/// connection once it is upgraded.
+/// connection once it is upgraded. `remote`: a remote browser's session
+/// (design §2.24, "Remote browser login"), whose revocation or end closes
+/// the socket, and which may be read-only.
 pub(crate) fn upgrade(
   s: &Arc<Shared>,
   req: &mut hyper::Request<hyper::body::Incoming>,
+  remote: Option<RemoteGuard>,
 ) -> Response {
   let h = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok());
   let wants = req.method() == hyper::Method::GET
@@ -170,7 +176,7 @@ pub(crate) fn upgrade(
         .max_frame_size(Some(MAX_MESSAGE));
       let ws =
         WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-      session(&s, ws).await;
+      session(&s, ws, remote).await;
     }
   });
   Response {
@@ -613,7 +619,7 @@ async fn deltas(
   }
 }
 
-async fn session<S>(s: &Arc<Shared>, ws: WebSocketStream<S>)
+async fn session<S>(s: &Arc<Shared>, ws: WebSocketStream<S>, mut remote: Option<RemoteGuard>)
 where
   S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -661,7 +667,21 @@ where
   let acting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
   let mut following: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
   let mut greeted = false;
-  while let Some(Ok(m)) = incoming.next().await {
+  let read_only = remote.as_ref().is_some_and(|g| g.read_only);
+  loop {
+    // A remote session revoked or ended closes the socket at once.
+    let m = tokio::select! {
+      m = incoming.next() => match m {
+        Some(Ok(m)) => m,
+        _ => break,
+      },
+      () = async {
+        match remote.as_mut() {
+          Some(g) => g.ended().await,
+          None => std::future::pending().await,
+        }
+      } => break,
+    };
     let frame = match m {
       Message::Text(t) => t,
       Message::Close(_) => break,
@@ -695,6 +715,19 @@ where
         break;
       }
       greeted = true;
+      // A remote browser signs no other in; a read-only one only reads.
+      let refused = if remote.is_some() && !super::remote::remote_allows(&request) {
+        Some("a remote browser session cannot sign another browser in")
+      } else if read_only && !super::remote::read_only_allows(&request) {
+        Some(super::remote::READ_ONLY)
+      } else {
+        None
+      };
+      if let Some(why) = refused {
+        let reply = serde_json::to_value(Reply::Error(why.into())).unwrap_or(Value::Null);
+        let _ = out.send(text(&json!({"id": id, "reply": reply})));
+        continue;
+      }
       if kind(&request) == Kind::Silent {
         // Nothing comes back: it goes to the chat or shell it acts on.
         let target = lanes.lock().expect("lanes lock").target(&request, m.to);

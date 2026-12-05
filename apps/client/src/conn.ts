@@ -9,6 +9,7 @@ import type { AutoMode, AutoSetting } from "./home/payload";
 import { CLIENT_VERSION } from "./version";
 import type { ListPush } from "./deltas";
 import type { Runner } from "./runs/state";
+import { probeSession } from "./remote";
 
 /** What part of a transcript to read (`Api.transcript`). */
 export type TranscriptAt = { after?: number; before?: number; tail?: number };
@@ -200,6 +201,8 @@ export class WsConn implements Api {
       this.pending.forEach((f) => f({ error: "connection closed" }));
       this.pending.clear();
       if (this.stopped) return;
+      // A remote browser whose session was revoked or ended: back to the login page.
+      void probeSession();
       this.setState("restarting");
       this.everOpen = true;
       setTimeout(() => this.connect(), this.backoff);

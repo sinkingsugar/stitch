@@ -3215,7 +3215,12 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
       .as_ref()
       .and_then(|a| a.port)
       .unwrap_or(crate::apps::http::PORT);
-    match crate::apps::http::start(&shared, port, shutdown.subscribe()).await {
+    let remote_host = shared
+      .config
+      .apps
+      .as_ref()
+      .and_then(|a| a.remote_host.clone());
+    match crate::apps::http::start(&shared, port, remote_host, shutdown.subscribe()).await {
       Ok(Some(d)) => {
         let _ = shared.apps.desktop.set(d);
       }
@@ -3594,7 +3599,7 @@ pub(crate) async fn sync_all(s: &Arc<Shared>, only: Option<&str>) -> Vec<String>
 }
 
 /// The trusted peers, read off the runtime.
-async fn known_peers(s: &Shared) -> Vec<stitch_net::Peer> {
+pub(crate) async fn known_peers(s: &Shared) -> Vec<stitch_net::Peer> {
   let state = s.state().clone();
   tokio::task::spawn_blocking(move || state.known_peers())
     .await
@@ -5595,6 +5600,23 @@ pub(crate) enum Question {
   /// §2.3, "Calls"): `outcome` `answered`, `declined`, `missed` or
   /// `failed`. `Reply::Lines`, or `Reply::Error`.
   Ring { call: String, outcome: String },
+  /// A remote browser waiting to sign in on this node (design §2.24,
+  /// "Remote browser login"): `Reply::Lines` with the
+  /// `apps::remote::WebLoginPending` as JSON, or `Reply::Error`.
+  WebLoginInspect { challenge: String },
+  /// Lets it in for `ttl_secs` (clamped), or denies it (`ttl_secs` 0), as
+  /// the asking node's user: `Reply::Lines` with the
+  /// `apps::remote::WebSessionInfo` as JSON; `Reply::Ok` for a denial.
+  WebLoginApprove {
+    challenge: String,
+    ttl_secs: u64,
+    label: Option<String>,
+    read_only: bool,
+  },
+  /// This node's remote browser sessions: `Reply::Lines`, one JSON array.
+  WebSessions,
+  /// Revokes one (by ID) or all: `Reply::Lines`, how many.
+  WebSessionRevoke { id: Option<String> },
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -5618,6 +5640,12 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
       Ok(r) => Reply::Lines(vec![serde_json::to_string(&r.found()).unwrap_or_default()]),
       Err(e) => Reply::Error(e.to_string()),
     },
+    Ok(
+      q @ (Question::WebLoginInspect { .. }
+      | Question::WebLoginApprove { .. }
+      | Question::WebSessions
+      | Question::WebSessionRevoke { .. }),
+    ) => crate::apps::remote::answer(s, peer, q),
     Err(e) => Reply::Error(format!("a question this node does not know: {e}")),
   };
   postcard::to_stdvec(&reply).unwrap_or_default()
@@ -7103,6 +7131,27 @@ where
       | Request::AppExport { .. }
       | Request::Dashboard
       | Request::Client) => crate::apps::request(s, r).await,
+      r @ (Request::WebLoginInspect { .. }
+      | Request::WebLoginApprove { .. }
+      | Request::WebSessions { .. }
+      | Request::WebSessionRevoke { .. }) => {
+        async {
+          // Letting a browser in is the user's alone: never a thread's
+          // commands, however detached.
+          if matches!(
+            r,
+            Request::WebLoginInspect { .. } | Request::WebLoginApprove { .. }
+          ) && let Err(why) = crate::peer::the_user_alone(s, peer).await
+          {
+            return Err(Error::Config(why.replace(
+              "answers this question",
+              "signs a browser in",
+            )));
+          }
+          crate::apps::remote::request(s, r).await
+        }
+        .await
+      }
       Request::ApnsTest => Ok(Reply::Lines(
         push(
           s,

@@ -21,7 +21,10 @@ fn the_app_sets_up_its_node_and_reaches_it_in_process() {
     discovery: Some("local".into()),
     sync_interval_secs: Some(0),
     // Apps not served: a test node never takes the fixed port 7177.
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   }
   .save(&data)
@@ -72,7 +75,10 @@ fn a_node_whose_data_directory_moved_finds_its_home_again() {
     discovery: Some("local".into()),
     sync_interval_secs: Some(0),
     // Apps not served: a test node never takes the fixed port 7177.
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   }
   .save(&before)
@@ -108,7 +114,10 @@ fn the_app_turns_memory_on_and_off_with_its_node_running() {
     discovery: Some("local".into()),
     sync_interval_secs: Some(0),
     // Apps not served: a test node never takes the fixed port 7177.
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   }
   .save(&data)
@@ -157,7 +166,10 @@ fn a_sign_in_shows_its_page_and_is_cancelled_when_closed() {
     discovery: Some("local".into()),
     sync_interval_secs: Some(0),
     // Apps not served: a test node never takes the fixed port 7177.
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   }
   .save(&data)

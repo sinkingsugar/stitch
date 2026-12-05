@@ -237,12 +237,94 @@ pub struct ImagesSettings {
 /// ```toml
 /// [apps]
 /// port = 7177   # 0: not served
+/// remote_host = "stitch.example.com"  # the remote web client (design §2.24)
 /// ```
+///
+/// `remote_host` is the public name a reverse proxy (a tunnel) serves this
+/// port under, over HTTPS: requests with that `Host` get the web client
+/// behind a QR-code login a phone approves, never the local token. The
+/// server still listens on this machine's loopback only.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppsSettings {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub port: Option<u16>,
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "remote_host_de"
+  )]
+  pub remote_host: Option<String>,
+}
+
+impl AppsSettings {
+  /// `remote_host`, normalized and checked (`normalize_remote_host`).
+  pub fn remote_host(&self) -> Result<Option<String>> {
+    self
+      .remote_host
+      .as_deref()
+      .map(normalize_remote_host)
+      .transpose()
+  }
+}
+
+fn remote_host_de<'de, D: serde::Deserializer<'de>>(
+  d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+  let raw = Option::<String>::deserialize(d)?;
+  raw
+    .as_deref()
+    .map(normalize_remote_host)
+    .transpose()
+    .map_err(serde::de::Error::custom)
+}
+
+/// `[apps] remote_host` as it is matched against a request's `Host`:
+/// trimmed, without a trailing `.`, lowercase, and without `:443`. A bare
+/// host name with an optional `:port`; no scheme, path, whitespace, or
+/// `localhost` (the local server's own names).
+pub fn normalize_remote_host(raw: &str) -> Result<String> {
+  let bad = |why: &str| Err(Error::Config(format!("[apps] remote_host `{raw}`: {why}")));
+  let h = raw.trim().to_ascii_lowercase();
+  if h.is_empty() {
+    return bad("empty");
+  }
+  if h.contains("://") {
+    return bad("a host name, without a scheme");
+  }
+  if h.contains('/') {
+    return bad("a host name, without a path");
+  }
+  if h.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    return bad("no whitespace");
+  }
+  let (name, port) = match h.rsplit_once(':') {
+    Some((n, p)) => (n, Some(p)),
+    None => (h.as_str(), None),
+  };
+  let name = name.strip_suffix('.').unwrap_or(name);
+  if name.is_empty()
+    || name.len() > 253
+    || !name.split('.').all(|l| {
+      !l.is_empty()
+        && l.len() <= 63
+        && !l.starts_with('-')
+        && !l.ends_with('-')
+        && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+  {
+    return bad("not a host name");
+  }
+  if name == "localhost" || name.ends_with(".localhost") {
+    return bad("`localhost` is the local server's own name");
+  }
+  match port {
+    None | Some("443") => Ok(name.to_owned()),
+    Some(p) => match p.parse::<u16>() {
+      Ok(n) if n > 0 && p.bytes().all(|b| b.is_ascii_digit()) => Ok(format!("{name}:{n}")),
+      _ => bad("not a port"),
+    },
+  }
 }
 
 /// `[apns]`: how this node pushes to the user's phones (design §5,
@@ -1064,6 +1146,43 @@ fn subscription_service(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_remote_host_is_normalized_and_checked() {
+    for (raw, want) in [
+      ("stitch.example.com", "stitch.example.com"),
+      ("  Stitch.Example.COM.  ", "stitch.example.com"),
+      ("stitch.example.com:443", "stitch.example.com"),
+      ("stitch.example.com:8443", "stitch.example.com:8443"),
+      ("my-box", "my-box"),
+    ] {
+      assert_eq!(normalize_remote_host(raw).unwrap(), want, "{raw}");
+    }
+    for bad in [
+      "",
+      "   ",
+      "https://stitch.example.com",
+      "stitch.example.com/x",
+      "stitch example.com",
+      "localhost",
+      "app.localhost",
+      "Foo.LOCALHOST.",
+      "stitch.example.com:0",
+      "stitch.example.com:http",
+      "stitch.example.com:70000",
+      "-bad.example.com",
+      "a..b",
+    ] {
+      assert!(normalize_remote_host(bad).is_err(), "{bad:?}");
+    }
+    let c: Config = toml::from_str("[apps]\nremote_host = \"Stitch.Example.com.\"\n").unwrap();
+    assert_eq!(
+      c.apps.unwrap().remote_host.as_deref(),
+      Some("stitch.example.com")
+    );
+    assert!(toml::from_str::<Config>("[apps]\nremote_host = \"localhost\"\n").is_err());
+    assert!(toml::from_str::<Config>("[apps]\nremote_host = \"https://x.com\"\n").is_err());
+  }
 
   #[test]
   fn unknown_keys_are_warned_about() {

@@ -126,7 +126,10 @@ fn a_compacted_chat_reads_as_one_conversation_in_the_app() {
   let mut config = Config {
     discovery: Some("local".into()),
     sync_interval_secs: Some(0),
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     default_model: Some("anthropic/claude-opus-5-5".into()),
     threads: Some(ThreadSettings {
       compact_at: Some(80),
@@ -263,7 +266,10 @@ fn a_chat_reads_its_transcripts_tail_as_it_moves() {
   let mut config = Config {
     discovery: Some("local".into()),
     sync_interval_secs: Some(0),
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     default_model: Some("anthropic/claude-opus-5-5".into()),
     threads: Some(ThreadSettings {
       titles: Some(false),

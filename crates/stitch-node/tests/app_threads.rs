@@ -155,7 +155,10 @@ fn setup(data: &Path, home: &Path, anthropic: &str, port: u16, yolo: bool) {
       titles: Some(false),
       ..Default::default()
     }),
-    apps: Some(AppsSettings { port: Some(port) }),
+    apps: Some(AppsSettings {
+      port: Some(port),
+      ..Default::default()
+    }),
     shell: yolo.then(|| ShellSettings {
       approval: Some("allow".into()),
       ..Default::default()

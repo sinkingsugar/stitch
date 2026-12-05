@@ -110,6 +110,17 @@ struct Opened {
 }
 
 pub(crate) async fn serve(s: &Arc<Shared>, req: Request, client: Client) -> Response {
+  serve_with(s, req, client, false).await
+}
+
+/// `serve`, for the remote web client (`remote`: its page may frame no
+/// `.localhost` app, which the remote browser cannot reach).
+pub(crate) async fn serve_with(
+  s: &Arc<Shared>,
+  req: Request,
+  client: Client,
+  remote: bool,
+) -> Response {
   let (path, query) = match req.path.split_once('?') {
     Some((p, q)) => (p.to_owned(), q.to_owned()),
     None => (req.path.clone(), String::new()),
@@ -138,6 +149,7 @@ pub(crate) async fn serve(s: &Arc<Shared>, req: Request, client: Client) -> Resp
     &opened.m,
     client,
     opened.pinned.as_ref().is_some_and(super::live::is_client),
+    remote,
   );
   let r = match path.strip_prefix("/_stitch/") {
     Some(api) => self::api(s, &opened, api, &query, &req).await,
@@ -185,7 +197,7 @@ async fn open(s: &Arc<Shared>, host: &str) -> Result<Opened, Response> {
 
 /// What an app's pages may reach: without networking, only this origin
 /// (and what it makes: `data:`, `blob:`), WebAssembly included.
-fn csp(m: &Manifest, client: Client, web_client: bool) -> Option<String> {
+fn csp(m: &Manifest, client: Client, web_client: bool, remote: bool) -> Option<String> {
   if m.networking {
     return None;
   }
@@ -194,8 +206,9 @@ fn csp(m: &Manifest, client: Client, web_client: bool) -> Option<String> {
     Client::Browser { .. } => "'self'".into(),
   };
   // The web client shows apps inline, in sandboxed iframes on their own
-  // origins (design §2.24): `.localhost` names, nothing else.
-  let frames = if web_client {
+  // origins (design §2.24): `.localhost` names, nothing else; served
+  // remotely, none (the remote browser reaches no `.localhost`).
+  let frames = if web_client && !remote {
     format!("{own} http://*.localhost:* data: blob:")
   } else {
     format!("{own} data: blob:")

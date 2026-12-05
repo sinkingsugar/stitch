@@ -23,6 +23,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use super::remote;
 use super::serve::{self, Client, Request, Response};
 use super::ws;
 use crate::node::Shared;
@@ -40,6 +41,8 @@ const COOKIE: &str = "stitch";
 pub(crate) struct Desktop {
   pub port: u16,
   token: String,
+  /// `[apps] remote_host`, normalized: the remote web client's name.
+  remote_host: Option<String>,
 }
 
 impl Desktop {
@@ -109,14 +112,27 @@ fn token(data: &Path) -> Result<String> {
 pub(crate) async fn start(
   s: &Arc<Shared>,
   port: u16,
+  remote_host: Option<String>,
   stop: watch::Receiver<bool>,
 ) -> Result<Option<Desktop>> {
   if port == 0 {
     return Ok(None);
   }
+  let remote_host = match remote_host
+    .as_deref()
+    .map(crate::config::normalize_remote_host)
+    .transpose()
+  {
+    Ok(h) => h,
+    Err(e) => {
+      eprintln!("{e}: the remote web client is off");
+      None
+    }
+  };
   let desktop = Desktop {
     port,
     token: token(&s.data)?,
+    remote_host,
   };
   let v4 = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
     .await
@@ -193,6 +209,12 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
   // The host this server is, by name: a page of another site that resolves
   // its own name here (DNS rebinding) is not let in.
   let host = header("host").unwrap_or_default().to_ascii_lowercase();
+  // The remote web client: its own gate, never the local token.
+  if let Some(rh) = d.remote_host.as_deref()
+    && remote::host_matches(rh, &host)
+  {
+    return remote_request(s, rh, req).await;
+  }
   let Some(name) = host
     .strip_suffix(&format!(":{}", d.port))
     .map(str::to_owned)
@@ -261,19 +283,23 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
   if !has_cookie && !public {
     return to_http(denied());
   }
+  // The web client asks whether it is a remote browser's: here, never.
+  if path.split('?').next() == Some(remote::SESSION_PATH) {
+    return to_http(Response::json(&serde_json::json!({"remote": false})));
+  }
   // The web client's WebSocket: a browser applies no CORS to it, so its
   // Origin is checked here (design §2.24).
   if path.split('?').next() == Some(ws::PATH) {
     if let Some(no) = ws::refusal(
       s,
       &name,
-      &host,
+      &format!("http://{host}"),
       header("origin").as_deref(),
       header("sec-fetch-site").as_deref(),
     ) {
       return to_http(no);
     }
-    return to_http(ws::upgrade(s, &mut req));
+    return to_http(ws::upgrade(s, &mut req, None));
   }
   if method != "GET" && method != "HEAD" {
     let own = format!("http://{host}");
@@ -315,7 +341,7 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
       super::blob::serve(
         s,
         &name,
-        &host,
+        &format!("http://{host}"),
         &method,
         &path,
         origin.as_deref(),
@@ -337,6 +363,188 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
       body,
     },
     Client::Browser { gzip },
+  )
+  .await;
+  to_http(r)
+}
+
+/// The pin of the built-in web client: the app the remote host serves.
+fn client_pin(s: &Arc<Shared>) -> Option<String> {
+  super::pinned_all(&s.state().index.lock().expect("index lock"))
+    .unwrap_or_default()
+    .into_iter()
+    .find(super::live::is_client)
+    .map(|p| p.host)
+}
+
+/// A request to the remote host (`[apps] remote_host`, design §2.24,
+/// "Remote browser login"): the web client alone, for a browser with a
+/// session a device of the user's approved; the login page otherwise. The
+/// local token and its cookie are never taken here.
+async fn remote_request(
+  s: &Arc<Shared>,
+  rh: &str,
+  mut req: hyper::Request<Incoming>,
+) -> HttpResponse {
+  let h = |n: &str| {
+    req
+      .headers()
+      .get(n)
+      .and_then(|v| v.to_str().ok())
+      .map(str::to_owned)
+  };
+  let (cookies, origin, site, dest) = (
+    h("cookie"),
+    h("origin"),
+    h("sec-fetch-site"),
+    h("sec-fetch-dest"),
+  );
+  let (ua, cf, xff) = (h("user-agent"), h("cf-connecting-ip"), h("x-forwarded-for"));
+  let gzip = h("accept-encoding").is_some_and(|a| a.contains("gzip"));
+  let path = req
+    .uri()
+    .path_and_query()
+    .map(|p| p.as_str().to_owned())
+    .unwrap_or_else(|| "/".into());
+  let (bare, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+  let bare = bare.to_owned();
+  let method = req.method().as_str().to_owned();
+  let read = method == "GET" || method == "HEAD";
+  let auth = &s.apps.remote;
+  if bare == remote::WAIT_PATH {
+    if !read {
+      return to_http(Response::text(405, "GET /_stitch/login/wait"));
+    }
+    return to_http(remote::wait(auth, query, cookies.as_deref()).await);
+  }
+  let client = client_pin(s);
+  // The client's icon and manifest carry nothing of the user's.
+  if read && (bare == "/_stitch/icon.svg" || bare == "/_stitch/manifest.webmanifest") {
+    let Some(client) = client else {
+      return to_http(Response::text(404, "no web client here"));
+    };
+    let r = serve::serve_with(
+      s,
+      Request {
+        host: client,
+        path,
+        method,
+        body: Vec::new(),
+      },
+      Client::Browser { gzip },
+      true,
+    )
+    .await;
+    return to_http(r);
+  }
+  let current =
+    remote::cookie(cookies.as_deref(), remote::SESSION_COOKIE).and_then(|t| auth.session(t));
+  let Some(current) = current else {
+    let api = bare == ws::PATH
+      || super::blob::is_blob_path(&bare)
+      || bare == remote::SESSION_PATH
+      || bare == remote::LOGOUT_PATH;
+    // Only a page the browser navigates to gets a login (a favicon's
+    // fetch would replace the page's claim).
+    if api || !read || dest.as_deref().is_some_and(|d| d != "document") {
+      return to_http(remote::unauthorized());
+    }
+    let node = s.state().node.to_string();
+    return to_http(remote::login_page(
+      auth,
+      &node,
+      rh,
+      ua.as_deref(),
+      remote::peer_ip(cf.as_deref(), xff.as_deref()),
+    ));
+  };
+  let expected_origin = format!("https://{rh}");
+  if bare == remote::SESSION_PATH {
+    if !read {
+      return to_http(Response::text(405, "GET /_stitch/session"));
+    }
+    return to_http(remote::session_info(&current));
+  }
+  if bare == remote::LOGOUT_PATH {
+    return to_http(remote::logout(
+      auth,
+      &current,
+      &method,
+      &expected_origin,
+      origin.as_deref(),
+      site.as_deref(),
+    ));
+  }
+  let Some(client) = client else {
+    return to_http(Response::text(
+      503,
+      "the web client is not pinned on this node",
+    ));
+  };
+  if bare == ws::PATH {
+    if let Some(no) = ws::refusal(
+      s,
+      &client,
+      &expected_origin,
+      origin.as_deref(),
+      site.as_deref(),
+    ) {
+      return to_http(no);
+    }
+    return to_http(ws::upgrade(s, &mut req, Some(current.guard())));
+  }
+  if !read {
+    // Its own page alone, which a browser says on every POST.
+    if origin.as_deref() != Some(expected_origin.as_str())
+      || site.as_deref().is_some_and(|f| f != "same-origin")
+    {
+      return to_http(Response::text(403, "not from this app"));
+    }
+    if current.read_only {
+      return to_http(Response::text(403, remote::READ_ONLY));
+    }
+  }
+  let blob = super::blob::is_blob_path(&bare);
+  let limit = if blob {
+    super::blob::MAX_UPLOAD
+  } else {
+    MAX_BODY
+  };
+  let body = match Limited::new(req.into_body(), limit).collect().await {
+    Ok(b) => b.to_bytes().to_vec(),
+    Err(_) => {
+      return to_http(Response {
+        status: 413,
+        headers: Vec::new(),
+        body: Vec::new(),
+      });
+    }
+  };
+  if blob {
+    return to_http(
+      super::blob::serve(
+        s,
+        &client,
+        &expected_origin,
+        &method,
+        &path,
+        origin.as_deref(),
+        site.as_deref(),
+        body,
+      )
+      .await,
+    );
+  }
+  let r = serve::serve_with(
+    s,
+    Request {
+      host: client,
+      path,
+      method,
+      body,
+    },
+    Client::Browser { gzip },
+    true,
   )
   .await;
   to_http(r)
@@ -422,6 +630,7 @@ mod tests {
     let d = Desktop {
       port: 7177,
       token: "t".into(),
+      remote_host: None,
     };
     assert_eq!(d.url("", "/"), "http://localhost:7177/?k=t");
     assert_eq!(

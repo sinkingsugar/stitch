@@ -45,6 +45,19 @@ async fn ask(s: &Arc<Shared>, node: &str, q: &Question) -> std::result::Result<R
   ask_how(s, node, q, None).await
 }
 
+/// Asks peer `node` a question (`ask`), its failure said as text.
+pub(crate) async fn ask_peer(
+  s: &Arc<Shared>,
+  node: &str,
+  q: &Question,
+) -> std::result::Result<Reply, String> {
+  ask(s, node, q).await.map_err(|e| match e {
+    Unasked::Unreachable => format!("{node} could not be reached"),
+    Unasked::Unknown => format!("{node} runs a build from before this question"),
+    Unasked::Failed(e) => format!("{node}: {e}"),
+  })
+}
+
 /// How long a question that may be asked twice waits for its answer on a
 /// kept connection before it is asked again on a fresh one.
 const QUICK_REPLY: Duration = Duration::from_secs(6);

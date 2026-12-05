@@ -29,7 +29,10 @@ fn config(data: &Path, name: &str, port: u16) {
     sync_interval_secs: Some(0),
     port: Some(port),
     // Apps not served: a test node never takes the fixed port 7177.
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     // Files over 1 MB stay on their node.
     folders: Some(FolderSettings {
       max_file_mb: Some(1),

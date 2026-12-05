@@ -164,7 +164,10 @@ fn setup(data: &Path, home: &Path, place: &Path, anthropic: &str, daily_usd: f64
       approval: Some("ask".into()),
       ..Default::default()
     }),
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     self_improve: Some(SelfImproveSettings {
       node: Some("mbp".into()),
       place: Some(place.display().to_string()),

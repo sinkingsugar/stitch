@@ -77,7 +77,10 @@ fn setup(data: &Path, home: &Path, anthropic: &str, port: u16) {
       titles: Some(false),
       ..Default::default()
     }),
-    apps: Some(AppsSettings { port: Some(port) }),
+    apps: Some(AppsSettings {
+      port: Some(port),
+      ..Default::default()
+    }),
     // Nothing asks: a throwaway node must not wait on an approval (or on
     // the macOS sandbox, which an agent sandbox refuses to nest).
     shell: Some(ShellSettings {

@@ -164,7 +164,10 @@ fn setup_with(data: &Path, home: &Path, anthropic: &str, gemini: Option<&str>, p
       titles: Some(false),
       ..Default::default()
     }),
-    apps: Some(AppsSettings { port: Some(port) }),
+    apps: Some(AppsSettings {
+      port: Some(port),
+      ..Default::default()
+    }),
     // No timer: the test asks for every pass.
     loose_ends: Some(LooseEndsSettings {
       every_minutes: Some(0),

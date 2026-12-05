@@ -145,7 +145,10 @@ fn a_room_pulled_out_of_a_chat_reads_with_speakers_and_scopes_in_the_app() {
   let mut config = Config {
     discovery: Some("local".into()),
     sync_interval_secs: Some(0),
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     default_model: Some("anthropic/claude-opus-5-5".into()),
     threads: Some(ThreadSettings {
       titles: Some(false),

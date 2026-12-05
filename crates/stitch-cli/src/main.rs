@@ -482,8 +482,11 @@ enum Command {
   /// live; pinned (with the phone too) and opened in the browser.
   Dashboard,
   /// Open the web client (the node's own UI for a browser: conversations,
-  /// home, approvals) and print its address.
+  /// home, approvals) and print its address; or sign remote browsers in
+  /// and out (`approve`, `sessions`, `revoke`).
   Client {
+    #[command(subcommand)]
+    action: Option<ClientCommand>,
     /// Print the address only; open no browser.
     #[arg(long)]
     no_open: bool,
@@ -1488,6 +1491,176 @@ enum ServiceCommand {
   },
   /// Stop and remove it (and the update timer).
   Uninstall,
+}
+
+/// The remote web client's browsers (`[apps] remote_host`, design §2.24).
+#[derive(Subcommand)]
+enum ClientCommand {
+  /// Let a remote browser in: the text of the QR code its login page shows
+  /// (`stitch://web-login?node=…&c=…`), or its challenge with `--node`.
+  Approve {
+    /// The QR code's text, or the challenge.
+    login: String,
+    /// The node the browser signs in to (default: the QR code's, else
+    /// this one).
+    #[arg(long)]
+    node: Option<String>,
+    /// How long the session lasts: `30m`, `8h`, `7d` (a minute .. 30 days).
+    #[arg(long, default_value = "8h")]
+    ttl: String,
+    /// A name for the session (default: the browser, "Chrome on macOS").
+    #[arg(long)]
+    label: Option<String>,
+    /// The browser may only read: no messages, approvals or changes.
+    #[arg(long)]
+    read_only: bool,
+    /// Turn the browser away instead.
+    #[arg(long, conflicts_with_all = ["read_only", "label"])]
+    deny: bool,
+  },
+  /// The remote browsers signed in, on one node or every node that answers.
+  Sessions {
+    #[arg(long)]
+    node: Option<String>,
+  },
+  /// Sign a remote browser out (by its session's ID), or all of a node's.
+  Revoke {
+    id: Option<String>,
+    /// The node it is on (default: this one).
+    #[arg(long)]
+    node: Option<String>,
+    /// Every session of the node.
+    #[arg(long, conflicts_with = "id")]
+    all: bool,
+  },
+}
+
+/// `stitch client approve | sessions | revoke`.
+fn remote_browsers(cli: &Cli, action: &ClientCommand) -> Result<()> {
+  use stitch_node::apps::remote::{WebLoginPending, WebSessionInfo, parse_login_url};
+  let ask = |req: Request| -> Result<Reply> {
+    runtime()?.block_on(async {
+      client(cli)
+        .await?
+        .request(&req)
+        .await
+        .map_err(Box::<dyn Error>::from)
+    })
+  };
+  let first = |reply: Reply| -> Result<String> {
+    match reply {
+      Reply::Lines(l) => l.into_iter().next().ok_or_else(|| "an empty answer".into()),
+      Reply::Error(e) => Err(e.into()),
+      other => Err(format!("unexpected reply: {other:?}").into()),
+    }
+  };
+  let show = |s: &WebSessionInfo| {
+    println!(
+      "{}  {}  {}{}  until {}  (approved by {}, on {})",
+      s.id,
+      s.node,
+      s.label,
+      if s.read_only { " [read-only]" } else { "" },
+      s.expires_at,
+      s.approved_by,
+      s.host
+    );
+  };
+  match action {
+    ClientCommand::Approve {
+      login,
+      node,
+      ttl,
+      label,
+      read_only,
+      deny,
+    } => {
+      let (qr_node, challenge) = match parse_login_url(login) {
+        Some((n, c, _)) => (Some(n), c),
+        None if stitch_node::apps::remote::good_challenge(login.trim()) => {
+          (None, login.trim().to_owned())
+        }
+        None => {
+          return Err(
+            format!("`{login}`: the QR code's text (stitch://web-login?…) or its challenge").into(),
+          );
+        }
+      };
+      let node = node.clone().or(qr_node).unwrap_or_default();
+      let ttl_secs = if *deny { 0 } else { parse_ttl(ttl)? };
+      if !*deny && ttl_secs == 0 {
+        return Err("a session of no time: --deny instead".into());
+      }
+      let pending: WebLoginPending =
+        serde_json::from_str(&first(ask(Request::WebLoginInspect {
+          node: node.clone(),
+          challenge: challenge.clone(),
+        })?)?)?;
+      println!(
+        "{} at {} wants to sign in to {}{}",
+        pending.user_agent,
+        pending.host,
+        pending.node,
+        pending
+          .peer_ip
+          .as_deref()
+          .map(|ip| format!(" (from {ip})"))
+          .unwrap_or_default()
+      );
+      match ask(Request::WebLoginApprove {
+        node,
+        challenge,
+        ttl_secs,
+        label: label.clone(),
+        read_only: *read_only,
+      })? {
+        Reply::Ok => println!("Denied."),
+        reply => {
+          let s: WebSessionInfo = serde_json::from_str(&first(reply)?)?;
+          print!("Signed in: ");
+          show(&s);
+        }
+      }
+    }
+    ClientCommand::Sessions { node } => {
+      let all: Vec<WebSessionInfo> =
+        serde_json::from_str(&first(ask(Request::WebSessions { node: node.clone() })?)?)?;
+      if all.is_empty() {
+        println!("No remote browser is signed in.");
+      }
+      for s in &all {
+        show(s);
+      }
+    }
+    ClientCommand::Revoke { id, node, all } => {
+      if id.is_none() && !*all {
+        return Err("name a session (stitch client sessions), or --all".into());
+      }
+      let n = first(ask(Request::WebSessionRevoke {
+        node: node.clone().unwrap_or_default(),
+        id: id.clone(),
+      })?)?;
+      println!("{n} session(s) revoked.");
+    }
+  }
+  Ok(())
+}
+
+/// `30m`, `8h`, `7d`, `90s` or plain seconds, as seconds.
+fn parse_ttl(text: &str) -> std::result::Result<u64, String> {
+  let t = text.trim();
+  let (num, unit) = t.split_at(t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len()));
+  let n: u64 = num
+    .parse()
+    .map_err(|_| format!("`{text}`: a duration such as 30m, 8h or 7d"))?;
+  let mult = match unit.trim() {
+    "" | "s" => 1,
+    "m" => 60,
+    "h" => 3600,
+    "d" => 86400,
+    _ => return Err(format!("`{text}`: a duration such as 30m, 8h or 7d")),
+  };
+  Ok(n.saturating_mul(mult))
 }
 
 #[derive(Subcommand)]
@@ -4567,6 +4740,11 @@ fn run(cli: Cli) -> Result<()> {
       open_in_browser(&url);
     }
     Command::Client {
+      action: Some(action),
+      ..
+    } => remote_browsers(&cli, action)?,
+    Command::Client {
+      action: None,
       no_open,
       thread,
       map,

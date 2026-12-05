@@ -92,7 +92,10 @@ fn setup_node(data: &Path, home: &Path, proxy: &str, token: &str) {
       ..Default::default()
     }),
     default_model: Some("anthropic/claude-mock".into()),
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   };
   c.providers.insert(

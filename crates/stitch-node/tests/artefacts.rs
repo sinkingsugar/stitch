@@ -107,7 +107,10 @@ fn setup(data: &Path, home: &Path, port: u16) {
     node: Some("mbp".into()),
     discovery: Some("local".into()),
     sync_interval_secs: Some(0),
-    apps: Some(AppsSettings { port: Some(port) }),
+    apps: Some(AppsSettings {
+      port: Some(port),
+      ..Default::default()
+    }),
     ..Config::default()
   };
   c.save(data).unwrap();

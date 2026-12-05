@@ -59,6 +59,7 @@ pub(crate) mod guard;
 pub mod http;
 mod libs;
 pub mod live;
+pub mod remote;
 pub mod serve;
 pub mod threads;
 #[cfg(not(mobile))]
@@ -1096,6 +1097,9 @@ pub(crate) struct Apps {
   pub(crate) live: live::Live,
   /// App threads: owners of threads starting, rate limits (`threads`).
   pub(crate) family: threads::Family,
+  /// Remote browsers: logins waiting, sessions (`remote`).
+  #[cfg(not(mobile))]
+  pub(crate) remote: remote::RemoteAuth,
 }
 
 #[cfg(mobile)]

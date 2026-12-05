@@ -28,7 +28,10 @@ fn setup(data: &Path, home: &Path) -> RecordRoot {
       titles: Some(false),
       ..Default::default()
     }),
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   };
   c.save(data).unwrap();

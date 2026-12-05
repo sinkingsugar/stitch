@@ -7779,6 +7779,7 @@ dependencies = [
  "otter-text",
  "pdf-extract",
  "postcard",
+ "qrcode",
  "reqwest",
  "ring",
  "rmcp",

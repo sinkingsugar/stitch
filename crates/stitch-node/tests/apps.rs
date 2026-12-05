@@ -142,7 +142,10 @@ fn setup(data: &Path, home: &Path, anthropic: &str, port: u16) {
       titles: Some(false),
       ..Default::default()
     }),
-    apps: Some(AppsSettings { port: Some(port) }),
+    apps: Some(AppsSettings {
+      port: Some(port),
+      ..Default::default()
+    }),
     ..Config::default()
   };
   c.providers.insert(

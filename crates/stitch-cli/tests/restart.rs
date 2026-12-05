@@ -37,7 +37,10 @@ impl Node {
     // Apps not served: a test node never takes the fixed port 7177, which
     // a node running on the machine (the user's, a service) holds.
     let mut config = stitch_node::config::Config::load(&node.data).unwrap();
-    config.apps = Some(stitch_node::config::AppsSettings { port: Some(0) });
+    config.apps = Some(stitch_node::config::AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    });
     config.save(&node.data).unwrap();
     node
   }

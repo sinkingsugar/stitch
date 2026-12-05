@@ -49,16 +49,15 @@ fn image(bytes: Vec<u8>, kind: &str) -> Response {
 pub(crate) async fn serve(
   s: &Arc<Shared>,
   name: &str,
-  host: &str,
+  expected_origin: &str,
   method: &str,
   path: &str,
   origin: Option<&str>,
   site: Option<&str>,
   body: Vec<u8>,
 ) -> Response {
-  let own = format!("http://{host}");
   if !super::ws::is_client_host(s, name)
-    || origin.is_some_and(|o| o != own)
+    || origin.is_some_and(|o| o != expected_origin)
     || site.is_some_and(|f| f != "same-origin")
   {
     return refused(403, "the node's images are for the web client alone");

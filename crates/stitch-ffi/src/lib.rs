@@ -884,6 +884,76 @@ pub struct AttachmentInfo {
   pub here: bool,
 }
 
+/// A remote browser waiting to sign in on a node (design §2.24, "Remote
+/// browser login"), from the QR code its login page shows.
+#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+pub struct WebLoginPendingFfi {
+  pub node: String,
+  /// The public name the browser is at.
+  pub host: String,
+  pub challenge: String,
+  /// "Chrome on macOS".
+  pub user_agent: String,
+  /// As the proxy said it: informative only.
+  pub peer_ip: Option<String>,
+  pub expires_in_secs: u64,
+}
+
+impl From<stitch_node::apps::remote::WebLoginPending> for WebLoginPendingFfi {
+  fn from(p: stitch_node::apps::remote::WebLoginPending) -> Self {
+    WebLoginPendingFfi {
+      node: p.node,
+      host: p.host,
+      challenge: p.challenge,
+      user_agent: p.user_agent,
+      peer_ip: p.peer_ip,
+      expires_in_secs: p.expires_in_secs,
+    }
+  }
+}
+
+/// A remote browser's session on a node.
+#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+pub struct WebSessionFfi {
+  pub id: String,
+  pub node: String,
+  pub host: String,
+  pub label: String,
+  /// The node whose user approved it.
+  pub approved_by: String,
+  /// RFC 3339.
+  pub created_at: String,
+  pub expires_at: String,
+  pub read_only: bool,
+}
+
+impl From<stitch_node::apps::remote::WebSessionInfo> for WebSessionFfi {
+  fn from(s: stitch_node::apps::remote::WebSessionInfo) -> Self {
+    WebSessionFfi {
+      id: s.id,
+      node: s.node,
+      host: s.host,
+      label: s.label,
+      approved_by: s.approved_by,
+      created_at: s.created_at,
+      expires_at: s.expires_at,
+      read_only: s.read_only,
+    }
+  }
+}
+
+/// A reply's first line, the JSON a web login request answers.
+fn first_line(reply: Reply) -> Result<String> {
+  match reply {
+    Reply::Lines(lines) => lines
+      .into_iter()
+      .next()
+      .ok_or_else(|| StitchError::of("an answer this build cannot read")),
+    Reply::Error(e) => Err(StitchError::of(e)),
+    other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+  }
+}
+
 /// The media type of an app's attachment (design §2.10): it is shown as
 /// the app, served through `app_serve` at `app_host(hash)`.
 #[uniffi::export]
@@ -3325,6 +3395,89 @@ impl Stitch {
       .await?
     {
       Reply::Ok => Ok(()),
+      other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    }
+  }
+
+  /// The remote browser waiting to sign in on `node` with this challenge
+  /// (from its QR code, `stitch://web-login?node=…&c=…&host=…`), to show
+  /// before approving it.
+  pub async fn web_login_inspect(
+    &self,
+    node: String,
+    challenge: String,
+  ) -> Result<WebLoginPendingFfi> {
+    let reply = self
+      .request(Request::WebLoginInspect { node, challenge })
+      .await?;
+    let p: stitch_node::apps::remote::WebLoginPending =
+      serde_json::from_str(&first_line(reply)?).map_err(StitchError::of)?;
+    Ok(p.into())
+  }
+
+  /// Lets that browser in for `ttl_secs` (clamped to a minute .. 30 days),
+  /// read-only or not; its session.
+  pub async fn web_login_approve(
+    &self,
+    node: String,
+    challenge: String,
+    ttl_secs: u64,
+    label: Option<String>,
+    read_only: bool,
+  ) -> Result<WebSessionFfi> {
+    if ttl_secs == 0 {
+      return Err(StitchError::of("a session of no time: deny it instead"));
+    }
+    let reply = self
+      .request(Request::WebLoginApprove {
+        node,
+        challenge,
+        ttl_secs,
+        label: label.filter(|l| !l.trim().is_empty()),
+        read_only,
+      })
+      .await?;
+    let s: stitch_node::apps::remote::WebSessionInfo =
+      serde_json::from_str(&first_line(reply)?).map_err(StitchError::of)?;
+    Ok(s.into())
+  }
+
+  /// Turns that browser away.
+  pub async fn web_login_deny(&self, node: String, challenge: String) -> Result<()> {
+    match self
+      .request(Request::WebLoginApprove {
+        node,
+        challenge,
+        ttl_secs: 0,
+        label: None,
+        read_only: false,
+      })
+      .await?
+    {
+      Reply::Ok => Ok(()),
+      Reply::Error(e) => Err(StitchError::of(e)),
+      other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    }
+  }
+
+  /// The remote browser sessions of `node`, or of every node that answers
+  /// within a few seconds (`None`).
+  pub async fn web_sessions(&self, node: Option<String>) -> Result<Vec<WebSessionFfi>> {
+    let reply = self.request(Request::WebSessions { node }).await?;
+    let all: Vec<stitch_node::apps::remote::WebSessionInfo> =
+      serde_json::from_str(&first_line(reply)?).map_err(StitchError::of)?;
+    Ok(all.into_iter().map(Into::into).collect())
+  }
+
+  /// Revokes a remote browser session of `node` by its ID, or all of them
+  /// (`None`): how many. Its pages go back to the login at once.
+  pub async fn web_session_revoke(&self, node: String, id: Option<String>) -> Result<u32> {
+    match self.request(Request::WebSessionRevoke { node, id }).await? {
+      Reply::Lines(lines) => lines
+        .first()
+        .and_then(|n| n.trim().parse().ok())
+        .ok_or_else(|| StitchError::of("an answer this build cannot read")),
+      Reply::Error(e) => Err(StitchError::of(e)),
       other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
     }
   }

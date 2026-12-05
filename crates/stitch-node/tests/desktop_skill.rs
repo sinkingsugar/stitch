@@ -133,7 +133,10 @@ fn setup(data: &Path, home: &Path, anthropic: &str, desktop: bool) {
       approval: Some("ask".into()),
       ..Default::default()
     }),
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   };
   c.providers.insert(

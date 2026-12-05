@@ -52,7 +52,10 @@ fn setup(data: &Path, home: &Path, name: &str, anthropic: Option<String>, port: 
       .is_some()
       .then(|| "anthropic/claude-sonnet-5-5".into()),
     // Apps not served: a test node never takes the fixed port 7177.
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   };
   if let Some(base) = anthropic {

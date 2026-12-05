@@ -162,7 +162,10 @@ fn config(data: &Path, name: &str, port: u16, anthropic: &str) -> Config {
       ..Default::default()
     }),
     port: Some(port),
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   };
   c.providers.insert(

@@ -268,7 +268,10 @@ fn setup(data: &Path, home: &Path, anthropic: &str) {
       enabled: Some(false),
       ..Default::default()
     }),
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   };
   c.providers.insert(
@@ -1667,7 +1670,10 @@ fn paired_config(data: &Path, name: &str, port: u16, anthropic: &str) {
       ..Default::default()
     }),
     port: Some(port),
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   };
   c.providers.insert(

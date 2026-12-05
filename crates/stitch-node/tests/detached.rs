@@ -147,7 +147,10 @@ fn setup(data: &Path, home: &Path, anthropic: &str) {
       ..Default::default()
     }),
     // Apps not served: a test node never takes the fixed port 7177.
-    apps: Some(AppsSettings { port: Some(0) }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     ..Config::default()
   };
   c.providers.insert(
