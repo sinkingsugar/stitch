@@ -1381,14 +1381,13 @@ mod desktop {
       // be the one this browser holds by now.
       Waited::Denied => status("denied"),
       Waited::Expired => status("expired"),
-      Waited::Approved { token, ttl_secs } => status("approved")
-        .header("Set-Cookie", session_cookie(&token, ttl_secs))
-        .header("Set-Cookie", clear_login()),
+      // Leave the short-lived login cookie to expire on its own so an
+      // approved poll from an older tab cannot clear a newer tab's claim;
+      // the consumed challenge is already unusable server-side.
+      Waited::Approved { token, ttl_secs } => {
+        status("approved").header("Set-Cookie", session_cookie(&token, ttl_secs))
+      }
     }
-  }
-
-  fn clear_login() -> String {
-    format!("{LOGIN_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
   }
 
   /// The session's cookie: this host's alone.

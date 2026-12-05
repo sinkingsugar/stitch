@@ -428,7 +428,9 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
     .unwrap();
   assert!((3590..3600).contains(&max_age), "{set}");
   assert!(!set.contains("Domain"), "host-only: {set}");
-  assert!(a.cookie(LOGIN).unwrap().contains("Max-Age=0"));
+  // The login cookie is left to expire on its own (consumed server-side)
+  // so an older tab's collection cannot clear a newer tab's claim.
+  assert!(a.cookie(LOGIN).is_none());
   let remote_cookie = set.split(';').next().unwrap().to_owned();
   assert_eq!(remote_cookie.len(), SESSION.len() + 1 + 64);
   // Once: the claim gets nothing again (its cookie left alone: whose it
