@@ -3,9 +3,11 @@
 //! - **Discovery:** queries Hyprland (`hyprctl monitors -j`, `hyprctl clients -j`)
 //!   when present for per-display and per-window targets; otherwise exposes
 //!   `display:default`.
-//! - **Capture:** uses `grim` on Wayland (fast JPEG capture with native `-s`
-//!   downscaling and `-o`/`-g` region selection), falling back to ImageMagick
-//!   `import` on X11.
+//! - **Capture:** uses `grim` on Wayland with `-o`/`-g` region selection: its
+//!   JPEG at native size; shrunk, a raw (PPM) capture averaged down and
+//!   encoded here (grim's own `-s` scaling is ~5x slower), and the same raw
+//!   capture as pixels for exposures (`capture_pixels`). Falls back to
+//!   grim's `-s` JPEG, then to ImageMagick `import` on X11.
 //! - **Input:** uses a lightweight persistent Python 3 `/dev/uinput` helper when
 //!   `/dev/uinput` is writable (injecting real kernel pointer + keyboard events
 //!   without `unsafe` Rust or external daemons), combined with
@@ -25,7 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use super::{BackendFuture, CapturedFrame, SurfaceBackend};
+use super::{BackendFuture, CapturedFrame, PixelFrame, SurfaceBackend};
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -436,15 +438,6 @@ pub fn downscale(src: &image::RgbImage, w: u32, h: u32) -> image::RgbImage {
   image::RgbImage::from_raw(w, h, out).expect("downscale size")
 }
 
-/// `img` as a JPEG of `quality`.
-pub fn encode_jpeg(img: &image::RgbImage, quality: u8) -> Result<Vec<u8>, String> {
-  let mut out = Vec::with_capacity(img.as_raw().len() / 8);
-  image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 95))
-    .encode_image(img)
-    .map_err(|e| format!("jpeg encode: {e}"))?;
-  Ok(out)
-}
-
 /// The size of a `sw` x `sh` image shrunk to at most `max_width` wide (0:
 /// not shrunk), its aspect kept; never zero.
 fn shrunk_size(sw: u32, sh: u32, max_width: u32) -> (u32, u32) {
@@ -456,6 +449,25 @@ fn shrunk_size(sw: u32, sh: u32, max_width: u32) -> (u32, u32) {
   (w, h)
 }
 
+/// An encoded whole-screen capture shrunk to at most `max_width` wide and
+/// re-encoded, with the scale it was shrunk by (1: as it was, also when it
+/// cannot be decoded).
+fn shrink_encoded(data: Vec<u8>, max_width: u32, quality: u8) -> (Vec<u8>, f64) {
+  let Ok(img) = image::load_from_memory(&data) else {
+    return (data, 1.0);
+  };
+  let src = img.to_rgb8();
+  let (sw, sh) = src.dimensions();
+  let (w, h) = shrunk_size(sw, sh, max_width);
+  if (w, h) == (sw, sh) {
+    return (data, 1.0);
+  }
+  match super::encode_jpeg(&downscale(&src, w, h), quality) {
+    Ok(jpeg) => (jpeg, w as f64 / sw as f64),
+    Err(_) => (data, 1.0),
+  }
+}
+
 /// A raw capture shrunk to `max_width` and encoded: the JPEG, its size, and
 /// the raw capture's (the screen's pixels).
 fn shrink_raw(ppm: Vec<u8>, max_width: u32, quality: u8) -> Option<(Vec<u8>, u32, u32, u32, u32)> {
@@ -463,7 +475,7 @@ fn shrink_raw(ppm: Vec<u8>, max_width: u32, quality: u8) -> Option<(Vec<u8>, u32
   let (sw, sh) = src.dimensions();
   let (w, h) = shrunk_size(sw, sh, max_width);
   let img = downscale(&src, w, h);
-  let jpeg = encode_jpeg(&img, quality).ok()?;
+  let jpeg = super::encode_jpeg(&img, quality).ok()?;
   Some((jpeg, w, h, sw, sh))
 }
 
@@ -863,12 +875,21 @@ impl SurfaceBackend for LinuxBackend {
       let (data, scale) = match Self::run_cmd("grim", &arg_refs).await {
         Ok(bytes) => (bytes, scale),
         Err(grim_err) => {
-          // X11 fallback via ImageMagick `import` (the whole screen, unscaled).
+          // X11 fallback via ImageMagick `import` (the whole screen,
+          // unscaled): only for the whole screen, never in place of a
+          // display's or a window's region.
+          if geom.output.is_some() || geom.window_addr.is_some() {
+            return Err(format!("screen capture of {target_id} failed: {grim_err}"));
+          }
           let x_args = ["-window", "root", "jpeg:-"];
           let bytes = Self::run_cmd("import", &x_args)
             .await
             .map_err(|_| format!("screen capture failed ({grim_err}); install `grim` (Wayland) or ImageMagick `import` (X11)"))?;
-          (bytes, 1.0)
+          // Shrunk to max_width here (off the async workers); the scale
+          // says the screen's size, as grim's would.
+          tokio::task::spawn_blocking(move || shrink_encoded(bytes, max_width, quality))
+            .await
+            .map_err(|e| format!("capture task: {e}"))?
         }
       };
       let (ew, eh) = jpeg_dimensions(&data).unwrap_or((geom.w, geom.h));
@@ -892,6 +913,50 @@ impl SurfaceBackend for LinuxBackend {
         codec: ScreenCodec::Jpeg,
         data,
       })
+    })
+  }
+
+  /// The raw grim capture, shrunk, with no JPEG between.
+  fn capture_pixels(
+    &self,
+    target_id: &str,
+    max_width: u32,
+  ) -> BackendFuture<'_, Result<PixelFrame, String>> {
+    let target_id = target_id.to_owned();
+    Box::pin(async move {
+      let geom = self.resolve_geometry(&target_id).await?;
+      let args = grim_raw_args(&geom);
+      let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+      let raw = match Self::run_cmd("grim", &refs).await {
+        Ok(ppm) => tokio::task::spawn_blocking(move || {
+          let src = parse_ppm(ppm)?;
+          let (sw, sh) = src.dimensions();
+          let (w, h) = shrunk_size(sw, sh, max_width);
+          if (w, h) == (sw, sh) {
+            return Some((src, sw, sh));
+          }
+          Some((downscale(&src, w, h), sw, sh))
+        })
+        .await
+        .ok()
+        .flatten(),
+        Err(_) => None,
+      };
+      // No grim (X11), or a capture it could not give: the encoded capture
+      // of the same target (which keeps its own fallbacks), decoded.
+      let Some((img, sw, sh)) = raw else {
+        let frame = self.capture(&target_id, max_width, 90).await?;
+        return super::decode_frame(frame).await;
+      };
+      let (width, height) =
+        if target_id == "display:default" && Self::hypr_monitors().await.is_none() {
+          // No layout to ask: the screen is what the capture measured.
+          *self.native.lock().expect("native size lock") = Some((sw, sh));
+          (sw, sh)
+        } else {
+          (geom.w, geom.h)
+        };
+      Ok(PixelFrame { width, height, img })
     })
   }
 
@@ -1135,6 +1200,19 @@ mod tests {
     let (jpeg, w, h, sw, sh) = shrink_raw(ppm, 3, 72).expect("shrink");
     assert_eq!((w, h, sw, sh), (3, 2, 6, 4));
     assert_eq!(jpeg_dimensions(&jpeg), Some((3, 2)));
+    // An encoded capture (ImageMagick's import) shrunk the same way, its
+    // scale giving the screen's size back; one already small, or not an
+    // image, as it is.
+    let wide = super::super::encode_jpeg(&image::RgbImage::new(1600, 900), 72).unwrap();
+    let (small, scale) = shrink_encoded(wide, 800, 72);
+    assert_eq!(jpeg_dimensions(&small), Some((800, 450)));
+    assert_eq!(scale, 0.5);
+    assert_eq!(
+      shrink_encoded(b"no".to_vec(), 800, 72),
+      (b"no".to_vec(), 1.0)
+    );
+    let narrow = super::super::encode_jpeg(&image::RgbImage::new(600, 300), 72).unwrap();
+    assert_eq!(shrink_encoded(narrow.clone(), 800, 72), (narrow, 1.0));
     // Sizes never zero, nor larger than the source.
     assert_eq!(shrunk_size(3840, 2160, 1440), (1440, 810));
     assert_eq!(shrunk_size(3840, 1, 1440), (1440, 1));

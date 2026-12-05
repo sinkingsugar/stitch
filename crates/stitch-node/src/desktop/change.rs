@@ -41,6 +41,38 @@ impl Fingerprint {
     Self { hash, thumb }
   }
 
+  /// The fingerprint of pixels (a capture that was never encoded): it
+  /// compares with an encoded capture's by thumbnail.
+  pub(crate) fn of_image(img: &image::RgbImage) -> Self {
+    let hash = *blake3::hash(img.as_raw()).as_bytes();
+    let w = THUMB_W.min(img.width()).max(1);
+    let h = ((img.height() as u64 * w as u64) / img.width().max(1) as u64).max(1) as u32;
+    let g = image::imageops::resize(img, w, h, image::imageops::FilterType::Triangle);
+    Self {
+      hash,
+      thumb: Some((w, h, g.into_raw())),
+    }
+  }
+
+  /// Where `img` differs from this fingerprint, on its thumbnail's grid
+  /// (none without a thumbnail: nothing is known of where).
+  pub(crate) fn changed_mask(&self, img: &image::RgbImage) -> Option<super::expose::ChangeMask> {
+    let (w, h, thumb) = self.thumb.as_ref()?;
+    let g = image::imageops::resize(img, *w, *h, image::imageops::FilterType::Triangle);
+    let bits = thumb
+      .as_chunks::<3>()
+      .0
+      .iter()
+      .zip(g.as_raw().as_chunks::<3>().0)
+      .map(|(p, q)| {
+        p.iter()
+          .zip(q)
+          .any(|(x, y)| x.abs_diff(*y) > PIXEL_TOLERANCE)
+      })
+      .collect();
+    Some(super::expose::ChangeMask { w: *w, h: *h, bits })
+  }
+
   /// Whether `other` shows something else than `self`: more than one pixel
   /// in 2,000 of the thumbnail (at least 2) moved past the tolerance; a
   /// thumbnail of another size (the target resized) is a change.

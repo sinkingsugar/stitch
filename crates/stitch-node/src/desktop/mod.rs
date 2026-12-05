@@ -23,6 +23,7 @@
 //!   released if the viewer disconnects unexpectedly.
 
 pub(crate) mod change;
+pub(crate) mod expose;
 #[cfg(not(mobile))]
 pub mod external;
 #[cfg(target_os = "linux")]
@@ -190,7 +191,41 @@ pub struct CapturedFrame {
   pub data: Vec<u8>,
 }
 
+/// One captured frame as pixels (for what composites frames in-process,
+/// such as an exposure): the target's logical size, and the image.
+#[derive(Clone, Debug)]
+pub struct PixelFrame {
+  pub width: u32,
+  pub height: u32,
+  pub img: image::RgbImage,
+}
+
 pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// An encoded capture decoded to pixels (off the async workers).
+async fn decode_frame(frame: CapturedFrame) -> Result<PixelFrame, String> {
+  tokio::task::spawn_blocking(move || {
+    let img = image::load_from_memory(&frame.data)
+      .map_err(|e| format!("desktop capture could not be decoded: {e}"))?
+      .to_rgb8();
+    Ok(PixelFrame {
+      width: frame.width,
+      height: frame.height,
+      img,
+    })
+  })
+  .await
+  .map_err(|e| format!("desktop capture decode failed: {e}"))?
+}
+
+/// `img` as a JPEG of `quality`.
+pub(crate) fn encode_jpeg(img: &image::RgbImage, quality: u8) -> Result<Vec<u8>, String> {
+  let mut out = Vec::with_capacity(img.as_raw().len() / 8);
+  image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 95))
+    .encode_image(img)
+    .map_err(|e| format!("jpeg encode: {e}"))?;
+  Ok(out)
+}
 
 /// Pluggable surface capture and input backend.
 pub trait SurfaceBackend: Send + Sync {
@@ -206,6 +241,17 @@ pub trait SurfaceBackend: Send + Sync {
     target_id: &str,
     input: &ScreenInput,
   ) -> BackendFuture<'_, Result<(), String>>;
+  /// A capture as pixels, at most `max_width` wide. By default the encoded
+  /// capture, decoded; a backend that has the pixels first (Linux's raw
+  /// grim capture) skips the encoding.
+  fn capture_pixels(
+    &self,
+    target_id: &str,
+    max_width: u32,
+  ) -> BackendFuture<'_, Result<PixelFrame, String>> {
+    let frame = self.capture(target_id, max_width, 90);
+    Box::pin(async move { decode_frame(frame.await?).await })
+  }
 }
 
 /// Stub backend used on mobile targets or when desktop serving is disabled.
@@ -267,6 +313,22 @@ impl SurfaceBackend for CompositeBackend {
         }
       }
       self.native.capture(&target_id, max_width, quality).await
+    })
+  }
+
+  fn capture_pixels(
+    &self,
+    target_id: &str,
+    max_width: u32,
+  ) -> BackendFuture<'_, Result<PixelFrame, String>> {
+    let target_id = target_id.to_owned();
+    Box::pin(async move {
+      for p in &self.providers {
+        if let Some(local_id) = target_id.strip_prefix(&p.prefix()) {
+          return decode_frame(p.capture(local_id, max_width, 90).await?).await;
+        }
+      }
+      self.native.capture_pixels(&target_id, max_width).await
     })
   }
 
@@ -470,6 +532,218 @@ pub enum ChangeOutcome {
   Unchanged,
 }
 
+/// What an exposure keeps of its frames, at most (bytes of pixels).
+pub(crate) const EXPOSE_BUDGET: usize = 384 << 20;
+
+/// How long an exposure keeps trying past its end when its captures fail
+/// (for a final frame).
+const EXPOSE_GRACE: Duration = Duration::from_millis(1000);
+
+/// An exposure's result (see [`DesktopEngine::expose`]).
+pub(crate) struct Exposure {
+  pub target: ScreenTarget,
+  /// The composite: its `width` and `height` the logical size of the
+  /// screen (the main frame at its top), its encoded size the whole image's.
+  pub frame: CapturedFrame,
+  /// The main frame's size in the image (the screen; the strip is below).
+  pub main_size: (u32, u32),
+  pub analysis: expose::Analysis,
+  /// Frames captured, those of the burst analysed (after thinning), and
+  /// how long the exposure took.
+  pub captured: usize,
+  pub analyzed: usize,
+  pub span: Duration,
+  /// The target's frames changed size: the burst restarted from then.
+  pub restarted: bool,
+  /// Captures still failed at the end: the error, and how old the final
+  /// frame is (ms).
+  pub failing: Option<(String, u64)>,
+}
+
+/// A frame's image size and the target's logical size when it was taken:
+/// either changing (a resized window can give the same image size) makes
+/// it another geometry.
+type Geometry = ((u32, u32), (u32, u32));
+
+/// An exposure's frames as they come, within [`EXPOSE_BUDGET`]: every
+/// `stride`-th capture kept (the stride doubling when they no longer fit),
+/// and the latest capture, kept apart when the stride skips it, so the
+/// burst ends on the final screen.
+struct Burst {
+  /// Frames from before the shutter (always kept, counted in the budget).
+  lead: Vec<expose::Frame>,
+  kept: Vec<(usize, expose::Frame)>,
+  latest: Option<(usize, expose::Frame)>,
+  /// The geometry of the frames held.
+  geometry: Option<Geometry>,
+  next: usize,
+  stride: usize,
+  budget: usize,
+}
+
+impl Burst {
+  fn new(budget: usize) -> Self {
+    Self {
+      lead: Vec::new(),
+      kept: Vec::new(),
+      latest: None,
+      geometry: None,
+      next: 0,
+      stride: 1,
+      budget,
+    }
+  }
+
+  /// Frames from before the shutter, of `geometry`, oldest first.
+  fn lead(&mut self, frames: Vec<expose::Frame>, geometry: Geometry) {
+    if !frames.is_empty() {
+      self.lead = frames;
+      self.geometry = Some(geometry);
+    }
+  }
+
+  /// Adds a capture taken at the target's `logical` size; true when it
+  /// restarted the burst (another geometry: the frames before it, the
+  /// lead's included, go).
+  fn push(&mut self, frame: expose::Frame, logical: (u32, u32)) -> bool {
+    let geometry = (frame.img.dimensions(), logical);
+    let restarted = self.geometry.is_some_and(|g| g != geometry);
+    if restarted {
+      *self = Burst::new(self.budget);
+    }
+    self.geometry = Some(geometry);
+    let bytes = frame.img.as_raw().len();
+    // The previous latest stays when the stride keeps it.
+    if let Some((j, f)) = self.latest.take()
+      && j.is_multiple_of(self.stride)
+    {
+      self.kept.push((j, f));
+    }
+    self.latest = Some((self.next, frame));
+    self.next += 1;
+    while (self.lead.len() + self.kept.len() + 1) * bytes > self.budget && self.kept.len() > 1 {
+      self.stride *= 2;
+      let stride = self.stride;
+      self.kept.retain(|(i, _)| i.is_multiple_of(stride));
+    }
+    restarted
+  }
+
+  /// The frames, in order: the lead's, those kept, the latest; and how many
+  /// are the lead's.
+  fn finish(self) -> (Vec<expose::Frame>, usize) {
+    let n = self.lead.len();
+    let mut out = self.lead;
+    out.extend(self.kept.into_iter().map(|(_, f)| f));
+    out.extend(self.latest.map(|(_, f)| f));
+    (out, n)
+  }
+}
+
+/// Lead frames (encoded captures) decoded at the burst's geometry: its
+/// image `size` and `logical` size, at 0, 1, … ms. Checked from their
+/// headers before anything is decoded: all go when one was taken at
+/// another logical size, is of another shape (not the target as it is
+/// now), cannot be read, or when decoding them with the burst's first
+/// frames would pass `budget`; one of the same shape (the same picture
+/// encoded at another scale) is scaled to the burst's size.
+fn conform_lead(
+  lead: Vec<CapturedFrame>,
+  (w, h): (u32, u32),
+  logical: (u32, u32),
+  budget: usize,
+) -> Vec<expose::Frame> {
+  use image::ImageDecoder as _;
+  // Per lead: its size, and the most it holds while decoded (the decoder's
+  // own buffer, as many bytes a pixel as its colour type has, and an RGB8
+  // copy beside it when it is not RGB8 already).
+  let mut peaks = Vec::with_capacity(lead.len());
+  for f in &lead {
+    if (f.width, f.height) != logical {
+      return Vec::new();
+    }
+    let Some(decoder) = image::ImageReader::new(std::io::Cursor::new(&f.data))
+      .with_guessed_format()
+      .ok()
+      .and_then(|r| r.into_decoder().ok())
+    else {
+      return Vec::new();
+    };
+    let (lw, lh) = decoder.dimensions();
+    if lw == 0
+      || lh == 0
+      || (lw as u64 * h as u64).abs_diff(lh as u64 * w as u64) > (w.max(lw) as u64) * 2
+    {
+      return Vec::new();
+    }
+    let rgb8 = if decoder.color_type() == image::ColorType::Rgb8 {
+      0
+    } else {
+      lw as u64 * lh as u64 * 3
+    };
+    let Some(peak) = decoder.total_bytes().checked_add(rgb8) else {
+      return Vec::new();
+    };
+    peaks.push((peak, decoder.total_bytes()));
+  }
+  // Decoded one at a time, beside the burst's frames: the leads' own at
+  // the burst's size (scaled ones included), and two more.
+  let frame_bytes = w as u64 * h as u64 * 3;
+  let worst = peaks.iter().map(|p| p.0).max().unwrap_or(0);
+  let held = frame_bytes.checked_mul(lead.len() as u64 + 2);
+  if held
+    .and_then(|h| h.checked_add(worst))
+    .is_none_or(|n| n > budget as u64)
+  {
+    return Vec::new();
+  }
+  let mut out = Vec::with_capacity(lead.len());
+  for (i, (f, (_, native))) in lead.into_iter().zip(peaks).enumerate() {
+    let Ok(mut reader) =
+      image::ImageReader::new(std::io::Cursor::new(&f.data)).with_guessed_format()
+    else {
+      return Vec::new();
+    };
+    // The decoder held to what was checked.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(native.max(1));
+    reader.limits(limits);
+    let Ok(img) = reader.decode() else {
+      return Vec::new();
+    };
+    let img = img.into_rgb8();
+    out.push(expose::Frame {
+      t_ms: i as u64,
+      img: if img.dimensions() == (w, h) {
+        img
+      } else {
+        image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
+      },
+    });
+  }
+  out
+}
+
+/// Frames an exposure starts from (see [`DesktopEngine::expose`]): a wait's
+/// last frame before a change and the frame that showed it, oldest first.
+#[derive(Default)]
+pub(crate) struct Lead {
+  pub frames: Vec<CapturedFrame>,
+  /// With only the frame that showed the change: the fingerprint it was
+  /// compared with, which tells where it changed.
+  pub trigger_baseline: Option<change::Fingerprint>,
+}
+
+/// A wait for a change's end (see [`DesktopEngine::wait_for_change`]).
+pub(crate) struct Waited {
+  pub target: ScreenTarget,
+  /// The latest frame (the one that changed, when it did).
+  pub frame: CapturedFrame,
+  pub outcome: ChangeOutcome,
+  /// The latest frame before the change, when one was captured.
+  pub unchanged: Option<CapturedFrame>,
+}
+
 /// The poll interval of a capture waiting for a change.
 const CHANGE_POLL: Duration = Duration::from_millis(250);
 /// The longest an agent's capture waits for a change.
@@ -623,7 +897,13 @@ impl DesktopEngine {
     max_width: Option<u32>,
   ) -> Result<(ScreenTarget, CapturedFrame, change::Fingerprint), String> {
     let (t, frame) = self.capture_for_agent(target_id, max_width).await?;
-    let fp = change::Fingerprint::of(&frame.data);
+    // (Decoding and thumbnailing: off the async workers.)
+    let (frame, fp) = tokio::task::spawn_blocking(move || {
+      let fp = change::Fingerprint::of(&frame.data);
+      (frame, fp)
+    })
+    .await
+    .map_err(|e| format!("desktop capture task failed: {e}"))?;
     self
       .seen
       .lock()
@@ -644,8 +924,9 @@ impl DesktopEngine {
 
   /// Captures `target` until its pixels differ from `baseline` (then, with
   /// `settle`, until they held still that long), or `timeout` passed: the
-  /// frame, and how it ended. Each capture is an agent's (a handoff stops
-  /// it with its error); the latest is kept under `key`.
+  /// frame, how it ended, and the latest frame that had not changed yet
+  /// (none when the first one had). Each capture is an agent's (a handoff
+  /// stops it with its error); the latest is kept under `key`.
   pub(crate) async fn wait_for_change(
     self: &Arc<Self>,
     key: &str,
@@ -654,20 +935,31 @@ impl DesktopEngine {
     baseline: &change::Fingerprint,
     timeout: Duration,
     settle: Duration,
-  ) -> Result<(ScreenTarget, CapturedFrame, ChangeOutcome), String> {
-    let start = Instant::now();
+  ) -> Result<Waited, String> {
+    let start = tokio::time::Instant::now();
     let deadline = start + timeout.min(MAX_WAIT_CHANGE);
     let mut changed: Option<Duration> = None;
     let mut prev = baseline.clone();
-    let mut still_since = Instant::now();
+    let mut still_since = tokio::time::Instant::now();
+    let mut unchanged: Option<CapturedFrame> = None;
     loop {
-      let (t, frame, fp) = self.capture_keyed(key, target_id, max_width).await?;
-      let now = Instant::now();
+      let (target, frame, fp) = self.capture_keyed(key, target_id, max_width).await?;
+      let now = tokio::time::Instant::now();
+      let done = |frame, outcome, unchanged| Waited {
+        target,
+        frame,
+        outcome,
+        unchanged,
+      };
       match changed {
         None if baseline.differs(&fp) => {
           changed = Some(now - start);
           if settle.is_zero() {
-            return Ok((t, frame, ChangeOutcome::Changed { after: now - start }));
+            return Ok(done(
+              frame,
+              ChangeOutcome::Changed { after: now - start },
+              unchanged,
+            ));
           }
           still_since = now;
         }
@@ -676,7 +968,7 @@ impl DesktopEngine {
           if prev.differs(&fp) {
             still_since = now;
           } else if now - still_since >= settle {
-            return Ok((t, frame, ChangeOutcome::Changed { after }));
+            return Ok(done(frame, ChangeOutcome::Changed { after }, unchanged));
           }
         }
       }
@@ -686,10 +978,176 @@ impl DesktopEngine {
           Some(after) => ChangeOutcome::StillMoving { after },
           None => ChangeOutcome::Unchanged,
         };
-        return Ok((t, frame, outcome));
+        return Ok(done(frame, outcome, unchanged));
+      }
+      if changed.is_none() {
+        unchanged = Some(frame);
       }
       tokio::time::sleep(CHANGE_POLL.min(deadline - now)).await;
     }
+  }
+
+  /// An exposure of `target` (`expose_ms`): captures as pixels for
+  /// `duration`, back to back, composited into the final frame with a strip
+  /// of what showed for a while and went ([`expose::strip`]), JPEG-encoded.
+  ///
+  /// - `lead`: frames before the shutter, oldest first (a wait's last
+  ///   unchanged frame and the frame that showed the change), kept within
+  ///   the budget: what they show and the burst no longer does counts from
+  ///   them. With only the frame that showed the change, what it shows
+  ///   counts as appeared where it differs from the baseline's fingerprint.
+  ///   A restart (the target changed size) drops them too.
+  /// - Each capture is an agent op: a handoff or the user's input stops the
+  ///   exposure with its error. A failed capture is retried until the
+  ///   deadline (and a grace after it, for the final frame); still failing,
+  ///   the exposure ends on the latest frame it has and says so.
+  /// - At most [`EXPOSE_BUDGET`] bytes of frames are kept: past it the
+  ///   sampling stride doubles (the frames kept stay evenly spaced, the
+  ///   first and the latest kept). A target whose frames change size
+  ///   restarts the burst; one frame too large for the budget is refused.
+  /// - The final frame's fingerprint is kept under `key`, as a capture's.
+  pub(crate) async fn expose(
+    self: &Arc<Self>,
+    key: &str,
+    target_id: Option<&str>,
+    max_width: Option<u32>,
+    duration: Duration,
+    lead: Lead,
+  ) -> Result<Exposure, String> {
+    let target = self.resolve_target(target_id).await?;
+    let mw = max_width.unwrap_or_else(|| self.default_max_width());
+    // Decoded with the first frame of the burst, once its geometry is known.
+    let mut lead_frames = lead.frames;
+    let n_lead = lead_frames.len() as u64;
+    // (Tokio's clock: tests drive it.)
+    let start = tokio::time::Instant::now();
+    let deadline = start + duration;
+    let mut burst = Burst::new(EXPOSE_BUDGET);
+    let mut captured = 0usize;
+    let mut restarted = false;
+    let mut logical = (target.width, target.height);
+    let mut failing: Option<String>;
+    loop {
+      let shot_at = start.elapsed();
+      // Refused (a handoff, the user's input): the exposure stops.
+      let guard = self.enter_agent_op(&target.id)?;
+      let backend = self.backend.clone();
+      let tid = target.id.clone();
+      let got = tokio::spawn(async move {
+        let _guard = guard;
+        backend.capture_pixels(&tid, mw).await
+      })
+      .await
+      .map_err(|e| format!("desktop capture task failed: {e}"))?;
+      let done_at = start.elapsed();
+      match got.and_then(|f| {
+        if f.img.width() == 0 || f.img.height() == 0 {
+          Err("the capture was empty".into())
+        } else {
+          Ok(f)
+        }
+      }) {
+        Ok(f) => {
+          failing = None;
+          captured += 1;
+          logical = (f.width, f.height);
+          let bytes = f.img.as_raw().len();
+          if bytes.saturating_mul(2 + lead_frames.len()) > EXPOSE_BUDGET {
+            return Err(format!(
+              "a {}x{} capture is too large to expose (at most {} MiB of frames): ask a smaller max_width",
+              f.img.width(),
+              f.img.height(),
+              EXPOSE_BUDGET >> 20
+            ));
+          }
+          // The lead frames join the burst with its first frame, at its
+          // size: the same picture encoded at another scale is scaled to
+          // it; another shape is not the same target's and goes.
+          if !lead_frames.is_empty() {
+            let geometry = (f.img.dimensions(), logical);
+            let lead = std::mem::take(&mut lead_frames);
+            let lead = tokio::task::spawn_blocking(move || {
+              conform_lead(lead, geometry.0, geometry.1, EXPOSE_BUDGET)
+            })
+            .await
+            .map_err(|e| format!("exposure task failed: {e}"))?;
+            burst.lead(lead, geometry);
+          }
+          restarted |= burst.push(
+            expose::Frame {
+              t_ms: ((shot_at + done_at) / 2).as_millis() as u64 + n_lead,
+              img: f.img,
+            },
+            logical,
+          );
+          if tokio::time::Instant::now() >= deadline {
+            break;
+          }
+        }
+        Err(e) => {
+          failing = Some(e);
+          if tokio::time::Instant::now() >= deadline + EXPOSE_GRACE {
+            break;
+          }
+          tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+      }
+    }
+    let span = start.elapsed();
+    let (frames, kept_lead) = burst.finish();
+    if frames.len() == kept_lead {
+      return Err(failing.unwrap_or_else(|| "the exposure captured nothing".into()));
+    }
+    let analyzed = frames.len() - kept_lead;
+    let stale_ms = span
+      .as_millis()
+      .saturating_sub(frames.last().map(|f| f.t_ms - n_lead).unwrap_or(0) as u128)
+      as u64;
+    // With only the frame that showed a change (no frame from before it),
+    // what changed is told by the baseline's fingerprint.
+    let trigger_baseline = (kept_lead == 1).then_some(lead.trigger_baseline).flatten();
+    let quality = self.default_quality();
+    // The analysis, the composite, its encoding and the final frame's
+    // fingerprint: off the async workers, the pixels moved, not copied.
+    let (analysis, data, image_size, main_size, fp) = tokio::task::spawn_blocking(move || {
+      let params = expose::Params {
+        first_changed: trigger_baseline.and_then(|fp| fp.changed_mask(&frames[0].img)),
+        lead_frames: kept_lead,
+        ..expose::Params::default()
+      };
+      let analysis = expose::analyze(&frames, &params);
+      let image = expose::strip(&frames, &analysis);
+      let last = &frames.last().expect("at least one frame").img;
+      let fp = change::Fingerprint::of_image(last);
+      let data = encode_jpeg(&image, quality);
+      (analysis, data, image.dimensions(), last.dimensions(), fp)
+    })
+    .await
+    .map_err(|e| format!("exposure task failed: {e}"))?;
+    let data = data?;
+    self
+      .seen
+      .lock()
+      .expect("desktop seen lock")
+      .insert(key.to_owned(), fp);
+    Ok(Exposure {
+      target,
+      frame: CapturedFrame {
+        width: logical.0,
+        height: logical.1,
+        encoded_width: image_size.0,
+        encoded_height: image_size.1,
+        codec: ScreenCodec::Jpeg,
+        data,
+      },
+      main_size,
+      analysis,
+      captured,
+      analyzed,
+      span,
+      restarted,
+      failing: failing.map(|e| (e, stale_ms)),
+    })
   }
 
   pub async fn act_for_agent(
@@ -1590,6 +2048,156 @@ mod tests {
         .capture_for_agent(Some("display:0"), None)
         .await
         .is_ok()
+    );
+  }
+
+  /// An exposure's frames past its budget: the stride doubles, the frames
+  /// kept stay evenly spaced from the first, and the latest is kept; a
+  /// frame of another size restarts the burst.
+  #[test]
+  fn a_burst_thins_evenly_within_its_budget_and_restarts_on_a_new_size() {
+    const L: (u32, u32) = (1920, 1080);
+    let frame = |t: u64, w: u32| expose::Frame {
+      t_ms: t,
+      img: image::RgbImage::new(w, 10),
+    };
+    // 300 bytes a frame, 3000 bytes: at most 10 held.
+    let mut b = Burst::new(3000);
+    for t in 0..50 {
+      assert!(!b.push(frame(t, 10), L));
+    }
+    let ts: Vec<u64> = b.finish().0.iter().map(|f| f.t_ms).collect();
+    assert!(ts.len() <= 10, "{ts:?}");
+    assert_eq!(ts.first(), Some(&0));
+    assert_eq!(ts.last(), Some(&49));
+    let gaps: HashSet<u64> = ts[..ts.len() - 1].windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(gaps.len(), 1, "evenly spaced: {ts:?}");
+    // Another size: the burst starts again from it.
+    let mut b = Burst::new(3000);
+    for t in 0..5 {
+      b.push(frame(t, 10), L);
+    }
+    assert!(b.push(frame(5, 20), L));
+    b.push(frame(6, 20), L);
+    let ts: Vec<u64> = b.finish().0.iter().map(|f| f.t_ms).collect();
+    assert_eq!(ts, [5, 6]);
+    // Another logical size with the same image size (a window resized
+    // from 1920x1080 to 1280x720, both shrunk to one width): another
+    // geometry too.
+    let mut b = Burst::new(3000);
+    b.lead(vec![frame(0, 10)], ((10, 10), L));
+    b.push(frame(1, 10), L);
+    assert!(b.push(frame(2, 10), (1280, 720)));
+    b.push(frame(3, 10), (1280, 720));
+    let (frames, lead) = b.finish();
+    assert_eq!(lead, 0);
+    assert_eq!(frames.iter().map(|f| f.t_ms).collect::<Vec<_>>(), [2, 3]);
+  }
+
+  /// A triggered exposure's lead frames count in the budget and stay while
+  /// the burst thins; a size change drops them with the rest.
+  #[test]
+  fn a_bursts_lead_frames_share_its_budget_and_go_with_a_restart() {
+    const L: (u32, u32) = (1920, 1080);
+    let frame = |t: u64, w: u32| expose::Frame {
+      t_ms: t,
+      img: image::RgbImage::new(w, 10),
+    };
+    let mut b = Burst::new(3000);
+    b.lead(vec![frame(0, 10), frame(1, 10)], ((10, 10), L));
+    for t in 2..60 {
+      assert!(!b.push(frame(t, 10), L));
+    }
+    let (frames, lead) = b.finish();
+    assert_eq!(lead, 2);
+    let ts: Vec<u64> = frames.iter().map(|f| f.t_ms).collect();
+    assert!(
+      ts.len() <= 10,
+      "within the budget, the lead's included: {ts:?}"
+    );
+    assert_eq!(&ts[..3], [0, 1, 2]);
+    assert_eq!(ts.last(), Some(&59));
+    // Thinned, then resized: the lead goes with the rest, nothing is
+    // stretched, the burst goes on from the new size.
+    let mut b = Burst::new(3000);
+    b.lead(vec![frame(0, 10), frame(1, 10)], ((10, 10), L));
+    for t in 2..60 {
+      b.push(frame(t, 10), L);
+    }
+    assert!(b.push(frame(60, 12), L));
+    for t in 61..64 {
+      assert!(!b.push(frame(t, 12), L));
+    }
+    let (frames, lead) = b.finish();
+    assert_eq!(lead, 0);
+    assert_eq!(
+      frames.iter().map(|f| f.t_ms).collect::<Vec<_>>(),
+      [60, 61, 62, 63]
+    );
+    assert!(frames.iter().all(|f| f.img.dimensions() == (12, 10)));
+    // A capture of another size than the lead's: the lead goes.
+    let mut b = Burst::new(3000);
+    b.lead(vec![frame(0, 10), frame(1, 10)], ((10, 10), L));
+    assert!(b.push(frame(2, 20), L));
+    b.push(frame(3, 20), L);
+    let (frames, lead) = b.finish();
+    assert_eq!(lead, 0);
+    assert_eq!(frames.iter().map(|f| f.t_ms).collect::<Vec<_>>(), [2, 3]);
+  }
+
+  /// Lead frames are checked from their headers before they are decoded:
+  /// another logical size, another shape, unreadable, or too large for the
+  /// budget, all go; the same shape at another scale is scaled.
+  #[test]
+  fn lead_frames_are_checked_before_they_are_decoded() {
+    const L: (u32, u32) = (1920, 1080);
+    let jpeg = |w: u32, h: u32, logical: (u32, u32)| CapturedFrame {
+      width: logical.0,
+      height: logical.1,
+      encoded_width: w,
+      encoded_height: h,
+      codec: ScreenCodec::Jpeg,
+      data: encode_jpeg(&image::RgbImage::new(w, h), 72).unwrap(),
+    };
+    let big = 1 << 30;
+    let scaled = conform_lead(vec![jpeg(96, 54, L), jpeg(96, 54, L)], (48, 27), L, big);
+    assert_eq!(scaled.len(), 2);
+    assert_eq!(scaled[1].img.dimensions(), (48, 27));
+    assert_eq!(scaled[1].t_ms, 1);
+    // Another logical size, though the image size is the burst's.
+    assert!(conform_lead(vec![jpeg(48, 27, (1280, 720))], (48, 27), L, big).is_empty());
+    // Another shape.
+    assert!(conform_lead(vec![jpeg(96, 96, L)], (48, 27), L, big).is_empty());
+    // Not an image.
+    let mut junk = jpeg(48, 27, L);
+    junk.data = b"not an image".to_vec();
+    assert!(conform_lead(vec![junk], (48, 27), L, big).is_empty());
+    // An RGBA16 PNG (an external provider's) decodes at 8 bytes a pixel,
+    // and to RGB8 beside that: counted so, not as 3 bytes a pixel.
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba16(image::ImageBuffer::new(16, 9))
+      .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+      .unwrap();
+    let rgba16 = CapturedFrame {
+      width: L.0,
+      height: L.1,
+      encoded_width: 16,
+      encoded_height: 9,
+      codec: ScreenCodec::Png,
+      data: png,
+    };
+    let need = 16 * 9 * 8 + 16 * 9 * 3 + 16 * 9 * 3 * 3;
+    assert!(conform_lead(vec![rgba16.clone()], (16, 9), L, need - 1).is_empty());
+    let ok = conform_lead(vec![rgba16], (16, 9), L, need);
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].img.dimensions(), (16, 9));
+    // Decoded at 96x54 beside two burst frames and the lead's: past a
+    // budget smaller than that, none is decoded.
+    let need = 96 * 54 * 3 + 48 * 27 * 3 * 3;
+    assert!(conform_lead(vec![jpeg(96, 54, L)], (48, 27), L, need - 1).is_empty());
+    assert_eq!(
+      conform_lead(vec![jpeg(96, 54, L)], (48, 27), L, need).len(),
+      1
     );
   }
 

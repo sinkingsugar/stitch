@@ -54,21 +54,23 @@ on.
   interactive|view-only): title ``. Use the IDs it gives (`display:…`,
   `window:…`, `ext:<provider>:<id>`); never guess one.
 - **`desktop_capture`** `{target?: String, max_width?: Integer,
-  wait_change_ms?: Integer, settle_ms?: Integer}`: a screenshot of the
+  wait_change_ms?: Integer, settle_ms?: Integer, expose_ms?: Integer}`: a screenshot of the
   target (the first display when omitted), `max_width` between 320 and
   3840 (default 1440). Its text gives the target's **logical** size
   (`logical WxH px`) and the image's size, which may be smaller (with the
   factor from image to logical pixels). With `wait_change_ms` (at most
   60000) it first waits for the target's pixels to change from your
   previous capture of it (from the screen as the call starts when there is
-  none), and says whether they did.
+  none), and says whether they did. With `expose_ms` it records a burst
+  instead of one frame (see *Exposures* below).
 - **`desktop_act`** `{action: String, target?: String, x?: Number, y?:
   Number, dx?: Number, dy?: Number, key?: String, modifiers?: [String],
   text?: String, wait_change_ms?: Integer, settle_ms?: Integer,
-  max_width?: Integer}`, one input at a time. With `wait_change_ms` it
-  captures the target before the input, sends it, waits up to that long
-  for the pixels to change, and returns that capture as `desktop_capture`
-  does. `action` is one of:
+  expose_ms?: Integer, max_width?: Integer}`, one input at a time. With
+  `wait_change_ms` it captures the target before the input, sends it,
+  waits up to that long for the pixels to change, and returns that capture
+  as `desktop_capture` does. With `expose_ms` the shutter opens right after
+  the input (see *Exposures*). `action` is one of:
   - `move`, `click`, `double_click`, `right_click`, `down`, `up` (left
     button): with `x` and `y`;
   - `scroll`: with `x`, `y`, and `dx` / `dy` (positive `dy` scrolls down);
@@ -121,6 +123,54 @@ rather than the display.
 ```
 
 Otherwise, `Pause(2.0)` waits in `otter_run` (seconds, a Float).
+
+### Exposures: what flashes by (`expose_ms`)
+
+A toast, a tooltip, an error line ("Ability is not ready yet"), a damage
+number shows for half a second and is gone before your next capture. Give
+`desktop_capture` or `desktop_act` `expose_ms` (250 to 10000; 1000 to 3000
+is typical): the shutter stays open that long, capturing as fast as the
+desktop allows (about 10 to 15 frames a second at 1440 px), and you get one
+image:
+
+- at the top, the screen **at the end** of the exposure, unchanged but for
+  thin numbered boxes where something showed for a while and went;
+- below it, a strip of crops of those things at the moment each showed
+  best, labelled `[1] +0.4s` (seconds after the shutter opened), at most 6,
+  the most salient (text and UI first); `+N more` when others had no room.
+
+Its text lists them (`[1] +0.4s for 0.5 s at (x, y) WxH`, logical
+coordinates) and says where the screen ends in the image. **Coordinates
+are the screen's at the top**, with the factor the text gives: the strip is
+not on the screen; never act on a point in it. When nothing showed and
+went, the image is the screen alone. What was already there when the
+shutter opened and only went away is not listed (it may be the screen's old
+state); what went and came back is, at its return.
+
+- `desktop_act` with `expose_ms`: a capture before the input, the input,
+  then at once the shutter: for what the action makes flash by (a click's
+  error toast, a hit's numbers); what it brings counts as appeared however
+  soon it shows.
+- With `wait_change_ms`, the shutter opens on the frame that showed the
+  change, and what the change brought counts as appeared (a toast that
+  triggered it is listed; what was there before it and went is not). No
+  change within the wait: you get that screen, said unchanged, and no
+  exposure.
+- Without `target`, the call resolves the default target once and keeps
+  to it throughout.
+- `settle_ms` does not combine with `expose_ms` (one waits for stillness,
+  the other records motion): the call is refused.
+- A handoff, or the user's input on that desktop, stops the exposure with
+  an error, as it stops a capture. Captures that fail during it are
+  retried; when they never recover, the text says how old the screen
+  shown is.
+- A target narrower than 240 px gets no strip: its events are listed in
+  the text only.
+
+```otter
+{target: "window:0x55c32ab59e50" action: "key" key: "1"
+ expose_ms: 2000} | Tool.Call("desktop_act")
+```
 
 ### Hand these to the user (`desktop_handoff`)
 
