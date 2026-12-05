@@ -52,7 +52,9 @@ pub fn decode_b64(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Runs `cmd` with stdin closed and stdout/stderr piped, waiting up to `timeout`
-/// for exit. On timeout or wait failure, kills and reaps the child process before
+/// for its output and its exit (stdout at most [`MAX_COMMAND_STDOUT`], more
+/// is an error; stderr's first [`MAX_COMMAND_STDERR`] kept). On timeout, a
+/// read error or wait failure, kills and reaps the child process before
 /// returning so no subprocess can keep executing after its caller releases an
 /// `AgentOpGuard`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -62,7 +64,6 @@ pub(crate) async fn run_command_output(
   label: &str,
 ) -> Result<std::process::Output, String> {
   use std::process::Stdio;
-  use tokio::io::AsyncReadExt;
 
   let mut child = cmd
     .stdin(Stdio::null())
@@ -72,46 +73,76 @@ pub(crate) async fn run_command_output(
     .spawn()
     .map_err(|e| format!("{label}: {e}"))?;
 
-  let mut stdout = child.stdout.take();
-  let mut stderr = child.stderr.take();
-  let stdout_task = tokio::spawn(async move {
-    let mut buf = Vec::new();
-    if let Some(mut out) = stdout.take() {
-      let _ = out.read_to_end(&mut buf).await;
-    }
-    buf
-  });
-  let stderr_task = tokio::spawn(async move {
-    let mut buf = Vec::new();
-    if let Some(mut err) = stderr.take() {
-      let _ = err.read_to_end(&mut buf).await;
-    }
-    buf
-  });
-
-  match tokio::time::timeout(timeout, child.wait()).await {
-    Ok(Ok(status)) => {
-      let stdout = stdout_task.await.unwrap_or_default();
-      let stderr = stderr_task.await.unwrap_or_default();
-      Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-      })
-    }
+  let stdout = child.stdout.take();
+  let stderr = child.stderr.take();
+  // The deadline covers the whole run: the output drained (a helper's
+  // child holding a pipe open cannot outlast it) and the exit.
+  let run = async {
+    let (stdout, stderr) = tokio::try_join!(
+      read_capped(stdout, MAX_COMMAND_STDOUT, false),
+      read_capped(stderr, MAX_COMMAND_STDERR, true),
+    )?;
+    let status = child.wait().await?;
+    Ok::<_, std::io::Error>(std::process::Output {
+      status,
+      stdout,
+      stderr,
+    })
+  };
+  let res = tokio::time::timeout(timeout, run).await;
+  match res {
+    Ok(Ok(out)) => Ok(out),
     Ok(Err(e)) => {
       let _ = child.start_kill();
       let _ = child.wait().await;
-      stdout_task.abort();
-      stderr_task.abort();
       Err(format!("{label}: {e}"))
     }
     Err(_) => {
       let _ = child.start_kill();
       let _ = child.wait().await;
-      stdout_task.abort();
-      stderr_task.abort();
       Err(format!("{label} timed out"))
+    }
+  }
+}
+
+/// The most a desktop helper may print on stdout (a raw 8K capture is
+/// ~100 MB) …
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_COMMAND_STDOUT: usize = 256 << 20;
+/// … and the most of its stderr kept (the rest is read and dropped).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_COMMAND_STDERR: usize = 64 << 10;
+
+/// A pipe read to its end, at most `cap` bytes: past it, an error, or with
+/// `drop_excess` the rest read and dropped (so the writer never blocks).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn read_capped(
+  pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+  cap: usize,
+  drop_excess: bool,
+) -> std::io::Result<Vec<u8>> {
+  use tokio::io::AsyncReadExt;
+  let mut buf = Vec::new();
+  let Some(mut pipe) = pipe else {
+    return Ok(buf);
+  };
+  let mut chunk = vec![0u8; 64 << 10];
+  loop {
+    let n = pipe.read(&mut chunk).await?;
+    if n == 0 {
+      return Ok(buf);
+    }
+    let room = cap - buf.len();
+    if n > room {
+      if !drop_excess {
+        return Err(std::io::Error::other(format!(
+          "printed more than {} MiB",
+          cap >> 20
+        )));
+      }
+      buf.extend_from_slice(&chunk[..room]);
+    } else {
+      buf.extend_from_slice(&chunk[..n]);
     }
   }
 }

@@ -308,6 +308,165 @@ fn grim_args(geom: &Geometry, max_width: u32, quality: u8) -> (Vec<String>, f64)
   (args, scale)
 }
 
+/// grim's arguments for an unscaled raw (PPM) capture of `geom`: grim's own
+/// `-s` scaling costs ~200 ms on a 4K frame, a raw capture ~35 ms, and the
+/// downscale and encode here a few ms more.
+fn grim_raw_args(geom: &Geometry) -> Vec<String> {
+  let mut args: Vec<String> = vec!["-t".into(), "ppm".into()];
+  if let Some(out_name) = &geom.output {
+    args.push("-o".into());
+    args.push(out_name.clone());
+  } else if geom.window_addr.is_some() {
+    args.push("-g".into());
+    args.push(format!("{},{} {}x{}", geom.x, geom.y, geom.w, geom.h));
+  }
+  args.push("-".into());
+  args
+}
+
+/// The largest raw capture read: a side (a 16K screen) …
+const MAX_PPM_SIDE: u32 = 16_384;
+/// … and its pixels (an 8K screen's bytes are ~100 MB).
+const MAX_PPM_BYTES: usize = 256 << 20;
+
+/// A binary PPM (`P6`, 8 bits a channel, as grim writes it) as an image,
+/// reusing `data`'s buffer for the pixels. The header is the magic, the
+/// width, the height and the maximum value (255), separated by whitespace,
+/// with `#` comments to the end of a line between them; after the maximum
+/// value exactly one whitespace byte (a `\r\n` is not one: its `\n` would be
+/// a pixel's), then the pixels, whose first bytes may be whitespace bytes
+/// themselves. A zero or oversized image, or a short body, is none.
+pub fn parse_ppm(mut data: Vec<u8>) -> Option<image::RgbImage> {
+  let mut pos = 0;
+  let mut field = || -> Option<std::ops::Range<usize>> {
+    loop {
+      while data.get(pos)?.is_ascii_whitespace() {
+        pos += 1;
+      }
+      if data[pos] == b'#' {
+        while *data.get(pos)? != b'\n' {
+          pos += 1;
+        }
+        continue;
+      }
+      let start = pos;
+      while !data.get(pos)?.is_ascii_whitespace() {
+        pos += 1;
+      }
+      return Some(start..pos);
+    }
+  };
+  let magic = field()?;
+  let (w, h, max) = (field()?, field()?, field()?);
+  // `pos` is at the separator after the maximum value.
+  let body = pos + 1;
+  let num = |r: std::ops::Range<usize>| std::str::from_utf8(&data[r]).ok()?.parse::<u32>().ok();
+  if &data[magic] != b"P6" || num(max)? != 255 {
+    return None;
+  }
+  let (w, h) = (num(w)?, num(h)?);
+  if w == 0 || h == 0 || w > MAX_PPM_SIDE || h > MAX_PPM_SIDE {
+    return None;
+  }
+  let len = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+  if len > MAX_PPM_BYTES || data.len() < body.checked_add(len)? {
+    return None;
+  }
+  data.truncate(body + len);
+  data.drain(..body);
+  image::RgbImage::from_raw(w, h, data)
+}
+
+/// `src` shrunk to `w` x `h` by averaging the source pixels each output
+/// pixel covers (a box filter: no aliasing on text, and a single pass over
+/// the source), in bands over the available cores. An empty source is
+/// returned as it is.
+pub fn downscale(src: &image::RgbImage, w: u32, h: u32) -> image::RgbImage {
+  let (sw, sh) = src.dimensions();
+  if sw == 0 || sh == 0 {
+    return src.clone();
+  }
+  let (w, h) = (w.clamp(1, sw), h.clamp(1, sh));
+  if (w, h) == (sw, sh) {
+    return src.clone();
+  }
+  // Each output pixel's span of source pixels: never empty, since w <= sw.
+  let span = |o: u32, n: u32, s: u32| -> (usize, usize) {
+    let a = (o as u64 * s as u64 / n as u64) as usize;
+    let b = (((o + 1) as u64 * s as u64 / n as u64) as usize).max(a + 1);
+    (a, b.min(s as usize))
+  };
+  let cols: Vec<(usize, usize)> = (0..w).map(|x| span(x, w, sw)).collect();
+  let raw = src.as_raw();
+  let stride = sw as usize * 3;
+  let row_len = w as usize * 3;
+  // (w <= sw and h <= sh: no larger than the source, which exists.)
+  let mut out = vec![0u8; row_len * h as usize];
+  let threads = std::thread::available_parallelism()
+    .map(|n| n.get())
+    .unwrap_or(1)
+    .clamp(1, 16);
+  let rows_per = (h as usize).div_ceil(threads);
+  std::thread::scope(|s| {
+    for (band, chunk) in out.chunks_mut(rows_per * row_len).enumerate() {
+      let cols = &cols;
+      s.spawn(move || {
+        let mut acc = vec![0u64; stride];
+        for (k, row) in chunk.chunks_mut(row_len).enumerate() {
+          let oy = (band * rows_per + k) as u32;
+          let (y0, y1) = span(oy, h, sh);
+          acc.iter_mut().for_each(|a| *a = 0);
+          for y in y0..y1 {
+            for (a, v) in acc.iter_mut().zip(&raw[y * stride..(y + 1) * stride]) {
+              *a += *v as u64;
+            }
+          }
+          let rows = (y1 - y0) as u64;
+          for (ox, &(x0, x1)) in cols.iter().enumerate() {
+            let n = (rows * (x1 - x0) as u64).max(1);
+            for c in 0..3 {
+              let sum: u64 = (x0..x1).map(|x| acc[x * 3 + c]).sum();
+              row[ox * 3 + c] = ((sum + n / 2) / n) as u8;
+            }
+          }
+        }
+      });
+    }
+  });
+  image::RgbImage::from_raw(w, h, out).expect("downscale size")
+}
+
+/// `img` as a JPEG of `quality`.
+pub fn encode_jpeg(img: &image::RgbImage, quality: u8) -> Result<Vec<u8>, String> {
+  let mut out = Vec::with_capacity(img.as_raw().len() / 8);
+  image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 95))
+    .encode_image(img)
+    .map_err(|e| format!("jpeg encode: {e}"))?;
+  Ok(out)
+}
+
+/// The size of a `sw` x `sh` image shrunk to at most `max_width` wide (0:
+/// not shrunk), its aspect kept; never zero.
+fn shrunk_size(sw: u32, sh: u32, max_width: u32) -> (u32, u32) {
+  if max_width == 0 || max_width >= sw || sw == 0 {
+    return (sw.max(1), sh.max(1));
+  }
+  let w = max_width.max(1);
+  let h = ((sh as u64 * w as u64 + sw as u64 / 2) / sw as u64).clamp(1, sh.max(1) as u64) as u32;
+  (w, h)
+}
+
+/// A raw capture shrunk to `max_width` and encoded: the JPEG, its size, and
+/// the raw capture's (the screen's pixels).
+fn shrink_raw(ppm: Vec<u8>, max_width: u32, quality: u8) -> Option<(Vec<u8>, u32, u32, u32, u32)> {
+  let src = parse_ppm(ppm)?;
+  let (sw, sh) = src.dimensions();
+  let (w, h) = shrunk_size(sw, sh, max_width);
+  let img = downscale(&src, w, h);
+  let jpeg = encode_jpeg(&img, quality).ok()?;
+  Some((jpeg, w, h, sw, sh))
+}
+
 impl LinuxBackend {
   pub fn new() -> Self {
     Self {
@@ -668,6 +827,38 @@ impl SurfaceBackend for LinuxBackend {
     Box::pin(async move {
       let geom = self.resolve_geometry(&target_id).await?;
       let (args, scale) = grim_args(&geom, max_width, quality);
+      // Shrinking: a raw capture, shrunk and encoded here (grim's own
+      // scaling is the slow part); at native size grim's JPEG is the fastest.
+      let shrunk = if scale < 1.0 {
+        let raw_args = grim_raw_args(&geom);
+        let raw_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+        match Self::run_cmd("grim", &raw_refs).await {
+          Ok(ppm) => tokio::task::spawn_blocking(move || shrink_raw(ppm, max_width, quality))
+            .await
+            .ok()
+            .flatten(),
+          Err(_) => None,
+        }
+      } else {
+        None
+      };
+      if let Some((data, ew, eh, sw, sh)) = shrunk {
+        let (lw, lh) = if target_id == "display:default" && Self::hypr_monitors().await.is_none() {
+          // No layout to ask: the screen is what the capture measured.
+          *self.native.lock().expect("native size lock") = Some((sw, sh));
+          (sw, sh)
+        } else {
+          (geom.w, geom.h)
+        };
+        return Ok(CapturedFrame {
+          width: lw,
+          height: lh,
+          encoded_width: ew,
+          encoded_height: eh,
+          codec: ScreenCodec::Jpeg,
+          data,
+        });
+      }
       let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
       let (data, scale) = match Self::run_cmd("grim", &arg_refs).await {
         Ok(bytes) => (bytes, scale),
@@ -869,6 +1060,94 @@ mod tests {
       !args.contains(&"-s".to_string()) && scale == 1.0,
       "{args:?}"
     );
+  }
+
+  /// A shrinking capture is a raw grim capture of the same region, read
+  /// and shrunk here: each output pixel the mean of those it covers.
+  #[test]
+  fn a_raw_capture_is_parsed_and_shrunk_by_averaging() {
+    let geom = Geometry {
+      x: 3840,
+      y: 0,
+      w: 3840,
+      h: 2160,
+      output: None,
+      window_addr: Some("0x1".into()),
+    };
+    assert_eq!(
+      grim_raw_args(&geom),
+      ["-t", "ppm", "-g", "3840,0 3840x2160", "-"]
+    );
+    // A 6x4 image: left half black, right half white; a comment in the header.
+    let mut ppm = b"P6\n# grim\n6 4\n255\n".to_vec();
+    for _y in 0..4 {
+      for x in 0..6 {
+        let v = if x < 3 { 0 } else { 255 };
+        ppm.extend([v, v, v]);
+      }
+    }
+    let img = parse_ppm(ppm.clone()).expect("ppm");
+    assert_eq!(img.dimensions(), (6, 4));
+    assert_eq!(img.get_pixel(4, 2).0, [255, 255, 255]);
+    assert!(
+      parse_ppm(ppm[..ppm.len() - 1].to_vec()).is_none(),
+      "short body"
+    );
+    assert!(
+      parse_ppm(b"P5\n1 1\n255\n\0".to_vec()).is_none(),
+      "greyscale"
+    );
+    assert!(
+      parse_ppm(b"P6\n1 1\n65535\n\0\0\0\0\0\0".to_vec()).is_none(),
+      "16-bit"
+    );
+    assert!(
+      parse_ppm(b"P6\n0 4\n255\n".to_vec()).is_none(),
+      "zero width"
+    );
+    assert!(
+      parse_ppm(b"P6\n4 0\n255\n".to_vec()).is_none(),
+      "zero height"
+    );
+    assert!(
+      parse_ppm(b"P6\n100000 100000\n255\n\0".to_vec()).is_none(),
+      "oversized"
+    );
+    assert!(parse_ppm(b"P6\n4294967295 3\n255\n".to_vec()).is_none());
+    assert!(parse_ppm(b"P6 1".to_vec()).is_none(), "truncated header");
+    // One separator byte after 255: the pixels may start with whitespace
+    // bytes (a 10, a 32), and comments sit between header fields.
+    let ws = parse_ppm(b"P6 #c\r\n2 # two\n1\n255\n\n \t\r\x0b\x0c".to_vec()).expect("ws");
+    assert_eq!(ws.as_raw(), &[10, 32, 9, 13, 11, 12]);
+    // A CRLF after 255 is not one separator: the LF is a pixel's, the body
+    // one byte longer than the pixels (the extra one ignored).
+    let crlf = parse_ppm(b"P6\n1 1\n255\r\n\x01\x02\x03".to_vec()).expect("crlf");
+    assert_eq!(crlf.as_raw(), &[10, 1, 2]);
+    // 6 -> 2 wide: each output pixel averages 3 columns (all black, all
+    // white); 6 -> 4: the middle columns mix.
+    let half = downscale(&img, 2, 2);
+    assert_eq!(half.get_pixel(0, 0).0, [0, 0, 0]);
+    assert_eq!(half.get_pixel(1, 1).0, [255, 255, 255]);
+    let four = downscale(&img, 4, 2);
+    assert_eq!(four.get_pixel(0, 0).0, [0; 3]);
+    assert_eq!(four.get_pixel(3, 0).0, [255; 3]);
+    // The full path: shrunk to the width asked, the height in proportion.
+    let (jpeg, w, h, sw, sh) = shrink_raw(ppm, 3, 72).expect("shrink");
+    assert_eq!((w, h, sw, sh), (3, 2, 6, 4));
+    assert_eq!(jpeg_dimensions(&jpeg), Some((3, 2)));
+    // Sizes never zero, nor larger than the source.
+    assert_eq!(shrunk_size(3840, 2160, 1440), (1440, 810));
+    assert_eq!(shrunk_size(3840, 1, 1440), (1440, 1));
+    assert_eq!(shrunk_size(100, 50, 1440), (100, 50));
+    assert_eq!(shrunk_size(100, 50, 0), (100, 50));
+    assert_eq!(
+      downscale(&image::RgbImage::new(0, 0), 4, 4).dimensions(),
+      (0, 0)
+    );
+    assert_eq!(downscale(&img, 0, 0).dimensions(), (1, 1));
+    // A bright, tall source: sums past u32 per output pixel are fine.
+    let tall = image::RgbImage::from_pixel(2, 16_384, image::Rgb([255; 3]));
+    assert_eq!(downscale(&tall, 1, 1).get_pixel(0, 0).0, [255; 3]);
   }
 
   /// Without Hyprland the screen's size is measured by the capture (the
