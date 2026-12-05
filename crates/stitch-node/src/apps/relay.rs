@@ -61,12 +61,18 @@ pub const PROTOCOL: &[u8] = b"stitch-relay-v1|";
 pub const MAX_PLAINTEXT: usize = 20 << 20;
 /// The largest blob taken or given through the relay (its base64 frame
 /// must also fit in `MAX_PLAINTEXT`).
-pub const MAX_BLOB: usize = 16 << 20;
+pub const MAX_BLOB: usize = 14 << 20;
 /// Connecting to the gateway (DNS, TCP, TLS), and the handshake, each.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A relay question to another node: its connect and handshake included.
 const PEER_TIMEOUT: Duration = Duration::from_secs(40);
+/// Everything a connect takes on the node that dials: resolving, TCP, TLS,
+/// the room and the handshake (under `PEER_TIMEOUT`, so an approver asking
+/// through a peer hears the node's own answer).
+pub const CONNECT_DEADLINE: Duration = Duration::from_secs(30);
+/// Gateways dialed and handshakes run at once, on a node.
+pub const MAX_DIALS: usize = 8;
 
 const B64U: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -241,9 +247,10 @@ pub fn check_gateway(g: &str) -> std::result::Result<(String, u16), String> {
 }
 
 /// Whether an address is on the public internet: never this machine, a
-/// private, shared (CGNAT), link-local, documentation, benchmarking,
-/// multicast, broadcast or reserved range, nor an IPv6 form of one (mapped,
-/// compatible, NAT64, 6to4, Teredo).
+/// private, shared (CGNAT), link-local, documentation, benchmarking, AS112,
+/// multicast, broadcast or reserved range, an IPv6 form of one (mapped,
+/// compatible), nor an IPv6 transition range at all (NAT64, 6to4, Teredo:
+/// where they lead is not the address's to say).
 pub fn is_global(ip: IpAddr) -> bool {
   match ip {
     IpAddr::V4(v4) => is_global_v4(v4),
@@ -258,18 +265,16 @@ pub fn is_global(ip: IpAddr) -> bool {
       if s[..5] == [0, 0, 0, 0, 0] && (s[5] == 0xffff || s[5] == 0) {
         return s[5] == 0xffff && is_global_v4(embedded(12));
       }
-      // 64:ff9b::/96 and 64:ff9b:1::/48: NAT64, to an IPv4 address.
-      if s[0] == 0x64 && s[1] == 0xff9b {
-        return s[2] == 0 && is_global_v4(embedded(12));
-      }
-      // 2002::/16: 6to4, an IPv4 address inside.
-      if s[0] == 0x2002 {
-        return is_global_v4(embedded(2));
+      // 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64), 2002::/16 (6to4): refused
+      // whole, whatever IPv4 address they carry.
+      if (s[0] == 0x64 && s[1] == 0xff9b) || s[0] == 0x2002 {
+        return false;
       }
       match s[0] {
         // fc00::/7 unique local, fe80::/10 link-local, fec0::/10 site-local.
         0xfc00..=0xfdff | 0xfe80..=0xffff => false,
-        // 2001::/23 (Teredo, benchmarking, ORCHID…), 2001:db8::/32 (docs).
+        // 2001::/23 (2001::/32 Teredo, benchmarking, ORCHID…), 2001:db8::/32
+        // (documentation).
         0x2001 if s[1] < 0x0200 || s[1] == 0x0db8 => false,
         // 100::/64 discard; 3fff::/20 documentation.
         0x0100 if s[1..4] == [0, 0, 0] => false,
@@ -293,6 +298,10 @@ fn is_global_v4(ip: std::net::Ipv4Addr) -> bool {
     || (a == 192 && b == 0 && c == 2)
     || (a == 192 && b == 88 && c == 99)
     || (a == 192 && b == 168)
+    // AS112: the sinks of reverse lookups for private ranges.
+    || (a == 192 && b == 31 && c == 196)
+    || (a == 192 && b == 52 && c == 193)
+    || (a == 192 && b == 175 && c == 48)
     || (a == 198 && (18..20).contains(&b))
     || (a == 198 && b == 51 && c == 100)
     || (a == 203 && b == 0 && c == 113)
@@ -672,7 +681,7 @@ async fn answer_inner(s: &Arc<Shared>, approved_by: &str, q: Question) -> Reply 
       psk,
       browser_pk,
     };
-    let done = engine::connect(s, &link, ttl_secs, label, read_only, approved_by).await;
+    let done = engine::connect_bounded(s, &link, ttl_secs, label, read_only, approved_by).await;
     match done
       .and_then(|info| serde_json::to_string(&info).map_err(|e| Error::Protocol(e.to_string())))
     {
@@ -698,6 +707,38 @@ mod engine {
 
   /// A frame on the wire: a counter, a tag and the plaintext, with room.
   const MAX_WIRE: usize = MAX_PLAINTEXT + 8 + 16 + 1024;
+
+  static DIALS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_DIALS);
+
+  /// `connect`, at most `MAX_DIALS` at once on the node, all of it within
+  /// `CONNECT_DEADLINE` (the wait for a turn included). Dropped at the
+  /// deadline, it leaves nothing behind (`establish` registers the session
+  /// only once the browser confirmed).
+  pub(crate) async fn connect_bounded(
+    s: &Arc<Shared>,
+    link: &WebRelayLink,
+    ttl_secs: u64,
+    label: Option<String>,
+    read_only: bool,
+    approved_by: &str,
+  ) -> Result<WebSessionInfo> {
+    let run = async {
+      let _turn = DIALS
+        .acquire()
+        .await
+        .map_err(|_| Error::Config("the relay's dialer is closed".into()))?;
+      connect(s, link, ttl_secs, label, read_only, approved_by).await
+    };
+    tokio::time::timeout(CONNECT_DEADLINE, run)
+      .await
+      .unwrap_or_else(|_| {
+        Err(Error::Config(format!(
+          "the relay at {} did not connect within {} s",
+          link.gateway,
+          CONNECT_DEADLINE.as_secs()
+        )))
+      })
+  }
 
   /// Dials the gateway: its address resolved once and checked public, TCP,
   /// TLS to its name, the WebSocket into the room as the node; then the
@@ -837,23 +878,34 @@ mod engine {
     let mut seal = Sealer::new(&keys.n2b, Dir::NodeToBrowser, &link.room);
     let mut open = Opener::new(&keys.b2n, Dir::BrowserToNode, &link.room);
     let me = s.state().node.to_string();
-    let (info, current) =
+    // Prepared, not registered: a handshake that fails, or a caller that
+    // gives up (dropping this future), leaves no session behind.
+    let prepared =
       s.apps
         .remote
-        .relay_session(&me, &link.gateway, ttl, label, read_only, approved_by)?;
+        .prepare_relay(&me, &link.gateway, ttl, label, read_only, approved_by)?;
+    let info = prepared.info.clone();
     let shook = tokio::time::timeout(
       HANDSHAKE_TIMEOUT,
       handshake(&mut ws, &mut seal, &mut open, &pk_n, &me, &info),
     )
     .await
-    .unwrap_or_else(|_| Err("the browser did not answer in time".into()));
-    if let Err(why) = shook {
-      s.apps.remote.revoke(Some(&info.id));
-      let _ = tokio::time::timeout(Duration::from_secs(2), ws.close()).await;
-      return Err(Error::Config(format!(
-        "the relay's handshake failed: {why}"
-      )));
-    }
+    .unwrap_or_else(|_| Err("the browser did not answer in time".into()))
+    .and_then(|()| {
+      s.apps
+        .remote
+        .commit_relay(prepared)
+        .map_err(|e| e.to_string())
+    });
+    let current = match shook {
+      Ok(c) => c,
+      Err(why) => {
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws.close()).await;
+        return Err(Error::Config(format!(
+          "the relay's handshake failed: {why}"
+        )));
+      }
+    };
     let (s, id) = (s.clone(), info.id.clone());
     let guard = current.guard();
     tokio::spawn(async move {
@@ -880,6 +932,7 @@ mod engine {
       .map_err(|e| format!("the relay closed: {e}"))?;
     let ready = serde_json::json!({
       "ready": true,
+      "version": crate::VERSION,
       "node": me,
       "session": {
         "id": info.id,
@@ -1182,6 +1235,13 @@ mod tests {
       "2002:c0a8:101::",
       "2001:db8::1",
       "2001::1",
+      "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+      "2002:0101:0101::1",
+      "64:ff9b::101:101",
+      "64:ff9b:1::1",
+      "192.31.196.1",
+      "192.52.193.1",
+      "192.175.48.6",
     ] {
       assert!(!is_global(bad.parse().unwrap()), "{bad}");
     }

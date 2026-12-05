@@ -57,7 +57,6 @@ export function GatewayLogin({ onSignedIn, notice }: { onSignedIn: (t: RelayTran
         <p class="gw-host">{location.host}</p>
         <div
           class={dim ? "gw-card dim" : "gw-card"}
-          data-url={phase.kind === "waiting" ? phase.url : undefined}
           dangerouslySetInnerHTML={{ __html: phase.kind === "waiting" ? phase.svg : "" }}
         />
         <p class="gw-hint">Scan with your phone's Camera or Stitch app to choose a node and sign in</p>
@@ -68,7 +67,10 @@ export function GatewayLogin({ onSignedIn, notice }: { onSignedIn: (t: RelayTran
         <button type="button" onClick={() => setRun((n) => n + 1)} disabled={phase.kind === "connecting"}>
           Refresh
         </button>
-        <p class="gw-note">End-to-end encrypted: this site only forwards what your node and this page say to each other.</p>
+        <p class="gw-note">
+          End-to-end encrypted: the relay only forwards what your node and this page say to each other, and never sees it. This page's code comes from {location.host}, which
+          you trust for it as for any site.
+        </p>
       </div>
     </main>
   );

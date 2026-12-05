@@ -5,6 +5,7 @@
 // ends).
 import { signal } from "@preact/signals";
 import type { FileRef, ImageRef } from "../payload";
+import { MAX_RELAY_FILE, safeMime } from "../relay";
 
 /** Stand-ins for `?mock`: hash -> URL. */
 export const mockBlobs = new Map<string, string>();
@@ -106,8 +107,7 @@ export const sizeText = (n: number) =>
   n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(0)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`;
 
 export const MAX_FILE = 50 << 20;
-/** Through a gateway: a file's base64 frame must fit the relay's. */
-export const MAX_RELAY_FILE = 15 << 20;
+export { MAX_RELAY_FILE };
 
 /** Stores a file the user pasted, dropped or picked; the node names it by hash,
  * which `Request::Chat` takes as an attachment (with its name). */
@@ -122,11 +122,15 @@ export async function upload(file: Blob, name: string | null): Promise<Staged> {
     return { hash, type, name, preview: isImage(type) ? preview : null, bytes: file.size };
   }
   if (relay) {
-    if (file.size > MAX_RELAY_FILE) throw new Error(`${name ?? "file"}: more than 15 MB through the gateway`);
+    if (file.size > MAX_RELAY_FILE) throw new Error(`${name ?? "file"}: more than 14 MB through the gateway`);
     const j = await relay.blobPut(name, new Uint8Array(await file.arrayBuffer()));
+    // A preview only of what the node found to be a raster image, typed as
+    // the node said (never the browser's `File.type`); anything else has
+    // none, and is only ever a download.
     let preview: string | null = null;
-    if (isImage(j.type)) {
-      preview = objectUrl(file);
+    const mime = safeMime(j.type);
+    if (mime !== "application/octet-stream") {
+      preview = objectUrl(new Blob([file], { type: mime }));
       remember(j.hash, preview);
     }
     return { hash: j.hash, type: j.type, name, preview, bytes: j.bytes };

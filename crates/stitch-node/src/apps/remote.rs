@@ -718,6 +718,12 @@ mod desktop {
     bucket: Mutex<Option<(f64, Instant)>>,
   }
 
+  /// A relay session made and not yet in the table (`prepare_relay`).
+  pub(crate) struct PreparedRelay {
+    pub info: WebSessionInfo,
+    session: Session,
+  }
+
   /// A login page's two secrets.
   pub(crate) struct NewLogin {
     pub challenge: String,
@@ -1099,11 +1105,13 @@ mod desktop {
     }
 
     /// A session for a browser through a web gateway at `host` (design
-    /// §2.24, "Through a web gateway", `apps::relay`): made at once, as the
-    /// approver let it in; it lives while its relay connection does. Its
-    /// token is never handed out (the relay's keys are its credential), so
-    /// no cookie can name it.
-    pub(crate) fn relay_session(
+    /// §2.24, "Through a web gateway", `apps::relay`), prepared: its ID and
+    /// what the approver will hear, nothing in the table yet. It goes in
+    /// with `commit_relay`, once the browser confirmed the keys: a handshake
+    /// that fails or is dropped leaves nothing behind. Its token is never
+    /// handed out (the relay's keys are its credential), so no cookie can
+    /// name it.
+    pub(crate) fn prepare_relay(
       &self,
       node: &str,
       host: &str,
@@ -1111,7 +1119,7 @@ mod desktop {
       label: Option<String>,
       read_only: bool,
       approved_by: &str,
-    ) -> crate::Result<(WebSessionInfo, Current)> {
+    ) -> crate::Result<PreparedRelay> {
       let ttl = clamp_ttl(ttl_secs).ok_or_else(|| Error::Config("a session of no time".into()))?;
       let now = Instant::now();
       let created = jiff::Timestamp::now();
@@ -1134,24 +1142,41 @@ mod desktop {
         read_only,
         revoked_tx: watch::channel(false).0,
       };
-      let info = session.info(node);
+      Ok(PreparedRelay {
+        info: session.info(node),
+        session,
+      })
+    }
+
+    /// Puts a prepared relay session in the table (the oldest out past
+    /// `MAX_SESSIONS`), unless it ended meanwhile or its ID is taken: what
+    /// its connection watches.
+    pub(crate) fn commit_relay(&self, p: PreparedRelay) -> crate::Result<Current> {
+      let now = Instant::now();
+      let s = p.session;
+      if !s.live(now, jiff::Timestamp::now()) {
+        return Err(Error::Config("the session ended before it began".into()));
+      }
       let current = Current {
-        id: session.id.clone(),
-        label: session.label.clone(),
-        expires_at,
-        read_only,
-        token: session.token.clone(),
-        revoke: session.revoked_tx.subscribe(),
-        expires_instant: session.expires_instant,
+        id: s.id.clone(),
+        label: s.label.clone(),
+        expires_at: s.expires_at,
+        read_only: s.read_only,
+        token: s.token.clone(),
+        revoke: s.revoked_tx.subscribe(),
+        expires_instant: s.expires_instant,
       };
       let mut g = self.lock();
       g.prune(now);
+      if g.sessions.iter().any(|o| o.id == s.id) {
+        return Err(Error::Config("a session of that ID is live already".into()));
+      }
       while g.sessions.len() >= MAX_SESSIONS {
         let old = g.sessions.remove(0);
         old.revoke();
       }
-      g.sessions.push(session);
-      Ok((info, current))
+      g.sessions.push(s);
+      Ok(current)
     }
 
     /// Revokes the session this token is (a browser signing out).

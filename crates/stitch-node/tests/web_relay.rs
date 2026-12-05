@@ -499,6 +499,7 @@ async fn a_browser_signs_in_through_a_relay_end_to_end() {
   let relay = relay(forward()).await;
   let (mut b, ready, info) = signed_in(&node, &relay, false).await;
   assert_eq!(ready["node"], "desk");
+  assert_eq!(ready["version"], stitch_node::VERSION);
   assert_eq!(ready["session"]["id"], info["id"]);
   assert_eq!(ready["session"]["read_only"], false);
   assert_eq!(info["host"], GATEWAY);
@@ -552,6 +553,29 @@ async fn a_browser_signs_in_through_a_relay_end_to_end() {
     .await;
   let missing = b.find(|v| v.get("blob").is_some()).await;
   assert_eq!(missing["blob"]["ok"], false, "{missing}");
+  // A file that holds the node's token is never sent (base64 would hide it
+  // from the frames' redaction), in either case.
+  for (req, body) in [
+    (12, format!("key = \"{TOKEN}\"\n")),
+    (14, TOKEN.to_uppercase()),
+  ] {
+    b.send(json!({"blob_put": {"req": req, "name": "config.toml", "data": B64.encode(&body)}}))
+      .await;
+    let stored = b.find(|v| v.get("blob_stored").is_some()).await;
+    assert_eq!(stored["blob_stored"]["ok"], true, "{stored}");
+    b.send(json!({"blob_get": {"req": req + 1, "hash": stored["blob_stored"]["hash"]}}))
+      .await;
+    let got = b.find(|v| v.get("blob").is_some()).await;
+    assert_eq!(got["blob"]["ok"], false, "{got}");
+    assert!(
+      got["blob"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("apps token"),
+      "{got}"
+    );
+    assert!(got["blob"].get("data").is_none());
+  }
 
   // A remote browser's refusals hold through the relay.
   let secret_file = dir.path().join("secret.txt");
@@ -792,4 +816,44 @@ async fn replayed_reordered_or_forged_frames_end_the_session() {
     assert!(gone, "{case}: the session was revoked");
   }
   node.stop().await.unwrap();
+}
+
+/// A handshake that is not finished registers nothing: no session is listed
+/// while it waits, nor after the approver gives up on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_handshake_leaves_no_session() {
+  let dir = tempfile::tempdir().unwrap();
+  let (node, mut c) = start(dir.path()).await;
+  let node = Arc::new(node);
+  let relay = relay(forward()).await;
+  let code = code(&relay);
+  let url = code.link.url();
+  // The browser's side reads the node's frames and never answers.
+  let mut bws = join(&relay, "browser", &relay.browser_ticket).await;
+  let silent = tokio::spawn(async move {
+    let mut n = 0;
+    while let Some(Ok(m)) = bws.next().await {
+      if matches!(m, Message::Text(_) | Message::Binary(_)) {
+        n += 1;
+      }
+      if n == 2 {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+      }
+    }
+  });
+  let nws = join(&relay, "node", &relay.node_ticket).await;
+  let connecting = {
+    let node = node.clone();
+    tokio::spawn(async move { node.web_relay_over(nws, &url, 3600, None, false).await })
+  };
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  assert!(sessions(&mut c).await.is_empty(), "nothing while it waits");
+  connecting.abort();
+  let _ = connecting.await;
+  assert!(
+    sessions(&mut c).await.is_empty(),
+    "nothing after it was dropped"
+  );
+  silent.abort();
+  Arc::try_unwrap(node).ok().unwrap().stop().await.unwrap();
 }

@@ -338,35 +338,53 @@ impl Lanes {
 }
 
 /// What a connection sends, in order. Unbounded for the local client; a
-/// remote browser's queue is bounded (`REMOTE_QUEUE`): one that falls that
-/// far behind is cut off (`overflow`) rather than buffered without end.
+/// remote browser's queue is bounded, in frames (`REMOTE_QUEUE`) and in
+/// bytes (`REMOTE_QUEUE_BYTES`): one that falls that far behind is cut off
+/// (`overflow`) rather than buffered without end.
 #[derive(Clone)]
 pub(crate) struct Out {
   tx: mpsc::UnboundedSender<Message>,
   queued: Arc<std::sync::atomic::AtomicUsize>,
   cap: usize,
+  bytes: Arc<std::sync::atomic::AtomicUsize>,
+  byte_cap: usize,
   overflow: Arc<tokio::sync::Notify>,
 }
 
+/// The bytes a frame holds in the queue.
+fn frame_len(m: &Message) -> usize {
+  m.len()
+}
+
 impl Out {
-  fn new(tx: mpsc::UnboundedSender<Message>, cap: usize) -> Out {
+  fn new(tx: mpsc::UnboundedSender<Message>, cap: usize, byte_cap: usize) -> Out {
     Out {
       tx,
       queued: Arc::default(),
       cap,
+      bytes: Arc::default(),
+      byte_cap,
       overflow: Arc::default(),
     }
   }
 
   pub(crate) fn send(&self, m: Message) -> Result<(), ()> {
     use std::sync::atomic::Ordering::SeqCst;
+    let n = frame_len(&m);
     if self.queued.fetch_add(1, SeqCst) >= self.cap {
+      self.queued.fetch_sub(1, SeqCst);
+      self.overflow.notify_one();
+      return Err(());
+    }
+    if self.bytes.fetch_add(n, SeqCst).saturating_add(n) > self.byte_cap {
+      self.bytes.fetch_sub(n, SeqCst);
       self.queued.fetch_sub(1, SeqCst);
       self.overflow.notify_one();
       return Err(());
     }
     self.tx.send(m).map_err(|_| {
       self.queued.fetch_sub(1, SeqCst);
+      self.bytes.fetch_sub(n, SeqCst);
     })
   }
 
@@ -377,13 +395,19 @@ impl Out {
 
 impl From<mpsc::UnboundedSender<Message>> for Out {
   fn from(tx: mpsc::UnboundedSender<Message>) -> Out {
-    Out::new(tx, usize::MAX)
+    Out::new(tx, usize::MAX, usize::MAX)
   }
 }
 
 /// Frames a remote browser's connection may have queued before it is cut
-/// off.
+/// off, and their bytes.
 const REMOTE_QUEUE: usize = 1024;
+const REMOTE_QUEUE_BYTES: usize = 64 << 20;
+/// Relay blob reads and writes a connection runs at once (each holds up to
+/// a blob and its base64 in memory).
+const RELAY_BLOBS: usize = 3;
+/// How long a socket that ends is given to send what it queued.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What a remote browser never gets: an address with the node's token
 /// (`Desktop::url`), from any reply.
@@ -745,25 +769,15 @@ where
 {
   let (mut sink, mut incoming) = ws.split();
   let (tx, mut queue) = mpsc::unbounded_channel::<Message>();
-  let out = Out::new(
-    tx,
-    if remote.is_some() {
-      REMOTE_QUEUE
-    } else {
-      usize::MAX
-    },
-  );
-  let (queued, overflow) = (out.queued.clone(), out.overflow.clone());
+  let out = if remote.is_some() {
+    Out::new(tx, REMOTE_QUEUE, REMOTE_QUEUE_BYTES)
+  } else {
+    Out::new(tx, usize::MAX, usize::MAX)
+  };
+  let (queued, queued_bytes, overflow) =
+    (out.queued.clone(), out.bytes.clone(), out.overflow.clone());
   // A remote lane's token to keep out of its frames.
-  let redact: Option<Arc<String>> = remote.as_ref().map(|_| {
-    Arc::new(
-      s.apps
-        .desktop
-        .get()
-        .map(|d| d.secret().to_owned())
-        .unwrap_or_default(),
-    )
-  });
+  let redact: Option<Arc<String>> = remote.as_ref().map(|_| Arc::new(apps_token(s)));
   let (screen_frame, mut screen_frame_rx) = tokio::sync::watch::channel::<Option<Message>>(None);
   // The one way out of a remote socket: whatever a frame is (a reply, a
   // followed event, a list delta, a call, a screen frame), the node's
@@ -782,6 +796,7 @@ where
         m = queue.recv() => {
           let Some(m) = m else { break };
           queued.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+          queued_bytes.fetch_sub(frame_len(&m), std::sync::atomic::Ordering::SeqCst);
           let m = redacted(m);
           let close = matches!(m, Message::Close(_));
           if sink.send(m).await.is_err() || close {
@@ -803,6 +818,8 @@ where
   });
   let lanes = Arc::new(Mutex::new(Lanes::default()));
   let mut running = tokio::task::JoinSet::new();
+  // A relay session's blob transfers at once.
+  let blob_gate = Arc::new(tokio::sync::Semaphore::new(RELAY_BLOBS));
   // The threads, jobs or approvals changed: the client lists again.
   let watching: Arc<std::sync::atomic::AtomicBool> = Arc::default();
   let changes = tokio::spawn(push_changes_unless(
@@ -849,6 +866,8 @@ where
         _ => break,
       },
     };
+    // What finished is reaped as it goes: a long session keeps no handles.
+    while running.try_join_next().is_some() {}
     let frame = match m {
       Message::Text(t) => t,
       Message::Close(_) => break,
@@ -901,9 +920,28 @@ where
           "error": format!("busy: {ACTIONS} actions running on this connection")}})));
         continue;
       }
-      let (s, out, count) = (s.clone(), out.clone(), acting.clone());
+      // A write holds its file already: refused when the transfers are
+      // busy, never queued. A read waits for one (it holds nothing yet).
+      let permit = if let Some(p) = &m.blob_put {
+        match blob_gate.clone().try_acquire_owned() {
+          Ok(permit) => Some(permit),
+          Err(_) => {
+            acting.fetch_sub(1, SeqCst);
+            let _ = out.send(text(&json!({"blob_stored": {"req": p.req, "ok": false,
+              "error": format!("busy: {RELAY_BLOBS} transfers running on this connection")}})));
+            continue;
+          }
+        }
+      } else {
+        None
+      };
+      let (s, out, count, gate) = (s.clone(), out.clone(), acting.clone(), blob_gate.clone());
       let (get, put) = (m.blob_get, m.blob_put);
       running.spawn(async move {
+        let _permit = match permit {
+          Some(p) => Some(p),
+          None => gate.acquire_owned().await.ok(),
+        };
         let frame = match (get, put) {
           (Some(g), _) => json!({"blob": relay_blob_get(&s, g).await}),
           (_, Some(p)) => json!({"blob_stored": relay_blob_put(&s, p, read_only).await}),
@@ -1176,7 +1214,35 @@ where
   }
   let _ = out.send(Message::Close(None));
   drop(out);
-  let _ = writer.await;
+  // What was queued goes, for a while: a writer that stalls (a peer that
+  // reads nothing) is dropped with the socket.
+  let mut writer = writer;
+  if tokio::time::timeout(DRAIN, &mut writer).await.is_err() {
+    writer.abort();
+  }
+}
+
+/// The node's apps token (`apps.token`): the running server's, else the
+/// file's; empty when there is none.
+fn apps_token(s: &Arc<Shared>) -> String {
+  if let Some(d) = s.apps.desktop.get() {
+    return d.secret().to_owned();
+  }
+  std::fs::read_to_string(s.data.join("apps.token"))
+    .map(|t| t.trim().to_owned())
+    .unwrap_or_default()
+}
+
+/// Whether `bytes` hold the token (as written, or upper-cased).
+fn contains_token(bytes: &[u8], token: &str) -> bool {
+  if token.len() < 16 {
+    return false;
+  }
+  let lower = token.as_bytes();
+  let upper = token.to_ascii_uppercase();
+  bytes
+    .windows(lower.len())
+    .any(|w| w == lower || w == upper.as_bytes())
 }
 
 /// `blob_get` through a relay: the blob (fetched from a peer when this node
@@ -1199,7 +1265,7 @@ async fn relay_blob_get(s: &Arc<Shared>, g: BlobGet) -> Value {
   let path = s.state().blobs.path(&hash);
   match tokio::fs::metadata(&path).await {
     Ok(m) if m.len() > super::relay::MAX_BLOB as u64 => {
-      return fail("too large for the relay (16 MB at most)");
+      return fail("too large for the relay (14 MB at most)");
     }
     Ok(_) => {}
     Err(_) => return fail("no such file"),
@@ -1207,9 +1273,20 @@ async fn relay_blob_get(s: &Arc<Shared>, g: BlobGet) -> Value {
   let Ok(bytes) = tokio::fs::read(&path).await else {
     return fail("no such file");
   };
-  // Its frame must fit too: base64 is a third larger.
-  if bytes.len().div_ceil(3) * 4 + 256 > super::relay::MAX_PLAINTEXT {
-    return fail("too large for the relay");
+  if bytes.len() > super::relay::MAX_BLOB {
+    return fail("too large for the relay (14 MB at most)");
+  }
+  // The node's token never leaves, not even inside a file: frames are
+  // redacted at the socket's way out, base64 hides it from that.
+  let token = apps_token(s);
+  let (bytes, holds) = tokio::task::spawn_blocking(move || {
+    let holds = contains_token(&bytes, &token);
+    (bytes, holds)
+  })
+  .await
+  .unwrap_or_default();
+  if holds {
+    return fail("this file holds the node's apps token: not sent to a remote browser");
   }
   let mime = stitch_providers::media::sniff_image(&bytes).unwrap_or("application/octet-stream");
   json!({
@@ -1229,7 +1306,7 @@ async fn relay_blob_put(s: &Arc<Shared>, p: BlobPut, read_only: bool) -> Value {
     return fail(super::remote::READ_ONLY);
   }
   if p.data.len() > super::relay::MAX_BLOB.div_ceil(3) * 4 + 4 {
-    return fail("a file of at most 16 MB through the relay");
+    return fail("a file of at most 14 MB through the relay");
   }
   let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(p.data.as_bytes()) else {
     return fail("not base64");
@@ -1238,7 +1315,7 @@ async fn relay_blob_put(s: &Arc<Shared>, p: BlobPut, read_only: bool) -> Value {
     return fail("an empty file");
   }
   if bytes.len() > super::relay::MAX_BLOB {
-    return fail("a file of at most 16 MB through the relay");
+    return fail("a file of at most 14 MB through the relay");
   }
   let kind = match stitch_providers::media::sniff_image(&bytes) {
     Some(k) => k.to_owned(),
@@ -1604,6 +1681,43 @@ mod tests {
       tokio::time::sleep(Duration::from_secs(3)).await;
     }
     node.stop().await.unwrap();
+  }
+
+  /// A remote queue is bounded in bytes as in frames: past either, the
+  /// frame is refused and the connection told to cut off.
+  #[tokio::test]
+  async fn the_remote_queue_is_bounded_in_bytes() {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let out = Out::new(tx, 10, 100);
+    let cut = out.overflow.clone();
+    let told = cut.notified();
+    tokio::pin!(told);
+    told.as_mut().enable();
+    assert!(out.send(Message::text("x".repeat(60))).is_ok());
+    assert!(
+      out.send(Message::text("y".repeat(60))).is_err(),
+      "over 100 bytes"
+    );
+    tokio::time::timeout(Duration::from_secs(1), told)
+      .await
+      .expect("cut off");
+    // What the writer took no longer counts.
+    let m = rx.recv().await.unwrap();
+    out.bytes.fetch_sub(frame_len(&m), SeqCst);
+    out.queued.fetch_sub(1, SeqCst);
+    assert!(out.send(Message::text("z".repeat(60))).is_ok());
+  }
+
+  #[test]
+  fn the_token_is_found_inside_a_file() {
+    let t = "0123456789abcdef0123456789abcdef";
+    assert!(contains_token(format!("a={t}\n").as_bytes(), t));
+    assert!(contains_token(t.to_uppercase().as_bytes(), t));
+    assert!(!contains_token(&t.as_bytes()[1..], t));
+    assert!(
+      !contains_token(b"anything", ""),
+      "no token: nothing to find"
+    );
   }
 
   /// A burst of changes comes as a push at once and one more after the

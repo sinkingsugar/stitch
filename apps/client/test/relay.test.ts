@@ -2,7 +2,7 @@
 // vector the node's tests check too (crates/stitch-node/tests/web_relay.rs),
 // computed apart with another implementation: WebCrypto must agree byte for byte.
 import { expect, test } from "bun:test";
-import { b64, b64u, Channel, deriveKeys, hex, qrSvg, relayUrl, transcript, unb64, unb64u } from "../src/relay";
+import { b64, b64u, Channel, deriveKeys, hex, MAX_COUNTER, qrSvg, relayUrl, safeMime, transcript, unb64, unb64u } from "../src/relay";
 
 const unhex = (s: string) => new Uint8Array(s.match(/../g)!.map((h) => parseInt(h, 16)));
 const PKB = unhex("040217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed194a7debcb97712d2dda3ca85aa8765a56f45fc758599652f2897c65306e5794");
@@ -66,4 +66,21 @@ test("the QR code's text and encodings", () => {
   const svg = qrSvg(url);
   expect(svg.startsWith("<svg")).toBe(true);
   expect(svg.match(/<path/g)!.length).toBe(1);
+});
+
+test("the counter fails closed before it runs out", async () => {
+  const k = await deriveKeys(unhex(SHARED), PSK, GW, ROOM, PKB, PKN);
+  const last = new Channel(k.n2b, "n2b", ROOM, MAX_COUNTER - 1n);
+  const f = await last.seal(new Uint8Array([1]));
+  expect(new DataView(f.buffer).getBigUint64(0)).toBe(MAX_COUNTER - 1n);
+  await expect(last.seal(new Uint8Array([2]))).rejects.toThrow("ran out");
+  // Closed for good after.
+  await expect(last.seal(new Uint8Array([3]))).rejects.toThrow("closed");
+  const opener = new Channel(k.n2b, "n2b", ROOM, MAX_COUNTER - 1n);
+  expect(await opener.open(f)).toEqual(new Uint8Array([1]));
+});
+
+test("only raster images keep their type", () => {
+  for (const t of ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "IMAGE/PNG; x=1"]) expect(safeMime(t)).toBe(t.toLowerCase().split(";")[0]!);
+  for (const t of ["image/svg+xml", "text/html", "application/pdf", "image/heic", "", null, 5]) expect(safeMime(t)).toBe("application/octet-stream");
 });

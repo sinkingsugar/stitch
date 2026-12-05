@@ -13,15 +13,34 @@
 // [ciphertext || tag]`, nonce `0000 || counter`, AAD
 // `stitch-relay-v1|<dir>|<room>|<counter>`; each direction counts from 0 and
 // a frame out of order, replayed or forged ends everything.
+//
+// Trust: the relay never sees plaintext, but the origin that serves this page
+// is trusted for the code it delivers (as any web page's origin is).
 import { encode } from "uqr";
+import { CLIENT_VERSION } from "./version";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { fatal: true });
 const PROTO = enc.encode("stitch-relay-v1|");
 /** The largest plaintext of a frame, either way (the node's `MAX_PLAINTEXT`). */
 export const MAX_PLAINTEXT = 20 << 20;
-/** The largest file sent through the relay: its base64 frame must fit. */
-export const MAX_RELAY_FILE = 15 << 20;
+/** The largest file sent or read through the relay (the node's `MAX_BLOB`):
+ * its base64 and the envelope stay well under a frame. */
+export const MAX_RELAY_FILE = 14 << 20;
+/** The node's plaintext hello: a key and a version, never more than this. */
+const MAX_HELLO = 16 << 10;
+/** The last counter a frame may carry: past it the channel fails closed. */
+export const MAX_COUNTER = 0xffff_ffff_ffff_ffffn;
+/** How long asking the gateway for a room may take. */
+const RENDEZVOUS_TIMEOUT = 15000;
+
+/** The image types shown inline: raster formats alone (never SVG, HTML or
+ * anything a browser could run); everything else is a download. */
+export const RASTER = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"]);
+export const safeMime = (t: unknown): string => {
+  const m = typeof t === "string" ? t.toLowerCase().split(";")[0]!.trim() : "";
+  return RASTER.has(m) ? m : "application/octet-stream";
+};
 
 // ------------------------------------------------------------------ bytes
 
@@ -107,19 +126,24 @@ const nonce = (counter: bigint) => concat(new Uint8Array(4), be64(counter));
 
 /** One direction of the channel: frames numbered from 0, sealed or opened in order. */
 export class Channel {
-  private next = 0n;
   private broken = false;
   private chain: Promise<unknown> = Promise.resolve();
+  /** `next`: where the count starts (0; another value in tests only). */
   constructor(
     private key: CryptoKey,
     private dir: Dir,
     private room: string,
+    private next = 0n,
   ) {}
 
   /** The next frame of `plain`, numbered when called (sealed in the order of the calls). */
   seal(plain: Uint8Array): Promise<Uint8Array> {
     if (this.broken) return Promise.reject(new Error("the relay's channel is closed"));
     if (plain.length > MAX_PLAINTEXT) return Promise.reject(new Error("a relay frame too large"));
+    if (this.next >= MAX_COUNTER) {
+      this.broken = true;
+      return Promise.reject(new Error("the relay's counter ran out"));
+    }
     const c = this.next++;
     const p = this.chain.then(async () => {
       const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv: buf(nonce(c)), additionalData: buf(aad(this.dir, this.room, c)) }, this.key, buf(plain));
@@ -138,6 +162,7 @@ export class Channel {
         if (frame.length - 24 > MAX_PLAINTEXT) throw new Error("a relay frame too large");
         const got = new DataView(frame.buffer, frame.byteOffset, 8).getBigUint64(0);
         if (got !== this.next) throw new Error(`relay frame ${got} where ${this.next} was due`);
+        if (got >= MAX_COUNTER) throw new Error("the relay's counter ran out");
         let pt: ArrayBuffer;
         try {
           pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf(nonce(got)), additionalData: buf(aad(this.dir, this.room, got)) }, this.key, buf(frame.subarray(8)));
@@ -229,13 +254,17 @@ export class RelayTransport {
     const pkB = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
     const psk = crypto.getRandomValues(new Uint8Array(16));
     let rv: Rendezvous;
+    const abort = new AbortController();
+    const slow = setTimeout(() => abort.abort(), RENDEZVOUS_TIMEOUT);
     try {
-      const r = await fetch("/api/rendezvous", { method: "POST", cache: "no-store", credentials: "omit" });
+      const r = await fetch("/api/rendezvous", { method: "POST", cache: "no-store", credentials: "omit", signal: abort.signal });
       if (r.status === 429) return this.end("Too many sign-ins waiting. Try again in a minute.");
       if (!r.ok) return this.end(`Sign-in is not available (${r.status}).`);
       rv = (await r.json()) as Rendezvous;
     } catch {
       return this.end("The gateway could not be reached. Refresh to try again.");
+    } finally {
+      clearTimeout(slow);
     }
     if (!isHex32(rv.room) || !isHex32(rv.browser_ticket) || !isHex32(rv.node_ticket)) return this.end("The gateway's answer does not read.");
     if (this.ended) return;
@@ -259,6 +288,7 @@ export class RelayTransport {
         try {
           if (step === "hello") {
             if (typeof m.data !== "string") throw new Error("a sealed frame before the node's key");
+            if (m.data.length > MAX_HELLO) throw new Error("the node's hello is too long");
             const h = JSON.parse(m.data) as { v?: unknown; pk?: unknown };
             if (h.v !== 1 || typeof h.pk !== "string") throw new Error("not the node's key");
             pkN = unb64u(h.pk);
@@ -269,6 +299,7 @@ export class RelayTransport {
             const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: peer }, pair.privateKey, 256));
             const k = await deriveKeys(shared, psk, gateway, this.room, pkB, pkN);
             shared.fill(0);
+            psk.fill(0);
             this.inn = new Channel(k.n2b, "n2b", this.room);
             this.out = new Channel(k.b2n, "b2n", this.room);
             step = "ready";
@@ -279,11 +310,23 @@ export class RelayTransport {
           const plain = await this.inn!.open(new Uint8Array(m.data as ArrayBuffer));
           const text = dec.decode(plain);
           if (step === "ready") {
-            const r = JSON.parse(text) as { ready?: unknown; node?: unknown; session?: RelaySession };
+            const r = JSON.parse(text) as { ready?: unknown; version?: unknown; node?: unknown; session?: RelaySession };
             if (r.ready !== true || !r.session || typeof r.session.id !== "string") throw new Error("the node is not ready");
             clearTimeout(this.timer);
+            if (r.version !== CLIENT_VERSION) {
+              const node = typeof r.version === "string" ? r.version : "an older build";
+              return this.end(`This page (${CLIENT_VERSION}) does not match the node (${node}): the gateway serves another build of the web client than the node runs. Update one of them, then refresh.`);
+            }
             await this.sendSealed(JSON.stringify({ ack: true }));
             step = "open";
+            // The session's end, kept here too: a gateway that withholds the
+            // close cannot keep this page signed in past it.
+            const until = Date.parse(r.session.expires_at);
+            if (Number.isFinite(until)) {
+              const left = until - Date.now();
+              if (left <= 0) return this.end("The session ended.");
+              this.timer = setTimeout(() => this.end("The session ended."), Math.min(left, 0x7fffffff));
+            }
             this.onPhase({ kind: "open", node: String(r.node ?? ""), session: r.session });
             return;
           }
@@ -295,10 +338,25 @@ export class RelayTransport {
     };
   }
 
+  /** Seals and sends: a frame that cannot go out ends everything (its number
+   * is spent, so nothing after it could be opened in order anyway). */
   private async sendSealed(text: string): Promise<void> {
     if (!this.out || this.ended) throw new Error("not connected");
-    const f = await this.out.seal(enc.encode(text));
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(buf(f));
+    let f: Uint8Array;
+    try {
+      f = await this.out.seal(enc.encode(text));
+    } catch (e) {
+      this.end(`The secure connection failed: ${(e as Error).message}.`);
+      throw e;
+    }
+    if (this.ended) throw new Error("not connected");
+    try {
+      if (this.ws?.readyState !== WebSocket.OPEN) throw new Error("the gateway's socket is closed");
+      this.ws.send(buf(f));
+    } catch (e) {
+      this.end("The connection ended.");
+      throw e;
+    }
   }
 
   /** A frame from the node: the relay's own answers here, the rest to the client. */
@@ -357,12 +415,14 @@ export class RelayTransport {
   /** A blob of the node's, by its hash. */
   async blobGet(hash: string): Promise<Blob> {
     const a = await this.ask((req) => ({ blob_get: { req, hash } }));
-    return new Blob([buf(unb64(String(a.data)))], { type: String(a.mime || "application/octet-stream") });
+    const bytes = unb64(String(a.data));
+    if (bytes.length > MAX_RELAY_FILE) throw new Error("a file too large for the relay");
+    return new Blob([buf(bytes)], { type: safeMime(a.mime) });
   }
 
   /** Stores a file; its hash (`blake3:…`), type and size. */
   async blobPut(name: string | null, bytes: Uint8Array): Promise<{ hash: string; type: string; bytes: number }> {
-    if (bytes.length > MAX_RELAY_FILE) throw new Error(`${name ?? "file"}: more than 15 MB through the gateway`);
+    if (bytes.length > MAX_RELAY_FILE) throw new Error(`${name ?? "file"}: more than 14 MB through the gateway`);
     const a = await this.ask((req) => ({ blob_put: { req, name, data: b64(bytes) } }));
     return { hash: String(a.hash), type: String(a.type ?? "application/octet-stream"), bytes: Number(a.bytes ?? bytes.length) };
   }
