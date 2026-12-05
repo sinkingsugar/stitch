@@ -415,15 +415,18 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
   assert_eq!(a.json()["status"], "approved");
   assert_eq!(a.header("cache-control"), Some("no-store"));
   let set = a.cookie(SESSION).unwrap().to_owned();
-  for flag in [
-    "Path=/",
-    "HttpOnly",
-    "Secure",
-    "SameSite=Lax",
-    "Max-Age=3600",
-  ] {
+  for flag in ["Path=/", "HttpOnly", "Secure", "SameSite=Lax"] {
     assert!(set.contains(flag), "{set}");
   }
+  // What is left of the hour approved, no more.
+  let max_age: u64 = set
+    .split("Max-Age=")
+    .nth(1)
+    .and_then(|v| v.split(';').next())
+    .unwrap()
+    .parse()
+    .unwrap();
+  assert!((3590..3600).contains(&max_age), "{set}");
   assert!(!set.contains("Domain"), "host-only: {set}");
   assert!(a.cookie(LOGIN).unwrap().contains("Max-Age=0"));
   let remote_cookie = set.split(';').next().unwrap().to_owned();
@@ -636,6 +639,52 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
       "the token reached a remote browser: {f}"
     );
   }
+  // A path on the node is never an attachment from a remote browser, and
+  // the fixer's settings are not a remote browser's to change.
+  let secret_file = dir.path().join("secret.txt");
+  std::fs::write(&secret_file, "private").unwrap();
+  let path = secret_file.display().to_string();
+  let chat = json!({"Chat": {
+    "thread": null, "text": "hi", "attachments": [path], "model": null, "repo": null,
+    "cwd": null, "global": true, "env": [], "tools": [], "skills": [], "place": null,
+    "memory": null, "end_user": null, "node": null, "spoken": false, "scopes": []
+  }});
+  let interject =
+    json!({"Interject": {"id": 1, "text": "hi", "attachments": [path], "scopes": []}});
+  let blob = format!("blake3:{}#a.txt", "0".repeat(64));
+  let bad_blob =
+    json!({"Interject": {"id": 1, "text": "hi", "attachments": ["blake3:nothex"], "scopes": []}});
+  let issue = json!({"Issue": {
+    "input": "{\"action\":\"set\",\"mode\":\"auto\"}", "thread": null
+  }});
+  for (id, request, why) in [
+    (9, chat, "attaches only files it uploaded"),
+    (10, interject, "attaches only files it uploaded"),
+    (11, bad_blob, "attaches only files it uploaded"),
+    (12, issue, "not from a remote browser"),
+  ] {
+    ws.send(Message::text(
+      json!({"id": id, "request": request}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let r = reply(&mut ws, id).await;
+    assert!(
+      r["reply"]["Error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains(why),
+      "{request}: {r}"
+    );
+  }
+  // An uploaded blob is not refused as an attachment (nothing runs to take
+  // the Interject: no reply).
+  assert!(stitch_node::apps::remote::blob_attachments_only(
+    &serde_json::from_value(json!({"Interject": {
+      "id": 1, "text": "hi", "attachments": [blob], "scopes": []
+    }}))
+    .unwrap()
+  ));
 
   // Listed, then revoked: the live socket closes at once.
   let all = lines_json(

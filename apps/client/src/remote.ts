@@ -36,30 +36,35 @@ async function ask(): Promise<Response | null> {
   }
 }
 
-/** Asks the node once at start. */
+/** Asks the node where this page is. Only an explicit `{remote: false}` makes it local;
+ * a network error, another status or an answer that does not read stays unknown (asked
+ * again on the next connection). */
 export async function loadSession(): Promise<void> {
   const r = await ask();
-  if (!r || !r.ok) {
-    // Unreachable or refused: the local client's server answers this, so
-    // treat it as local (a remote node refuses what a local page asks).
-    if (where.peek() === "unknown") where.value = "local";
+  if (!r || !r.ok) return;
+  let j: unknown;
+  try {
+    j = await r.json();
+  } catch {
     return;
   }
-  try {
-    const j = (await r.json()) as { remote?: boolean } & Partial<RemoteSession>;
-    if (j && j.remote === true) {
-      remoteSession.value = j as RemoteSession;
-      where.value = "remote";
-    } else where.value = "local";
-  } catch {
-    where.value = "local";
-  }
+  const o = j as { remote?: unknown; id?: unknown } | null;
+  if (o && o.remote === true && typeof o.id === "string") {
+    remoteSession.value = o as unknown as RemoteSession;
+    where.value = "remote";
+  } else if (o && o.remote === false) where.value = "local";
 }
 
-/** After the socket closed: a remote session revoked or ended goes back to the login page. Asked whatever is known. */
+/** After the socket closed: a remote session revoked or ended (or a page not known
+ * to be local) goes back to the login page on a 401. */
 export async function probeSession(): Promise<void> {
   if (where.peek() === "local") return;
   await ask();
+}
+
+/** On each connection: a page whose place is not known yet asks again. */
+export function onConnected(): void {
+  if (where.peek() === "unknown") void loadSession();
 }
 
 /** Signs this browser out, what it kept cleared, then shows the login page. */

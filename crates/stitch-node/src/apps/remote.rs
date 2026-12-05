@@ -286,19 +286,40 @@ pub fn remote_allows(r: &Request) -> bool {
       | Request::GuestReset { .. }
       | Request::GuestSet { .. }
       | Request::ModelSettings { .. }
+      | Request::Issue { .. }
   ) && !matches!(r, Request::Mode { mode: Some(_), .. })
+}
+
+/// Whether every attachment is a blob the browser uploaded
+/// (`blake3:<hex>`, with an optional `#name`): never a path, which the
+/// node would read from its own disk.
+pub fn blob_attachments_only(r: &Request) -> bool {
+  let attachments = match r {
+    Request::Chat { attachments, .. } | Request::Interject { attachments, .. } => attachments,
+    _ => return true,
+  };
+  attachments.iter().all(|a| {
+    let hash = a.split_once('#').map_or(a.as_str(), |(h, _)| h);
+    hash.starts_with("blake3:") && hash.parse::<stitch_records::BlobHash>().is_ok()
+  })
 }
 
 /// What a remote browser's request is refused with, if it is.
 pub fn remote_refusal(r: &Request, read_only: bool) -> Option<&'static str> {
   if !remote_allows(r) {
     Some(REMOTE_REFUSED)
+  } else if !blob_attachments_only(r) {
+    Some(REMOTE_ATTACHMENTS)
   } else if read_only && !read_only_allows(r) {
     Some(READ_ONLY)
   } else {
     None
   }
 }
+
+/// Why a remote browser is refused an attachment that is not a blob.
+pub const REMOTE_ATTACHMENTS: &str =
+  "a remote browser attaches only files it uploaded (blake3:…), never a path on the node";
 
 /// Why a remote browser is refused an administrative request.
 pub const REMOTE_REFUSED: &str = "not from a remote browser: pairing, secrets, sign-ins, apps and the node's settings are \
@@ -596,7 +617,10 @@ mod desktop {
   /// A login approved, its session made when the browser collects it.
   struct Approved {
     id: String,
-    ttl_secs: u64,
+    /// The session's end, fixed when approved: collected later, it ends
+    /// no later than what the approver was shown.
+    expires_at: jiff::Timestamp,
+    expires_instant: Instant,
     label: String,
     approved_by: String,
     read_only: bool,
@@ -876,6 +900,9 @@ mod desktop {
         .unwrap_or_else(|| p.user_agent.clone());
       let approved_by = clean(approved_by, 80);
       let created = jiff::Timestamp::now();
+      let expires_at = created
+        .checked_add(jiff::SignedDuration::from_secs(ttl as i64))
+        .unwrap_or(created);
       let info = WebSessionInfo {
         id: id.clone(),
         node: node.to_owned(),
@@ -883,15 +910,13 @@ mod desktop {
         label: label.clone(),
         approved_by: approved_by.clone(),
         created_at: created.to_string(),
-        expires_at: created
-          .checked_add(jiff::SignedDuration::from_secs(ttl as i64))
-          .unwrap_or(created)
-          .to_string(),
+        expires_at: expires_at.to_string(),
         read_only,
       };
       p.status = Status::Approved(Approved {
         id,
-        ttl_secs: ttl,
+        expires_at,
+        expires_instant: now + Duration::from_secs(ttl),
         label,
         approved_by,
         read_only,
@@ -985,18 +1010,20 @@ mod desktop {
           let Status::Approved(a) = p.status else {
             return Ok(Waited::Expired);
           };
-          let created = jiff::Timestamp::now();
+          // What is left of the time approved: the cookie lasts no longer.
+          let left = a.expires_instant.saturating_duration_since(now).as_secs();
+          if left == 0 || a.expires_at <= jiff::Timestamp::now() {
+            return Ok(Waited::Expired);
+          }
           let session = Session {
             id: a.id,
             token: token.to_owned(),
             host: p.host,
             label: a.label,
             approved_by: a.approved_by,
-            created_at: created,
-            expires_at: created
-              .checked_add(jiff::SignedDuration::from_secs(a.ttl_secs as i64))
-              .unwrap_or(created),
-            expires_instant: now + Duration::from_secs(a.ttl_secs),
+            created_at: jiff::Timestamp::now(),
+            expires_at: a.expires_at,
+            expires_instant: a.expires_instant,
             read_only: a.read_only,
             revoked_tx: watch::channel(false).0,
           };
@@ -1008,7 +1035,7 @@ mod desktop {
           g.sessions.push(session);
           Ok(Waited::Approved {
             token: token.to_owned(),
-            ttl_secs: a.ttl_secs,
+            ttl_secs: left,
           })
         }
       }
@@ -1350,8 +1377,10 @@ mod desktop {
       // Not known to be this browser's: its cookie stays.
       Waited::Gone => status("expired"),
       Waited::Pending => status("pending"),
-      Waited::Denied => status("denied").header("Set-Cookie", clear_login()),
-      Waited::Expired => status("expired").header("Set-Cookie", clear_login()),
+      // The claim's cookie is left to expire by itself: a newer tab's may
+      // be the one this browser holds by now.
+      Waited::Denied => status("denied"),
+      Waited::Expired => status("expired"),
       Waited::Approved { token, ttl_secs } => status("approved")
         .header("Set-Cookie", session_cookie(&token, ttl_secs))
         .header("Set-Cookie", clear_login()),
@@ -1662,14 +1691,17 @@ mod tests {
         .approve("n", &l.challenge, 30, None, true, "phone")
         .is_err()
     );
-    assert_eq!(
-      auth
-        .wait(&l.challenge, &l.claim, &t, Duration::from_secs(1))
-        .await,
-      Waited::Approved {
-        token: t.clone(),
-        ttl_secs: MIN_TTL_SECS
-      }
+    // The cookie lasts what is left of the time approved, no more.
+    let Waited::Approved { token, ttl_secs } = auth
+      .wait(&l.challenge, &l.claim, &t, Duration::from_secs(1))
+      .await
+    else {
+      panic!("approved")
+    };
+    assert_eq!(token, t);
+    assert!(
+      (MIN_TTL_SECS - 2..MIN_TTL_SECS).contains(&ttl_secs),
+      "{ttl_secs}"
     );
     assert_eq!(
       auth.wait(&l.challenge, &l.claim, &t, short).await,

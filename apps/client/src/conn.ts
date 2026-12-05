@@ -9,7 +9,7 @@ import type { AutoMode, AutoSetting } from "./home/payload";
 import { CLIENT_VERSION } from "./version";
 import type { ListPush } from "./deltas";
 import type { Runner } from "./runs/state";
-import { probeSession } from "./remote";
+import { onConnected, probeSession } from "./remote";
 
 /** What part of a transcript to read (`Api.transcript`). */
 export type TranscriptAt = { after?: number; before?: number; tail?: number };
@@ -173,6 +173,7 @@ export class WsConn implements Api {
         return; // the socket closes after a refused Hello; onclose retries
       }
       console.info("stitch: connected, Hello passed", CLIENT_VERSION);
+      onConnected();
       this.everOpen = true;
       this.backoff = 250;
       this.setState("open");

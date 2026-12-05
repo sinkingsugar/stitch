@@ -485,14 +485,9 @@ async fn lane(
     }
     match serde_json::to_value(&reply) {
       Ok(r) => {
-        let mut body = json!({"id": id, "reply": r}).to_string();
-        // Whatever else might carry the token, never to a remote browser.
-        if let Some(t) = remote.as_deref().filter(|t| !t.is_empty())
-          && body.contains(t.as_str())
-        {
-          body = body.replace(t.as_str(), "[redacted]");
-        }
-        let msg = Message::text(body);
+        // (The token is redacted again from every frame at the socket's
+        // one way out, `session`'s writer.)
+        let msg = text(&json!({"id": id, "reply": r}));
         if kind == Kind::Screen && matches!(&reply, Reply::ScreenFrame { .. }) {
           screen_frame.send_replace(Some(msg));
         } else {
@@ -725,6 +720,16 @@ where
     )
   });
   let (screen_frame, mut screen_frame_rx) = tokio::sync::watch::channel::<Option<Message>>(None);
+  // The one way out of a remote socket: whatever a frame is (a reply, a
+  // followed event, a list delta, a call, a screen frame), the node's
+  // token never leaves in it.
+  let egress = redact.clone().filter(|t| !t.is_empty());
+  let redacted = move |m: Message| match (&egress, m) {
+    (Some(t), Message::Text(body)) if body.as_str().contains(t.as_str()) => {
+      Message::text(body.as_str().replace(t.as_str(), "[redacted]"))
+    }
+    (_, m) => m,
+  };
   let writer = tokio::spawn(async move {
     loop {
       tokio::select! {
@@ -732,6 +737,7 @@ where
         m = queue.recv() => {
           let Some(m) = m else { break };
           queued.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+          let m = redacted(m);
           let close = matches!(m, Message::Close(_));
           if sink.send(m).await.is_err() || close {
             break;
@@ -741,7 +747,7 @@ where
           if res.is_err() {
             continue;
           }
-          let m = screen_frame_rx.borrow_and_update().clone();
+          let m = screen_frame_rx.borrow_and_update().clone().map(&redacted);
           if let Some(m) = m && sink.send(m).await.is_err() {
             break;
           }
@@ -1026,6 +1032,10 @@ where
         old.abort();
       }
     } else if let Some(c) = m.calls {
+      if !greeted {
+        say(None, "the first message is `Hello`".into());
+        break;
+      }
       let added: Vec<String> = {
         let mut set = calls.lock().expect("calls lock");
         let added = c
