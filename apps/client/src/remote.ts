@@ -13,8 +13,9 @@ export type RemoteSession = {
   read_only: boolean;
 };
 
-/** Where this page is: not known yet, the local client, or a remote browser. */
-export type Where = "unknown" | "local" | "remote";
+/** Where this page is: not known yet, the local client, a remote browser, or a
+ * page a web gateway serves (`relay.ts`: signed in through its QR code). */
+export type Where = "unknown" | "local" | "remote" | "gateway";
 export const where = signal<Where>("unknown");
 
 /** This page's remote session; null on the local client (or before it is known). */
@@ -48,8 +49,9 @@ export async function loadSession(): Promise<void> {
   } catch {
     return;
   }
-  const o = j as { remote?: unknown; id?: unknown } | null;
-  if (o && o.remote === true && typeof o.id === "string") {
+  const o = j as { remote?: unknown; id?: unknown; gateway?: unknown } | null;
+  if (o && o.gateway === true) where.value = "gateway";
+  else if (o && o.remote === true && typeof o.id === "string") {
     remoteSession.value = o as unknown as RemoteSession;
     where.value = "remote";
   } else if (o && o.remote === false) where.value = "local";
@@ -58,7 +60,7 @@ export async function loadSession(): Promise<void> {
 /** After the socket closed: a remote session revoked or ended (or a page not known
  * to be local) goes back to the login page on a 401. */
 export async function probeSession(): Promise<void> {
-  if (where.peek() === "local") return;
+  if (where.peek() === "local" || where.peek() === "gateway") return;
   await ask();
 }
 
@@ -67,8 +69,18 @@ export function onConnected(): void {
   if (where.peek() === "unknown") void loadSession();
 }
 
+/** A gateway page's sign-out (the relay's `logout`), set when it signs in. */
+let gatewaySignOut: (() => Promise<void>) | null = null;
+export function setGatewaySignOut(f: (() => Promise<void>) | null): void {
+  gatewaySignOut = f;
+}
+
 /** Signs this browser out, what it kept cleared, then shows the login page. */
 export async function signOut(): Promise<void> {
+  if (where.peek() === "gateway") {
+    await gatewaySignOut?.();
+    return;
+  }
   let ok = false;
   try {
     const r = await fetch("/_stitch/logout", { method: "POST", credentials: "same-origin", cache: "no-store" });

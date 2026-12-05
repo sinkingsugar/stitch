@@ -59,6 +59,7 @@ pub(crate) mod guard;
 pub mod http;
 mod libs;
 pub mod live;
+pub mod relay;
 pub mod remote;
 pub mod serve;
 pub mod threads;

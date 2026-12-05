@@ -1089,6 +1089,24 @@ pub enum Request {
     node: String,
     id: Option<String>,
   },
+  /// Lets a browser in through a web gateway (design §2.24, "Through a
+  /// web gateway"), from the QR code its page shows
+  /// (`stitch://web-relay?g=…&r=…&t=…&k=…&pk=…`): `node` dials the gateway
+  /// and runs the end-to-end handshake with the browser, for `ttl_secs`
+  /// (clamped to a minute .. 30 days), read-only or not. `Reply::Lines`
+  /// with the `apps::remote::WebSessionInfo` as JSON once the browser
+  /// confirmed the keys. The user's alone.
+  WebRelayConnect {
+    node: String,
+    gateway: String,
+    room: String,
+    ticket: String,
+    browser_pk: String,
+    psk: String,
+    ttl_secs: u64,
+    label: Option<String>,
+    read_only: bool,
+  },
 }
 
 /// An event's question (docs/events.md §3): answered by a thread's
@@ -2311,6 +2329,17 @@ mod wire_tests {
       WebSessionRevoke {
         node: s("n"),
         id: some("rs-1"),
+      },
+      WebRelayConnect {
+        node: s("n"),
+        gateway: s("relay.example.com"),
+        room: s("r"),
+        ticket: s("t"),
+        browser_pk: s("pk"),
+        psk: s("k"),
+        ttl_secs: 3600,
+        label: some("l"),
+        read_only: false,
       },
       Jobs,
       StopJob { id: s("job:1") },

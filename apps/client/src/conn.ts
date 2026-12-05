@@ -109,6 +109,20 @@ type In = {
 const endpoint = () => `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/_stitch/ws`;
 // ------------------------------------------------------------ end ENVELOPE
 
+/** What carries the envelope's text frames: the node's WebSocket, or a web
+ * gateway's end-to-end channel (`relay.ts`), which looks the same. */
+export interface Sock {
+  readonly readyState: number;
+  send(text: string): void;
+  close(): void;
+  onopen: (() => void) | null;
+  onmessage: ((m: { data: unknown }) => void) | null;
+  onclose: (() => void) | null;
+}
+const OPEN = 1;
+/** The node's own WebSocket (a browser's is a `Sock` at run time). */
+const nodeSocket = (): Sock => new WebSocket(endpoint()) as unknown as Sock;
+
 type Frame = { reply: Reply } | { error: string };
 const PAGE = 500;
 /** The list's window: the latest threads. Older ones are read one by one
@@ -119,7 +133,7 @@ const PLACE_LIMIT = 500;
 const FOREST_LIMIT = 5000;
 
 export class WsConn implements Api {
-  private ws: WebSocket | null = null;
+  private ws: Sock | null = null;
   private next = 1;
   private pending = new Map<number, (f: Frame) => void>();
   private followers = new Map<string, Set<(e: Followed) => void>>();
@@ -133,7 +147,13 @@ export class WsConn implements Api {
   private everOpen = false;
   private stopped = false;
 
-  constructor() {
+  /** `open`: the socket to use (the node's WebSocket by default); `reconnect`
+   * false for one that cannot be opened again (a gateway's channel), whose end
+   * is its owner's to handle. */
+  constructor(
+    private open: () => Sock = nodeSocket,
+    private reconnect = true,
+  ) {
     this.connect();
   }
 
@@ -144,7 +164,7 @@ export class WsConn implements Api {
 
   private connect() {
     this.setState(this.everOpen ? "restarting" : "connecting");
-    const ws = new WebSocket(endpoint());
+    const ws = this.open();
     this.ws = ws;
     ws.onopen = async () => {
       console.info("stitch: socket open, saying Hello");
@@ -202,6 +222,11 @@ export class WsConn implements Api {
       this.pending.forEach((f) => f({ error: "connection closed" }));
       this.pending.clear();
       if (this.stopped) return;
+      if (!this.reconnect) {
+        this.stopped = true;
+        this.setState("restarting");
+        return;
+      }
       // A remote browser whose session was revoked or ended: back to the login page.
       void probeSession();
       this.setState("restarting");
@@ -212,7 +237,7 @@ export class WsConn implements Api {
   }
 
   private send(o: Out): boolean {
-    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    if (this.ws?.readyState !== OPEN) return false;
     this.ws.send(JSON.stringify(o));
     return true;
   }
@@ -322,13 +347,13 @@ export class WsConn implements Api {
   follow(thread: string, onEvent: (e: Followed) => void) {
     let set = this.followers.get(thread);
     if (!set) this.followers.set(thread, (set = new Set()));
-    if (set.size === 0 && this.ws?.readyState === WebSocket.OPEN) this.send({ follow: { thread, after: null } });
+    if (set.size === 0 && this.ws?.readyState === OPEN) this.send({ follow: { thread, after: null } });
     set.add(onEvent);
     return () => {
       set.delete(onEvent);
       if (set.size === 0) {
         this.followers.delete(thread);
-        if (this.ws?.readyState === WebSocket.OPEN) this.send({ unfollow: { thread } });
+        if (this.ws?.readyState === OPEN) this.send({ unfollow: { thread } });
       }
     };
   }

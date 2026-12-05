@@ -4,7 +4,7 @@ import "./rich.css";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { signal } from "@preact/signals";
 import type { FileRef, ImageRef, TranscriptEntry } from "../payload";
-import { blobUrl, fileUrl, sizeText } from "./blob";
+import { blobUrl, downloadFile, fileUrl, sizeText, viaRelay } from "./blob";
 import { isLocalAppUrl, remoteSession, where } from "../remote";
 
 type Tool = Extract<TranscriptEntry, { kind: "tool" }>;
@@ -46,7 +46,14 @@ export function Files({ files }: { files: FileRef[] | undefined }) {
   return (
     <div class="files">
       {files.map((f) => (
-        <a key={f.hash} class="fchip dl" href={fileUrl(f)} download={f.name ?? "file"} title={`${f.type} · download`}>
+        <a
+          key={f.hash}
+          class="fchip dl"
+          href={fileUrl(f)}
+          download={f.name ?? "file"}
+          title={`${f.type} · download`}
+          onClick={viaRelay() ? (e) => (e.preventDefault(), void downloadFile(f).catch((err) => alert(String(err)))) : undefined}
+        >
           <span>📄</span> <b>{f.name ?? "file"}</b> <span class="meta">{sizeText(f.bytes)}</span> <span class="get">⬇</span>
         </a>
       ))}
@@ -113,7 +120,7 @@ export function AppFrame({ manifest, name }: { manifest: string; name: string | 
     void p.then(setUrl);
   }, [manifest, away]);
   // A remote browser reaches none of this machine's `.localhost` apps.
-  if (away === "remote" || (url && isLocalAppUrl(url) && remoteSession.value))
+  if (away === "remote" || away === "gateway" || (url && isLocalAppUrl(url) && remoteSession.value))
     return (
       <div class="appframe">
         <div class="apphead">

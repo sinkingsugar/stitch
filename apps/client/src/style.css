@@ -403,3 +403,18 @@ header .backmap { flex: none; align-self: center; white-space: nowrap; }
   .mapcard { top: auto; right: 0; left: 0; bottom: 0; width: auto; max-height: 42vh; border-radius: 16px 16px 0 0; }
   .maphead .mapq { flex: 1; min-width: 120px; }
 }
+/* A web gateway's sign-in (design §2.24, "Through a web gateway"): the relay's QR code. */
+.gw-login { flex: 1; min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px; background: #0e0f12; color: #e8e8ea; }
+.gw-box { width: 100%; max-width: 380px; text-align: center; }
+.gw-box h1 { font-size: 22px; font-weight: 600; margin: 0 0 4px; }
+.gw-host { color: #9a9ca5; margin: 0 0 22px; word-break: break-all; }
+.gw-card { background: #fff; border-radius: 16px; padding: 14px; margin: 0 auto; width: min(300px, 78vw); aspect-ratio: 1; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+.gw-card svg { display: block; width: 100%; height: auto; }
+.gw-card.dim svg { opacity: .12; }
+.gw-hint { margin: 20px 0 6px; color: #c9cad1; }
+.gw-timer { color: #9a9ca5; font-variant-numeric: tabular-nums; margin: 0 0 18px; min-height: 22px; }
+.gw-state { min-height: 22px; margin: 0 0 14px; color: #f0b36b; }
+.gw-box button { background: #2a2c33; border: 1px solid #3a3d46; border-radius: 10px; padding: 9px 18px; }
+.gw-box button:hover { background: #33363e; }
+.gw-box button:disabled { opacity: .5; cursor: default; }
+.gw-note { margin: 22px 0 0; font-size: 12px; color: #6f7280; }

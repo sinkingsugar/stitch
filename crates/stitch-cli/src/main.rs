@@ -1497,7 +1497,8 @@ enum ServiceCommand {
 #[derive(Subcommand)]
 enum ClientCommand {
   /// Let a remote browser in: the text of the QR code its login page shows
-  /// (`stitch://web-login?node=…&c=…`), or its challenge with `--node`.
+  /// (`stitch://web-login?node=…&c=…`), or its challenge with `--node`; or
+  /// a web gateway's (`stitch://web-relay?…`, as `relay`).
   Approve {
     /// The QR code's text, or the challenge.
     login: String,
@@ -1519,6 +1520,29 @@ enum ClientCommand {
     deny: bool,
     /// Approve without asking (for scripts); otherwise the browser is
     /// shown and a terminal asks.
+    #[arg(long, short = 'y')]
+    yes: bool,
+  },
+  /// Let a browser in through a web gateway: the text of the QR code its
+  /// page shows (`stitch://web-relay?g=…&r=…`). The node dials the gateway
+  /// and checks the browser's keys end to end. (`approve` takes these
+  /// links too.)
+  Relay {
+    /// The QR code's text.
+    url: String,
+    /// The node the browser signs in to (default: this one).
+    #[arg(long)]
+    node: Option<String>,
+    /// How long the session lasts: `30m`, `8h`, `7d` (a minute .. 30 days).
+    #[arg(long, default_value = "8h")]
+    ttl: String,
+    /// A name for the session (default: "A browser through <gateway>").
+    #[arg(long)]
+    label: Option<String>,
+    /// The browser may only read: no messages, approvals or changes.
+    #[arg(long)]
+    read_only: bool,
+    /// Connect without asking (for scripts); otherwise a terminal asks.
     #[arg(long, short = 'y')]
     yes: bool,
   },
@@ -1580,6 +1604,24 @@ fn remote_browsers(cli: &Cli, action: &ClientCommand) -> Result<()> {
       deny,
       yes,
     } => {
+      if login
+        .trim()
+        .starts_with(stitch_node::apps::relay::RELAY_URL_PREFIX)
+      {
+        if *deny {
+          println!("Nothing to deny: a gateway's code expires by itself.");
+          return Ok(());
+        }
+        return relay_browser(
+          cli,
+          login,
+          node.as_deref(),
+          ttl,
+          label.clone(),
+          *read_only,
+          *yes,
+        );
+      }
       let (qr_node, challenge) = match parse_login_url(login) {
         Some((n, c, _)) => (Some(n), c),
         None if stitch_node::apps::remote::good_challenge(login.trim()) => {
@@ -1651,6 +1693,24 @@ fn remote_browsers(cli: &Cli, action: &ClientCommand) -> Result<()> {
         }
       }
     }
+    ClientCommand::Relay {
+      url,
+      node,
+      ttl,
+      label,
+      read_only,
+      yes,
+    } => {
+      return relay_browser(
+        cli,
+        url,
+        node.as_deref(),
+        ttl,
+        label.clone(),
+        *read_only,
+        *yes,
+      );
+    }
     ClientCommand::Sessions { node } => {
       let all: Vec<WebSessionInfo> =
         serde_json::from_str(&first(ask(Request::WebSessions { node: node.clone() })?)?)?;
@@ -1672,6 +1732,90 @@ fn remote_browsers(cli: &Cli, action: &ClientCommand) -> Result<()> {
       println!("{n} session(s) revoked.");
     }
   }
+  Ok(())
+}
+
+/// `stitch client relay <url>` (and `approve` of a relay link): the node
+/// dials the gateway the QR code names and runs the handshake with the
+/// browser there.
+fn relay_browser(
+  cli: &Cli,
+  url: &str,
+  node: Option<&str>,
+  ttl: &str,
+  label: Option<String>,
+  read_only: bool,
+  yes: bool,
+) -> Result<()> {
+  use stitch_node::apps::relay::WebRelayLink;
+  use stitch_node::apps::remote::WebSessionInfo;
+  let link = WebRelayLink::parse(url).map_err(|e| format!("`{}`: {e}", url.trim()))?;
+  let ttl_secs = parse_ttl(ttl)?;
+  if ttl_secs == 0 {
+    return Err("a session of no time".into());
+  }
+  let node = node.unwrap_or_default().to_owned();
+  let target = if node.is_empty() {
+    "this node".to_owned()
+  } else {
+    node.clone()
+  };
+  println!(
+    "A browser at {} wants to sign in to {target} ({}, {}).",
+    link.gateway,
+    ttl.trim(),
+    if read_only {
+      "read-only"
+    } else {
+      "full access"
+    }
+  );
+  if !yes {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+      return Err("not a terminal: pass --yes to connect".into());
+    }
+    print!("Let this browser in? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+      println!("Not approved (the code expires by itself).");
+      return Ok(());
+    }
+  }
+  let reply = runtime()?.block_on(async {
+    client(cli)
+      .await?
+      .request(&Request::WebRelayConnect {
+        node,
+        gateway: link.gateway,
+        room: link.room,
+        ticket: link.ticket,
+        browser_pk: link.browser_pk,
+        psk: link.psk,
+        ttl_secs,
+        label,
+        read_only,
+      })
+      .await
+      .map_err(Box::<dyn Error>::from)
+  })?;
+  let line = match reply {
+    Reply::Lines(l) => l.into_iter().next().ok_or("an empty answer")?,
+    Reply::Error(e) => return Err(e.into()),
+    other => return Err(format!("unexpected reply: {other:?}").into()),
+  };
+  let s: WebSessionInfo = serde_json::from_str(&line)?;
+  println!(
+    "Signed in: {}  {}  {}{}  until {}  (through {})",
+    s.id,
+    s.node,
+    s.label,
+    if s.read_only { " [read-only]" } else { "" },
+    s.expires_at,
+    s.host
+  );
   Ok(())
 }
 

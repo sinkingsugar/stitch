@@ -954,6 +954,32 @@ fn first_line(reply: Reply) -> Result<String> {
   }
 }
 
+/// What a web gateway's QR code says (`stitch://web-relay?…`), read and
+/// checked: the arguments of `Stitch::web_relay_connect`.
+#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+pub struct WebRelayLinkFfi {
+  /// The gateway's host (and port): what the browser shows the user.
+  pub gateway: String,
+  pub room: String,
+  pub ticket: String,
+  pub psk: String,
+  pub browser_pk: String,
+}
+
+/// A web gateway's QR code read, or `None` when it is not one (or not a
+/// good one).
+#[uniffi::export]
+pub fn parse_web_relay_url(text: String) -> Option<WebRelayLinkFfi> {
+  let l = stitch_node::apps::relay::WebRelayLink::parse(&text).ok()?;
+  Some(WebRelayLinkFfi {
+    gateway: l.gateway,
+    room: l.room,
+    ticket: l.ticket,
+    psk: l.psk,
+    browser_pk: l.browser_pk,
+  })
+}
+
 /// The media type of an app's attachment (design §2.10): it is shown as
 /// the app, served through `app_serve` at `app_host(hash)`.
 #[uniffi::export]
@@ -3458,6 +3484,47 @@ impl Stitch {
       Reply::Error(e) => Err(StitchError::of(e)),
       other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
     }
+  }
+
+  /// Lets a browser in through a web gateway: the fields of the QR code its
+  /// page shows (`stitch://web-relay?g=<gateway>&r=<room>&t=<ticket>&
+  /// k=<psk>&pk=<browser_pk>`). `node` dials the gateway and runs the
+  /// end-to-end handshake with the browser, for `ttl_secs` (clamped to a
+  /// minute .. 30 days), read-only or not; its session once the browser
+  /// confirmed the keys. Listed by `web_sessions`, ended by
+  /// `web_session_revoke`, as the remote host's.
+  #[allow(clippy::too_many_arguments)]
+  pub async fn web_relay_connect(
+    &self,
+    node: String,
+    gateway: String,
+    room: String,
+    ticket: String,
+    browser_pk: String,
+    psk: String,
+    ttl_secs: u64,
+    label: Option<String>,
+    read_only: bool,
+  ) -> Result<WebSessionFfi> {
+    if ttl_secs == 0 {
+      return Err(StitchError::of("a session of no time"));
+    }
+    let reply = self
+      .request(Request::WebRelayConnect {
+        node,
+        gateway,
+        room,
+        ticket,
+        browser_pk,
+        psk,
+        ttl_secs,
+        label: label.filter(|l| !l.trim().is_empty()),
+        read_only,
+      })
+      .await?;
+    let s: stitch_node::apps::remote::WebSessionInfo =
+      serde_json::from_str(&first_line(reply)?).map_err(StitchError::of)?;
+    Ok(s.into())
   }
 
   /// The remote browser sessions of `node`, or of every node that answers

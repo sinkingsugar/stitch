@@ -101,6 +101,12 @@ notify-rust = "4.18.2"
 # The remote web client's login page (`apps::remote`): its QR code, drawn
 # as SVG by hand (no renderer features).
 qrcode = { version = "0.14.1", default-features = false }
+# The web gateway relay (`apps::relay`): an outbound WebSocket over TLS to
+# the gateway, verified against the Mozilla roots (rustls' ring provider,
+# as everywhere else in the node).
+tokio-rustls = { version = "0.26.6", default-features = false }
+rustls-pki-types = "1.15.1"
+webpki-roots = "1.0.12"
 
 [target.'cfg(any(target_os = "ios", target_os = "visionos"))'.dependencies]
 security-framework = "3.7.0"

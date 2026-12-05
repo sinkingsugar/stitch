@@ -264,8 +264,9 @@ pub struct NodeHandle {
 }
 
 impl NodeHandle {
-  /// For tests in the crate (`apps::ws`'s, `detached`'s).
-  #[cfg(test)]
+  /// For tests in the crate (`apps::ws`'s, `detached`'s) and the relay's
+  /// test entry (`apps::relay`).
+  #[cfg_attr(mobile, allow(dead_code))]
   pub(crate) fn shared(&self) -> &Arc<Shared> {
     &self.shared
   }
@@ -5617,6 +5618,21 @@ pub(crate) enum Question {
   WebSessions,
   /// Revokes one (by ID) or all: `Reply::Lines`, how many.
   WebSessionRevoke { id: Option<String> },
+  /// Lets a browser in through a web gateway (design §2.24, "Through a
+  /// web gateway"), as the asking node's user: this node dials the
+  /// gateway and runs the end-to-end handshake (`apps::relay`).
+  /// `Reply::Lines` with the `apps::remote::WebSessionInfo` as JSON once
+  /// the browser confirmed the keys, or `Reply::Error`.
+  WebRelayConnect {
+    gateway: String,
+    room: String,
+    ticket: String,
+    browser_pk: String,
+    psk: String,
+    ttl_secs: u64,
+    label: Option<String>,
+    read_only: bool,
+  },
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -5646,6 +5662,7 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
       | Question::WebSessions
       | Question::WebSessionRevoke { .. }),
     ) => crate::apps::remote::answer(s, peer, q),
+    Ok(q @ Question::WebRelayConnect { .. }) => crate::apps::relay::answer(s, peer, q).await,
     Err(e) => Reply::Error(format!("a question this node does not know: {e}")),
   };
   postcard::to_stdvec(&reply).unwrap_or_default()
@@ -7149,6 +7166,20 @@ where
             )));
           }
           crate::apps::remote::request(s, r).await
+        }
+        .await
+      }
+      r @ Request::WebRelayConnect { .. } => {
+        async {
+          // Letting a browser in is the user's alone: never a thread's
+          // commands, however detached, nor a remote browser.
+          if let Err(why) = crate::peer::the_user_alone(s, peer).await {
+            return Err(Error::Config(why.replace(
+              "answers this question",
+              "signs a browser in",
+            )));
+          }
+          crate::apps::relay::request(s, r).await
         }
         .await
       }

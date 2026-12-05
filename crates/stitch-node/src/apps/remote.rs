@@ -241,6 +241,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::ScreenDetach
     | Request::WebLoginInspect { .. }
     | Request::WebLoginApprove { .. }
+    | Request::WebRelayConnect { .. }
     | Request::WebSessionRevoke { .. } => false,
   }
 }
@@ -259,6 +260,7 @@ pub fn remote_allows(r: &Request) -> bool {
       | Request::Ssh { .. }
       | Request::WebLoginInspect { .. }
       | Request::WebLoginApprove { .. }
+      | Request::WebRelayConnect { .. }
       | Request::WebSessions { .. }
       | Request::WebSessionRevoke { .. }
       | Request::Client
@@ -1094,6 +1096,62 @@ mod desktop {
         }
       }
       n
+    }
+
+    /// A session for a browser through a web gateway at `host` (design
+    /// §2.24, "Through a web gateway", `apps::relay`): made at once, as the
+    /// approver let it in; it lives while its relay connection does. Its
+    /// token is never handed out (the relay's keys are its credential), so
+    /// no cookie can name it.
+    pub(crate) fn relay_session(
+      &self,
+      node: &str,
+      host: &str,
+      ttl_secs: u64,
+      label: Option<String>,
+      read_only: bool,
+      approved_by: &str,
+    ) -> crate::Result<(WebSessionInfo, Current)> {
+      let ttl = clamp_ttl(ttl_secs).ok_or_else(|| Error::Config("a session of no time".into()))?;
+      let now = Instant::now();
+      let created = jiff::Timestamp::now();
+      let expires_at = created
+        .checked_add(jiff::SignedDuration::from_secs(ttl as i64))
+        .unwrap_or(created);
+      let label = label
+        .map(|l| clean(&l, 80))
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| clean(&format!("A browser through {host}"), 80));
+      let session = Session {
+        id: format!("rs-{}", random_hex(4)?),
+        token: random_hex(32)?,
+        host: clean(host, 260),
+        label,
+        approved_by: clean(approved_by, 80),
+        created_at: created,
+        expires_at,
+        expires_instant: now + Duration::from_secs(ttl),
+        read_only,
+        revoked_tx: watch::channel(false).0,
+      };
+      let info = session.info(node);
+      let current = Current {
+        id: session.id.clone(),
+        label: session.label.clone(),
+        expires_at,
+        read_only,
+        token: session.token.clone(),
+        revoke: session.revoked_tx.subscribe(),
+        expires_instant: session.expires_instant,
+      };
+      let mut g = self.lock();
+      g.prune(now);
+      while g.sessions.len() >= MAX_SESSIONS {
+        let old = g.sessions.remove(0);
+        old.revoke();
+      }
+      g.sessions.push(session);
+      Ok((info, current))
     }
 
     /// Revokes the session this token is (a browser signing out).

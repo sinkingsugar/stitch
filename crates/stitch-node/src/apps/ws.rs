@@ -78,6 +78,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
@@ -176,7 +177,7 @@ pub(crate) fn upgrade(
         .max_frame_size(Some(MAX_MESSAGE));
       let ws =
         WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-      session(&s, ws, remote).await;
+      session(&s, ws, remote, None).await;
     }
   });
   Response {
@@ -207,6 +208,26 @@ struct In {
   /// (`Interject`, `Retract`, `Interrupt`, `Suspend`): the `id` of the
   /// chat's request. Without it, the newest chat running here.
   to: Option<u64>,
+  /// A relay session's (`apps::relay`): a blob read, through the socket.
+  blob_get: Option<BlobGet>,
+  /// A relay session's: a file the user attached, stored.
+  blob_put: Option<BlobPut>,
+  /// A relay session's: sign this browser out, now.
+  logout: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct BlobGet {
+  req: u64,
+  hash: String,
+}
+
+#[derive(Deserialize)]
+struct BlobPut {
+  req: u64,
+  #[serde(default)]
+  name: Option<String>,
+  data: String,
 }
 
 #[derive(Deserialize)]
@@ -694,9 +715,33 @@ async fn deltas(
   }
 }
 
-async fn session<S>(s: &Arc<Shared>, ws: WebSocketStream<S>, mut remote: Option<RemoteGuard>)
+/// A browser's session through a web gateway (`apps::relay`), once its
+/// handshake passed: `ws` is the relay's connection, sealed (text in and
+/// out), `id` its session in `RemoteAuth`.
+pub(crate) async fn relay_session<T>(s: &Arc<Shared>, ws: T, guard: RemoteGuard, id: String)
 where
-  S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+  T: futures_util::Stream<Item = Result<Message, WsError>>
+    + futures_util::Sink<Message, Error = WsError>
+    + Unpin
+    + Send
+    + 'static,
+{
+  session(s, ws, Some(guard), Some(id.clone())).await;
+  // A relay's session lives with its connection: nothing can take it up
+  // again (no cookie, the keys gone), so it goes from the list.
+  s.apps.remote.revoke(Some(&id));
+}
+
+/// Serves one connection: the direct WebSocket (`upgrade`) or a relay's
+/// sealed one (`relay_session`, `relay` its session's ID), alike: what
+/// either carries is text frames of this protocol.
+async fn session<T>(s: &Arc<Shared>, ws: T, mut remote: Option<RemoteGuard>, relay: Option<String>)
+where
+  T: futures_util::Stream<Item = Result<Message, WsError>>
+    + futures_util::Sink<Message, Error = WsError>
+    + Unpin
+    + Send
+    + 'static,
 {
   let (mut sink, mut incoming) = ws.split();
   let (tx, mut queue) = mpsc::unbounded_channel::<Message>();
@@ -795,6 +840,12 @@ where
       }
       m = incoming.next() => match m {
         Some(Ok(m)) => m,
+        // A relay frame that does not open (forged, replayed, out of
+        // order): nothing more goes out.
+        Some(Err(_)) if relay.is_some() => {
+          cut = true;
+          break;
+        }
         _ => break,
       },
     };
@@ -821,6 +872,48 @@ where
         continue;
       }
     };
+    if let (Some(true), Some(session)) = (m.logout, relay.as_ref()) {
+      // Signed out from the page: revoked here (its listing goes), and
+      // the connection cut at once.
+      s.apps.remote.revoke(Some(session));
+      cut = true;
+      break;
+    }
+    if relay.is_some() && (m.blob_get.is_some() || m.blob_put.is_some()) {
+      if !greeted {
+        say(None, "the first message is `Hello`".into());
+        break;
+      }
+      use std::sync::atomic::Ordering::SeqCst;
+      if acting.fetch_add(1, SeqCst) >= ACTIONS {
+        acting.fetch_sub(1, SeqCst);
+        let req = m
+          .blob_get
+          .as_ref()
+          .map(|b| b.req)
+          .or(m.blob_put.as_ref().map(|b| b.req));
+        let key = if m.blob_get.is_some() {
+          "blob"
+        } else {
+          "blob_stored"
+        };
+        let _ = out.send(text(&json!({key: {"req": req, "ok": false,
+          "error": format!("busy: {ACTIONS} actions running on this connection")}})));
+        continue;
+      }
+      let (s, out, count) = (s.clone(), out.clone(), acting.clone());
+      let (get, put) = (m.blob_get, m.blob_put);
+      running.spawn(async move {
+        let frame = match (get, put) {
+          (Some(g), _) => json!({"blob": relay_blob_get(&s, g).await}),
+          (_, Some(p)) => json!({"blob_stored": relay_blob_put(&s, p, read_only).await}),
+          _ => Value::Null,
+        };
+        let _ = out.send(text(&frame));
+        count.fetch_sub(1, SeqCst);
+      });
+      continue;
+    }
     if let Some(request) = m.request {
       let Some(id) = m.id else {
         say(None, "a request needs an `id`".into());
@@ -1055,7 +1148,13 @@ where
     } else {
       say(
         m.id,
-        "nothing to do: `request`, `follow`, `unfollow`, `watch` or `calls`".into(),
+        if relay.is_some() {
+          "nothing to do: `request`, `follow`, `unfollow`, `watch`, `calls`, `blob_get`, \
+           `blob_put` or `logout`"
+            .into()
+        } else {
+          "nothing to do: `request`, `follow`, `unfollow`, `watch` or `calls`".into()
+        },
       );
     }
   }
@@ -1078,6 +1177,86 @@ where
   let _ = out.send(Message::Close(None));
   drop(out);
   let _ = writer.await;
+}
+
+/// `blob_get` through a relay: the blob (fetched from a peer when this node
+/// does not hold it), its type by its bytes (an image's, else
+/// `application/octet-stream`), base64; at most `relay::MAX_BLOB`.
+async fn relay_blob_get(s: &Arc<Shared>, g: BlobGet) -> Value {
+  use base64::Engine;
+  let fail = |why: &str| json!({"req": g.req, "ok": false, "error": why});
+  let text = if g.hash.starts_with("blake3:") {
+    g.hash.clone()
+  } else {
+    format!("blake3:{}", g.hash)
+  };
+  let Ok(hash) = text.parse::<stitch_records::BlobHash>() else {
+    return fail("no such file");
+  };
+  if !s.state().blobs.contains(&hash) {
+    crate::node::fetch_blobs(s, std::slice::from_ref(&hash)).await;
+  }
+  let path = s.state().blobs.path(&hash);
+  match tokio::fs::metadata(&path).await {
+    Ok(m) if m.len() > super::relay::MAX_BLOB as u64 => {
+      return fail("too large for the relay (16 MB at most)");
+    }
+    Ok(_) => {}
+    Err(_) => return fail("no such file"),
+  }
+  let Ok(bytes) = tokio::fs::read(&path).await else {
+    return fail("no such file");
+  };
+  // Its frame must fit too: base64 is a third larger.
+  if bytes.len().div_ceil(3) * 4 + 256 > super::relay::MAX_PLAINTEXT {
+    return fail("too large for the relay");
+  }
+  let mime = stitch_providers::media::sniff_image(&bytes).unwrap_or("application/octet-stream");
+  json!({
+    "req": g.req,
+    "ok": true,
+    "mime": mime,
+    "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+  })
+}
+
+/// `blob_put` through a relay: a file the user attached, stored; its hash
+/// (`blake3:…`), which `Request::Chat` takes.
+async fn relay_blob_put(s: &Arc<Shared>, p: BlobPut, read_only: bool) -> Value {
+  use base64::Engine;
+  let fail = |why: &str| json!({"req": p.req, "ok": false, "error": why});
+  if read_only {
+    return fail(super::remote::READ_ONLY);
+  }
+  if p.data.len() > super::relay::MAX_BLOB.div_ceil(3) * 4 + 4 {
+    return fail("a file of at most 16 MB through the relay");
+  }
+  let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(p.data.as_bytes()) else {
+    return fail("not base64");
+  };
+  if bytes.is_empty() {
+    return fail("an empty file");
+  }
+  if bytes.len() > super::relay::MAX_BLOB {
+    return fail("a file of at most 16 MB through the relay");
+  }
+  let kind = match stitch_providers::media::sniff_image(&bytes) {
+    Some(k) => k.to_owned(),
+    None => crate::node::file_type(p.name.as_deref(), &bytes),
+  };
+  let n = bytes.len();
+  let state = s.state().clone();
+  match tokio::task::spawn_blocking(move || state.blobs.put_bytes(&bytes)).await {
+    Ok(Ok(hash)) => json!({
+      "req": p.req,
+      "ok": true,
+      "hash": hash.to_string(),
+      "type": kind,
+      "bytes": n,
+    }),
+    Ok(Err(e)) => fail(&e.to_string()),
+    Err(_) => fail("the store did not answer"),
+  }
 }
 
 #[cfg(test)]
