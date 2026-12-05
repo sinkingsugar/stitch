@@ -1,115 +1,253 @@
-# Vault prototype protocol v3
+# Vault prototype protocol v4 (draft, in review)
 
-Local experimental format, not a production compatibility/security promise; it may change again before it freezes. v3 (2026-10-27) replaced one-object-per-item with content-defined chunks in padded packs. No connection to a running Stitch store. `stitch-vault` handles bytes and returns an inert read-only recovery dataset; the hosted service (a Cloudflare Worker, Fragcolor's, not in this repository) is tested under Miniflare (real workerd, emulated R2 + SQLite DO). v2 (2026-10-27) replaced v1 after Claude's adversarial review: v1 recovery accepted replayed commits and commits from never-enrolled keys, and one reused name made every recovery fail.
+**Status:** specification only, for review before implementation (2026-12-05). The code still implements v3 ([vault-protocol-v3.md](vault-protocol-v3.md), archived). Local experimental format, not a production compatibility or security promise. No connection to a running Stitch store: `stitch-vault` handles bytes and returns an inert read-only recovery dataset; the hosted service (a Cloudflare Worker, Fragcolor's, not in this repository) is tested under Miniflare.
+
+v4 makes the vault post-quantum: **hybrid sealing** (X25519 + ML-KEM-768, as X-Wing) for every envelope that carries a content root, and **dual signatures** (Ed25519 + ML-DSA-65, both required) on every membership statement, commit, checkpoint and request. It also makes epoch rotation scale, so a later compromise of a device, a kit or a root is handled by rotating, not by another format break.
+
+## What changes from v3
+
+- **Clean break.** v4 reads no v3 data and keeps no v3 code paths. A v3 vault's root envelopes were sealed to X25519 alone and sit on the service: treat them as harvested (a future quantum adversary opens them and every v3 chunk). v4 starts a **new vault**: a new kit (fresh seed, new 32-byte vault ID), fresh device keys, a fresh epoch-1 root; content is re-encrypted from the node's own store, never copied as v3 ciphertext. No v4 key is derived from v3 material. Once the v4 vault is complete, the v3 vault is deleted.
+- **Keys.** Every signer (the kit's anchor, every device) has a dual signing key, Ed25519 + ML-DSA-65; every recipient (the kit, every device) an X-Wing sealing key. All derive from one 32-byte seed per kit or device. Keys are named by a 32-byte **key ID** (a hash of the dual public key); full public keys travel once, in the statement that introduces them.
+- **Vault ID** = SHA256 of the genesis anchor's *dual* public key (32 bytes, was 16 bytes of Ed25519's).
+- **Envelopes** carry one root (fixed size); earlier roots are reached through a per-epoch **history link** sealed under the newer root, so a rotation costs one envelope per member however many epochs exist (v3 resealed every root to every member).
+- **Commits** name the membership state they were made against (`members`, `members_head`), as checkpoints already did, so the epoch a commit uses is checkable.
+- **Encoding.** 32-byte identifiers and digests stay lowercase hex; bulky material (public keys, envelopes, signatures, links) is unpadded base64url.
+- **Limits** rise for the larger keys and signatures (see *Limits and sizes*); `GET /members` is paged.
+- `VERSION = 4`; every label says `v4`; kit text `sv4:`, device secret text `sd4:`; `EPOCH = 1` is gone (rotation is part of v4).
+
+## Threat model, post-quantum
+
+- **Harvest now, decrypt later:** anything sealed today may be stored by the service or an eavesdropper and opened by a future quantum computer. Content keys are symmetric (ChaCha20-Poly1305, HMAC-SHA256, HKDF-SHA256 with 256-bit keys: fine against Grover); the exposure was the **root envelopes** (X25519). v4 seals them with X-Wing: a break needs both X25519 and ML-KEM-768 broken.
+- **Forge later:** the membership log and commit chains are long-lived and verified again at every recovery; a forged genesis, `add` or `anchor` statement years later would hand an attacker the vault. Every signature is dual and verification requires both: forging needs both Ed25519 and ML-DSA-65 broken (or a SHA-256 second preimage of the vault ID). Since the Ed25519 halves are public on the service, a future Ed25519 break alone must, and does, grant nothing.
+- **Request authentication** is live (a captured request is spent once and expires in minutes), but a future Ed25519 break would let anyone derive a device's Ed25519 key from the public log; requests therefore carry dual signatures too (see *Service routes*).
+- Unchanged from v3: a malicious service can withhold, roll back to a consistent prefix (caught by pins), choose the cross-device order, and see metadata.
+
+## Primitives and encodings
+
+| Use | Primitive | Crate (Rust) |
+|---|---|---|
+| Content: chunk/pack/manifest sealing, history links, envelopes' AEAD | ChaCha20-Poly1305 | ring |
+| KDF, MAC, hashes | HKDF-SHA256, HMAC-SHA256, SHA-256 | ring |
+| Signatures | Ed25519 (RFC 8032) **and** ML-DSA-65 (FIPS 204, pure, deterministic variant, empty context) | ring; `ml-dsa` 0.1.2 |
+| Sealing KEM | X-Wing (draft-connolly-cfrg-xwing-kem-11: ML-KEM-768 + X25519, SHA3-256 combiner) | `x-wing` 0.1.1 (on `ml-kem` 0.3.x and `x25519-dalek` 3, both already in `Cargo.lock`) |
+
+Sizes (bytes → characters as encoded): key ID, vault ID, hashes 32 → 64 hex; dual public signing key (`ed25519_pk 32 ‖ mldsa65_pk 1952`) 1984 → 2646 b64u; X-Wing public key (`mlkem768_ek 1184 ‖ x25519_pk 32`) 1216 → 1622 b64u; dual signature (`ed25519_sig 64 ‖ mldsa65_sig 3309`) 3373 → 4498 b64u; envelope 1172 → 1563 b64u; history link 48 → 64 b64u. Decoders accept exactly these lengths (base64url without padding, canonical: re-encoding gives the same text).
 
 ## Keys
 
-ring's OS randomness, HKDF-SHA256, HMAC-SHA256, SHA256, ChaCha20-Poly1305 and Ed25519; x25519-dalek for sealing. Three kinds of secret, never mixed:
+Four kinds of secret, never mixed: the kit seed, device seeds, epoch roots, and per-envelope KEM randomness.
 
-- **Epoch roots** (32 random bytes each): content keys. HKDF salt = vault ID, input = the epoch's root, info `stitch vault v3 {purpose}` (`dedup`, `aead`). Every pack and commit names its epoch; chunk IDs and keys are per epoch.
-- **Device keys**: an Ed25519 signing key (commits, and statements if the device is an admin) and an X25519 sealing key (opens envelopes sealed to it).
-- **The recovery kit**: one 32-byte seed, independent of the roots. HKDF (salt `stitch vault kit v3`) derives the **anchor** (Ed25519, may sign membership) and the kit's X25519 sealing key. Text `sv2:{vault}:{seed}:{checksum}` (checksum = first 8 bytes of SHA256 of the rest; catches transcription errors only). The **vault ID is the first 16 bytes of SHA256 of the first kit's anchor**, so the vault ID alone identifies the true genesis: no other trust anchor is needed by a device or a replacement kit.
+### Seeds and derived keys
 
-Roots travel only inside **envelopes**: ephemeral X25519 to the recipient's key, HKDF (salt vault, input shared ‖ ephemeral ‖ recipient, info `envelope {to}`), ChaCha20-Poly1305 with AAD `stitch vault envelope v3\n{vault}\n{to}\n`; the plaintext lists every root the recipient may read. Secrets live in zeroizing memory, are never Debug/Serialize, logged or sent in the clear. Possession of a kit grants no service access by itself.
-
-Cross-language known-answer vector: `crates/stitch-vault/fixtures/crypto-v3.json`, computed by Node/OpenSSL (`crypto.test.js`) and checked by Rust (kit anchor and sealing key, vault ID from the anchor, epoch subkeys, chunk ID, per-chunk key, Padmé frame, AEAD).
-
-## Object format
-
-Designed against the measured mix of a real Stitch store (gamer, 2026-10-27, stats only, nothing read or copied): 19,476 files, 1.62 GB; records p50 610 B / p99 21 KB, transcript segments p50 13 KB / p99 193 KB, blobs p50 4.8 KB / p99 3 MB, max 14 MB; only 55 files of 4 MiB or more, but 21% of the bytes. Scaled to 100 GB that is ~1.2M items.
-
-- **Items** (a record, transcript segment, blob or file, `kind` informational) are cut into **chunks** by FastCDC (v2020; min 1 MiB, average 4 MiB, max 16 MiB, the algorithm's largest bounds). Items up to 1 MiB are one chunk. An edit re-uploads only the chunks around it (tested: a 40 MiB file with an insertion in the middle uploads < 1/3 again; unit test: at most 2 chunks change).
-- **Chunk ID** = HMAC(dedup key, `chunk` || NUL || SHA256(plaintext)): vault-keyed, kind-free, so identical bytes are stored once per vault; nothing is comparable across vaults.
-- **Sealed chunk** = 12-byte random nonce || ChaCha20-Poly1305(frame), key = HMAC(aead key, `stitch vault chunk key v3\n{epoch}\n{id}\n`), AAD `stitch vault chunk v3\n{vault}\n{epoch}\n{id}\n`. Frame = data || 0x80 || zeros to the **Padmé** length of len+1 (leaks O(log log n) bits; overhead with AEAD on the measured mix: 1.31%). Opening checks AEAD, padding and the keyed ID. One key per chunk identity: random nonces only repeat across encryptions of the same plaintext.
-- **Pack** = sealed chunks back to back, zero filler, then the sealed **index** (`{version: 3, chunks: [{id, offset, length}]}`, same sealing with `pack index` labels and the pack ID). The filler pads the whole object to a Padmé length. A pack is closed when the next chunk would pass **16 MiB** (one 16 MiB chunk may stand alone); objects are at most 40 MiB. Pack IDs are random (packs are arbitrary groupings). The server sees pack sizes (Padmé-rounded), counts and timing, and at recovery which byte ranges are read.
-- **Manifest**: encrypted JSON `{version: 3, entries: [{name, item}]}`, `item` = `{kind, size, chunks: [chunk IDs]}` or `null` (a tombstone). Stored as a chunk in one of its commit's packs. Items name chunk IDs, never locations, so repacking (phase 3) moves chunks without rewriting manifests: locations come from pack indexes.
-- A writer keeps the set of chunk IDs already in the vault and packs only new chunks; the set advances only when the commit is accepted. Concurrent devices may both store a chunk (harmless; repacking deduplicates).
-
-**Pack size (16 MiB)**, modelled on the measured mix at 100 GB: unpacked ~1.2M PUTs ($5.43 once); 4 MiB packs ~24,000 ($0.11), 8 MiB ~12,000 ($0.05), **16 MiB ~6,000 ($0.03)**, 32 MiB ~3,000. 16 MiB keeps PUTs on the order of 10^4, uploads in one streamed request (Workers accept 100 MB bodies, so no multipart), and a lost upload costs at most one pack. Recovery never needs whole packs: one ranged read per index, per manifest, and per run of consecutive chunks of an item (runs up to 32 MiB).
-
-## Membership, admission and rotation
-
-A hash-chained log of statements (`members.rs`); one signed-text shape for all:
+A kit or a device is one 32-byte random seed. Its keys come from HKDF-SHA256 with a per-kind salt and one info per key:
 
 ```
-stitch vault member v3\n{vault}\n{seq}\n{previous}\n{action}\n{signer}\n{device}\n{role}\n{seal}\n{through}\n{epoch}\n{anchor}\n
-{to}\t{sealed}\n   (one line per envelope, sorted by recipient)
+PRK = HKDF-Extract(salt = "stitch vault kit v4"  (kit)  |  "stitch vault device v4"  (device), IKM = seed)
+ed25519 seed   = HKDF-Expand(PRK, "ed25519 sign",   32)   → RFC 8032 private key (ring: Ed25519KeyPair::from_seed_unchecked)
+ml-dsa-65 xi   = HKDF-Expand(PRK, "ml-dsa-65 sign", 32)   → FIPS 204 ML-DSA.KeyGen_internal(xi) (ml-dsa: SigningKey::<MlDsa65>::from_seed)
+x-wing seal sk = HKDF-Expand(PRK, "x-wing seal",    32)   → X-Wing private key (x-wing: DecapsulationKey::new)
 ```
 
-- `genesis` (seq 1, signed by the anchor it names, which the vault ID must commit to): the kit's sealing key and epoch 1's root sealed to `kit`.
-- `add`: a device, its role (`admin`, `writer`, `reader`) and sealing key; seals it every current root. An `admin` signed by an admin device alone is admitted as a `writer` and promoted at `at + 7 d` (a delayed action, cancellable; applied only if the device is still current); at once when the kit signs or co-signs, or two admins co-sign under `approvals2`.
-- `revoke`: a device and `through`, its last valid commit sequence.
-- `epoch`: rotation. A fresh root for epoch e+1, sealed together with all earlier roots to **every** current device and the kit (anything else is refused). Old epochs stay readable to those holders; the revoked device holds only the roots it had.
-- `anchor`: kit replacement. A new kit's anchor and sealing key; the old kit stops signing and opens nothing sealed after it.
+X-Wing derives its two halves from its 32-byte private key by the draft's own expansion: `SHAKE256(sk, 96)` = `d ‖ z` (64 bytes, ML-KEM-768.KeyGen_internal(d, z); ml-kem: `DecapsulationKey768::from_seed`) ‖ the X25519 private key (32). So each kit and device holds four keys (Ed25519, ML-DSA-65, ML-KEM-768, X25519) from one seed, every derivation deterministic and standard (FIPS 203/204 seed formats; the same seeds import into OpenSSL as PKCS#8 seed-only keys, which is how the vectors are cross-checked). The kit's keys are independent of the vault ID (which is derived from them).
 
-**Who may sign:** the current anchor (the kit) or a current admin device. Ordinary writers and readers cannot: the service refuses to store such a statement (403) and recovery rejects it. **Who posts:** an admin device with its own service credential; the service checks signature, chain and transition, applies revocations to credentials, and never authors a statement. The local bootstrap token (`ADMIN_TOKEN`, `LOCAL_PROTOTYPE` only) remains to post a vault's genesis and admit and enroll its first admin; production enrollment replaces it (phase 5).
+- **Key ID** of a signer = `SHA256("stitch vault key v4\n" ‖ ed25519_pk ‖ mldsa65_pk)`, hex. Statements, commits, checkpoints and requests name signers and devices by key ID.
+- **Vault ID** = `SHA256("stitch vault id v4\n" ‖ ed25519_pk ‖ mldsa65_pk)` of the **genesis kit's anchor** (its dual public key), hex, 32 bytes. The genesis statement carries that public key; a verifier accepts it only if it hashes to the vault ID and both of the genesis signatures verify under it. Forging a genesis for a known vault ID so needs a SHA-256 second preimage, or both signature schemes broken; an Ed25519 break or an ML-DSA break alone is not enough. 32 bytes, not 16: a 128-bit ID would leave a 2^64 quantum (Grover) second-preimage search.
+- The **anchor** is the kit's dual signing key (it may sign membership); the kit's X-Wing key opens the kit's envelopes. A replacement kit (`anchor` statement) has its own seed; the vault ID keeps naming the genesis kit's anchor.
 
-**Delayed destructive actions.** The signed text continues after `{anchor}` with `{at}\n{target}\n{cosigner}\n{commitment}\n` (signing time in ms, the statement a `cancel` cancels, an optional co-signer whose `cosignature` covers the same text). Actions `delete` (the vault), `settings` that shortens retention, `revoke` of an admin, `add` of an admin by an admin device alone, and `anchor` are destructive: they join the state's `pending` list and take effect at `at + 7 days`, in statement order, if not cancelled and if their signer is then still the anchor or a current admin; with `approvals2` and a valid co-signature by a distinct admin (or the kit) they apply at once. `cancel` (any admin or the kit) removes a pending action. `freeze` (immediate, any admin or the kit; `through` = last valid commit sequence) suspends a device: no access, no signing, left out of `epoch` envelopes; `unfreeze` lifts it and seals the device the keyring, but a freeze by the kit only the kit can lift. Statement times must be within ±5 minutes of the service clock and not before the previous statement's. Before applying a statement, every pending action due by its time is applied; a verifier finally applies those due by its own clock. `GET /members` returns `{members, pending, deleted}`; a deleted vault answers 410 everywhere.
+### Text forms
 
-**Recovery kit after rotation:** no new kit is needed. Every `epoch` statement seals the full keyring to the kit's sealing key, and, while a kit replacement waits, to the next kit (`nextkit`); `genesis` and `epoch` carry `commitment` = SHA256(`stitch vault root v3\n{vault}\n{epoch}\n` ‖ root), which every holder checks for every root it opens (and never replaces a root it holds). The kit's envelope is deterministic (ephemeral key and nonce derived from the epoch root, the statement and the plaintext), so devices holding the roots can recompute it and detect a garbled one. A lost or exposed kit is replaced with an `anchor` statement.
+- **Kit:** `sv4:{vault}:{seed}:{checksum}`: vault ID (64 hex), seed (64 hex), checksum = the first 8 bytes of SHA256 of `sv4:{vault}:{seed}` (16 hex); 150 characters. The checksum catches transcription errors only. A genesis kit's vault ID is also derivable from its seed; a replacement kit's is not, which is why the text carries it (a kit whose seed does not derive its vault ID can only be a replacement, and is trusted only once an `anchor` statement in that vault's verified log names its key).
+- **Device secret:** `sd4:{seed}:{checksum}` (64 hex, checksum as above over `sd4:{seed}`), for an owner-only key file. The chain head is not in it.
+- Secrets live in zeroizing memory (`ml-dsa`, `ml-kem` and `x-wing` with their `zeroize` features), are never Debug/Serialize, logged or sent in the clear. Possession of a kit grants no service access by itself.
 
-**What this protects:** commits by keys never admitted, statements by non-admins, and content after a rotation are rejected or unreadable for revoked devices. A revoked device and a colluding service can still present a forked log from before the revocation; callers pin `minimum_members` to catch it.
+### Epoch roots
+
+32 random bytes per epoch; content keys derive from the root: HKDF salt = vault ID (32 bytes), IKM = the root, info `stitch vault v4 {purpose}` (`dedup`, `aead`). Each epoch's root is committed in the statement that creates it: `commitment = SHA256("stitch vault root v4\n{vault}\n{epoch}\n" ‖ root)`; every holder checks every root it opens against it and never replaces a root it holds.
+
+## Dual signatures
+
+Every signed object has one canonical signing text `M` (below). Its signature is
+
+```
+signature = base64url( Ed25519.Sign(ed25519_sk, M) ‖ ML-DSA-65.Sign(mldsa_sk, M, ctx = "") )     (64 + 3309 bytes)
+```
+
+- ML-DSA-65 is FIPS 204 ML-DSA.Sign (pure, not HashML-DSA), **deterministic variant** (rnd = 0^32), empty context string: domain separation is the first line of every signing text (`stitch vault {member|commit|checkpoint|request} v4`), which no other use of these keys signs. Deterministic so that, like Ed25519, the same text always gives the same signature: retried publications are byte-identical, the service's replay table can key on content, and the vectors are known answers.
+- **Verification** decodes exactly 3373 bytes, looks the signer's dual public key up by key ID (the membership state, or the statement that introduces it), and requires **both** RFC 8032 Ed25519 verification and FIPS 204 ML-DSA.Verify (empty context) over `M` to pass. There is no single-algorithm mode, no algorithm field and no negotiation: nothing to downgrade.
+- Chain links hash the signing text, never the signature (`previous` = SHA256(M)), as in v3.
+- Co-signatures (`cosignature`) are dual signatures by the co-signer over the same `M`.
+
+## Envelopes (hybrid sealing)
+
+An envelope seals one epoch root to one recipient's X-Wing public key `pk` (1216 bytes), inside a membership statement at position `seq`, addressed `to` = the recipient device's key ID, `kit` or `nextkit`.
+
+```
+(ss, ct) = X-Wing.Encaps(pk, eseed)                 eseed: 64 random bytes (32 for ML-KEM, 32 for the X25519 ephemeral);
+                                                    the kit's envelopes derive it (below)
+           ss = SHA3-256(ss_mlkem ‖ ss_x25519 ‖ ct_x25519 ‖ pk_x25519 ‖ "\.//^\")    (X-Wing's combiner)
+           ct = ct_mlkem (1088) ‖ ct_x25519 (32)
+PRK       = HKDF-Extract(salt = vault ID (32 bytes), IKM = ss ‖ ct ‖ pk)
+key‖nonce = HKDF-Expand(PRK, info = "stitch vault envelope v4\n{vault}\n{to}\n{seq}\n", 44)      (32 + 12)
+body      = ChaCha20-Poly1305(key, nonce, AAD = "stitch vault envelope v4\n{vault}\n{to}\n{seq}\n",
+                              plaintext = epoch (u32 big-endian) ‖ root (32))
+sealed    = base64url(ct ‖ body)                    1120 + 36 + 16 = 1172 bytes
+```
+
+- The combiner is X-Wing's (standard, with its security analysis: ML-KEM-768's ciphertext is not hashed because ML-KEM is ciphertext-binding). Our KDF still binds everything on top: the whole ciphertext (both halves) and the recipient's whole public key go into the extract, and vault, recipient and statement position into info and AAD. An envelope so opens only for the key it was sealed to, in the statement and slot it was sealed for.
+- Each AEAD key is used once (fresh KEM output per envelope), so the derived nonce is safe; the kit's deterministic envelopes are identical exactly when their inputs are (same root, recipient, slot).
+- Opening: X-Wing decapsulation never fails (implicit rejection); a wrong key or tampering fails the AEAD. The plaintext's epoch must be the statement's epoch, and the root must match that epoch's commitment.
+- **Public key checks** where a sealing key is introduced (`genesis`, `add`, `anchor`; by verifiers and the service): exactly 1216 bytes; the ML-KEM-768 half passes FIPS 203's encapsulation-key check (`EncapsulationKey::new`); the X25519 half is not a low-order point (refuse if X25519 with it would be all zero). X-Wing itself tolerates non-contributory X25519; refusing such keys up front keeps v3's rule.
+- **The kit's envelopes are deterministic**, so that devices can check the offline kit was really sealed what they got (as v3's `kit_envelope_problems`): `eseed = HKDF-Expand(HKDF-Extract(salt = vault ID, IKM = root), "stitch vault kit envelope v4\n{to}\n{seq}\n{epoch}\n", 64)`, `to` = `kit` or `nextkit`. Anyone holding the root can recompute it; they learn nothing they did not hold.
+- Rust: `x_wing::EncapsulationKey::encapsulate_deterministic(&[u8; 64])` (public, doc-hidden unless the crate's `hazmat` feature; enable `hazmat` to depend on it knowingly). Random envelopes use the same call with 64 bytes from the OS (ring `SystemRandom`), not the crate's `getrandom` path, so there is one code path.
+
+## Epochs and rotation
+
+- **Epoch 1** is created by `genesis` (sealed to the kit). **Epoch e+1** by an `epoch` statement: a fresh random root, its `commitment`, a **history link**, and one envelope per holder: the kit, the next kit while a replacement is pending (`nextkit`), and **exactly** every current device (refused otherwise). The new epoch's root is the only root any envelope carries.
+- **History link** (epoch e+1 ≥ 2): `link = ChaCha20-Poly1305(key = HKDF(salt = vault ID, IKM = root_{e+1}, info "stitch vault history v4\n{e+1}\n", 32), nonce = 0^12, AAD = "stitch vault history v4\n{vault}\n{e+1}\n", plaintext = root_e)`, 48 bytes. One key per epoch, used once. A holder of root e+1 opens root e, checks it against epoch e's commitment, and walks back to epoch 1. Links are deterministic, so any holder of both roots can check one (like the kit's envelopes).
+- **A holder's keyring:** from the verified log, the newest envelope addressed to it that opens and matches its commitment gives root_E; links give every earlier epoch. `add` and `unfreeze` seal the current root; the device reads all history through the links, as v3's full keyring did. A revoked or frozen device holds only what it held: rotation cuts it off from new content.
+- **When to rotate** (the membership state carries `rotation_due`, set by any of these since the last `epoch` statement): a revocation takes effect, a device is frozen, a kit replacement takes effect (the old kit held every root), or an admin suspects a root exposed. An admin client rotates as soon as it sees `rotation_due`; the node prompts when only the kit can. Rotation needs no format change, so device, kit and root compromises never force a v5; only a break of a primitive does.
+- **Commits are bound to an epoch's membership state** (`members`, `members_head` in the commit): the commit's epoch must be the epoch of that state. The service accepts a commit only in the **current** epoch (409 otherwise: the writer reopens the keyring, re-seals its new packs and retries), so no content is written under a root a revoked device holds. Recovery checks the binding and, as far as it can without the service's honesty, the order: once a commit of epoch e is accepted, a later-cursor commit of an older epoch is rejected.
+- Old content stays under old roots (rotation protects new content; it cannot un-expose what a compromised holder already read). Re-encrypting old chunks under a new epoch during checkpoint repacking is possible later without a format change (chunks and packs carry their epoch) and is not part of v4.
+
+## Object format (unchanged from v3 but for labels and the 32-byte vault ID)
+
+Designed against the measured mix of a real Stitch store (one node's, 2026-10-27, stats only, nothing read or copied): 19,476 files, 1.62 GB; records p50 610 B / p99 21 KB, transcript segments p50 13 KB / p99 193 KB, blobs p50 4.8 KB / p99 3 MB, max 14 MB; only 55 files of 4 MiB or more, but 21% of the bytes. Scaled to 100 GB that is ~1.2M items.
+
+- **Items** (a record, transcript segment, blob or file, `kind` informational) are cut into **chunks** by FastCDC (v2020; min 1 MiB, average 4 MiB, max 16 MiB). Items up to 1 MiB are one chunk. An edit re-uploads only the chunks around it.
+- **Chunk ID** = HMAC(dedup key, `chunk` ‖ NUL ‖ SHA256(plaintext)): vault- and epoch-keyed, kind-free; nothing is comparable across vaults or epochs.
+- **Sealed chunk** = 12-byte random nonce ‖ ChaCha20-Poly1305(frame), key = HMAC(aead key, `stitch vault chunk key v4\n{epoch}\n{id}\n`), AAD `stitch vault chunk v4\n{vault}\n{epoch}\n{id}\n`. Frame = data ‖ 0x80 ‖ zeros to the **Padmé** length of len+1. Opening checks AEAD, padding and the keyed ID.
+- **Pack** = sealed chunks back to back, zero filler, then the sealed **index** (`{version: 4, chunks: [{id, offset, length}]}`, key `stitch vault pack index key v4\n{epoch}\n{pack}\n`, AAD `stitch vault pack index v4\n{vault}\n{epoch}\n{pack}\n`). The whole object is padded to a Padmé length. A pack closes when the next chunk would pass **16 MiB**; objects are at most 40 MiB. Pack IDs are random. All chunks of a pack are of the pack's epoch.
+- **Manifest**: encrypted JSON `{version: 4, entries: [{name, item}]}`, `item` = `{kind, size, chunks: [chunk IDs]}` or `null` (a tombstone), stored as a chunk in one of its commit's packs. Items name chunk IDs, never locations.
+- A writer keeps the set of chunk IDs already in the vault (per epoch) and packs only new chunks.
+
+Pack size, upload and ranged-read reasoning are as in v3 ([vault-protocol-v3.md](vault-protocol-v3.md), *Object format*).
+
+## Membership
+
+A hash-chained log of statements; one signed-text shape for all:
+
+```
+stitch vault member v4\n{vault}\n{seq}\n{previous}\n{action}\n{signer}\n{device}\n{role}\n{through}\n{epoch}\n{anchor}\n{at}\n{target}\n{cosigner}\n{commitment}\n{link}\n{public}\n{seal}\n
+{to}\t{sealed}\n   (one line per envelope, sorted by `to`)
+```
+
+- `signer`, `device`, `anchor`, `cosigner`: key IDs (64 hex) or empty; `previous`, `commitment`: 64 hex or empty (`previous` of seq 1 is 64 zeros); `link`: 64 b64u or empty; `public`: the dual public signing key (2646 b64u) of the identity the statement introduces, else empty; `seal`: its X-Wing public key (1622 b64u), else empty; `sealed`: 1563 b64u. JSON adds `signature` and `cosignature` (dual, 4498 b64u, or empty without a co-signer).
+- `genesis` (seq 1): `signer` = `anchor` = key ID of `public`, and the vault ID = `SHA256("stitch vault id v4\n" ‖ public)`; `seal` the kit's X-Wing key; `epoch` 1, `commitment`; one envelope, to `kit` (deterministic).
+- `add`: `device` = key ID of `public`, `role` (`admin`, `writer`, `reader`), `seal`; one envelope to the device with the current root. Admission rules as v3: an admin added by an admin device alone is admitted as a writer and promoted at `at + 7 d` (cancellable); at once when the kit signs or co-signs, or two admins co-sign under `approvals2`.
+- `revoke`: `device`, `through` (its last valid commit sequence). Sets `rotation_due` when it takes effect.
+- `epoch`: `epoch` = e+1, `commitment`, `link`, envelopes to `kit`, `nextkit` (while a replacement is pending) and exactly every current device. Clears `rotation_due`.
+- `anchor`: kit replacement: `anchor` = key ID of `public` (the new kit's dual key), `seal` its X-Wing key, one deterministic envelope to `kit` with the current root. Delayed. When it takes effect, the old kit stops signing and `rotation_due` is set.
+- `settings`, `delete`, `cancel`, `freeze` (sets `rotation_due`), `unfreeze` (one envelope to the device with the current root): as v3.
+
+**Who may sign:** the current anchor (the kit) or a current admin device, with a valid dual signature (and a valid dual co-signature by a distinct admin or the kit when `cosigner` is set). **Who posts:** an admin device with its own credential; the service checks both signatures, the chain, the transition and the public-key checks, applies revocations to credentials, and never authors a statement. The local bootstrap token (`ADMIN_TOKEN`, `LOCAL_PROTOTYPE` only) posts a vault's genesis and admits its first admin.
+
+**Delayed destructive actions, pending list, freeze, times** (±5 minutes of the service clock, not before the previous statement), **`GET /members`'s `{members, pending, deleted}`**, and the kit's recovery after rotation: as in v3, with the changes above (the kit opens its newest envelope and walks the links). `kit_envelope_problems` becomes **key problems**: a device recomputes every kit and `nextkit` envelope and every history link whose roots it holds, and reports statements where they differ.
+
+**What this protects:** commits by keys never admitted, statements by non-admins, and content after a rotation are rejected or unreadable for revoked devices; a forged statement needs both signature schemes broken. A revoked device and a colluding service can still present a forked log from before the revocation; callers pin `minimum_members`.
 
 ## Commits and device chains
 
 ```
-stitch vault commit v3\n{vault}\n{epoch}\n{device}\n{sequence}\n{previous}\n{manifest}\n
+stitch vault commit v4\n{vault}\n{epoch}\n{device}\n{sequence}\n{previous}\n{manifest}\n{members}\n{members_head}\n
 {pack}\t{digest}\t{size}\t{index_offset}\t{index_length}\t{epoch}\n   (one line per new pack, sorted by ID, 1..=1024)
 uses\t{pack}\n   (existing packs the manifest's items reuse chunks from, sorted, 0..=1024)
 ```
 
-Each device signs its own chain: `sequence` counts from 1, `previous` is SHA256 of the device's previous commit's signed text (64 zeros for sequence 1). `manifest` is the manifest's chunk ID, which must be in one of the commit's packs; the pack lines are the packs this commit introduces (digest of the whole object, the index location, `index_offset + index_length = size`). Commit JSON is at most 256 KiB. A device must publish the commits it makes in order (retrying the same commit is idempotent); its head is local durable state (`Device::resume`), never taken from the service's word alone.
+As v3, plus: `device` is the signer's key ID; `members` is the membership length the writer verified and `members_head` that statement's hash; the commit's epoch (and each new pack's) must be the epoch at `members`, the device must be a current writer there, and `members` never decreases along a device's chain. The service additionally requires `members_head` to match its log and the epoch to be the current one. Commit JSON is at most **512 KiB**. A device publishes its commits in order; retrying is idempotent (byte-identical, the signature being deterministic); its head is local durable state.
 
-Names are opaque strings (1..=1024 bytes), unique within a manifest, never filesystem paths. An item's chunks must lie in the commit's new packs, its `uses`, or (after a starting checkpoint) that checkpoint's packs; recovery checks this, and the service refuses a commit whose `uses` names a pack it no longer has. Later commits (by global cursor) supersede earlier ones; across devices the service chooses that order (it cannot reorder one device's chain). The service never sees names, chunk IDs or plaintext.
-
-## Service routes
-
-Authentication: production uses signed requests only (`SIGNED_AUTH`): `x-vault-auth: {ed25519 public}:{unix ms}:{signature}` over `stitch vault request v3\n{vault}\n{METHOD}\n{path?query}\n{unix ms}\n{x-content-sha256 or empty}\n`, accepted within ±5 minutes and **once**: the DO spends each `{unix ms}:{signature}` in a nonce table kept for twice the window, so a captured request replayed is 401 (clients make their times strictly increase, since Ed25519 signs the same text identically); the body must hash to `x-content-sha256`. A key is authorized by its standing in the membership log (role, not revoked); the anchor may read and post membership statements; `/devices` and `/clock` do not exist. The bearer descriptions below apply to the local prototype only.
-
-Vault-scoped under `/v1/vaults/{vault}`; device bearers are stored as SHA256 only.
-
-- `POST /members` (an admin device; the local bootstrap token for a vault's first statements): the service verifies the signer is the anchor or a current admin (403 otherwise), the chain and the transition (409); the same statement again is idempotent.
-- `GET /members` (any device): `{members: [...], pending: [...], deleted}` (the service's view of the pending actions; clients recompute both from the verified log). Budget: ordinary statements 1024 and 6 MiB; cancel and freeze (≤ 2 KiB each) and kit-signed statements (6 MiB) remain possible after it is spent; 3072 statements in all (507 past a bound). A revoke or freeze whose `through` is below the device's accepted head needs the kit, or two admins under `approvals2` (409).
-- `PUT /devices/{public-key}` (an admin device, or the bootstrap token): body `{token_hash, role}`. Needs a current `add` statement with that role (403 otherwise); the admin token's own hash is refused; identity/role cannot be silently replaced; revoked identities are not re-enrolled. Local stand-in for independent step-up enrollment, not a production account API.
-- `DELETE /devices/{public-key}` (admin): immediate credential revocation (emergency; the cryptographic revocation is a `revoke` statement); unknown device 404.
-- `PUT /objects/{id}` (writer): a pack, `x-content-sha256`, `content-length` up to 40 MiB. Same ID+digest is a retry (200); different ciphertext 409 (client fetches and authenticates the indexed winner); 503 + `retry-after` while another upload holds the ID's reservation; 408 if the body does not complete within the deadline; 507 over quota. `?room=repack` (admin devices only, used by checkpoint repacking): may pass the quota by the *repack room*, max(2 × 40 MiB, 2% of the quota), so a full vault can still repack before GC frees the old packs; ordinary uploads never use it.
-- `GET /objects/{id}` (reader/writer): indexed objects only (in-flight reservations and stray R2 bytes are 404). With `Range: bytes=first-last` (one range, both ends) it answers 206 with `content-range`, read from R2 as a ranged get; malformed or out-of-bounds ranges are 416.
-- `POST /commits` (writer): the signer must be the authenticated device; `sequence`/`previous` must continue the device's last accepted commit exactly (forks and gaps are 409; the same commit again returns its cursor); every listed pack must be indexed with the exact digest/size. Global cursor assigned in one SQL transaction.
-- `GET /commits?after=N&through=H` (reader/writer): pages of 100, `{head, entries}`. Omit `through` on the first page to pin the current head; later pages request exactly that prefix.
-
-## Service concurrency and crash consistency
-
-Object bytes never pass through the DO. `PUT /objects/{id}` is handled by the stateless Worker: (1) `reserve` RPC to the vault's DO; (2) stream the body into a create-only R2 put through a `FixedLengthStream` of the declared `content-length` (required: 411 without), with R2's own `sha256` check and the body deadline; (3) `finalize` RPC. A short, long, slow (408) or mismatched (400) body releases its reservation when R2 holds nothing. `GET /objects/{id}`: `authorizeRead` RPC (device and indexed), then the Worker streams from R2. An already indexed ID+digest answers 200 without reading the body.
-
-The DO holds no gate across caller I/O (the first prototype wrapped each request in `blockConcurrencyWhile`; a writer trickling a body blocked, and after the 30 s limit reset, every other request including its own revocation: reproduced in review). Requests authenticate synchronously before reading anything (strangers cannot occupy the reader), read the bounded body with a deadline (`BODY_DEADLINE_MS`, default 15 s, then 408), and change state only in synchronous SQLite sections, which are atomic in a DO, rechecking the device after every await. A revocation wins against every request that has not reached its final section.
-
-Upload bookkeeping: (1) reserve, in one SQL transaction: recheck the writer, return 200/409 if indexed, refuse while a live reservation holds the ID (503), take over an expired one, check quota against running totals, insert a reservation with a random lease and expiry (`RESERVATION_LEASE_MS`, default 120 s) and add its size to the totals; `storage.sync()` makes it durable before any bytes leave. (2) the Worker's R2 create-only put (`onlyIf: etagDoesNotMatch "*"`, plus `sha256`): never overwrites; if bytes already exist (a crash after an earlier put, or a stray object) their recorded digest/size are adopted. (3) finalize: if the lease is still ours, index the winner and move its size from reservation to object; then a writer revoked during the transfer gets 401 (its bytes are accounted, it cannot publish), and a different winner 409. The lease (`RESERVATION_LEASE_MS`) must exceed the body deadline in deployment; if it lapses mid-transfer, the first complete create-only put wins and the other side adopts it. A crash between (1) and (3) leaves a reservation that still counts against quota until a retry after its lease takes it over and adopts or writes the bytes: nothing is under-counted. Running totals (`usage`) replace per-upload `SUM`/`COUNT` scans. Abandoned reservations and uncommitted objects still count and are not collected (no GC). Conditional put and `sha256` behave this way in workerd; confirming the same on production R2 is open.
-
-Test-only fault injection (`FAULT_INJECTION=true` plus an `x-fault-inject` header, local prototype only): the Worker fails after the reservation or after the R2 put, or the DO resets itself (`ctx.abort()`) at finalization (`vault/test/faults.test.js`).
-
-## Recovery
-
-`Client::recover(key, options)`: verify the membership log (above), then read the commit log through a chosen cursor (`through`, default the current head) and, per commit: parse, verify the signature, require the signer to be a trusted writer, not past its revocation `through`, and the exact next link of its chain (otherwise `replayed or forked`, `sequence gap` or `broken chain`; once a chain breaks, that device's later commits are rejected too). For each accepted commit, each new pack's index is read (one ranged read) and its chunk locations recorded, then the manifest chunk is read and verified; an item naming a chunk with no known location makes the commit incomplete. Name changes apply in cursor order. Then each live item is fetched once (ranged reads of runs of consecutive chunks), every chunk authenticated, and its size checked.
-
-Problems are reported, not fatal: `rejected` (commits not applied), `incomplete` (authentic commits whose content could not be verified: their changes are missing, so later state may be stale), `missing` (pinned devices or revoked devices whose chain stops short, and live names whose object is unavailable or corrupt). `complete()` is true only with none. Errors remain for transport failures, malformed pages, a head below `minimum_cursor`, a membership log shorter than `minimum_members`, and resource limits. Output is staged into a new directory the caller names (it must not exist): `items/<key>` holds each live item's verified plaintext once (key = SHA256 of its chunk-ID list) (0600, written then renamed), `index.json` the report and the live entries (name, item key, kind, plaintext size, cursor); the directory is 0700. Entry names are never used as paths. Nothing is imported and no node starts; a future preview/import step is the only way anything leaves staging. On error, staging may hold verified plaintext without `index.json`; the caller removes it.
-
-Limits (`Limits`, defaults sized for the 100 GB plan): commits read, chunk locations held, manifest entries processed (superseded and deleted ones included), name bytes, download bytes (every ranged read, charged before it is made) and staged plaintext bytes; exceeding one is `Error::Limit` naming it. The staged set doubles as the verified-item cache: one fetch per item however many names share it, and superseded or deleted items are never fetched (tested: recovering one small note next to a deleted 12 MiB file reads under 64 KiB). The live name map stays in memory, bounded by the entry and name-byte limits.
-
-What a malicious service can still do: present an older consistent prefix (caught only by the caller's pins: `minimum_cursor`, `minimum_members`, per-device `pins`), withhold the newest commits of devices nobody pinned, choose the cross-device order of commits (which write to the same name wins), and see metadata (sizes, timing, object sharing, which device published what). Fresh kit-only recovery has no pins, so it cannot prove it saw the newest history. This verifies the declared manifests, not a node store's inventory: the future store adapter must enumerate every original attachment/system-prompt/source reference before calling a backup complete.
+Names, item placement rules (`uses`, checkpoint packs), cross-device order by global cursor, and what the service never sees: as v3.
 
 ## Checkpoints, retention and GC
 
 ```
-stitch vault checkpoint v3\n{vault}\n{cursor}\n{manifest}\n{manifest_epoch}\n{signer}\n
-{pack}\t{digest}\t{size}\t{index_offset}\t{index_length}\t{epoch}\n   (every pack the state needs, sorted)
+stitch vault checkpoint v4\n{vault}\n{cursor}\n{manifest}\n{manifest_epoch}\n{signer}\n{members}\n{members_head}\n
+{pack}\t{digest}\t{size}\t{index_offset}\t{index_length}\t{epoch}\n   (every pack the state needs, sorted, up to 100,000)
 ```
 
-A checkpoint's manifest lists every live item at `cursor`. Routes (all admin devices except reads): `POST /checkpoints` (signer must be the anchor or a current admin, packs indexed with exact digest/size, cursor at most the head), `GET /checkpoints` (any device), `POST /gc` (403 unless `GC_ENABLED`), and the test-only `POST /clock` (`TEST_CLOCK`, bootstrap token) that moves the service clock. Membership gains `settings` (`through` = retention days 1..=3650, `role` = `approvals1`/`approvals2`). The GC rule, retention and repacking are in [vault.md](vault.md); there is no per-item erase; fault injection `gc-before-r2-delete` resets the object between unindexing and deleting.
+Dual-signed by the anchor or a current admin (judged at `members`). Routes, `settings`, the GC switch and fault injection as v3; the GC rule, retention and repacking are documented with the hosted service. There is no per-item erase.
 
-## Quota, retention and destructive operations
+## Service routes
 
-Bounds: pack size 40 MiB, 1024 packs and 1024 `uses` per commit, commit JSON 256 KiB, checkpoints up to 100,000 packs, pages of 100, data bytes. Control (enrollment, membership, revocation, deletes, GC) never consumes data quota. Prototype caps: 1,000,000 objects (packs), 1,000,000 commits, 64 device credentials. Quota rejects new ciphertext rather than pruning history. GC is off unless `GC_ENABLED`; ordinary devices cannot checkpoint, collect, erase or change retention.
+**Authentication:** signed requests only in production (`SIGNED_AUTH`):
+
+```
+x-vault-auth: {key ID}:{unix ms}:{dual signature}
+M = "stitch vault request v4\n{vault}\n{METHOD}\n{path?query}\n{unix ms}\n{x-content-sha256 or empty}\n"
+```
+
+Accepted within ±5 minutes and **once**: the service spends `{key ID}:{unix ms}:{SHA256(M)}` in a nonce table kept for twice the window (clients make their times strictly increase). The key is authorized by its standing in the membership log (role, not revoked or frozen); the anchor may read and post membership statements. The header is ~4.6 KB.
+
+*Why dual here too:* the service holds every device's Ed25519 public key; after an Ed25519 break, Ed25519-only request auth would let anyone act as any device toward the service (read all ciphertext, fill the quota, revoke credentials with an admin's key, trigger GC). It could not forge content or membership (those need ML-DSA too), so the risk is availability and metadata, not confidentiality; the cost is one ML-DSA-65 verification and ~4.5 KB per request. Recommended: dual; see the open questions for a token alternative.
+
+Routes are those of v3 (`/members` (now paged), `/devices`, `/objects`, `/commits`, `/checkpoints`, `/gc`, the test-only `/clock`), with the v4 checks above:
+
+- `POST /members`: verifies both signatures (and co-signatures), chain, transition, public-key checks; statement JSON ≤ 512 KiB (409/413 otherwise).
+- `GET /members?after=N&through=H`: pages up to 8 MiB, `{head, members, pending, deleted}`; the first page pins `head`, later pages ask for exactly that prefix (as `/commits`).
+- `POST /commits`: as v3, plus `members`/`members_head` against its log and the current epoch (409).
+- `PUT /objects/{id}`, `GET /objects/{id}` (ranged), quota and repack room, device enrollment and credential revocation, the concurrency and crash-consistency design (reservations, create-only R2 puts, leases, fault injection): unchanged from v3 ([vault-protocol-v3.md](vault-protocol-v3.md), *Service routes* and *Service concurrency and crash consistency*).
+
+## Recovery
+
+As v3 (verify the membership log, read commits through a cursor, check each commit's signature, signer standing and chain, index and manifest reads, staged inert output, `rejected`/`incomplete`/`missing`, limits), with:
+
+- dual verification of every statement, commit and checkpoint;
+- the keyring from the newest opening envelope plus the history links, every root checked against its commitment;
+- each commit's epoch checked against its `members` state, and the epoch order rule (*Epochs and rotation*);
+- `MAX_LOG_BYTES` and paging for the larger log.
+
+What a malicious service can still do is unchanged (older prefix unless pinned, withholding unpinned devices' newest commits, cross-device order, metadata).
+
+## Limits and sizes
+
+Measured with the encodings above (JSON, compact):
+
+| Object | v3 | v4 |
+|---|---|---|
+| `genesis` | ~1 KB | ~11 KB |
+| `add` (co-signed) | ~0.8 KB (~1 KB) | ~11 KB (~15.5 KB) |
+| `freeze`, `cancel` | ≤ 2 KiB | ~5 KB (cap 8 KiB) |
+| `epoch`, 3 / 10 / 64 / 258 envelopes | grows with members × epochs | ~10 / ~22 / ~111 / ~431 KB, any number of epochs |
+| commit, 1 pack | ~0.7 KB | ~5.2 KB |
+| commit, 1024 packs + 1024 `uses` | ~297 KiB (over v3's own 256 KiB cap) | ~296 KiB |
+| request auth header | ~0.2 KB | ~4.6 KB |
+
+New limits:
+
+- `MAX_COMMIT` = **512 KiB** (v3's 256 KiB could not hold its own maximum; this leaves headroom). `GET /commits` pages stay 100 entries; the client bounds a page at 100 × `MAX_COMMIT`.
+- `MAX_STATEMENT` = **512 KiB** (a rotation to 256 devices plus both kits is ~431 KB); `MAX_MEMBERS` stays 256.
+- Membership budget (service): ordinary statements 1024 and **32 MiB** (was 6 MiB); cancel and freeze ≤ **8 KiB** each and kit-signed statements (**32 MiB**) remain possible after it is spent; 3072 statements in all. Client: `MAX_LOG` 3072, `MAX_LOG_BYTES` = **80 MiB** (was 24 MiB), read in pages.
+- Envelope `sealed` exactly 1563 characters (v3 allowed up to 8192 hex, which the all-roots plaintext would outgrow after ~37 epochs with X-Wing ciphertexts).
+- Unchanged: packs 40 MiB, 1024 packs and 1024 `uses` per commit, 100,000 packs per checkpoint, names 1..=1024 bytes, recovery `Limits`.
+
+## Known-answer vectors
+
+`crates/stitch-vault/fixtures/crypto-v4.json` replaces `crypto-v3.json`, generated by a Node script kept next to it (`crypto-v4.mjs`, `node:crypto` only), so the independent implementation is OpenSSL's and the repository can regenerate and re-check it. Verified on this machine with Node 26.13.1 / OpenSSL 4.1 against `ml-kem` 0.3.3, `ml-dsa` 0.1.2 and `x-wing` 0.1.1: ML-DSA-65 public key from ξ, ML-KEM-768 encapsulation key from `d ‖ z`, X-Wing public key from its 32-byte key (SHAKE256 expansion, then PKCS#8 seed imports), Node decapsulating a Rust ML-KEM ciphertext, Node recomputing the X-Wing shared secret from ML-KEM decapsulation + X25519 + SHA3-256, and Node verifying Rust ML-DSA-65 signatures (empty context, and with a context) all agree.
+
+- **Computed by Node, checked by Rust:** kit and device HKDF outputs; Ed25519, ML-DSA-65 and X-Wing public keys from the seeds (PKCS#8 seed-only imports); key IDs and the vault ID; kit text and checksum; epoch subkeys, chunk ID, chunk key, Padmé frame and AEAD (as v3); the root commitment; a history link; a request signing text.
+- **Produced by Rust, checked both ways:** a kit envelope (deterministic: Rust must reproduce it byte for byte; Node decapsulates it with `crypto.decapsulate` + X25519 + SHA3-256 and opens it); dual signatures over a fixed statement and commit (deterministic: Rust reproduces both halves; Node verifies both). Node cannot make them itself: `node:crypto` has no derandomized ML-KEM encapsulation and signs ML-DSA hedged only.
+- The primitives' own known answers (FIPS 203/204 and Wycheproof in `ml-kem` and `ml-dsa`, the X-Wing draft's vectors in `x-wing`) are those crates' tests; ours pin the composition.
+
+## Dependencies
+
+- `ml-kem` 0.3.3 (in `Cargo.lock` already, through the SSH stack; 0.3.4 is out): `DecapsulationKey768::from_seed(Seed /* 64 bytes d‖z */)` is FIPS 203 KeyGen_internal; `to_seed()` round-trips; `EncapsulationKey::new` performs the encapsulation-key check; `encapsulate_deterministic(&m)` is Encaps_internal (public, doc-hidden unless `hazmat`).
+- `ml-dsa` 0.1.2 (new; RustCrypto, pure Rust, MSRV 1.87): `SigningKey::<MlDsa65>::from_seed(&xi)` is FIPS 204 KeyGen_internal; `signature::Signer::sign` on `SigningKey` is the deterministic variant with an empty context, the one this spec uses (a context string needs the doc-hidden `expanded_key()`); `VerifyingKey::encode/decode`, `verify_with_context`. Enable `zeroize`; drop the default `pkcs8`/`getrandom` features.
+- `x-wing` 0.1.1 (new; RustCrypto, matches the draft's wire format since -06, unchanged through -11): `DecapsulationKey::new(&[u8; 32])`, `encapsulation_key().to_bytes()` (1216), `encapsulate_deterministic(&[u8; 64])`, `decapsulate`. Enable `zeroize` and `hazmat`.
+- `fips204` 0.5.0 (`KG::keygen_from_seed(&xi)`, `try_sign_with_seed`) is the alternative ML-DSA crate; one RustCrypto stack (ml-kem, x-wing, ml-dsa share `hybrid-array`, `sha3`, `shake`, `module-lattice`) is preferred.
+- All pure Rust and `no_std`-capable: nothing new to build for the Apple targets, but `just check-apple` must pass when the code lands.
+
+## Open questions for review
+
+1. **X-Wing vs an explicit combiner.** This spec uses X-Wing's combiner (a standard, analysed, with vectors and a maintained crate) and binds the whole `ct ‖ pk` in our HKDF on top. The alternative is our own `HKDF(ss_mlkem ‖ ss_x25519 ‖ ct_mlkem ‖ eph_x25519 ‖ recipient_pk)` from `ml-kem` and `x25519-dalek` directly (no `x-wing` dependency, but a bespoke construction to review). Recommendation: X-Wing.
+2. **Deterministic vs hedged ML-DSA.** Deterministic keeps byte-identical retries, content-keyed replay tables and reproducible vectors; FIPS 204 prefers hedged signing against fault and side-channel attacks on signing devices. Hedged would need the doc-hidden `expanded_key().sign_randomized` (with a context string available then) and signature-independent idempotence everywhere (already true for chains).
+3. **Encoding.** base64url for bulky fields saves a quarter of the bytes over hex; hex everywhere is simpler and matches v3. Either way the signing text is ASCII without tabs or newlines in fields.
+4. **Request auth cost.** Dual-signed requests (recommended) cost ~4.6 KB and an ML-DSA verification per request; a recovery making thousands of ranged reads adds megabytes of headers. Alternative: a dual-signed request obtains a short-lived (minutes) service-MACed session token, used for reads only; mutations stay per-request dual-signed.
+5. **The service's ML-DSA-65 and ML-KEM key checks.** The Worker must verify ML-DSA-65 (statements, commits, checkpoints, requests) and validate ML-KEM-768 keys; whether its runtime's WebCrypto offers them or it needs a vetted pure-JS/WASM implementation is to be settled with the service.
+6. **Strict current-epoch commits.** Refusing commits from the previous epoch makes a writer mid-upload during a rotation re-seal and re-upload its packs. A short grace (accept the previous epoch for a few minutes, never from a device revoked or frozen since) trades a little exposure for less churn.
+7. **History links vs full-keyring envelopes.** Links make rotation O(members) and envelopes fixed-size; a new device can still read all history (as v3). Should a new device instead start at its own epoch (a future per-device history policy)? Links allow that later by withholding nothing but the walk; the format does not change.
+8. **Kit text.** 150 hex characters is long to transcribe; a grouped base32 (Crockford) form with a stronger checksum would be friendlier. Format-only; decide before freezing.
+9. **Membership log growth.** 3072 statements and 80 MiB are lifetime caps; rotations with many devices use the budget fast. A signed membership checkpoint (a compacted state, dual-signed by the kit or two admins) would bound it; not in v4 unless the room wants it.
+10. **Re-encrypting history after a compromise** (repacking old chunks under the newest epoch) is left out (see *Epochs and rotation*); confirm it can wait.
 
 ## Required before production
 
-External crypto/security review and frozen test vectors; an account layer; independently authenticated administration and recovery;  production measurement of checkpoint and GC cost; independent service disaster recovery; real node sync adapter and UI; account/billing/distribution policy. Cloudflare deployments/spending are not part of this slice.
+External crypto and security review of v4 and frozen test vectors; an account layer; independently authenticated administration and recovery; production measurement of checkpoint and GC cost (now with larger metadata); independent service disaster recovery; the real node sync adapter and UI; account, billing and distribution policy.

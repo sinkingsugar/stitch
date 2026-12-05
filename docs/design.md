@@ -298,7 +298,7 @@ Git on the phone is not needed. If the phone later needs code (browsing, cloning
 
 iCloud is an option, not the mechanism.
 
-**Stitch Vault** (product direction decided 2026-10-27, with the user): an optional, end-to-end encrypted store-and-forward service and backup, with rolling recovery history, so devices need not be online together. The client is here (`stitch-vault`, `stitch vault`, experimental) with its protocol, [vault-protocol.md](vault-protocol.md); the hosted service is Fragcolor's, documented with it.
+**Stitch Vault** (product direction decided 2026-10-27, with the user): an optional, end-to-end encrypted store-and-forward service and backup, with rolling recovery history, so devices need not be online together. The client is here (`stitch-vault`, `stitch vault`, experimental) with its protocol, [vault-protocol.md](vault-protocol.md); the hosted service is Fragcolor's, documented with it. *Protocol v4* (drafted 2026-12-05, in review, not implemented; v3 archived as [vault-protocol-v3.md](vault-protocol-v3.md)): post-quantum by a clean break, a new vault rather than a migration (v3's X25519-only root envelopes are treated as harvested): hybrid X-Wing (X25519 + ML-KEM-768) envelopes, dual Ed25519 + ML-DSA-65 signatures that must both verify, a 32-byte vault ID over the genesis anchor's dual public key, and fixed-size envelopes with per-epoch history links so rotation scales.
 
 ### 2.7 Weaving threads, across nodes
 
