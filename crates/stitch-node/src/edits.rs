@@ -29,8 +29,9 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
       name: "write_file".into(),
       description: "Write a file whole: created (with its directories) or replaced. For a \
         change to part of a file, edit_file. Inside this thread's place (its folder or \
-        checkout) it runs at once; elsewhere the user is asked. A relative path is from where \
-        the thread's shell sessions start."
+        checkout) it runs at once; elsewhere the user is asked. A read-only thread is refused \
+        it, never asked (in a room, the user is asked). A relative path is from where the \
+        thread's shell sessions start."
         .into(),
       input_schema: json!({
         "type": "object", "additionalProperties": false,
@@ -46,7 +47,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
       description: "Change part of a text file: old_string, exactly as it is in the file \
         (indentation included), replaced by new_string. It must occur once, unless replace_all; \
         include enough around it to make it unique. The result shows the change as a diff. \
-        Inside this thread's place it runs at once; elsewhere the user is asked."
+        Inside this thread's place it runs at once; elsewhere the user is asked. A read-only \
+        thread is refused it, never asked (in a room, the user is asked)."
         .into(),
       input_schema: json!({
         "type": "object", "additionalProperties": false,
@@ -415,6 +417,15 @@ fn save(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
   use super::*;
   use crate::tools::Decision;
+
+  #[test]
+  fn descriptions_name_the_read_only_case() {
+    let defs = definitions();
+    for name in ["write_file", "edit_file"] {
+      let def = defs.iter().find(|d| d.name == name).unwrap();
+      assert!(def.description.contains("read-only"), "{name}");
+    }
+  }
 
   fn editing(place: &Path, approve: Option<bool>) -> Editing {
     Editing {
