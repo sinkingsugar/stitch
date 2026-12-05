@@ -553,6 +553,12 @@ async fn a_browser_signs_in_through_a_relay_end_to_end() {
     .await;
   let missing = b.find(|v| v.get("blob").is_some()).await;
   assert_eq!(missing["blob"]["ok"], false, "{missing}");
+  // A hash that is not one is answered at once, nothing waited for.
+  b.send(json!({"blob_get": {"req": 16, "hash": "../../etc/passwd"}}))
+    .await;
+  let bad = b.find(|v| v.get("blob").is_some()).await;
+  assert_eq!(bad["blob"]["req"], 16);
+  assert_eq!(bad["blob"]["error"], "no such file", "{bad}");
   // A file that holds the node's token is never sent (base64 would hide it
   // from the frames' redaction), in either case.
   for (req, body) in [

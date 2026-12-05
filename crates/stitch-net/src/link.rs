@@ -587,12 +587,29 @@ impl Net {
     hash: &BlobHash,
     find: Duration,
   ) -> Result<bool> {
+    self.fetch_blob_any_max(peers, hash, find, u64::MAX).await
+  }
+
+  /// `fetch_blob_any`, of a blob of at most `max_bytes`: an offer of a
+  /// larger one is let go before a byte of it is taken (its stream
+  /// dropped), and the next peer's is waited for. False if none holds it
+  /// within the bound.
+  pub async fn fetch_blob_any_max(
+    &self,
+    peers: &[EndpointAddr],
+    hash: &BlobHash,
+    find: Duration,
+    max_bytes: u64,
+  ) -> Result<bool> {
     let mut asked: FuturesUnordered<_> = peers
       .iter()
       .map(|p| tokio::time::timeout(find, self.offer(p, hash)))
       .collect();
     while let Some(answer) = asked.next().await {
       if let Ok(Ok(Some(offer))) = answer {
+        if offer.size > max_bytes {
+          continue;
+        }
         // The others' streams are stopped as they are dropped.
         drop(asked);
         return self.take(offer, hash).await.map(|()| true);

@@ -349,6 +349,8 @@ pub(crate) struct Out {
   bytes: Arc<std::sync::atomic::AtomicUsize>,
   byte_cap: usize,
   overflow: Arc<tokio::sync::Notify>,
+  /// Told each time the writer sends a frame (what is queued went down).
+  drained: Arc<tokio::sync::Notify>,
 }
 
 /// The bytes a frame holds in the queue.
@@ -365,6 +367,26 @@ impl Out {
       bytes: Arc::default(),
       byte_cap,
       overflow: Arc::default(),
+      drained: Arc::default(),
+    }
+  }
+
+  /// The bytes queued and not yet sent.
+  pub(crate) fn queued_bytes(&self) -> usize {
+    self.bytes.load(std::sync::atomic::Ordering::SeqCst)
+  }
+
+  /// Resolves once fewer than `mark` bytes are queued (at once when they
+  /// are already, or when the socket closed).
+  pub(crate) async fn drained_below(&self, mark: usize) {
+    loop {
+      let told = self.drained.notified();
+      tokio::pin!(told);
+      told.as_mut().enable();
+      if self.queued_bytes() < mark || self.is_closed() {
+        return;
+      }
+      told.await;
     }
   }
 
@@ -408,6 +430,8 @@ const REMOTE_QUEUE_BYTES: usize = 64 << 20;
 const RELAY_BLOBS: usize = 3;
 /// How long a socket that ends is given to send what it queued.
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// A relay blob read waits while this much is queued on its socket.
+const BLOB_WATERMARK: usize = 16 << 20;
 
 /// What a remote browser never gets: an address with the node's token
 /// (`Desktop::url`), from any reply.
@@ -774,8 +798,12 @@ where
   } else {
     Out::new(tx, usize::MAX, usize::MAX)
   };
-  let (queued, queued_bytes, overflow) =
-    (out.queued.clone(), out.bytes.clone(), out.overflow.clone());
+  let (queued, queued_bytes, overflow, drained) = (
+    out.queued.clone(),
+    out.bytes.clone(),
+    out.overflow.clone(),
+    out.drained.clone(),
+  );
   // A remote lane's token to keep out of its frames.
   let redact: Option<Arc<String>> = remote.as_ref().map(|_| Arc::new(apps_token(s)));
   let (screen_frame, mut screen_frame_rx) = tokio::sync::watch::channel::<Option<Message>>(None);
@@ -797,6 +825,7 @@ where
           let Some(m) = m else { break };
           queued.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
           queued_bytes.fetch_sub(frame_len(&m), std::sync::atomic::Ordering::SeqCst);
+          drained.notify_waiters();
           let m = redacted(m);
           let close = matches!(m, Message::Close(_));
           if sink.send(m).await.is_err() || close {
@@ -904,6 +933,19 @@ where
         break;
       }
       use std::sync::atomic::Ordering::SeqCst;
+      // A read's hash is checked here, before anything waits: a task holds
+      // a `BlobHash`, never the frame's text.
+      let get = match &m.blob_get {
+        Some(g) => match blob_hash(&g.hash) {
+          Some(h) => Some((g.req, h)),
+          None => {
+            let _ = out.send(text(&json!({"blob": {"req": g.req, "ok": false,
+              "error": "no such file"}})));
+            continue;
+          }
+        },
+        None => None,
+      };
       if acting.fetch_add(1, SeqCst) >= ACTIONS {
         acting.fetch_sub(1, SeqCst);
         let req = m
@@ -936,14 +978,36 @@ where
         None
       };
       let (s, out, count, gate) = (s.clone(), out.clone(), acting.clone(), blob_gate.clone());
-      let (get, put) = (m.blob_get, m.blob_put);
+      let put = if get.is_some() { None } else { m.blob_put };
+      let ended = remote.clone();
       running.spawn(async move {
         let _permit = match permit {
           Some(p) => Some(p),
           None => gate.acquire_owned().await.ok(),
         };
+        if get.is_some() {
+          // Backpressure: a read waits, before it reads anything, while the
+          // socket has more than `BLOB_WATERMARK` queued, so a thread of
+          // many images loads at the network's pace instead of filling the
+          // queue up to its cutoff.
+          let drained = out.drained_below(BLOB_WATERMARK);
+          let over = async {
+            match ended {
+              Some(mut g) => g.ended().await,
+              None => std::future::pending().await,
+            }
+          };
+          tokio::select! {
+            biased;
+            () = over => {
+              count.fetch_sub(1, SeqCst);
+              return;
+            }
+            () = drained => {}
+          }
+        }
         let frame = match (get, put) {
-          (Some(g), _) => json!({"blob": relay_blob_get(&s, g).await}),
+          (Some((req, hash)), _) => json!({"blob": relay_blob_get(&s, req, hash).await}),
           (_, Some(p)) => json!({"blob_stored": relay_blob_put(&s, p, read_only).await}),
           _ => Value::Null,
         };
@@ -1222,6 +1286,17 @@ where
   }
 }
 
+/// A `blob_get`'s hash: `blake3:<hex>`, or the hex alone.
+fn blob_hash(text: &str) -> Option<stitch_records::BlobHash> {
+  if text.len() > 71 {
+    return None;
+  }
+  match text.strip_prefix("blake3:") {
+    Some(_) => text.parse().ok(),
+    None => format!("blake3:{text}").parse().ok(),
+  }
+}
+
 /// The node's apps token (`apps.token`): the running server's, else the
 /// file's; empty when there is none.
 fn apps_token(s: &Arc<Shared>) -> String {
@@ -1248,19 +1323,12 @@ fn contains_token(bytes: &[u8], token: &str) -> bool {
 /// `blob_get` through a relay: the blob (fetched from a peer when this node
 /// does not hold it), its type by its bytes (an image's, else
 /// `application/octet-stream`), base64; at most `relay::MAX_BLOB`.
-async fn relay_blob_get(s: &Arc<Shared>, g: BlobGet) -> Value {
+async fn relay_blob_get(s: &Arc<Shared>, req: u64, hash: stitch_records::BlobHash) -> Value {
   use base64::Engine;
-  let fail = |why: &str| json!({"req": g.req, "ok": false, "error": why});
-  let text = if g.hash.starts_with("blake3:") {
-    g.hash.clone()
-  } else {
-    format!("blake3:{}", g.hash)
-  };
-  let Ok(hash) = text.parse::<stitch_records::BlobHash>() else {
-    return fail("no such file");
-  };
+  let fail = |why: &str| json!({"req": req, "ok": false, "error": why});
   if !s.state().blobs.contains(&hash) {
-    crate::node::fetch_blobs(s, std::slice::from_ref(&hash)).await;
+    // From a peer, refused there if it is larger than the relay takes.
+    crate::node::fetch_blob_capped(s, &hash, super::relay::MAX_BLOB as u64).await;
   }
   let path = s.state().blobs.path(&hash);
   match tokio::fs::metadata(&path).await {
@@ -1279,18 +1347,20 @@ async fn relay_blob_get(s: &Arc<Shared>, g: BlobGet) -> Value {
   // The node's token never leaves, not even inside a file: frames are
   // redacted at the socket's way out, base64 hides it from that.
   let token = apps_token(s);
-  let (bytes, holds) = tokio::task::spawn_blocking(move || {
+  let Ok((bytes, holds)) = tokio::task::spawn_blocking(move || {
     let holds = contains_token(&bytes, &token);
     (bytes, holds)
   })
   .await
-  .unwrap_or_default();
+  else {
+    return fail("the file could not be checked");
+  };
   if holds {
     return fail("this file holds the node's apps token: not sent to a remote browser");
   }
   let mime = stitch_providers::media::sniff_image(&bytes).unwrap_or("application/octet-stream");
   json!({
-    "req": g.req,
+    "req": req,
     "ok": true,
     "mime": mime,
     "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
@@ -1706,6 +1776,52 @@ mod tests {
     out.bytes.fetch_sub(frame_len(&m), SeqCst);
     out.queued.fetch_sub(1, SeqCst);
     assert!(out.send(Message::text("z".repeat(60))).is_ok());
+  }
+
+  /// A blob read waits while the socket has too much queued, and goes on
+  /// as the writer sends it.
+  #[tokio::test]
+  async fn a_blob_read_waits_for_the_queue_to_drain() {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let out = Out::new(tx, 10, 1000);
+    out.send(Message::text("x".repeat(300))).unwrap();
+    out.send(Message::text("y".repeat(300))).unwrap();
+    // Under the mark at once.
+    tokio::time::timeout(Duration::from_millis(100), out.drained_below(700))
+      .await
+      .expect("under the mark");
+    let waiting = {
+      let out = out.clone();
+      tokio::spawn(async move { out.drained_below(500).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "600 bytes queued: it waits");
+    // The writer sends one frame (as `session`'s does).
+    let m = rx.recv().await.unwrap();
+    out.bytes.fetch_sub(frame_len(&m), SeqCst);
+    out.queued.fetch_sub(1, SeqCst);
+    out.drained.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(1), waiting)
+      .await
+      .expect("drained")
+      .unwrap();
+  }
+
+  #[test]
+  fn blob_reads_name_a_hash_or_nothing() {
+    let hex = "ab".repeat(32);
+    assert!(blob_hash(&hex).is_some());
+    assert_eq!(blob_hash(&format!("blake3:{hex}")), blob_hash(&hex));
+    for bad in [
+      "",
+      "nothex",
+      "../etc/passwd",
+      &"AB".repeat(32),
+      &format!("{hex}0"),
+    ] {
+      assert!(blob_hash(bad).is_none(), "{bad}");
+    }
+    assert!(blob_hash(&"a".repeat(10_000)).is_none());
   }
 
   #[test]

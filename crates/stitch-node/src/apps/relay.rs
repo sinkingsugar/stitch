@@ -248,7 +248,7 @@ pub fn check_gateway(g: &str) -> std::result::Result<(String, u16), String> {
 
 /// Whether an address is on the public internet: never this machine, a
 /// private, shared (CGNAT), link-local, documentation, benchmarking, AS112,
-/// multicast, broadcast or reserved range, an IPv6 form of one (mapped,
+/// multicast, broadcast or reserved range (AS112's IPv6 sinks too), an IPv6 form of one (mapped,
 /// compatible), nor an IPv6 transition range at all (NAT64, 6to4, Teredo:
 /// where they lead is not the address's to say).
 pub fn is_global(ip: IpAddr) -> bool {
@@ -268,6 +268,10 @@ pub fn is_global(ip: IpAddr) -> bool {
       // 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64), 2002::/16 (6to4): refused
       // whole, whatever IPv4 address they carry.
       if (s[0] == 0x64 && s[1] == 0xff9b) || s[0] == 0x2002 {
+        return false;
+      }
+      // 2620:4f:8000::/48: AS112's IPv6 sinks.
+      if s[0] == 0x2620 && s[1] == 0x004f && s[2] == 0x8000 {
         return false;
       }
       match s[0] {
@@ -1242,6 +1246,7 @@ mod tests {
       "192.31.196.1",
       "192.52.193.1",
       "192.175.48.6",
+      "2620:4f:8000::42",
     ] {
       assert!(!is_global(bad.parse().unwrap()), "{bad}");
     }

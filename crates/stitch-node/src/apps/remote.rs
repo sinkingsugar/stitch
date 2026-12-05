@@ -577,6 +577,7 @@ mod desktop {
 
   /// What a remote session's WebSocket watches: a revocation, its end, and
   /// whether it may only read.
+  #[derive(Clone)]
   pub(crate) struct RemoteGuard {
     pub revoke: watch::Receiver<bool>,
     pub expires_at: Instant,

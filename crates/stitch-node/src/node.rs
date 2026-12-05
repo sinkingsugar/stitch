@@ -4217,6 +4217,29 @@ pub(crate) async fn fetch_blobs(s: &Shared, hashes: &[BlobHash]) -> usize {
   }
 }
 
+/// One blob from whichever peer holds it, of at most `max_bytes`: a peer
+/// that offers a larger one is refused before any of it is taken. Whether
+/// it is here now.
+#[cfg_attr(mobile, allow(dead_code))]
+pub(crate) async fn fetch_blob_capped(s: &Shared, hash: &BlobHash, max_bytes: u64) -> bool {
+  let peers: Vec<_> = s
+    .state()
+    .known_peers()
+    .unwrap_or_default()
+    .iter()
+    .filter_map(|p| p.addr().ok())
+    .collect();
+  if peers.is_empty() {
+    return false;
+  }
+  matches!(
+    s.net
+      .fetch_blob_any_max(&peers, hash, BLOB_FIND, max_bytes)
+      .await,
+    Ok(true)
+  )
+}
+
 /// Blobs fetched at once.
 const BLOB_FETCHES: usize = 8;
 /// How long a peer has to say it holds a blob.

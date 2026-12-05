@@ -192,6 +192,24 @@ async fn a_phone_and_a_laptop_sync_records_and_blobs() {
       .unwrap()
   );
   assert!(phone.state().blobs.contains(&notes));
+  // A bound: a larger blob is refused before any of it is taken.
+  let big = laptop.state().blobs.put_bytes(&[7u8; 4096]).unwrap();
+  assert!(
+    !phone
+      .net
+      .fetch_blob_any_max(&[laptop.addr()], &big, find, 4095)
+      .await
+      .unwrap()
+  );
+  assert!(!phone.state().blobs.contains(&big));
+  assert!(
+    phone
+      .net
+      .fetch_blob_any_max(&[laptop.addr()], &big, find, 4096)
+      .await
+      .unwrap()
+  );
+  assert!(phone.state().blobs.contains(&big));
   assert!(
     !phone
       .net
