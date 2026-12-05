@@ -10,6 +10,7 @@ mod identity;
 mod link;
 mod node;
 mod pair;
+pub mod pq;
 mod proto;
 mod screen;
 mod seen;

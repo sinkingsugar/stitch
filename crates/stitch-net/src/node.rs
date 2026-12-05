@@ -550,12 +550,26 @@ pub struct SessionReport {
   pub elapsed: Duration,
 }
 
+/// Binds the node's endpoint, with the hybrid post-quantum key exchange
+/// offered first (`pq::crypto_provider`, design §2.6).
 pub async fn bind(key: SecretKey, discovery: Discovery, port: Option<u16>) -> Result<Endpoint> {
+  bind_with(key, discovery, port, crate::pq::shared_crypto_provider()).await
+}
+
+/// [`bind`] with a given crypto provider (tests use it to watch which
+/// group is negotiated).
+pub(crate) async fn bind_with(
+  key: SecretKey,
+  discovery: Discovery,
+  port: Option<u16>,
+  crypto: std::sync::Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Endpoint> {
   let mut builder = match discovery {
     Discovery::N0 => Endpoint::builder(presets::N0),
     Discovery::Local => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
   };
-  builder = builder.secret_key(key).alpns(vec![
+  // After the preset, which sets rustls' plain ring provider.
+  builder = builder.crypto_provider(crypto).secret_key(key).alpns(vec![
     ALPN.to_vec(),
     PAIR_ALPN.to_vec(),
     SCREEN_ALPN.to_vec(),
