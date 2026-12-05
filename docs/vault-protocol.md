@@ -1,6 +1,6 @@
 # Vault prototype protocol v4 (draft, in review)
 
-**Status:** specification only, for review before implementation (2026-12-05). The code still implements v3 ([vault-protocol-v3.md](vault-protocol-v3.md), archived). Local experimental format, not a production compatibility or security promise. No connection to a running Stitch store: `stitch-vault` handles bytes and returns an inert read-only recovery dataset; the hosted service (a Cloudflare Worker, Fragcolor's, not in this repository) is tested under Miniflare.
+**Status:** specification only, revised after the room's review (2026-12-05); not implemented. The code still implements v3 ([vault-protocol-v3.md](vault-protocol-v3.md), archived). Local experimental format, not a production compatibility or security promise. No connection to a running Stitch store: `stitch-vault` handles bytes and returns an inert read-only recovery dataset; the hosted service (a Cloudflare Worker, Fragcolor's, not in this repository) is tested under Miniflare.
 
 v4 makes the vault post-quantum: **hybrid sealing** (X25519 + ML-KEM-768, as X-Wing) for every envelope that carries a content root, and **dual signatures** (Ed25519 + ML-DSA-65, both required) on every membership statement, commit, checkpoint and request. It also makes epoch rotation scale, so a later compromise of a device, a kit or a root is handled by rotating, not by another format break.
 
@@ -11,6 +11,7 @@ v4 makes the vault post-quantum: **hybrid sealing** (X25519 + ML-KEM-768, as X-W
 - **Vault ID** = SHA256 of the genesis anchor's *dual* public key (32 bytes, was 16 bytes of Ed25519's).
 - **Envelopes** carry one root (fixed size); earlier roots are reached through a per-epoch **history link** sealed under the newer root, so a rotation costs one envelope per member however many epochs exist (v3 resealed every root to every member).
 - **Commits** name the membership state they were made against (`members`, `members_head`), as checkpoints already did, so the epoch a commit uses is checkable.
+- **Removal rotates atomically.** A revocation that takes effect at once carries the next epoch's fresh root in the same statement; any other loss of access (freeze, a delayed revocation or kit replacement taking effect) puts the vault in `rotation_due`, during which the service accepts no uploads and no commits at all. Uploads declare their epoch, so stale-epoch packs are refused too (*Epochs and rotation*).
 - **Encoding.** 32-byte identifiers and digests stay lowercase hex; bulky material (public keys, envelopes, signatures, links) is unpadded base64url.
 - **Limits** rise for the larger keys and signatures (see *Limits and sizes*); `GET /members` is paged.
 - `VERSION = 4`; every label says `v4`; kit text `sv4:`, device secret text `sd4:`; `EPOCH = 1` is gone (rotation is part of v4).
@@ -28,7 +29,7 @@ v4 makes the vault post-quantum: **hybrid sealing** (X25519 + ML-KEM-768, as X-W
 |---|---|---|
 | Content: chunk/pack/manifest sealing, history links, envelopes' AEAD | ChaCha20-Poly1305 | ring |
 | KDF, MAC, hashes | HKDF-SHA256, HMAC-SHA256, SHA-256 | ring |
-| Signatures | Ed25519 (RFC 8032) **and** ML-DSA-65 (FIPS 204, pure, deterministic variant, empty context) | ring; `ml-dsa` 0.1.2 |
+| Signatures | Ed25519 (RFC 8032) **and** ML-DSA-65 (FIPS 204, pure; hedged in production, deterministic for known answers; context = the signing text's domain) | ring; `ml-dsa` 0.1.2 |
 | Sealing KEM | X-Wing (draft-connolly-cfrg-xwing-kem-11: ML-KEM-768 + X25519, SHA3-256 combiner) | `x-wing` 0.1.1 (on `ml-kem` 0.3.x and `x25519-dalek` 3, both already in `Cargo.lock`) |
 
 Sizes (bytes → characters as encoded): key ID, vault ID, hashes 32 → 64 hex; dual public signing key (`ed25519_pk 32 ‖ mldsa65_pk 1952`) 1984 → 2646 b64u; X-Wing public key (`mlkem768_ek 1184 ‖ x25519_pk 32`) 1216 → 1622 b64u; dual signature (`ed25519_sig 64 ‖ mldsa65_sig 3309`) 3373 → 4498 b64u; envelope 1172 → 1563 b64u; history link 48 → 64 b64u. Decoders accept exactly these lengths (base64url without padding, canonical: re-encoding gives the same text).
@@ -66,15 +67,19 @@ X-Wing derives its two halves from its 32-byte private key by the draft's own ex
 
 ## Dual signatures
 
-Every signed object has one canonical signing text `M` (below). Its signature is
+Every signed object has one canonical signing text `M` (below), whose first line is its **domain** `D` (`stitch vault member v4`, `stitch vault commit v4`, `stitch vault checkpoint v4`, `stitch vault request v4`). Its signature is
 
 ```
-signature = base64url( Ed25519.Sign(ed25519_sk, M) ‖ ML-DSA-65.Sign(mldsa_sk, M, ctx = "") )     (64 + 3309 bytes)
+signature = base64url( Ed25519.Sign(ed25519_sk, M) ‖ ML-DSA-65.Sign(mldsa_sk, M, ctx = D) )     (64 + 3309 bytes)
 ```
 
-- ML-DSA-65 is FIPS 204 ML-DSA.Sign (pure, not HashML-DSA), **deterministic variant** (rnd = 0^32), empty context string: domain separation is the first line of every signing text (`stitch vault {member|commit|checkpoint|request} v4`), which no other use of these keys signs. Deterministic so that, like Ed25519, the same text always gives the same signature: retried publications are byte-identical, the service's replay table can key on content, and the vectors are known answers.
-- **Verification** decodes exactly 3373 bytes, looks the signer's dual public key up by key ID (the membership state, or the statement that introduces it), and requires **both** RFC 8032 Ed25519 verification and FIPS 204 ML-DSA.Verify (empty context) over `M` to pass. There is no single-algorithm mode, no algorithm field and no negotiation: nothing to downgrade.
-- Chain links hash the signing text, never the signature (`previous` = SHA256(M)), as in v3.
+- **ML-DSA-65 is hedged in production:** FIPS 204 ML-DSA.Sign (pure, not HashML-DSA) with fresh randomness from the OS (`rnd` 32 bytes), the context string set to the domain (`D`, at most 255 bytes). Hedged signing is FIPS 204's default and resists fault and side-channel attacks on signing devices; the same text so gives a different ML-DSA half each time (Ed25519 stays deterministic). **Known-answer vectors** use the deterministic variant (rnd = 0^32) with the same context, so they reproduce byte for byte; verification is the same algorithm for both. This matches the *Peer identity v2* proposal for design §2.6 (in review on its own branch: hedged, context = domain, statement identity = hash of the body, never of the signature); the two use separate keys and different domains.
+- **Nothing depends on signature bytes**, so hedging changes no behaviour:
+  - chain links and identities hash the signing text: `previous` = SHA256(M) for statements and commits, a checkpoint's identity likewise;
+  - **retries resend the originally signed bytes** (the device keeps the signed commit as `unpublished`, the admin client the signed statement, until accepted), and the service treats an object as the same one when its `M` is (a statement at the same `seq` with the same hash, a commit with the same device, sequence and hash, a checkpoint with the same hash), whatever its signature bytes, after verifying them, keeping the first copy; a different `M` at the same position is a fork (409);
+  - the request replay key is `{key ID}:{unix ms}:{SHA256(M)}` (*Service routes*), not the signature;
+  - the kit's deterministic envelopes and the history links derive from the root, recipient, position and epoch (*Envelopes*, *Epochs and rotation*), so devices recompute and compare them inside `M`, independent of how `M` was signed.
+- **Verification** decodes exactly 3373 bytes, looks the signer's dual public key up by key ID (the membership state, or the statement that introduces it), and requires **both** RFC 8032 Ed25519 verification and FIPS 204 ML-DSA.Verify (context `D`) over `M` to pass. There is no single-algorithm mode, no algorithm field and no negotiation: nothing to downgrade.
 - Co-signatures (`cosignature`) are dual signatures by the co-signer over the same `M`.
 
 ## Envelopes (hybrid sealing)
@@ -102,12 +107,66 @@ sealed    = base64url(ct ‖ body)                    1120 + 36 + 16 = 1172 byte
 
 ## Epochs and rotation
 
-- **Epoch 1** is created by `genesis` (sealed to the kit). **Epoch e+1** by an `epoch` statement: a fresh random root, its `commitment`, a **history link**, and one envelope per holder: the kit, the next kit while a replacement is pending (`nextkit`), and **exactly** every current device (refused otherwise). The new epoch's root is the only root any envelope carries.
+### Roots, links, keyrings
+
+- **Epoch 1** is created by `genesis` (sealed to the kit). Every later epoch e+1 is created by a **rotation payload**: `epoch` = e+1, a fresh random root, its `commitment`, a **history link**, and one envelope per holder: the kit, the next kit while a replacement is pending (`nextkit`), and **exactly** the devices that stay current (refused otherwise). The new epoch's root is the only root any envelope carries. A rotation payload rides an `epoch` statement, or a `revoke`, `freeze` or `anchor` statement (the same statement, atomically; below).
 - **History link** (epoch e+1 ≥ 2): `link = ChaCha20-Poly1305(key = HKDF(salt = vault ID, IKM = root_{e+1}, info "stitch vault history v4\n{e+1}\n", 32), nonce = 0^12, AAD = "stitch vault history v4\n{vault}\n{e+1}\n", plaintext = root_e)`, 48 bytes. One key per epoch, used once. A holder of root e+1 opens root e, checks it against epoch e's commitment, and walks back to epoch 1. Links are deterministic, so any holder of both roots can check one (like the kit's envelopes).
-- **A holder's keyring:** from the verified log, the newest envelope addressed to it that opens and matches its commitment gives root_E; links give every earlier epoch. `add` and `unfreeze` seal the current root; the device reads all history through the links, as v3's full keyring did. A revoked or frozen device holds only what it held: rotation cuts it off from new content.
-- **When to rotate** (the membership state carries `rotation_due`, set by any of these since the last `epoch` statement): a revocation takes effect, a device is frozen, a kit replacement takes effect (the old kit held every root), or an admin suspects a root exposed. An admin client rotates as soon as it sees `rotation_due`; the node prompts when only the kit can. Rotation needs no format change, so device, kit and root compromises never force a v5; only a break of a primitive does.
-- **Commits are bound to an epoch's membership state** (`members`, `members_head` in the commit): the commit's epoch must be the epoch of that state. The service accepts a commit only in the **current** epoch (409 otherwise: the writer reopens the keyring, re-seals its new packs and retries), so no content is written under a root a revoked device holds. Recovery checks the binding and, as far as it can without the service's honesty, the order: once a commit of epoch e is accepted, a later-cursor commit of an older epoch is rejected.
-- Old content stays under old roots (rotation protects new content; it cannot un-expose what a compromised holder already read). Re-encrypting old chunks under a new epoch during checkpoint repacking is possible later without a format change (chunks and packs carry their epoch) and is not part of v4.
+- **A holder's keyring:** from the verified log, the newest envelope addressed to it that opens and matches its commitment gives root_E; links give every earlier epoch. `add` and `unfreeze` seal the current root.
+- **History is all or nothing per root.** The links are readable by *every* holder of the newer root: whoever holds root E, a device added today, the kit, any device that was ever current at E, can read every earlier epoch. That is v4's policy, the same as v3's (which sealed every root to every holder). A policy where new members see only new history **cannot** be had with these links: withholding nothing but "the walk" is impossible when the walk is open to every root holder. It would need old roots sealed per holder instead of a universal chain (a format change, and rotation back to O(members × epochs)); v4 does not offer it.
+- The state tracks, per device, `sealed` = the newest epoch whose root was sealed to it, and the vault's `rotation_due` flag.
+
+### The state machine
+
+A **holder of the current epoch** is any device with `sealed` = the current epoch, plus the current kit (which always holds every root). Every transition that ends a holder's access either rotates in the same statement or sets `rotation_due`; nothing in between:
+
+| Transition | Rotation | Effect |
+|---|---|---|
+| `genesis` | creates epoch 1 | `rotation_due` false |
+| `add`, `unfreeze` | none (seals the current root to the device) | |
+| `revoke` that **applies at once** (writer or reader; an admin with the kit's signature or co-signature, or two admins under `approvals2`) | **required** in the same statement when the device holds the current epoch; refused without it | device revoked **and** epoch e+1 current at the same `seq`: no state in which the removed device's epoch is current without it |
+| `freeze` (emergency, any admin or the kit) | **optional** in the same statement | with a payload: as an atomic revoke; without (kept small so it can always be posted, even past the statement budget): `rotation_due` if the device holds the current epoch |
+| delayed `revoke` of an admin, **taking effect** at `at + 7 d` | none possible (the holders at signing time may have changed by then; admin clients freeze the device when they sign it, which already rotated or set `rotation_due`) | `rotation_due` if the device still holds the current epoch (it was unfrozen in between) |
+| `anchor` (kit replacement) that applies at once | **required** in the same statement (the old kit holds every root) | new kit installed and epoch e+1 current atomically; the new kit gets the payload's `kit` envelope |
+| delayed `anchor`, **taking effect** | none possible | `rotation_due` (the old kit holds the current root) |
+| `epoch` (plain rotation: suspected exposure, or clearing `rotation_due`) | is one | `rotation_due` false |
+| `settings`, `delete`, `cancel` | none | |
+
+Delayed actions take effect in `due`, before the next statement is applied and, on the service, before every write is admitted (*Service routes*), by the service's clock; a verifier applies those due by its own.
+
+### The write gate
+
+The service enforces, in the vault's single serialized state (statement application, upload finalization and commit acceptance are each one synchronous section, so they are totally ordered):
+
+1. **While `rotation_due`:** every upload (`PUT /objects`, from reservation to finalization) and every commit is refused (**423**, "rotation due"), whatever its epoch; reads continue. An admin device (or the kit) clears it by posting a rotation; an admin client does so as soon as it sees the flag, and the node asks for the kit when no current admin remains.
+2. **Uploads declare their epoch:** `PUT /objects/{id}?epoch={e}` (in the signed path and query). Reservation and finalization both refuse an `e` other than the current epoch (**409**, "stale epoch"); the index records each pack's epoch.
+3. **Commits:** refused unless the commit's epoch is the current epoch, every new pack's recorded epoch is the commit's, `members_head` matches the log at `members`, the state at `members` is not `rotation_due`, and `members` is at least the `seq` of the transition that made the current epoch current (409 otherwise).
+4. **Invariant:** in the service's order, once a transition ends a holder's access to epoch e (an atomic rotation, or `rotation_due`), **no pack of epoch e is indexed and no commit of epoch e is accepted** afterwards. A refused writer refreshes the membership, waits out `rotation_due`, **discards every pack it sealed under e** (never uploads old ciphertext), re-seals the same plaintext under e+1 (new chunk IDs: dedup keys are per epoch) and uploads again.
+
+**The remaining window, stated plainly:**
+
+- **Removal takes effect at its position in the log,** not when an admin decides it. Packs indexed and commits accepted before the transition's position are legitimately epoch e (the removed device was still a member) and stay readable to it, like all earlier content.
+- **In-flight bytes:** an upload reserved before the transition may finish streaming into storage after it. Finalization refuses it (stale epoch or rotation due), so it is never indexed, never served (`GET /objects` serves indexed objects only) and never committed; the Worker deletes the refused object best-effort, and anything it misses is a stray. Those bytes, ciphertext under a root the removed device holds, so remain readable to it **only with the storage's collusion**, and only for data the writer sealed before the transition reached the service. Nothing new is ever *accepted* under e.
+- **A colluding service** can accept epoch-e writes anyway. Recovery rejects what is checkable: a commit whose epoch is not the epoch at its `members`, whose state at `members` is `rotation_due`, or whose epoch is older than that of an earlier-cursor accepted commit. A writer's commit signed against a membership view older than the transition is indistinguishable from an honest one to recovery; only the service's gate stops it.
+- **Clocks:** a delayed action takes effect by the service's clock (±5 minutes of skew between verifiers, as in v3).
+- Refused uploads still count against quota until collected (uncommitted-object collection is not in v4's scope, as in v3).
+
+### Integration tests required before v4 lands
+
+Run by the service's integration suite (Miniflare), which drives `examples/local_probe.rs`; the probe gains step-wise writer commands (seal packs, reserve, stream, finalize, commit) so a test can pause a writer between any two:
+
+1. **Planned removal, writer paused after sealing:** writer W seals packs under e; an admin posts an atomic `revoke` (+ rotation) of device R; W's upload is refused (409 stale epoch); W re-seals under e+1, uploads and commits; no commit of epoch e has a cursor after the transition; R's keyring opens nothing of the new commit.
+2. **Paused after finalization, before commit:** W's epoch-e pack is indexed; the transition lands; W's commit is refused (409); the pack stays unreferenced.
+3. **Paused mid-stream** (reservation held, body trickling): the transition lands; finalization refuses (409 or 423); nothing is indexed; the stray is deleted or reported.
+4. **Emergency freeze without a payload:** every reservation, finalization and commit is refused with 423, of epoch e and of any claimed epoch; reads succeed; after an `epoch` statement, writes in e+1 succeed and e is refused.
+5. **Delayed admin revocation and delayed kit replacement taking effect** (the test clock): `rotation_due` from their effective time, writes blocked as in 4, including a writer that had reserved just before.
+6. **Retries:** a commit retried with its originally signed bytes returns the same cursor; a re-signed copy of the same `M` (another hedged ML-DSA half) is accepted as the same commit; a different `M` at the same sequence is 409. The same for statements.
+7. **Recovery against a colluding log** (Rust, crafted log): an epoch-e commit after an epoch-(e+1) commit, a commit against a `rotation_due` state, and a commit whose epoch differs from its `members` state are each rejected.
+
+Membership unit tests cover the table: an immediate `revoke` or `anchor` of a current-epoch holder without a payload is refused; a payload whose envelopes are not exactly the remaining holders is refused; `freeze` without a payload sets `rotation_due` only when the device holds the current epoch; a delayed revocation taking effect sets it only then; any rotation clears it.
+
+### Why this avoids future format breaks
+
+Rotation needs no format change, so device, kit and root compromises never force a v5; only a break of a primitive does. Old content stays under old roots (rotation protects new content; it cannot un-expose what a compromised holder already read). Re-encrypting old chunks under a new epoch during checkpoint repacking is possible later without a format change (chunks and packs carry their epoch) and is not part of v4.
 
 ## Object format (unchanged from v3 but for labels and the 32-byte vault ID)
 
@@ -134,16 +193,19 @@ stitch vault member v4\n{vault}\n{seq}\n{previous}\n{action}\n{signer}\n{device}
 - `signer`, `device`, `anchor`, `cosigner`: key IDs (64 hex) or empty; `previous`, `commitment`: 64 hex or empty (`previous` of seq 1 is 64 zeros); `link`: 64 b64u or empty; `public`: the dual public signing key (2646 b64u) of the identity the statement introduces, else empty; `seal`: its X-Wing public key (1622 b64u), else empty; `sealed`: 1563 b64u. JSON adds `signature` and `cosignature` (dual, 4498 b64u, or empty without a co-signer).
 - `genesis` (seq 1): `signer` = `anchor` = key ID of `public`, and the vault ID = `SHA256("stitch vault id v4\n" ‖ public)`; `seal` the kit's X-Wing key; `epoch` 1, `commitment`; one envelope, to `kit` (deterministic).
 - `add`: `device` = key ID of `public`, `role` (`admin`, `writer`, `reader`), `seal`; one envelope to the device with the current root. Admission rules as v3: an admin added by an admin device alone is admitted as a writer and promoted at `at + 7 d` (cancellable); at once when the kit signs or co-signs, or two admins co-sign under `approvals2`.
-- `revoke`: `device`, `through` (its last valid commit sequence). Sets `rotation_due` when it takes effect.
-- `epoch`: `epoch` = e+1, `commitment`, `link`, envelopes to `kit`, `nextkit` (while a replacement is pending) and exactly every current device. Clears `rotation_due`.
-- `anchor`: kit replacement: `anchor` = key ID of `public` (the new kit's dual key), `seal` its X-Wing key, one deterministic envelope to `kit` with the current root. Delayed. When it takes effect, the old kit stops signing and `rotation_due` is set.
-- `settings`, `delete`, `cancel`, `freeze` (sets `rotation_due`), `unfreeze` (one envelope to the device with the current root): as v3.
+- **Rotation payload** (any statement that rotates): `epoch` = e+1, `commitment`, `link`, and the envelopes to `kit`, `nextkit` (while a replacement is pending) and exactly the devices that stay current. In every other statement `epoch` is the current epoch and `commitment`, `link` are empty.
+- `revoke`: `device`, `through` (its last valid commit sequence). One that applies at once carries a rotation payload (required when the device holds the current epoch); a delayed one carries none and sets `rotation_due` when it takes effect if the device then holds the current epoch (*The state machine*).
+- `freeze`: `device`, `through`; with a rotation payload, atomic; without one, `rotation_due` when the device holds the current epoch.
+- `epoch`: a rotation payload alone. Clears `rotation_due`.
+- `anchor`: kit replacement: `anchor` = key ID of `public` (the new kit's dual key), `seal` its X-Wing key. One that applies at once carries a rotation payload (the new kit's envelope is its `kit` line); a delayed one carries one deterministic envelope to `kit` with the current root, and sets `rotation_due` when it takes effect (the old kit stops signing then).
+- `settings`, `delete`, `cancel`, `unfreeze` (one envelope to the device with the current root): as v3.
+- The membership state adds `rotation_due` and, per device, `sealed` (the newest epoch sealed to it).
 
 **Who may sign:** the current anchor (the kit) or a current admin device, with a valid dual signature (and a valid dual co-signature by a distinct admin or the kit when `cosigner` is set). **Who posts:** an admin device with its own credential; the service checks both signatures, the chain, the transition and the public-key checks, applies revocations to credentials, and never authors a statement. The local bootstrap token (`ADMIN_TOKEN`, `LOCAL_PROTOTYPE` only) posts a vault's genesis and admits its first admin.
 
 **Delayed destructive actions, pending list, freeze, times** (±5 minutes of the service clock, not before the previous statement), **`GET /members`'s `{members, pending, deleted}`**, and the kit's recovery after rotation: as in v3, with the changes above (the kit opens its newest envelope and walks the links). `kit_envelope_problems` becomes **key problems**: a device recomputes every kit and `nextkit` envelope and every history link whose roots it holds, and reports statements where they differ.
 
-**What this protects:** commits by keys never admitted, statements by non-admins, and content after a rotation are rejected or unreadable for revoked devices; a forged statement needs both signature schemes broken. A revoked device and a colluding service can still present a forked log from before the revocation; callers pin `minimum_members`.
+**What this protects:** commits by keys never admitted, statements by non-admins, and content after a rotation are rejected or unreadable for revoked devices; a forged statement needs both signature schemes broken. A revoked device and a colluding service can still present a forked log from before the revocation; callers pin `minimum_members`. Rotation after any loss of access is part of the state machine, not a client courtesy (*Epochs and rotation*).
 
 ## Commits and device chains
 
@@ -153,7 +215,7 @@ stitch vault commit v4\n{vault}\n{epoch}\n{device}\n{sequence}\n{previous}\n{man
 uses\t{pack}\n   (existing packs the manifest's items reuse chunks from, sorted, 0..=1024)
 ```
 
-As v3, plus: `device` is the signer's key ID; `members` is the membership length the writer verified and `members_head` that statement's hash; the commit's epoch (and each new pack's) must be the epoch at `members`, the device must be a current writer there, and `members` never decreases along a device's chain. The service additionally requires `members_head` to match its log and the epoch to be the current one. Commit JSON is at most **512 KiB**. A device publishes its commits in order; retrying is idempotent (byte-identical, the signature being deterministic); its head is local durable state.
+As v3, plus: `device` is the signer's key ID; `members` is the membership length the writer verified and `members_head` that statement's hash; the commit's epoch (and each new pack's) must be the epoch at `members`, the device must be a current writer there, and `members` never decreases along a device's chain. The service additionally applies the write gate (*Epochs and rotation*: current epoch, packs uploaded under it, no `rotation_due`). Commit JSON is at most **512 KiB**. A device publishes its commits in order and retries with the originally signed bytes; the service recognises a retry by device, sequence and SHA256(M), not by the (hedged) signature; its head is local durable state.
 
 Names, item placement rules (`uses`, checkpoint packs), cross-device order by global cursor, and what the service never sees: as v3.
 
@@ -177,14 +239,16 @@ M = "stitch vault request v4\n{vault}\n{METHOD}\n{path?query}\n{unix ms}\n{x-con
 
 Accepted within ±5 minutes and **once**: the service spends `{key ID}:{unix ms}:{SHA256(M)}` in a nonce table kept for twice the window (clients make their times strictly increase). The key is authorized by its standing in the membership log (role, not revoked or frozen); the anchor may read and post membership statements. The header is ~4.6 KB.
 
-*Why dual here too:* the service holds every device's Ed25519 public key; after an Ed25519 break, Ed25519-only request auth would let anyone act as any device toward the service (read all ciphertext, fill the quota, revoke credentials with an admin's key, trigger GC). It could not forge content or membership (those need ML-DSA too), so the risk is availability and metadata, not confidentiality; the cost is one ML-DSA-65 verification and ~4.5 KB per request. Recommended: dual; see the open questions for a token alternative.
+**Decided: every request is dual-signed** (Ed25519 + ML-DSA-65), with no session token or bearer credential; its cost is measured once implemented. *Why:* the service holds every device's Ed25519 public key; after an Ed25519 break, Ed25519-only request auth would let anyone act as any device toward the service (read all ciphertext, fill the quota, revoke credentials with an admin's key, trigger GC). It could not forge content or membership (those need ML-DSA too), so the risk is availability and metadata, not confidentiality; the cost is one ML-DSA-65 verification and ~4.5 KB per request. **Gate before implementation:** the Worker's runtime must verify ML-DSA-65 (requests, statements, commits, checkpoints) and check ML-KEM-768 keys, natively or through a vetted pure-JS/WASM implementation, at an acceptable per-request cost; that is checked and measured with the service before any v4 code lands.
 
 Routes are those of v3 (`/members` (now paged), `/devices`, `/objects`, `/commits`, `/checkpoints`, `/gc`, the test-only `/clock`), with the v4 checks above:
 
 - `POST /members`: verifies both signatures (and co-signatures), chain, transition, public-key checks; statement JSON ≤ 512 KiB (409/413 otherwise).
 - `GET /members?after=N&through=H`: pages up to 8 MiB, `{head, members, pending, deleted}`; the first page pins `head`, later pages ask for exactly that prefix (as `/commits`).
-- `POST /commits`: as v3, plus `members`/`members_head` against its log and the current epoch (409).
-- `PUT /objects/{id}`, `GET /objects/{id}` (ranged), quota and repack room, device enrollment and credential revocation, the concurrency and crash-consistency design (reservations, create-only R2 puts, leases, fault injection): unchanged from v3 ([vault-protocol-v3.md](vault-protocol-v3.md), *Service routes* and *Service concurrency and crash consistency*).
+- `PUT /objects/{id}?epoch={e}`: as v3, plus the write gate at reservation **and** at finalization (423 while `rotation_due`, 409 for a stale epoch); the index records the pack's epoch; a refused finalization's object is deleted best-effort.
+- `POST /commits`: as v3, plus the write gate (423/409) and `members`/`members_head` against its log.
+- Every write section first applies the delayed actions due by the service's clock, so a delayed revocation or kit replacement gates writes from its effective time.
+- `GET /objects/{id}` (ranged), quota and repack room, device enrollment and credential revocation, the concurrency and crash-consistency design (reservations, create-only R2 puts, leases, fault injection): unchanged from v3 ([vault-protocol-v3.md](vault-protocol-v3.md), *Service routes* and *Service concurrency and crash consistency*).
 
 ## Recovery
 
@@ -192,7 +256,7 @@ As v3 (verify the membership log, read commits through a cursor, check each comm
 
 - dual verification of every statement, commit and checkpoint;
 - the keyring from the newest opening envelope plus the history links, every root checked against its commitment;
-- each commit's epoch checked against its `members` state, and the epoch order rule (*Epochs and rotation*);
+- each commit's epoch checked against its `members` state (which must not be `rotation_due`), and the epoch order rule (*The write gate*);
 - `MAX_LOG_BYTES` and paging for the larger log.
 
 What a malicious service can still do is unchanged (older prefix unless pinned, withholding unpinned devices' newest commits, cross-device order, metadata).
@@ -205,8 +269,8 @@ Measured with the encodings above (JSON, compact):
 |---|---|---|
 | `genesis` | ~1 KB | ~11 KB |
 | `add` (co-signed) | ~0.8 KB (~1 KB) | ~11 KB (~15.5 KB) |
-| `freeze`, `cancel` | ≤ 2 KiB | ~5 KB (cap 8 KiB) |
-| `epoch`, 3 / 10 / 64 / 258 envelopes | grows with members × epochs | ~10 / ~22 / ~111 / ~431 KB, any number of epochs |
+| `freeze` (no payload), `cancel` | ≤ 2 KiB | ~5 KB (cap 8 KiB) |
+| `epoch`, or `revoke`/`freeze`/`anchor` with a rotation payload, 3 / 10 / 64 / 258 envelopes | grows with members × epochs | ~10 / ~22 / ~111 / ~431 KB, any number of epochs |
 | commit, 1 pack | ~0.7 KB | ~5.2 KB |
 | commit, 1024 packs + 1024 `uses` | ~297 KiB (over v3's own 256 KiB cap) | ~296 KiB |
 | request auth header | ~0.2 KB | ~4.6 KB |
@@ -215,7 +279,7 @@ New limits:
 
 - `MAX_COMMIT` = **512 KiB** (v3's 256 KiB could not hold its own maximum; this leaves headroom). `GET /commits` pages stay 100 entries; the client bounds a page at 100 × `MAX_COMMIT`.
 - `MAX_STATEMENT` = **512 KiB** (a rotation to 256 devices plus both kits is ~431 KB); `MAX_MEMBERS` stays 256.
-- Membership budget (service): ordinary statements 1024 and **32 MiB** (was 6 MiB); cancel and freeze ≤ **8 KiB** each and kit-signed statements (**32 MiB**) remain possible after it is spent; 3072 statements in all. Client: `MAX_LOG` 3072, `MAX_LOG_BYTES` = **80 MiB** (was 24 MiB), read in pages.
+- Membership budget (service): ordinary statements 1024 and **32 MiB** (was 6 MiB); cancel and payload-less freeze ≤ **8 KiB** each, kit-signed statements, and `epoch` statements that clear `rotation_due` (together **32 MiB**) remain possible after it is spent, so a vault past its budget can always lift a write block; 3072 statements in all. Client: `MAX_LOG` 3072, `MAX_LOG_BYTES` = **80 MiB** (was 24 MiB), read in pages.
 - Envelope `sealed` exactly 1563 characters (v3 allowed up to 8192 hex, which the all-roots plaintext would outgrow after ~37 epochs with X-Wing ciphertexts).
 - Unchanged: packs 40 MiB, 1024 packs and 1024 `uses` per commit, 100,000 packs per checkpoint, names 1..=1024 bytes, recovery `Limits`.
 
@@ -224,29 +288,33 @@ New limits:
 `crates/stitch-vault/fixtures/crypto-v4.json` replaces `crypto-v3.json`, generated by a Node script kept next to it (`crypto-v4.mjs`, `node:crypto` only), so the independent implementation is OpenSSL's and the repository can regenerate and re-check it. Verified on this machine with Node 26.13.1 / OpenSSL 4.1 against `ml-kem` 0.3.3, `ml-dsa` 0.1.2 and `x-wing` 0.1.1: ML-DSA-65 public key from ξ, ML-KEM-768 encapsulation key from `d ‖ z`, X-Wing public key from its 32-byte key (SHAKE256 expansion, then PKCS#8 seed imports), Node decapsulating a Rust ML-KEM ciphertext, Node recomputing the X-Wing shared secret from ML-KEM decapsulation + X25519 + SHA3-256, and Node verifying Rust ML-DSA-65 signatures (empty context, and with a context) all agree.
 
 - **Computed by Node, checked by Rust:** kit and device HKDF outputs; Ed25519, ML-DSA-65 and X-Wing public keys from the seeds (PKCS#8 seed-only imports); key IDs and the vault ID; kit text and checksum; epoch subkeys, chunk ID, chunk key, Padmé frame and AEAD (as v3); the root commitment; a history link; a request signing text.
-- **Produced by Rust, checked both ways:** a kit envelope (deterministic: Rust must reproduce it byte for byte; Node decapsulates it with `crypto.decapsulate` + X25519 + SHA3-256 and opens it); dual signatures over a fixed statement and commit (deterministic: Rust reproduces both halves; Node verifies both). Node cannot make them itself: `node:crypto` has no derandomized ML-KEM encapsulation and signs ML-DSA hedged only.
+- **Produced by Rust, checked both ways:** a kit envelope (deterministic: Rust must reproduce it byte for byte; Node decapsulates it with `crypto.decapsulate` + X25519 + SHA3-256 and opens it); dual signatures over a fixed statement and commit, made with ML-DSA's **deterministic** variant and the production context (Rust reproduces both halves byte for byte; Node verifies both with `context`); and one hedged signature (Rust-made, verified by Node, not reproducible), to show verification does not depend on the variant. Node cannot make the deterministic ones itself: `node:crypto` has no derandomized ML-KEM encapsulation and signs ML-DSA hedged only.
 - The primitives' own known answers (FIPS 203/204 and Wycheproof in `ml-kem` and `ml-dsa`, the X-Wing draft's vectors in `x-wing`) are those crates' tests; ours pin the composition.
 
 ## Dependencies
 
 - `ml-kem` 0.3.3 (in `Cargo.lock` already, through the SSH stack; 0.3.4 is out): `DecapsulationKey768::from_seed(Seed /* 64 bytes d‖z */)` is FIPS 203 KeyGen_internal; `to_seed()` round-trips; `EncapsulationKey::new` performs the encapsulation-key check; `encapsulate_deterministic(&m)` is Encaps_internal (public, doc-hidden unless `hazmat`).
-- `ml-dsa` 0.1.2 (new; RustCrypto, pure Rust, MSRV 1.87): `SigningKey::<MlDsa65>::from_seed(&xi)` is FIPS 204 KeyGen_internal; `signature::Signer::sign` on `SigningKey` is the deterministic variant with an empty context, the one this spec uses (a context string needs the doc-hidden `expanded_key()`); `VerifyingKey::encode/decode`, `verify_with_context`. Enable `zeroize`; drop the default `pkcs8`/`getrandom` features.
+- `ml-dsa` 0.1.2 (new; RustCrypto, pure Rust, MSRV 1.87): `SigningKey::<MlDsa65>::from_seed(&xi)` is FIPS 204 KeyGen_internal; production signing is `expanded_key().sign_randomized(M, ctx, rng)` (hedged, with a context; needs the `rand_core` feature and the OS RNG; `expanded_key()` is public but doc-hidden), vectors use `expanded_key().sign_deterministic(M, ctx)`; `signature::Signer::sign` on `SigningKey` (deterministic, empty context) is **not** used; `VerifyingKey::encode/decode`, `verify_with_context`. Enable `zeroize` and `rand_core`; drop the default `pkcs8`/`getrandom` features. (The peer identity proposal uses the same calls.)
 - `x-wing` 0.1.1 (new; RustCrypto, matches the draft's wire format since -06, unchanged through -11): `DecapsulationKey::new(&[u8; 32])`, `encapsulation_key().to_bytes()` (1216), `encapsulate_deterministic(&[u8; 64])`, `decapsulate`. Enable `zeroize` and `hazmat`.
 - `fips204` 0.5.0 (`KG::keygen_from_seed(&xi)`, `try_sign_with_seed`) is the alternative ML-DSA crate; one RustCrypto stack (ml-kem, x-wing, ml-dsa share `hybrid-array`, `sha3`, `shake`, `module-lattice`) is preferred.
 - All pure Rust and `no_std`-capable: nothing new to build for the Apple targets, but `just check-apple` must pass when the code lands.
 
+## Decisions taken in review (2026-12-05)
+
+- **Hybrid KEM: X-Wing**, over a custom combiner; our HKDF binding of the whole `ct ‖ pk`, vault, recipient and slot stays on top.
+- **ML-DSA: hedged in production** (context = domain), deterministic only for known-answer vectors. Nothing keys on signature bytes: retries resend the originally signed bytes, identity and replay keys hash `M`, the kit's envelopes and links are deterministic from roots (*Dual signatures*). Aligned with the peer identity proposal.
+- **Requests: dual-signed, every one,** measured once built; no session tokens or bearer credentials. The Worker's ML-DSA-65 verification and its cost are the gate before implementation.
+- **No previous-epoch grace.** Removal and the new root are one atomic transition where possible; otherwise `rotation_due` blocks every upload and commit until a rotation lands; uploads declare their epoch and are gated at reservation and finalization. The remaining in-flight window is stated in *The write gate*, and the integration tests that pin it are required before v4 lands.
+- **History:** every holder of a root reads all earlier history through the links; a "new members see only new history" policy is not possible with them (*Roots, links, keyrings*).
+
 ## Open questions for review
 
-1. **X-Wing vs an explicit combiner.** This spec uses X-Wing's combiner (a standard, analysed, with vectors and a maintained crate) and binds the whole `ct ‖ pk` in our HKDF on top. The alternative is our own `HKDF(ss_mlkem ‖ ss_x25519 ‖ ct_mlkem ‖ eph_x25519 ‖ recipient_pk)` from `ml-kem` and `x25519-dalek` directly (no `x-wing` dependency, but a bespoke construction to review). Recommendation: X-Wing.
-2. **Deterministic vs hedged ML-DSA.** Deterministic keeps byte-identical retries, content-keyed replay tables and reproducible vectors; FIPS 204 prefers hedged signing against fault and side-channel attacks on signing devices. Hedged would need the doc-hidden `expanded_key().sign_randomized` (with a context string available then) and signature-independent idempotence everywhere (already true for chains).
-3. **Encoding.** base64url for bulky fields saves a quarter of the bytes over hex; hex everywhere is simpler and matches v3. Either way the signing text is ASCII without tabs or newlines in fields.
-4. **Request auth cost.** Dual-signed requests (recommended) cost ~4.6 KB and an ML-DSA verification per request; a recovery making thousands of ranged reads adds megabytes of headers. Alternative: a dual-signed request obtains a short-lived (minutes) service-MACed session token, used for reads only; mutations stay per-request dual-signed.
-5. **The service's ML-DSA-65 and ML-KEM key checks.** The Worker must verify ML-DSA-65 (statements, commits, checkpoints, requests) and validate ML-KEM-768 keys; whether its runtime's WebCrypto offers them or it needs a vetted pure-JS/WASM implementation is to be settled with the service.
-6. **Strict current-epoch commits.** Refusing commits from the previous epoch makes a writer mid-upload during a rotation re-seal and re-upload its packs. A short grace (accept the previous epoch for a few minutes, never from a device revoked or frozen since) trades a little exposure for less churn.
-7. **History links vs full-keyring envelopes.** Links make rotation O(members) and envelopes fixed-size; a new device can still read all history (as v3). Should a new device instead start at its own epoch (a future per-device history policy)? Links allow that later by withholding nothing but the walk; the format does not change.
-8. **Kit text.** 150 hex characters is long to transcribe; a grouped base32 (Crockford) form with a stronger checksum would be friendlier. Format-only; decide before freezing.
-9. **Membership log growth.** 3072 statements and 80 MiB are lifetime caps; rotations with many devices use the budget fast. A signed membership checkpoint (a compacted state, dual-signed by the kit or two admins) would bound it; not in v4 unless the room wants it.
-10. **Re-encrypting history after a compromise** (repacking old chunks under the newest epoch) is left out (see *Epochs and rotation*); confirm it can wait.
+1. **Encoding.** base64url for bulky fields saves a quarter of the bytes over hex; hex everywhere is simpler and matches v3. Either way the signing text is ASCII without tabs or newlines in fields.
+2. **Status codes.** 423 for `rotation_due` and 409 for a stale epoch let a writer tell "wait for a rotation" from "re-seal now"; confirm against the service's conventions.
+3. **Kit text.** 150 hex characters is long to transcribe; a grouped base32 (Crockford) form with a stronger checksum would be friendlier. Format-only; decide before freezing.
+4. **Membership log growth.** 3072 statements and 80 MiB are lifetime caps; rotations with many devices (now also on every immediate revocation) use the budget fast. A signed membership checkpoint (a compacted state, dual-signed by the kit or two admins) would bound it; not in v4 unless the room wants it.
+5. **Re-encrypting history after a compromise** (repacking old chunks under the newest epoch) is left out (see *Why this avoids future format breaks*); confirm it can wait.
+6. **Collecting refused uploads.** Stale-epoch objects that escape best-effort deletion count against quota until uncommitted-object collection exists.
 
 ## Required before production
 
