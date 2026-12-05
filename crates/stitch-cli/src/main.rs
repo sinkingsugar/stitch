@@ -1517,6 +1517,10 @@ enum ClientCommand {
     /// Turn the browser away instead.
     #[arg(long, conflicts_with_all = ["read_only", "label"])]
     deny: bool,
+    /// Approve without asking (for scripts); otherwise the browser is
+    /// shown and a terminal asks.
+    #[arg(long, short = 'y')]
+    yes: bool,
   },
   /// The remote browsers signed in, on one node or every node that answers.
   Sessions {
@@ -1574,6 +1578,7 @@ fn remote_browsers(cli: &Cli, action: &ClientCommand) -> Result<()> {
       label,
       read_only,
       deny,
+      yes,
     } => {
       let (qr_node, challenge) = match parse_login_url(login) {
         Some((n, c, _)) => (Some(n), c),
@@ -1607,6 +1612,30 @@ fn remote_browsers(cli: &Cli, action: &ClientCommand) -> Result<()> {
           .map(|ip| format!(" (from {ip})"))
           .unwrap_or_default()
       );
+      if !*deny && !*yes {
+        use std::io::{BufRead, IsTerminal, Write};
+        println!(
+          "Session: {}, {}; the code expires in {} s.",
+          ttl.trim(),
+          if *read_only {
+            "read-only"
+          } else {
+            "full access"
+          },
+          pending.expires_in_secs
+        );
+        if !std::io::stdin().is_terminal() {
+          return Err("not a terminal: pass --yes to approve, or --deny".into());
+        }
+        print!("Let this browser in? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+          println!("Not approved (it expires by itself; --deny turns it away now).");
+          return Ok(());
+        }
+      }
       match ask(Request::WebLoginApprove {
         node,
         challenge,

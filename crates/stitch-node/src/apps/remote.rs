@@ -64,6 +64,8 @@ pub const MAX_TTL_SECS: u64 = 30 * 86400;
 pub const LOGIN_URL_PREFIX: &str = "stitch://web-login";
 /// Why a read-only session is refused something.
 pub const READ_ONLY: &str = "this remote browser session is read-only";
+/// How long a question to another node waits for its answer, in all.
+const PEER_TIMEOUT: Duration = Duration::from_secs(12);
 /// What a node that serves no web client answers.
 pub const NO_WEB_CLIENT: &str = "this node does not serve a web client";
 
@@ -109,7 +111,8 @@ pub fn good_challenge(c: &str) -> bool {
 
 /// Whether a read-only session may make this request of the node: what
 /// only reads (lists, transcripts, live state, models, search). Anything
-/// that writes, runs, answers or attaches is refused.
+/// that writes, runs, answers or attaches is refused. Every variant is
+/// named, so a new request needs a decision here.
 pub fn read_only_allows(r: &Request) -> bool {
   match r {
     Request::Hello { .. }
@@ -118,7 +121,6 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::Transcript { .. }
     | Request::InFlight { .. }
     | Request::Models { .. }
-    | Request::EffectiveModel { .. }
     | Request::Runners
     | Request::RunsOn { .. }
     | Request::Search { .. }
@@ -127,9 +129,6 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::Touched { .. }
     | Request::Jobs
     | Request::Apps
-    | Request::AppThreads { .. }
-    | Request::Dashboard
-    | Request::Client
     | Request::RoomInfo { .. }
     | Request::EventStatus { .. }
     | Request::ScreenTargets { .. }
@@ -137,8 +136,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::MemoryNotes
     | Request::Memory { .. }
     | Request::GuestStatus
-    | Request::GuestInfo
-    | Request::WebSessions { .. } => true,
+    | Request::GuestInfo => true,
     Request::Digest { update, .. } => !update.unwrap_or(false),
     Request::DigestStatus { sweep } => !sweep.unwrap_or(false),
     Request::Mode { mode, .. } => mode.is_none(),
@@ -149,18 +147,162 @@ pub fn read_only_allows(r: &Request) -> bool {
       .ok()
       .and_then(|v| v["action"].as_str().map(str::to_owned))
       .is_some_and(|a| matches!(a.as_str(), "list" | "show" | "next")),
-    _ => false,
+    // A thread's model may be written as it is resolved: not a pure read.
+    Request::EffectiveModel { .. }
+    // The client's and the dashboard's addresses, and app threads: never
+    // to a remote browser.
+    | Request::Client
+    | Request::Dashboard
+    | Request::AppThreads { .. }
+    | Request::WebSessions { .. }
+    | Request::Chat { .. }
+    | Request::Yolo { .. }
+    | Request::Sync { .. }
+    | Request::FetchBlobs { .. }
+    | Request::FolderSync { .. }
+    | Request::ProjectFetch { .. }
+    | Request::ProjectCloneQuestion { .. }
+    | Request::ProjectClone { .. }
+    | Request::ProjectSwitch { .. }
+    | Request::ProjectDiscard { .. }
+    | Request::ProjectCommit { .. }
+    | Request::RegisterDevice { .. }
+    | Request::RegisterVoip { .. }
+    | Request::RingOutcome { .. }
+    | Request::ApnsTest
+    | Request::Notify { .. }
+    | Request::Issue { .. }
+    | Request::Invite { .. }
+    | Request::Restart { .. }
+    | Request::MemoryAudit
+    | Request::GuestRemove
+    | Request::GuestReset { .. }
+    | Request::GuestSet { .. }
+    | Request::GuestInstall
+    | Request::Guest { .. }
+    | Request::Remember { .. }
+    | Request::Stop
+    | Request::Detach { .. }
+    | Request::Send { .. }
+    | Request::Scope { .. }
+    | Request::Answer { .. }
+    | Request::Fork { .. }
+    | Request::Rename { .. }
+    | Request::Pin { .. }
+    | Request::Press { .. }
+    | Request::Read { .. }
+    | Request::ReadAll { .. }
+    | Request::Opened { .. }
+    | Request::LooseEndsAuto { .. }
+    | Request::ReadOnly { .. }
+    | Request::Quote { .. }
+    | Request::Split { .. }
+    | Request::Rebind { .. }
+    | Request::DeleteThreads { .. }
+    | Request::Rewind { .. }
+    | Request::Cancel { .. }
+    | Request::Interject { .. }
+    | Request::Retract { .. }
+    | Request::Interrupt
+    | Request::ShellAttach { .. }
+    | Request::ShellInput(_)
+    | Request::StopJob { .. }
+    | Request::Approval { .. }
+    | Request::AppOpen { .. }
+    | Request::AppPin { .. }
+    | Request::AppUnpin { .. }
+    | Request::AppLive { .. }
+    | Request::AppContainer { .. }
+    | Request::AppStorage { .. }
+    | Request::Resume { .. }
+    | Request::Suspend
+    | Request::BrowserLink { .. }
+    | Request::BrowserMsg(_)
+    | Request::BrowserCall { .. }
+    | Request::BrowserProfiles { .. }
+    | Request::Secret { .. }
+    | Request::Ssh { .. }
+    | Request::RunOn { .. }
+    | Request::ModelSettings { .. }
+    | Request::Decide { .. }
+    | Request::AppExport { .. }
+    | Request::RoomCreate { .. }
+    | Request::RoomUpdate { .. }
+    | Request::Event { .. }
+    | Request::Events { .. }
+    | Request::Share { .. }
+    | Request::Import { .. }
+    | Request::SyncRepo { .. }
+    | Request::ScreenAttach { .. }
+    | Request::ScreenInput(_)
+    | Request::ScreenHandBack { .. }
+    | Request::ScreenSelect { .. }
+    | Request::ScreenTune { .. }
+    | Request::ScreenDetach
+    | Request::WebLoginInspect { .. }
+    | Request::WebLoginApprove { .. }
+    | Request::WebSessionRevoke { .. } => false,
   }
 }
 
-/// Whether a remote browser may make this request at all: it never signs
-/// another browser in (a stolen session could otherwise mint new ones).
+/// Whether a remote browser may make this request at all, read-only or
+/// not: never what changes who or what is trusted (pairing, secrets, SSH,
+/// signing browsers in or out, the approval mode, the node's lifecycle),
+/// what hands out local addresses with the node's token (the client, the
+/// dashboard, apps), the node's own browser, or bundles in and out. The
+/// user's conversations (chat, approvals, cancel, fork, run on) stay.
 pub fn remote_allows(r: &Request) -> bool {
   !matches!(
     r,
-    Request::WebLoginInspect { .. } | Request::WebLoginApprove { .. }
-  )
+    Request::Invite { .. }
+      | Request::Secret { .. }
+      | Request::Ssh { .. }
+      | Request::WebLoginInspect { .. }
+      | Request::WebLoginApprove { .. }
+      | Request::WebSessions { .. }
+      | Request::WebSessionRevoke { .. }
+      | Request::Client
+      | Request::Dashboard
+      | Request::AppOpen { .. }
+      | Request::AppPin { .. }
+      | Request::AppUnpin { .. }
+      | Request::AppThreads { .. }
+      | Request::AppLive { .. }
+      | Request::AppContainer { .. }
+      | Request::AppExport { .. }
+      | Request::BrowserLink { .. }
+      | Request::BrowserMsg(_)
+      | Request::BrowserCall { .. }
+      | Request::BrowserProfiles { .. }
+      | Request::Share { .. }
+      | Request::Import { .. }
+      | Request::Yolo { .. }
+      | Request::Restart { .. }
+      | Request::Stop
+      | Request::RegisterDevice { .. }
+      | Request::RegisterVoip { .. }
+      | Request::GuestInstall
+      | Request::GuestRemove
+      | Request::GuestReset { .. }
+      | Request::GuestSet { .. }
+      | Request::ModelSettings { .. }
+  ) && !matches!(r, Request::Mode { mode: Some(_), .. })
 }
+
+/// What a remote browser's request is refused with, if it is.
+pub fn remote_refusal(r: &Request, read_only: bool) -> Option<&'static str> {
+  if !remote_allows(r) {
+    Some(REMOTE_REFUSED)
+  } else if read_only && !read_only_allows(r) {
+    Some(READ_ONLY)
+  } else {
+    None
+  }
+}
+
+/// Why a remote browser is refused an administrative request.
+pub const REMOTE_REFUSED: &str = "not from a remote browser: pairing, secrets, sign-ins, apps and the node's settings are \
+   for the user's own devices";
 
 // ---------------------------------------------------------------------------
 // The local API and the peer questions (every target).
@@ -250,9 +392,11 @@ async fn ask(s: &Arc<Shared>, node: &str, q: Question) -> Result<Reply> {
     let me = s.state().node.to_string();
     return Ok(answer(s, &me, q));
   }
-  crate::elsewhere::ask_peer(s, node, &q)
-    .await
-    .map_err(Error::Config)
+  // `ask_within` bounds the connection only: the whole question, here.
+  match tokio::time::timeout(PEER_TIMEOUT, crate::elsewhere::ask_peer(s, node, &q)).await {
+    Ok(r) => r.map_err(Error::Config),
+    Err(_) => Err(Error::Config(format!("{node} did not answer in time"))),
+  }
 }
 
 fn lines_json<T: serde::de::DeserializeOwned>(node: &str, r: Reply) -> Result<T> {
@@ -372,6 +516,7 @@ pub(crate) use desktop::*;
 
 #[cfg(not(mobile))]
 mod desktop {
+  use std::sync::atomic::{AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex};
   use std::time::{Duration, Instant};
 
@@ -380,13 +525,22 @@ mod desktop {
   use super::*;
   use crate::apps::serve::Response;
 
-  /// Most logins waiting, and most sessions, kept at once.
+  /// Most logins waiting, and most sessions, kept at once. A full table of
+  /// logins refuses new ones (429) rather than evict a live one.
   const MAX_PENDING: usize = 32;
   const MAX_SESSIONS: usize = 64;
-  /// The cookies: the login page's claim, and the session.
-  pub(crate) const LOGIN_COOKIE: &str = "stitch_login";
-  pub(crate) const SESSION_COOKIE: &str = "stitch_remote";
+  /// Polls waiting at once: on one login, and in all.
+  const MAX_WAITERS_PER_LOGIN: usize = 2;
+  const MAX_WAITERS: usize = 64;
+  /// New logins: a burst, then this many a minute.
+  const LOGIN_BURST: f64 = 10.0;
+  const LOGINS_PER_MINUTE: f64 = 20.0;
+  /// The cookies: the login page's claim, and the session (`__Host-`:
+  /// `Secure`, `Path=/`, no `Domain`, so this host's alone).
+  pub(crate) const LOGIN_COOKIE: &str = "__Host-stitch_login";
+  pub(crate) const SESSION_COOKIE: &str = "__Host-stitch_remote";
   /// The paths of the remote side.
+  pub(crate) const LOGIN_PATH: &str = "/_stitch/login";
   pub(crate) const WAIT_PATH: &str = "/_stitch/login/wait";
   pub(crate) const SESSION_PATH: &str = "/_stitch/session";
   pub(crate) const LOGOUT_PATH: &str = "/_stitch/logout";
@@ -394,19 +548,30 @@ mod desktop {
   pub(crate) const WAIT: Duration = Duration::from_secs(25);
   /// What an approved login keeps for its browser to collect it, at least.
   const COLLECT: Duration = Duration::from_secs(30);
+  /// How often a session's socket looks at the wall clock (a machine that
+  /// slept: `Instant` does not count the sleep everywhere).
+  const WALL_CHECK: Duration = Duration::from_secs(30);
 
   /// What a remote session's WebSocket watches: a revocation, its end, and
   /// whether it may only read.
   pub(crate) struct RemoteGuard {
     pub revoke: watch::Receiver<bool>,
     pub expires_at: Instant,
+    pub expires_wall: jiff::Timestamp,
     pub read_only: bool,
   }
 
   impl RemoteGuard {
-    /// Resolves when the session is revoked (or dropped) or expires.
+    fn over(&self) -> bool {
+      *self.revoke.borrow()
+        || Instant::now() >= self.expires_at
+        || jiff::Timestamp::now() >= self.expires_wall
+    }
+
+    /// Resolves when the session is revoked (or dropped) or ends, by the
+    /// monotonic clock or the wall clock.
     pub(crate) async fn ended(&mut self) {
-      if *self.revoke.borrow() {
+      if self.over() {
         return;
       }
       let until = tokio::time::Instant::from_std(self.expires_at);
@@ -418,14 +583,28 @@ mod desktop {
             }
           }
           _ = tokio::time::sleep_until(until) => return,
+          _ = tokio::time::sleep(WALL_CHECK) => {
+            if self.over() {
+              return;
+            }
+          }
         }
       }
     }
   }
 
+  /// A login approved, its session made when the browser collects it.
+  struct Approved {
+    id: String,
+    ttl_secs: u64,
+    label: String,
+    approved_by: String,
+    read_only: bool,
+  }
+
   enum Status {
     Pending,
-    Approved { token: String, ttl_secs: u64 },
+    Approved(Approved),
     Denied,
   }
 
@@ -435,11 +614,11 @@ mod desktop {
     host: String,
     user_agent: String,
     peer_ip: Option<String>,
-    #[allow(dead_code)]
-    created_at: Instant,
     expires_at: Instant,
     status: Status,
     notify: Arc<Notify>,
+    /// Polls waiting on it now.
+    waiters: usize,
   }
 
   struct Session {
@@ -469,6 +648,10 @@ mod desktop {
       }
     }
 
+    fn live(&self, now: Instant, wall: jiff::Timestamp) -> bool {
+      self.expires_instant > now && self.expires_at > wall && !*self.revoked_tx.borrow()
+    }
+
     fn revoke(&self) {
       self.revoked_tx.send_replace(true);
     }
@@ -484,10 +667,12 @@ mod desktop {
 
   impl Inner {
     fn prune(&mut self, now: Instant) {
-      // An approved login has `COLLECT` more to be collected, then goes.
+      // An approved login has `COLLECT` more to be collected, then goes
+      // with what it approved (no session was made).
       self.pending.retain(|p| p.expires_at > now);
+      let wall = jiff::Timestamp::now();
       self.sessions.retain(|s| {
-        let live = s.expires_instant > now && !*s.revoked_tx.borrow();
+        let live = s.live(now, wall);
         if !live {
           s.revoke();
         }
@@ -500,6 +685,11 @@ mod desktop {
   #[derive(Default)]
   pub(crate) struct RemoteAuth {
     inner: Mutex<Inner>,
+    /// Polls waiting, in all.
+    waiting: AtomicUsize,
+    /// New logins' token bucket: tokens and when it was filled (`None`:
+    /// full).
+    bucket: Mutex<Option<(f64, Instant)>>,
   }
 
   /// A login page's two secrets.
@@ -513,6 +703,11 @@ mod desktop {
   pub(crate) enum Waited {
     /// The claim is not this login's.
     Forbidden,
+    /// Too many polls waiting.
+    Busy,
+    /// No such login (answered, expired, or never): whose it was is not
+    /// known, so the page's cookie is left alone.
+    Gone,
     Pending,
     Approved {
       token: String,
@@ -538,6 +733,7 @@ mod desktop {
       RemoteGuard {
         revoke: self.revoke.clone(),
         expires_at: self.expires_instant,
+        expires_wall: self.expires_at,
         read_only: self.read_only,
       }
     }
@@ -556,25 +752,57 @@ mod desktop {
     ring::constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
   }
 
+  /// A poll counted while it waits.
+  struct Waiter<'a> {
+    auth: &'a RemoteAuth,
+    challenge: String,
+  }
+
+  impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+      self.auth.waiting.fetch_sub(1, Ordering::SeqCst);
+      let mut g = self.auth.lock();
+      if let Some(p) = g.pending.iter_mut().find(|p| p.challenge == self.challenge) {
+        p.waiters = p.waiters.saturating_sub(1);
+      }
+    }
+  }
+
   impl RemoteAuth {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
       self.inner.lock().expect("remote auth lock")
     }
 
-    /// A new login for a browser at `host`.
+    /// Whether one more login may be made now (a token bucket).
+    pub(crate) fn admit(&self) -> bool {
+      let now = Instant::now();
+      let mut b = self.bucket.lock().expect("bucket lock");
+      let (tokens, at) = b.unwrap_or((LOGIN_BURST, now));
+      let tokens =
+        (tokens + now.duration_since(at).as_secs_f64() * LOGINS_PER_MINUTE / 60.0).min(LOGIN_BURST);
+      if tokens < 1.0 {
+        *b = Some((tokens, now));
+        return false;
+      }
+      *b = Some((tokens - 1.0, now));
+      true
+    }
+
+    /// A new login for a browser at `host`; `None` while the table is
+    /// full of live ones.
     pub(crate) fn begin(
       &self,
       host: &str,
       user_agent: &str,
       peer_ip: Option<String>,
-    ) -> crate::Result<NewLogin> {
+    ) -> crate::Result<Option<NewLogin>> {
       let challenge = random_hex(16)?;
       let claim = random_hex(16)?;
       let now = Instant::now();
       let mut g = self.lock();
       g.prune(now);
-      while g.pending.len() >= MAX_PENDING {
-        g.pending.remove(0);
+      if g.pending.len() >= MAX_PENDING {
+        return Ok(None);
       }
       g.pending.push(Pending {
         challenge: challenge.clone(),
@@ -582,12 +810,12 @@ mod desktop {
         host: host.to_owned(),
         user_agent: user_agent.to_owned(),
         peer_ip,
-        created_at: now,
         expires_at: now + Duration::from_secs(LOGIN_TTL_SECS),
         status: Status::Pending,
         notify: Arc::new(Notify::new()),
+        waiters: 0,
       });
-      Ok(NewLogin { challenge, claim })
+      Ok(Some(NewLogin { challenge, claim }))
     }
 
     /// The login waiting with this challenge.
@@ -610,8 +838,9 @@ mod desktop {
       })
     }
 
-    /// Approves (a session, for `ttl_secs` clamped) or denies (`ttl_secs`
-    /// 0) the login waiting with this challenge.
+    /// Approves (for `ttl_secs` clamped) or denies (`ttl_secs` 0) the
+    /// login waiting with this challenge. The session is made when the
+    /// browser collects it; what is answered is what it will be.
     pub(crate) fn approve(
       &self,
       node: &str,
@@ -623,7 +852,7 @@ mod desktop {
     ) -> crate::Result<Option<WebSessionInfo>> {
       let now = Instant::now();
       let ttl = clamp_ttl(ttl_secs);
-      let (token, id) = (random_hex(32)?, random_hex(4)?);
+      let id = format!("rs-{}", random_hex(4)?);
       let mut g = self.lock();
       g.prune(now);
       let p = g
@@ -641,47 +870,72 @@ mod desktop {
         p.notify.notify_waiters();
         return Ok(None);
       };
-      p.status = Status::Approved {
-        token: token.clone(),
-        ttl_secs: ttl,
-      };
-      p.expires_at = p.expires_at.max(now + COLLECT);
-      p.notify.notify_waiters();
       let label = label
         .map(|l| clean(&l, 80))
         .filter(|l| !l.is_empty())
         .unwrap_or_else(|| p.user_agent.clone());
-      let host = p.host.clone();
+      let approved_by = clean(approved_by, 80);
       let created = jiff::Timestamp::now();
-      let session = Session {
-        id: format!("rs-{id}"),
-        token,
-        host,
-        label,
-        approved_by: clean(approved_by, 80),
-        created_at: created,
+      let info = WebSessionInfo {
+        id: id.clone(),
+        node: node.to_owned(),
+        host: p.host.clone(),
+        label: label.clone(),
+        approved_by: approved_by.clone(),
+        created_at: created.to_string(),
         expires_at: created
           .checked_add(jiff::SignedDuration::from_secs(ttl as i64))
-          .unwrap_or(created),
-        expires_instant: now + Duration::from_secs(ttl),
+          .unwrap_or(created)
+          .to_string(),
         read_only,
-        revoked_tx: watch::channel(false).0,
       };
-      let info = session.info(node);
-      while g.sessions.len() >= MAX_SESSIONS {
-        let old = g.sessions.remove(0);
-        old.revoke();
-      }
-      g.sessions.push(session);
+      p.status = Status::Approved(Approved {
+        id,
+        ttl_secs: ttl,
+        label,
+        approved_by,
+        read_only,
+      });
+      p.expires_at = p.expires_at.max(now + COLLECT);
+      p.notify.notify_waiters();
       Ok(Some(info))
     }
 
     /// Waits up to `limit` for the login with this challenge to be
-    /// answered, for the page holding `claim`. An answer is taken once.
-    pub(crate) async fn wait(&self, challenge: &str, claim: &str, limit: Duration) -> Waited {
+    /// answered, for the page holding `claim`. An approval is collected
+    /// once: its session is made then, with `token`.
+    pub(crate) async fn wait(
+      &self,
+      challenge: &str,
+      claim: &str,
+      token: &str,
+      limit: Duration,
+    ) -> Waited {
+      // Counted first, refused past the bounds.
+      {
+        let mut g = self.lock();
+        let Some(p) = g.pending.iter_mut().find(|p| p.challenge == challenge) else {
+          return Waited::Gone;
+        };
+        if !same_secret(&p.claim, claim) {
+          return Waited::Forbidden;
+        }
+        if p.waiters >= MAX_WAITERS_PER_LOGIN {
+          return Waited::Busy;
+        }
+        if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITERS {
+          self.waiting.fetch_sub(1, Ordering::SeqCst);
+          return Waited::Busy;
+        }
+        p.waiters += 1;
+      }
+      let _counted = Waiter {
+        auth: self,
+        challenge: challenge.to_owned(),
+      };
       let deadline = tokio::time::Instant::now() + limit;
       loop {
-        let (notify, expires) = match self.answered(challenge, claim) {
+        let (notify, expires) = match self.answered(challenge, claim, token) {
           Ok(w) => return w,
           Err(waiting) => waiting,
         };
@@ -692,7 +946,7 @@ mod desktop {
         tokio::pin!(notified);
         notified.as_mut().enable();
         // Looked at again once listening: an answer in between is seen.
-        if let Ok(w) = self.answered(challenge, claim) {
+        if let Ok(w) = self.answered(challenge, claim, token) {
           return w;
         }
         let until = deadline.min(tokio::time::Instant::from_std(expires));
@@ -700,34 +954,63 @@ mod desktop {
       }
     }
 
-    /// The login's answer, taken (once); or what to wait on.
+    /// The login's answer, taken (once), its session made; or what to wait
+    /// on.
     fn answered(
       &self,
       challenge: &str,
       claim: &str,
+      token: &str,
     ) -> std::result::Result<Waited, (Arc<Notify>, Instant)> {
       let now = Instant::now();
       let mut g = self.lock();
       let Some(i) = g.pending.iter().position(|p| p.challenge == challenge) else {
-        return Ok(Waited::Expired);
+        return Ok(Waited::Gone);
       };
       if !same_secret(&g.pending[i].claim, claim) {
         return Ok(Waited::Forbidden);
       }
+      if g.pending[i].expires_at <= now {
+        g.pending.remove(i);
+        return Ok(Waited::Expired);
+      }
       match g.pending[i].status {
-        Status::Approved { .. } => match g.pending.remove(i).status {
-          Status::Approved { token, ttl_secs } => Ok(Waited::Approved { token, ttl_secs }),
-          _ => Ok(Waited::Expired),
-        },
+        Status::Pending => Err((g.pending[i].notify.clone(), g.pending[i].expires_at)),
         Status::Denied => {
           g.pending.remove(i);
           Ok(Waited::Denied)
         }
-        Status::Pending if g.pending[i].expires_at <= now => {
-          g.pending.remove(i);
-          Ok(Waited::Expired)
+        Status::Approved(_) => {
+          let p = g.pending.remove(i);
+          let Status::Approved(a) = p.status else {
+            return Ok(Waited::Expired);
+          };
+          let created = jiff::Timestamp::now();
+          let session = Session {
+            id: a.id,
+            token: token.to_owned(),
+            host: p.host,
+            label: a.label,
+            approved_by: a.approved_by,
+            created_at: created,
+            expires_at: created
+              .checked_add(jiff::SignedDuration::from_secs(a.ttl_secs as i64))
+              .unwrap_or(created),
+            expires_instant: now + Duration::from_secs(a.ttl_secs),
+            read_only: a.read_only,
+            revoked_tx: watch::channel(false).0,
+          };
+          g.prune(now);
+          while g.sessions.len() >= MAX_SESSIONS {
+            let old = g.sessions.remove(0);
+            old.revoke();
+          }
+          g.sessions.push(session);
+          Ok(Waited::Approved {
+            token: token.to_owned(),
+            ttl_secs: a.ttl_secs,
+          })
         }
-        Status::Pending => Err((g.pending[i].notify.clone(), g.pending[i].expires_at)),
       }
     }
 
@@ -761,7 +1044,8 @@ mod desktop {
       g.sessions.iter().map(|s| s.info(node)).collect()
     }
 
-    /// Revokes the session with this ID, or every one (`None`): how many.
+    /// Revokes the session with this ID, or every one (`None`), approvals
+    /// not collected yet included: how many.
     pub(crate) fn revoke(&self, id: Option<&str>) -> u32 {
       let mut g = self.lock();
       let mut n = 0;
@@ -773,6 +1057,15 @@ mod desktop {
         }
         !hit
       });
+      for p in &mut g.pending {
+        if let Status::Approved(a) = &p.status
+          && id.is_none_or(|id| a.id == id)
+        {
+          p.status = Status::Denied;
+          p.notify.notify_waiters();
+          n += 1;
+        }
+      }
       n
     }
 
@@ -860,26 +1153,36 @@ mod desktop {
     }
   }
 
-  /// The browser's address as the proxy says it (`CF-Connecting-IP`, or
-  /// the first hop of `X-Forwarded-For`): informative only.
+  /// The browser's address as the proxy says it: `CF-Connecting-IP`, else
+  /// the last (proxy-appended) hop of `X-Forwarded-For`; an IP address
+  /// or nothing. Informative only.
   pub(crate) fn peer_ip(cf: Option<&str>, xff: Option<&str>) -> Option<String> {
-    let raw = cf.or_else(|| xff.and_then(|x| x.split(',').next()))?;
-    let ip: String = raw
-      .trim()
-      .chars()
-      .filter(|c| c.is_ascii_hexdigit() || *c == '.' || *c == ':')
-      .take(64)
-      .collect();
-    (!ip.is_empty()).then_some(ip)
+    let ip = |s: &str| s.trim().parse::<std::net::IpAddr>().ok();
+    cf.and_then(ip)
+      .or_else(|| xff.and_then(|x| x.rsplit(',').next()).and_then(ip))
+      .map(|a| a.to_string())
   }
 
-  /// A cookie's value in a `Cookie` header.
-  pub(crate) fn cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
-    header?
+  /// A cookie's value in a `Cookie` header: `Err` when it is there more
+  /// than once (which one the browser meant cannot be told).
+  pub(crate) fn cookie<'a>(
+    header: Option<&'a str>,
+    name: &str,
+  ) -> std::result::Result<Option<&'a str>, ()> {
+    let mut found = None;
+    for (k, v) in header
+      .unwrap_or("")
       .split(';')
       .filter_map(|kv| kv.trim().split_once('='))
-      .find(|(k, _)| *k == name)
-      .map(|(_, v)| v.trim())
+    {
+      if k == name {
+        if found.is_some() {
+          return Err(());
+        }
+        found = Some(v.trim());
+      }
+    }
+    Ok(found)
   }
 
   /// Whether a request's `Host` is the remote host.
@@ -937,46 +1240,88 @@ mod desktop {
     script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; \
     base-uri 'none'; form-action 'none'";
 
-  /// A plain refusal, never kept.
-  pub(crate) fn unauthorized() -> Response {
-    Response::text(401, "sign in first").header("Cache-Control", "no-store")
+  fn no_store(r: Response) -> Response {
+    r.header("Cache-Control", "no-store")
   }
 
-  /// The login page: a new login for this browser, its QR code, and the
-  /// claim as a cookie only this page's poll sends.
-  pub(crate) fn login_page(
+  /// A refusal for want of a session; a session cookie that came with it
+  /// (revoked, expired) is cleared, with what the page kept.
+  pub(crate) fn unauthorized(cookie_presented: bool) -> Response {
+    let r = no_store(Response::text(401, "sign in first"));
+    if cookie_presented {
+      r.header("Set-Cookie", clear_session())
+        .header("Clear-Site-Data", "\"cache\", \"storage\"")
+    } else {
+      r
+    }
+  }
+
+  /// The login page: static, no state made. Its script asks for a login
+  /// (`POST /_stitch/login`), so crawlers, link previews and prefetches
+  /// make none.
+  pub(crate) fn login_shell(node: &str) -> Response {
+    no_store(Response::new(
+      200,
+      "text/html; charset=utf-8",
+      LOGIN_PAGE.replace("__NODE__", &esc(node)),
+    ))
+    .header("Content-Security-Policy", LOGIN_CSP)
+    .header("Referrer-Policy", "no-referrer")
+  }
+
+  /// `POST /_stitch/login`, from the login page itself: a new login, its
+  /// QR code, and the claim as a cookie only this browser holds.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn login(
     auth: &RemoteAuth,
     node: &str,
     host: &str,
+    method: &str,
+    origin: Option<&str>,
+    site: Option<&str>,
     user_agent: Option<&str>,
     peer_ip: Option<String>,
   ) -> Response {
+    if method != "POST" {
+      return no_store(Response::text(405, "POST /_stitch/login"));
+    }
+    if origin != Some(format!("https://{host}").as_str())
+      || site.is_some_and(|f| f != "same-origin")
+    {
+      return no_store(Response::text(403, "not from this page"));
+    }
+    let busy = || {
+      no_store(Response::text(
+        429,
+        "too many sign-ins waiting: try again in a minute",
+      ))
+      .header("Retry-After", "60")
+    };
+    if !auth.admit() {
+      return busy();
+    }
     let login = match auth.begin(host, &user_agent_summary(user_agent), peer_ip) {
-      Ok(l) => l,
-      Err(e) => return Response::text(500, e.to_string()),
+      Ok(Some(l)) => l,
+      Ok(None) => return busy(),
+      Err(e) => return no_store(Response::text(500, e.to_string())),
     };
     let url = login_url(node, &login.challenge, host);
-    let qr = match qr_svg(&url) {
+    let svg = match qr_svg(&url) {
       Ok(q) => q,
-      Err(e) => return Response::text(500, e.to_string()),
+      Err(e) => return no_store(Response::text(500, e.to_string())),
     };
-    let html = LOGIN_PAGE
-      .replace("__NODE__", &esc(node))
-      .replace("__QR__", &qr)
-      .replace("__CHALLENGE__", &login.challenge)
-      .replace("__TTL__", &LOGIN_TTL_SECS.to_string());
-    Response::new(200, "text/html; charset=utf-8", html)
-      .header("Cache-Control", "no-store")
-      .header("Content-Security-Policy", LOGIN_CSP)
-      .header("Referrer-Policy", "no-referrer")
-      .header(
-        "Set-Cookie",
-        format!(
-          "{LOGIN_COOKIE}={}; Path=/_stitch/login; HttpOnly; Secure; SameSite=Strict; \
-           Max-Age={LOGIN_TTL_SECS}",
-          login.claim
-        ),
-      )
+    Response::json(&serde_json::json!({
+      "challenge": login.challenge,
+      "svg": svg,
+      "expires_in": LOGIN_TTL_SECS,
+    }))
+    .header(
+      "Set-Cookie",
+      format!(
+        "{LOGIN_COOKIE}={}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={LOGIN_TTL_SECS}",
+        login.claim
+      ),
+    )
   }
 
   /// `GET /_stitch/login/wait?c=<challenge>`: the login page's poll.
@@ -985,17 +1330,25 @@ mod desktop {
       .find(|(k, _)| k == "c")
       .map(|(_, v)| v.into_owned())
       .unwrap_or_default();
-    let Some(claim) = cookie(cookies, LOGIN_COOKIE) else {
-      return Response::text(403, "not this browser's sign-in").header("Cache-Control", "no-store");
+    let forbidden = || no_store(Response::text(403, "not this browser's sign-in"));
+    let claim = match cookie(cookies, LOGIN_COOKIE) {
+      Ok(Some(c)) => c,
+      Ok(None) => return forbidden(),
+      Err(()) => return no_store(Response::text(400, "a cookie twice")),
     };
     if !good_challenge(&challenge) {
-      return Response::text(403, "not this browser's sign-in").header("Cache-Control", "no-store");
+      return forbidden();
     }
+    let token = match random_hex(32) {
+      Ok(t) => t,
+      Err(e) => return no_store(Response::text(500, e.to_string())),
+    };
     let status = |s: &str| Response::json(&serde_json::json!({ "status": s }));
-    match auth.wait(&challenge, claim, WAIT).await {
-      Waited::Forbidden => {
-        Response::text(403, "not this browser's sign-in").header("Cache-Control", "no-store")
-      }
+    match auth.wait(&challenge, claim, &token, WAIT).await {
+      Waited::Forbidden => forbidden(),
+      Waited::Busy => no_store(Response::text(429, "already waiting")),
+      // Not known to be this browser's: its cookie stays.
+      Waited::Gone => status("expired"),
       Waited::Pending => status("pending"),
       Waited::Denied => status("denied").header("Set-Cookie", clear_login()),
       Waited::Expired => status("expired").header("Set-Cookie", clear_login()),
@@ -1006,10 +1359,10 @@ mod desktop {
   }
 
   fn clear_login() -> String {
-    format!("{LOGIN_COOKIE}=; Path=/_stitch/login; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
+    format!("{LOGIN_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
   }
 
-  /// The session's cookie: this host's alone (no `Domain`).
+  /// The session's cookie: this host's alone.
   pub(crate) fn session_cookie(token: &str, ttl_secs: u64) -> String {
     format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={ttl_secs}")
   }
@@ -1029,7 +1382,8 @@ mod desktop {
     }))
   }
 
-  /// `POST /_stitch/logout`: from the page itself, its session revoked.
+  /// `POST /_stitch/logout`: from the page itself, its session revoked,
+  /// what it kept cleared.
   pub(crate) fn logout(
     auth: &RemoteAuth,
     c: &Current,
@@ -1039,19 +1393,22 @@ mod desktop {
     site: Option<&str>,
   ) -> Response {
     if method != "POST" {
-      return Response::text(405, "POST /_stitch/logout");
+      return no_store(Response::text(405, "POST /_stitch/logout"));
     }
-    if origin != Some(expected_origin) || site != Some("same-origin") {
-      return Response::text(403, "not from this app");
+    if origin != Some(expected_origin) || site.is_some_and(|f| f != "same-origin") {
+      return no_store(Response::text(403, "not from this app"));
     }
     auth.revoke_token(&c.token);
-    Response::json(&serde_json::json!({"ok": true})).header("Set-Cookie", clear_session())
+    Response::json(&serde_json::json!({"ok": true}))
+      .header("Set-Cookie", clear_session())
+      .header("Clear-Site-Data", "\"cache\", \"storage\"")
   }
 
   const LOGIN_PAGE: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex">
 <title>Sign in · Stitch</title>
 <style>
 *{box-sizing:border-box}
@@ -1060,11 +1417,11 @@ main{min-height:100%;display:flex;align-items:center;justify-content:center;padd
 .box{width:100%;max-width:380px;text-align:center}
 h1{font-size:22px;font-weight:600;margin:0 0 4px}
 .node{color:#9a9ca5;margin:0 0 22px;word-break:break-all}
-.card{background:#fff;border-radius:16px;padding:14px;margin:0 auto;width:min(300px,78vw);box-shadow:0 8px 30px rgba(0,0,0,.4)}
+.card{background:#fff;border-radius:16px;padding:14px;margin:0 auto;width:min(300px,78vw);aspect-ratio:1;box-shadow:0 8px 30px rgba(0,0,0,.4)}
 .card svg{display:block;width:100%;height:auto}
 .card.dim svg{opacity:.12}
 p.hint{margin:20px 0 6px;color:#c9cad1}
-.timer{color:#9a9ca5;font-variant-numeric:tabular-nums;margin:0 0 18px}
+.timer{color:#9a9ca5;font-variant-numeric:tabular-nums;margin:0 0 18px;min-height:22px}
 .state{min-height:22px;margin:0 0 14px;color:#f0b36b}
 button{background:#2a2c33;color:#e8e8ea;border:1px solid #3a3d46;border-radius:10px;padding:9px 18px;font:inherit;cursor:pointer}
 button:hover{background:#33363e}
@@ -1072,7 +1429,7 @@ button:hover{background:#33363e}
 <body><main><div class="box">
 <h1>Stitch</h1>
 <p class="node">__NODE__</p>
-<div class="card" id="card">__QR__</div>
+<div class="card" id="card"></div>
 <p class="hint">Scan with your phone's Camera or the Stitch app to sign in</p>
 <p class="timer" id="timer"></p>
 <p class="state" id="state" role="status"></p>
@@ -1080,35 +1437,44 @@ button:hover{background:#33363e}
 </div></main>
 <script>
 (function(){
-  var c = "__CHALLENGE__", left = __TTL__, done = false;
   var timer = document.getElementById("timer"), state = document.getElementById("state");
-  var card = document.getElementById("card");
-  document.getElementById("refresh").onclick = function(){ location.reload(); };
+  var card = document.getElementById("card"), run = 0, tick = null;
   function fmt(s){ var m = Math.floor(s/60), r = s%60; return m + ":" + (r < 10 ? "0" : "") + r; }
-  function end(msg){ done = true; card.className = "card dim"; state.textContent = msg; timer.textContent = ""; }
-  function tick(){
-    if (done) return;
-    if (left <= 0) { end("This code expired. Refresh for a new one."); return; }
-    timer.textContent = "Expires in " + fmt(left);
-    left--;
-  }
-  tick(); var t = setInterval(function(){ tick(); if (done) clearInterval(t); }, 1000);
   function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
-  async function poll(){
-    while (!done) {
-      var r;
-      try {
-        r = await fetch("/_stitch/login/wait?c=" + c, {credentials: "same-origin", cache: "no-store"});
-      } catch (e) { await sleep(2000); continue; }
-      if (r.status === 403) { end("This sign-in was replaced (another tab?). Refresh to try again."); return; }
-      if (!r.ok) { await sleep(2000); continue; }
-      var j; try { j = await r.json(); } catch (e) { await sleep(2000); continue; }
-      if (j.status === "approved") { done = true; state.textContent = "Signed in."; location.reload(); return; }
-      if (j.status === "denied") { end("Sign-in denied."); return; }
-      if (j.status === "expired") { end("This code expired. Refresh for a new one."); return; }
+  function end(id, msg){ if (id !== run) return; run++; clearInterval(tick); card.className = "card dim"; state.textContent = msg; timer.textContent = ""; }
+  async function start(){
+    var id = ++run; clearInterval(tick);
+    card.className = "card"; card.innerHTML = ""; state.textContent = ""; timer.textContent = "";
+    var r;
+    try { r = await fetch("/_stitch/login", {method: "POST", credentials: "same-origin", cache: "no-store"}); }
+    catch (e) { end(id, "The node could not be reached. Refresh to try again."); return; }
+    if (id !== run) return;
+    if (r.status === 429) { end(id, "Too many sign-ins waiting. Try again in a minute."); return; }
+    if (!r.ok) { end(id, "Sign-in is not available (" + r.status + ")."); return; }
+    var j = await r.json();
+    card.innerHTML = j.svg;
+    var left = j.expires_in;
+    var show = function(){
+      if (id !== run) return;
+      if (left <= 0) { end(id, "This code expired. Refresh for a new one."); return; }
+      timer.textContent = "Expires in " + fmt(left); left--;
+    };
+    show(); tick = setInterval(show, 1000);
+    while (id === run) {
+      var w;
+      try { w = await fetch("/_stitch/login/wait?c=" + j.challenge, {credentials: "same-origin", cache: "no-store"}); }
+      catch (e) { await sleep(2000); continue; }
+      if (id !== run) return;
+      if (w.status === 403) { end(id, "This sign-in was replaced (another tab?). Refresh to try again."); return; }
+      if (!w.ok) { await sleep(2000); continue; }
+      var s; try { s = await w.json(); } catch (e) { await sleep(2000); continue; }
+      if (s.status === "approved") { run++; clearInterval(tick); state.textContent = "Signed in."; location.reload(); return; }
+      if (s.status === "denied") { end(id, "Sign-in denied."); return; }
+      if (s.status === "expired") { end(id, "This code expired. Refresh for a new one."); return; }
     }
   }
-  poll();
+  document.getElementById("refresh").onclick = function(){ start(); };
+  start();
 })();
 </script></body></html>
 "##;
@@ -1152,7 +1518,7 @@ mod tests {
   }
 
   #[test]
-  fn read_only_reads_only() {
+  fn read_only_reads_only_and_remote_browsers_administer_nothing() {
     assert!(read_only_allows(&Request::Status));
     assert!(read_only_allows(&Request::Digest {
       thread: "t".into(),
@@ -1170,24 +1536,53 @@ mod tests {
       input: r#"{"action":"delete","schedule":"x"}"#.into(),
       cwd: None
     }));
-    assert!(!read_only_allows(&Request::Interrupt));
-    assert!(!read_only_allows(&Request::Cancel { thread: "t".into() }));
-    assert!(!read_only_allows(&Request::WebSessionRevoke {
-      node: "n".into(),
-      id: None
-    }));
-    assert!(!remote_allows(&Request::WebLoginApprove {
-      node: "n".into(),
-      challenge: "c".into(),
-      ttl_secs: 60,
-      label: None,
-      read_only: false
-    }));
+    for r in [
+      Request::Interrupt,
+      Request::Client,
+      Request::Dashboard,
+      Request::WebSessions { node: None },
+      Request::EffectiveModel {
+        thread: None,
+        place: None,
+        cwd: None,
+        model: None,
+      },
+      Request::Cancel { thread: "t".into() },
+    ] {
+      assert!(!read_only_allows(&r), "{r:?}");
+    }
+    for r in [
+      Request::Client,
+      Request::Stop,
+      Request::WebSessions { node: None },
+      Request::WebLoginApprove {
+        node: "n".into(),
+        challenge: "c".into(),
+        ttl_secs: 60,
+        label: None,
+        read_only: false,
+      },
+      Request::Mode {
+        mode: Some("yolo".into()),
+        cwd: None,
+      },
+    ] {
+      assert_eq!(remote_refusal(&r, false), Some(REMOTE_REFUSED), "{r:?}");
+    }
+    // The user's conversations stay.
+    assert_eq!(
+      remote_refusal(&Request::Cancel { thread: "t".into() }, false),
+      None
+    );
+    assert_eq!(
+      remote_refusal(&Request::Cancel { thread: "t".into() }, true),
+      Some(READ_ONLY)
+    );
   }
 
   #[cfg(not(mobile))]
   #[test]
-  fn user_agents_are_summed_up() {
+  fn user_agents_and_addresses_are_summed_up() {
     let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like \
                Gecko) Chrome/131.0.0.0 Safari/537.36";
     assert_eq!(user_agent_summary(Some(mac)), "Chrome on macOS");
@@ -1200,12 +1595,24 @@ mod tests {
     let odd = format!("curl\u{7}/8 {}", "x".repeat(200));
     let s = user_agent_summary(Some(&odd));
     assert!(s.len() <= 80 && !s.chars().any(char::is_control), "{s}");
+    // The proxy's own hop is the last one.
     assert_eq!(
-      peer_ip(None, Some("203.0.113.9, 10.0.0.1")).as_deref(),
+      peer_ip(None, Some("10.9.9.9, 203.0.113.9")).as_deref(),
       Some("203.0.113.9")
     );
-    assert_eq!(peer_ip(Some("<script>"), None).as_deref(), Some("c"));
+    assert_eq!(
+      peer_ip(Some("2001:db8::1"), Some("1.1.1.1")).as_deref(),
+      Some("2001:db8::1")
+    );
+    assert_eq!(
+      peer_ip(Some("<script>"), Some("x, 198.51.100.4")).as_deref(),
+      Some("198.51.100.4")
+    );
+    assert_eq!(peer_ip(Some("nope"), Some("1.2.3.4, junk")), None);
     assert_eq!(peer_ip(None, None), None);
+    assert_eq!(cookie(Some("a=1; b=2"), "b"), Ok(Some("2")));
+    assert_eq!(cookie(Some("a=1"), "b"), Ok(None));
+    assert_eq!(cookie(Some("b=1; b=2"), "b"), Err(()));
   }
 
   #[cfg(not(mobile))]
@@ -1221,26 +1628,24 @@ mod tests {
 
   #[cfg(not(mobile))]
   #[tokio::test]
-  async fn a_login_is_answered_once_to_its_claim() {
+  async fn a_login_is_collected_once_to_its_claim() {
     let auth = RemoteAuth::default();
     let l = auth
       .begin("h.example.com", "Chrome on macOS", None)
+      .unwrap()
       .unwrap();
     assert!(good_challenge(&l.challenge) && l.claim.len() == 32);
     let p = auth.inspect("n", &l.challenge).unwrap();
     assert_eq!(p.user_agent, "Chrome on macOS");
     assert!(p.expires_in_secs <= LOGIN_TTL_SECS && p.expires_in_secs > 170);
-    // Not the claim: refused.
+    let t = "a".repeat(64);
+    let short = Duration::from_millis(10);
     assert_eq!(
-      auth
-        .wait(&l.challenge, "nope", Duration::from_millis(10))
-        .await,
+      auth.wait(&l.challenge, "nope", &t, short).await,
       Waited::Forbidden
     );
     assert_eq!(
-      auth
-        .wait(&l.challenge, &l.claim, Duration::from_millis(10))
-        .await,
+      auth.wait(&l.challenge, &l.claim, &t, short).await,
       Waited::Pending
     );
     let info = auth
@@ -1250,28 +1655,28 @@ mod tests {
     assert!(info.id.starts_with("rs-") && info.id.len() == 11);
     assert!(info.read_only);
     assert_eq!(info.label, "Chrome on macOS");
-    // Answered once.
+    // No session before it is collected.
+    assert!(auth.sessions("n").is_empty());
     assert!(
       auth
         .approve("n", &l.challenge, 30, None, true, "phone")
         .is_err()
     );
-    let Waited::Approved { token, ttl_secs } = auth
-      .wait(&l.challenge, &l.claim, Duration::from_secs(1))
-      .await
-    else {
-      panic!("approved")
-    };
-    assert_eq!(ttl_secs, MIN_TTL_SECS);
-    assert_eq!(token.len(), 64);
     assert_eq!(
       auth
-        .wait(&l.challenge, &l.claim, Duration::from_millis(10))
+        .wait(&l.challenge, &l.claim, &t, Duration::from_secs(1))
         .await,
-      Waited::Expired,
+      Waited::Approved {
+        token: t.clone(),
+        ttl_secs: MIN_TTL_SECS
+      }
+    );
+    assert_eq!(
+      auth.wait(&l.challenge, &l.claim, &t, short).await,
+      Waited::Gone,
       "taken once"
     );
-    let c = auth.session(&token).unwrap();
+    let c = auth.session(&t).unwrap();
     assert_eq!(c.id, info.id);
     assert!(auth.session(&"0".repeat(64)).is_none());
     assert_eq!(auth.sessions("n").len(), 1);
@@ -1280,52 +1685,119 @@ mod tests {
     tokio::time::timeout(Duration::from_secs(1), g.ended())
       .await
       .expect("revoked");
-    assert!(auth.session(&token).is_none());
+    assert!(auth.session(&t).is_none());
   }
 
   #[cfg(not(mobile))]
   #[tokio::test]
-  async fn a_waiting_poll_hears_a_denial_at_once() {
+  async fn an_approval_revoked_before_collection_makes_no_session() {
+    let auth = RemoteAuth::default();
+    let l = auth.begin("h", "x", None).unwrap().unwrap();
+    let info = auth
+      .approve("n", &l.challenge, 600, None, false, "p")
+      .unwrap()
+      .unwrap();
+    assert_eq!(auth.revoke(Some(&info.id)), 1);
+    assert_eq!(
+      auth
+        .wait(
+          &l.challenge,
+          &l.claim,
+          &"b".repeat(64),
+          Duration::from_secs(1)
+        )
+        .await,
+      Waited::Denied
+    );
+    assert!(auth.sessions("n").is_empty());
+  }
+
+  #[cfg(not(mobile))]
+  #[tokio::test]
+  async fn a_waiting_poll_hears_a_denial_at_once_and_polls_are_bounded() {
     let auth = Arc::new(RemoteAuth::default());
-    let l = auth.begin("h", "x", None).unwrap();
-    let (a, c, k) = (auth.clone(), l.challenge.clone(), l.claim.clone());
-    let waiting = tokio::spawn(async move { a.wait(&c, &k, Duration::from_secs(20)).await });
+    let l = auth.begin("h", "x", None).unwrap().unwrap();
+    let t = "c".repeat(64);
+    let spawn = || {
+      let (a, c, k, t) = (
+        auth.clone(),
+        l.challenge.clone(),
+        l.claim.clone(),
+        t.clone(),
+      );
+      tokio::spawn(async move { a.wait(&c, &k, &t, Duration::from_secs(20)).await })
+    };
+    let (one, two) = (spawn(), spawn());
     tokio::time::sleep(Duration::from_millis(50)).await;
+    // A third poll of the same login is refused.
+    assert_eq!(
+      auth
+        .wait(&l.challenge, &l.claim, &t, Duration::from_secs(1))
+        .await,
+      Waited::Busy
+    );
     assert_eq!(
       auth
         .approve("n", &l.challenge, 0, None, false, "p")
         .unwrap(),
       None
     );
-    let w = tokio::time::timeout(Duration::from_secs(2), waiting)
+    let first = tokio::time::timeout(Duration::from_secs(2), one)
       .await
       .unwrap()
       .unwrap();
-    assert_eq!(w, Waited::Denied);
+    let second = tokio::time::timeout(Duration::from_secs(2), two)
+      .await
+      .unwrap()
+      .unwrap();
+    let mut got = [first, second];
+    got.sort_by_key(|w| format!("{w:?}"));
+    assert_eq!(got, [Waited::Denied, Waited::Gone]);
     assert!(auth.sessions("n").is_empty());
   }
 
   #[cfg(not(mobile))]
   #[test]
-  fn logins_and_sessions_are_bounded() {
+  fn a_full_table_refuses_new_logins_and_keeps_the_live_ones() {
     let auth = RemoteAuth::default();
-    let first = auth.begin("h", "x", None).unwrap();
-    let mut last = None;
-    for _ in 0..40 {
-      last = Some(auth.begin("h", "x", None).unwrap());
+    let first = auth.begin("h", "x", None).unwrap().unwrap();
+    for _ in 1..32 {
+      assert!(auth.begin("h", "x", None).unwrap().is_some());
     }
+    assert!(auth.begin("h", "x", None).unwrap().is_none(), "full: 429");
     assert!(
-      auth.inspect("n", &first.challenge).is_err(),
-      "the oldest went"
+      auth.inspect("n", &first.challenge).is_ok(),
+      "the oldest stays"
     );
-    let last = last.unwrap();
-    assert!(auth.inspect("n", &last.challenge).is_ok());
-    for _ in 0..70 {
-      let l = auth.begin("h", "x", None).unwrap();
-      auth
-        .approve("n", &l.challenge, 60, None, false, "p")
-        .unwrap();
-    }
-    assert_eq!(auth.sessions("n").len(), 64);
+    // New logins: a burst of ten, then refused.
+    let fresh = RemoteAuth::default();
+    let admitted = (0..30).filter(|_| fresh.admit()).count();
+    assert_eq!(admitted, 10);
+  }
+
+  #[cfg(not(mobile))]
+  #[tokio::test]
+  async fn a_session_ends_by_either_clock() {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let mut by_instant = RemoteGuard {
+      revoke: rx.clone(),
+      expires_at: std::time::Instant::now() + Duration::from_millis(50),
+      expires_wall: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(3600),
+      read_only: false,
+    };
+    tokio::time::timeout(Duration::from_secs(2), by_instant.ended())
+      .await
+      .expect("ended by the monotonic clock");
+    // The wall clock past its end (a machine that slept): ended at once.
+    let mut by_wall = RemoteGuard {
+      revoke: rx,
+      expires_at: std::time::Instant::now() + Duration::from_secs(3600),
+      expires_wall: jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1),
+      read_only: false,
+    };
+    tokio::time::timeout(Duration::from_millis(100), by_wall.ended())
+      .await
+      .expect("ended by the wall clock");
+    drop(tx);
   }
 }

@@ -213,11 +213,17 @@ fn csp(m: &Manifest, client: Client, web_client: bool, remote: bool) -> Option<S
   } else {
     format!("{own} data: blob:")
   };
+  // Served remotely, no page may frame it (clickjacking).
+  let ancestors = if remote {
+    "; frame-ancestors 'none'"
+  } else {
+    ""
+  };
   Some(format!(
     "default-src {own} data: blob:; script-src {own} 'unsafe-inline' 'unsafe-eval' \
      'wasm-unsafe-eval' data: blob:; style-src {own} 'unsafe-inline' data:; connect-src {own} \
      data: blob:; img-src {own} data: blob:; media-src {own} data: blob:; font-src {own} data:; \
-     worker-src {own} blob: data:; frame-src {frames}; form-action 'none'"
+     worker-src {own} blob: data:; frame-src {frames}; form-action 'none'{ancestors}"
   ))
 }
 

@@ -8,9 +8,10 @@ import { openNewRoom } from "./room/state";
 import { start } from "./nav";
 import { peek } from "./sidebar/Sidebar";
 
-import { loadSession } from "./remote";
+import { loadSession, where } from "./remote";
 
-if (!new URLSearchParams(location.search).has("mock")) void loadSession();
+if (new URLSearchParams(location.search).has("mock")) where.value = "local";
+else void loadSession();
 init(new URLSearchParams(location.search).has("mock") ? new MockConn() : new WsConn());
 render(<App />, document.getElementById("app")!);
 start(applyRoute);

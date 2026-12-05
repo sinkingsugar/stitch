@@ -19,6 +19,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const RH: &str = "stitch.example.com";
 const ORIGIN: &str = "https://stitch.example.com";
+const LOGIN: &str = "__Host-stitch_login";
+const SESSION: &str = "__Host-stitch_remote";
 const CHROME_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
                           (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -137,22 +139,32 @@ async fn http(
 }
 
 /// A browser navigating to the remote host with no session: the login
-/// page, its challenge and its claim.
+/// page (static), then its script's `POST /_stitch/login`: that answer,
+/// the challenge and the claim.
 async fn login(port: u16, extra: &[(&str, &str)]) -> (Answer, String, String) {
-  let mut h = vec![("Sec-Fetch-Dest", "document"), ("User-Agent", CHROME_MAC)];
+  let page = http(
+    port,
+    "GET",
+    RH,
+    "/",
+    &[("Sec-Fetch-Dest", "document"), ("User-Agent", CHROME_MAC)],
+    b"",
+  )
+  .await;
+  assert_eq!(page.status, 200, "{}", page.body);
+  assert!(page.cookies().is_empty(), "the page makes no login");
+  let mut h = vec![
+    ("Origin", ORIGIN),
+    ("Sec-Fetch-Site", "same-origin"),
+    ("User-Agent", CHROME_MAC),
+  ];
   h.extend_from_slice(extra);
-  let a = http(port, "GET", RH, "/", &h, b"").await;
+  let a = http(port, "POST", RH, "/_stitch/login", &h, b"").await;
   assert_eq!(a.status, 200, "{}", a.body);
-  let c = a
-    .body
-    .split("var c = \"")
-    .nth(1)
-    .and_then(|r| r.split('"').next())
-    .expect("the page's challenge")
-    .to_owned();
+  let c = a.json()["challenge"].as_str().unwrap().to_owned();
   let claim = a
-    .cookie("stitch_login")
-    .and_then(|c| c.strip_prefix("stitch_login="))
+    .cookie(LOGIN)
+    .and_then(|c| c.strip_prefix(&format!("{LOGIN}=")))
     .and_then(|c| c.split(';').next())
     .expect("the claim")
     .to_owned();
@@ -160,7 +172,7 @@ async fn login(port: u16, extra: &[(&str, &str)]) -> (Answer, String, String) {
 }
 
 async fn wait(port: u16, challenge: &str, claim: Option<&str>) -> Answer {
-  let cookie = claim.map(|c| format!("stitch_login={c}"));
+  let cookie = claim.map(|c| format!("{LOGIN}={c}"));
   let mut h = Vec::new();
   if let Some(c) = &cookie {
     h.push(("Cookie", c.as_str()));
@@ -212,7 +224,7 @@ async fn signed_in(port: u16, c: &mut Client, read_only: bool) -> (String, Strin
   let a = poll.await.unwrap();
   assert_eq!(a.json()["status"], "approved", "{}", a.body);
   let cookie = a
-    .cookie("stitch_remote")
+    .cookie(SESSION)
     .unwrap()
     .split(';')
     .next()
@@ -277,30 +289,40 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
   let dir = tempfile::tempdir().unwrap();
   let (_node, mut c, port, data) = start(dir.path()).await;
 
-  // The login page: a QR code, a claim only it holds, nothing kept.
-  let (page, challenge, claim) = login(port, &[("CF-Connecting-IP", "203.0.113.7")]).await;
+  // The login page: static, the node's name, nothing kept.
+  let shell = http(port, "GET", RH, "/", &[("Sec-Fetch-Dest", "document")], b"").await;
   assert!(
-    page
+    shell
       .header("content-type")
       .unwrap()
       .starts_with("text/html")
   );
-  assert_eq!(page.header("cache-control"), Some("no-store"));
+  assert_eq!(shell.header("cache-control"), Some("no-store"));
   assert!(
-    page
+    shell
       .header("content-security-policy")
       .unwrap()
       .contains("default-src 'none'")
   );
-  assert!(page.body.contains("<svg") && page.body.contains("<path"));
-  assert!(page.body.contains("desk"), "the node's name");
+  assert!(shell.body.contains("desk"), "the node's name");
+  // A login is made only by the page's own POST.
+  let a = http(port, "POST", RH, "/_stitch/login", &[], b"").await;
+  assert_eq!(a.status, 403, "no Origin");
+  let a = http(port, "GET", RH, "/_stitch/login", &[], b"").await;
+  assert_eq!(a.status, 405);
+  // Its QR code, a claim only it holds.
+  let (page, challenge, claim) = login(port, &[("CF-Connecting-IP", "203.0.113.7")]).await;
+  assert_eq!(page.header("cache-control"), Some("no-store"));
+  let svg = page.json()["svg"].as_str().unwrap().to_owned();
+  assert!(svg.starts_with("<svg") && svg.contains("<path"));
   assert!(
     !page.body.contains(&claim),
-    "the claim is never on the page"
+    "the claim is never in the answer"
   );
-  let login_cookie = page.cookie("stitch_login").unwrap();
+  let login_cookie = page.cookie(LOGIN).unwrap();
+  assert!(!login_cookie.contains("Domain"), "{login_cookie}");
   for flag in [
-    "Path=/_stitch/login",
+    "Path=/",
     "HttpOnly",
     "Secure",
     "SameSite=Strict",
@@ -324,7 +346,11 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
   )
   .await;
   assert_eq!(a.status, 200);
-  assert!(a.header("location").is_none() && a.body.contains("var c = \""));
+  assert!(a.header("location").is_none() && a.cookies().is_empty());
+  assert!(
+    !a.body.contains(token),
+    "the login page, nothing of the token's"
+  );
   let local = format!("stitch={token}");
   let a = http(
     port,
@@ -347,7 +373,7 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
   ] {
     let a = http(port, method, RH, path, &[("Sec-Fetch-Dest", dest)], b"").await;
     assert_eq!(a.status, 401, "{method} {path}");
-    assert!(a.cookie("stitch_login").is_none(), "{method} {path}");
+    assert!(a.cookies().is_empty(), "{method} {path}");
   }
   // The icon and manifest carry nothing of the user's.
   let a = http(port, "GET", RH, "/_stitch/icon.svg", &[], b"").await;
@@ -388,7 +414,7 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
   assert_eq!(a.status, 200);
   assert_eq!(a.json()["status"], "approved");
   assert_eq!(a.header("cache-control"), Some("no-store"));
-  let set = a.cookie("stitch_remote").unwrap().to_owned();
+  let set = a.cookie(SESSION).unwrap().to_owned();
   for flag in [
     "Path=/",
     "HttpOnly",
@@ -399,14 +425,14 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
     assert!(set.contains(flag), "{set}");
   }
   assert!(!set.contains("Domain"), "host-only: {set}");
-  assert!(a.cookie("stitch_login").unwrap().contains("Max-Age=0"));
+  assert!(a.cookie(LOGIN).unwrap().contains("Max-Age=0"));
   let remote_cookie = set.split(';').next().unwrap().to_owned();
-  assert_eq!(remote_cookie.len(), "stitch_remote=".len() + 64);
-  // Once: the claim gets nothing again, nor is it approved twice.
-  assert_eq!(
-    wait(port, &challenge, Some(&claim)).await.json()["status"],
-    "expired"
-  );
+  assert_eq!(remote_cookie.len(), SESSION.len() + 1 + 64);
+  // Once: the claim gets nothing again (its cookie left alone: whose it
+  // is cannot be told any more), nor is it approved twice.
+  let again = wait(port, &challenge, Some(&claim)).await;
+  assert_eq!(again.json()["status"], "expired");
+  assert!(again.cookies().is_empty());
   assert!(approve(&mut c, &challenge, 3600, false).await.is_err());
 
   // The session.
@@ -436,10 +462,33 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
   )
   .await;
   assert_eq!(a.status, 200);
-  assert!(!a.body.contains("var c = \""), "not the login page");
+  assert!(!a.body.contains("Sign in · Stitch"), "not the login page");
   let csp = a.header("content-security-policy").unwrap();
   assert!(!csp.contains("localhost"), "{csp}");
-  assert!(csp.contains("frame-src"), "{csp}");
+  assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+  // A cookie twice is refused.
+  let twice = format!("{remote_cookie}; {SESSION}=x");
+  let a = http(
+    port,
+    "GET",
+    RH,
+    "/_stitch/session",
+    &[("Cookie", &twice)],
+    b"",
+  )
+  .await;
+  assert_eq!(a.status, 400);
+  // A proxy forwarding under a local name is not local.
+  let a = http(
+    port,
+    "GET",
+    &format!("localhost:{port}"),
+    "/",
+    &[("X-Forwarded-For", "203.0.113.7")],
+    b"",
+  )
+  .await;
+  assert_eq!(a.status, 421);
 
   // A POST from another origin is refused; from its own, taken.
   let png = {
@@ -489,7 +538,19 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
   )
   .await;
   assert_eq!(a.status, 200, "{}", a.body);
-  assert!(a.json()["hash"].as_str().unwrap().starts_with("blake3:"));
+  let hash = a.json()["hash"].as_str().unwrap().to_owned();
+  assert!(hash.starts_with("blake3:"));
+  let a = http(
+    port,
+    "GET",
+    RH,
+    &format!("/_stitch/blob/{hash}"),
+    &[("Cookie", &remote_cookie)],
+    b"",
+  )
+  .await;
+  assert_eq!(a.status, 200);
+  assert_eq!(a.header("cache-control"), Some("no-store"));
 
   // The WebSocket: its https origin alone.
   assert_eq!(
@@ -505,9 +566,26 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
     Some(403)
   );
   assert_eq!(
-    open(port, ORIGIN, "stitch_remote=nope").await.err(),
+    open(port, ORIGIN, &format!("{SESSION}=nope")).await.err(),
     Some(401)
   );
+  // A Hello of another version is answered at the socket, never by the
+  // node's handler (which may restart or stop for it).
+  let mut ws = open(port, ORIGIN, &remote_cookie).await.unwrap();
+  ws.send(Message::text(
+    json!({"id": 1, "request": {"Hello": {"version": "9.9.9/local-999"}}}).to_string(),
+  ))
+  .await
+  .unwrap();
+  let r = reply(&mut ws, 1).await;
+  assert!(
+    r["reply"]["Error"]
+      .as_str()
+      .unwrap()
+      .contains("version mismatch"),
+    "{r}"
+  );
+  assert_eq!(next(&mut ws).await, json!("closed"));
   let mut ws = open(port, ORIGIN, &remote_cookie).await.unwrap();
   ws.send(Message::text(
     json!({"id": 1, "request": {"Hello": {"version": stitch_node::VERSION}}}).to_string(),
@@ -515,22 +593,49 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
   .await
   .unwrap();
   assert!(reply(&mut ws, 1).await["reply"]["Hello"].is_object());
+  // Administration is refused; nothing that comes back carries the token.
+  let mut frames = Vec::new();
+  for (id, request) in [
+    (
+      2,
+      json!({"WebLoginApprove": {
+        "node": "", "challenge": "x", "ttl_secs": 60, "label": null, "read_only": false
+      }}),
+    ),
+    (3, json!("Client")),
+    (4, json!("Dashboard")),
+    (5, json!({"AppOpen": {"what": "Stitch"}})),
+    (6, json!({"Secret": {"op": "List", "cwd": null}})),
+    (7, json!("Stop")),
+  ] {
+    ws.send(Message::text(
+      json!({"id": id, "request": request}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let r = reply(&mut ws, id).await;
+    let said = r["reply"]["Error"].as_str().unwrap_or_default().to_owned();
+    assert!(
+      said.contains("not from a remote browser") || r["error"].is_string(),
+      "{request}: {r}"
+    );
+    frames.push(r.to_string());
+  }
   ws.send(Message::text(
-    json!({"id": 2, "request": {"WebLoginApprove": {
-      "node": "", "challenge": "x", "ttl_secs": 60, "label": null, "read_only": false
-    }}})
-    .to_string(),
+    json!({"id": 8, "request": "Apps"}).to_string(),
   ))
   .await
   .unwrap();
-  let r = reply(&mut ws, 2).await;
-  assert!(
-    r["reply"]["Error"]
-      .as_str()
-      .unwrap()
-      .contains("cannot sign another browser in"),
-    "{r}"
-  );
+  let apps = reply(&mut ws, 8).await;
+  assert!(apps["reply"]["Apps"].is_object(), "{apps}");
+  assert!(apps["reply"]["Apps"]["launcher"].is_null(), "{apps}");
+  frames.push(apps.to_string());
+  for f in &frames {
+    assert!(
+      !f.contains(token),
+      "the token reached a remote browser: {f}"
+    );
+  }
 
   // Listed, then revoked: the live socket closes at once.
   let all = lines_json(
@@ -569,6 +674,9 @@ async fn a_remote_browser_signs_in_with_a_qr_code_once() {
   )
   .await;
   assert_eq!(a.status, 401);
+  // A cookie of a session gone is cleared, with what the page kept.
+  assert_eq!(a.header("clear-site-data"), Some("\"cache\", \"storage\""));
+  assert!(a.cookie(SESSION).unwrap().contains("Max-Age=0"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -589,7 +697,7 @@ async fn a_remote_browser_is_denied_read_only_or_signs_out() {
   ));
   let a = poll.await.unwrap();
   assert_eq!(a.json()["status"], "denied");
-  assert!(a.cookie("stitch_remote").is_none());
+  assert!(a.cookie(SESSION).is_none());
   assert_eq!(
     lines_json(
       c.request(&Request::WebSessions {
@@ -685,7 +793,8 @@ async fn a_remote_browser_is_denied_read_only_or_signs_out() {
   .await;
   assert_eq!(a.status, 200);
   assert_eq!(a.json(), json!({"ok": true}));
-  let cleared = a.cookie("stitch_remote").unwrap();
+  assert_eq!(a.header("clear-site-data"), Some("\"cache\", \"storage\""));
+  let cleared = a.cookie(SESSION).unwrap();
   for flag in ["Max-Age=0", "Path=/", "HttpOnly", "Secure", "SameSite=Lax"] {
     assert!(cleared.contains(flag), "{cleared}");
   }

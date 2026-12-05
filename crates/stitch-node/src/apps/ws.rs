@@ -316,7 +316,68 @@ impl Lanes {
   }
 }
 
-type Out = mpsc::UnboundedSender<Message>;
+/// What a connection sends, in order. Unbounded for the local client; a
+/// remote browser's queue is bounded (`REMOTE_QUEUE`): one that falls that
+/// far behind is cut off (`overflow`) rather than buffered without end.
+#[derive(Clone)]
+pub(crate) struct Out {
+  tx: mpsc::UnboundedSender<Message>,
+  queued: Arc<std::sync::atomic::AtomicUsize>,
+  cap: usize,
+  overflow: Arc<tokio::sync::Notify>,
+}
+
+impl Out {
+  fn new(tx: mpsc::UnboundedSender<Message>, cap: usize) -> Out {
+    Out {
+      tx,
+      queued: Arc::default(),
+      cap,
+      overflow: Arc::default(),
+    }
+  }
+
+  pub(crate) fn send(&self, m: Message) -> Result<(), ()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if self.queued.fetch_add(1, SeqCst) >= self.cap {
+      self.queued.fetch_sub(1, SeqCst);
+      self.overflow.notify_one();
+      return Err(());
+    }
+    self.tx.send(m).map_err(|_| {
+      self.queued.fetch_sub(1, SeqCst);
+    })
+  }
+
+  pub(crate) fn is_closed(&self) -> bool {
+    self.tx.is_closed()
+  }
+}
+
+impl From<mpsc::UnboundedSender<Message>> for Out {
+  fn from(tx: mpsc::UnboundedSender<Message>) -> Out {
+    Out::new(tx, usize::MAX)
+  }
+}
+
+/// Frames a remote browser's connection may have queued before it is cut
+/// off.
+const REMOTE_QUEUE: usize = 1024;
+
+/// What a remote browser never gets: an address with the node's token
+/// (`Desktop::url`), from any reply.
+fn scrub(reply: &mut Reply) {
+  match reply {
+    Reply::App { url, .. } => *url = None,
+    Reply::Apps { apps, launcher } => {
+      *launcher = None;
+      for a in apps {
+        a.url = None;
+      }
+    }
+    _ => {}
+  }
+}
 /// Single-slot latest-frame channel for `Reply::ScreenFrame` so a slow
 /// WebSocket viewer never accumulates unbounded frames, while control and
 /// termination frames keep ordered delivery on `Out`.
@@ -325,6 +386,8 @@ type ScreenFrameOut = tokio::sync::watch::Sender<Option<Message>>;
 /// Serves one request on a lane of its own: a connection to the node's
 /// handler, greeted, the request written, every reply tagged `id`. Ends
 /// with the request's last reply; the connection closes with it.
+/// `remote`: a remote browser's lane, with the token kept out of it.
+#[allow(clippy::too_many_arguments)]
 async fn lane(
   s: Arc<Shared>,
   id: u64,
@@ -333,6 +396,7 @@ async fn lane(
   screen_frame: ScreenFrameOut,
   lanes: Arc<Mutex<Lanes>>,
   mut more: mpsc::UnboundedReceiver<Request>,
+  remote: Option<Arc<String>>,
 ) {
   let kind = kind(&first);
   let say_error = |why: String| {
@@ -345,9 +409,14 @@ async fn lane(
   });
   {
     let s = s.clone();
+    let peer = if remote.is_some() {
+      crate::peer::Peer::RemoteWeb
+    } else {
+      crate::peer::Peer::Web
+    };
     tokio::spawn(async move {
       let (r, w) = tokio::io::split(theirs);
-      if let Err(e) = crate::node::serve(&s, r, w, crate::peer::Peer::Web).await {
+      if let Err(e) = crate::node::serve(&s, r, w, peer).await {
         eprintln!("web client: {e}");
       }
     });
@@ -410,9 +479,20 @@ async fn lane(
     if let Reply::Answered { id: a } = &reply {
       lanes.lock().expect("lanes lock").approvals.remove(a);
     }
+    let mut reply = reply;
+    if remote.is_some() {
+      scrub(&mut reply);
+    }
     match serde_json::to_value(&reply) {
       Ok(r) => {
-        let msg = text(&json!({"id": id, "reply": r}));
+        let mut body = json!({"id": id, "reply": r}).to_string();
+        // Whatever else might carry the token, never to a remote browser.
+        if let Some(t) = remote.as_deref().filter(|t| !t.is_empty())
+          && body.contains(t.as_str())
+        {
+          body = body.replace(t.as_str(), "[redacted]");
+        }
+        let msg = Message::text(body);
         if kind == Kind::Screen && matches!(&reply, Reply::ScreenFrame { .. }) {
           screen_frame.send_replace(Some(msg));
         } else {
@@ -624,7 +704,26 @@ where
   S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
   let (mut sink, mut incoming) = ws.split();
-  let (out, mut queue) = mpsc::unbounded_channel::<Message>();
+  let (tx, mut queue) = mpsc::unbounded_channel::<Message>();
+  let out = Out::new(
+    tx,
+    if remote.is_some() {
+      REMOTE_QUEUE
+    } else {
+      usize::MAX
+    },
+  );
+  let (queued, overflow) = (out.queued.clone(), out.overflow.clone());
+  // A remote lane's token to keep out of its frames.
+  let redact: Option<Arc<String>> = remote.as_ref().map(|_| {
+    Arc::new(
+      s.apps
+        .desktop
+        .get()
+        .map(|d| d.secret().to_owned())
+        .unwrap_or_default(),
+    )
+  });
   let (screen_frame, mut screen_frame_rx) = tokio::sync::watch::channel::<Option<Message>>(None);
   let writer = tokio::spawn(async move {
     loop {
@@ -632,6 +731,7 @@ where
         biased;
         m = queue.recv() => {
           let Some(m) = m else { break };
+          queued.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
           let close = matches!(m, Message::Close(_));
           if sink.send(m).await.is_err() || close {
             break;
@@ -668,19 +768,29 @@ where
   let mut following: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
   let mut greeted = false;
   let read_only = remote.as_ref().is_some_and(|g| g.read_only);
+  // Cut off (a remote session revoked or ended, or too far behind): the
+  // socket goes at once, what was queued with it.
+  let mut cut = false;
   loop {
-    // A remote session revoked or ended closes the socket at once.
     let m = tokio::select! {
-      m = incoming.next() => match m {
-        Some(Ok(m)) => m,
-        _ => break,
-      },
+      biased;
       () = async {
         match remote.as_mut() {
           Some(g) => g.ended().await,
           None => std::future::pending().await,
         }
-      } => break,
+      } => {
+        cut = true;
+        break;
+      }
+      () = overflow.notified() => {
+        cut = true;
+        break;
+      }
+      m = incoming.next() => match m {
+        Some(Ok(m)) => m,
+        _ => break,
+      },
     };
     let frame = match m {
       Message::Text(t) => t,
@@ -714,20 +824,41 @@ where
         say(Some(id), "the first message is `Hello`".into());
         break;
       }
-      greeted = true;
-      // A remote browser signs no other in; a read-only one only reads.
-      let refused = if remote.is_some() && !super::remote::remote_allows(&request) {
-        Some("a remote browser session cannot sign another browser in")
-      } else if read_only && !super::remote::read_only_allows(&request) {
-        Some(super::remote::READ_ONLY)
-      } else {
-        None
+      let reply_now = |r: Reply| {
+        let r = serde_json::to_value(r).unwrap_or(Value::Null);
+        let _ = out.send(text(&json!({"id": id, "reply": r})));
       };
-      if let Some(why) = refused {
-        let reply = serde_json::to_value(Reply::Error(why.into())).unwrap_or(Value::Null);
-        let _ = out.send(text(&json!({"id": id, "reply": reply})));
-        continue;
+      if remote.is_some() {
+        // A remote browser's Hello is answered here: it never reaches the
+        // node's handler, whose Hello of another version may restart or
+        // stop the node.
+        if let Request::Hello { version } = &request {
+          if greeted {
+            reply_now(Reply::Error("greeted already".into()));
+            continue;
+          }
+          if version != crate::VERSION {
+            reply_now(Reply::Error(format!(
+              "version mismatch: this node speaks {}",
+              crate::VERSION
+            )));
+            break;
+          }
+          greeted = true;
+          reply_now(Reply::Hello {
+            version: crate::VERSION.into(),
+            node: s.state().node.to_string(),
+            busy: Vec::new(),
+            restarting: false,
+          });
+          continue;
+        }
+        if let Some(why) = super::remote::remote_refusal(&request, read_only) {
+          reply_now(Reply::Error(why.into()));
+          continue;
+        }
       }
+      greeted = true;
       if kind(&request) == Kind::Silent {
         // Nothing comes back: it goes to the chat or shell it acts on.
         let target = lanes.lock().expect("lanes lock").target(&request, m.to);
@@ -769,6 +900,7 @@ where
           continue;
         }
         let (s, out, sf, lanes) = (s.clone(), out.clone(), screen_frame.clone(), lanes.clone());
+        let redact = redact.clone();
         let (gate, count) = (gate.clone(), count.clone());
         running.spawn(async move {
           let permit = if gated {
@@ -776,7 +908,7 @@ where
           } else {
             None
           };
-          lane(s, id, request, out, sf, lanes, rx).await;
+          lane(s, id, request, out, sf, lanes, rx, redact).await;
           drop(permit);
           count.fetch_sub(1, SeqCst);
         });
@@ -789,6 +921,7 @@ where
           screen_frame.clone(),
           lanes.clone(),
           rx,
+          redact.clone(),
         ));
       }
     } else if let Some(f) = m.follow {
@@ -926,6 +1059,12 @@ where
   // Its lanes close their connections to the node's handler; chats there
   // go on to their end, as when a socket's client leaves.
   running.abort_all();
+  if cut {
+    // Nothing more goes out: queued frames are dropped with the writer,
+    // and the socket closes as its halves drop.
+    writer.abort();
+    return;
+  }
   let _ = out.send(Message::Close(None));
   drop(out);
   let _ = writer.await;
@@ -1009,7 +1148,7 @@ mod tests {
 
     let (out, mut rx) = mpsc::unbounded_channel::<Message>();
     let calls: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
-    let task = tokio::spawn(deltas(s.clone(), out, Some(300), calls.clone()));
+    let task = tokio::spawn(deltas(s.clone(), out.into(), Some(300), calls.clone()));
     let first = next_list(&mut rx, Duration::from_secs(10))
       .await
       .expect("the list");
@@ -1199,7 +1338,7 @@ mod tests {
       let client = if mode == "changed" {
         let (s, bytes) = (s.clone(), bytes.clone());
         tokio::spawn(async move {
-          let pushes = tokio::spawn(push_changes(s.clone(), out, CHANGED_EVERY));
+          let pushes = tokio::spawn(push_changes(s.clone(), out.into(), CHANGED_EVERY));
           loop {
             // The client's debounce: 500 ms after the last, 2 s at most.
             let Some(_) = rx.recv().await else { break };
@@ -1244,7 +1383,7 @@ mod tests {
       } else {
         let calls: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
         calls.lock().unwrap().insert(thread.to_string());
-        let task = tokio::spawn(deltas(s.clone(), out, Some(300), calls));
+        let task = tokio::spawn(deltas(s.clone(), out.into(), Some(300), calls));
         let bytes = bytes.clone();
         tokio::spawn(async move {
           let mut first = true;
@@ -1287,7 +1426,7 @@ mod tests {
     let s = node.shared().clone();
     let (out, mut rx) = mpsc::unbounded_channel::<Message>();
     let every = Duration::from_millis(300);
-    let task = tokio::spawn(push_changes(s.clone(), out, every));
+    let task = tokio::spawn(push_changes(s.clone(), out.into(), every));
     tokio::time::sleep(Duration::from_millis(100)).await;
     // 100 changes in about 200 ms.
     for _ in 0..100 {

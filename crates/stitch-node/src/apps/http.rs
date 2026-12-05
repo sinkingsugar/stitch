@@ -53,6 +53,11 @@ impl Desktop {
     format!("{}{path}{sep}k={}", self.origin(host), self.token)
   }
 
+  /// The node's token, to keep it out of what a remote browser gets.
+  pub(crate) fn secret(&self) -> &str {
+    &self.token
+  }
+
   /// The same without the token: what a transcript may keep (it syncs,
   /// and goes to the model's provider).
   pub(crate) fn address(&self, host: &str, path: &str) -> String {
@@ -214,6 +219,19 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
     && remote::host_matches(rh, &host)
   {
     return remote_request(s, rh, req).await;
+  }
+  // With a remote host, a proxy forwards to this server: what it forwards
+  // under another name (a proxy rewriting `Host`) is not let in as local.
+  if d.remote_host.is_some()
+    && ["x-forwarded-for", "forwarded", "cf-ray", "cf-connecting-ip"]
+      .iter()
+      .any(|n| req.headers().contains_key(*n))
+  {
+    return to_http(Response {
+      status: 421,
+      headers: Vec::new(),
+      body: b"forwarded by a proxy under another name".to_vec(),
+    });
   }
   let Some(name) = host
     .strip_suffix(&format!(":{}", d.port))
@@ -411,11 +429,24 @@ async fn remote_request(
   let method = req.method().as_str().to_owned();
   let read = method == "GET" || method == "HEAD";
   let auth = &s.apps.remote;
+  let node = s.state().node.to_string();
   if bare == remote::WAIT_PATH {
     if !read {
       return to_http(Response::text(405, "GET /_stitch/login/wait"));
     }
     return to_http(remote::wait(auth, query, cookies.as_deref()).await);
+  }
+  if bare == remote::LOGIN_PATH {
+    return to_http(remote::login(
+      auth,
+      &node,
+      rh,
+      &method,
+      origin.as_deref(),
+      site.as_deref(),
+      ua.as_deref(),
+      remote::peer_ip(cf.as_deref(), xff.as_deref()),
+    ));
   }
   let client = client_pin(s);
   // The client's icon and manifest carry nothing of the user's.
@@ -437,26 +468,23 @@ async fn remote_request(
     .await;
     return to_http(r);
   }
-  let current =
-    remote::cookie(cookies.as_deref(), remote::SESSION_COOKIE).and_then(|t| auth.session(t));
+  let presented = match remote::cookie(cookies.as_deref(), remote::SESSION_COOKIE) {
+    Ok(t) => t,
+    Err(()) => {
+      return to_http(Response::text(400, "a cookie twice").header("Cache-Control", "no-store"));
+    }
+  };
+  let current = presented.and_then(|t| auth.session(t));
   let Some(current) = current else {
     let api = bare == ws::PATH
       || super::blob::is_blob_path(&bare)
       || bare == remote::SESSION_PATH
       || bare == remote::LOGOUT_PATH;
-    // Only a page the browser navigates to gets a login (a favicon's
-    // fetch would replace the page's claim).
+    // Only a page the browser navigates to gets the login page.
     if api || !read || dest.as_deref().is_some_and(|d| d != "document") {
-      return to_http(remote::unauthorized());
+      return to_http(remote::unauthorized(presented.is_some()));
     }
-    let node = s.state().node.to_string();
-    return to_http(remote::login_page(
-      auth,
-      &node,
-      rh,
-      ua.as_deref(),
-      remote::peer_ip(cf.as_deref(), xff.as_deref()),
-    ));
+    return to_http(remote::login_shell(&node));
   };
   let expected_origin = format!("https://{rh}");
   if bare == remote::SESSION_PATH {
@@ -521,19 +549,21 @@ async fn remote_request(
     }
   };
   if blob {
-    return to_http(
-      super::blob::serve(
-        s,
-        &client,
-        &expected_origin,
-        &method,
-        &path,
-        origin.as_deref(),
-        site.as_deref(),
-        body,
-      )
-      .await,
-    );
+    let mut r = super::blob::serve(
+      s,
+      &client,
+      &expected_origin,
+      &method,
+      &path,
+      origin.as_deref(),
+      site.as_deref(),
+      body,
+    )
+    .await;
+    // Nothing of the user's is kept by a browser that is not theirs.
+    r.headers
+      .retain(|(n, _)| !n.eq_ignore_ascii_case("cache-control"));
+    return to_http(r.header("Cache-Control", "no-store"));
   }
   let r = serve::serve_with(
     s,

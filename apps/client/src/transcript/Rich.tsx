@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { signal } from "@preact/signals";
 import type { FileRef, ImageRef, TranscriptEntry } from "../payload";
 import { blobUrl, fileUrl, sizeText } from "./blob";
-import { isLocalAppUrl, remoteSession } from "../remote";
+import { isLocalAppUrl, remoteSession, where } from "../remote";
 
 type Tool = Extract<TranscriptEntry, { kind: "tool" }>;
 
@@ -104,13 +104,16 @@ export function AppFrame({ manifest, name }: { manifest: string; name: string | 
     window.addEventListener("message", on);
     return () => window.removeEventListener("message", on);
   }, [url]);
+  const away = where.value;
   useEffect(() => {
+    // A remote browser asks for no local address at all.
+    if (away !== "local") return;
     let p = urls.get(manifest);
     if (!p) urls.set(manifest, (p = opener(manifest).catch(() => null)));
     void p.then(setUrl);
-  }, [manifest]);
+  }, [manifest, away]);
   // A remote browser reaches none of this machine's `.localhost` apps.
-  if (remoteSession.value && url && isLocalAppUrl(url))
+  if (away === "remote" || (url && isLocalAppUrl(url) && remoteSession.value))
     return (
       <div class="appframe">
         <div class="apphead">

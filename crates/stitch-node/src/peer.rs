@@ -115,6 +115,12 @@ pub(crate) enum Peer {
   /// WebSocket is desktop-only, so a phone never makes one.
   #[cfg_attr(mobile, allow(dead_code))]
   Web,
+  /// The web client's WebSocket from a remote browser (design §2.24,
+  /// "Remote browser login"): the user for their conversations, but never
+  /// for what is the user's alone (`the_user_alone`: landings, fixer and
+  /// loose-ends rules, signing browsers in).
+  #[cfg_attr(mobile, allow(dead_code))]
+  RemoteWeb,
   /// A process on the socket, when its ID could be read.
   Process(Option<u32>),
 }
@@ -125,7 +131,7 @@ impl Peer {
   /// user's clients (the app, the web client) yes; the TUI and other socket
   /// processes run it where typed.
   pub(crate) fn owner_default(self) -> bool {
-    matches!(self, Peer::App | Peer::Web)
+    matches!(self, Peer::App | Peer::Web | Peer::RemoteWeb)
   }
 }
 
@@ -133,7 +139,7 @@ impl Peer {
 /// the user.
 pub(crate) async fn identify(s: &Arc<Shared>, peer: Peer) -> Caller {
   let pid = match peer {
-    Peer::App | Peer::Web => return Caller::User,
+    Peer::App | Peer::Web | Peer::RemoteWeb => return Caller::User,
     Peer::Process(None) => return Caller::Node,
     Peer::Process(Some(p)) => p,
   };
@@ -195,6 +201,11 @@ pub(crate) async fn the_user_alone(s: &Arc<Shared>, peer: Peer) -> Result<(), St
     theirs), never a thread's commands";
   let pid = match peer {
     Peer::App | Peer::Web => return Ok(()),
+    Peer::RemoteWeb => {
+      return Err(format!(
+        "{REFUSED}: not from a remote browser (the user's own devices only)"
+      ));
+    }
     Peer::Process(None) => return Err(REFUSED.into()),
     Peer::Process(Some(p)) => p as i32,
   };
@@ -214,7 +225,7 @@ pub(crate) async fn the_user_alone(s: &Arc<Shared>, peer: Peer) -> Result<(), St
 /// its own confinement, since no thread's command is that process.
 pub(crate) async fn is_the_user(s: &Arc<Shared>, peer: Peer) -> bool {
   let pid = match peer {
-    Peer::App | Peer::Web => return true,
+    Peer::App | Peer::Web | Peer::RemoteWeb => return true,
     Peer::Process(None) => return false,
     Peer::Process(Some(p)) => p as i32,
   };

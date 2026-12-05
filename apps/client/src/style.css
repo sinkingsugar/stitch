@@ -30,6 +30,12 @@ aside { position: relative; width: var(--side-w, 320px); flex: none; background:
 .side-remote .pill.readonly { flex: none; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--apricot); color: var(--apricot); font-size: 11px; }
 .side-remote .signout { flex: none; padding: 4px 10px; font-size: 12px; }
 .appwait.remote-app { color: var(--ink2); font-size: 13px; }
+/* A read-only remote session: nothing that sends or changes. */
+.ro-banner { padding: 6px 12px; font-size: 12px; text-align: center; color: var(--apricot); background: var(--panel); border-bottom: 1px solid var(--edge); }
+.layout.ro .composer, .layout.ro .approval .btns, .layout.ro .approval button, .layout.ro button.danger,
+.layout.ro .actions, .layout.ro .replies, .layout.ro .mact, .layout.ro .side-top .primary,
+.layout.ro .side-top .newroom, .layout.ro .side-top .nodeset, .layout.ro .side-top .markall,
+.layout.ro .hctl button, .layout.ro .appunpin { display: none !important; }
 .row { display: flex; gap: 10px; width: 100%; text-align: left; background: none; border: 1px solid transparent; padding: 9px 10px; margin-bottom: 2px; }
 .row:hover { background: var(--panel2); }
 .row.sel { background: var(--panel2); border-color: var(--edge); }

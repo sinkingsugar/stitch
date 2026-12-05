@@ -1,3 +1,4 @@
+import { readOnly } from "./remote";
 import { RunsOn } from "./runs/RunsOn";
 import { CLIENT_VERSION } from "./version";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
@@ -444,7 +445,8 @@ export function App() {
   return (
     <>
       <Banner />
-      <div class={"layout " + (home ? "at-home" : "at-thread") + (atMap ? " at-map" : "") + (atMap && sideCollapsed.value ? " side-off" : "")}>
+      {readOnly.value && <div class="ro-banner" role="status">Read-only session: you can read, not send or change anything.</div>}
+      <div class={"layout " + (home ? "at-home" : "at-thread") + (atMap ? " at-map" : "") + (atMap && sideCollapsed.value ? " side-off" : "") + (readOnly.value ? " ro" : "")}>
         <Sidebar onNew={() => { showNew.value = true; }} onNewRoom={() => openNewRoom()} />
         <ThreadView />
         {(MapState.mounted.value || atMap) && <MapView on={atMap} />}
