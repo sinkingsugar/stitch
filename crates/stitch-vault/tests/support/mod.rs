@@ -5,6 +5,11 @@
 //! checked when an upload starts and again when it finishes). `collude` turns every
 //! check off: a service that accepts anything, for the client's own enforcement and
 //! recovery's checks. Plain HTTP/1.1, one request per connection.
+//!
+//! A vault with a 16-byte ID is served as protocol v3 instead, without checks (what
+//! existing nodes' binaries speak; their client verifies everything it reads), so the
+//! migration gates can run a v3 node against it. One vault per service: the first
+//! request names it when `start` is given an empty ID.
 #![allow(dead_code)]
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +37,14 @@ pub struct State {
   pub collude: bool,
   /// Object uploads that reached the service (attempts, refused or not).
   pub puts: u64,
+  /// Every request that reached the service.
+  pub requests: u64,
+  /// Refuse (503) membership posts once the log has this many statements: a creation
+  /// interrupted after its first remote write.
+  pub fail_member_posts_after: Option<usize>,
+  /// v3: the log and the commits as posted.
+  pub log3: Vec<Value>,
+  pub commits3: Vec<Value>,
 }
 impl State {
   pub fn membership(&self) -> Membership {
@@ -164,6 +177,23 @@ fn authorized(st: &mut State, h: &Head, digest: &str) -> bool {
 
 async fn serve(mut stream: TcpStream, state: Shared) -> std::io::Result<()> {
   let (h, mut body) = read_head(&mut stream).await?;
+  let vault = h
+    .path
+    .split_once("/v1/vaults/")
+    .map(|(_, r)| r.split(['/', '?']).next().unwrap_or_default().to_string())
+    .unwrap_or_default();
+  let known = {
+    let mut st = state.lock().unwrap();
+    st.requests += 1;
+    if st.vault.is_empty() {
+      st.vault = vault.clone();
+    }
+    st.vault == vault
+  };
+  if !known {
+    return respond(&mut stream, 404, b"{}").await;
+  }
+  let v3 = vault.len() == 32;
   let length: usize = h
     .headers
     .get("content-length")
@@ -176,6 +206,29 @@ async fn serve(mut stream: TcpStream, state: Shared) -> std::io::Result<()> {
     .unwrap_or_default();
   let route = format!("/{route}");
   let bare = route.split('?').next().unwrap_or_default().to_string();
+  if v3 {
+    let length: usize = h
+      .headers
+      .get("content-length")
+      .and_then(|l| l.parse().ok())
+      .unwrap_or(0);
+    while body.len() < length {
+      let mut chunk = vec![0u8; 65536];
+      let n = stream.read(&mut chunk).await?;
+      if n == 0 {
+        return Ok(());
+      }
+      body.extend_from_slice(&chunk[..n]);
+    }
+    let (status, reply, raw) = {
+      let mut st = state.lock().unwrap();
+      handle_v3(&mut st, &h, &route, &bare, &body)
+    };
+    return match raw {
+      Some(bytes) => respond(&mut stream, status, &bytes).await,
+      None => respond(&mut stream, status, reply.to_string().as_bytes()).await,
+    };
+  }
   // An upload is gated before its body is read (the reservation) and again after.
   if h.method == "PUT" && bare.starts_with("/objects/") {
     let epoch = query(&route, "epoch").unwrap_or(0) as u32;
@@ -269,6 +322,12 @@ fn handle(
         && existing.hash().ok() == s.hash().ok()
       {
         return (200, json!({}), None);
+      }
+      if st
+        .fail_member_posts_after
+        .is_some_and(|n| st.log.len() >= n)
+      {
+        return (503, json!({}), None);
       }
       let mut next = st.log.clone();
       next.push(s.clone());
@@ -365,5 +424,68 @@ fn handle(
       (200, json!({"head": head, "entries": entries}), None)
     }
     _ => (404, json!({}), None),
+  }
+}
+
+/// Protocol v3, as existing nodes speak it: stored as posted, served back; no checks.
+fn handle_v3(
+  st: &mut State,
+  h: &Head,
+  route: &str,
+  bare: &str,
+  body: &[u8],
+) -> (u16, Value, Option<Vec<u8>>) {
+  match (h.method.as_str(), bare) {
+    ("GET", "/members") => (
+      200,
+      json!({"members": st.log3, "pending": [], "deleted": false}),
+      None,
+    ),
+    ("POST", "/members") => {
+      let Ok(s) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({}), None);
+      };
+      if !st.log3.contains(&s) {
+        st.log3.push(s);
+      }
+      (200, json!({}), None)
+    }
+    ("PUT", _) if bare.starts_with("/devices/") => (200, json!({}), None),
+    ("PUT", _) if bare.starts_with("/objects/") => {
+      let id = bare.trim_start_matches("/objects/").to_string();
+      st.puts += 1;
+      st.objects.entry(id).or_insert((0, body.to_vec()));
+      (200, json!({}), None)
+    }
+    ("POST", "/commits") => {
+      let Ok(c) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({}), None);
+      };
+      let same = |o: &Value| o["device"] == c["device"] && o["sequence"] == c["sequence"];
+      if let Some(i) = st.commits3.iter().position(same) {
+        return if st.commits3[i] == c {
+          (200, json!({"cursor": i + 1}), None)
+        } else {
+          (409, json!({}), None)
+        };
+      }
+      st.commits3.push(c);
+      (200, json!({"cursor": st.commits3.len()}), None)
+    }
+    ("GET", "/commits") => {
+      let after = query(route, "after").unwrap_or(0) as usize;
+      let head = query(route, "through").map_or(st.commits3.len(), |t| t as usize);
+      let entries: Vec<Value> = st
+        .commits3
+        .iter()
+        .enumerate()
+        .skip(after)
+        .take(100)
+        .take_while(|(i, _)| *i < head)
+        .map(|(i, c)| json!({"cursor": i + 1, "commit": c}))
+        .collect();
+      (200, json!({"head": head, "entries": entries}), None)
+    }
+    _ => handle(st, h, route, bare, body),
   }
 }

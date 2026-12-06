@@ -29,6 +29,7 @@ mod service;
 mod tui;
 mod upgrade;
 mod vault;
+mod vault_v4;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -417,6 +418,10 @@ enum Command {
   /// The node's opt-in end-to-end encrypted vault: backup and store-and-forward
   /// (docs/vault-protocol.md; experimental, no hosted service yet).
   Vault {
+    /// The post-quantum v4 vault, in its own profile (`<data>/vault-v4/`) beside the v3
+    /// one (`<data>/vault/`, the default), which it never touches.
+    #[arg(long, global = true)]
+    v4: bool,
     #[command(subcommand)]
     action: vault::VaultCommand,
   },
@@ -2998,7 +3003,8 @@ fn run(cli: Cli) -> Result<()> {
         println!("home workspace {}", root.dir().display());
       }
     }
-    Command::Vault { action } => vault::run(&cli, action)?,
+    Command::Vault { v4: false, action } => vault::run(&cli, action)?,
+    Command::Vault { v4: true, action } => vault_v4::run(&cli, action)?,
     Command::Proxy { dir, action } => {
       let data = data_dir(&cli)?;
       let dir = dir.clone().unwrap_or_else(|| data.join("proxy"));

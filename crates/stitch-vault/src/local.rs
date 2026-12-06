@@ -1,10 +1,14 @@
-//! A node's own vault (opt-in): what `stitch vault` drives. Everything lives in
-//! `<data>/vault/`: `config.json` (endpoint, vault ID, this device's public key),
+//! A node's own v4 vault (opt-in): what `stitch vault --v4` drives. Everything lives in
+//! `<data>/vault-v4/`, a profile of its own beside the v3 one (`<data>/vault/`,
+//! `v3::local`), which it never reads or changes: `config.json` (endpoint, vault ID, this device's public key),
 //! `device.key` (the device's secrets, owner-only, like `node.key`), `state.json`
 //! (what is backed up: per repository the index fingerprint and file hashes, the blobs
 //! sent, known chunks, the device's chain head) and `unpublished.json` (a signed
 //! commit not yet known to be accepted). The recovery kit is never stored here: it is
-//! shown once when the vault is created and the user keeps it.
+//! shown once when the vault is created and the user keeps it; only while a creation is
+//! unfinished (`creating.json`, owner-only: the kit, the device's secret and the two
+//! signed statements, written before any request) is it on disk, so an interrupted
+//! creation resumes with the same vault and kit instead of orphaning it.
 //!
 //! Backups are incremental through the store's index (the same fingerprints and item
 //! sets that drive sync and its change feed): a repository whose fingerprint did not
@@ -106,6 +110,19 @@ pub struct Status {
   /// A commit waiting to be published again.
   pub unpublished: bool,
 }
+/// An unfinished creation (`creating.json`).
+const CREATING: &str = "creating.json";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Creating {
+  version: u32,
+  endpoint: String,
+  node: String,
+  kit: String,
+  device: String,
+  /// The genesis and the first admin's admission, signed once.
+  statements: Vec<Statement>,
+}
 /// What `import` did.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Imported {
@@ -154,7 +171,7 @@ fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 
 impl Local {
   pub fn dir_of(data: &Path) -> PathBuf {
-    data.join("vault")
+    data.join("vault-v4")
   }
   /// The node's vault, if one is set up.
   pub fn open(data: &Path) -> Result<Option<Self>> {
@@ -198,17 +215,29 @@ impl Local {
       state,
     }))
   }
-  fn save_new(data: &Path, config: &LocalConfig, device: &Device) -> Result<PathBuf> {
+  /// The profile directory, owner-only, made if needed.
+  fn private_dir(data: &Path) -> Result<PathBuf> {
     let dir = Self::dir_of(data);
-    if dir.join("config.json").exists() {
-      return Err(Error::Invalid("a vault is already set up on this node"));
-    }
     fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     {
       use std::os::unix::fs::PermissionsExt;
       fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     }
+    Ok(dir)
+  }
+  /// Refuse before any request when the profile is taken.
+  fn preflight(data: &Path) -> Result<()> {
+    if Self::dir_of(data).join("config.json").exists() {
+      return Err(Error::Invalid(
+        "a v4 vault is already set up on this node (stitch vault --v4 status)",
+      ));
+    }
+    Ok(())
+  }
+  fn save_new(data: &Path, config: &LocalConfig, device: &Device) -> Result<PathBuf> {
+    Self::preflight(data)?;
+    let dir = Self::private_dir(data)?;
     write_private(&dir, "device.key", device.secret_text().as_bytes())?;
     write_private(&dir, "config.json", &serde_json::to_vec_pretty(config)?)?;
     Ok(dir)
@@ -224,27 +253,87 @@ impl Local {
       node: node.into(),
     }
   }
-  /// A new vault: a fresh recovery kit (returned once: the user must keep it), its
-  /// genesis, and this device admitted by the kit as the first admin.
+  /// A new vault: a fresh recovery kit (returned: the user must keep it), its genesis,
+  /// and this device admitted by the kit as the first admin.
+  ///
+  /// Nothing is sent when the profile is taken. The kit, the device and both signed
+  /// statements are written to `creating.json` before the first request, so a creation
+  /// interrupted anywhere is finished by calling `create` again (the same statements
+  /// posted again are idempotent): the same vault, the same kit. Once the caller has
+  /// shown the kit, `kit_shown` removes that file; until then `create` returns it again.
   pub async fn create(data: &Path, node: &str, endpoint: &str) -> Result<(Self, Kit)> {
-    let kit = Kit::generate()?;
-    let device = Device::generate()?;
-    let bootstrap = Client::signed(endpoint, kit.vault(), kit.request_signer()?)?;
-    let (genesis, ring) = Membership::genesis(&kit)?;
-    bootstrap.post_statement(&genesis).await?;
-    let (state, _) = Membership::verify(kit.vault(), std::slice::from_ref(&genesis));
-    let add = state.add(
-      &Signer::Kit(&kit),
-      &ring,
-      &device.public(),
-      &device.seal_public(),
-      Role::Admin,
-    )?;
-    bootstrap.post_statement(&add).await?;
-    let config = Self::config_for(endpoint, kit.vault(), node, &device);
-    Self::save_new(data, &config, &device)?;
+    let endpoint = endpoint.trim_end_matches('/');
+    let dir = Self::dir_of(data);
+    let pending = match fs::read(dir.join(CREATING)) {
+      Ok(b) => Some(serde_json::from_slice::<Creating>(&b)?),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+      Err(e) => return Err(e.into()),
+    };
+    if pending.is_none() {
+      Self::preflight(data)?;
+    }
+    let creating = match pending {
+      Some(p) => {
+        if p.endpoint != endpoint {
+          return Err(Error::Invalid(
+            "an unfinished vault creation at another endpoint: run create with that endpoint",
+          ));
+        }
+        p
+      }
+      None => {
+        let kit = Kit::generate()?;
+        let device = Device::generate()?;
+        let (genesis, ring) = Membership::genesis(&kit)?;
+        let (state, _) = Membership::verify(kit.vault(), std::slice::from_ref(&genesis));
+        let add = state.add(
+          &Signer::Kit(&kit),
+          &ring,
+          &device.public(),
+          &device.seal_public(),
+          Role::Admin,
+        )?;
+        let c = Creating {
+          version: VERSION,
+          endpoint: endpoint.into(),
+          node: node.into(),
+          kit: kit.text().to_string(),
+          device: device.secret_text().to_string(),
+          statements: vec![genesis, add],
+        };
+        let dir = Self::private_dir(data)?;
+        write_private(&dir, CREATING, &serde_json::to_vec(&c)?)?;
+        c
+      }
+    };
+    let kit = Kit::parse(&creating.kit)?;
+    if !dir.join("config.json").exists() {
+      let device = Device::from_secret_text(&creating.device)?;
+      let bootstrap = Client::signed(endpoint, kit.vault(), kit.request_signer()?)?;
+      for s in &creating.statements {
+        bootstrap.post_statement(s).await?;
+      }
+      let config = Self::config_for(endpoint, kit.vault(), &creating.node, &device);
+      Self::save_new(data, &config, &device)?;
+    }
     let local = Self::open(data)?.ok_or(Error::Invalid("vault setup"))?;
     Ok((local, kit))
+  }
+  /// The kit of a finished creation has been shown (and kept by the user): remove it
+  /// from disk.
+  pub fn kit_shown(data: &Path) -> Result<()> {
+    let dir = Self::dir_of(data);
+    if !dir.join("config.json").exists() {
+      return Err(Error::Invalid("the vault's creation is not finished"));
+    }
+    match fs::remove_file(dir.join(CREATING)) {
+      Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+      _ => Ok(()),
+    }
+  }
+  /// Whether a creation's kit is still on disk (unfinished, or not yet shown).
+  pub fn creation_pending(data: &Path) -> bool {
+    Self::dir_of(data).join(CREATING).exists()
   }
   /// Join an existing vault. With the kit, the kit admits this device at once (as
   /// `role`); without it, the device is set up and waits for an admin to run `admit`
@@ -257,6 +346,7 @@ impl Local {
     kit: Option<&Kit>,
     role: Role,
   ) -> Result<Self> {
+    Self::preflight(data)?;
     let device = Device::generate()?;
     if let Some(kit) = kit {
       if kit.vault() != vault {
@@ -301,7 +391,7 @@ impl Local {
     if !dir.exists() {
       return Err(Error::Invalid("no vault on this node"));
     }
-    let aside = data.join(format!("vault.off-{}", now()));
+    let aside = data.join(format!("vault-v4.off-{}", now()));
     fs::rename(&dir, &aside)?;
     Ok(aside)
   }

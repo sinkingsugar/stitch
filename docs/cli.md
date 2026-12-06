@@ -1733,6 +1733,7 @@ Commands:
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --v4           The post-quantum v4 vault, in its own profile (`<data>/vault-v4/`) beside the v3 one (`<data>/vault/`, the default), which it never touches
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
@@ -1748,6 +1749,7 @@ Usage: stitch vault create [OPTIONS] --endpoint <ENDPOINT>
 Options:
       --data <DATA>          The node's data directory [env: STITCH_DATA]
       --endpoint <ENDPOINT>
+      --v4                   The post-quantum v4 vault, in its own profile (`<data>/vault-v4/`) beside the v3 one (`<data>/vault/`, the default), which it never touches
       --root <ROOT>          The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>          Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help                 Print help
@@ -1763,6 +1765,7 @@ Usage: stitch vault join [OPTIONS] --endpoint <ENDPOINT> --vault <VAULT>
 Options:
       --data <DATA>          The node's data directory [env: STITCH_DATA]
       --endpoint <ENDPOINT>
+      --v4                   The post-quantum v4 vault, in its own profile (`<data>/vault-v4/`) beside the v3 one (`<data>/vault/`, the default), which it never touches
       --root <ROOT>          The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --vault <VAULT>
       --kit
@@ -1776,15 +1779,16 @@ Options:
 ```text
 Admit another device (this node must be an admin). An admin admitted this way is a writer for 7 days first
 
-Usage: stitch vault admit [OPTIONS] <PUBLIC> <SEAL>
+Usage: stitch vault admit [OPTIONS] <DEVICE> <SEAL>
 
 Arguments:
-  <PUBLIC>  The device's dual signing key (base64url, as `stitch vault join` prints it)
-  <SEAL>    The device's sealing key (base64url)
+  <DEVICE>  The device's public key (v3: its Ed25519 key, hex; with --v4: its dual signing key, base64url), as `stitch vault join` prints it
+  <SEAL>    The device's sealing key, as `stitch vault join` prints it
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
       --role <ROLE>  [default: writer]
+      --v4           The post-quantum v4 vault, in its own profile (`<data>/vault-v4/`) beside the v3 one (`<data>/vault/`, the default), which it never touches
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
@@ -1800,6 +1804,7 @@ Usage: stitch vault status [OPTIONS]
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
       --json
+      --v4           The post-quantum v4 vault, in its own profile (`<data>/vault-v4/`) beside the v3 one (`<data>/vault/`, the default), which it never touches
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
@@ -1814,6 +1819,7 @@ Usage: stitch vault backup [OPTIONS]
 
 Options:
       --data <DATA>    The node's data directory [env: STITCH_DATA]
+      --v4             The post-quantum v4 vault, in its own profile (`<data>/vault-v4/`) beside the v3 one (`<data>/vault/`, the default), which it never touches
       --watch <WATCH>  Keep running: back up the repositories the change feed reports, checking every this many seconds
       --root <ROOT>    The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>    Overrides the node name from config.toml [env: STITCH_NODE]
@@ -1830,6 +1836,7 @@ Usage: stitch vault recover [OPTIONS] --preview <PREVIEW>
 Options:
       --data <DATA>          The node's data directory [env: STITCH_DATA]
       --preview <PREVIEW>    Where the inert preview goes (must not exist)
+      --v4                   The post-quantum v4 vault, in its own profile (`<data>/vault-v4/`) beside the v3 one (`<data>/vault/`, the default), which it never touches
       --root <ROOT>          The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --staging <STAGING>    The staging directory (default: <preview>.staging); with --resume, the one a stopped recovery left
       --node <NODE>          Overrides the node name from config.toml [env: STITCH_NODE]
@@ -1854,6 +1861,7 @@ Arguments:
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
       --id <IDS>     Record IDs as the preview names them (repeatable)
+      --v4           The post-quantum v4 vault, in its own profile (`<data>/vault-v4/`) beside the v3 one (`<data>/vault/`, the default), which it never touches
       --root <ROOT>  The record root to import into (default: the home workspace)
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
@@ -1868,6 +1876,7 @@ Usage: stitch vault disable [OPTIONS]
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --v4           The post-quantum v4 vault, in its own profile (`<data>/vault-v4/`) beside the v3 one (`<data>/vault/`, the default), which it never touches
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help

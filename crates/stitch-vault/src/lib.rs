@@ -5,6 +5,8 @@ mod checkpoint;
 mod client;
 mod keys;
 mod members;
+/// Protocol v3, frozen: the vaults nodes already use (`<data>/vault/`).
+pub mod v3;
 #[cfg(test)]
 mod vectors;
 

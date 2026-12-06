@@ -1,5 +1,7 @@
-//! `stitch vault`: the node's opt-in encrypted vault (docs/vault-protocol.md). The protocol and
-//! the node-side state are `stitch_vault::local`; this is the command line.
+//! `stitch vault`: the node's opt-in encrypted vault. Without `--v4`, the v3 vault
+//! (`<data>/vault/`, `stitch_vault::v3::local`, docs/vault-protocol-v3.md), unchanged so
+//! the backups nodes already run keep working; with `--v4`, the post-quantum v4 vault in
+//! a profile of its own (`<data>/vault-v4/`, `vault_v4.rs`, docs/vault-protocol.md).
 use std::collections::BTreeSet;
 use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
@@ -7,8 +9,8 @@ use std::time::Duration;
 
 use clap::Subcommand;
 use stitch_store::{BlobStore, Index, RecordRoot};
-use stitch_vault::local::{self, Local};
-use stitch_vault::{Kit, Role};
+use stitch_vault::v3::local::{self, Local};
+use stitch_vault::v3::{Kit, Role};
 
 use crate::{Cli, Result, all_roots, data_dir, home_root, node_name, open_index, runtime};
 
@@ -37,9 +39,10 @@ pub enum VaultCommand {
   /// Admit another device (this node must be an admin). An admin admitted this way
   /// is a writer for 7 days first.
   Admit {
-    /// The device's dual signing key (base64url, as `stitch vault join` prints it).
-    public: String,
-    /// The device's sealing key (base64url).
+    /// The device's public key (v3: its Ed25519 key, hex; with --v4: its dual signing
+    /// key, base64url), as `stitch vault join` prints it.
+    device: String,
+    /// The device's sealing key, as `stitch vault join` prints it.
     seal: String,
     #[arg(long, default_value = "writer")]
     role: String,
@@ -105,6 +108,9 @@ fn role(s: &str) -> Result<Role> {
   })
 }
 fn read_kit() -> Result<Kit> {
+  Ok(Kit::parse(&read_kit_text()?)?)
+}
+pub(crate) fn read_kit_text() -> Result<String> {
   let text = if std::io::stdin().is_terminal() {
     rpassword::prompt_password("Recovery kit: ")?
   } else {
@@ -112,11 +118,20 @@ fn read_kit() -> Result<Kit> {
     std::io::stdin().lock().read_line(&mut line)?;
     line
   };
-  Ok(Kit::parse(text.trim())?)
+  Ok(text.trim().to_string())
 }
 fn opened(cli: &Cli) -> Result<Local> {
-  Local::open(&data_dir(cli)?)?
-    .ok_or_else(|| "no vault on this node (stitch vault create or join)".into())
+  let data = data_dir(cli)?;
+  Local::open(&data)?.ok_or_else(|| {
+    if stitch_vault::local::Local::dir_of(&data)
+      .join("config.json")
+      .exists()
+    {
+      "no v3 vault on this node; its v4 vault is used with --v4 (stitch vault --v4 ...)".into()
+    } else {
+      "no vault on this node (stitch vault create or join)".into()
+    }
+  })
 }
 
 pub fn run(cli: &Cli, action: &VaultCommand) -> Result<()> {
@@ -160,18 +175,18 @@ pub fn run(cli: &Cli, action: &VaultCommand) -> Result<()> {
         );
         println!(
           "  stitch vault admit {} {} --role {r}",
-          local.config.public, local.config.seal
+          local.config.device, local.config.seal
         );
       }
     }
     VaultCommand::Admit {
-      public,
+      device,
       seal,
       role: r,
     } => {
       let local = opened(cli)?;
-      let s = rt.block_on(local.admit(public, seal, role(r)?))?;
-      println!("admitted {} as {r} (statement {})", s.device, s.seq);
+      let s = rt.block_on(local.admit(device, seal, role(r)?))?;
+      println!("admitted {device} as {r} (statement {})", s.seq);
       if r == "admin" {
         println!("as a writer for now: admin after 7 days unless cancelled (any admin or the kit)");
       }
@@ -209,13 +224,10 @@ pub fn run(cli: &Cli, action: &VaultCommand) -> Result<()> {
       if let Some(r) = &s.refused {
         println!("WARNING: the membership log has a refused statement: {r}");
       }
-      if s.rotation_due {
-        println!("WRITES BLOCKED: a rotation is due (an admin node rotates; or use the kit)");
-      }
-      if !s.key_problems.is_empty() {
+      if !s.kit_envelope_problems.is_empty() {
         println!(
-          "WARNING: kit envelopes or history links in statements {:?} do not check out: rotate keys",
-          s.key_problems
+          "WARNING: the kit's envelopes in statements {:?} do not check out: rotate keys",
+          s.kit_envelope_problems
         );
       }
       match &s.last_backup {

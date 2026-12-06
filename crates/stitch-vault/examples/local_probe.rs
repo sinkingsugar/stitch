@@ -1,18 +1,14 @@
 //! Local integration probe driven by the vault tests: one JSON command per stdin line,
 //! one JSON reply per stdout line. Keys never appear on command lines; the harness
 //! consumes stdout privately. Not a production CLI: never use with real keys.
-//!
-//! Protocol v4: devices are named by key ID (`devices` in replies); a writer's commit
-//! can also be driven step by step (`seal`, `upload`, `publish`) so a test can change
-//! the membership between the steps (docs/vault-protocol.md, "Integration tests").
 use serde_json::{Value, json};
 use std::{
   collections::BTreeMap,
   io::{self, BufRead, Write},
 };
-use stitch_vault::{
-  Change, Client, Credential, Device, Kind, Kit, Known, Limits, Membership, Prepared,
-  RecoverOptions, Role, Signer, keyring, sha256,
+use stitch_vault::v3::{
+  Client, Credential, Device, Kind, Kit, Known, Limits, Membership, RecoverOptions, Role, Signer,
+  keyring, sha256,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -46,8 +42,6 @@ struct Writer {
   device: Device,
   client: Client,
   known: Known,
-  /// A batch sealed by `seal`, waiting for `upload` and `publish`.
-  prepared: Option<Prepared>,
 }
 /// A real node store (record root and blob store) in a temporary directory.
 struct Store {
@@ -123,7 +117,7 @@ impl Vault {
     };
     // The role the log gives it at once (a delayed admin is a writer until promoted).
     let now_role = |state: &Membership| match role {
-      Role::Admin if !state.admin_ok(&device.id()) => "writer",
+      Role::Admin if !state.admin_ok(&device.public()) => "writer",
       r => r.as_str(),
     };
     let state = match &self.admin {
@@ -158,7 +152,10 @@ impl Vault {
         after.apply(&s)?;
         let enrollment = json!({"token_hash": sha256(token.as_bytes()), "role": now_role(&after)});
         if !self.signed {
-          self.bootstrap.put_device(&device.id(), &enrollment).await?;
+          self
+            .bootstrap
+            .put_device(&device.public(), &enrollment)
+            .await?;
         }
         if self.admin.is_none() {
           self.admin = Some(name.into());
@@ -187,18 +184,17 @@ impl Vault {
         after.apply(&s)?;
         let enrollment = json!({"token_hash": sha256(token.as_bytes()), "role": now_role(&after)});
         if !self.signed {
-          a.client.put_device(&device.id(), &enrollment).await?;
+          a.client.put_device(&device.public(), &enrollment).await?;
         }
       }
     }
-    self.devices.insert(name.into(), device.id());
+    self.devices.insert(name.into(), device.public());
     self.writers.insert(
       name.into(),
       Writer {
         device,
         client,
         known: Default::default(),
-        prepared: None,
       },
     );
     Ok(token)
@@ -223,9 +219,22 @@ fn file(seed: u64, size: usize, edit: Option<(usize, &str)>) -> Vec<u8> {
   }
   data
 }
-/// A batch's changes: values are text, {"record": kind}, {"png": true}, {"file": {seed,
-/// size, at?, insert?}} or null (delete).
-fn changes(name: &str, entries: &[Value]) -> Result<Vec<Change>> {
+/// One commit: values are text, {"record": kind}, {"png": true}, {"file": {seed, size,
+/// at?, insert?}} or null (delete). Returns cursor, sequence, packs and pack bytes uploaded.
+async fn put(
+  vault: &str,
+  name: &str,
+  w: &mut Writer,
+  entries: &[Value],
+) -> Result<(u64, u64, u64, u64)> {
+  let (ring, _, _) = w
+    .client
+    .keyring(&Credential::Device {
+      device: &w.device,
+      vault,
+    })
+    .await?;
+  let key = ring.current()?;
   let mut changes = vec![];
   for entry in entries {
     let entry_name = entry[0].as_str().ok_or("name")?.to_string();
@@ -257,14 +266,9 @@ fn changes(name: &str, entries: &[Value]) -> Result<Vec<Change>> {
     };
     changes.push((entry_name, change));
   }
-  Ok(changes)
-}
-/// One commit. Returns cursor, sequence, packs and pack bytes uploaded.
-async fn put(name: &str, w: &mut Writer, entries: &[Value]) -> Result<(u64, u64, u64, u64)> {
-  let changes = changes(name, entries)?;
   let (cursor, commit) = w
     .client
-    .commit(&mut w.device, &mut w.known, &changes)
+    .commit(key, &mut w.device, &mut w.known, &changes)
     .await?;
   if w.client.publish(&commit).await? != cursor {
     return Err("publication retry was not idempotent".into());
@@ -422,7 +426,7 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
   match cmd["cmd"].as_str().ok_or("cmd")? {
     "init" => {
       // Every vault starts on the real clock (a service clock is per vault).
-      stitch_vault::set_clock_offset(0);
+      stitch_vault::v3::set_clock_offset(0);
       let endpoint: String = cmd["endpoint"].as_str().ok_or("endpoint")?.into();
       let kit = Kit::generate()?;
       let signed = cmd["signed"].as_bool() == Some(true);
@@ -465,63 +469,17 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
     }
     "put" => {
       let v = vault.as_mut().ok_or("init first")?;
+      let vault_id = v.vault().to_string();
       let name = cmd["writer"].as_str().ok_or("writer")?;
       let w = v.writers.get_mut(name).ok_or("unknown writer")?;
-      let (cursor, sequence, packs, bytes) =
-        put(name, w, cmd["entries"].as_array().ok_or("entries")?).await?;
-      Ok(json!({"cursor": cursor, "sequence": sequence, "packs": packs, "bytes": bytes}))
-    }
-    // A writer's commit in steps, so the membership can change between them. Each step
-    // answers {"error": …} (the reason) instead of failing the probe.
-    "seal" => {
-      // The pre-seal check (verified membership: no rotation due, current epoch), then
-      // the batch sealed locally.
-      let v = vault.as_mut().ok_or("init first")?;
-      let name = cmd["writer"].as_str().ok_or("writer")?;
-      let w = v.writers.get_mut(name).ok_or("unknown writer")?;
-      let changes = changes(name, cmd["entries"].as_array().ok_or("entries")?)?;
-      let sealed = match w.client.write_view(&w.device).await {
-        Ok(view) => w.client.prepare(&view, &w.known, &changes),
-        Err(e) => Err(e),
-      };
-      Ok(match sealed {
-        Ok(p) => {
-          let reply = json!({"epoch": p.epoch, "members": p.members, "packs": p.packs.len()});
-          w.prepared = Some(p);
-          reply
-        }
-        Err(e) => json!({"error": e.to_string()}),
-      })
-    }
-    "upload" => {
-      let v = vault.as_mut().ok_or("init first")?;
-      let w = v
-        .writers
-        .get_mut(cmd["writer"].as_str().ok_or("writer")?)
-        .ok_or("unknown writer")?;
-      let p = w.prepared.as_ref().ok_or("seal first")?;
-      Ok(match w.client.upload(p).await {
-        Ok(()) => json!({"ok": true}),
-        Err(e) => json!({"error": e.to_string()}),
-      })
-    }
-    "publish" => {
-      let v = vault.as_mut().ok_or("init first")?;
-      let w = v
-        .writers
-        .get_mut(cmd["writer"].as_str().ok_or("writer")?)
-        .ok_or("unknown writer")?;
-      let p = w.prepared.take().ok_or("seal first")?;
-      Ok(
-        match w
-          .client
-          .finish(&mut w.device, &mut w.known, p, &mut |_| Ok(()))
-          .await
-        {
-          Ok((cursor, commit)) => json!({"cursor": cursor, "epoch": commit.epoch}),
-          Err(e) => json!({"error": e.to_string()}),
-        },
+      let (cursor, sequence, packs, bytes) = put(
+        &vault_id,
+        name,
+        w,
+        cmd["entries"].as_array().ok_or("entries")?,
       )
+      .await?;
+      Ok(json!({"cursor": cursor, "sequence": sequence, "packs": packs, "bytes": bytes}))
     }
     "concurrent" => {
       // Several writers at once (different devices): uploads and publications race.
@@ -536,10 +494,12 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
           .ok_or("unknown or repeated writer")?;
         taken.push((name, w, p["entries"].as_array().ok_or("entries")?.clone()));
       }
+      let vault_id = v.vault().to_string();
+      let vault_id = vault_id.as_str();
       let results = futures_util::future::join_all(
         taken
           .iter_mut()
-          .map(|(name, w, entries)| put(name, w, entries)),
+          .map(|(name, w, entries)| put(vault_id, name, w, entries)),
       )
       .await;
       for (name, w, _) in taken {
@@ -553,19 +513,19 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
     }
     "many" => {
       let v = vault.as_mut().ok_or("init first")?;
+      let vault_id = v.vault().to_string();
       let writer = cmd["writer"].as_str().ok_or("writer")?;
       let prefix = cmd["prefix"].as_str().unwrap_or("n");
       let w = v.writers.get_mut(writer).ok_or("unknown writer")?;
       let mut last = (0, 0, 0, 0);
       for i in 0..cmd["count"].as_u64().ok_or("count")? {
         let entry = json!([format!("{prefix}{i}"), format!("{prefix} value {i}")]);
-        last = put(writer, w, &[entry]).await?;
+        last = put(&vault_id, writer, w, &[entry]).await?;
       }
       Ok(json!({"cursor": last.0, "sequence": last.1}))
     }
     "revoke" => {
-      // The admin device revokes, rotating in the same transition (an admin: frozen with
-      // a rotation, revoked at its time).
+      // The admin device revokes; every revocation rotates (default policy).
       let v = vault.as_ref().ok_or("init first")?;
       let name = cmd["writer"].as_str().ok_or("writer")?;
       let w = v.writers.get(name).ok_or("unknown writer")?;
@@ -578,7 +538,7 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
             &Signer::Kit(&v.kit),
             None,
             v.vault(),
-            &w.device.id(),
+            &w.device.public(),
             through,
           )
           .await?;
@@ -590,7 +550,7 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
           &Signer::Device(&a.device),
           None,
           v.vault(),
-          &w.device.id(),
+          &w.device.public(),
           through,
         )
         .await?;
@@ -659,13 +619,6 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
           .and_then(|t| v.writers.get(t))
           .map_or(0, |w| w.device.head().0)
       });
-      let credential = match &signer {
-        Signer::Kit(k) => Credential::Kit(k),
-        Signer::Device(dev) => Credential::Device {
-          device: dev,
-          vault: v.vault(),
-        },
-      };
       let s = match cmd["op"].as_str().ok_or("op")? {
         "delete" => {
           poster
@@ -682,28 +635,10 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
             .await?
         }
         "revoke" => {
-          // At once (with the rotation when the device holds the current epoch), or
-          // delayed for an admin.
           let d = target("target")?;
-          let (mut ring, _, _) = poster.keyring(&credential).await?;
           poster
             .propose(v.vault(), |m| {
-              m.revoke(&signer, cosigner.as_ref(), &mut ring, &d, through)
-            })
-            .await?
-        }
-        "rotate" => {
-          let (mut ring, _, _) = poster.keyring(&credential).await?;
-          poster
-            .propose(v.vault(), |m| m.rotate(&signer, &mut ring))
-            .await?
-        }
-        "freeze_rotating" => {
-          let d = target("target")?;
-          let (mut ring, _, _) = poster.keyring(&credential).await?;
-          poster
-            .propose(v.vault(), |m| {
-              m.freeze_rotating(&signer, &mut ring, &d, through)
+              m.revoke(&signer, cosigner.as_ref(), &d, through)
             })
             .await?
         }
@@ -721,6 +656,13 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
         }
         "unfreeze" => {
           let d = target("target")?;
+          let credential = match &signer {
+            Signer::Kit(k) => Credential::Kit(k),
+            Signer::Device(dev) => Credential::Device {
+              device: dev,
+              vault: v.vault(),
+            },
+          };
           let (ring, _, _) = poster.keyring(&credential).await?;
           poster
             .propose(v.vault(), |m| m.unfreeze(&signer, &ring, &d))
@@ -728,7 +670,7 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
         }
         other => return Err(format!("unknown op {other}").into()),
       };
-      Ok(json!({"seq": s.seq, "at": s.at, "epoch": s.epoch}))
+      Ok(json!({"seq": s.seq, "at": s.at}))
     }
     "flood" => {
       // A stolen admin `by` posts `n` cheap immediate statements (same retention), one
@@ -765,7 +707,7 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
         cmd["method"].as_str().unwrap_or("GET"),
         cmd["path"].as_str().ok_or("path")?,
         cmd["digest"].as_str().unwrap_or(""),
-      )?;
+      );
       Ok(json!({"header": header}))
     }
     "add" => {
@@ -811,7 +753,7 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
       let offset = cmd["offset_ms"].as_i64().ok_or("offset_ms")?;
       v.bootstrap.set_clock(offset).await?;
       // Clients (statement times, pending actions, recovery) move with the service.
-      stitch_vault::set_clock_offset(offset);
+      stitch_vault::v3::set_clock_offset(offset);
       Ok(json!({"ok": true}))
     }
     "forget" => {
@@ -912,6 +854,7 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
     }
     "backup" => {
       let v = vault.as_mut().ok_or("init first")?;
+      let vault_id = v.vault().to_string();
       let w = v
         .writers
         .get_mut(cmd["writer"].as_str().ok_or("writer")?)
@@ -922,8 +865,16 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
         let id: stitch_records::RecordId = store.ids[name].parse()?;
         std::fs::remove_file(store.root.path_of(&stitch_store::ItemPath::Record(id)))?;
       }
-      let report = stitch_vault::node::backup(
+      let (ring, _, _) = w
+        .client
+        .keyring(&Credential::Device {
+          device: &w.device,
+          vault: &vault_id,
+        })
+        .await?;
+      let report = stitch_vault::v3::node::backup(
         &w.client,
+        ring.current()?,
         &mut w.device,
         &mut w.known,
         &store.root,
@@ -953,7 +904,7 @@ async fn run(vault: &mut Option<Vault>, cmd: &Value) -> Result<Value> {
         )
         .await?;
       let dest = tmp.join("preview");
-      let preview = stitch_vault::node::preview(&recovered, &dest, "preview")?;
+      let preview = stitch_vault::v3::node::preview(&recovered, &dest, "preview")?;
       // What a node would see: every file, and whether any old ID survived anywhere.
       let mut files = vec![];
       let mut old_ids_left = vec![];

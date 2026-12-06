@@ -1,0 +1,90 @@
+{
+  "about": "a v3 node's vault profile and its service's state after one backup, made by a build before v4 (crates/stitch-cli/tests/vault_migration.rs); throwaway keys",
+  "endpoint": "http://127.0.0.1:34305",
+  "kit": "sv2:95e4c23fc68d78c596ff567a7cf6ac58:5ac44a32dd63565b4f8e1c5628547dd77bf9899086a97c768b63c0fe146c3ee5:6bac3601551cb122",
+  "profile": {
+    "config.json": "{\n  \"version\": 3,\n  \"endpoint\": \"http://127.0.0.1:34305\",\n  \"vault\": \"95e4c23fc68d78c596ff567a7cf6ac58\",\n  \"device\": \"6db199601c355d64d216ffb0d6e6ee0f0c5804073325d1f05fb257658a1518fa\",\n  \"seal\": \"f0b82135075b3067e593bf779a091a88c0612fff5b5b3d92ce3b6bc3b0037c48\",\n  \"node\": \"gatenode\"\n}",
+    "device.key": "sd3:3051020101300506032b657004220420b886ef8a8310571ba0f1e1455645fe076ed29c9c4ec8a1153660de7b17ef7df38121006db199601c355d64d216ffb0d6e6ee0f0c5804073325d1f05fb257658a1518fa:a78b1c40341e22cce0a115850d2535da814d65bbe98d66b1247fa765bb5f3f6e",
+    "state.json": "{\"sequence\":1,\"previous\":\"e238c950ad5acb1c2cf13ef76ef36286347bbdb14dfd0646ca490389a16949a6\",\"repos\":{\"home\":{\"fingerprint\":\"e4dcbe59d770faabcc96c2de02dc42c95570738501125319ee2821cf8eb1eb26:1\",\"files\":{\"records/2026-12/2026-12-06T232428Z-gatenode-zsqj.md\":\"f7422e3f0262bc984aed4356150e7deffcd38199c1b98a8c76dfa4266d5bc8c5\"}}},\"blobs\":[],\"known\":{\"1d37927cdeca4f3f97151bf1db7e2e0c149493f5352f8561c8c6cae2ecbf1758\":\"6d9c3ea3752474a3cab8ebced23a72cc82c3375b05acf74aa905eeb8ee27e4b0\",\"ba643f3e0c310384c4f41638f29f65af54271f4a74f77aa524be4ec9f8d52484\":\"6d9c3ea3752474a3cab8ebced23a72cc82c3375b05acf74aa905eeb8ee27e4b0\"},\"last\":{\"at\":1796599468217,\"repos\":1,\"unchanged_repos\":0,\"uploaded\":1,\"deleted\":0,\"blobs\":0,\"commits\":1,\"secrets_skipped\":0,\"missing_blobs\":[]}}"
+  },
+  "log": [
+    {
+      "version": 3,
+      "vault": "95e4c23fc68d78c596ff567a7cf6ac58",
+      "seq": 1,
+      "previous": "0000000000000000000000000000000000000000000000000000000000000000",
+      "action": "genesis",
+      "signer": "80d35e5e5a1876d496bd6ad6f9a3ed5285a426eacf46e27f5b321cc3ff1b3144",
+      "device": "",
+      "role": "",
+      "seal": "e72011c3dd309ffcf9f2258d45c06e38c3887de714b1485e8532c645ccf11f42",
+      "through": 0,
+      "epoch": 1,
+      "anchor": "80d35e5e5a1876d496bd6ad6f9a3ed5285a426eacf46e27f5b321cc3ff1b3144",
+      "at": 1796599468142,
+      "target": 0,
+      "cosigner": "",
+      "commitment": "c264f2ac9cdb9d25b4dfa2634888db9c5b3c85b3b1a0ba97f0ade56bdfa92fd1",
+      "envelopes": [
+        {
+          "to": "kit",
+          "sealed": "c3e6715121f51cdb4aa02debe1a7cfb49c514ff43aa41eb3f38d722f7554cf3df2f3de79baef3c7569f6f21fcaffc45cb993373f37e6a612338157add014a57fefdb179fdc52658d7031fba57ef2cfe545fc2f44f1726dc8a384fa8324b743336448a077827f4b3a3e636ac65edd9bda8832ba6fa61bd031a700ebe010d00938b3a7dbc96ee987dbec43a96889a4"
+        }
+      ],
+      "signature": "4e227cf55ae85a911184d48815661b1be2754c9cb75fc5d2b3dbc6a5176b121263f2d3a1e6759d2c2ee1a4fafb156909347c1e621413f310e089399c0e1d8e04",
+      "cosignature": ""
+    },
+    {
+      "version": 3,
+      "vault": "95e4c23fc68d78c596ff567a7cf6ac58",
+      "seq": 2,
+      "previous": "ec47c5cd28b517c4db34a44e74e290d61b75140a0988c618b3c4677b8ffdc889",
+      "action": "add",
+      "signer": "80d35e5e5a1876d496bd6ad6f9a3ed5285a426eacf46e27f5b321cc3ff1b3144",
+      "device": "6db199601c355d64d216ffb0d6e6ee0f0c5804073325d1f05fb257658a1518fa",
+      "role": "admin",
+      "seal": "f0b82135075b3067e593bf779a091a88c0612fff5b5b3d92ce3b6bc3b0037c48",
+      "through": 0,
+      "epoch": 1,
+      "anchor": "",
+      "at": 1796599468144,
+      "target": 0,
+      "cosigner": "",
+      "commitment": "",
+      "envelopes": [
+        {
+          "to": "6db199601c355d64d216ffb0d6e6ee0f0c5804073325d1f05fb257658a1518fa",
+          "sealed": "815072e18668c798ff50bdd7d910bd1a8952bf3f567eec7cc20116f42a3f3f11d342f29a3af8ab0fa6e26bc43ad98f76e3027518863271f69f6f4a0e4d8e971cc5d45883c778a1020c365b1fd8bfd6e069746b7a78fc43afc7e31a91501d25bbec959bf34064060e66c201afd2bb50d9a0ccdc0ddc97c6592dbde0502b7486d3cd52f4e5392b0ac3ec3d7b318ed2"
+        }
+      ],
+      "signature": "d487bc95454a33f3d59dd9e2e15bf74ddce4a470d4631546a6ccad9f372b616382cede1db746a09356bf52aa725f861a3cb1764a4fc0e37f42a27e4d41ea8d08",
+      "cosignature": ""
+    }
+  ],
+  "commits": [
+    {
+      "version": 3,
+      "vault": "95e4c23fc68d78c596ff567a7cf6ac58",
+      "epoch": 1,
+      "device": "6db199601c355d64d216ffb0d6e6ee0f0c5804073325d1f05fb257658a1518fa",
+      "sequence": 1,
+      "previous": "0000000000000000000000000000000000000000000000000000000000000000",
+      "manifest": "ba643f3e0c310384c4f41638f29f65af54271f4a74f77aa524be4ec9f8d52484",
+      "packs": [
+        {
+          "id": "6d9c3ea3752474a3cab8ebced23a72cc82c3375b05acf74aa905eeb8ee27e4b0",
+          "digest": "b2e3b10e475b52787091630e6dda78143d374da70d5bc5eaff55fbfc03941b97",
+          "size": 704,
+          "index_offset": 452,
+          "index_length": 252,
+          "epoch": 1
+        }
+      ],
+      "uses": [],
+      "signature": "e81a6f262bf4763884e2267beae47aa88875f9103f1a5ca7128cdb1eb672d3baa920d01cff1c1862173c5714eba2f20c4a7cec89ea72e83bac24e27b5736c10f"
+    }
+  ],
+  "objects": {
+    "6d9c3ea3752474a3cab8ebced23a72cc82c3375b05acf74aa905eeb8ee27e4b0": "c22670c5717f087ea24089c0d580f9249b3fd7a03dca188b962d15825adc49968813e9629e49df427547e8bbf68eabdd587e90c3022a437051444669cfa789df8fa46a13146c9693c4ddd03f63e72cb1cba8b5fe0579fcb81ef6f561ab331afc875069dff0e99a2c7694cc8411d21e4ecd8e8581a92c3f628a65ba50ade13a0e42fd3bdc89c15fde2a70feb54b79ed12bc0b4cd541f26b6990cd299d6270035590f2db6319e93d10c77af9016f372e74775e3e6f035eeaceb2179568f43a4342e6bad695dfceb62d36fbfdccd56cd390ae69f636636436e60d8f1f3216b81750cc495d0e8370b3e302d1408020b8d3aa3ee355f75b33699e32691c07fddacb63a5cc172252a51d97a3571c72eba101258c46d290952789acf7ac19c3df2461a59cb6034ddab83bde0bf1129bc36f6e8137f7eafb5102b72950cbbc3e81fe614656164dcf593e0b97e4200b516922653a5c2dcf9bbb49a00ed86a6d3de268fe970456eb0d1670395e49b9599457eceacb64fab62b3fdd9fe5425c2947349b4077d140f116b4b4fc4ca30f6cb3096f62d639a66486e1de6a904ad941ae318198300c3b5f29e2465af500000000000000000000000000000000000000000000000000000000903bf3988ee2f2c541caada1b3309122ced87d6ca44d703e2cfb38a6ea9d0e34f49f40cb71b459e3eafe39b485b15c3c765795fe82609ff76f4f85a3fce9a66b48778f7af5ebd03abbafb5a4e5a4ba9abfe85bc825ca1a321e30517756900f0fd0731fcfe4fc8ce2154aa0d610c440c918b4765fe0c1fd3d4fcadd17d528753976c1cd6fa986e74345d2305b23b5c105809d2f4532565693053ca5e3648da4c67e0bc10901f510735ee59a7f0e07dab81c0e1962afb04fcf6c306066c953f34decdf9a335b0076b029ecfe0f331f90e7e1d36366837e8423e8435fa588e7540c0de6e94f1b26b2d09371ac13270c1a4f8a0aec20856d77f8787bcae4"
+  }
+}
