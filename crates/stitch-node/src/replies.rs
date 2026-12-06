@@ -102,14 +102,40 @@ pub fn of_call(name: &str, input: &Value) -> Option<Vec<Suggested>> {
 pub(crate) fn call(input: &Value) -> ToolOutcome {
   match validate(input) {
     Ok(r) => ToolOutcome::ok(format!(
-      "Shown: {} under your reply, live until the user writes. Write your reply now if you \
-       have not (it asks in words), then end the turn; do not call this again this turn.",
+      "Shown: {} under your reply, live until the user writes; do not call this again this \
+       turn.",
       r.iter()
         .map(|r| format!("[{}]", r.label))
         .collect::<Vec<_>>()
         .join(" ")
     )),
     Err(e) => ToolOutcome::err(e),
+  }
+}
+
+/// What the loop adds to a shown set's result (`suggest_replies`,
+/// `offer_actions`), by whether the model wrote text with the call (issue
+/// 2026-12-06T094644Z-gamer-sn6z): a model that reasoned its reply out in
+/// its thinking, called alone and then wrote a closing line left the user
+/// buttons with nothing explaining them, believing it had explained. The
+/// call's own step is what counts: earlier steps' notes are work in
+/// progress, not the reply.
+pub(crate) fn reply_note(tool: &str, said_with_call: bool) -> &'static str {
+  match (tool == TOOL, said_with_call) {
+    (true, true) => {
+      " The text you wrote with this call is your reply, shown above them: end the turn, \
+       adding only what it still lacks."
+    }
+    (true, false) => {
+      " You wrote no text with this call, and the user sees none of your thinking: write your \
+       whole reply now (what the choice is, what they need to know to make it, what each \
+       button does), then end the turn. Buttons with only a closing line explain nothing."
+    }
+    (false, false) => {
+      " You wrote no text with this call, and the user sees none of your thinking: say in \
+       your reply what these buttons are for."
+    }
+    (false, true) => "",
   }
 }
 
@@ -159,7 +185,9 @@ pub(crate) fn definition() -> ToolDef {
        answer that asks for no decision, not for open questions; at most once a turn. 1 to \
        {MAX} replies; a label is a few words (at most {LABEL_MAX} characters), `text` what is \
        sent (default: the label), worded as the user would say it. Your reply still asks in \
-       words: write it, call this, then end the turn."
+       words, and the user sees none of your thinking: write the whole reply (the choice, \
+       what they need to know to make it, what each option means) as text in the same \
+       message as this call, then end the turn."
     ),
     input_schema: json!({
       "type": "object", "additionalProperties": false,

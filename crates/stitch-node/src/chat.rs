@@ -3977,6 +3977,16 @@ impl Run<'_> {
             crate::tools::ToolOutcome::err("interrupted by the user")
           }
         });
+        // A shown set of buttons: told whether its reply came with it
+        // (design §2.30; issue 2026-12-06T094644Z-gamer-sn6z).
+        if outcome.ok
+          && had.is_none()
+          && (name == crate::replies::TOOL || name == crate::actions::TOOL)
+        {
+          outcome
+            .output
+            .push_str(crate::replies::reply_note(name, !text.trim().is_empty()));
+        }
         // No secret's value reaches the model or a record (design §2.19).
         outcome.output = self.tools.redact(std::mem::take(&mut outcome.output));
         // A model a tool asked counts like this loop's own steps, the

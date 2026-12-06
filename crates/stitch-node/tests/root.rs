@@ -567,6 +567,28 @@ async fn a_turn_that_ends_with_no_reply_is_told_once_to_write_it() {
     "the second turn's note, besides the first's"
   );
   assert_eq!(told(&bodies[7]), 2, "nothing to tell the third");
+  // The call's result says whether a reply came with it (issue
+  // 2026-12-06T094644Z-gamer-sn6z: a reply reasoned out in thinking, the
+  // call alone, then a closing line: the user saw buttons unexplained).
+  let result = |b: &Value| {
+    b["messages"]
+      .as_array()
+      .unwrap()
+      .last()
+      .unwrap()
+      .to_string()
+  };
+  assert!(
+    result(&bodies[1]).contains("You wrote no text with this call"),
+    "{}",
+    result(&bodies[1])
+  );
+  assert!(
+    result(&bodies[7]).contains("shown above them"),
+    "{}",
+    result(&bodies[7])
+  );
+  assert!(!result(&bodies[7]).contains("You wrote no text"));
   // No model turn without content goes back: the empty ones are dropped.
   for (n, b) in bodies.iter().enumerate() {
     for m in b["messages"].as_array().unwrap() {
