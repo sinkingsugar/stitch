@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 use super::keys::{DualSignature, FleetId, Hash, KeyBundle, KeyId, NodeId, SecretBundle};
 use crate::{Error, Result};
 
-/// The largest statement taken, signatures included: an authority entry
-/// that re-issues every admission (~2 KB a node) is the large one.
+/// The largest statement taken, signatures included: a re-issue batch
+/// (~2 KB a node) is the large one.
 pub const MAX_STATEMENT: usize = 256 << 10;
+/// The domain of an authority entry's endorsement (its second signature,
+/// by an admin it lists, when its signer is not one).
+pub const ENDORSEMENT: &str = "stitch/authority-endorsement/1";
 /// The version every body carries; another is ignored.
 pub const VERSION: u32 = 1;
 
@@ -26,6 +29,9 @@ pub enum Kind {
   Revocation,
   Route,
   Device,
+  /// A re-issue batch: not signed itself, the authority entry naming its
+  /// hash covers it.
+  Batch,
 }
 
 impl Kind {
@@ -36,6 +42,7 @@ impl Kind {
       Kind::Revocation => "stitch/revocation/1",
       Kind::Route => "stitch/route/1",
       Kind::Device => "stitch/device/1",
+      Kind::Batch => "stitch/reissued/1",
     }
   }
 }
@@ -55,9 +62,22 @@ pub struct Admin {
   pub bundle: KeyBundle,
 }
 
-/// An admission re-issued inside an authority entry: its authority is that
-/// entry, its signer the entry's, its signature the entry's own. A peer
-/// never holds the entry without them.
+/// The admission a re-issue carries forward: the one first enrolled (a
+/// carry-forward of a carry-forward names the same root), by its authority
+/// and seq (its node and grant are the re-issue's own). A revocation of the
+/// source reaches the carry-forward (design §2.6, Peer identity v2 §3)
+/// with no intermediate batch needed, as a handshake carries only one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Source {
+  pub authority: Hash,
+  pub seq: u64,
+}
+
+/// An admission re-issued by an authority entry: its authority is that
+/// entry, its signer the entry's attributor (the endorser, else the
+/// signer), its signature the entry's. `source`: the admission it carries
+/// forward (the same node and grant, under an earlier head); `None` is an
+/// explicit enrollment (a new bundle).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reissue {
   pub node: NodeId,
@@ -65,6 +85,17 @@ pub struct Reissue {
   pub bundle: KeyBundle,
   pub seq: u64,
   pub legacy_endpoint: Option<[u8; 32]>,
+  pub source: Option<Source>,
+}
+
+/// The re-issues of one authority entry, which names this batch's hash.
+/// A record carries the entry and its batch together; a handshake carries
+/// the entries and only the batch that holds the dialer's own admission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReissuedBatch {
+  pub version: u32,
+  pub fleet: FleetId,
+  pub items: Vec<Reissue>,
 }
 
 /// The whole admin set after a change, linked to the head(s) its signer
@@ -78,11 +109,22 @@ pub struct Authority {
   pub admins: Vec<Admin>,
   /// The genesis only.
   pub home: Option<String>,
-  /// When an admin is removed or rotated: a fresh admission for every node
-  /// that keeps access (design §2.6, Peer identity v2 §6).
-  pub reissued: Vec<Reissue>,
+  /// When an admin is removed or rotated: the hash of the batch that
+  /// re-issues every node keeping access (design §2.6, Peer identity v2 §6).
+  pub reissued: Option<Hash>,
+  /// An admin this entry lists who endorses it (a second signature), when
+  /// its signer is not one: an admin rotating or removing itself. The
+  /// re-issues are the endorser's.
+  pub endorser: Option<KeyId>,
   pub issued_at: i64,
   pub signer: KeyId,
+}
+
+impl Authority {
+  /// The key the entry's re-issues are attributed to.
+  pub fn attributor(&self) -> KeyId {
+    self.endorser.unwrap_or(self.signer)
+  }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,13 +205,16 @@ body!(Admission, Kind::Admission);
 body!(Revocation, Kind::Revocation);
 body!(Route, Kind::Route);
 body!(DeviceKey, Kind::Device);
+body!(ReissuedBatch, Kind::Batch);
 
-/// A statement as carried: its kind, the body's exact bytes, the signatures.
+/// A statement as carried: its kind, the body's exact bytes, the signatures
+/// (an authority entry's endorsement too).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signed {
   pub kind: Kind,
   pub body: Vec<u8>,
   pub sig: DualSignature,
+  pub endorsement: Option<DualSignature>,
 }
 
 /// The hash of a body of a kind.
@@ -201,7 +246,40 @@ impl Signed {
       kind: B::KIND,
       body: bytes,
       sig,
+      endorsement: None,
     }
+  }
+
+  /// An authority entry signed by `signer` and endorsed by `endorser` (its
+  /// `endorser` should be `endorser`'s key ID).
+  pub fn sign_endorsed(signer: &SecretBundle, endorser: &SecretBundle, body: &Authority) -> Signed {
+    let mut s = Signed::sign(signer, body);
+    s.endorsement = Some(endorser.sign(ENDORSEMENT, &s.body));
+    s
+  }
+
+  /// A re-issue batch, as carried: unsigned (its entry names its hash).
+  pub fn batch(batch: &ReissuedBatch) -> Signed {
+    Signed {
+      kind: Kind::Batch,
+      body: postcard::to_stdvec(batch).expect("a batch serializes"),
+      sig: DualSignature {
+        ed25519: vec![],
+        ml_dsa_65: vec![],
+      },
+      endorsement: None,
+    }
+  }
+
+  /// Its bytes counted against the limits.
+  pub fn size(&self) -> usize {
+    self.body.len()
+      + self.sig.ed25519.len()
+      + self.sig.ml_dsa_65.len()
+      + self
+        .endorsement
+        .as_ref()
+        .map_or(0, |e| e.ed25519.len() + e.ml_dsa_65.len())
   }
 
   pub fn hash(&self) -> Hash {
@@ -314,7 +392,8 @@ mod tests {
         bundle: seed.public().clone(),
       }],
       home: Some("r-home".into()),
-      reissued: vec![],
+      reissued: None,
+      endorser: None,
       issued_at: 0,
       signer: seed.key_id(),
     };

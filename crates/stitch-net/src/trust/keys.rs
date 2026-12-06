@@ -181,7 +181,7 @@ impl fmt::Debug for KeyBundle {
 }
 
 /// The two signatures of one statement.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DualSignature {
   /// 64 bytes.
   pub ed25519: Vec<u8>,

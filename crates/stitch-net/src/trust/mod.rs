@@ -5,10 +5,11 @@
 //!
 //! - `keys`: the stable node ID and the Ed25519 + ML-DSA-65 bundle (both
 //!   signatures required).
-//! - `statement`: authority entries (the ordered admin set, re-issues
-//!   inside), admissions, revocations, routes, device keys; the fleet pin.
+//! - `statement`: authority entries (the ordered admin set; endorsed when
+//!   an admin rotates or removes itself) and the re-issue batches they
+//!   name, admissions, revocations, routes, device keys; the fleet pin.
 //! - `evaluate`: the roster, as a pure function of the pin and the set of
-//!   statements.
+//!   statements, within bounds (`Limits`), refusing whole what exceeds them.
 
 mod evaluate;
 mod keys;
@@ -16,12 +17,12 @@ mod statement;
 #[cfg(test)]
 mod tests;
 
-pub use evaluate::{Cache, Member, Roster, RouteHint, evaluate, evaluate_with};
+pub use evaluate::{Cache, Limits, Member, Overflow, Roster, RouteHint, evaluate, evaluate_with};
 pub use keys::{
   DualSignature, FleetId, Hash, KeyBundle, KeyId, ML_DSA_65_PUBLIC, ML_DSA_65_SIGNATURE, NodeId,
   SUITE_1, SecretBundle,
 };
 pub use statement::{
-  Admin, Admission, Authority, Body, DeviceKey, FleetPin, Kind, MAX_STATEMENT, Reason, Reissue,
-  Revocation, Route, Signed, VERSION, hash_of,
+  Admin, Admission, Authority, Body, DeviceKey, ENDORSEMENT, FleetPin, Kind, MAX_STATEMENT, Reason,
+  Reissue, ReissuedBatch, Revocation, Route, Signed, Source, VERSION, hash_of,
 };
