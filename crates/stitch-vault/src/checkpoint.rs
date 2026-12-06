@@ -31,7 +31,7 @@ pub struct Checkpoint {
 impl Checkpoint {
   pub fn signing_bytes(&self) -> Result<Vec<u8>> {
     if self.version != VERSION
-      || !is_hex(&self.vault, 16)
+      || !is_hex(&self.vault, 32)
       || !is_hex(&self.manifest, 32)
       || self.manifest_epoch == 0
       || !is_hex(&self.signer, 32)
@@ -43,7 +43,7 @@ impl Checkpoint {
       return Err(Error::Invalid("checkpoint"));
     }
     let mut text = format!(
-      "stitch vault checkpoint v3\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+      "stitch vault checkpoint v4\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
       self.vault,
       self.cursor,
       self.manifest,
@@ -66,30 +66,22 @@ impl Checkpoint {
     }
     Ok(text.into_bytes())
   }
-  pub fn verify(&self, vault: &str) -> Result<()> {
-    if self.vault != vault {
+  /// The signature by `public` (the signer's dual key, from the membership log),
+  /// which must be the key `signer` names.
+  pub fn verify(&self, vault: &str, public: &[u8]) -> Result<()> {
+    if self.vault != vault || key_id(public) != self.signer {
       return Err(Error::Invalid("checkpoint context"));
     }
-    verify_ed25519(&self.signer, &self.signature, &self.signing_bytes()?)
+    verify_dual(public, &self.signing_bytes()?, &self.signature)
   }
 }
 /// Most packs one checkpoint may protect (a 100 GB vault needs ~6,000).
 pub const MAX_CHECKPOINT_PACKS: usize = 100_000;
 
-pub(crate) fn verify_ed25519(public: &str, signature: &str, text: &[u8]) -> Result<()> {
-  if !is_hex(public, 32) || !is_hex(signature, 64) {
-    return Err(Error::Invalid("signature"));
-  }
-  let public = hex::decode(public).map_err(|_| Error::Crypto)?;
-  let sig = hex::decode(signature).map_err(|_| Error::Crypto)?;
-  signature::UnparsedPublicKey::new(&signature::ED25519, public)
-    .verify(text, &sig)
-    .map_err(|_| Error::Crypto)
-}
 impl Device {
   pub fn sign_checkpoint(&self, c: &mut Checkpoint) -> Result<()> {
-    c.signer = self.public();
-    c.signature = hex::encode(self.sign(&c.signing_bytes()?).as_ref());
+    c.signer = self.id();
+    c.signature = self.sign(&c.signing_bytes()?)?;
     Ok(())
   }
 }
@@ -124,6 +116,18 @@ impl Client {
     let scan = self
       .scan(credential, &RecoverOptions::default(), &mut budget)
       .await?;
+    // The pre-seal check: nothing is sealed (the manifest, repacked chunks) while a
+    // rotation is due, or under a root that is not the current epoch's.
+    if scan.rotation_due {
+      return Err(Error::RotationDue);
+    }
+    let held = scan.keys.current()?.epoch();
+    if held != scan.epoch {
+      return Err(Error::StaleEpoch {
+        held,
+        current: scan.epoch,
+      });
+    }
     // A checkpoint of an incomplete state would let GC drop what recovery could not
     // see (e.g. history only a revoked signer's checkpoint held): refuse instead.
     if !scan.report.complete() {
@@ -295,10 +299,12 @@ impl Client {
     let (state, _) = Membership::verify(vault, &log);
     Ok((state.pending, state.deleted, state.retention_days))
   }
-  /// Revoke a device and rotate. A writer or reader is revoked at once. An admin is
-  /// frozen at once (no access, no signing, left out of the rotation), and its
-  /// revocation proper is scheduled for after the delay, unless the vault requires two
-  /// admins and `cosigner` signs too.
+  /// Revoke a device, rotating in the same transition. A writer or reader is revoked
+  /// at once with the next epoch's root in the same statement. An admin is first frozen
+  /// with a rotation (no access, no signing, out of the new epoch), and its revocation
+  /// proper is scheduled for after the delay, unless the vault requires two admins and
+  /// `cosigner` signs too. A rotation still due afterwards (an earlier emergency freeze)
+  /// is made at once.
   pub async fn revoke(
     &self,
     admin: &Signer<'_>,
@@ -307,24 +313,41 @@ impl Client {
     device: &str,
     through: u64,
   ) -> Result<()> {
-    let log = self.statements().await?;
-    let (state, _) = Membership::verify(vault, &log);
-    let is_admin = state.devices.get(device).is_some_and(|m| m.role == "admin");
-    if is_admin {
-      self
-        .propose(vault, |m| m.freeze(admin, device, through))
-        .await?;
-    }
-    self
-      .propose(vault, |m| m.revoke(admin, cosigner, device, through))
-      .await?;
     let credential = match admin {
       Signer::Kit(kit) => Credential::Kit(kit),
       Signer::Device(d) => Credential::Device { device: d, vault },
     };
-    let (mut ring, _, _) = self.keyring(&credential).await?;
-    self.propose(vault, |m| m.rotate(admin, &mut ring)).await?;
+    let (mut ring, state, _) = self.keyring(&credential).await?;
+    let current = state.devices.get(device).is_some_and(|m| m.current());
+    if !state.revokes_at_once(device, cosigner.is_some()) && current {
+      self
+        .propose(vault, |m| {
+          m.freeze_rotating(admin, &mut ring, device, through)
+        })
+        .await?;
+      ring = self.keyring(&credential).await?.0;
+    }
+    self
+      .propose(vault, |m| {
+        m.revoke(admin, cosigner, &mut ring, device, through)
+      })
+      .await?;
+    self.rotate_if_due(admin, vault).await?;
     Ok(())
+  }
+  /// What an admin client does as soon as it sees `rotation_due`: rotate. Returns
+  /// whether it did.
+  pub async fn rotate_if_due(&self, admin: &Signer<'_>, vault: &str) -> Result<bool> {
+    let credential = match admin {
+      Signer::Kit(kit) => Credential::Kit(kit),
+      Signer::Device(d) => Credential::Device { device: d, vault },
+    };
+    let (mut ring, state, _) = self.keyring(&credential).await?;
+    if !state.rotation_due {
+      return Ok(false);
+    }
+    self.propose(vault, |m| m.rotate(admin, &mut ring)).await?;
+    Ok(true)
   }
   /// Post vault settings (retention days, two-admin approval). Shortening retention is
   /// delayed unless two admins approve.

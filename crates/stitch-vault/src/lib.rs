@@ -1,16 +1,26 @@
-//! Experimental vault v3. Recovery is inert bytes, never an executable node store.
+//! Experimental vault, protocol v4 (post-quantum: X-Wing envelopes, dual Ed25519 +
+//! ML-DSA-65 signatures). Recovery is inert bytes, never an executable node store.
 //! See docs/vault-protocol.md. Not a production backup/security promise.
 mod checkpoint;
 mod client;
+mod keys;
 mod members;
+#[cfg(test)]
+mod vectors;
 
 pub mod local;
 pub mod node;
 mod pack;
 pub use checkpoint::*;
 pub use client::{
-  Change, Client, Issue, Limits, RecoverOptions, Recovered, Report, RequestSigner, Staged,
+  Change, Client, Issue, Limits, MAX_LOG, MAX_LOG_BYTES, Prepared, RecoverOptions, Recovered,
+  Report, RequestSigner, Staged, WriteView,
 };
+pub use keys::{
+  ENVELOPE, LINK, SEAL_PUBLIC, SIGN_PUBLIC, SIGNATURE, b64, b64_len, check_seal_public, key_id,
+  unb64, vault_id, verify_dual, verify_dual_text,
+};
+pub(crate) use keys::{Identity, SealKey, SignKeys};
 pub use members::*;
 pub use pack::*;
 
@@ -22,16 +32,16 @@ use ring::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-/// Largest signed commit JSON (up to `MAX_PACKS` pack lines).
-pub const MAX_COMMIT: usize = 256 * 1024;
+/// Largest signed commit JSON (1024 pack lines and 1024 `uses` lines fit, ~296 KiB).
+pub const MAX_COMMIT: usize = 512 * 1024;
+/// Largest membership statement JSON (a rotation to 256 devices and both kits, ~431 KB).
+pub const MAX_STATEMENT: usize = 512 * 1024;
 /// Packs a single commit may introduce.
 pub const MAX_PACKS: usize = 1024;
 pub const MAX_MEMBERS: usize = 256;
 pub const MAX_NAME: usize = 1024;
 /// Wire format version of commits, membership statements and manifests.
-pub const VERSION: u32 = 3;
-/// The only key epoch this slice accepts: rotation is designed, not implemented.
-pub const EPOCH: u32 = 1;
+pub const VERSION: u32 = 4;
 /// `previous` of the first commit of a device and of the first membership statement.
 pub const ZERO: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -45,6 +55,13 @@ pub enum Error {
   Status(u16),
   #[error("vault recovery limit: {0}")]
   Limit(&'static str),
+  /// The verified membership has `rotation_due` set: nothing may be sealed or written
+  /// until an admin (or the kit) rotates.
+  #[error("vault rotation due: no writes until an admin rotates the epoch")]
+  RotationDue,
+  /// The key at hand is not the verified current epoch's (re-seal under the newest).
+  #[error("vault epoch {held} is stale (current {current})")]
+  StaleEpoch { held: u32, current: u32 },
   #[error("vault recovery staging: {0}")]
   Io(#[from] std::io::Error),
   #[error(transparent)]
@@ -61,6 +78,11 @@ impl Error {
       Error::Crypto => Error::Crypto,
       Error::Status(c) => Error::Status(*c),
       Error::Limit(s) => Error::Limit(s),
+      Error::RotationDue => Error::RotationDue,
+      Error::StaleEpoch { held, current } => Error::StaleEpoch {
+        held: *held,
+        current: *current,
+      },
       _ => Error::Invalid("chunk unavailable"),
     }
   }
@@ -103,7 +125,7 @@ impl VaultKey {
   }
   #[cfg(test)]
   pub(crate) fn generate() -> Result<Self> {
-    Ok(Self::new(&hex::encode(random::<16>()?), 1, random()?))
+    Ok(Self::new(&hex::encode(random::<32>()?), 1, random()?))
   }
   pub fn vault(&self) -> &str {
     &self.vault
@@ -157,14 +179,11 @@ impl Role {
   }
 }
 
-/// A device signing key and the head of its commit chain. Commits must be published
-/// in the order they are made: a made commit is retried until accepted.
+/// A device's keys (one seed: dual signing, X-Wing sealing) and the head of its commit
+/// chain. Commits must be published in the order they are made: a made commit is
+/// retried, with its originally signed bytes, until accepted.
 pub struct Device {
-  key: signature::Ed25519KeyPair,
-  /// The key's PKCS#8 document, to make request signers.
-  pkcs8: Zeroizing<Vec<u8>>,
-  /// X25519 secret that opens the envelopes sealed to this device.
-  seal: x25519_dalek::StaticSecret,
+  keys: Identity,
   sequence: u64,
   previous: String,
   /// A signed commit whose publication failed with an error that may hide its
@@ -172,6 +191,7 @@ pub struct Device {
   /// the same sequence, which would fork the chain).
   unpublished: Option<Commit>,
 }
+const DEVICE_SALT: &[u8] = b"stitch vault device v4";
 impl Device {
   /// The commit waiting to be published again, for the caller's durable state.
   pub fn unpublished(&self) -> Option<&Commit> {
@@ -181,55 +201,62 @@ impl Device {
   pub fn set_unpublished(&mut self, commit: Option<Commit>) {
     self.unpublished = commit;
   }
-  pub fn generate() -> Result<Self> {
-    let pkcs8 =
-      signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| Error::Crypto)?;
+  fn from_seed(seed: [u8; 32]) -> Result<Self> {
     Ok(Self {
-      key: signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| Error::Crypto)?,
-      pkcs8: Zeroizing::new(pkcs8.as_ref().to_vec()),
-      seal: Device::new_seal()?,
+      keys: Identity::derive(DEVICE_SALT, seed)?,
       sequence: 0,
       previous: ZERO.into(),
       unpublished: None,
     })
   }
-  pub fn public(&self) -> String {
-    hex::encode(self.key.public_key().as_ref())
+  pub fn generate() -> Result<Self> {
+    Self::from_seed(random()?)
   }
-  /// The device's secrets as one line (`sd3:{pkcs8}:{x25519}`, hex) for an owner-only
+  /// The key ID: what statements, commits and requests name this device by.
+  pub fn id(&self) -> String {
+    self.keys.sign.id()
+  }
+  /// The dual signing public key (Ed25519 ‖ ML-DSA-65), base64url: what an admin
+  /// passes to admit the device.
+  pub fn public(&self) -> String {
+    b64(&self.keys.sign.public())
+  }
+  /// The X-Wing sealing public key, base64url.
+  pub fn seal_public(&self) -> String {
+    b64(&self.keys.seal.public())
+  }
+  pub(crate) fn sign_keys(&self) -> &SignKeys {
+    &self.keys.sign
+  }
+  /// Its signing keys again (for a request signer that outlives a borrow).
+  pub(crate) fn sign_keys_copy(&self) -> Result<SignKeys> {
+    Ok(Identity::derive(DEVICE_SALT, *self.keys.seed())?.sign)
+  }
+  pub(crate) fn seal_key(&self) -> &SealKey {
+    &self.keys.seal
+  }
+  /// The device's secret as one line (`sd4:{seed}:{checksum}`, hex) for an owner-only
   /// key file. The chain head is not in it: callers keep it with their durable state.
   pub fn secret_text(&self) -> Zeroizing<String> {
-    Zeroizing::new(format!(
-      "sd3:{}:{}",
-      hex::encode(self.pkcs8.as_slice()),
-      hex::encode(self.seal.to_bytes())
-    ))
+    let body = Zeroizing::new(format!("sd4:{}", hex::encode(self.keys.seed())));
+    keys::checksummed(&body)
   }
   pub fn from_secret_text(text: &str) -> Result<Self> {
     let bad = || Error::Invalid("device key");
-    let mut parts = text.trim().split(':');
-    if parts.next() != Some("sd3") {
+    let body = keys::check_sum(text.trim()).map_err(|_| bad())?;
+    let seed = body.strip_prefix("sd4:").ok_or_else(bad)?;
+    if !is_hex(seed, 32) {
       return Err(bad());
     }
-    let pkcs8 = Zeroizing::new(hex::decode(parts.next().ok_or_else(bad)?).map_err(|_| bad())?);
-    let seal: [u8; 32] = hex::decode(parts.next().ok_or_else(bad)?)
-      .map_err(|_| bad())?
-      .try_into()
-      .map_err(|_| bad())?;
-    if parts.next().is_some() {
-      return Err(bad());
-    }
-    Ok(Self {
-      key: signature::Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| bad())?,
-      pkcs8,
-      seal: x25519_dalek::StaticSecret::from(seal),
-      sequence: 0,
-      previous: ZERO.into(),
-      unpublished: None,
-    })
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(seed, &mut bytes).map_err(|_| bad())?;
+    let device = Self::from_seed(bytes);
+    bytes.iter_mut().for_each(|b| *b = 0);
+    device
   }
-  pub(crate) fn sign(&self, text: &[u8]) -> signature::Signature {
-    self.key.sign(text)
+  /// A dual signature (hedged ML-DSA) over a v4 signing text.
+  pub(crate) fn sign(&self, text: &[u8]) -> Result<String> {
+    self.keys.sign.sign(text)
   }
   /// Sequence and hash of the last commit made (0 and `ZERO` before the first).
   pub fn head(&self) -> (u64, &str) {
@@ -244,32 +271,38 @@ impl Device {
     self.previous = previous.into();
     Ok(())
   }
-  /// Sign the next commit: the manifest chunk and the packs this batch introduced.
+  /// Sign the next commit: the manifest chunk and the packs this batch introduced,
+  /// against the verified membership head (`members`, `members_head`) whose epoch the
+  /// packs are sealed under.
   pub fn commit(
     &mut self,
     vault: &str,
     manifest: &str,
     mut packs: Vec<PackRef>,
     mut uses: Vec<String>,
+    members: u64,
+    members_head: &str,
   ) -> Result<Commit> {
     uses.sort();
     uses.dedup();
     packs.sort_by(|a, b| a.id.cmp(&b.id));
-    let epoch = packs.first().map_or(EPOCH, |p| p.epoch);
+    let epoch = packs.first().map_or(0, |p| p.epoch);
     let mut commit = Commit {
       version: VERSION,
       vault: vault.into(),
       epoch,
-      device: self.public(),
+      device: self.id(),
       sequence: self.sequence + 1,
       previous: self.previous.clone(),
       manifest: manifest.into(),
+      members,
+      members_head: members_head.into(),
       packs,
       uses,
       signature: String::new(),
     };
     let text = commit.signing_bytes()?;
-    commit.signature = hex::encode(self.key.sign(&text).as_ref());
+    commit.signature = self.sign(&text)?;
     self.sequence = commit.sequence;
     self.previous = sha256(&text);
     Ok(commit)
@@ -286,6 +319,10 @@ pub struct Commit {
   pub previous: String,
   /// Chunk ID of the encrypted manifest, stored in one of `packs`.
   pub manifest: String,
+  /// The verified membership head the commit was made against: its length and the
+  /// hash of its last statement. The commit's epoch must be that state's.
+  pub members: u64,
+  pub members_head: String,
   pub packs: Vec<PackRef>,
   /// Existing packs this commit's items reuse chunks from: the service keeps them
   /// alive (GC) and refuses the commit if one is gone.
@@ -297,8 +334,10 @@ impl Commit {
     if self.version != VERSION
       || self.epoch == 0
       || self.packs.iter().any(|p| p.epoch != self.epoch)
-      || !is_hex(&self.vault, 16)
+      || !is_hex(&self.vault, 32)
       || !is_hex(&self.device, 32)
+      || self.members == 0
+      || !is_hex(&self.members_head, 32)
       || self.sequence == 0
       || !is_hex(&self.previous, 32)
       || (self.sequence == 1) != (self.previous == ZERO)
@@ -310,8 +349,15 @@ impl Commit {
       return Err(Error::Invalid("commit header"));
     }
     let mut text = format!(
-      "stitch vault commit v3\n{}\n{}\n{}\n{}\n{}\n{}\n",
-      self.vault, self.epoch, self.device, self.sequence, self.previous, self.manifest
+      "stitch vault commit v4\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+      self.vault,
+      self.epoch,
+      self.device,
+      self.sequence,
+      self.previous,
+      self.manifest,
+      self.members,
+      self.members_head
     );
     let mut previous = "";
     for p in &self.packs {
@@ -339,16 +385,14 @@ impl Commit {
   pub fn hash(&self) -> Result<String> {
     Ok(sha256(&self.signing_bytes()?))
   }
-  /// Self-consistency only: whether the signer was a member is the membership log's job.
-  pub fn verify(&self, vault: &str) -> Result<()> {
-    if self.vault != vault || !is_hex(&self.signature, 64) {
+  /// The signature, by `public` (the device's dual signing key, from the membership
+  /// log), which must be the key `device` names. Whether the signer was a member is
+  /// the membership log's job.
+  pub fn verify(&self, vault: &str, public: &[u8]) -> Result<()> {
+    if self.vault != vault || key_id(public) != self.device {
       return Err(Error::Invalid("commit context"));
     }
-    let public = hex::decode(&self.device).map_err(|_| Error::Crypto)?;
-    let sig = hex::decode(&self.signature).map_err(|_| Error::Crypto)?;
-    signature::UnparsedPublicKey::new(&signature::ED25519, public)
-      .verify(&self.signing_bytes()?, &sig)
-      .map_err(|_| Error::Crypto)
+    verify_dual(public, &self.signing_bytes()?, &self.signature)
   }
 }
 
@@ -357,7 +401,7 @@ mod tests {
   use super::*;
   #[test]
   fn transport_rejects_credential_leaks_and_insecure_endpoints() {
-    let vault = "11".repeat(16);
+    let vault = "11".repeat(32);
     for endpoint in [
       "http://example.com",
       "https://user:password@example.com",
@@ -369,34 +413,10 @@ mod tests {
     }
     assert!(Client::new("https://example.invalid", &vault, "token".into()).is_ok());
     assert!(Client::new("http://127.0.0.1:12345", &vault, "token".into()).is_ok());
-  }
-  #[test]
-  fn independent_known_answer() -> Result<()> {
-    #[derive(Deserialize)]
-    struct Vector {
-      kit: String,
-      vault: String,
-      anchor: String,
-      kit_seal: String,
-      root: String,
-      plaintext: String,
-      chunk: String,
-      sealed: String,
-    }
-    let v: Vector = serde_json::from_str(include_str!("../fixtures/crypto-v3.json"))?;
-    let kit = Kit::parse(&v.kit)?;
-    assert_eq!(kit.anchor_public()?, v.anchor);
-    assert_eq!(vault_of(&v.anchor)?, v.vault);
-    assert_eq!(kit.vault(), v.vault);
-    assert_eq!(kit.seal_public()?, v.kit_seal);
-    let mut root = [0u8; 32];
-    hex::decode_to_slice(&v.root, &mut root).unwrap();
-    let key = VaultKey::new(&v.vault, 1, root);
-    let plain = hex::decode(v.plaintext).unwrap();
-    assert_eq!(key.chunk_id(&plain)?, v.chunk);
-    let sealed = hex::decode(v.sealed).unwrap();
-    assert_eq!(key.open_chunk(1, &v.chunk, &sealed)?, plain);
-    Ok(())
+    assert!(
+      Client::new("https://example.invalid", &"11".repeat(16), "token".into()).is_err(),
+      "a v3 (16-byte) vault ID"
+    );
   }
   #[test]
   fn chunks_are_vault_keyed_and_bound() -> Result<()> {
@@ -416,7 +436,7 @@ mod tests {
     Ok(())
   }
   #[test]
-  fn commits_chain_and_bind_their_packs() -> Result<()> {
+  fn commits_chain_bind_their_packs_and_membership() -> Result<()> {
     let key = VaultKey::generate()?;
     let mut known = Known::new();
     let packer = Packer::new(&key, &mut known);
@@ -426,26 +446,53 @@ mod tests {
     })?;
     let refs: Vec<_> = packs.into_iter().map(|p| p.reference).collect();
     let mut device = Device::generate()?;
-    let first = device.commit(key.vault(), &manifest, refs.clone(), vec![])?;
+    let public = unb64(&device.public(), SIGN_PUBLIC)?;
+    let head = "cd".repeat(32);
+    let first = device.commit(key.vault(), &manifest, refs.clone(), vec![], 2, &head)?;
     assert_eq!((first.sequence, first.previous.as_str()), (1, ZERO));
-    let second = device.commit(key.vault(), &manifest, refs, vec!["ab".repeat(32)])?;
+    let second = device.commit(
+      key.vault(),
+      &manifest,
+      refs,
+      vec!["ab".repeat(32)],
+      3,
+      &head,
+    )?;
     assert_eq!(second.previous, first.hash()?);
     assert_eq!(device.head(), (2, second.hash()?.as_str()));
-    second.verify(key.vault())?;
+    second.verify(key.vault(), &public)?;
+    assert!(
+      second
+        .verify(
+          key.vault(),
+          &unb64(&Device::generate()?.public(), SIGN_PUBLIC)?
+        )
+        .is_err(),
+      "another device's key"
+    );
     let mut c = second.clone();
     c.packs[0].index_offset -= 1;
     c.packs[0].index_length += 1;
-    assert!(c.verify(key.vault()).is_err(), "pack layout is signed");
+    assert!(
+      c.verify(key.vault(), &public).is_err(),
+      "pack layout is signed"
+    );
     c = second.clone();
     c.uses.clear();
-    assert!(c.verify(key.vault()).is_err(), "uses are signed");
+    assert!(c.verify(key.vault(), &public).is_err(), "uses are signed");
+    c = second.clone();
+    c.members = 2;
+    assert!(
+      c.verify(key.vault(), &public).is_err(),
+      "membership is signed"
+    );
     c = second.clone();
     c.manifest = "ff".repeat(32);
-    assert!(c.verify(key.vault()).is_err());
+    assert!(c.verify(key.vault(), &public).is_err());
     c = second;
     c.previous = ZERO.into();
     assert!(
-      c.verify(key.vault()).is_err(),
+      c.verify(key.vault(), &public).is_err(),
       "a later commit cannot claim to be first"
     );
     Ok(())

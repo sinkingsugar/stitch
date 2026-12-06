@@ -30,9 +30,11 @@ pub struct LocalConfig {
   pub version: u32,
   pub endpoint: String,
   pub vault: String,
-  /// This device's signing key (public).
+  /// This device's key ID.
   pub device: String,
-  /// This device's sealing key (public): what an admin needs to admit it.
+  /// This device's dual signing key and sealing key (public, base64url): what an admin
+  /// needs to admit it.
+  pub public: String,
   pub seal: String,
   pub node: String,
 }
@@ -93,9 +95,11 @@ pub struct Status {
   pub pending: Vec<Pending>,
   /// A membership statement refused while verifying (the log is suspect).
   pub refused: Option<String>,
-  /// Statements whose kit envelope does not check out (the kit could not recover
-  /// those epochs).
-  pub kit_envelope_problems: Vec<u64>,
+  /// Statements whose kit envelope or history link does not check out (the kit, or
+  /// new devices, could not recover those epochs).
+  pub key_problems: Vec<u64>,
+  /// Writes are blocked until an admin (or the kit) rotates the epoch.
+  pub rotation_due: bool,
   pub last_backup: Option<Summary>,
   pub repos: usize,
   pub files: usize,
@@ -158,9 +162,15 @@ impl Local {
     if !dir.join("config.json").exists() {
       return Ok(None);
     }
-    let config: LocalConfig = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+    if raw["version"] != VERSION {
+      return Err(Error::Invalid(
+        "this node's vault uses an older protocol: disable it and set up a new vault",
+      ));
+    }
+    let config: LocalConfig = serde_json::from_value(raw)?;
     let mut device = Device::from_secret_text(&fs::read_to_string(dir.join("device.key"))?)?;
-    if device.public() != config.device {
+    if device.id() != config.device {
       return Err(Error::Invalid("device.key does not match config.json"));
     }
     let state: LocalState = match fs::read(dir.join("state.json")) {
@@ -208,7 +218,8 @@ impl Local {
       version: VERSION,
       endpoint: endpoint.trim_end_matches('/').into(),
       vault: vault.into(),
-      device: device.public(),
+      device: device.id(),
+      public: device.public(),
       seal: device.seal_public(),
       node: node.into(),
     }
@@ -269,16 +280,17 @@ impl Local {
     Self::save_new(data, &config, &device)?;
     Self::open(data)?.ok_or(Error::Invalid("vault setup"))
   }
-  /// This (admin) device admits another device by its public keys. An admin admitted
-  /// this way is a writer for 7 days first (the delayed-admin rule).
-  pub async fn admit(&self, device: &str, seal: &str, role: Role) -> Result<Statement> {
+  /// This (admin) device admits another device by its public keys (dual signing key and
+  /// sealing key, base64url). An admin admitted this way is a writer for 7 days first
+  /// (the delayed-admin rule).
+  pub async fn admit(&self, public: &str, seal: &str, role: Role) -> Result<Statement> {
     let credential = self.credential();
     let (ring, _, _) = self.client.keyring(&credential).await?;
     let signer = Signer::Device(&self.device);
     self
       .client
       .propose(&self.config.vault, |m| {
-        m.add(&signer, &ring, device, seal, role)
+        m.add(&signer, &ring, public, seal, role)
       })
       .await
   }
@@ -321,7 +333,7 @@ impl Local {
     let (m, refused) = Membership::verify(&self.config.vault, &log);
     let me = m.devices.get(&self.config.device);
     let problems = match keyring(&log, &self.credential()) {
-      Ok((ring, _, _)) => kit_envelope_problems(&log, &ring),
+      Ok((ring, _, _)) => key_problems(&log, &ring),
       Err(_) => vec![],
     };
     Ok(Status {
@@ -335,7 +347,8 @@ impl Local {
       deleted: m.deleted,
       pending: m.pending.clone(),
       refused,
-      kit_envelope_problems: problems,
+      key_problems: problems,
+      rotation_due: m.rotation_due,
       last_backup: self.state.last.clone(),
       repos: self.state.repos.len(),
       files: self.state.repos.values().map(|r| r.files.len()).sum(),
@@ -350,8 +363,6 @@ impl Local {
     roots: &[RecordRoot],
     blobs: &BlobStore,
   ) -> Result<Summary> {
-    let (ring, _, _) = self.client.keyring(&self.credential()).await?;
-    let key = ring.current()?;
     let mut summary = Summary {
       repos: roots.len(),
       ..Summary::default()
@@ -444,13 +455,7 @@ impl Local {
           };
           let result = self
             .client
-            .commit_journaled(
-              key,
-              &mut self.device,
-              &mut self.state.known,
-              &list,
-              &mut journal,
-            )
+            .commit_journaled(&mut self.device, &mut self.state.known, &list, &mut journal)
             .await;
           if let Err(e) = result {
             self.state.repos.insert(repo.clone(), state);

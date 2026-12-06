@@ -83,7 +83,6 @@ impl BackupReport {
 #[allow(clippy::too_many_arguments)]
 pub async fn backup(
   client: &Client,
-  key: &VaultKey,
   device: &mut Device,
   known: &mut Known,
   root: &RecordRoot,
@@ -152,7 +151,7 @@ pub async fn backup(
   }
   for batch in changes.chunks(BACKUP_BATCH) {
     let list: Vec<Change> = batch.iter().map(|(c, _)| c.clone()).collect();
-    client.commit(key, device, known, &list).await?;
+    client.commit(device, known, &list).await?;
     report.commits += 1;
     for ((name, _), digest) in batch {
       match digest {

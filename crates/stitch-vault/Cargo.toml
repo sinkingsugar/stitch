@@ -22,10 +22,15 @@ futures-util = "0.3.34"
 tokio = { version = "1.53.2", features = ["time"] }
 fastcdc = "5"
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
+# Post-quantum (protocol v4): pure Rust, no C, so the Apple targets build as before.
+x-wing = { version = "0.1.1", features = ["zeroize", "hazmat"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize", "rand_core"] }
+rand_core = "0.10.1"
+base64 = "0.23.1"
 
 stitch-records = { version = "0.1.0", path = "../stitch-records" }
 stitch-store = { version = "0.1.0", path = "../stitch-store" }
 
 [dev-dependencies]
 jiff = "0.2.38"
-tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }

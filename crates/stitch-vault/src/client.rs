@@ -22,11 +22,13 @@ pub struct Client {
   pack_target: usize,
   repack_limit: u64,
 }
-/// The membership log's bounds, matching the service's budget (index.js: 6 MiB of
-/// ordinary statements, 6 MiB signed by the kit, small cancel/freeze statements, at
-/// most 3072 in all), so a stolen admin cannot grow the log past what clients read.
+/// The membership log's bounds, matching the service's budget (32 MiB of ordinary
+/// statements, 32 MiB signed by the kit or clearing `rotation_due`, small cancel and
+/// freeze statements, at most 3072 in all), so a stolen admin cannot grow the log past
+/// what clients read. Read in pages of at most `MEMBERS_PAGE` bytes.
 pub const MAX_LOG: usize = 3072;
-pub const MAX_LOG_BYTES: usize = 24 << 20;
+pub const MAX_LOG_BYTES: usize = 80 << 20;
+const MEMBERS_PAGE: usize = 8 << 20;
 /// Live bytes one checkpoint copies out of sparse packs at most (the rest waits for the
 /// next checkpoint): well inside the service's repack room (2% of a 100 GB quota).
 pub const REPACK_LIMIT: u64 = 1 << 30;
@@ -37,43 +39,47 @@ enum Auth {
   /// Every request signed by a device key or the kit's anchor (production).
   Signed(RequestSigner),
 }
-/// Signs requests: `x-vault-auth: {public}:{unix ms}:{signature}` over
-/// `stitch vault request v3\n{vault}\n{METHOD}\n{path?query}\n{unix ms}\n{body sha256 or empty}\n`.
+/// Signs requests with both algorithms: `x-vault-auth: {key ID}:{unix ms}:{dual
+/// signature}` over `stitch vault request v4\n{vault}\n{METHOD}\n{path?query}\n{unix
+/// ms}\n{body sha256 or empty}\n`.
 pub struct RequestSigner {
-  key: signature::Ed25519KeyPair,
+  keys: SignKeys,
 }
 impl RequestSigner {
-  pub fn public(&self) -> String {
-    hex::encode(self.key.public_key().as_ref())
+  /// The signer's key ID.
+  pub fn id(&self) -> String {
+    self.keys.id()
   }
   /// The `x-vault-auth` value for one request (`path` below `/v1/vaults/{vault}`, with
   /// its query; `digest`: the body's SHA256 or empty). Times strictly increase in this
-  /// process: the service spends each signed request once (replay protection), and
-  /// Ed25519 signs the same text identically, so two identical requests in one
-  /// millisecond must not share a time.
-  pub fn header(&self, vault: &str, method: &str, path: &str, digest: &str) -> String {
+  /// process: the service spends each `{key ID}:{unix ms}:{SHA256 of the text}` once
+  /// (replay protection), so two identical requests in one millisecond must not share
+  /// a time.
+  pub fn header(&self, vault: &str, method: &str, path: &str, digest: &str) -> Result<String> {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map_or(0, |d| d.as_millis() as u64);
+    let now = now_ms();
     let next = |last: u64| now.max(last.saturating_add(1));
     let at = next(
       LAST
         .fetch_update(SeqCst, SeqCst, |last| Some(next(last)))
         .unwrap_or_default(),
     );
-    let text = format!(
-      "stitch vault request v3\n{vault}\n{method}\n/v1/vaults/{vault}{path}\n{at}\n{digest}\n"
-    );
-    let signature = hex::encode(self.key.sign(text.as_bytes()).as_ref());
-    format!("{}:{at}:{signature}", self.public())
+    let text = Self::text(vault, method, path, at, digest);
+    let signature = self.keys.sign(text.as_bytes())?;
+    Ok(format!("{}:{at}:{signature}", self.id()))
+  }
+  /// The signed text of a request.
+  pub fn text(vault: &str, method: &str, path: &str, at: u64, digest: &str) -> String {
+    format!(
+      "stitch vault request v4\n{vault}\n{method}\n/v1/vaults/{vault}{path}\n{at}\n{digest}\n"
+    )
   }
 }
 impl Device {
   pub fn request_signer(&self) -> Result<RequestSigner> {
     Ok(RequestSigner {
-      key: signature::Ed25519KeyPair::from_pkcs8(self.pkcs8.as_ref()).map_err(|_| Error::Crypto)?,
+      keys: self.sign_keys_copy()?,
     })
   }
 }
@@ -81,7 +87,7 @@ impl Kit {
   /// The anchor signs requests that post membership statements (genesis, first admin).
   pub fn request_signer(&self) -> Result<RequestSigner> {
     Ok(RequestSigner {
-      key: self.anchor()?,
+      keys: self.sign_keys_copy()?,
     })
   }
 }
@@ -98,9 +104,63 @@ struct Page {
   head: u64,
   entries: Vec<LogEntry>,
 }
+/// What a writer may seal under, from a membership log it verified itself.
+pub struct WriteView {
+  /// The verified log's length and head: what the commit names.
+  pub members: u64,
+  pub members_head: String,
+  /// The current epoch (the newest root held is this one).
+  pub epoch: u32,
+  keys: Keyring,
+}
+impl WriteView {
+  /// The pre-seal check on a verified state and this device's keyring.
+  pub fn check(keys: Keyring, m: &Membership, device: &str) -> Result<Self> {
+    if m.deleted {
+      return Err(Error::Invalid("vault deleted"));
+    }
+    if m.rotation_due {
+      return Err(Error::RotationDue);
+    }
+    if !m
+      .devices
+      .get(device)
+      .is_some_and(|d| d.writes() && d.current())
+    {
+      return Err(Error::Invalid("not a current writer"));
+    }
+    let held = keys.current()?.epoch();
+    if held != m.epoch {
+      return Err(Error::StaleEpoch {
+        held,
+        current: m.epoch,
+      });
+    }
+    Ok(Self {
+      members: m.seq,
+      members_head: m.head.clone(),
+      epoch: m.epoch,
+      keys,
+    })
+  }
+}
+/// A batch sealed and not yet uploaded or committed (see `Client::commit_journaled`;
+/// the steps are separate so tests can pause a writer between them).
+pub struct Prepared {
+  pub members: u64,
+  pub members_head: String,
+  pub epoch: u32,
+  pub manifest: String,
+  pub packs: Vec<Pack>,
+  pub uses: Vec<String>,
+  seen: Known,
+}
+/// One page of `GET /members?after=N&through=H`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Members {
+  /// The log's length (the first page pins it; later pages ask for that prefix).
+  head: u64,
   members: Vec<serde_json::Value>,
   // The service's view (clients recompute both from the verified log).
   #[serde(default)]
@@ -379,9 +439,12 @@ pub(crate) struct Scan {
   pub chunks: Chunks,
   /// Every pack the scanned commits introduced.
   pub refs: HashMap<String, PackRef>,
-  /// The verified membership log's length and head (what a new checkpoint names).
+  /// The verified membership log's length and head (what a new checkpoint names), its
+  /// current epoch and whether a rotation is due.
   pub members: u64,
   pub members_head: String,
+  pub epoch: u32,
+  pub rotation_due: bool,
 }
 /// Whether a checkpoint's signer was the anchor or a current admin at the membership
 /// position it names (within the verified prefix of `log`, of length `verified`).
@@ -417,7 +480,7 @@ fn issue(cursor: u64, device: &str, name: &str, reason: impl Into<String>) -> Is
 impl Client {
   pub fn new(endpoint: &str, vault: &str, token: String) -> Result<Self> {
     let url = reqwest::Url::parse(endpoint).map_err(|_| Error::Invalid("endpoint"))?;
-    if !is_hex(vault, 16)
+    if !is_hex(vault, 32)
       || !url.username().is_empty()
       || url.password().is_some()
       || url.query().is_some()
@@ -484,10 +547,11 @@ impl Client {
       .request(method.clone(), format!("{}{path}", self.base));
     builder = match &self.auth {
       Auth::Bearer(token) => builder.bearer_auth(token.as_str()),
-      Auth::Signed(signer) => builder.header(
-        "x-vault-auth",
-        signer.header(&self.vault, method.as_str(), path, &digest),
-      ),
+      Auth::Signed(signer) => match signer.header(&self.vault, method.as_str(), path, &digest) {
+        Ok(header) => builder.header("x-vault-auth", header),
+        // Unsigned: the service refuses it (401).
+        Err(_) => builder,
+      },
     };
     if let Some(body) = body {
       builder = builder.header("x-content-sha256", digest).body(body);
@@ -516,7 +580,12 @@ impl Client {
   /// Upload one pack; `repack`: an admin's checkpoint repacking, which may use the
   /// service's repack room above the quota.
   pub(crate) async fn put_pack_in(&self, pack: &Pack, repack: bool) -> Result<()> {
-    let room = if repack { "?room=repack" } else { "" };
+    // The pack's epoch is declared (and signed): the service refuses a stale one.
+    let room = format!(
+      "?epoch={}{}",
+      pack.reference.epoch,
+      if repack { "&room=repack" } else { "" }
+    );
     let mut attempt = 0;
     loop {
       let response = self
@@ -542,39 +611,86 @@ impl Client {
   /// were not stored.
   pub async fn commit(
     &self,
-    key: &VaultKey,
     device: &mut Device,
     known: &mut Known,
     changes: &[Change],
   ) -> Result<(u64, Commit)> {
     self
-      .commit_journaled(key, device, known, changes, &mut |_| Ok(()))
+      .commit_journaled(device, known, changes, &mut |_| Ok(()))
       .await
   }
   /// `commit`, with `journal` called with the signed commit before it is published, so
   /// a caller can make it durable: after a crash it publishes the same commit again
-  /// (idempotent) instead of signing a different one at the same sequence (a fork).
+  /// (its originally signed bytes; idempotent) instead of signing a different one at
+  /// the same sequence (a fork).
+  ///
+  /// Before sealing anything it verifies the membership log itself (`write_view`):
+  /// nothing is sealed while `rotation_due` is set, or under a root that is not the
+  /// current epoch's, whatever the service would accept. When the service refuses an
+  /// upload or the commit (409, 423), it verifies again: a newer epoch means the packs
+  /// are discarded and the plaintext sealed again under the new root (once);
+  /// `rotation_due` stops the batch (`Error::RotationDue`).
   pub async fn commit_journaled(
     &self,
-    key: &VaultKey,
     device: &mut Device,
     known: &mut Known,
     changes: &[Change],
     journal: &mut (dyn FnMut(&Commit) -> Result<()> + Send),
   ) -> Result<(u64, Commit)> {
-    if key.vault() != self.vault {
-      return Err(Error::Invalid("client/key vault mismatch"));
-    }
     // A commit whose publication failed before: the same commit again, first.
     if let Some(waiting) = device.unpublished.take() {
       match self.publish(&waiting).await {
         Ok(_) => {}
-        Err(Error::Status(409)) => device.resume(waiting.sequence - 1, &waiting.previous)?,
+        Err(Error::Status(409 | 423)) => device.resume(waiting.sequence - 1, &waiting.previous)?,
         Err(e) => {
           device.unpublished = Some(waiting);
           return Err(e);
         }
       }
+    }
+    let mut attempt = 0;
+    loop {
+      let view = self.write_view(device).await?;
+      let prepared = self.prepare(&view, known, changes)?;
+      let result = match self.upload(&prepared).await {
+        Ok(()) => self.finish(device, known, prepared, journal).await,
+        Err(e) => Err(e),
+      };
+      match result {
+        Err(Error::Status(409 | 423)) if attempt == 0 => {
+          // Refused: a newer epoch (seal again) or a rotation due (stop)?
+          let again = self.write_view(device).await?;
+          if again.epoch == view.epoch {
+            return result;
+          }
+          attempt += 1;
+        }
+        other => return other,
+      }
+    }
+  }
+  /// What a writer may seal under, from the membership log verified here and now (the
+  /// pre-seal check): refuses while `rotation_due` is set (`Error::RotationDue`), when
+  /// the newest root this device holds is not the current epoch's
+  /// (`Error::StaleEpoch`), or when the device is not a current writer.
+  pub async fn write_view(&self, device: &Device) -> Result<WriteView> {
+    let log = self.statements().await?;
+    let credential = Credential::Device {
+      device,
+      vault: &self.vault,
+    };
+    let (keys, m, refused) = members::keyring(&log, &credential)?;
+    if refused.is_some() {
+      return Err(Error::Invalid("membership log invalid"));
+    }
+    WriteView::check(keys, &m, &device.id())
+  }
+  /// Seal a batch under the view's epoch: the packs, the manifest's chunk ID and the
+  /// existing packs it reuses. Nothing leaves this process.
+  pub fn prepare(&self, view: &WriteView, known: &Known, changes: &[Change]) -> Result<Prepared> {
+    let key = view.keys.get(view.epoch)?;
+    if key.vault() != self.vault {
+      return Err(Error::Invalid("client/key vault mismatch"));
     }
     let mut seen = known.clone();
     let mut packer = Packer::with_target(key, &mut seen, self.pack_target);
@@ -593,15 +709,40 @@ impl Client {
       version: VERSION,
       entries,
     })?;
-    for pack in &packs {
+    Ok(Prepared {
+      members: view.members,
+      members_head: view.members_head.clone(),
+      epoch: view.epoch,
+      manifest,
+      packs,
+      uses,
+      seen,
+    })
+  }
+  /// Upload a prepared batch's packs (each declaring its epoch).
+  pub async fn upload(&self, prepared: &Prepared) -> Result<()> {
+    for pack in &prepared.packs {
       self.put_pack(pack).await?;
     }
+    Ok(())
+  }
+  /// Sign the prepared batch's commit against its membership view, journal it and
+  /// publish it; `known` takes its chunks once accepted.
+  pub async fn finish(
+    &self,
+    device: &mut Device,
+    known: &mut Known,
+    prepared: Prepared,
+    journal: &mut (dyn FnMut(&Commit) -> Result<()> + Send),
+  ) -> Result<(u64, Commit)> {
     let (sequence, previous) = (device.head().0, device.head().1.to_string());
     let commit = device.commit(
-      key.vault(),
-      &manifest,
-      packs.into_iter().map(|p| p.reference).collect(),
-      uses,
+      &self.vault,
+      &prepared.manifest,
+      prepared.packs.into_iter().map(|p| p.reference).collect(),
+      prepared.uses,
+      prepared.members,
+      &prepared.members_head,
     )?;
     if let Err(e) = journal(&commit) {
       device.resume(sequence, &previous)?;
@@ -610,10 +751,11 @@ impl Client {
     let cursor = match self.publish(&commit).await {
       Ok(cursor) => cursor,
       Err(e) => {
-        // 409 is a definitive refusal (e.g. a reused pack was collected): the commit
-        // was never accepted, so the chain continues from the previous head. Any other
-        // failure may hide an acceptance: keep the head and retry the same commit.
-        if matches!(e, Error::Status(409)) {
+        // 409 and 423 are definitive refusals (a stale epoch, a rotation due, a reused
+        // pack collected): the commit was never accepted, so the chain continues from
+        // the previous head. Any other failure may hide an acceptance: keep the head
+        // and retry the same commit.
+        if matches!(e, Error::Status(409 | 423)) {
           device.resume(sequence, &previous)?;
         } else {
           device.unpublished = Some(commit);
@@ -621,7 +763,7 @@ impl Client {
         return Err(e);
       }
     };
-    *known = seen;
+    *known = prepared.seen;
     Ok((cursor, commit))
   }
   /// One ranged read of exactly `length` bytes.
@@ -652,7 +794,10 @@ impl Client {
   }
   /// Publish a commit; retrying the same commit is idempotent (same cursor).
   pub async fn publish(&self, commit: &Commit) -> Result<u64> {
-    commit.verify(&self.vault)?;
+    if commit.vault != self.vault {
+      return Err(Error::Invalid("commit context"));
+    }
+    commit.signing_bytes()?;
     let bytes = serde_json::to_vec(commit)?;
     if bytes.len() > MAX_COMMIT {
       return Err(Error::Invalid("commit too large"));
@@ -672,34 +817,63 @@ impl Client {
     }
     Ok(cursor)
   }
-  /// The membership log as the service stores it (unverified).
+  /// The membership log as the service stores it (unverified), read in pages pinned to
+  /// the first page's head. A malformed or oversized statement ends the usable prefix,
+  /// like an invalid one.
   pub async fn statements(&self) -> Result<Vec<Statement>> {
-    let response = self
-      .request(reqwest::Method::GET, "/members")
-      .send()
-      .await?;
-    let log: Members = serde_json::from_slice(&Self::bounded(response, MAX_LOG_BYTES).await?)?;
-    if log.members.len() > MAX_LOG {
-      return Err(Error::Invalid("membership log too long"));
+    let mut out: Vec<Statement> = vec![];
+    let mut head: Option<u64> = None;
+    let mut bytes = 0usize;
+    loop {
+      let after = out.len() as u64;
+      let through = head.map(|h| format!("&through={h}")).unwrap_or_default();
+      let response = self
+        .request(
+          reqwest::Method::GET,
+          &format!("/members?after={after}{through}"),
+        )
+        .send()
+        .await?;
+      let page = Self::bounded(response, MEMBERS_PAGE).await?;
+      bytes += page.len();
+      if bytes > MAX_LOG_BYTES {
+        return Err(Error::Invalid("membership log too large"));
+      }
+      let page: Members = serde_json::from_slice(&page)?;
+      if head.is_some_and(|h| h != page.head)
+        || page.head > MAX_LOG as u64
+        || after + page.members.len() as u64 > page.head
+      {
+        return Err(Error::Invalid("membership page bounds/head"));
+      }
+      head = Some(page.head);
+      if page.members.is_empty() {
+        if after != page.head {
+          return Err(Error::Invalid("truncated membership log"));
+        }
+        return Ok(out);
+      }
+      for v in page.members {
+        let fits = serde_json::to_vec(&v).is_ok_and(|b| b.len() <= MAX_STATEMENT);
+        match serde_json::from_value::<Statement>(v) {
+          Ok(s) if fits => out.push(s),
+          _ => return Ok(out),
+        }
+      }
+      if out.len() as u64 == page.head {
+        return Ok(out);
+      }
     }
-    // A malformed statement ends the usable prefix, like an invalid one.
-    Ok(
-      log
-        .members
-        .into_iter()
-        .map_while(|v| serde_json::from_value(v).ok())
-        .collect(),
-    )
   }
   /// Append a signed statement (posted by an admin device's credential; the service
   /// checks it and stores it, it never authors one).
   pub async fn post_statement(&self, statement: &Statement) -> Result<()> {
+    let body = serde_json::to_vec(statement)?;
+    if body.len() > MAX_STATEMENT {
+      return Err(Error::Invalid("statement too large"));
+    }
     let response = self
-      .request_with(
-        reqwest::Method::POST,
-        "/members",
-        Some(serde_json::to_vec(statement)?),
-      )
+      .request_with(reqwest::Method::POST, "/members", Some(body))
       .header("content-type", "application/json")
       .send()
       .await?;
@@ -771,8 +945,10 @@ impl Client {
     if report.members < options.minimum_members {
       return Err(Error::Invalid("membership rollback below pinned length"));
     }
-    // Device → (sequence, hash) of its last accepted commit.
-    let mut heads: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    // Device → (sequence, hash, membership length) of its last accepted commit.
+    let mut heads: BTreeMap<String, (u64, String, u64)> = BTreeMap::new();
+    // The newest epoch an accepted commit used: an older one after it is refused.
+    let mut newest_epoch = 0u32;
     // Name → (latest item or tombstone, cursor that set it).
     let mut state: BTreeMap<String, (Option<Item>, u64)> = BTreeMap::new();
     // Chunk ID → (pack, location), from the indexes of accepted commits' packs.
@@ -797,7 +973,10 @@ impl Client {
         let signer_ok = checkpoint_signer_ok(&log, &c, membership.seq);
         let mut seeded = HashMap::new();
         let result = async {
-          c.verify(keys.vault())?;
+          let public = membership
+            .public(&c.signer)
+            .ok_or(Error::Invalid("checkpoint signer unknown"))?;
+          c.verify(keys.vault(), &unb64(public, SIGN_PUBLIC)?)?;
           if !signer_ok {
             return Err(Error::Invalid("checkpoint signer is not an admin"));
           }
@@ -889,14 +1068,17 @@ impl Client {
         let reject = |report: &mut Report, reason: &str| {
           report.rejected.push(issue(cursor, &device, "", reason));
         };
-        if commit.verify(keys.vault()).is_err() {
-          reject(&mut report, "bad signature");
-          continue;
-        }
         let Some(member) = members.get(&device) else {
           reject(&mut report, "not a member");
           continue;
         };
+        let public = membership
+          .public(&device)
+          .and_then(|p| unb64(p, SIGN_PUBLIC).ok());
+        if public.is_none_or(|p| commit.verify(keys.vault(), &p).is_err()) {
+          reject(&mut report, "bad signature");
+          continue;
+        }
         if !member.writes() {
           reject(&mut report, "not a writer");
           continue;
@@ -909,7 +1091,41 @@ impl Client {
           reject(&mut report, "frozen");
           continue;
         }
-        let (last, last_hash) = heads.get(&device).cloned().unwrap_or((0, ZERO.to_string()));
+        // The membership state it was made against (protocol v4): that state's head,
+        // not rotation-due, its epoch the commit's, the device a current writer there.
+        match membership.snapshot(commit.members) {
+          Some(at) if at.head == commit.members_head => {
+            if at.rotation_due {
+              reject(&mut report, "made while a rotation was due");
+              continue;
+            }
+            if at.epoch != commit.epoch {
+              reject(&mut report, "epoch is not its membership state's");
+              continue;
+            }
+          }
+          _ => {
+            reject(&mut report, "unknown membership state");
+            continue;
+          }
+        }
+        if !membership.writer_at(&device, commit.members) {
+          reject(&mut report, "not a writer at its membership state");
+          continue;
+        }
+        if commit.epoch < newest_epoch {
+          reject(&mut report, "an older epoch after a newer one");
+          continue;
+        }
+        let (last, last_hash, last_members) =
+          heads
+            .get(&device)
+            .cloned()
+            .unwrap_or((0, ZERO.to_string(), 0));
+        if commit.members < last_members {
+          reject(&mut report, "membership state went back");
+          continue;
+        }
         if commit.sequence <= last {
           reject(&mut report, "replayed or forked");
           continue;
@@ -922,7 +1138,11 @@ impl Client {
           reject(&mut report, "broken chain");
           continue;
         }
-        heads.insert(device.clone(), (commit.sequence, commit.hash()?));
+        heads.insert(
+          device.clone(),
+          (commit.sequence, commit.hash()?, commit.members),
+        );
+        newest_epoch = newest_epoch.max(commit.epoch);
         report.accepted += 1;
         for p in &commit.packs {
           refs.insert(p.id.clone(), p.clone());
@@ -990,6 +1210,8 @@ impl Client {
       refs,
       members: membership.seq,
       members_head: membership.head.clone(),
+      epoch: membership.epoch,
+      rotation_due: membership.rotation_due,
     })
   }
   /// Reconstruct the state as of a global cursor from verified device chains into a

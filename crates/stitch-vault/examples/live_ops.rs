@@ -5,8 +5,9 @@
 //!
 //! - `header DATA METHOD PATH [DIGEST]`: one request's `x-vault-auth`, signed by the
 //!   node's device (PATH relative to the vault, e.g. `/members`).
-//! - `revoke DATA DEVICE [THROUGH]`: the node (an admin) revokes DEVICE as of its
-//!   commit THROUGH (0 by default: a reader, or a writer that never published).
+//! - `revoke DATA DEVICE [THROUGH]`: the node (an admin) revokes DEVICE (its key ID) as
+//!   of its commit THROUGH (0 by default: a reader, or a writer that never published),
+//!   rotating in the same transition (an admin is frozen with a rotation first).
 //! - `delete DATA` (kit on stdin): the two-admin setting on, then the vault's deletion
 //!   signed by the node and co-signed by the kit, so it applies at once.
 use serde_json::{Value, json};
@@ -35,16 +36,16 @@ async fn main() -> Result<()> {
       let digest = args.get(4).map_or("", String::as_str);
       let header = device
         .request_signer()?
-        .header(&vault, arg(2)?, arg(3)?, digest);
+        .header(&vault, arg(2)?, arg(3)?, digest)?;
       json!({ "header": header })
     }
     "revoke" => {
       let target = arg(2)?.to_string();
       let through = args.get(3).map_or(Ok(0), |t| t.parse())?;
-      let s = client
-        .propose(&vault, |m| m.revoke(&signer, None, &target, through))
+      client
+        .revoke(&signer, None, &vault, &target, through)
         .await?;
-      json!({ "seq": s.seq })
+      json!({ "revoked": target })
     }
     "delete" => {
       let mut text = String::new();

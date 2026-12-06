@@ -1,4 +1,4 @@
-//! v3 object format: items are cut into content-defined chunks, chunks are padded and
+//! The object format (unchanged since v3 but for labels): items are cut into content-defined chunks, chunks are padded and
 //! sealed individually, and sealed chunks are packed into ~16 MiB objects that end in
 //! an encrypted index. See docs/vault-protocol.md ("Object format").
 use crate::*;
@@ -293,8 +293,8 @@ impl VaultKey {
   }
   fn chunk_key(&self, epoch: u32, id: &str) -> Result<(aead::LessSafeKey, String)> {
     Ok((
-      self.derived(&format!("stitch vault chunk key v3\n{epoch}\n{id}\n"))?,
-      format!("stitch vault chunk v3\n{}\n{epoch}\n{id}\n", self.vault),
+      self.derived(&format!("stitch vault chunk key v4\n{epoch}\n{id}\n"))?,
+      format!("stitch vault chunk v4\n{}\n{epoch}\n{id}\n", self.vault),
     ))
   }
   /// One key per chunk identity: random nonces can only repeat across encryptions of
@@ -321,10 +321,10 @@ impl VaultKey {
   fn index_key(&self, epoch: u32, pack: &str) -> Result<(aead::LessSafeKey, String)> {
     Ok((
       self.derived(&format!(
-        "stitch vault pack index key v3\n{epoch}\n{pack}\n"
+        "stitch vault pack index key v4\n{epoch}\n{pack}\n"
       ))?,
       format!(
-        "stitch vault pack index v3\n{}\n{epoch}\n{pack}\n",
+        "stitch vault pack index v4\n{}\n{epoch}\n{pack}\n",
         self.vault
       ),
     ))
@@ -425,9 +425,9 @@ mod tests {
     assert!(index.iter().any(|c| c.id == manifest));
     let located = index.iter().find(|c| c.id == b.chunks[0]).unwrap();
     let sealed = &pack.bytes[located.offset as usize..(located.offset + located.length) as usize];
-    assert_eq!(key.open_chunk(EPOCH, &b.chunks[0], sealed)?, big);
+    assert_eq!(key.open_chunk(1, &b.chunks[0], sealed)?, big);
     assert!(
-      key.open_chunk(EPOCH, &a.chunks[0], sealed).is_err(),
+      key.open_chunk(1, &a.chunks[0], sealed).is_err(),
       "IDs are bound"
     );
     let other = VaultKey::generate()?;
