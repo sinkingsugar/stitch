@@ -852,6 +852,263 @@ async fn a_participants_reply_to_a_report_reaches_the_room() {
   node.stop().await;
 }
 
+/// A participant woken by a report whose reply `@mentions` peers in a
+/// sequential room starts a bounded handoff round for them (in mention order,
+/// capped by `hop_cap`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_woken_participants_mentions_trigger_a_handoff_round() {
+  let spawn = format!(
+    "TOOL:spawn:{}",
+    json!({"goal": "Check the build.", "model": "anthropic/claude-haiku-5-5", "tools": false})
+  );
+  let woken = "All done. @sonnet @haiku please review.";
+  let s = scripts(&[
+    ("opus", &[&spawn, "On it."]),
+    ("sonnet", &["LGTM. @opus go ahead."]),
+    ("haiku", &["Looks good to me too."]),
+    ("plain", &["Build green.", woken]),
+  ]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut opus = model("claude-opus-5-5");
+  opus.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Review".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![opus, model("claude-sonnet-5-5"), model("claude-haiku-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: Some(2),
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  say(&mut c, &r, "@opus kick off a check and ask the room.").await;
+  assert_eq!(of(&seen, "sonnet").len(), 0, "not addressed in round 1");
+  assert_eq!(of(&seen, "haiku").len(), 0, "not addressed in round 1");
+
+  // Wait for both mentioned peers to answer without any new user message.
+  let mut reached = false;
+  for _ in 0..120 {
+    let (es, _) = entries(&mut c, &r).await;
+    let has_sonnet = es.iter().any(|e| e["text"] == "LGTM. @opus go ahead.");
+    let has_haiku = es.iter().any(|e| e["text"] == "Looks good to me too.");
+    if has_sonnet && has_haiku {
+      reached = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+  }
+  assert!(reached, "both @mentioned peers answered the woken reply");
+
+  // Mention order preserved, woken reply relayed, and hop_cap (2) stops @opus.
+  let sonnet_u = last_user(&of(&seen, "sonnet")[0]);
+  assert!(
+    sonnet_u.contains(&format!("[Opus · anthropic/claude-opus-5-5]: {woken}")),
+    "{sonnet_u}"
+  );
+  assert!(
+    !sonnet_u.contains("[pass]"),
+    "mentioned peer must not be told to pass: {sonnet_u}"
+  );
+  let haiku_u = last_user(&of(&seen, "haiku")[0]);
+  assert!(
+    haiku_u.contains(&format!("[Opus · anthropic/claude-opus-5-5]: {woken}")),
+    "{haiku_u}"
+  );
+  assert!(
+    haiku_u.contains("[Sonnet · anthropic/claude-sonnet-5-5]: LGTM. @opus go ahead."),
+    "{haiku_u}"
+  );
+  // Give a brief moment to be sure @opus is not woken past hop_cap.
+  tokio::time::sleep(Duration::from_millis(300)).await;
+  assert_eq!(
+    of(&seen, "opus").len(),
+    2,
+    "hop_cap = 2 exhausted by @sonnet + @haiku; @opus must not run again"
+  );
+  node.stop().await;
+}
+
+/// Within `hop_cap`, a handoff from a woken reply can bounce back to the
+/// woken participant (which gets only the peer's reply, not its own) and still
+/// stops at the cap; in parallel (council) mode, woken replies do not trigger
+/// handoffs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_woken_participants_mentions_chain_within_cap_and_skip_council() {
+  let spawn = format!(
+    "TOOL:spawn:{}",
+    json!({"goal": "Check.", "model": "anthropic/claude-haiku-5-5", "tools": false})
+  );
+  let woken = "Done, @sonnet take a look.";
+  let s = scripts(&[
+    ("opus", &[&spawn, "Checking.", "Merged, @haiku FYI."]),
+    ("sonnet", &["Looks right, @opus please merge."]),
+    ("haiku", &["Should not run."]),
+    ("plain", &["Green.", woken]),
+  ]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut opus = model("claude-opus-5-5");
+  opus.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Chain".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![opus, model("claude-sonnet-5-5"), model("claude-haiku-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: Some(2),
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  say(&mut c, &r, "@opus check.").await;
+
+  let mut merged = false;
+  for _ in 0..120 {
+    let (es, _) = entries(&mut c, &r).await;
+    if es.iter().any(|e| e["text"] == "Merged, @haiku FYI.") {
+      merged = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+  }
+  assert!(merged, "sonnet handed back to opus within hop_cap = 2");
+  let opus_back = last_user(&of(&seen, "opus")[2]);
+  assert!(
+    opus_back.contains("[Sonnet · anthropic/claude-sonnet-5-5]: Looks right, @opus please merge."),
+    "{opus_back}"
+  );
+  assert!(
+    !opus_back.contains(woken),
+    "own woken reply not relayed back: {opus_back}"
+  );
+  tokio::time::sleep(Duration::from_millis(300)).await;
+  assert_eq!(of(&seen, "haiku").len(), 0, "hop_cap = 2 stops @haiku");
+  node.stop().await;
+
+  // Council (parallel) mode: woken reply posts to room, no handoff round.
+  let woken_council = "Council update for @sonnet.";
+  let s2 = scripts(&[
+    ("opus", &[&spawn, "Checking council."]),
+    ("sonnet", &["Should not run in council."]),
+    ("plain", &["Green.", woken_council]),
+  ]);
+  let (base2, seen2) = serve(s2).await;
+  let node2 = Node::start(&base2).await;
+  let mut c2 = node2.client().await;
+  let mut opus2 = model("claude-opus-5-5");
+  opus2.tools = true;
+  let info2 = json_of(
+    &mut c2,
+    &Request::RoomCreate {
+      title: Some("Council".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![opus2, model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: Some("parallel".into()),
+      hop_cap: Some(2),
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r2 = info2["room"].as_str().unwrap().to_owned();
+  say(&mut c2, &r2, "@opus check.").await;
+  let mut posted = false;
+  for _ in 0..120 {
+    let (es, _) = entries(&mut c2, &r2).await;
+    if es.iter().any(|e| e["text"] == woken_council) {
+      posted = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+  }
+  assert!(posted, "woken reply posted to council room");
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  assert_eq!(
+    of(&seen2, "sonnet").len(),
+    0,
+    "council mode does not run @mention handoffs"
+  );
+  node2.stop().await;
+}
+
+/// A woken participant's `@mention` arriving while a room round is already
+/// running queues onto that round and runs once the current round ends (not
+/// interrupting the speaker in progress, and skipping anyone who already saw
+/// that reply during the round).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_woken_handoff_while_a_round_runs_queues_and_runs_after() {
+  let spawn = format!(
+    "TOOL:spawn:{}",
+    json!({"goal": "Quick check.", "model": "anthropic/claude-haiku-5-5", "tools": false})
+  );
+  let woken = "Quick check done. @haiku please review.";
+  let s = scripts(&[
+    ("opus", &[&spawn, "On it."]),
+    ("sonnet", &["LATE:Sonnet done."]),
+    ("haiku", &["Haiku reviewed."]),
+    ("plain", &["Green.", woken]),
+  ]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut opus = model("claude-opus-5-5");
+  opus.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Queued".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![opus, model("claude-sonnet-5-5"), model("claude-haiku-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: Some(2),
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  // Opus spawns immediately and finishes; while sonnet takes 1.5s, opus's
+  // spawned thread finishes and posts `woken` mentioning @haiku, which queues
+  // onto the active round and runs right after sonnet finishes.
+  say(&mut c, &r, "@opus @sonnet start.").await;
+
+  let mut reviewed = false;
+  for _ in 0..120 {
+    let (es, _) = entries(&mut c, &r).await;
+    if es.iter().any(|e| e["text"] == "Haiku reviewed.") {
+      reviewed = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+  }
+  assert!(reviewed, "queued handoff ran after the active round");
+  let haiku_u = last_user(&of(&seen, "haiku")[0]);
+  assert!(
+    haiku_u.contains(&format!("[Opus · anthropic/claude-opus-5-5]: {woken}")),
+    "{haiku_u}"
+  );
+  assert!(
+    haiku_u.contains("[Sonnet · anthropic/claude-sonnet-5-5]: Sonnet done."),
+    "{haiku_u}"
+  );
+  assert_eq!(of(&seen, "sonnet").len(), 1, "sonnet only ran once");
+  node.stop().await;
+}
+
 /// The same for the thread a room was promoted from: it is a participant
 /// by the roster only (no `in_room` on it), and its reply to a report
 /// still reaches the room (issue 2026-12-03T095305Z-gamer-7k6i).

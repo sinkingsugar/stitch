@@ -355,6 +355,10 @@ pub(crate) struct Run {
   /// now), so the room reads in the order things were heard. Messages a
   /// chat's client queues (`Request::Interject`) wait in `steer`.
   pending: std::sync::Mutex<Vec<Said>>,
+  /// Peers `@mentioned` by a woken participant's reply (`post_reply`) that
+  /// arrived while this round ran: `(slug, room_msg_id)`, taken after the
+  /// current round ends unless a user message or stop supersedes them.
+  handoffs: std::sync::Mutex<Vec<(String, String)>>,
   /// Set when it ends.
   done: tokio::sync::watch::Sender<bool>,
   /// The participants speaking now, by thread: their own stop.
@@ -369,6 +373,17 @@ impl Run {
   /// Whether a user message waits for the round to take it.
   fn has_pending(&self) -> bool {
     !self.pending.lock().expect("pending lock").is_empty() || self.steer.has_queued()
+  }
+
+  fn queue_handoffs(&self, targets: Vec<String>, msg_id: &str) {
+    let mut h = self.handoffs.lock().expect("handoffs lock");
+    for slug in targets {
+      if let Some(existing) = h.iter_mut().find(|(s, _)| s == &slug) {
+        existing.1 = msg_id.to_owned();
+      } else {
+        h.push((slug, msg_id.to_owned()));
+      }
+    }
   }
 }
 
@@ -673,6 +688,7 @@ pub(crate) async fn chat(
         let run = Arc::new(Run {
           steer,
           pending: Default::default(),
+          handoffs: Default::default(),
           done,
           speaking: Default::default(),
         });
@@ -719,7 +735,7 @@ pub(crate) async fn chat(
     }],
   )
   .await?;
-  let totals = drive(s, room, &run, tx, first.then_some(text)).await;
+  let totals = drive(s, room, &run, tx, first.then_some(text), Round::User).await;
   let stop = if run.interrupted() {
     "interrupted"
   } else {
@@ -854,14 +870,23 @@ pub(crate) async fn send(s: &Arc<Shared>, room: &RecordId, said: Said) -> Result
   Ok("a round runs on it")
 }
 
-/// The room's rounds, while user messages come: then its digest, memory
-/// and (after its first exchange) its title.
+enum Round {
+  /// A round for the room's latest user message.
+  User,
+  /// A bounded handoff round for peers `@mentioned` by a woken participant's
+  /// reply (`(slug, room_msg_id)`).
+  Handoff(Vec<(String, String)>),
+}
+
+/// The room's rounds, while user messages or woken handoffs come: then its
+/// digest, memory and (after its first exchange) its title.
 async fn drive(
   s: &Arc<Shared>,
   room: &RecordId,
   run: &Arc<Run>,
   tx: Option<&mpsc::UnboundedSender<Reply>>,
   first: Option<String>,
+  mut next: Round,
 ) -> Totals {
   let _working = Working::new(s, room, &run.steer);
   let since = jiff::Timestamp::now();
@@ -873,13 +898,17 @@ async fn drive(
   let mut totals = Totals::default();
   let mut last_reply = None;
   loop {
-    let replied = round(s, room, run, &out, &mut totals).await;
+    let replied = match next {
+      Round::User => round(s, room, run, &out, &mut totals).await,
+      Round::Handoff(targets) => handoff_round(s, room, run, &out, &mut totals, targets).await,
+    };
     if replied.is_some() {
       last_reply = replied;
     }
     if run.interrupted() {
       // Stopped: what came meanwhile is kept in the room, unanswered (a
       // client's queued messages go back to it, `Steer::close`).
+      run.handoffs.lock().expect("handoffs lock").clear();
       take_pending(s, room, run, &out, false).await;
       break;
     }
@@ -887,15 +916,32 @@ async fn drive(
     // now on starts a round of its own rather than waiting in this one.
     let more = {
       let mut runs = s.rooms.runs.lock().expect("rooms lock");
-      let more = run.has_pending();
-      if !more && runs.get(room.as_str()).is_some_and(|r| Arc::ptr_eq(r, run)) {
-        runs.remove(room.as_str());
+      if run.has_pending() {
+        run.handoffs.lock().expect("handoffs lock").clear();
+        Some(Round::User)
+      } else {
+        let queued = std::mem::take(&mut *run.handoffs.lock().expect("handoffs lock"));
+        if !queued.is_empty() {
+          Some(Round::Handoff(queued))
+        } else {
+          if runs.get(room.as_str()).is_some_and(|r| Arc::ptr_eq(r, run)) {
+            runs.remove(room.as_str());
+          }
+          None
+        }
       }
-      more
     };
-    // A new message from the user: its own round, now.
-    if !more || !take_pending(s, room, run, &out, true).await {
-      break;
+    match more {
+      Some(Round::User) => {
+        if !take_pending(s, room, run, &out, true).await {
+          break;
+        }
+        next = Round::User;
+      }
+      Some(Round::Handoff(targets)) => {
+        next = Round::Handoff(targets);
+      }
+      None => break,
     }
   }
   // A reply this round stopped following that came meanwhile.
@@ -985,12 +1031,91 @@ async fn round(
   if pol.parallel() {
     return parallel(s, room, run, out, totals, &members, &order, &last_user.id).await;
   }
-  let mut queue: VecDeque<(String, bool)> = order
+  let queue: VecDeque<(String, bool)> = order
     .iter()
     .enumerate()
     .map(|(i, slug)| (slug.clone(), !mentioned && i > 0))
     .collect();
-  let mut hops = 0u32;
+  sequential(s, room, run, out, totals, &members, &pol, queue, 0).await
+}
+
+/// A bounded handoff round for peers `@mentioned` by a woken participant's
+/// reply (`post_reply`): sequential only, skipping anyone who already had a
+/// turn covering that reply, capped by `hop_cap`.
+async fn handoff_round(
+  s: &Arc<Shared>,
+  room: &RecordId,
+  run: &Arc<Run>,
+  out: &Out,
+  totals: &mut Totals,
+  targets: Vec<(String, String)>,
+) -> Option<(String, String)> {
+  let (members, pol) = {
+    let index = s.state().index.lock().expect("index lock");
+    (roster(&index, room), policy(&index, room))
+  };
+  if pol.parallel() || pol.hop_cap == 0 {
+    return None;
+  }
+  let room_msgs = room_messages(s, room).unwrap_or_default();
+  let queue: VecDeque<(String, bool)> = targets
+    .into_iter()
+    .filter(|(slug, msg_id)| {
+      members
+        .iter()
+        .find(|m| m.slug == *slug)
+        .is_some_and(|m| !already_saw(s, room, m, &room_msgs, msg_id))
+    })
+    .take(pol.hop_cap as usize)
+    .map(|(slug, _)| (slug, false))
+    .collect();
+  if queue.is_empty() {
+    return None;
+  }
+  let hops = queue.len() as u32;
+  sequential(s, room, run, out, totals, &members, &pol, queue, hops).await
+}
+
+/// Whether `member` already had a turn in `room` covering `msg_id`.
+fn already_saw(
+  s: &Shared,
+  room: &RecordId,
+  member: &Member,
+  room_msgs: &[Msg],
+  msg_id: &str,
+) -> bool {
+  let Some(target_pos) = room_msgs.iter().position(|m| m.id == msg_id) else {
+    return false;
+  };
+  let mut seen_msgs = Vec::new();
+  for t in crate::fork::lineage(s, &member.thread) {
+    if let Ok((root, _)) = s.thread_place(&t)
+      && let Ok(m) = chat::thread_messages(&ctx_of(s, &root), &t)
+    {
+      seen_msgs.extend(m);
+    }
+  }
+  let Some(after) = last_turn(&seen_msgs, room) else {
+    return false;
+  };
+  room_msgs
+    .iter()
+    .position(|m| m.id == after)
+    .is_some_and(|seen_pos| seen_pos >= target_pos)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sequential(
+  s: &Arc<Shared>,
+  room: &RecordId,
+  run: &Arc<Run>,
+  out: &Out,
+  totals: &mut Totals,
+  members: &[Member],
+  pol: &Policy,
+  mut queue: VecDeque<(String, bool)>,
+  mut hops: u32,
+) -> Option<(String, String)> {
   let mut last = None;
   while let Some((slug, can_pass)) = queue.pop_front() {
     if run.interrupted() {
@@ -1008,7 +1133,7 @@ async fn round(
     let Some(member) = members.iter().find(|m| m.slug == slug).cloned() else {
       continue;
     };
-    let spoke = speak(s, room, run, out, &members, &member, can_pass, None, true).await;
+    let spoke = speak(s, room, run, out, members, &member, can_pass, None, true).await;
     match spoke {
       Spoke::Replied {
         text,
@@ -1021,7 +1146,7 @@ async fn round(
         // within the cap. One still to speak this round keeps its place
         // (it answers, being asked); one who spoke goes after everyone
         // still waiting, so all get a first say before anyone a second.
-        for next in mentions(&text, &members) {
+        for next in mentions(&text, members) {
           if next == member.slug {
             continue;
           }
@@ -1566,7 +1691,9 @@ pub(crate) fn room_of(s: &Shared, thread: &RecordId) -> Option<(RecordId, String
 /// `turn` the turn's messages) is written into the room as the room writes
 /// its replies, on this node (issue 2026-11-21T070219Z-iphone-yxp6). The
 /// others are relayed it at their next turn; its author is not (it is its
-/// own, by thread). A pass or nothing said writes nothing.
+/// own, by thread). In a sequential room with `hop_cap > 0`, `@mentions` of
+/// other participants start (or queue onto a running round) a bounded handoff
+/// round. A pass or nothing said writes nothing.
 pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg]) {
   let Some((room, slug)) = room_of(s, thread) else {
     return;
@@ -1577,7 +1704,7 @@ pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg])
   }
   let model = crate::meta::thread_model(&s.state().index.lock().expect("index lock"), thread)
     .unwrap_or_else(|| "default".into());
-  let mut parts = vec![Part::Text { text }];
+  let mut parts = vec![Part::Text { text: text.clone() }];
   parts.extend(attachments.into_iter().map(|att| Part::Attachment { att }));
   let written = write(
     s,
@@ -1590,9 +1717,68 @@ pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg])
     }],
   )
   .await;
-  if let Err(e) = written {
-    eprintln!("room {room}: {thread}'s reply not written there: {e}");
+  let msg_id = match written {
+    Ok(ids) => match ids.into_iter().next() {
+      Some(id) => id,
+      None => return,
+    },
+    Err(e) => {
+      eprintln!("room {room}: {thread}'s reply not written there: {e}");
+      return;
+    }
+  };
+  let (members, pol) = {
+    let index = s.state().index.lock().expect("index lock");
+    (roster(&index, &room), policy(&index, &room))
+  };
+  if pol.parallel() || pol.hop_cap == 0 {
+    return;
   }
+  let targets: Vec<String> = mentions(&text, &members)
+    .into_iter()
+    .filter(|m| m != &slug)
+    .take(pol.hop_cap as usize)
+    .collect();
+  if targets.is_empty() {
+    return;
+  }
+  handoff_from_reply(s, &room, targets, msg_id);
+}
+
+/// Starts (or queues onto a running round) a bounded handoff round for peers
+/// `@mentioned` by a woken participant's reply. Runs on a spawned task so
+/// `post_reply` does not block the caller's thread lock (avoiding deadlock if
+/// the handoff bounces back to the woken participant).
+fn handoff_from_reply(s: &Arc<Shared>, room: &RecordId, targets: Vec<String>, msg_id: String) {
+  let run = {
+    let mut runs = s.rooms.runs.lock().expect("rooms lock");
+    if let Some(run) = runs.get(room.as_str()) {
+      run.queue_handoffs(targets, &msg_id);
+      return;
+    }
+    let (done, _) = tokio::sync::watch::channel(false);
+    let run = Arc::new(Run {
+      steer: chat::Steer::open(),
+      pending: Default::default(),
+      handoffs: Default::default(),
+      done,
+      speaking: Default::default(),
+    });
+    runs.insert(room.to_string(), run.clone());
+    run
+  };
+  let pairs: Vec<(String, String)> = targets.into_iter().map(|t| (t, msg_id.clone())).collect();
+  let listed = Listed {
+    s: s.clone(),
+    room: room.to_string(),
+    run: run.clone(),
+  };
+  let (s, room) = (s.clone(), room.clone());
+  tokio::spawn(async move {
+    let _listed = listed;
+    settle(&s, &room, true).await;
+    let _ = drive(&s, &room, &run, None, None, Round::Handoff(pairs)).await;
+  });
 }
 
 // ---------------------------------------------------------------------
