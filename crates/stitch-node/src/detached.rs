@@ -73,8 +73,10 @@ pub(crate) struct Detachments {
   pub(crate) delivered: Mutex<std::collections::HashSet<String>>,
   /// Threads started as fixers of Stitch (`Spec::fixer`): their first
   /// turn's tools are made before their record is written, so
-  /// `selfimprove::is_fixer` knows them from here until it is.
-  pub(crate) fixers: Mutex<std::collections::HashSet<String>>,
+  /// `selfimprove::is_fixer` knows them from here until it is; with the
+  /// thread that spawned them (`Spec::parent`), so `selfimprove::own_issue`
+  /// finds a fixer's child's issue (and its paired worktrees) then too.
+  pub(crate) fixers: Mutex<HashMap<String, Option<RecordId>>>,
   /// Threads spawned to start once the spawning step is written, by the
   /// thread that spawned them.
   pub(crate) starting: Mutex<HashMap<String, String>>,
@@ -1975,7 +1977,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
         .fixers
         .lock()
         .expect("fixers lock")
-        .insert(id.to_string());
+        .insert(id.to_string(), spec.parent.clone());
     }
     let tools = tools_for(
       &s2,

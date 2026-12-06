@@ -47,7 +47,7 @@ pub(crate) fn is_fixer(s: &Shared, thread: &RecordId) -> bool {
     .fixers
     .lock()
     .expect("fixers lock")
-    .contains(thread.as_str())
+    .contains_key(thread.as_str())
   {
     return true;
   }
@@ -103,17 +103,22 @@ pub(crate) fn in_fixer_mode(s: &Shared, thread: &RecordId) -> bool {
 }
 
 /// `thread` and the threads above it (spawned by, continuing), nearest
-/// first.
+/// first. A fixer's child started but not written yet (its first turn's
+/// tools are made before its record) has the parent it was started with
+/// (`Detachments::fixers`).
 fn chain(s: &Shared, thread: &RecordId) -> Vec<RecordId> {
+  let started = s.detached.fixers.lock().expect("fixers lock").clone();
   let index = s.state().index.lock().expect("index lock");
   let mut out = vec![thread.clone()];
   for _ in 0..32 {
+    let cur = out.last().expect("one");
     let up = index
-      .edges_from(out.last().expect("one"))
+      .edges_from(cur)
       .unwrap_or_default()
       .into_iter()
       .find(|e| e.rel == "spawned-by" || e.rel == "continues")
-      .map(|e| e.dst.id);
+      .map(|e| e.dst.id)
+      .or_else(|| started.get(cur.as_str()).cloned().flatten());
     match up {
       Some(p) if !out.contains(&p) => out.push(p),
       _ => break,
@@ -4096,6 +4101,57 @@ mod xyui_tests {
           .unwrap(),
       )
     }
+  }
+
+  /// A fixer's child's first turn (issue 2026-12-06T135244Z-beast-j8gp):
+  /// its tools, sandbox included, are made before its record (and its
+  /// `spawned-by` edge) is written, so its issue (whose paired worktrees
+  /// its sandbox writes) is found through the parent it was started with.
+  #[tokio::test]
+  async fn a_fixers_child_has_its_issue_before_its_record_is_written() {
+    let r = rig().await;
+    let fixer = r.thread(true, &[]);
+    let (issue, _) = crate::issues::report(
+      &r.s,
+      None,
+      crate::issues::Report {
+        title: "t".into(),
+        what_happened: "w".into(),
+        expected: "e".into(),
+        evidence: None,
+        area: None,
+      },
+      Author::node(r.me.clone()),
+    )
+    .unwrap();
+    crate::issues::set(
+      &r.s,
+      &issue,
+      "fixer",
+      fixer.as_str(),
+      Author::node(r.me.clone()),
+    )
+    .unwrap();
+    assert_eq!(own_issue(&r.s, &fixer), Some(issue.clone()));
+    // Started (`detached::start`), no record yet.
+    let child = RecordId::random(Timestamp::now(), &r.me);
+    r.s
+      .detached
+      .fixers
+      .lock()
+      .unwrap()
+      .insert(child.to_string(), Some(fixer.clone()));
+    assert!(in_fixer_mode(&r.s, &child));
+    assert_eq!(own_issue(&r.s, &child), Some(issue.clone()));
+    // Its grandchild, started before either record is written: the same.
+    let grandchild = RecordId::random(Timestamp::now(), &r.me);
+    r.s
+      .detached
+      .fixers
+      .lock()
+      .unwrap()
+      .insert(grandchild.to_string(), Some(child.clone()));
+    assert_eq!(own_issue(&r.s, &grandchild), Some(issue));
   }
 
   /// A reported fixer with a wake-up still to come is alive; with one whose

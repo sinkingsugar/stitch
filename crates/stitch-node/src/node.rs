@@ -7677,7 +7677,7 @@ mod browser_skill_tests {
       .fixers
       .lock()
       .unwrap()
-      .insert(fixer.as_str().to_owned());
+      .insert(fixer.as_str().to_owned(), None);
     assert!(!listed(&normal, Some(&fixer)), "a fixer: not listed");
     let other = stitch_records::RecordId::random(jiff::Timestamp::now(), &"mbp".parse().unwrap());
     assert!(listed(&normal, Some(&other)), "another thread: listed");
