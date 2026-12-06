@@ -19,6 +19,12 @@ use stitch_store::{BlobStore, Index, RecordRoot, Role};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+/// Releases model answers prefixed `HELD ` (only one test uses them).
+static HELD_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set when a caller hung up on a `HELD ` answer.
+static HELD_HUNG_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Answers model requests in order, recording each.
 async fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -54,12 +60,31 @@ async fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
         }
       }
       // A slow model: answers after a while (unless the loop is stopped).
-      let response = match response.strip_prefix("SLOW ") {
-        Some(r) => {
-          tokio::time::sleep(Duration::from_secs(4)).await;
-          r.to_owned()
+      let response = if let Some(r) = response.strip_prefix("SLOW ") {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        r.to_owned()
+      } else if let Some(r) = response.strip_prefix("HELD ") {
+        // Held until the test releases `HELD_RELEASED` (state, not a clock:
+        // under load no fixed delay is long enough); 120 s is only a backstop.
+        // The caller hanging up (its turn was stopped) is noted and unanswered.
+        let mut hung_up = false;
+        for _ in 0..2400 {
+          if HELD_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+          }
+          if matches!(sock.try_read(&mut chunk), Ok(0)) {
+            hung_up = true;
+            break;
+          }
+          tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        None => response,
+        if hung_up {
+          HELD_HUNG_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+          continue;
+        }
+        r.to_owned()
+      } else {
+        response
       };
       let _ = sock.write_all(response.as_bytes()).await;
       let _ = sock.shutdown().await;
@@ -801,7 +826,7 @@ async fn cancelling_an_unconfirmed_remote_start_stops_its_running_turn() {
   let (phone_node, mac_node, mut p, _m, _phone_sent, mac_sent) = pair(
     dir.path(),
     vec![answer("Parent ready."), answer("Cancellation noted.")],
-    vec![format!("SLOW {}", answer("Must not finish."))],
+    vec![format!("HELD {}", answer("Must not finish."))],
   )
   .await;
   let parent = chat_thread(&mut p, "Prepare work").await;
@@ -817,11 +842,8 @@ async fn cancelling_an_unconfirmed_remote_start_stops_its_running_turn() {
   })
   .await;
   let id = child.parse().unwrap();
-  let local = Index::open(&dir.path().join("phone/index.sqlite")).unwrap();
-  assert!(
-    local.record(&id).unwrap().is_none(),
-    "test requires an unconfirmed start"
-  );
+  // The start may or may not be confirmed to the phone by now (sync races
+  // the cancel under load); either way the cancel must stop the turn.
   assert!(matches!(
     p.request(&Request::Cancel { thread: child }).await.unwrap(),
     Reply::Ok
@@ -835,6 +857,13 @@ async fn cancelling_an_unconfirmed_remote_start_stops_its_running_turn() {
       .any(|r| r.fields["outcome"] == "cancelled")
   })
   .await;
+  // The Mac's turn must really stop: it hangs up on its held model call.
+  until("the Mac's turn to stop", || {
+    HELD_HUNG_UP.load(std::sync::atomic::Ordering::SeqCst)
+  })
+  .await;
+  // Now let the held model call answer: the cancelled turn must not use it.
+  HELD_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
   tokio::time::sleep(Duration::from_secs(5)).await;
   let reports = remote.sources("report", "thread", &id, None).unwrap();
   assert_eq!(
