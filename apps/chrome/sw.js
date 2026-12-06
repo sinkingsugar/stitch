@@ -724,6 +724,15 @@ const ops = {
     return out;
   },
 
+  // The document a tab shows now, by its script's ID, or closed: a file
+  // browser_upload set is kept while its page is there. Any tab (a
+  // session's stay open after it ends); nothing else about it is told.
+  async pageDoc({ tab }) {
+    if (!(await chrome.tabs.get(tab).catch(() => null))) return { closed: true };
+    const r = await chrome.tabs.sendMessage(tab, { t: "info" }, { frameId: 0 }).catch(() => null);
+    return { doc: r?.ok ? r.result.doc : null };
+  },
+
   async cdp({ tab, method, params }) {
     await enabled();
     await ownedTab(tab);

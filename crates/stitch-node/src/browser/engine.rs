@@ -140,11 +140,29 @@ struct Session {
   gone: Mutex<Vec<(i64, String)>>,
   /// What the next tool result must say about a tab that left, drained once.
   notes: Mutex<Vec<String>>,
-  /// The root of the upload staging copies, once used (removed at the end).
-  uploads: Mutex<Option<PathBuf>>,
 }
 
 const GONE_KEPT: usize = 16;
+
+/// How long a staged upload is kept at most, its page there or not.
+const STAGED_MAX: Duration = Duration::from_secs(4 * 3600);
+
+/// A `browser_upload`'s staged copies (`dir`), kept while the page they were
+/// set in is there, since Chrome reads them only when the form is sent:
+/// until its tab closes or shows another document, or `STAGED_MAX` at most.
+/// No session owns them: one ends at a detached turn's end or idle, its tabs
+/// (and their forms) staying open.
+struct Staged {
+  dir: PathBuf,
+  /// The browser profile and tab the file input is in.
+  profile: String,
+  tab: i64,
+  /// The ID of the tab's document (its script's) the files were set in;
+  /// none when it could not be read: then only the tab closing (or
+  /// `STAGED_MAX`) ends it.
+  doc: Option<String>,
+  at: Instant,
+}
 
 /// Where a question is asked from.
 #[derive(Default)]
@@ -195,6 +213,10 @@ struct Inner {
   asks: Mutex<HashMap<u64, Arc<Outside>>>,
   next_ask: std::sync::atomic::AtomicU64,
   sweeping: std::sync::atomic::AtomicBool,
+  /// Where uploads are staged.
+  uploads: PathBuf,
+  /// The staged uploads kept now; staging and removing happen under it.
+  staged: Mutex<Vec<Staged>>,
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -202,7 +224,10 @@ fn s(v: &Value, k: &str) -> String {
 }
 
 impl Engine {
-  pub fn new(settings: BrowserSettings) -> Engine {
+  /// `uploads`: where uploads are staged. What is there is from before
+  /// this start, and no page from then can be followed: removed.
+  pub fn new(settings: BrowserSettings, uploads: PathBuf) -> Engine {
+    let _ = std::fs::remove_dir_all(&uploads);
     Engine {
       inner: Arc::new(Inner {
         sessions: Mutex::default(),
@@ -219,6 +244,8 @@ impl Engine {
         asks: Mutex::default(),
         next_ask: std::sync::atomic::AtomicU64::new(1),
         sweeping: std::sync::atomic::AtomicBool::new(false),
+        uploads,
+        staged: Mutex::default(),
       }),
     }
   }
@@ -234,9 +261,9 @@ impl Engine {
     )
   }
 
-  /// A link connected: its events feed the sessions.
   /// Ends sessions without a call for `IDLE_END` (their tabs stay open,
-  /// ungrouped). Started with the first link.
+  /// ungrouped), and removes the staged uploads whose page went away
+  /// (`check_staged`), every minute. Started with the first link.
   fn sweep(&self) {
     if self
       .inner
@@ -261,10 +288,70 @@ impl Engine {
         for thread in idle {
           me.end(&thread).await;
         }
+        me.check_staged(STAGED_MAX).await;
       }
     });
   }
 
+  /// Removes the staged uploads whose page went away: the tab closed, or
+  /// shows another document (a navigation or a reload; one within the
+  /// document, `pushState` or a fragment, keeps it), or older than
+  /// `max` (`STAGED_MAX`). A page that cannot be asked (its browser not
+  /// connected, an extension without `pageDoc`, no script answering in it)
+  /// keeps its copies until then.
+  async fn check_staged(&self, max: Duration) {
+    let kept: Vec<(PathBuf, String, i64, Option<String>, bool)> = self
+      .inner
+      .staged
+      .lock()
+      .expect("engine lock")
+      .iter()
+      .map(|s| {
+        (
+          s.dir.clone(),
+          s.profile.clone(),
+          s.tab,
+          s.doc.clone(),
+          s.at.elapsed() >= max,
+        )
+      })
+      .collect();
+    for (dir, profile, tab, doc, expired) in kept {
+      let gone = expired
+        || match self.link_for(&profile) {
+          Some(link) => match link
+            .req("pageDoc", json!({"tab": tab}), Duration::from_secs(5))
+            .await
+          {
+            Ok(v) => {
+              v["closed"].as_bool() == Some(true)
+                || doc
+                  .as_deref()
+                  .zip(v["doc"].as_str())
+                  .is_some_and(|(was, now)| was != now)
+            }
+            Err(_) => false,
+          },
+          None => false,
+        };
+      if gone {
+        self.unstage(&dir);
+      }
+    }
+  }
+
+  /// Forgets a staged upload and removes its copies (and its session's
+  /// directory once empty).
+  fn unstage(&self, dir: &Path) {
+    let mut staged = self.inner.staged.lock().expect("engine lock");
+    staged.retain(|s| s.dir != dir);
+    let _ = std::fs::remove_dir_all(dir);
+    if let Some(session) = dir.parent() {
+      let _ = std::fs::remove_dir(session);
+    }
+  }
+
+  /// A link connected: its events feed the sessions.
   pub(crate) fn linked(&self, link: &Arc<Link>) {
     self.sweep();
     self
@@ -542,6 +629,14 @@ impl Engine {
 
   /// The link a session runs on, if its profile is connected.
   fn link_of(&self, sess: &Session) -> Result<Arc<Link>, String> {
+    self.link_for(&sess.profile).ok_or_else(|| {
+      "the browser this session used is not connected now (Chrome closed, or the extension off)"
+        .into()
+    })
+  }
+
+  /// The newest link of a profile, if it is connected.
+  fn link_for(&self, profile: &str) -> Option<Arc<Link>> {
     self
       .inner
       .links
@@ -549,11 +644,7 @@ impl Engine {
       .expect("engine lock")
       .iter()
       .filter_map(Weak::upgrade)
-      .rfind(|l| l.profile.lock().expect("link lock").id == sess.profile)
-      .ok_or_else(|| {
-        "the browser this session used is not connected now (Chrome closed, or the extension off)"
-          .into()
-      })
+      .rfind(|l| l.profile.lock().expect("link lock").id == profile)
   }
 
   /// The thread's session, or a new one in the profile `browser` names (or
@@ -660,7 +751,6 @@ impl Engine {
       downloads: Mutex::default(),
       gone: Mutex::default(),
       notes: Mutex::default(),
-      uploads: Mutex::default(),
     });
     self.open(&link, &sess).await?;
     // Its tabs from before a node restart, if any.
@@ -717,7 +807,7 @@ impl Engine {
   }
 
   /// The thread's session ends (the thread ended or was cancelled): its
-  /// tabs stay open, ungrouped.
+  /// tabs stay open, ungrouped, and so do its staged uploads (`Staged`).
   pub async fn end(&self, thread: &str) {
     let sess = self
       .inner
@@ -725,11 +815,6 @@ impl Engine {
       .lock()
       .expect("engine lock")
       .remove(thread);
-    if let Some(sess) = &sess
-      && let Some(root) = sess.uploads.lock().expect("session lock").take()
-    {
-      remove_staged(&root, &sess.id);
-    }
     if let Some(sess) = sess
       && let Ok(link) = self.link_of(&sess)
     {
@@ -2743,25 +2828,83 @@ impl Engine {
         },
       )
       .await?;
-    // Chrome reads the file when the form is sent, not now: give it a copy
-    // that outlives the original, held until the session ends.
-    let uploads = ctx.scratch.join("uploads");
-    sweep_uploads(&uploads, Duration::from_secs(24 * 3600));
-    let staged: Vec<String> = stage_files(&uploads, &sess.id, &paths)?
-      .iter()
-      .map(|p| p.display().to_string())
-      .collect();
+    self.set_files(sess, link, tab, r, &paths).await?;
+    Ok(ToolOutcome::ok(format!(
+      "set {} on {r}. A copy is kept while this page is open (until its tab closes or leaves it, {} hours at most), so the original may be deleted before the form is sent.",
+      names.join(", "),
+      STAGED_MAX.as_secs() / 3600
+    )))
+  }
+
+  /// Sets `paths` on the file input `r`, as staged copies: Chrome reads the
+  /// files when the form is sent, not now, so the copies outlive the
+  /// originals and the session, kept while the page is there (`Staged`).
+  async fn set_files(
+    &self,
+    sess: &Session,
+    link: &Link,
+    tab: i64,
+    r: &str,
+    paths: &[PathBuf],
+  ) -> Result<(), String> {
+    let (dir, staged) = {
+      let mut kept = self.inner.staged.lock().expect("engine lock");
+      let (dir, files) = stage_files(&self.inner.uploads, &sess.id, paths)?;
+      kept.push(Staged {
+        dir: dir.clone(),
+        profile: sess.profile.clone(),
+        tab,
+        doc: None,
+        at: Instant::now(),
+      });
+      (dir, files)
+    };
+    let staged: Vec<String> = staged.iter().map(|p| p.display().to_string()).collect();
     let doc = sess
       .tabs
       .lock()
       .expect("tabs lock")
       .get(&tab)
       .and_then(|t| t.doc.clone());
-    sess
-      .uploads
-      .lock()
-      .expect("session lock")
-      .get_or_insert(uploads);
+    match self.set_staged(link, tab, r, doc.as_deref(), &staged).await {
+      Ok(()) => {
+        // The document they were set in: the snapshot's (markFile checked
+        // it is the page's), else the page's now.
+        let doc = match doc {
+          Some(d) => Some(d),
+          None => self
+            .page(link, tab, json!({"t": "info"}))
+            .await
+            .ok()
+            .and_then(|v| v["doc"].as_str().map(str::to_owned)),
+        };
+        if let Some(s) = self
+          .inner
+          .staged
+          .lock()
+          .expect("engine lock")
+          .iter_mut()
+          .find(|s| s.dir == dir)
+        {
+          s.doc = doc;
+        }
+        Ok(())
+      }
+      Err(e) => {
+        self.unstage(&dir);
+        Err(e)
+      }
+    }
+  }
+
+  async fn set_staged(
+    &self,
+    link: &Link,
+    tab: i64,
+    r: &str,
+    doc: Option<&str>,
+    staged: &[String],
+  ) -> Result<(), String> {
     let mark = format!("u{}", jiff::Timestamp::now().as_millisecond());
     self
       .page(
@@ -2792,10 +2935,7 @@ impl Engine {
       )
       .await;
     result?;
-    Ok(ToolOutcome::ok(format!(
-      "set {} on {r}. A copy is held until the session ends, so the original may be deleted before the form is sent.",
-      names.join(", ")
-    )))
+    Ok(())
   }
 
   async fn downloads(
@@ -3197,54 +3337,81 @@ fn outline(png: &[u8], rect: &Value, scale: f64) -> Option<Vec<u8>> {
   Some(out)
 }
 
-/// Copies `paths` into `<root>/<session>/<unique>/<basename>` (the site sees
-/// the same names), so a form sent later does not need the originals.
-fn stage_files(root: &Path, session: &str, paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+/// Copies `paths` into `<root>/<session>/<call>/<n>/<basename>` (the site
+/// sees the same names), so a form sent later does not need the originals:
+/// the call's directory and the copies. Directories are 0700 and copies
+/// 0600 from their creation.
+fn stage_files(
+  root: &Path,
+  session: &str,
+  paths: &[PathBuf],
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
   use std::sync::atomic::{AtomicU64, Ordering};
   static N: AtomicU64 = AtomicU64::new(0);
-  let call = format!(
+  let call = root.join(session).join(format!(
     "{}-{}",
     jiff::Timestamp::now().as_millisecond(),
     N.fetch_add(1, Ordering::Relaxed)
-  );
-  let mut out = Vec::new();
-  for (i, p) in paths.iter().enumerate() {
-    let dir = root.join(session).join(&call).join(i.to_string());
-    std::fs::create_dir_all(&dir).map_err(|e| format!("staging the upload: {e}"))?;
-    let name = p.file_name().ok_or("an upload path has no file name")?;
-    let to = dir.join(name);
-    std::fs::copy(p, &to).map_err(|e| format!("copying {} for upload: {e}", p.display()))?;
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600));
-    }
-    out.push(to);
+  ));
+  if let Some(parent) = root.parent() {
+    std::fs::create_dir_all(parent).map_err(|e| format!("staging the upload: {e}"))?;
   }
-  Ok(out)
-}
-
-/// Removes a session's staged copies.
-fn remove_staged(root: &Path, session: &str) {
-  let _ = std::fs::remove_dir_all(root.join(session));
-}
-
-/// Removes staged sessions untouched for `age` (left by a node that died).
-fn sweep_uploads(root: &Path, age: Duration) {
-  let Ok(rd) = std::fs::read_dir(root) else {
-    return;
-  };
-  for e in rd.flatten() {
-    let old = e
-      .metadata()
-      .and_then(|m| m.modified())
-      .ok()
-      .and_then(|t| t.elapsed().ok())
-      .is_some_and(|d| d > age);
-    if old {
-      let _ = std::fs::remove_dir_all(e.path());
+  private_dir(root)?;
+  private_dir(&root.join(session))?;
+  private_dir(&call)?;
+  let copies = (|| {
+    let mut out = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+      let dir = call.join(i.to_string());
+      private_dir(&dir)?;
+      let name = p.file_name().ok_or("an upload path has no file name")?;
+      let to = dir.join(name);
+      copy_private(p, &to)?;
+      out.push(to);
+    }
+    Ok(out)
+  })();
+  match copies {
+    Ok(out) => Ok((call, out)),
+    Err(e) => {
+      let _ = std::fs::remove_dir_all(&call);
+      Err(e)
     }
   }
+}
+
+/// A directory only the user opens: made 0700, or made so if it was there.
+fn private_dir(dir: &Path) -> Result<(), String> {
+  let mut b = std::fs::DirBuilder::new();
+  #[cfg(unix)]
+  std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+  match b.create(dir) {
+    Ok(()) => Ok(()),
+    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+          .map_err(|e| format!("staging the upload: {e}"))?;
+      }
+      Ok(())
+    }
+    Err(e) => Err(format!("staging the upload: {e}")),
+  }
+}
+
+/// Copies `from` to a new file `to`, 0600 from its creation (never the
+/// source's mode, not even for a moment).
+fn copy_private(from: &Path, to: &Path) -> Result<(), String> {
+  let err = |e: std::io::Error| format!("copying {} for upload: {e}", from.display());
+  let mut src = std::fs::File::open(from).map_err(err)?;
+  let mut o = std::fs::OpenOptions::new();
+  o.write(true).create_new(true);
+  #[cfg(unix)]
+  std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+  let mut dst = o.open(to).map_err(err)?;
+  std::io::copy(&mut src, &mut dst).map_err(err)?;
+  Ok(())
 }
 
 fn save_image(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -3444,20 +3611,258 @@ mod tests {
   use crate::api::Reply;
   use tokio::sync::mpsc;
 
+  #[cfg(unix)]
+  fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+  }
+
   #[test]
-  fn staged_uploads_outlive_the_original_and_are_removed() {
+  fn staged_copies_outlive_the_original_and_are_private() {
     let dir = tempfile::tempdir().unwrap();
     let orig = dir.path().join("passport.jpg");
     std::fs::write(&orig, b"scan").unwrap();
     let root = dir.path().join("uploads");
-    let staged = stage_files(&root, "s1", std::slice::from_ref(&orig)).unwrap();
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      std::fs::set_permissions(&orig, std::fs::Permissions::from_mode(0o644)).unwrap();
+      // A root made before, open to all: made private too.
+      std::fs::create_dir(&root).unwrap();
+      std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (call, staged) = stage_files(&root, "s1", std::slice::from_ref(&orig)).unwrap();
     std::fs::remove_file(&orig).unwrap();
     assert_eq!(staged[0].file_name().unwrap(), "passport.jpg");
     assert_eq!(std::fs::read(&staged[0]).unwrap(), b"scan");
-    sweep_uploads(&root, Duration::from_secs(3600));
-    assert!(staged[0].exists(), "a fresh session is not swept");
-    remove_staged(&root, "s1");
-    assert!(!staged[0].exists());
+    assert!(staged[0].starts_with(&call));
+    #[cfg(unix)]
+    {
+      assert_eq!(mode(&staged[0]), 0o600);
+      for d in [
+        root.clone(),
+        root.join("s1"),
+        call.clone(),
+        staged[0].parent().unwrap().to_owned(),
+      ] {
+        assert_eq!(mode(&d), 0o700, "{}", d.display());
+      }
+    }
+    // A failed copy leaves nothing.
+    let (call2, _) = stage_files(&root, "s1", &[]).unwrap();
+    std::fs::remove_dir(&call2).unwrap();
+    assert!(stage_files(&root, "s1", &[dir.path().join("missing.pdf")]).is_err());
+    assert_eq!(std::fs::read_dir(root.join("s1")).unwrap().count(), 1);
+  }
+
+  #[test]
+  fn the_uploads_left_from_before_a_start_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("downloads/uploads/s1/1-0/0");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("a.pdf"), b"x").unwrap();
+    let _b = Browsers::new(dir.path(), Default::default());
+    assert!(!dir.path().join("downloads/uploads").exists());
+  }
+
+  /// The pages of a fake extension's tabs: the document each shows (its
+  /// script's ID); a tab missing is closed.
+  type Pages = Arc<Mutex<HashMap<i64, String>>>;
+
+  /// A fake extension that sets files (logging the paths) and tells the
+  /// document a tab shows; a session `t1` with tabs 7, 8 and 9 at document
+  /// "d1" (7 current).
+  async fn upload_fixture(
+    dir: &std::path::Path,
+  ) -> (
+    Arc<Browsers>,
+    Arc<Link>,
+    Arc<Session>,
+    Pages,
+    Arc<Mutex<Vec<String>>>,
+  ) {
+    let b = Browsers::new(dir, Default::default());
+    let hello = r#"{"t":"hello","proto":1,"build":"dev","version":"0.1.0","profile":{"id":"abc","name":"","enabled":true},"browser":{"brand":"Google Chrome 153"},"sessions":[],"tabs":[]}"#;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let link = b.connect(hello, tx).unwrap();
+    let pages: Pages = Arc::new(Mutex::new(
+      [7, 8, 9]
+        .map(|t| (t, "d1".to_owned()))
+        .into_iter()
+        .collect(),
+    ));
+    let set = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+      let (l, b, pages, set) = (link.clone(), b.clone(), pages.clone(), set.clone());
+      tokio::spawn(async move {
+        while let Some(Reply::BrowserMsg(m)) = rx.recv().await {
+          let m: Value = serde_json::from_str(&m).unwrap();
+          let doc = m["tab"]
+            .as_i64()
+            .and_then(|t| pages.lock().unwrap().get(&t).cloned());
+          let result = match m["op"].as_str().unwrap() {
+            "page" => json!({"ok": true, "result": {"doc": doc}}),
+            "pageDoc" => match doc {
+              Some(d) => json!({"doc": d}),
+              None => json!({"closed": true}),
+            },
+            "cdp" => {
+              if m["method"] == "DOM.setFileInputFiles" {
+                for f in m["params"]["files"].as_array().unwrap() {
+                  set.lock().unwrap().push(f.as_str().unwrap().into());
+                }
+              }
+              json!({"root": {"nodeId": 1}, "nodeId": 2})
+            }
+            _ => json!({}),
+          };
+          // Tab 9's extension is older: it has no `pageDoc`.
+          let res = if m["op"] == "pageDoc" && m["tab"] == 9 {
+            json!({"t":"res","id":m["id"],"ok":false,"error":"unknown op pageDoc"})
+          } else {
+            json!({"t":"res","id":m["id"],"ok":true,"result":result})
+          };
+          b.incoming(&l, &res.to_string());
+        }
+      });
+    }
+    let asker = Asker {
+      approver: None,
+      read_only: false,
+      yolo: false,
+    };
+    let scratch = dir.join("scratch");
+    let ctx = CallCtx {
+      thread: "t1",
+      title: "t1".into(),
+      asker: &asker,
+      thread_id: None,
+      started: Instant::now(),
+      attended: true,
+      scratch: &scratch,
+      place: None,
+      cwd: None,
+    };
+    let (sess, _) = b.engine.session(&b, &ctx, None).await.unwrap();
+    for t in [7, 8, 9] {
+      sess.tabs.lock().unwrap().insert(t, Tab::default());
+    }
+    *sess.current.lock().unwrap() = Some(7);
+    (b, link, sess, pages, set)
+  }
+
+  /// The session ends at a detached thread's turn end, or idle: the page's
+  /// file input still points at the copy, and the form may be sent later.
+  #[tokio::test]
+  async fn a_session_end_keeps_the_staged_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let (b, link, sess, pages, set) = upload_fixture(dir.path()).await;
+    let staged = upload(dir.path(), &b, &link, &sess, &set, 7).await;
+    b.engine.end("t1").await;
+    assert!(
+      staged.exists(),
+      "the copy is kept after the session ends: the page still holds it"
+    );
+    // Followed still: the page closing removes it.
+    b.engine.check_staged(STAGED_MAX).await;
+    assert!(staged.exists());
+    pages.lock().unwrap().remove(&7);
+    b.engine.check_staged(STAGED_MAX).await;
+    assert!(!staged.exists());
+  }
+
+  /// Sets a file in `tab`'s page through the engine; the staged copy.
+  async fn upload(
+    dir: &Path,
+    b: &Browsers,
+    link: &Link,
+    sess: &Session,
+    set: &Mutex<Vec<String>>,
+    tab: i64,
+  ) -> PathBuf {
+    let orig = dir.join(format!("form{tab}.pdf"));
+    std::fs::write(&orig, b"pdf").unwrap();
+    b.engine
+      .set_files(sess, link, tab, "e1", std::slice::from_ref(&orig))
+      .await
+      .unwrap();
+    std::fs::remove_file(&orig).unwrap();
+    let staged = PathBuf::from(set.lock().unwrap().last().unwrap().clone());
+    assert!(staged.starts_with(dir.join("downloads/uploads")));
+    assert_eq!(std::fs::read(&staged).unwrap(), b"pdf");
+    staged
+  }
+
+  #[tokio::test]
+  async fn a_staged_upload_goes_with_its_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (b, link, sess, pages, set) = upload_fixture(dir.path()).await;
+    let in7 = upload(dir.path(), &b, &link, &sess, &set, 7).await;
+    let in8 = upload(dir.path(), &b, &link, &sess, &set, 8).await;
+    let in9 = upload(dir.path(), &b, &link, &sess, &set, 9).await;
+    assert_eq!(
+      b.engine.inner.staged.lock().unwrap()[0].doc.as_deref(),
+      Some("d1")
+    );
+    // The pages are there: all kept.
+    b.engine.check_staged(STAGED_MAX).await;
+    assert!(in7.exists() && in8.exists() && in9.exists());
+    // Tab 7 shows another document, tab 8 closed; tab 9 cannot be asked
+    // (an older extension): kept until the backstop.
+    pages.lock().unwrap().insert(7, "d2".into());
+    pages.lock().unwrap().remove(&8);
+    pages.lock().unwrap().insert(9, "d2".into());
+    b.engine.check_staged(STAGED_MAX).await;
+    assert!(!in7.exists() && !in8.exists());
+    assert!(in9.exists());
+    assert_eq!(b.engine.inner.staged.lock().unwrap().len(), 1);
+  }
+
+  #[tokio::test]
+  async fn a_staged_upload_is_removed_after_the_backstop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (b, link, sess, _pages, set) = upload_fixture(dir.path()).await;
+    let staged = upload(dir.path(), &b, &link, &sess, &set, 7).await;
+    // As if STAGED_MAX had passed.
+    b.engine.check_staged(Duration::ZERO).await;
+    assert!(
+      !staged.exists(),
+      "removed after STAGED_MAX, its page there or not"
+    );
+    assert!(
+      !staged
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .exists(),
+      "and its session's directory, empty"
+    );
+  }
+
+  /// Nothing removes a followed upload by its age on disk.
+  #[tokio::test]
+  async fn an_old_file_of_a_followed_upload_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (b, link, sess, _pages, set) = upload_fixture(dir.path()).await;
+    let staged = upload(dir.path(), &b, &link, &sess, &set, 7).await;
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+    let mut p = staged.clone();
+    std::fs::File::options()
+      .write(true)
+      .open(&p)
+      .unwrap()
+      .set_modified(old)
+      .unwrap();
+    while p.pop() && p != dir.path().join("downloads") {
+      let _ = std::fs::File::open(&p).and_then(|f| f.set_modified(old));
+    }
+    // Another upload, and the periodic check.
+    upload(dir.path(), &b, &link, &sess, &set, 8).await;
+    b.engine.check_staged(STAGED_MAX).await;
+    assert!(staged.exists());
   }
 
   #[test]

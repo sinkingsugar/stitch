@@ -375,7 +375,8 @@ impl Browsers {
       links: Mutex::default(),
       known: Mutex::new(known),
       next: AtomicU64::new(1),
-      engine: engine::Engine::new(settings),
+      // Uploads are staged beside the browser tools' other files.
+      engine: engine::Engine::new(settings, data.join("downloads").join("uploads")),
       changed: broadcast::channel(16).0,
     })
   }

@@ -215,6 +215,30 @@ function windows(chrome, store, { capture = false } = {}) {
 }
 
 const cases = {
+  // Issue nag2: a staged upload is kept while its page is there, in any tab
+  // (a session's stay open after it ends): its document, or closed.
+  async "pageDoc tells a tab's document, or that it closed, and nothing else"() {
+    const w = load({
+      slowMs: 0,
+      patch: chrome => {
+        chrome.tabs.get = async id => {
+          if (id === 8) throw new Error("No tab with id: 8.");
+          return { id, url: "https://example.com/", windowId: 1 };
+        };
+        chrome.tabs.sendMessage = async (id, msg) =>
+          msg.t === "info" ? { ok: true, result: { doc: `doc${id}`, url: "https://example.com/", title: "secret" } } : { ok: true, result: {} };
+      },
+    });
+    try {
+      const open = await w.call("pageDoc", { tab: 42 });
+      if (!open.ok || JSON.stringify(open.result) !== '{"doc":"doc42"}') throw new Error(`open: ${JSON.stringify(open)}`);
+      const closed = await w.call("pageDoc", { tab: 8 });
+      if (!closed.ok || closed.result.closed !== true) throw new Error(`closed: ${JSON.stringify(closed)}`);
+    } finally {
+      w.close();
+    }
+  },
+
   // Issue w8dh: a screenshot slower than the idle time was detached under
   // by the idle timer, twice (the retry too): "Detached while handling command."
   async "a slow screenshot is not detached under by the idle timer"() {
