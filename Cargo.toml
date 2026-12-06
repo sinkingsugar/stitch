@@ -32,3 +32,23 @@ netwatch = { git = "https://github.com/sinkingsugar/net-tools", rev = "3e5d643cd
 # keep full debug info.
 [profile.dev.package."*"]
 debug = "line-tables-only"
+
+# The signature schemes of peer identity (stitch-net's trust, design §2.6)
+# optimized in debug builds too: unoptimized, an Ed25519 + ML-DSA-65
+# verification takes ~10 ms, and trust's property tests verify thousands.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

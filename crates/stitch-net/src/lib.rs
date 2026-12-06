@@ -14,6 +14,7 @@ pub mod pq;
 mod proto;
 mod screen;
 mod seen;
+pub mod trust;
 
 pub use error::Error;
 pub use identity::{Peer, Peers, load_or_create_key};
