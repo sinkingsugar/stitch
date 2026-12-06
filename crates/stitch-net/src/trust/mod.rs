@@ -10,14 +10,18 @@
 //!   name, admissions, revocations, routes, device keys; the fleet pin.
 //! - `evaluate`: the roster, as a pure function of the pin and the set of
 //!   statements, within bounds (`Limits`), refusing whole what exceeds them.
+//! - `ingest`: what a store hands `evaluate`: any amount of raw records
+//!   read, junk dropped, each body once with one verified signature.
 
 mod evaluate;
+mod ingest;
 mod keys;
 mod statement;
 #[cfg(test)]
 mod tests;
 
 pub use evaluate::{Cache, Limits, Member, Overflow, Roster, RouteHint, evaluate, evaluate_with};
+pub use ingest::{Ingested, ingest};
 pub use keys::{
   DualSignature, FleetId, Hash, KeyBundle, KeyId, ML_DSA_65_PUBLIC, ML_DSA_65_SIGNATURE, NodeId,
   SUITE_1, SecretBundle,

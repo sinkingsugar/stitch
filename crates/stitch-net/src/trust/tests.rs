@@ -718,6 +718,192 @@ fn a_self_revocation_follows_carry_forwards() {
   assert!(has(&ev(&b.pin, &more), n, n.alt.public()));
 }
 
+/// An admin revoking its own device is a self-revocation too: after that
+/// admin is removed, and another admin (not knowing of the revocation)
+/// carries the device forward, the device stays revoked, in every order.
+#[test]
+fn an_admins_revocation_of_its_own_device_survives_its_removal() {
+  let d = devs();
+  let b = base();
+  let (seed, p, n) = (&d[0], &d[1], &d[3]);
+  let h1 = entry(&seed.key, &[b.g.hash()], &[seed, p]);
+  let p_in = admit(&seed.key, p, p.key.public(), 1, h1.hash());
+  let n_in = admit(&seed.key, n, n.key.public(), 1, h1.hash());
+  // p, an admin, revokes its own device with its own bundle.
+  let own = revoke(&p.key, p, 1, h1.hash());
+  // The seed, from h1 and stale: removes p as an admin and carries every
+  // node forward, p's device included.
+  let h2 = entry_re(
+    &seed.key,
+    &[h1.hash()],
+    &[adm(seed)],
+    vec![
+      reissue(seed, seed.key.public(), 2, Some((b.g.hash(), 1))),
+      reissue(p, p.key.public(), 2, Some((h1.hash(), 1))),
+      reissue(n, n.key.public(), 2, Some((h1.hash(), 1))),
+    ],
+  );
+  let all = [&b.g, &b.seed_in, &h1, &p_in, &n_in, &own, &h2.e, &h2.b];
+  in_every_order(&b.pin, &all, 51, |held, r| {
+    if held.contains(&&own) {
+      assert!(!r.access.contains_key(&p.node), "p's device came back");
+    }
+  });
+  let r = ev(&b.pin, &all);
+  assert!(has(&r, n, n.key.public()) && has(&r, seed, seed.key.public()));
+  // The same revocation as another admin's (the seed's own key, revoking
+  // p) would not follow that carry-forward if the seed were removed; as
+  // p's own it always does. A revocation of p by the seed, still listed,
+  // does too.
+  let by_seed = revoke(&seed.key, p, 1, h1.hash());
+  let r = ev(
+    &b.pin,
+    &[&b.g, &b.seed_in, &h1, &p_in, &n_in, &by_seed, &h2.e, &h2.b],
+  );
+  assert!(!r.access.contains_key(&p.node));
+}
+
+/// Fable's guard: a home workspace flooded with junk trust records (v1
+/// `peer` records, unsigned and badly signed statements, a rogue
+/// `authority` root, one body under a flood of signatures, oversized blobs,
+/// garbage, statements validly signed by an outsider's own key) changes
+/// nothing once ingested, and overflows nothing, though the raw set would.
+#[test]
+fn junk_records_change_nothing_and_overflow_nothing() {
+  let d = devs();
+  let b = base();
+  let (seed, n, out) = (&d[0], &d[3], &d[6]);
+  let h1 = entry_re(
+    &seed.key,
+    &[b.g.hash()],
+    &[adm(seed), adm(&d[1])],
+    vec![reissue(n, n.key.public(), 1, None)],
+  );
+  let p_in = admit(&seed.key, &d[1], d[1].key.public(), 1, h1.hash());
+  let cut = revoke(&seed.key, &d[4], 1, h1.hash());
+  let route = Signed::sign(
+    &n.key,
+    &Route {
+      version: VERSION,
+      fleet: FLEET,
+      node: n.node,
+      key: n.key.key_id(),
+      endpoint: [3; 32],
+      seq: 1,
+    },
+  );
+  let good: Vec<&Signed> = vec![&b.g, &b.seed_in, &h1.e, &h1.b, &p_in, &cut, &route];
+  let clean = ev(&b.pin, &good);
+  assert!(has(&clean, n, n.key.public()) && clean.routes.contains_key(&n.node));
+
+  let mut junk: Vec<Vec<u8>> = Vec::new();
+  // v1 `peer` records and garbage.
+  junk.push(b"name = \"evil\"\nendpoint = \"00ff\"\n".to_vec());
+  junk.push(vec![0xff; 300]);
+  junk.push(vec![]);
+  // Unsigned and badly signed statements, a rogue genesis and what it
+  // admits, an entry signed by an outsider on the real genesis.
+  let mut unsigned = admit(&seed.key, out, out.key.public(), 1, b.g.hash());
+  unsigned.sig = DualSignature {
+    ed25519: vec![],
+    ml_dsa_65: vec![],
+  };
+  junk.push(unsigned.to_bytes());
+  let mut bad = admit(&seed.key, out, out.key.public(), 1, b.g.hash());
+  bad.sig.ml_dsa_65[7] ^= 1;
+  junk.push(bad.to_bytes());
+  let rogue = genesis(FLEET, out);
+  junk.push(rogue.to_bytes());
+  junk.push(admit(&out.key, out, out.key.public(), 1, rogue.hash()).to_bytes());
+  junk.push(entry(&out.key, &[b.g.hash()], &[seed, out]).to_bytes());
+  // A batch no entry names, and one forged under the real entry's hash.
+  junk.push(batch(vec![reissue(out, out.key.public(), 9, None)]).to_bytes());
+  // One body (a real admission) under a flood of junk signatures, and a
+  // copy of a real revocation with a damaged one.
+  for i in 0..40u8 {
+    let mut s = p_in.clone();
+    s.sig.ml_dsa_65[i as usize] ^= 1;
+    s.sig.ed25519[0] ^= i;
+    junk.push(s.to_bytes());
+  }
+  let mut cut_bad = cut.clone();
+  cut_bad.sig.ed25519[3] ^= 1;
+  junk.push(cut_bad.to_bytes());
+  // Oversized: a real-looking statement past the size limit.
+  let mut huge = p_in.clone();
+  huge.body.extend(std::iter::repeat_n(0u8, MAX_STATEMENT));
+  junk.push(huge.to_bytes());
+  // Validly signed by the outsider's own key: admissions of itself under
+  // the real genesis, a self-revocation of a member it is not, routes.
+  for seq in 1..=60 {
+    junk.push(admit(&out.key, out, out.key.public(), seq, b.g.hash()).to_bytes());
+  }
+  junk.push(revoke(&out.key, n, 99, b.g.hash()).to_bytes());
+  // Exact duplicates of good records.
+  for s in &good {
+    junk.push(s.to_bytes());
+  }
+
+  let mut raw: Vec<Vec<u8>> = good.iter().map(|s| s.to_bytes()).collect();
+  raw.extend(junk);
+  // The raw set, evaluated as it is, overflows (the signature flood).
+  let parsed: Vec<Signed> = raw
+    .iter()
+    .filter_map(|r| Signed::from_bytes(r).ok())
+    .collect();
+  assert!(matches!(
+    evaluate(&b.pin, &parsed),
+    Err(Overflow::Signatures(_))
+  ));
+  // Ingested, in any order: exactly the good set's roster, well within
+  // even a handshake's per-body limit.
+  let mut rng = Rng(61);
+  for _ in 0..8 {
+    rng.shuffle(&mut raw);
+    let mut cache = Cache::default();
+    let got = ingest(&b.pin, raw.iter().map(Vec::as_slice), &mut cache);
+    assert_eq!(got.statements.len(), good.len(), "{:?}", got.dropped);
+    let mut want: Vec<Signed> = good.iter().map(|s| (*s).clone()).collect();
+    want.sort_by_key(|s| s.hash());
+    assert_eq!(
+      got.statements.iter().map(Signed::hash).collect::<Vec<_>>(),
+      want.iter().map(Signed::hash).collect::<Vec<_>>()
+    );
+    let r = evaluate(&b.pin, &got.statements).unwrap();
+    assert_eq!(r.access, clean.access);
+    assert_eq!(r.admins, clean.admins);
+    assert_eq!(r.routes, clean.routes);
+    assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+    Limits {
+      sigs_per_body: 1,
+      ..Limits::LOCAL
+    }
+    .check(&got.statements)
+    .unwrap();
+  }
+}
+
+/// On generated fleets (within the limits), ingest keeps what decides:
+/// the roster from the ingested set is the raw set's.
+#[test]
+fn ingest_keeps_the_roster() {
+  for seed in 200..212u64 {
+    let w = world(seed, 36);
+    let raw: Vec<Vec<u8>> = w.statements.iter().map(Signed::to_bytes).collect();
+    let mut cache = Cache::default();
+    let got = ingest(&w.pin, raw.iter().map(Vec::as_slice), &mut cache);
+    let a = evaluate(&w.pin, &w.statements).unwrap();
+    let b = evaluate(&w.pin, &got.statements).unwrap();
+    assert_eq!(a.access, b.access, "seed {seed}");
+    assert_eq!(a.admins, b.admins, "seed {seed}");
+    assert_eq!(a.heads, b.heads, "seed {seed}");
+    assert_eq!(a.conflicts, b.conflicts, "seed {seed}");
+    assert_eq!(a.routes, b.routes, "seed {seed}");
+    assert_eq!(a.devices, b.devices, "seed {seed}");
+    assert_eq!(a.name_clashes, b.name_clashes, "seed {seed}");
+  }
+}
+
 // --- Review regressions: endorsed self-rotation ------------------------
 
 /// 2a: the only admin rotates its own bundle; the fleet keeps access.

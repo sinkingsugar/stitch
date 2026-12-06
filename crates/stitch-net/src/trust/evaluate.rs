@@ -218,7 +218,13 @@ impl Cache {
     self.seen.is_empty()
   }
 
-  fn verify(&mut self, bundle: &KeyBundle, domain: &str, body: &[u8], sig: &DualSignature) -> bool {
+  pub(super) fn verify(
+    &mut self,
+    bundle: &KeyBundle,
+    domain: &str,
+    body: &[u8],
+    sig: &DualSignature,
+  ) -> bool {
     let mut h = blake3::Hasher::new_derive_key("stitch trust verification cache 1");
     h.update(domain.as_bytes());
     h.update(&[0]);
@@ -286,7 +292,7 @@ struct Bodies {
   batch: BTreeMap<Hash, ReissuedBatch>,
 }
 
-fn decode_body<T: Body>(
+pub(super) fn decode_body<T: Body>(
   pin: &FleetPin,
   hash: Hash,
   bytes: &[u8],
@@ -678,7 +684,25 @@ pub fn evaluate_with<'s>(
 ) -> Result<Roster, Overflow> {
   let statements: Vec<&Signed> = statements.into_iter().collect();
   limits.check(statements.iter().copied())?;
+  Ok(evaluate_inner(
+    pin,
+    statements,
+    cache,
+    limits,
+    &mut BTreeSet::new(),
+  ))
+}
 
+/// The evaluation itself; `used` gets the hashes of the statements it took
+/// (valid entries and their batches, well-formed admissions and
+/// revocations, routes and device keys of members): what `ingest` keeps.
+pub(super) fn evaluate_inner(
+  pin: &FleetPin,
+  statements: Vec<&Signed>,
+  cache: &mut Cache,
+  limits: &Limits,
+  used: &mut BTreeSet<Hash>,
+) -> Roster {
   let mut rejected = BTreeMap::new();
   let mut bodies = Bodies::default();
   for s in statements {
@@ -722,6 +746,7 @@ pub fn evaluate_with<'s>(
       .collect()
   };
   let astar = chain.astar(&all);
+  used.extend(chain.entries.iter().map(|e| e.hash));
 
   // Admissions: re-issues of valid entries whose batch is held, then
   // separate ones.
@@ -767,6 +792,7 @@ pub fn evaluate_with<'s>(
       rejected.insert(bh, why);
       continue;
     }
+    used.insert(bh);
     let by = e.body.attributor();
     for (r, source) in items {
       let c = Content {
@@ -804,6 +830,7 @@ pub fn evaluate_with<'s>(
       key: a.bundle.key_id(),
       legacy_endpoint: a.legacy_endpoint,
     };
+    used.insert(*h);
     let o = Origin {
       by: a.signer,
       entry: None,
@@ -827,27 +854,38 @@ pub fn evaluate_with<'s>(
       .admins
       .get(&r.signer)
       .is_some_and(|(_, b)| p.signed_by(b, cache));
-    let only = if as_admin {
-      None
-    } else {
-      // A node revoking itself, with a bundle one of its admissions binds.
-      match own_bundles.get(&(r.node, r.signer)) {
-        Some(b) if p.signed_by(b, cache) => Some(r.signer),
-        _ => {
-          rejected.insert(
-            *h,
-            "not signed by an admin of its authority nor by the node".into(),
-          );
-          continue;
-        }
-      }
-    };
-    revs.entry(r.node).or_default().push(Rev {
-      through_seq: r.through_seq,
-      authority: ri,
-      by: r.signer,
-      only,
-    });
+    // A node revoking itself, with a bundle one of its admissions binds:
+    // judged apart from being an admin, so an admin revoking its own
+    // device keeps the self-revocation's effect (it follows every
+    // carry-forward) after it is removed as an admin.
+    let own = own_bundles
+      .get(&(r.node, r.signer))
+      .is_some_and(|b| p.signed_by(b, cache));
+    if !as_admin && !own {
+      rejected.insert(
+        *h,
+        "not signed by an admin of its authority nor by the node".into(),
+      );
+      continue;
+    }
+    used.insert(*h);
+    let node_revs = revs.entry(r.node).or_default();
+    if as_admin {
+      node_revs.push(Rev {
+        through_seq: r.through_seq,
+        authority: ri,
+        by: r.signer,
+        only: None,
+      });
+    }
+    if own {
+      node_revs.push(Rev {
+        through_seq: r.through_seq,
+        authority: ri,
+        by: r.signer,
+        only: Some(r.signer),
+      });
+    }
   }
 
   // Coverage, node by node. A carry-forward names its root (the
@@ -959,6 +997,7 @@ pub fn evaluate_with<'s>(
       rejected.insert(*h, "bad signature".into());
       continue;
     }
+    used.insert(*h);
     let hint = RouteHint {
       endpoint: r.endpoint,
       seq: r.seq,
@@ -978,13 +1017,14 @@ pub fn evaluate_with<'s>(
       rejected.insert(*h, "bad signature".into());
       continue;
     }
+    used.insert(*h);
     let e = devices.entry(d.node).or_insert((d.seq, d.x25519));
     if (d.seq, d.x25519) > *e {
       *e = (d.seq, d.x25519);
     }
   }
 
-  Ok(Roster {
+  Roster {
     heads,
     admins: astar.into_iter().map(|(k, (n, _))| (k, n)).collect(),
     access,
@@ -993,5 +1033,5 @@ pub fn evaluate_with<'s>(
     routes,
     devices: devices.into_iter().map(|(n, (_, k))| (n, k)).collect(),
     rejected,
-  })
+  }
 }
