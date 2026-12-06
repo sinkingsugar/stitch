@@ -7991,10 +7991,13 @@ dependencies = [
 name = "stitch-vault"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "fastcdc",
  "futures-util",
  "hex",
  "jiff",
+ "ml-dsa",
+ "rand_core 0.10.1",
  "reqwest",
  "ring",
  "rustls",
@@ -8004,6 +8007,7 @@ dependencies = [
  "stitch-store",
  "thiserror 2.0.21",
  "tokio",
+ "x-wing",
  "x25519-dalek",
  "zeroize",
 ]
@@ -9844,6 +9848,20 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "x-wing"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01576e56599d01d75c5efcd5b30fa5de29e776f5a225e43fbf8c92c7302d4c8b"
+dependencies = [
+ "kem",
+ "ml-kem",
+ "sha3",
+ "shake",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

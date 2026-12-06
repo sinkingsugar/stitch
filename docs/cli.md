@@ -1776,11 +1776,11 @@ Options:
 ```text
 Admit another device (this node must be an admin). An admin admitted this way is a writer for 7 days first
 
-Usage: stitch vault admit [OPTIONS] <DEVICE> <SEAL>
+Usage: stitch vault admit [OPTIONS] <PUBLIC> <SEAL>
 
 Arguments:
-  <DEVICE>
-  <SEAL>
+  <PUBLIC>  The device's dual signing key (base64url, as `stitch vault join` prints it)
+  <SEAL>    The device's sealing key (base64url)
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]

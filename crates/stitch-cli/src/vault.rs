@@ -37,7 +37,9 @@ pub enum VaultCommand {
   /// Admit another device (this node must be an admin). An admin admitted this way
   /// is a writer for 7 days first.
   Admit {
-    device: String,
+    /// The device's dual signing key (base64url, as `stitch vault join` prints it).
+    public: String,
+    /// The device's sealing key (base64url).
     seal: String,
     #[arg(long, default_value = "writer")]
     role: String,
@@ -158,18 +160,18 @@ pub fn run(cli: &Cli, action: &VaultCommand) -> Result<()> {
         );
         println!(
           "  stitch vault admit {} {} --role {r}",
-          local.config.device, local.config.seal
+          local.config.public, local.config.seal
         );
       }
     }
     VaultCommand::Admit {
-      device,
+      public,
       seal,
       role: r,
     } => {
       let local = opened(cli)?;
-      let s = rt.block_on(local.admit(device, seal, role(r)?))?;
-      println!("admitted {device} as {r} (statement {})", s.seq);
+      let s = rt.block_on(local.admit(public, seal, role(r)?))?;
+      println!("admitted {} as {r} (statement {})", s.device, s.seq);
       if r == "admin" {
         println!("as a writer for now: admin after 7 days unless cancelled (any admin or the kit)");
       }
@@ -207,10 +209,13 @@ pub fn run(cli: &Cli, action: &VaultCommand) -> Result<()> {
       if let Some(r) = &s.refused {
         println!("WARNING: the membership log has a refused statement: {r}");
       }
-      if !s.kit_envelope_problems.is_empty() {
+      if s.rotation_due {
+        println!("WRITES BLOCKED: a rotation is due (an admin node rotates; or use the kit)");
+      }
+      if !s.key_problems.is_empty() {
         println!(
-          "WARNING: the kit's envelopes in statements {:?} do not check out: rotate keys",
-          s.kit_envelope_problems
+          "WARNING: kit envelopes or history links in statements {:?} do not check out: rotate keys",
+          s.key_problems
         );
       }
       match &s.last_backup {
