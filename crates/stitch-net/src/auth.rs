@@ -185,7 +185,7 @@ impl V2 {
   }
 
   /// Too many failed attempts from `remote` lately.
-  fn throttled(&self, remote: &EndpointId) -> bool {
+  pub(crate) fn throttled(&self, remote: &EndpointId) -> bool {
     let f = self.failures.lock().expect("failures lock");
     f.get(remote)
       .is_some_and(|(at, n)| at.elapsed() < Duration::from_secs(60) && *n >= MAX_FAILURES)
@@ -225,54 +225,101 @@ impl V2 {
   }
 }
 
+/// The v2 state of `dir` when a fleet is pinned there. A pinned node
+/// without `legacy.toml` starts with an empty legacy list, never a fresh
+/// freeze.
+fn load_v2(dir: &Path) -> Result<Option<V2>> {
+  let Some(id) = Identity::load(dir)? else {
+    return Ok(None);
+  };
+  let path = Legacy::path(dir);
+  // Never frozen afresh here (Fable's review of step 4): the v1 peers
+  // now include `peer` records anyone could write since, and a lost
+  // file would undo the cutoff. The genesis and the pin write
+  // `legacy.toml` before `fleet.toml`; without it a pinned node has
+  // no legacy peer at all.
+  let legacy = match Legacy::load(&path)? {
+    Some(l) => l,
+    None => {
+      eprintln!(
+        "identity: {} missing on a pinned node: no v1 peer is let in",
+        path.display()
+      );
+      let l = Legacy::default();
+      l.save(&path)?;
+      l
+    }
+  };
+  Ok(Some(V2::new(id, legacy)))
+}
+
 impl NodeState {
   /// Loads Peer identity v2 from `dir` (`<data>/identity`): only a node
   /// that pinned a fleet there speaks `/2`; without the pin it is exactly
   /// as before. A pinned node without `legacy.toml` starts with an empty
   /// legacy list (no `/1` at all), never a fresh freeze.
   pub fn with_identity(mut self, dir: &Path) -> Result<Self> {
-    if let Some(id) = Identity::load(dir)? {
-      let path = Legacy::path(dir);
-      // Never frozen afresh here (Fable's review of step 4): the v1 peers
-      // now include `peer` records anyone could write since, and a lost
-      // file would undo the cutoff. The genesis and the pin write
-      // `legacy.toml` before `fleet.toml`; without it a pinned node has
-      // no legacy peer at all.
-      let legacy = match Legacy::load(&path)? {
-        Some(l) => l,
-        None => {
-          eprintln!(
-            "identity: {} missing on a pinned node: no v1 peer is let in",
-            path.display()
-          );
-          let l = Legacy::default();
-          l.save(&path)?;
-          l
-        }
-      };
-      self.v2 = Some(V2::new(id, legacy));
+    self.identity_dir = Some(dir.to_owned());
+    if let Some(v2) = load_v2(dir)? {
+      let _ = self.v2_cell.set(v2);
     }
     Ok(self)
   }
 
+  /// Peer identity v2, once a fleet is pinned (at start, or live since).
+  pub(crate) fn v2(&self) -> Option<&V2> {
+    self.v2_cell.get()
+  }
+
+  /// Where this node's identity is (`<data>/identity`), when it has one.
+  pub fn identity_dir(&self) -> Option<&Path> {
+    self.identity_dir.as_deref()
+  }
+
+  /// Pins live (design §2.6, *Zero-touch migration*): a node that just
+  /// wrote `fleet.toml` (its genesis, or `stitch/migrate/2`) speaks `/2`
+  /// from now on, in this process, without a restart: nothing running (a
+  /// turn, a connection, a sync) is cut: the next operation with a peer
+  /// it now holds upgraded dials it on `/2`, and a `/1` connection kept
+  /// with one is closed at the next trust check, as a roster change
+  /// closes it. Whether it was activated now (false: pinned already, or
+  /// no `fleet.toml`). Blocking.
+  pub fn activate_identity(&self) -> Result<bool> {
+    let Some(dir) = self.identity_dir.clone() else {
+      return Ok(false);
+    };
+    if self.v2().is_some() {
+      return Ok(false);
+    }
+    let Some(v2) = load_v2(&dir)? else {
+      return Ok(false);
+    };
+    let fresh = self.v2_cell.set(v2).is_ok();
+    if fresh {
+      self.forget_trusted();
+      let _ = self.trust();
+    }
+    Ok(fresh)
+  }
+
   /// This node's v2 node ID, once it pinned a fleet.
   pub fn node_id(&self) -> Option<NodeId> {
-    self.v2.as_ref().map(|v| v.id.node)
+    self.v2().map(|v| v.id.node)
   }
 
   /// This node's v2 identity, once it pinned a fleet.
   pub fn identity(&self) -> Option<&Identity> {
-    self.v2.as_ref().map(|v| &v.id)
+    self.v2().map(|v| &v.id)
   }
 
   /// The frozen legacy list, once a fleet is pinned.
   pub fn legacy(&self) -> Option<Legacy> {
-    self.v2.as_ref().map(V2::legacy)
+    self.v2().map(V2::legacy)
   }
 
   /// Turns `/1` off for good (`stitch fleet legacy disable`).
   pub fn disable_legacy(&self) -> Result<()> {
-    let v2 = self.v2.as_ref().ok_or_else(no_pin)?;
+    let v2 = self.v2().ok_or_else(no_pin)?;
     v2.update_legacy(|l| !std::mem::replace(&mut l.disabled, true));
     Ok(())
   }
@@ -280,8 +327,7 @@ impl NodeState {
   /// Statements verified so far, kept in `identity/verified/`.
   pub fn verified_len(&self) -> usize {
     self
-      .v2
-      .as_ref()
+      .v2()
       .map_or(0, |v| v.store.lock().expect("store lock").len())
   }
 
@@ -290,7 +336,7 @@ impl NodeState {
   /// caller arriving during one waits for it and shares it). Blocking: it
   /// reads the index.
   pub fn trust(&self) -> Option<Arc<Trust>> {
-    let v2 = self.v2.as_ref()?;
+    let v2 = self.v2()?;
     if let Some(t) = v2.fresh() {
       return Some(t);
     }
@@ -334,7 +380,7 @@ impl NodeState {
   /// §7, step 5): its legacy endpoint and route endpoints are refused on
   /// `/1` from now on, saved at once.
   fn mark_upgraded(&self, roster: &Roster) {
-    let Some(v2) = &self.v2 else { return };
+    let Some(v2) = self.v2() else { return };
     let me = v2.id.node;
     v2.update_legacy(|l| {
       let mut changed = false;
@@ -354,7 +400,7 @@ impl NodeState {
   /// A frozen peer no longer among the v1 peers trusted (a v1 `revoke`,
   /// removed from the local list) leaves the legacy list for good.
   fn shrink_legacy(&self) {
-    let Some(v2) = &self.v2 else { return };
+    let Some(v2) = self.v2() else { return };
     // The trust records' read just indexed the home workspace.
     let Ok(v1) = self.v1_peers_with(false) else {
       return;
@@ -397,7 +443,7 @@ impl NodeState {
     trust: &Trust,
     carried: &[Signed],
   ) -> Result<(Roster, Cache)> {
-    let v2 = self.v2.as_ref().ok_or_else(no_pin)?;
+    let v2 = self.v2().ok_or_else(no_pin)?;
     let pin = v2.id.pin;
     let mut scratch = Cache::scratch(v2.cache.clone(), HANDSHAKE_SCRATCH);
     let held: std::collections::HashSet<Hash> =
@@ -453,7 +499,7 @@ impl NodeState {
 
   /// A handshake succeeded: its signature checks join the node's cache.
   pub(crate) fn keep_checks(&self, scratch: Cache) {
-    if let Some(v2) = &self.v2 {
+    if let Some(v2) = self.v2() {
       v2.cache.lock().expect("cache lock").absorb(scratch);
     }
   }
@@ -743,7 +789,7 @@ async fn initiate_inner(
   local: EndpointId,
   to: NodeId,
 ) -> Result<Authed> {
-  let v2 = state.v2.as_ref().ok_or_else(no_pin)?;
+  let v2 = state.v2().ok_or_else(no_pin)?;
   require_hybrid(conn)?;
   let e = exported(conn, alpn)?;
   let st = state.clone();
@@ -865,7 +911,7 @@ pub(crate) async fn respond(
   alpn: &[u8],
   local: EndpointId,
 ) -> Result<Authed> {
-  let Some(v2) = state.v2.as_ref() else {
+  let Some(v2) = state.v2() else {
     conn.close(1u32.into(), b"no fleet pinned");
     return Err(no_pin());
   };
@@ -923,7 +969,7 @@ async fn respond_inner(
   mut s: SendStream,
   mut r: RecvStream,
 ) -> Result<(Authed, SendStream, DualSignature, Cache)> {
-  let v2 = state.v2.as_ref().ok_or_else(no_pin)?;
+  let v2 = state.v2().ok_or_else(no_pin)?;
   let e = exported(conn, alpn)?;
   let me = v2.id.node;
   let my_key = v2.id.secret.key_id();
@@ -1028,4 +1074,4 @@ async fn respond_inner(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

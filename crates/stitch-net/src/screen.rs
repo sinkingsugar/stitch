@@ -392,7 +392,7 @@ impl ProtocolHandler for ScreenProtocolHandler2 {
     let authed = match auth::respond(&self.state, &conn, SCREEN_ALPN_2, self.id).await {
       Ok(a) => a,
       Err(e) => {
-        if self.state.v2.is_some() {
+        if self.state.v2().is_some() {
           eprintln!("stitch/screen/2 from {}: {e}", conn.remote_id().fmt_short());
         }
         return Ok(());

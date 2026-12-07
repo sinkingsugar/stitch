@@ -15,6 +15,7 @@ pub mod fleet;
 mod identity;
 pub mod legacy;
 mod link;
+mod migrate;
 mod node;
 mod pair;
 mod pair2;
@@ -32,6 +33,9 @@ pub use auth::{
 pub use error::Error;
 pub use identity::{Peer, Peers, load_or_create_key};
 pub use link::{Net, PeerReport, PeerSync, RepoState};
+pub use migrate::{
+  Journal as MigrateJournal, MIGRATE_ALPN, Outcome as MigrateOutcome, SeedProgress,
+};
 pub use node::{
   Answerer, AskError, BlobPolicy, Discovery, Event, NodeState, Policy, SessionReport, bind,
 };

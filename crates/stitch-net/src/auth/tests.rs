@@ -19,16 +19,16 @@ use crate::trust::{
 };
 use crate::{Peer, Peers};
 
-const POLICY: Policy = Policy {
+pub(crate) const POLICY: Policy = Policy {
   blobs: BlobPolicy::Lazy,
 };
 
-fn home_repo() -> RepoId {
+pub(crate) fn home_repo() -> RepoId {
   "home".parse().unwrap()
 }
 
 /// A fleet: its seed (the only admin), the genesis, the pin.
-struct Fleet {
+pub(crate) struct Fleet {
   seed: SecretBundle,
   seed_node: NodeId,
   genesis: Signed,
@@ -128,15 +128,15 @@ impl Fleet {
 }
 
 /// A node's identities: its iroh key, node ID and bundle.
-struct Who {
-  name: &'static str,
-  key: SecretKey,
-  node: NodeId,
-  secret: SecretBundle,
+pub(crate) struct Who {
+  pub(crate) name: &'static str,
+  pub(crate) key: SecretKey,
+  pub(crate) node: NodeId,
+  pub(crate) secret: SecretBundle,
 }
 
 impl Who {
-  fn new(name: &'static str) -> Who {
+  pub(crate) fn new(name: &'static str) -> Who {
     Who {
       name,
       key: SecretKey::generate(),
@@ -157,21 +157,21 @@ impl Who {
   }
 }
 
-struct T {
-  net: Net,
-  key: SecretKey,
+pub(crate) struct T {
+  pub(crate) net: Net,
+  pub(crate) key: SecretKey,
 }
 
 impl T {
-  fn state(&self) -> &Arc<NodeState> {
+  pub(crate) fn state(&self) -> &Arc<NodeState> {
     self.net.state()
   }
 
-  fn home(&self) -> RecordRoot {
+  pub(crate) fn home(&self) -> RecordRoot {
     self.state().home().unwrap()
   }
 
-  fn addr(&self) -> EndpointAddr {
+  pub(crate) fn addr(&self) -> EndpointAddr {
     let port = self
       .net
       .endpoint()
@@ -183,27 +183,30 @@ impl T {
     EndpointAddr::new(self.key.public()).with_ip_addr(([127, 0, 0, 1], port).into())
   }
 
-  fn pooled(&self, key: &PeerKey) -> bool {
+  pub(crate) fn pooled(&self, key: &PeerKey) -> bool {
     self.state().pool.lock().unwrap().has(key)
   }
 }
 
 /// How a test node is made.
 #[derive(Default)]
-struct Opts<'a> {
+pub(crate) struct Opts<'a> {
   /// The fleet it pinned (none: unpinned, as before v2).
-  fleet: Option<&'a Fleet>,
+  pub(crate) fleet: Option<&'a Fleet>,
   /// Statements kept in its identity directory.
-  statements: Vec<&'a Signed>,
+  pub(crate) statements: Vec<&'a Signed>,
   /// Its local list of v1 peers.
-  peers: Vec<&'a Who>,
+  pub(crate) peers: Vec<&'a Who>,
   /// Only X25519 offered in its TLS.
-  classical: bool,
+  pub(crate) classical: bool,
   /// A build before `/2`: it serves only `/1`.
-  v1_only: bool,
+  pub(crate) v1_only: bool,
   /// The global cap on unauthenticated handshakes (default
   /// `MAX_HANDSHAKES`).
-  handshakes: Option<usize>,
+  pub(crate) handshakes: Option<usize>,
+  /// Where the node's migration events are written (`Event::Migrated`,
+  /// `Event::MigrationComplete`), one line each.
+  pub(crate) events: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 fn write_identity(dir: &Path, who: &Who, fleet: &Fleet, statements: &[&Signed]) {
@@ -223,7 +226,7 @@ fn write_identity(dir: &Path, who: &Who, fleet: &Fleet, statements: &[&Signed]) 
   }
 }
 
-async fn spawn(d: &Path, who: &Who, o: Opts<'_>) -> T {
+pub(crate) async fn spawn(d: &Path, who: &Who, o: Opts<'_>) -> T {
   let dir = d.join(who.name);
   // Opened again when it exists (a node restarted).
   let root = RecordRoot::open(&dir.join("home"))
@@ -261,7 +264,27 @@ async fn spawn(d: &Path, who: &Who, o: Opts<'_>) -> T {
   .with_identity(&dir.join("identity"))
   .unwrap();
   state.serves_v2 = !o.v1_only;
-  if let (Some(cap), Some(v2)) = (o.handshakes, state.v2.as_mut()) {
+  if let Some(events) = o.events.clone() {
+    state.observer = Some(Box::new(move |e| {
+      let line = match e {
+        crate::node::Event::Migrated {
+          name,
+          fingerprint,
+          remaining,
+          ..
+        } => format!(
+          "migrated {name} {fingerprint} remaining [{}]",
+          remaining.join(",")
+        ),
+        crate::node::Event::MigrationComplete { peers } => {
+          format!("complete [{}]", peers.join(","))
+        }
+        _ => return,
+      };
+      events.lock().unwrap().push(line);
+    }));
+  }
+  if let (Some(cap), Some(v2)) = (o.handshakes, state.v2_cell.get_mut()) {
     v2.handshakes = Arc::new(tokio::sync::Semaphore::new(cap));
   }
   let crypto = if o.classical {
@@ -280,7 +303,7 @@ async fn spawn(d: &Path, who: &Who, o: Opts<'_>) -> T {
   }
 }
 
-fn note(t: &T, text: &str) {
+pub(crate) fn note(t: &T, text: &str) {
   let name: NodeName = t.state().node.clone();
   t.home()
     .publish(
@@ -297,7 +320,7 @@ fn b64(s: &Signed) -> String {
 }
 
 /// Writes a trust record into a node's home workspace.
-fn record(t: &T, kind: &str, field: &str, s: &Signed) {
+pub(crate) fn record(t: &T, kind: &str, field: &str, s: &Signed) {
   let name: NodeName = t.state().node.clone();
   t.home()
     .publish(
@@ -311,7 +334,7 @@ fn record(t: &T, kind: &str, field: &str, s: &Signed) {
   t.state().forget_trusted();
 }
 
-async fn trust_of(t: &T) -> Arc<Trust> {
+pub(crate) async fn trust_of(t: &T) -> Arc<Trust> {
   let st = t.state().clone();
   tokio::task::spawn_blocking(move || st.trust())
     .await
@@ -320,7 +343,7 @@ async fn trust_of(t: &T) -> Arc<Trust> {
 }
 
 /// Dials `node` at `to` on `alpn` and authenticates, as `Net` does.
-async fn auth_to(from: &T, to: &T, node: NodeId, alpn: &[u8]) -> Result<Authed> {
+pub(crate) async fn auth_to(from: &T, to: &T, node: NodeId, alpn: &[u8]) -> Result<Authed> {
   match from
     .net
     .dial_v2(&to.addr(), node, alpn, Some(Duration::from_secs(10)))
@@ -1365,7 +1388,7 @@ async fn junk_handshakes_leave_the_shared_cache_alone() {
   .await;
   auth_to(&tb, &ta, a.node, NODE_ALPN_2).await.unwrap();
   let keys = || -> Vec<[u8; 32]> {
-    let v2 = ta.state().v2.as_ref().unwrap();
+    let v2 = ta.state().v2().unwrap();
     v2.cache.lock().unwrap().keys().copied().collect()
   };
   let before = keys();
@@ -1417,7 +1440,7 @@ async fn junk_handshakes_leave_the_shared_cache_alone() {
 
 /// Handlers that count what reaches them (a question is what carries a
 /// remote shell).
-fn counting_handlers(t: &T) -> Arc<std::sync::atomic::AtomicUsize> {
+pub(crate) fn counting_handlers(t: &T) -> Arc<std::sync::atomic::AtomicUsize> {
   use std::sync::atomic::{AtomicUsize, Ordering};
   let n = Arc::new(AtomicUsize::new(0));
   let (q, s) = (n.clone(), n.clone());
@@ -1434,7 +1457,7 @@ fn counting_handlers(t: &T) -> Arc<std::sync::atomic::AtomicUsize> {
 
 /// What a copy of `who`'s `node.key` (its endpoint ID), unpinned, gets
 /// from `to` on `/1`: shell (a question), sync and screen, each refused.
-async fn v1_refused_everything(d: &Path, who: &Who, to: &T, tag: &'static str) {
+pub(crate) async fn v1_refused_everything(d: &Path, who: &Who, to: &T, tag: &'static str) {
   let copy = spawn(
     d,
     &Who {
@@ -1637,11 +1660,11 @@ async fn the_cutoff_is_one_way_and_survives_a_restart() {
 
 // --- Slice 2: stitch/pair/2, genesis, migration ------------------------
 
-fn id_dir(d: &Path, who: &Who) -> std::path::PathBuf {
+pub(crate) fn id_dir(d: &Path, who: &Who) -> std::path::PathBuf {
   d.join(who.name).join("identity")
 }
 
-fn local_addrs(t: &T) -> Vec<std::net::SocketAddr> {
+pub(crate) fn local_addrs(t: &T) -> Vec<std::net::SocketAddr> {
   t.addr().ip_addrs().copied().collect()
 }
 
@@ -1698,7 +1721,7 @@ async fn enroll(d: &Path, inviter: &T, t: T, who: &Who, existing: bool, peers: V
   .await
 }
 
-fn node_of(d: &Path, who: &Who) -> NodeId {
+pub(crate) fn node_of(d: &Path, who: &Who) -> NodeId {
   std::fs::read_to_string(id_dir(d, who).join("node-id"))
     .unwrap()
     .trim()

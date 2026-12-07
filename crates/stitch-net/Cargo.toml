@@ -16,6 +16,7 @@ data-encoding = "2.11.1"
 # pure Rust (no aws-lc-sys, no C), so they build for iOS and visionOS too.
 ed25519-dalek = "3.0.0"
 iroh = "1.3.0"
+jiff = "0.2.38"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 futures-util = "0.3.34"
 # stitch/pair/2 (src/pair2.rs): the ticket secret keys HMAC-SHA-256 tags,
@@ -42,7 +43,6 @@ toml = "1.1.8"
 zeroize = "1.9.1"
 
 [dev-dependencies]
-jiff = "0.2.38"
 tempfile = "3.27.0"
 
 # The interoperability tests against rustls' stock aws-lc-rs provider

@@ -1326,6 +1326,16 @@ pub fn configured_name(data_dir: String) -> Option<String> {
   Config::load(Path::new(&data_dir)).ok()?.node
 }
 
+/// The fleet's designated migration seed (a node name or endpoint ID of
+/// this node's peers) from the app's own build configuration, for Peer
+/// identity v2's zero-touch migration (design §2.6): used when the node's
+/// `[fleet] migration_seed` names none; `None` takes it back. Given before
+/// or after `Stitch.open`. Never from anything synced.
+#[uniffi::export]
+pub fn set_migration_seed(seed: Option<String>) {
+  stitch_node::fleet_migrate::set_seed(seed);
+}
+
 /// Where edge talk's app group container is (`group.fragcolor.edge-talk`,
 /// as `FileManager.containerURL` resolves it), given before `Stitch.open`:
 /// the `edge-talk` skill reads edge talk's database there, read-only.

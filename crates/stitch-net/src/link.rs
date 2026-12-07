@@ -237,11 +237,23 @@ impl Net {
         },
       )
     };
-    let router = match (state.serves_v2, state.v2.is_some(), legacy_left) {
+    // `stitch/migrate/2` beside them on every build that serves `/2`: only
+    // a node made its fleet's migration seed answers it (design §2.6,
+    // *Zero-touch migration*), which it may become while it runs.
+    let migrate = |b: RouterBuilder| {
+      b.accept(
+        crate::migrate::MIGRATE_ALPN,
+        crate::migrate::MigrateHandler {
+          state: state.clone(),
+          id,
+        },
+      )
+    };
+    let router = match (state.serves_v2, state.v2().is_some(), legacy_left) {
       (false, _, _) => v1(builder),
-      (true, true, false) => pair1(pair2(v2(builder))),
-      (true, true, true) => v1(pair2(v2(builder))),
-      (true, false, _) => pair2(v2(v1(builder))),
+      (true, true, false) => migrate(pair1(pair2(v2(builder)))),
+      (true, true, true) => migrate(v1(pair2(v2(builder)))),
+      (true, false, _) => migrate(pair2(v2(v1(builder)))),
     };
     Net {
       router: router.spawn(),
@@ -275,7 +287,7 @@ impl Net {
   /// pinned one and the endpoint routes to a node with access (it is then
   /// dialed on `/2`), else the endpoint (`/1`, as before).
   pub(crate) async fn peer_key(&self, peer: &EndpointId) -> PeerKey {
-    if self.state.v2.is_none() {
+    if self.state.v2().is_none() {
       return PeerKey::Endpoint(*peer);
     }
     let (st, id) = (self.state.clone(), *peer);
@@ -357,7 +369,7 @@ impl Net {
   /// Whether this node may speak `/1` with `peer`: always unpinned; pinned,
   /// only with a peer of the frozen legacy list not upgraded.
   pub(crate) async fn v1_allowed(&self, peer: &EndpointId) -> bool {
-    if self.state.v2.is_none() {
+    if self.state.v2().is_none() {
       return true;
     }
     let (st, id) = (self.state.clone(), *peer);
@@ -1082,7 +1094,7 @@ impl ProtocolHandler for Handler2 {
     let authed = match auth::respond(&self.state, &conn, NODE_ALPN_2, self.id).await {
       Ok(a) => a,
       Err(e) => {
-        if self.state.v2.is_some() {
+        if self.state.v2().is_some() {
           eprintln!("stitch/node/2 from {}: {e}", conn.remote_id().fmt_short());
         }
         return Ok(());
@@ -1109,7 +1121,15 @@ async fn serve_conn(state: Arc<NodeState>, conn: Connection, peer: String) {
     let conn = conn.clone();
     tokio::spawn(async move {
       let result = match serve_stream(&state, &peer, &conn, send, recv).await {
-        Ok(Some(report)) => Ok(report),
+        Ok(Some(report)) => {
+          // A sync over a verified `/2` connection: the seed counts the
+          // peer as moved (design §2.6, *Zero-touch migration*).
+          if conn.alpn() == NODE_ALPN_2 && state.is_migration_seed() {
+            let (st, p) = (state.clone(), peer.clone());
+            let _ = tokio::task::spawn_blocking(move || st.note_v2_sync(&p)).await;
+          }
+          Ok(report)
+        }
         Ok(None) => return,
         Err(e) => Err(e),
       };

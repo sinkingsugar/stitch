@@ -34,6 +34,7 @@ mod error;
 pub mod events;
 pub mod failed;
 mod fixer;
+pub mod fleet_migrate;
 pub mod folders;
 pub mod fork;
 pub mod github;

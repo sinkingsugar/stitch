@@ -115,11 +115,36 @@ pub struct Config {
   /// Digests (design §2.25): the per-thread summaries the quick model keeps.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub digests: Option<DigestSettings>,
+  /// The fleet's identity (design §2.6, Peer identity v2): the designated
+  /// migration seed of a zero-touch migration.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub fleet: Option<FleetSettings>,
   /// What every shell on this node gets as environment variables, before
   /// a place's own `[env]` (design §2.19): `GITHUB_TOKEN =
   /// "secret:github"`, `"var:<name>"`, or a value as written.
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub env: BTreeMap<String, String>,
+}
+
+/// `[fleet]`: Peer identity v2's zero-touch migration (design §2.6,
+/// *Zero-touch migration*).
+///
+/// ```toml
+/// [fleet]
+/// migration_seed = "mac"   # a node name or endpoint ID of this node's v1
+///                          # peers, or this node's own: the one seed of
+///                          # the fleet's migration (unset: no migration)
+/// ```
+///
+/// This node's own configuration, never a synced record: the seed is
+/// the trust root of the migration. On the node it names, the genesis is
+/// made live and `stitch/migrate/2` served; on any other node of its
+/// frozen legacy list, the node moves to the seed's fleet by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetSettings {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub migration_seed: Option<String>,
 }
 
 /// `[notifications]`: what this node shows on its own desktop, beside

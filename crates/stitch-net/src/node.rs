@@ -64,6 +64,20 @@ pub enum Event {
   },
   /// A node joined through an invitation.
   Paired(Peer),
+  /// This node, the fleet's migration seed, committed a peer's
+  /// `stitch/migrate/2` admission (design §2.6, *Zero-touch migration*):
+  /// published, so it spreads, and the peer's `/1` is cut.
+  Migrated {
+    name: String,
+    node: String,
+    /// Its bundle's fingerprint.
+    fingerprint: String,
+    /// The frozen legacy peers still on `/1` here.
+    remaining: Vec<String>,
+  },
+  /// Every peer of the seed's frozen legacy list is upgraded and has
+  /// completed a verified `/2` sync with it.
+  MigrationComplete { peers: Vec<String> },
 }
 
 type Observer = Box<dyn Fn(&Event) + Send + Sync>;
@@ -126,7 +140,12 @@ pub struct NodeState {
   pub serves_v2: bool,
   /// Peer identity v2, once a fleet is pinned (`with_identity`); `None`:
   /// the node is exactly as before (design §2.6, "no pin, no change").
-  pub(crate) v2: Option<crate::auth::V2>,
+  pub(crate) v2_cell: OnceLock<crate::auth::V2>,
+  /// `<data>/identity` (`with_identity`): where a fleet pinned live is
+  /// read from (`activate_identity`).
+  pub(crate) identity_dir: Option<PathBuf>,
+  /// `stitch/migrate/2` (design §2.6, *Zero-touch migration*).
+  pub(crate) migration: crate::migrate::Migration,
 }
 
 impl NodeState {
@@ -161,7 +180,9 @@ impl NodeState {
       pool: Mutex::new(crate::link::Pool::default()),
       speaks: crate::proto::VERSION,
       serves_v2: true,
-      v2: None,
+      v2_cell: OnceLock::new(),
+      identity_dir: None,
+      migration: crate::migrate::Migration::default(),
     }
   }
 
@@ -404,7 +425,7 @@ impl NodeState {
       return Ok(peers.clone());
     }
     let v1 = self.v1_peers()?;
-    let out = match &self.v2 {
+    let out = match self.v2() {
       None => v1,
       Some(v2) => {
         let trust = self.trust();
@@ -498,7 +519,7 @@ impl NodeState {
   /// The trusted peers are read afresh at the next connection.
   pub fn forget_trusted(&self) {
     *self.trusted.lock().expect("trusted lock") = None;
-    if let Some(v2) = &self.v2 {
+    if let Some(v2) = self.v2() {
       v2.forget();
     }
   }
@@ -510,7 +531,7 @@ impl NodeState {
     self.forget_trusted();
     // The `/1` connections kept of a node no longer trusted on `/1`: on a
     // pinned node, any not on the legacy list still (an upgraded peer).
-    let ids: std::collections::HashSet<String> = match &self.v2 {
+    let ids: std::collections::HashSet<String> = match self.v2() {
       None => match self.known_peers() {
         Ok(peers) => peers.into_iter().map(|p| p.id).collect(),
         Err(_) => return,
@@ -526,7 +547,7 @@ impl NodeState {
     // `/2`: a node no longer admitted with the bundle it authenticated
     // with loses its connections (all of them when the roster overflowed).
     // Judged on what each carried in its authentication, as then.
-    if self.v2.is_some() {
+    if self.v2().is_some() {
       let held = self.pool.lock().expect("pool lock").authenticated();
       let trust = self.trust();
       let gone = held
@@ -575,7 +596,7 @@ impl NodeState {
   /// One not among the peers kept is looked for afresh: a node admitted a
   /// moment ago (its `peer` record just synced) is let in at once.
   pub fn allows(&self, id: &EndpointId) -> Option<String> {
-    if let Some(v2) = &self.v2 {
+    if let Some(v2) = self.v2() {
       // The roster first: a node upgraded a moment ago is marked now.
       let _ = self.trust();
       return v2.legacy().allows_v1(&id.to_string()).map(str::to_owned);
@@ -702,6 +723,7 @@ pub(crate) async fn bind_with(
     crate::auth::NODE_ALPN_2.to_vec(),
     crate::auth::SCREEN_ALPN_2.to_vec(),
     crate::pair2::PAIR_ALPN_2.to_vec(),
+    crate::migrate::MIGRATE_ALPN.to_vec(),
   ]);
   if let Some(port) = port {
     builder = builder

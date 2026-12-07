@@ -61,6 +61,9 @@ pub fn now_ms() -> i64 {
     .unwrap_or(0)
 }
 
+/// The kind of a node's sealing-key record (design §2.19).
+const SEAL_KEY_KIND: &str = "seal-key";
+
 fn b64(s: &Signed) -> String {
   data_encoding::BASE64.encode(&s.to_bytes())
 }
@@ -250,10 +253,15 @@ pub fn genesis(
   // The legacy list before the pin, durably: a crash between the two
   // leaves an unpinned node (the list unused, frozen again by the next
   // genesis), never a pinned one without its list. A new genesis over a
-  // pinned one keeps the list (it only shrinks).
+  // pinned one keeps the list (it only shrinks); one that finds no
+  // `legacy.toml` starts with an empty list, never a fresh freeze, which
+  // would take in `peer` records written since (as `with_identity` and
+  // `pin_welcome` do; Fable's review of steps 3 and 4).
   let legacy_path = Legacy::path(identity);
-  if !replace || Legacy::load(&legacy_path)?.is_none() {
+  if !replace {
     Legacy::freeze(&state.v1_peers()?).save(&legacy_path)?;
+  } else if Legacy::load(&legacy_path)?.is_none() {
+    Legacy::default().save(&legacy_path)?;
   }
   publish_entry(state, identity, &g, None)?;
   publish_admission(state, identity, &adm)?;
@@ -467,7 +475,7 @@ pub struct Status {
 
 impl NodeState {
   fn v2_parts(&self) -> Result<(&crate::auth::Identity, Arc<Trust>, Roster)> {
-    let v2 = self.v2.as_ref().ok_or_else(no_pin)?;
+    let v2 = self.v2().ok_or_else(no_pin)?;
     let trust = self
       .trust()
       .ok_or_else(|| Error::Config("trust unreadable".into()))?;
@@ -501,13 +509,13 @@ impl NodeState {
   /// Whether `node` is this node's, or used by any statement it knows
   /// (`node_id_in_use`).
   pub(crate) fn node_id_taken(&self, node: &NodeId) -> bool {
-    let Some(v2) = &self.v2 else { return false };
+    let Some(v2) = self.v2() else { return false };
     *node == v2.id.node || self.trust().is_none_or(|t| node_id_in_use(&t, node))
   }
 
   /// The fleet's state.
   pub fn fleet_status(&self) -> Result<Status> {
-    let v2 = self.v2.as_ref().ok_or_else(no_pin)?;
+    let v2 = self.v2().ok_or_else(no_pin)?;
     let trust = self
       .trust()
       .ok_or_else(|| Error::Config("trust unreadable".into()))?;
@@ -726,6 +734,160 @@ impl NodeState {
       home: self.home().map(|h| h.repo().to_string()),
       admission: adm.hash(),
     })
+  }
+
+  /// Signs the admission `stitch/migrate/2` holds for a peer of the frozen
+  /// legacy list (design §2.6, *Zero-touch migration*): under this admin's
+  /// head, at a seq above any known for `node`, binding `legacy_endpoint`.
+  /// Nothing is published: the seed keeps it until the peer confirms over
+  /// `/2`. Refused when the name is taken by another node with access or
+  /// the node ID is already used.
+  pub(crate) fn sign_migration_admission(
+    &self,
+    name: &str,
+    node: NodeId,
+    bundle: &KeyBundle,
+    legacy_endpoint: [u8; 32],
+  ) -> Result<Signed> {
+    let (id, trust, roster, head) = self.as_admin()?;
+    let _: stitch_records::NodeName = name
+      .parse()
+      .map_err(|_| Error::Refused(format!("`{name}` is not a valid node name")))?;
+    bundle
+      .check()
+      .map_err(|_| Error::Refused("not a valid bundle".into()))?;
+    if roster.access.values().any(|m| m.name == name) {
+      return Err(Error::Refused(format!(
+        "the name `{name}` is taken by a node with access already"
+      )));
+    }
+    if node == id.node || node_id_in_use(&trust, &node) {
+      return Err(Error::Refused(
+        "that node ID is already another node's: refused".into(),
+      ));
+    }
+    let all: Vec<Signed> = trust
+      .ingested
+      .statements
+      .iter()
+      .chain(&trust.ingested.pending)
+      .cloned()
+      .collect();
+    Ok(Signed::sign(
+      &id.secret,
+      &Admission {
+        version: VERSION,
+        fleet: id.pin.fleet,
+        node,
+        name: name.to_owned(),
+        bundle: bundle.clone(),
+        seq: max_seq(&all, &node) + 1,
+        authority: head,
+        issued_at: now_ms(),
+        legacy_endpoint: Some(legacy_endpoint),
+        signer: id.secret.key_id(),
+      },
+    ))
+  }
+
+  /// Publishes an admission `stitch/migrate/2` held, once its peer
+  /// confirmed over `/2`: as a `peer` record in the home workspace, which
+  /// spreads it (and with it the per-peer `/1` cutoff).
+  pub(crate) fn publish_migration_admission(&self, admission: &Signed) -> Result<()> {
+    let v2 = self.v2().ok_or_else(no_pin)?;
+    publish_admission(self, &v2.id.dir, admission)
+  }
+
+  /// Signs, with this node's current bundle, the X25519 keys its own
+  /// latest `device` (push, VoIP) and `seal-key` records give, when their
+  /// `statement` is missing or not this bundle's: each such record is
+  /// written again, every other field kept, with the statement (design
+  /// §2.6, *Zero-touch migration*: pushes and sealed secrets do not drop
+  /// when a node pins, nobody having to register again). How many were
+  /// written. Blocking.
+  pub fn resign_device_keys(&self) -> Result<usize> {
+    let Some(v2) = self.v2() else { return Ok(0) };
+    let Some(home) = self.home() else {
+      return Ok(0);
+    };
+    let mut written = 0;
+    for kind in [kinds::DEVICE, SEAL_KEY_KIND] {
+      let latest = {
+        let mut index = self.index.lock().expect("index lock");
+        index.refresh(&home)?;
+        let mut rs: Vec<_> = index
+          .records(Some(kind))?
+          .into_iter()
+          .filter(|r| r.node == self.node.as_str())
+          .collect();
+        rs.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
+        rs.pop()
+      };
+      let Some(r) = latest else { continue };
+      let Some(key) = r.fields.get("key").and_then(|v| v.as_str()) else {
+        continue;
+      };
+      let Ok(Ok(x)) = data_encoding::BASE64
+        .decode(key.trim().as_bytes())
+        .map(<[u8; 32]>::try_from)
+      else {
+        continue;
+      };
+      let signed_here = r
+        .fields
+        .get("statement")
+        .and_then(|v| v.as_str())
+        .and_then(|t| data_encoding::BASE64.decode(t.trim().as_bytes()).ok())
+        .and_then(|b| Signed::from_bytes(&b).ok())
+        .is_some_and(|s| {
+          s.decode::<DeviceKey>().is_ok_and(|d| {
+            s.kind == Kind::Device
+              && d.fleet == v2.id.pin.fleet
+              && d.node == v2.id.node
+              && d.key == v2.id.secret.key_id()
+              && d.x25519 == x
+              && v2
+                .id
+                .secret
+                .public()
+                .verify(s.kind.domain(), &s.body, &s.sig)
+          })
+        });
+      if signed_here {
+        continue;
+      }
+      let statement = b64(&device_key(v2.id.pin.fleet, v2.id.node, &v2.id.secret, x));
+      let mut draft = Draft::new(kind, Author::node(self.node.clone()))?;
+      if let Some(fields) = r.fields.as_object() {
+        for (k, v) in fields {
+          if k != "statement"
+            && let Some(s) = v.as_str()
+          {
+            draft = draft.field(k, s)?;
+          }
+        }
+      }
+      draft = draft.field("statement", statement.as_str())?;
+      if kind == SEAL_KEY_KIND {
+        draft = draft.body(format!(
+          "# {}'s sealing key\n\nWhat other nodes seal secrets for it with.\n",
+          self.node
+        ));
+      }
+      // After the record it replaces, so it is the latest.
+      let now = jiff::Timestamp::now();
+      let at = if r.created >= now {
+        r.created
+          .checked_add(jiff::SignedDuration::from_millis(1))
+          .unwrap_or(now)
+      } else {
+        now
+      };
+      home.publish_at(&self.node, draft, at)?;
+      self.index.lock().expect("index lock").refresh(&home)?;
+      written += 1;
+    }
+    Ok(written)
   }
 
   /// Revokes a node through its highest known seq, under this admin's
@@ -983,7 +1145,9 @@ impl NodeState {
   /// its roster holds does not name `endpoint` (a new iroh key, a first
   /// start after enrolling). Whether it wrote one. Blocking.
   pub fn ensure_route(&self, endpoint: EndpointId) -> Result<bool> {
-    let Some(v2) = &self.v2 else { return Ok(false) };
+    let Some(v2) = self.v2() else {
+      return Ok(false);
+    };
     let Some(trust) = self.trust() else {
       return Ok(false);
     };
@@ -1004,7 +1168,7 @@ impl NodeState {
 
   /// Publishes this node's route (where to dial it), signed by its bundle.
   pub fn publish_route(&self, endpoint: EndpointId) -> Result<()> {
-    let v2 = self.v2.as_ref().ok_or_else(no_pin)?;
+    let v2 = self.v2().ok_or_else(no_pin)?;
     let local = Local {
       node: v2.id.node,
       secret: SecretBundle::from_seeds(&v2.id.secret.to_seeds()),
@@ -1017,7 +1181,7 @@ impl NodeState {
   /// bundle, base64, for a `device` or `seal-key` record's `statement`;
   /// `None` when no fleet is pinned (the record stays as it always was).
   pub fn sign_device_key(&self, x25519: &[u8; 32]) -> Option<String> {
-    let v2 = self.v2.as_ref()?;
+    let v2 = self.v2()?;
     Some(b64(&device_key(
       v2.id.pin.fleet,
       v2.id.node,
@@ -1033,7 +1197,7 @@ impl NodeState {
   /// until it enrolls), or a key signed (`statement`) by the current
   /// bundle of the node with access of that name; anything else, never.
   pub fn device_key_ok(&self, node: &str, x25519_b64: &str, statement: Option<&str>) -> bool {
-    let Some(v2) = &self.v2 else { return true };
+    let Some(v2) = self.v2() else { return true };
     if node == self.node.as_str() {
       return true;
     }

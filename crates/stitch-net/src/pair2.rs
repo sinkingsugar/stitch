@@ -258,8 +258,7 @@ impl Net {
   ) -> Result<Ticket2> {
     let state = self.state();
     let v2 = state
-      .v2
-      .as_ref()
+      .v2()
       .ok_or_else(|| Error::Config("no fleet pinned: `stitch fleet genesis` first".into()))?;
     let trust = state
       .trust()
@@ -485,7 +484,7 @@ impl std::fmt::Debug for Pair2Handler {
 
 impl ProtocolHandler for Pair2Handler {
   async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
-    let Some(v2) = self.state.v2.as_ref() else {
+    let Some(v2) = self.state.v2() else {
       conn.close(1u32.into(), b"no fleet pinned");
       return Ok(());
     };
@@ -529,7 +528,7 @@ impl ProtocolHandler for Pair2Handler {
 impl Pair2Handler {
   async fn serve(&self, conn: &Connection) -> Result<()> {
     let state = &self.state;
-    let v2 = state.v2.as_ref().ok_or_else(crate::auth::no_pin)?;
+    let v2 = state.v2().ok_or_else(crate::auth::no_pin)?;
     let e = exported(conn)?;
     let (mut s, mut r) = conn.accept_bi().await.map_err(Error::net)?;
     let joiner_bundle = match recv(&mut r, MAX_HELLO).await? {

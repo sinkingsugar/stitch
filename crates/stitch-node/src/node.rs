@@ -3054,12 +3054,30 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
   // A peer's sync that brought records: answers, cancellations,
   // assignments and memory for this node.
   let (synced, mut arrived) = mpsc::unbounded_channel::<()>();
-  state.observer = Some(Box::new(move |e| {
-    if let stitch_net::Event::Session { result: Ok(r), .. } = e
-      && !r.received.is_empty()
-    {
+  // What the migration seed tells the user (design §2.6, *Zero-touch
+  // migration*): each device it admits, and the end.
+  let (migrated, told) = mpsc::unbounded_channel::<crate::fleet_migrate::Told>();
+  state.observer = Some(Box::new(move |e| match e {
+    stitch_net::Event::Session { result: Ok(r), .. } if !r.received.is_empty() => {
       let _ = synced.send(());
     }
+    stitch_net::Event::Migrated {
+      name,
+      node,
+      fingerprint,
+      remaining,
+    } => {
+      let _ = migrated.send(crate::fleet_migrate::Told::Migrated {
+        name: name.clone(),
+        node: node.clone(),
+        fingerprint: fingerprint.clone(),
+        remaining: remaining.clone(),
+      });
+    }
+    stitch_net::Event::MigrationComplete { peers } => {
+      let _ = migrated.send(crate::fleet_migrate::Told::Complete(peers.clone()));
+    }
+    _ => {}
   }));
   // What comes into the repositories, pushed to the other nodes
   // (`push_changes`).
@@ -3415,6 +3433,13 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     });
   }
 
+  // Zero-touch migration to Peer identity v2, when trusted configuration
+  // names a seed (design §2.6): nothing otherwise.
+  tokio::spawn(crate::fleet_migrate::run(
+    shared.clone(),
+    told,
+    shutdown.subscribe(),
+  ));
   // Every change pushed to the peers within seconds (design §2.6); what
   // another process indexed found by polling.
   tokio::spawn(push_changes(shared.clone(), changes, shutdown.subscribe()));
