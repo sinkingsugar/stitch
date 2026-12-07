@@ -228,15 +228,24 @@ impl V2 {
 impl NodeState {
   /// Loads Peer identity v2 from `dir` (`<data>/identity`): only a node
   /// that pinned a fleet there speaks `/2`; without the pin it is exactly
-  /// as before. A pinned node without `legacy.toml` freezes its legacy
-  /// list now, from the v1 peers it trusts.
+  /// as before. A pinned node without `legacy.toml` starts with an empty
+  /// legacy list (no `/1` at all), never a fresh freeze.
   pub fn with_identity(mut self, dir: &Path) -> Result<Self> {
     if let Some(id) = Identity::load(dir)? {
       let path = Legacy::path(dir);
+      // Never frozen afresh here (Fable's review of step 4): the v1 peers
+      // now include `peer` records anyone could write since, and a lost
+      // file would undo the cutoff. The genesis and the pin write
+      // `legacy.toml` before `fleet.toml`; without it a pinned node has
+      // no legacy peer at all.
       let legacy = match Legacy::load(&path)? {
         Some(l) => l,
         None => {
-          let l = Legacy::freeze(&self.v1_peers()?);
+          eprintln!(
+            "identity: {} missing on a pinned node: no v1 peer is let in",
+            path.display()
+          );
+          let l = Legacy::default();
           l.save(&path)?;
           l
         }

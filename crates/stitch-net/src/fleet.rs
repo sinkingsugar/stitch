@@ -247,8 +247,12 @@ pub fn genesis(
       let _ = std::fs::rename(&v, identity.join(format!("verified.replaced-{}", now_ms())));
     }
   }
+  // The legacy list before the pin, durably: a crash between the two
+  // leaves an unpinned node (the list unused, frozen again by the next
+  // genesis), never a pinned one without its list. A new genesis over a
+  // pinned one keeps the list (it only shrinks).
   let legacy_path = Legacy::path(identity);
-  if Legacy::load(&legacy_path)?.is_none() {
+  if !replace || Legacy::load(&legacy_path)?.is_none() {
     Legacy::freeze(&state.v1_peers()?).save(&legacy_path)?;
   }
   publish_entry(state, identity, &g, None)?;
@@ -398,6 +402,26 @@ pub(crate) fn max_seq(statements: &[Signed], node: &NodeId) -> u64 {
   max
 }
 
+/// Whether `node` is already used by any statement this node knows: an
+/// admission (with access or not, pending included), a re-issue, an admin
+/// of an authority entry.
+fn node_id_in_use(trust: &Trust, node: &NodeId) -> bool {
+  trust
+    .ingested
+    .statements
+    .iter()
+    .chain(&trust.ingested.pending)
+    .any(|s| match s.kind {
+      Kind::Admission => s.decode::<Admission>().is_ok_and(|a| a.node == *node),
+      Kind::Authority => s
+        .decode::<Authority>()
+        .is_ok_and(|a| a.admins.iter().any(|ad| ad.node == *node)),
+      Kind::Batch => postcard::from_bytes::<ReissuedBatch>(&s.body)
+        .is_ok_and(|b| b.items.iter().any(|i| i.node == *node)),
+      _ => false,
+    })
+}
+
 /// The root a carry-forward of `node`'s current admission names.
 fn root_of(statements: &[Signed], node: &NodeId, authority: Hash, seq: u64) -> Source {
   // A re-issue of the entry `authority` carrying it: its own source.
@@ -474,6 +498,13 @@ impl NodeState {
     Ok((id, trust, roster, head))
   }
 
+  /// Whether `node` is this node's, or used by any statement it knows
+  /// (`node_id_in_use`).
+  pub(crate) fn node_id_taken(&self, node: &NodeId) -> bool {
+    let Some(v2) = &self.v2 else { return false };
+    *node == v2.id.node || self.trust().is_none_or(|t| node_id_in_use(&t, node))
+  }
+
   /// The fleet's state.
   pub fn fleet_status(&self) -> Result<Status> {
     let v2 = self.v2.as_ref().ok_or_else(no_pin)?;
@@ -532,6 +563,21 @@ impl NodeState {
     Ok(st)
   }
 
+  /// What a joiner needs to check this inviter, and nothing else (Fable's
+  /// review of step 4: the fleet's statements go only in the welcome,
+  /// after the joiner proved the secret): the authority entries from the
+  /// genesis to this node's admission's authority, that admission (or the
+  /// batch re-issuing it) and this node's route.
+  pub fn inviter_chain(&self) -> Result<Vec<Signed>> {
+    let (id, trust, roster) = self.v2_parts()?;
+    Ok(trust::carry(
+      &trust.ingested.statements,
+      &roster,
+      &id.node,
+      &Default::default(),
+    ))
+  }
+
   /// Every statement this node holds verified (a welcome's).
   pub fn welcome_statements(&self) -> Result<Vec<Signed>> {
     let (_, trust, _) = self.v2_parts()?;
@@ -552,6 +598,7 @@ impl NodeState {
     bundle: &KeyBundle,
     legacy_endpoint: Option<[u8; 32]>,
     reason: Reason,
+    existing: bool,
   ) -> Result<(Signed, Option<Signed>)> {
     let (id, trust, roster, head) = self.as_admin()?;
     let _: stitch_records::NodeName = name
@@ -560,23 +607,39 @@ impl NodeState {
     bundle
       .check()
       .map_err(|_| Error::Refused("not a valid bundle".into()))?;
-    // The node keeps its ID when its name is already admitted.
-    let existing = roster
+    // A node ID is never taken from what the joiner says when it is
+    // already someone's (Fable's review of step 4): only a re-enrollment
+    // the user asked for (`existing`) keeps one, and then it is the
+    // member's of that name, picked here.
+    let member = roster
       .access
       .iter()
       .find(|(_, m)| m.name == name)
       .map(|(n, m)| (*n, m.clone()));
-    let node = existing.as_ref().map_or(node, |(n, _)| *n);
-    if node == id.node && existing.is_none() {
-      return Err(Error::Refused("that is this node's own ID".into()));
-    }
-    if let Some((_, m)) = &existing
+    let node = match &member {
+      Some(_) if !existing => {
+        return Err(Error::Refused(format!(
+          "the name `{name}` is taken by another node"
+        )));
+      }
+      Some((n, _)) => *n,
+      None => {
+        if node == id.node || node_id_in_use(&trust, &node) {
+          return Err(Error::Refused(
+            "that node ID is already another node's: refused".into(),
+          ));
+        }
+        node
+      }
+    };
+    if let Some((_, m)) = &member
       && m.key == bundle.key_id()
     {
       return Err(Error::Refused(format!(
         "`{name}` is admitted with this bundle already"
       )));
     }
+    let existing = member;
     let all: Vec<Signed> = trust
       .ingested
       .statements
@@ -643,12 +706,15 @@ impl NodeState {
         req.bundle.key_id().fingerprint()
       )));
     }
+    // The user named the device and read its fingerprint: a member of
+    // that name keeps its node ID (a lost or compromised bundle).
     let (adm, _) = self.fleet_admit(
       &req.name,
       req.node,
       &req.bundle,
       req.legacy_endpoint,
       reason,
+      true,
     )?;
     self.forget_trusted();
     let mut statements = self.welcome_statements()?;
@@ -1094,9 +1160,15 @@ pub fn pin_welcome(
       source: e,
     })?;
   }
+  // Before the pin, durably (as in `genesis`): frozen afresh while no
+  // fleet is pinned here; under the same pin kept as it is (empty if lost,
+  // never frozen again).
   let legacy_path = Legacy::path(identity);
-  if Legacy::load(&legacy_path)?.is_none() {
+  let pinned = FleetPin::load(&identity.join("fleet.toml"))?.is_some();
+  if !pinned {
     Legacy::freeze(v1).save(&legacy_path)?;
+  } else if Legacy::load(&legacy_path)?.is_none() {
+    Legacy::default().save(&legacy_path)?;
   }
   for s in &ingested.statements {
     Store::keep_file(identity, s)?;

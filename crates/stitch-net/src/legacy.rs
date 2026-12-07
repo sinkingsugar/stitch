@@ -15,6 +15,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Peer, Result};
 
+/// Writes `path` whole and durably: a temporary file, synced, renamed
+/// into place, the directory synced (the cutoff and the pin must survive a
+/// crash or a power loss as written).
+pub(crate) fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
+  use std::io::Write;
+  let io = |source| Error::Io {
+    path: path.display().to_string(),
+    source,
+  };
+  let parent = path.parent().unwrap_or(Path::new("."));
+  std::fs::create_dir_all(parent).map_err(io)?;
+  let tmp = path.with_extension("toml.tmp");
+  {
+    let mut f = std::fs::File::create(&tmp).map_err(io)?;
+    f.write_all(bytes).map_err(io)?;
+    f.sync_all().map_err(io)?;
+  }
+  std::fs::rename(&tmp, path).map_err(io)?;
+  if let Ok(d) = std::fs::File::open(parent) {
+    let _ = d.sync_all();
+  }
+  Ok(())
+}
+
 /// One peer of the frozen list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegacyPeer {
@@ -71,9 +95,7 @@ impl Legacy {
     if let Some(parent) = path.parent() {
       std::fs::create_dir_all(parent).map_err(io)?;
     }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(io)
+    crate::legacy::write_durably(path, text.as_bytes())
   }
 
   /// The list frozen from the v1 peers trusted now.

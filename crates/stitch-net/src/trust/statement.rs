@@ -363,16 +363,7 @@ impl FleetPin {
       genesis: self.genesis.to_string(),
     })
     .map_err(|e| Error::Config(e.to_string()))?;
-    let io = |source| Error::Io {
-      path: path.display().to_string(),
-      source,
-    };
-    if let Some(parent) = path.parent() {
-      fs::create_dir_all(parent).map_err(io)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, text).map_err(io)?;
-    fs::rename(&tmp, path).map_err(io)
+    crate::legacy::write_durably(path, text.as_bytes())
   }
 }
 

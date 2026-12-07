@@ -50,6 +50,9 @@ const MAX_ATTEMPTS: u32 = 5;
 const PAIR_TIME: Duration = Duration::from_secs(20);
 /// A frame, at most (a welcome carries the fleet's statements).
 const MAX_PAIR_FRAME: usize = 8 << 20;
+/// The inviter's proof, at most: its chain only (the entries to its
+/// admission, that admission, its route).
+const MAX_PROOF_FRAME: usize = 1 << 20;
 /// The joiner's first frame, at most (public keys only).
 const MAX_HELLO: usize = 8 << 10;
 
@@ -101,6 +104,9 @@ impl std::str::FromStr for Ticket2 {
 }
 
 pub(crate) struct Invitation2 {
+  /// Which invitation this is: a handshake is bound to the one whose
+  /// secret it was served with, and only that one can be taken by it.
+  generation: u64,
   secret: [u8; 32],
   expires: Instant,
   failures: u32,
@@ -138,7 +144,11 @@ enum Msg {
 
 async fn send(s: &mut SendStream, m: &Msg) -> Result<()> {
   let bytes = postcard::to_stdvec(m).map_err(|e| Error::Protocol(e.to_string()))?;
-  if bytes.len() > MAX_PAIR_FRAME {
+  let max = match m {
+    Msg::InviterProof { .. } => MAX_PROOF_FRAME,
+    _ => MAX_PAIR_FRAME,
+  };
+  if bytes.len() > max {
     return Err(Error::Protocol("pairing frame too large".into()));
   }
   s.write_all(&(bytes.len() as u32).to_be_bytes())
@@ -264,6 +274,7 @@ impl Net {
     let mut secret = [0u8; 32];
     rand::fill(&mut secret);
     *state.invitation2.lock().expect("invitation lock") = Some(Invitation2 {
+      generation: rand::random(),
       secret,
       expires: Instant::now() + ttl,
       failures: 0,
@@ -373,7 +384,7 @@ impl Net {
       },
     )
     .await?;
-    let (statements, tag_i, sig_i) = match recv(&mut r, MAX_PAIR_FRAME).await? {
+    let (statements, tag_i, sig_i) = match recv(&mut r, MAX_PROOF_FRAME).await? {
       Msg::InviterProof {
         statements,
         tag,
@@ -529,15 +540,15 @@ impl Pair2Handler {
       _ => return Err(Error::Protocol("expected Hello".into())),
     };
     let st = state.clone();
-    let statements = tokio::task::spawn_blocking(move || st.welcome_statements())
+    let statements = tokio::task::spawn_blocking(move || st.inviter_chain())
       .await
       .map_err(Error::net)??;
-    let Some(secret) = state
+    let Some((generation, secret, existing)) = state
       .invitation2
       .lock()
       .expect("invitation lock")
       .as_ref()
-      .map(|i| i.secret)
+      .map(|i| (i.generation, i.secret, i.existing.clone()))
     else {
       return Err(Error::Refused("not accepting new nodes".into()));
     };
@@ -573,6 +584,8 @@ impl Pair2Handler {
     let reply = match self
       .admit(
         conn,
+        generation,
+        existing,
         &k,
         &t,
         &joiner_bundle,
@@ -606,6 +619,8 @@ impl Pair2Handler {
   async fn admit(
     &self,
     conn: &Connection,
+    generation: u64,
+    existing: Option<String>,
     k: &[u8; 32],
     t: &[u8; 32],
     bundle: &KeyBundle,
@@ -617,21 +632,18 @@ impl Pair2Handler {
   ) -> Result<Msg> {
     let state = &self.state;
     let h = request_hash(name, &node, &legacy);
-    let existing = {
+    // The tag, against this handshake's own invitation: a wrong one counts
+    // a failure against that generation only.
+    if !tag_ok(k, &[b"joiner", t, &h], &tag_j) {
       let mut slot = state.invitation2.lock().expect("invitation lock");
-      let inv = match slot.as_mut() {
-        Some(inv) if inv.expires > Instant::now() => inv,
-        _ => return Err(Error::Refused("wrong or expired invitation".into())),
-      };
-      if !tag_ok(k, &[b"joiner", t, &h], &tag_j) {
+      if let Some(inv) = slot.as_mut().filter(|i| i.generation == generation) {
         inv.failures += 1;
         if inv.failures >= MAX_ATTEMPTS {
           *slot = None;
         }
-        return Err(Error::Refused("wrong or expired invitation".into()));
       }
-      inv.existing.clone()
-    };
+      return Err(Error::Refused("wrong or expired invitation".into()));
+    }
     if !bundle.verify(DOMAIN, &[&t[..], b"joiner", &h[..]].concat(), &sig_j) {
       return Err(Error::Refused(
         "the joiner's signature does not verify".into(),
@@ -690,12 +702,43 @@ impl Pair2Handler {
       }
       None => {}
     }
-    // Consumed before anything is signed.
-    *state.invitation2.lock().expect("invitation lock") = None;
+    // A node ID already someone's is never taken from the joiner: only a
+    // member re-enrolling under its name keeps one, and `fleet_admit`
+    // picks it from the name. Refused before the invitation is consumed,
+    // as any refused request.
+    let member = roster.access.values().any(|m| m.name == name);
+    if !(existing.is_some() && member) && state.node_id_taken(&node) {
+      return Err(Error::Refused(
+        "that node ID is already another node's: refused".into(),
+      ));
+    }
+    #[cfg(test)]
+    {
+      let gate = state.pair2_gate.lock().expect("gate lock").clone();
+      if let Some((reached, go)) = gate {
+        reached.wait().await;
+        go.wait().await;
+      }
+    }
+    // Taken exactly once, before anything is signed, under one lock: only
+    // if the slot still holds this handshake's own invitation, live (not
+    // replaced, withdrawn, expired or taken by another handshake). Its own
+    // `existing` is what the admission follows.
+    let taken = {
+      let mut slot = state.invitation2.lock().expect("invitation lock");
+      match slot.as_ref() {
+        Some(i) if i.generation == generation && i.expires > Instant::now() => slot.take(),
+        _ => None,
+      }
+    };
+    let Some(taken) = taken else {
+      return Err(Error::Refused("wrong or expired invitation".into()));
+    };
+    let existing = taken.existing;
     let (st, n, b) = (state.clone(), name.to_owned(), bundle.clone());
     let direct = crate::seen::paths(conn).2;
     let welcome = tokio::task::spawn_blocking(move || -> Result<Welcome> {
-      let (adm, rev) = st.fleet_admit(&n, node, &b, legacy, Reason::Lost)?;
+      let (adm, rev) = st.fleet_admit(&n, node, &b, legacy, Reason::Lost, existing.is_some())?;
       st.forget_trusted();
       let mut statements = st.welcome_statements()?;
       for s in std::iter::once(&adm).chain(rev.as_ref()) {
@@ -737,6 +780,62 @@ impl Pair2Handler {
       peers: out,
     })
   }
+}
+
+/// Tests: connects to `ticket`'s inviter as a joiner that does not hold
+/// the secret (a wrong one), sends a `JoinRequest` with a wrong tag, and
+/// returns every statement it received and how the exchange ended.
+#[cfg(test)]
+pub(crate) async fn probe_without_secret(
+  ep: &iroh::Endpoint,
+  ticket: &Ticket2,
+) -> (Vec<Signed>, String) {
+  let conn = ep
+    .connect(ticket.addr().unwrap(), PAIR_ALPN_2)
+    .await
+    .unwrap();
+  let mut got = Vec::new();
+  let end = async {
+    let (mut s, mut r) = conn.open_bi().await.map_err(Error::net)?;
+    let me = trust::SecretBundle::generate();
+    send(
+      &mut s,
+      &Msg::Hello {
+        version: VERSION,
+        bundle: me.public().clone(),
+      },
+    )
+    .await?;
+    match recv(&mut r, MAX_PAIR_FRAME).await? {
+      Msg::InviterProof { statements, .. } => got.extend(statements),
+      m => return Ok(format!("{m:?}")),
+    }
+    send(
+      &mut s,
+      &Msg::JoinRequest {
+        name: "probe".into(),
+        node: NodeId::generate(),
+        legacy_endpoint: Some(*ep.id().as_bytes()),
+        tag: [0; 32],
+        sig: me.sign(DOMAIN, b"nothing"),
+      },
+    )
+    .await?;
+    match recv(&mut r, MAX_PAIR_FRAME).await? {
+      Msg::Welcome { welcome, .. } => {
+        got.extend(welcome.statements);
+        Ok("welcomed".into())
+      }
+      m => Ok(format!("{m:?}")),
+    }
+  }
+  .await;
+  conn.close(0u32.into(), b"");
+  let end = match end {
+    Ok(s) => s,
+    Err(e) => refusal(&conn, e).to_string(),
+  };
+  (got, end)
 }
 
 #[cfg(test)]

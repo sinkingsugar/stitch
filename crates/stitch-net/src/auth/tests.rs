@@ -241,6 +241,13 @@ async fn spawn(d: &Path, who: &Who, o: Opts<'_>) -> T {
   }
   if let Some(f) = o.fleet {
     write_identity(&dir, who, f, &o.statements);
+    // Frozen as the genesis or the pin does, once.
+    let path = crate::legacy::Legacy::path(&dir.join("identity"));
+    if !path.exists() {
+      crate::legacy::Legacy::freeze(&allow.peers)
+        .save(&path)
+        .unwrap();
+    }
   }
   let mut state = NodeState::new(
     who.name.parse().unwrap(),
@@ -2257,4 +2264,407 @@ async fn device_keys_count_only_signed_by_the_current_bundle() {
     tu.state().device_key_ok("anyone", &k64, None),
     "unpinned: as before"
   );
+}
+
+// --- Fable's review of Slice 2 ---------------------------------------
+
+/// Fix 1: a joiner with an ordinary ticket, a fresh name and an admitted
+/// node's ID is refused before anything is signed: the victim keeps
+/// access, no revocation is written, and the invitation is as after any
+/// refused request (still open: the genuine joiner then enrolls with it).
+/// `stitch fleet admit` of a new name with a taken ID is refused too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_ticket_cannot_take_over_another_nodes_id() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (s, v, x, g) = (Who::new("s"), Who::new("v"), Who::new("x"), Who::new("g"));
+  let ts = spawn(d, &s, Opts::default()).await;
+  let ts = genesis_on(d, ts, &s, vec![]).await;
+  let tv = spawn(d, &v, Opts::default()).await;
+  let _tv = enroll(d, &ts, tv, &v, false, vec![]).await;
+  let victim = node_of(d, &v);
+  let before = trust_of(&ts).await.roster.clone().unwrap();
+  let seq = before.access[&victim].seq;
+
+  // x claims v's node ID under a fresh name.
+  std::fs::create_dir_all(id_dir(d, &x)).unwrap();
+  std::fs::write(id_dir(d, &x).join("node-id"), format!("{victim}\n")).unwrap();
+  let tx = spawn(d, &x, Opts::default()).await;
+  let ticket = ts
+    .net
+    .invite2(Duration::from_secs(60), None, Some(local_addrs(&ts)))
+    .unwrap();
+  let err = tx
+    .net
+    .enroll(&ticket, &id_dir(d, &x), "x")
+    .await
+    .unwrap_err();
+  assert!(err.to_string().contains("node ID"), "{err}");
+  // The seed's own node ID likewise.
+  std::fs::write(
+    id_dir(d, &x).join("node-id"),
+    format!("{}\n", node_of(d, &s)),
+  )
+  .unwrap();
+  assert!(tx.net.enroll(&ticket, &id_dir(d, &x), "x").await.is_err());
+  ts.state().forget_trusted();
+  let after = trust_of(&ts).await;
+  let r = after.roster.clone().unwrap();
+  assert_eq!(r.access[&victim].seq, seq, "the victim keeps its admission");
+  assert_eq!(r.access[&victim].key, before.access[&victim].key);
+  assert!(
+    after
+      .ingested
+      .statements
+      .iter()
+      .chain(&after.ingested.pending)
+      .all(|s| s.kind != crate::trust::Kind::Revocation),
+    "no revocation written"
+  );
+  assert!(!id_dir(d, &x).join("fleet.toml").exists());
+  // The invitation is still open: the genuine joiner enrolls with it.
+  let tg = spawn(d, &g, Opts::default()).await;
+  tg.net.enroll(&ticket, &id_dir(d, &g), "g").await.unwrap();
+
+  // `stitch fleet admit`: a new name with a taken node ID, refused.
+  let local = crate::fleet::Local {
+    node: victim,
+    secret: SecretBundle::generate(),
+    dir: d.join("nowhere"),
+  };
+  let req = crate::fleet::Request::new("y", &local, None);
+  let err = ts
+    .state()
+    .fleet_admit_request(&req, &local.fingerprint(), Reason::Lost)
+    .unwrap_err();
+  assert!(err.to_string().contains("node ID"), "{err}");
+  ts.state().forget_trusted();
+  let r = trust_of(&ts).await.roster.clone().unwrap();
+  assert_eq!(r.access[&victim].seq, seq);
+}
+
+/// Fix 2: a pinned node whose `legacy.toml` is gone restarts with an
+/// empty legacy list, never frozen afresh from its v1 peers: an upgraded
+/// peer's endpoint, a peer of `peers.toml` and one of an unsigned `peer`
+/// record written since are all refused on `/1` and `screen/1`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_legacy_toml_reopens_nothing() {
+  use std::sync::atomic::Ordering;
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let f = Fleet::new();
+  let (a, b, c, x) = (Who::new("a"), Who::new("b"), Who::new("c"), Who::new("x"));
+  let adm_a = f.admit(&a, 1, f.pin.genesis);
+  let adm_b = f.admit(&b, 1, f.pin.genesis);
+  let opts = || Opts {
+    fleet: Some(&f),
+    statements: vec![&adm_a, &adm_b],
+    peers: vec![&a, &c],
+    ..Opts::default()
+  };
+  let tb = spawn(d, &b, opts()).await;
+  let _ = trust_of(&tb).await;
+  // An unsigned v1 `peer` record for x, written after the freeze.
+  let name: NodeName = "b".parse().unwrap();
+  tb.home()
+    .publish(
+      &name,
+      Draft::new(kinds::PEER, Author::node(name.clone()))
+        .unwrap()
+        .field("name", "x")
+        .unwrap()
+        .field("endpoint", x.key.public().to_string().as_str())
+        .unwrap(),
+    )
+    .unwrap();
+  let legacy = tb.state().legacy().unwrap();
+  assert_eq!(legacy.allows_v1(&c.key.public().to_string()), Some("c"));
+  assert_eq!(legacy.allows_v1(&a.key.public().to_string()), None);
+  assert_eq!(legacy.allows_v1(&x.key.public().to_string()), None);
+
+  tb.net.shutdown().await.unwrap();
+  let path = d.join("b/identity/legacy.toml");
+  std::fs::remove_file(&path).unwrap();
+  // Restarted as the node starts: `with_identity` on what is on disk.
+  let id = d.join("b/identity");
+  let st = NodeState::new(
+    "b".parse().unwrap(),
+    BTreeMap::from([(home_repo(), RecordRoot::open(&d.join("b/home")).unwrap())]),
+    Index::open_in_memory().unwrap(),
+    BlobStore::open(&d.join("b/blobs")).unwrap(),
+    {
+      let mut p = Peers::default();
+      for w in [&a, &c] {
+        p.add(Peer {
+          name: w.name.into(),
+          id: w.key.public().to_string(),
+          addrs: vec![],
+        })
+        .unwrap();
+      }
+      p
+    },
+    None,
+    POLICY,
+  )
+  .with_identity(&id)
+  .unwrap();
+  let legacy = st.legacy().unwrap();
+  assert!(
+    legacy.peers.is_empty() && path.exists(),
+    "an empty list, saved"
+  );
+  drop(st);
+  let tb = spawn(d, &b, opts()).await;
+  let reached = counting_handlers(&tb);
+  let legacy = tb.state().legacy().unwrap();
+  for w in [&a, &c, &x] {
+    assert_eq!(
+      legacy.allows_v1(&w.key.public().to_string()),
+      None,
+      "{}",
+      w.name
+    );
+  }
+  // No legacy peer left: `/1` and `screen/1` are not even served (a
+  // dial gets nothing; bounded here, as an unserved ALPN times out).
+  for (w, tag) in [(&a, "copya"), (&c, "copyc"), (&x, "copyx")] {
+    let copy = spawn(
+      d,
+      &Who {
+        name: tag,
+        key: w.key.clone(),
+        node: NodeId::generate(),
+        secret: SecretBundle::generate(),
+      },
+      Opts::default(),
+    )
+    .await;
+    copy
+      .state()
+      .remember([Peer {
+        name: "target".into(),
+        id: b.key.public().to_string(),
+        addrs: vec![],
+      }])
+      .unwrap();
+    note(&copy, "pushed");
+    let short = Duration::from_secs(2);
+    assert!(
+      copy
+        .net
+        .sync_within(tb.addr(), &home_repo(), short)
+        .await
+        .is_err(),
+      "{tag}: sync"
+    );
+    assert!(
+      copy
+        .net
+        .ask_within(tb.addr(), b"q".to_vec(), short)
+        .await
+        .is_err(),
+      "{tag}: shell"
+    );
+    let screen = tokio::time::timeout(short, copy.net.open_screen(tb.addr())).await;
+    assert!(!matches!(screen, Ok(Ok(_))), "{tag}: screen");
+    copy.net.shutdown().await.unwrap();
+  }
+  assert_eq!(
+    reached.load(Ordering::SeqCst),
+    0,
+    "no shell or screen reached"
+  );
+}
+
+/// Fix 3: a connection that never sends a valid `JoinRequest` (it lacks
+/// the secret) gets the inviter's chain only: no admission, route or
+/// device statement of any node but the inviter, and no welcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joiner_without_the_secret_learns_nothing_of_the_fleet() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (s, b, c) = (Who::new("s"), Who::new("b"), Who::new("c"));
+  let ts = spawn(d, &s, Opts::default()).await;
+  let ts = genesis_on(d, ts, &s, vec![]).await;
+  let tb = spawn(d, &b, Opts::default()).await;
+  let tb = enroll(d, &ts, tb, &b, false, vec![]).await;
+  let tc = spawn(d, &c, Opts::default()).await;
+  let _tc = enroll(d, &ts, tc, &c, false, vec![]).await;
+  // b's device key in the seed's set too.
+  let key = tb.state().sign_device_key(&[3; 32]).unwrap();
+  let dev = Signed::from_bytes(&data_encoding::BASE64.decode(key.as_bytes()).unwrap()).unwrap();
+  record(&ts, kinds::DEVICE, "statement", &dev);
+  ts.state().forget_trusted();
+  let held = trust_of(&ts).await;
+  let sn = node_of(d, &s);
+  assert!(
+    held
+      .ingested
+      .statements
+      .iter()
+      .any(|s| s.kind == crate::trust::Kind::Device)
+  );
+
+  let ticket = ts
+    .net
+    .invite2(Duration::from_secs(60), None, Some(local_addrs(&ts)))
+    .unwrap();
+  let ep = bind_with(
+    SecretKey::generate(),
+    Discovery::Local,
+    None,
+    crate::pq::shared_crypto_provider(),
+  )
+  .await
+  .unwrap();
+  let (got, end) = crate::pair2::probe_without_secret(&ep, &ticket).await;
+  assert!(!end.contains("welcomed"), "{end}");
+  assert!(!got.is_empty(), "the inviter's chain came");
+  for st in &got {
+    use crate::trust::Kind;
+    match st.kind {
+      Kind::Admission => assert_eq!(st.decode::<Admission>().unwrap().node, sn),
+      Kind::Route => assert_eq!(st.decode::<Route>().unwrap().node, sn),
+      Kind::Authority | Kind::Batch => {}
+      k => panic!("{k:?} sent before the joiner proved anything"),
+    }
+  }
+  ep.close().await;
+  // The ticket survives the wrong tag (one failure of five).
+  let g = Who::new("g");
+  let tg = spawn(d, &g, Opts::default()).await;
+  tg.net.enroll(&ticket, &id_dir(d, &g), "g").await.unwrap();
+}
+
+/// Fix 4 (Gpt's review): one ticket, two joiners holding it, both past
+/// every check at once: exactly one admission is signed, the other is
+/// refused, and no second `peer` record is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_ticket_admits_exactly_one_of_two_concurrent_joiners() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (s, j1, j2) = (Who::new("s"), Who::new("j1"), Who::new("j2"));
+  let ts = spawn(d, &s, Opts::default()).await;
+  let ts = genesis_on(d, ts, &s, vec![]).await;
+  let peers_before = trust_of(&ts).await.roster.clone().unwrap().access.len();
+  let (reached, go) = (
+    Arc::new(tokio::sync::Barrier::new(3)),
+    Arc::new(tokio::sync::Barrier::new(3)),
+  );
+  *ts.state().pair2_gate.lock().unwrap() = Some((reached.clone(), go.clone()));
+  let ticket = ts
+    .net
+    .invite2(Duration::from_secs(60), None, Some(local_addrs(&ts)))
+    .unwrap();
+  let t1 = spawn(d, &j1, Opts::default()).await;
+  let t2 = spawn(d, &j2, Opts::default()).await;
+  let (dir1, dir2) = (id_dir(d, &j1), id_dir(d, &j2));
+  let both = async {
+    reached.wait().await;
+    go.wait().await;
+  };
+  let (r1, r2, ()) = tokio::join!(
+    t1.net.enroll(&ticket, &dir1, "j1"),
+    t2.net.enroll(&ticket, &dir2, "j2"),
+    both
+  );
+  assert!(r1.is_ok() ^ r2.is_ok(), "{r1:?} {r2:?}");
+  let err = r1.err().or(r2.err()).unwrap();
+  assert!(
+    err.to_string().contains("wrong or expired invitation"),
+    "{err}"
+  );
+  ts.state().forget_trusted();
+  let r = trust_of(&ts).await.roster.clone().unwrap();
+  assert_eq!(r.access.len(), peers_before + 1, "exactly one admission");
+  let index = ts.state().index.lock().unwrap();
+  let admitted: Vec<_> = index
+    .records(Some(kinds::PEER))
+    .unwrap()
+    .into_iter()
+    .filter(|r| {
+      let n = r.fields.get("name").and_then(|v| v.as_str());
+      n == Some("j1") || n == Some("j2")
+    })
+    .collect();
+  assert_eq!(admitted.len(), 1, "one peer record");
+}
+
+/// Fix 4: ticket A replaced by B while A's handshake is in flight: A's
+/// joiner is refused (it is not admitted under B's policy, nor does it
+/// consume B), and B then enrolls with its own `--existing` policy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_ticket_admits_nothing_and_leaves_the_new_one_usable() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (s, l, n) = (Who::new("s"), Who::new("l"), Who::new("n"));
+  // l is a v1 peer of the seed: B will be `--existing l`.
+  let tl = spawn(
+    d,
+    &l,
+    Opts {
+      peers: vec![&s],
+      ..Opts::default()
+    },
+  )
+  .await;
+  let ts = spawn(
+    d,
+    &s,
+    Opts {
+      peers: vec![&l],
+      ..Opts::default()
+    },
+  )
+  .await;
+  let ts = genesis_on(d, ts, &s, vec![&l]).await;
+  let (reached, go) = (
+    Arc::new(tokio::sync::Barrier::new(2)),
+    Arc::new(tokio::sync::Barrier::new(2)),
+  );
+  *ts.state().pair2_gate.lock().unwrap() = Some((reached.clone(), go.clone()));
+  let a = ts
+    .net
+    .invite2(Duration::from_secs(60), None, Some(local_addrs(&ts)))
+    .unwrap();
+  let tn = spawn(d, &n, Opts::default()).await;
+  let dir_n = id_dir(d, &n);
+  let joining = tn.net.enroll(&a, &dir_n, "n");
+  let replace = async {
+    reached.wait().await;
+    // A is in flight, past every check: replace it with B.
+    let b = ts
+      .net
+      .invite2(
+        Duration::from_secs(60),
+        Some("l".into()),
+        Some(local_addrs(&ts)),
+      )
+      .unwrap();
+    *ts.state().pair2_gate.lock().unwrap() = None;
+    go.wait().await;
+    b
+  };
+  let (ra, b) = tokio::join!(joining, replace);
+  let err = ra.unwrap_err();
+  assert!(
+    err.to_string().contains("wrong or expired invitation"),
+    "{err}"
+  );
+  ts.state().forget_trusted();
+  let r = trust_of(&ts).await.roster.clone().unwrap();
+  assert!(
+    r.access.values().all(|m| m.name != "n"),
+    "A admitted nothing"
+  );
+  // B still open, with its own policy: only `l`, from its v1 endpoint.
+  let err = tn.net.enroll(&b, &dir_n, "n").await.unwrap_err();
+  assert!(err.to_string().contains("for `l`"), "{err}");
+  let e = tl.net.enroll(&b, &id_dir(d, &l), "l").await.unwrap();
+  assert_eq!(e.pin, ts.state().identity().unwrap().pin);
+  ts.state().forget_trusted();
+  let r = trust_of(&ts).await.roster.clone().unwrap();
+  let m = r.access.values().find(|m| m.name == "l").unwrap();
+  assert_eq!(m.legacy_endpoint, Some(*l.key.public().as_bytes()));
 }

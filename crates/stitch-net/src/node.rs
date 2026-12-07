@@ -48,6 +48,13 @@ const TRUSTED_FOR: Duration = Duration::from_secs(5);
 /// The trusted peers kept: when read, `peers.toml`'s time then, the peers.
 type Trusted = (Instant, Option<std::time::SystemTime>, Vec<Peer>);
 
+/// Tests: a pause point (reached, then go).
+#[cfg(test)]
+pub(crate) type Gate = (
+  std::sync::Arc<tokio::sync::Barrier>,
+  std::sync::Arc<tokio::sync::Barrier>,
+);
+
 /// What happened on the node, for whoever runs it.
 pub enum Event {
   /// A session this node served, with the peer's name.
@@ -98,6 +105,10 @@ pub struct NodeState {
   pub(crate) invitation: Mutex<Option<Invitation>>,
   /// The open `stitch/pair/2` invitation.
   pub(crate) invitation2: Mutex<Option<crate::pair2::Invitation2>>,
+  /// Tests: where `stitch/pair/2` waits once every check passed, just
+  /// before it takes the invitation (reached, then go).
+  #[cfg(test)]
+  pub(crate) pair2_gate: Mutex<Option<Gate>>,
   /// When each peer was last reached, and how (`peers-seen.toml`).
   seen: Mutex<SeenPeers>,
   seen_saved: Mutex<Option<Instant>>,
@@ -142,6 +153,8 @@ impl NodeState {
       screen_handler: OnceLock::new(),
       invitation: Mutex::new(None),
       invitation2: Mutex::new(None),
+      #[cfg(test)]
+      pair2_gate: Mutex::new(None),
       seen: Mutex::new(SeenPeers::default()),
       seen_saved: Mutex::new(None),
       trusted: Mutex::new(None),
