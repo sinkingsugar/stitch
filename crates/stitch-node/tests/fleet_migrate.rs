@@ -345,10 +345,16 @@ async fn an_offline_phone_moves_by_itself_and_its_pushes_go_on() {
   )
   .await;
   // The phone goes offline, its seed already configured by its next
-  // build (as the app's configuration gives it).
+  // build (as the app's configuration gives it). By the Mac's endpoint
+  // ID: the phone invited the Mac, so it knows it only through the Mac's
+  // `peer` record, and a name is never taken from records.
   drop(p);
   phone_node.stop().await.unwrap();
-  set_seed(&phone, "mac");
+  let mac_id = stitch_net::load_or_create_key(&mac.join("node.key"))
+    .unwrap()
+    .public()
+    .to_string();
+  set_seed(&phone, &mac_id);
   assert!(!mac.join("identity").exists() && !pi.join("identity").exists());
 
   // A turn on the Mac waits on its model throughout the move.

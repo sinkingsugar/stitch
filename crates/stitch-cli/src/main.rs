@@ -2312,6 +2312,14 @@ enum FleetCommand {
   /// The frozen legacy list (v1 peers): `disable` ends `stitch/node/1`.
   #[command(subcommand)]
   Legacy(FleetLegacyCommand),
+  /// The zero-touch migration on this node (`[fleet] migration_seed`):
+  /// where it stands, and why it is paused if it is.
+  Migrate {
+    /// Clear a pause (only the pause: a conflict still there pauses it
+    /// again at the next pass).
+    #[arg(long)]
+    resume: bool,
+  },
 }
 
 #[derive(Subcommand)]
@@ -6648,6 +6656,17 @@ fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
       user_only("revoking a node")?;
       pinned()?.fleet_revoke(name, reason(r))?;
       println!("{name} revoked; the revocation spreads with the home workspace");
+    }
+    FleetCommand::Migrate { resume } => {
+      if *resume {
+        user_only("resuming a migration")?;
+        if stitch_node::fleet_migrate::resume(&data)? {
+          println!("resumed: the node tries again at its next pass (within minutes)");
+        } else {
+          println!("not paused: nothing to resume");
+        }
+      }
+      println!("{}", stitch_node::fleet_migrate::status(&data));
     }
     FleetCommand::Legacy(FleetLegacyCommand::Disable { force }) => {
       user_only("disabling the legacy list")?;

@@ -1336,6 +1336,22 @@ pub fn set_migration_seed(seed: Option<String>) {
   stitch_node::fleet_migrate::set_seed(seed);
 }
 
+/// Where the zero-touch migration of the node in `data_dir` stands, as
+/// text: the seed configured, the journal's state, and why it is paused
+/// if it is (for the app to show).
+#[uniffi::export]
+pub fn migration_status(data_dir: String) -> String {
+  stitch_node::fleet_migrate::status(Path::new(&data_dir))
+}
+
+/// Clears a paused migration of the node in `data_dir` (the user's
+/// action): only the pause, so a conflict still there pauses it again.
+/// Whether it was paused.
+#[uniffi::export]
+pub fn migration_resume(data_dir: String) -> Result<bool> {
+  stitch_node::fleet_migrate::resume(Path::new(&data_dir)).map_err(StitchError::of)
+}
+
 /// Where edge talk's app group container is (`group.fragcolor.edge-talk`,
 /// as `FileManager.containerURL` resolves it), given before `Stitch.open`:
 /// the `edge-talk` skill reads edge talk's database there, read-only.

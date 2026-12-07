@@ -35,6 +35,7 @@ pub use identity::{Peer, Peers, load_or_create_key};
 pub use link::{Net, PeerReport, PeerSync, RepoState};
 pub use migrate::{
   Journal as MigrateJournal, MIGRATE_ALPN, Outcome as MigrateOutcome, SeedProgress,
+  note_pause_told as migrate_note_pause_told, resume as migrate_resume,
 };
 pub use node::{
   Answerer, AskError, BlobPolicy, Discovery, Event, NodeState, Policy, SessionReport, bind,

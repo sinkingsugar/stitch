@@ -353,6 +353,7 @@ async fn a_phone_suspended_mid_migration_resumes_at_both_points() {
         assert_eq!(j.state.as_deref(), Some("pinned"));
         assert!(id_dir(d, who).join("fleet.toml").exists());
       }
+      _ => unreachable!(),
     }
     // The phone suspended: nothing published, `/1` open for it.
     tp.net.shutdown().await.unwrap();
@@ -689,4 +690,253 @@ async fn unconfigured_nodes_do_not_migrate() {
   for w in [&s, &p] {
     assert!(!id_dir(d, w).exists(), "{}: nothing of v2 on disk", w.name);
   }
+}
+
+// --- Review of fdc5918 ---------------------------------------------------
+
+/// Fable's review, 1: a `peer` record planted in the home workspace with
+/// the seed's name (and another node's endpoint, one that would serve
+/// `stitch/migrate/2`) is never dialed nor pinned from, whether the local
+/// list names the seed first or not at all; a name matching several
+/// endpoints of the local list pauses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planted_peer_record_never_becomes_the_seed() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (s, x, p) = (Who::new("s"), Who::new("x"), Who::new("p"));
+  let all = [&s, &x, &p];
+  let ts = v1_node(d, &s, &all).await;
+  let tx = v1_node(d, &x, &all).await;
+  seed_live(d, &ts, &s).await;
+  // x serves `stitch/migrate/2` too, with a fleet of its own, and has p on
+  // its frozen list: dialing it would migrate p there.
+  seed_live(d, &tx, &x).await;
+  let tp = v1_node(d, &p, &all).await;
+  plant_peer(&tp, "s", &x);
+  // The local list names s first: the record is not the seed.
+  let out = migrate(&tp, &tx, "s").await;
+  assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
+  // The local list does not name s at all: only the record does. Refused,
+  // by name, whatever address comes with it.
+  tp.state()
+    .peers
+    .lock()
+    .unwrap()
+    .peers
+    .retain(|q| q.name != "s");
+  for addr in [Some(tx.addr()), None] {
+    let out = tp.net.migrate("s", addr).await.unwrap();
+    let Outcome::Refused(why) = &out else {
+      panic!("{out:?}")
+    };
+    assert!(why.contains("peers.toml"), "{why}");
+  }
+  assert!(held(d, &x, &p).is_none(), "x was never asked");
+  assert!(tp.state().identity().is_none(), "nothing pinned");
+  // Named by its endpoint ID instead (one of its v1 peers): taken as it
+  // is.
+  tp.state().peers.lock().unwrap().peers.push(crate::Peer {
+    name: "s".into(),
+    id: s.key.public().to_string(),
+    addrs: vec![],
+  });
+  let out = tp
+    .net
+    .migrate(&s.key.public().to_string(), Some(ts.addr()))
+    .await
+    .unwrap();
+  let Outcome::Migrated { pin, .. } = out else {
+    panic!("{out:?}")
+  };
+  assert_eq!(pin, ts.state().identity().unwrap().pin);
+  assert!(held(d, &x, &p).is_none());
+}
+
+/// A `peer` record in `t`'s home workspace: `name` at `who`'s endpoint.
+fn plant_peer(t: &T, name: &str, who: &Who) {
+  let me: NodeName = t.state().node.clone();
+  t.home()
+    .publish(
+      &me,
+      Draft::new("peer", Author::node(me.clone()))
+        .unwrap()
+        .field("name", name)
+        .unwrap()
+        .field("endpoint", who.key.public().to_string().as_str())
+        .unwrap(),
+    )
+    .unwrap();
+  t.state().forget_trusted();
+}
+
+/// Fable's review, 2: a paused joiner stays paused across restarts and
+/// passes, is told once per pause, resumes after `--resume` once the
+/// conflict is gone, and pauses again (told again) if it is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_migration_stays_paused_until_resumed() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (s, x, p) = (Who::new("s"), Who::new("x"), Who::new("p"));
+  let all = [&s, &x, &p];
+  let ts = v1_node(d, &s, &all).await;
+  seed_live(d, &ts, &s).await;
+  let pd = id_dir(d, &p);
+  // The conflict: the local list names two endpoints `s` (a hand-edited
+  // `peers.toml`).
+  let twice = |t: &T| {
+    t.state().peers.lock().unwrap().peers.push(crate::Peer {
+      name: "s".into(),
+      id: x.key.public().to_string(),
+      addrs: vec![],
+    })
+  };
+  let tp = v1_node(d, &p, &all).await;
+  twice(&tp);
+  let out = migrate(&tp, &ts, "s").await;
+  let Outcome::Paused(why) = out else {
+    panic!("{out:?}")
+  };
+  assert!(why.contains("2 endpoints"), "{why}");
+  assert!(note_pause_told(&pd, &why).unwrap(), "told once");
+  assert!(!note_pause_told(&pd, &why).unwrap(), "not twice");
+  // Restarted, the conflict gone from memory: still paused, every pass.
+  tp.net.shutdown().await.unwrap();
+  let tp = v1_node(d, &p, &all).await;
+  for _ in 0..2 {
+    assert!(matches!(migrate(&tp, &ts, "s").await, Outcome::Paused(_)));
+  }
+  assert!(!note_pause_told(&pd, &why).unwrap(), "not told again");
+  assert!(Journal::load(&pd).unwrap().describe().contains("PAUSED"));
+  // Resumed with the conflict still there: paused again, told again.
+  twice(&tp);
+  assert!(resume(&pd).unwrap());
+  assert!(!resume(&pd).unwrap(), "nothing left to resume");
+  assert!(matches!(migrate(&tp, &ts, "s").await, Outcome::Paused(_)));
+  assert!(note_pause_told(&pd, &why).unwrap());
+  // The conflict gone, resumed: it migrates.
+  tp.state()
+    .peers
+    .lock()
+    .unwrap()
+    .peers
+    .retain(|q| q.id != x.key.public().to_string());
+  assert!(resume(&pd).unwrap());
+  let out = migrate(&tp, &ts, "s").await;
+  assert!(matches!(out, Outcome::Migrated { .. }), "{out:?}");
+  assert!(Journal::load(&pd).unwrap().paused.is_none());
+}
+
+/// Gpt's review: `/2` authenticates but the home workspace does not come
+/// through. The joiner sends no commit (its check), and a commit sent
+/// anyway is refused (the seed's check: the signed keys are not there);
+/// meanwhile the admission stays unpublished, the seed still pushes to the
+/// old registration and `/1` stays open. The next sync that goes through
+/// commits, with nobody doing anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_home_transfer_publishes_nothing_and_the_next_sync_commits() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (s, p) = (Who::new("s"), Who::new("p"));
+  let all = [&s, &p];
+  let ts = v1_node(d, &s, &all).await;
+  seed_live(d, &ts, &s).await;
+  let tp = v1_node(d, &p, &all).await;
+  register_keys(&tp);
+  tp.net.sync_with(ts.addr(), &home_repo()).await.unwrap();
+  let unpublished = async || {
+    ts.state().forget_trusted();
+    let r = trust_of(&ts).await;
+    !r.roster
+      .as_ref()
+      .unwrap()
+      .access
+      .values()
+      .any(|m| m.name == "p")
+  };
+  for (hook, said) in [
+    (Crash::NoTransfer, "home workspace"),
+    (Crash::CommitWithoutTransfer, "signed"),
+  ] {
+    *tp.state().migration.crash.lock().unwrap() = Some(hook);
+    let out = migrate(&tp, &ts, "s").await;
+    let why = match &out {
+      Outcome::Later(w) | Outcome::Refused(w) => w.clone(),
+      o => panic!("{o:?}"),
+    };
+    assert!(why.contains(said), "{hook:?}: {why}");
+    assert!(unpublished().await, "{hook:?}: published");
+    assert!(held(d, &s, &p).is_some(), "still held");
+    assert!(on_v1(&ts, &p), "/1 open");
+    assert!(key_ok(&ts, "p", "device").await, "the old registration");
+  }
+  // The next pass, its sync going through: committed.
+  *tp.state().migration.crash.lock().unwrap() = None;
+  let out = migrate(&tp, &ts, "s").await;
+  assert!(matches!(out, Outcome::Migrated { .. }), "{out:?}");
+  assert!(!unpublished().await);
+  assert!(!on_v1(&ts, &p));
+  assert!(key_ok(&ts, "p", "device").await);
+  assert!(key_ok(&ts, "p", "seal-key").await);
+}
+
+/// The seed's check of the signed replacements: per kind registered.
+#[test]
+fn the_seed_commits_only_with_every_registration_signed() {
+  let secret = trust::SecretBundle::generate();
+  let node = NodeId::generate();
+  let fleet = trust::FleetId::generate();
+  let x = [5u8; 32];
+  let key = data_encoding::BASE64.encode(&x);
+  let signed =
+    data_encoding::BASE64.encode(&crate::fleet::device_key(fleet, node, &secret, x).to_bytes());
+  let other = trust::SecretBundle::generate();
+  let wrong =
+    data_encoding::BASE64.encode(&crate::fleet::device_key(fleet, node, &other, x).to_bytes());
+  let at = |s| jiff::Timestamp::from_second(s).unwrap();
+  let rec = |push, voip, seal, t, st: Option<&String>| KeyRecord {
+    seal,
+    push,
+    voip,
+    created: at(t),
+    key: Some(key.clone()),
+    statement: st.cloned(),
+  };
+  let check = |rs: &[KeyRecord]| unsigned_registrations(rs, &fleet, &node, secret.public());
+  // Push and VoIP registered on v1 (one record, as `apns` writes them).
+  let v1 = rec(true, true, false, 1, None);
+  assert_eq!(check(std::slice::from_ref(&v1)), ["push", "voip"]);
+  // Only the push replacement came: refused.
+  let push_only = rec(true, false, false, 2, Some(&signed));
+  assert_eq!(check(&[v1.clone(), push_only]), ["voip"]);
+  // Both: committed.
+  let both = rec(true, true, false, 2, Some(&signed));
+  assert!(check(&[v1.clone(), both.clone()]).is_empty());
+  // Signed by another bundle: not a replacement.
+  let forged = rec(true, true, false, 3, Some(&wrong));
+  assert_eq!(check(&[v1, both, forged]), ["push", "voip"]);
+  // None registered (a desktop): committed.
+  assert!(check(&[]).is_empty());
+  // A sealing key: its own replacement.
+  let seal = rec(false, false, true, 1, None);
+  assert_eq!(check(std::slice::from_ref(&seal)), ["seal-key"]);
+  assert!(check(&[seal, rec(false, false, true, 2, Some(&signed))]).is_empty());
+}
+
+/// The joiner's check of its sync: the home workspace found the same, or
+/// synced without an error; nothing else.
+#[test]
+fn a_commit_needs_the_home_workspace_through() {
+  let home: stitch_records::RepoId = "home".parse().unwrap();
+  let mut r = crate::PeerReport::default();
+  assert!(home_synced(&r, &home).is_err(), "left out");
+  r.not_held.push(home.clone());
+  assert!(home_synced(&r, &home).is_err(), "not held");
+  r.not_held.clear();
+  r.synced.push((home.clone(), Err(Error::Net("cut".into()))));
+  assert!(home_synced(&r, &home).is_err(), "failed");
+  r.synced = vec![(home.clone(), Ok(crate::SessionReport::default()))];
+  assert!(home_synced(&r, &home).is_ok());
+  let mut same = crate::PeerReport::default();
+  same.same.push(home.clone());
+  assert!(home_synced(&same, &home).is_ok());
 }

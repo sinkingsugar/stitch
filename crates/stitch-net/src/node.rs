@@ -480,6 +480,15 @@ impl NodeState {
     self.v1_peers_with(true)
   }
 
+  /// The local list alone (`peers.toml`, read afresh), never records.
+  pub fn local_peers(&self) -> Result<Vec<Peer>> {
+    let mut peers = self.peers.lock().expect("peers lock");
+    if let Some(path) = &self.peers_path {
+      *peers = Peers::load(path)?;
+    }
+    Ok(peers.peers.clone())
+  }
+
   /// `v1_peers`; `refresh`: index the home workspace first (not when the
   /// caller just did).
   pub(crate) fn v1_peers_with(&self, refresh: bool) -> Result<Vec<Peer>> {

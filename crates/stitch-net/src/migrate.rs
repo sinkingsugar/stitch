@@ -88,6 +88,11 @@ pub(crate) enum Crash {
   BeforePin,
   /// After `fleet.toml` is written, before the commit.
   AfterPin,
+  /// `/2` authenticates with the seed, but the home transfer does not
+  /// happen (a report without the home workspace): the joiner's check.
+  NoTransfer,
+  /// The same, and the joiner commits anyway: the seed's check.
+  CommitWithoutTransfer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +225,9 @@ pub struct Journal {
   /// user looks.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub paused: Option<String>,
+  /// The pause the user was told of (once per pause).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub told: Option<String>,
 }
 
 impl Journal {
@@ -266,6 +274,197 @@ pub enum Outcome {
   Refused(String),
   /// A conflict: migration stops here until the user looks.
   Paused(String),
+}
+
+/// Clears a pause (`stitch fleet migrate --resume`, the user's): only the
+/// pause, never the pin nor the seed and genesis the journal holds, so a
+/// conflict still there pauses again at the next pass. Whether it was
+/// paused.
+pub fn resume(identity: &Path) -> Result<bool> {
+  let mut j = Journal::load(identity)?;
+  if j.paused.take().is_none() {
+    return Ok(false);
+  }
+  j.told = None;
+  j.save(identity)?;
+  Ok(true)
+}
+
+/// The pause `why` is about to be told to the user: false when it was
+/// already (once per pause, across restarts).
+pub fn note_pause_told(identity: &Path, why: &str) -> Result<bool> {
+  let mut j = Journal::load(identity)?;
+  if j.paused.as_deref() != Some(why) || j.told.as_deref() == Some(why) {
+    return Ok(false);
+  }
+  j.told = Some(why.to_owned());
+  j.save(identity)?;
+  Ok(true)
+}
+
+impl Journal {
+  /// Where this node's migration stands, as text.
+  pub fn describe(&self) -> String {
+    let mut out = match self.state.as_deref() {
+      None => "not started".to_owned(),
+      Some("prepared") => "prepared: the seed holds this node's admission; not pinned yet".into(),
+      Some("pinned") => "pinned: the fleet is pinned here; not committed with the seed yet".into(),
+      Some("committed") => "committed: this node is on /2".into(),
+      Some(s) => s.to_owned(),
+    };
+    if let Some(s) = &self.seed {
+      out.push_str(&format!("; seed endpoint {s}"));
+    }
+    if let Some(g) = self.genesis() {
+      out.push_str(&format!("; genesis {}", g.fingerprint()));
+    }
+    if let Some(p) = &self.paused {
+      out.push_str(&format!(
+        "\nPAUSED: {p}\n(nothing is tried until `stitch fleet migrate --resume`)"
+      ));
+    }
+    out
+  }
+}
+
+/// The designated seed as trusted configuration names it.
+enum Resolved {
+  One(Peer),
+  /// Not a peer of this node: refused, tried again later.
+  None(String),
+  /// A name with several endpoints in the local list: paused.
+  Several(String),
+}
+
+/// An endpoint ID: one of this node's v1 peers (`v1`); a name: from the
+/// local list (`local`, `peers.toml`) only, exactly one.
+fn resolve_seed(seed: &str, v1: &[Peer], local: &[Peer]) -> Resolved {
+  if seed.parse::<EndpointId>().is_ok() {
+    return match local.iter().chain(v1).find(|p| p.id == seed) {
+      Some(p) => Resolved::One(p.clone()),
+      None => Resolved::None(format!(
+        "the migration seed `{seed}` is not one of this node's peers"
+      )),
+    };
+  }
+  let mut ids: Vec<&Peer> = local.iter().filter(|p| p.name == seed).collect();
+  ids.dedup_by(|a, b| a.id == b.id);
+  match ids[..] {
+    [p] => Resolved::One(p.clone()),
+    [] => Resolved::None(format!(
+      "the migration seed `{seed}` is not in this node's local peer list (peers.toml); \
+       a name is never taken from records: name it by its endpoint ID instead"
+    )),
+    _ => Resolved::Several(format!(
+      "the migration seed `{seed}` names {} endpoints in this node's peers.toml: name it by \
+       its endpoint ID",
+      ids.len()
+    )),
+  }
+}
+
+/// A registration of a node's X25519 key in the seed's home workspace
+/// (`device`: a push token, a VoIP token or both; `seal-key`), as the
+/// seed's commit judges it.
+#[derive(Clone, Debug)]
+pub(crate) struct KeyRecord {
+  pub(crate) seal: bool,
+  pub(crate) push: bool,
+  pub(crate) voip: bool,
+  pub(crate) created: jiff::Timestamp,
+  pub(crate) key: Option<String>,
+  pub(crate) statement: Option<String>,
+}
+
+/// Whether `statement` signs `key_b64` for `node` with `bundle`, as
+/// `device_key_ok` judges it once the admission counts.
+fn statement_ok(
+  statement: Option<&str>,
+  key_b64: Option<&str>,
+  fleet: &trust::FleetId,
+  node: &NodeId,
+  bundle: &KeyBundle,
+) -> bool {
+  let Some(Ok(Ok(x))) = key_b64.map(|k| {
+    data_encoding::BASE64
+      .decode(k.trim().as_bytes())
+      .map(<[u8; 32]>::try_from)
+  }) else {
+    return false;
+  };
+  let Some(s) = statement
+    .and_then(|t| data_encoding::BASE64.decode(t.trim().as_bytes()).ok())
+    .and_then(|b| Signed::from_bytes(&b).ok())
+  else {
+    return false;
+  };
+  let Ok(d) = s.decode::<trust::DeviceKey>() else {
+    return false;
+  };
+  s.kind == trust::Kind::Device
+    && d.fleet == *fleet
+    && d.node == *node
+    && d.key == bundle.key_id()
+    && d.x25519 == x
+    && s.endorsement.is_none()
+    && bundle.verify(s.kind.domain(), &s.body, &s.sig)
+}
+
+/// What a node's registrations lack before the seed may publish its
+/// admission (Gpt's review): for each kind it registered (its latest push
+/// registration, its latest VoIP registration, its latest sealing key),
+/// that latest one signed by the admitted bundle. Empty: nothing lacks (a
+/// node with no registration lacks nothing).
+pub(crate) fn unsigned_registrations(
+  records: &[KeyRecord],
+  fleet: &trust::FleetId,
+  node: &NodeId,
+  bundle: &KeyBundle,
+) -> Vec<&'static str> {
+  let latest =
+    |f: &dyn Fn(&KeyRecord) -> bool| records.iter().filter(|r| f(r)).max_by_key(|r| r.created);
+  let mut out = Vec::new();
+  for (what, pick) in [
+    (
+      "push",
+      &(|r: &KeyRecord| !r.seal && r.push) as &dyn Fn(&KeyRecord) -> bool,
+    ),
+    ("voip", &|r: &KeyRecord| !r.seal && r.voip),
+    ("seal-key", &|r: &KeyRecord| r.seal),
+  ] {
+    if let Some(r) = latest(pick)
+      && !statement_ok(
+        r.statement.as_deref(),
+        r.key.as_deref(),
+        fleet,
+        node,
+        bundle,
+      )
+    {
+      out.push(what);
+    }
+  }
+  out
+}
+
+/// Whether a sync carried the home workspace (`home`): found the same, or
+/// synced without an error. Anything else (not held there, failed, cut
+/// short, absent) is not a transfer the commit can rest on.
+pub(crate) fn home_synced(
+  report: &crate::PeerReport,
+  home: &stitch_records::RepoId,
+) -> std::result::Result<(), String> {
+  if report.same.contains(home) {
+    return Ok(());
+  }
+  if report.not_held.contains(home) {
+    return Err("the seed does not hold the home workspace".into());
+  }
+  match report.synced.iter().find(|(r, _)| r == home) {
+    Some((_, Ok(_))) => Ok(()),
+    Some((_, Err(e))) => Err(format!("the home workspace's session failed: {e}")),
+    None => Err("the home workspace was not synced".into()),
+  }
 }
 
 // --- The seed's side -----------------------------------------------------
@@ -387,6 +586,34 @@ impl NodeState {
     self.emit(Event::MigrationComplete { peers });
   }
 
+  /// `name`'s registrations in the home workspace (`device`, `seal-key`).
+  /// Blocking.
+  fn key_records(&self, name: &str) -> Result<Vec<KeyRecord>> {
+    let Some(home) = self.home() else {
+      return Ok(Vec::new());
+    };
+    let mut index = self.index.lock().expect("index lock");
+    index.refresh(&home)?;
+    let mut out = Vec::new();
+    for kind in [stitch_records::kinds::DEVICE, "seal-key"] {
+      for r in index.records(Some(kind))? {
+        if r.node != name {
+          continue;
+        }
+        let f = |k: &str| r.fields.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+        out.push(KeyRecord {
+          seal: kind == "seal-key",
+          push: f("token").is_some(),
+          voip: f("voip").is_some(),
+          created: r.created,
+          key: f("key"),
+          statement: f("statement"),
+        });
+      }
+    }
+    Ok(out)
+  }
+
   /// The seed's prepare: the admission held for `remote` (made now, or
   /// the one made before for the same identity). Blocking.
   fn migration_prepare(
@@ -497,6 +724,21 @@ impl NodeState {
       return Err(refused(
         "no verified /2 connection of this node here yet: sync over /2 first".into(),
       ));
+    }
+    // Its signed keys first (Gpt's review): the admission, once published,
+    // makes every node push and seal only for keys its bundle signed, so
+    // each registration it has here must have its signed replacement here.
+    let pin = self
+      .identity()
+      .map(|i| i.pin)
+      .ok_or_else(|| refused("no fleet pinned".into()))?;
+    let records = self.key_records(name).map_err(|e| refused(e.to_string()))?;
+    let lacking = unsigned_registrations(&records, &pin.fleet, &node, &a.bundle);
+    if !lacking.is_empty() {
+      return Err(refused(format!(
+        "its signed {} not here yet: sync over /2 first",
+        lacking.join(", ")
+      )));
     }
     self
       .publish_migration_admission(&held)
@@ -758,6 +1000,22 @@ fn check_seed(
   Ok((pin, m.bundle.clone()))
 }
 
+/// Tests: whether the joiner skips the home transfer (`/2` only), and
+/// whether it checks the transfer before committing.
+#[cfg(test)]
+fn transfer_hooks(state: &NodeState) -> (bool, bool) {
+  match *state.migration.crash.lock().expect("crash lock") {
+    Some(Crash::NoTransfer) => (true, true),
+    Some(Crash::CommitWithoutTransfer) => (true, false),
+    _ => (false, true),
+  }
+}
+
+#[cfg(not(test))]
+fn transfer_hooks(_: &NodeState) -> (bool, bool) {
+  (false, true)
+}
+
 /// How an exchange with the seed ended.
 enum Reply {
   Prepared(Box<(Welcome, FleetPin)>),
@@ -790,29 +1048,19 @@ impl Net {
       return Ok(Outcome::IsSeed);
     }
     let st = state.clone();
-    let v1 = tokio::task::spawn_blocking(move || st.v1_peers())
-      .await
-      .map_err(Error::net)??;
-    // The designated seed: one of this node's v1 peers, by name or
-    // endpoint, from trusted configuration; nothing else is ever asked.
-    let found = v1
-      .iter()
-      .find(|p| p.id == seed)
-      .or_else(|| v1.iter().find(|p| p.name == seed))
-      .cloned()
-      .or_else(|| {
-        // Pinned since: its endpoint from the journal.
-        let e = journal.seed.clone()?;
-        Some(Peer {
-          name: seed.to_owned(),
-          id: e,
-          addrs: vec![],
-        })
-      });
-    let Some(peer) = found else {
-      return Ok(Outcome::Refused(format!(
-        "the migration seed `{seed}` is not one of this node's peers"
-      )));
+    let (v1, local) =
+      tokio::task::spawn_blocking(move || -> Result<_> { Ok((st.v1_peers()?, st.local_peers()?)) })
+        .await
+        .map_err(Error::net)??;
+    // The designated seed, from trusted configuration; nothing else is
+    // ever asked. An endpoint ID is taken as it is (one of this node's v1
+    // peers); a name only from the local list (`peers.toml`), never from
+    // records, which anyone who can write one could plant (Fable's
+    // review): one match, or nothing is done.
+    let peer = match resolve_seed(seed, &v1, &local) {
+      Resolved::One(p) => p,
+      Resolved::None(why) => return Ok(Outcome::Refused(why)),
+      Resolved::Several(why) => return Ok(self.pause(&dir, &mut journal, why)),
     };
     let seed_id = peer.endpoint_id()?;
     if let Some(j) = journal.seed.clone()
@@ -974,11 +1222,30 @@ impl Net {
       connect: CONNECT,
       parallel: 1,
     };
-    if let Err(e) = self.sync_peer(target, &repos, how).await {
-      let why = match e {
-        AskError::Unreachable(w) => w,
-        AskError::Failed(e) => e.to_string(),
-      };
+    let (skip, check) = transfer_hooks(&state);
+    let report = if skip {
+      // Tests: `/2` authenticates, the home workspace does not come.
+      self.authenticate_only(target, seed_id).await
+    } else {
+      self.sync_peer(target, &repos, how).await
+    };
+    let report = match report {
+      Ok(r) => r,
+      Err(e) => {
+        let why = match e {
+          AskError::Unreachable(w) => w,
+          AskError::Failed(e) => e.to_string(),
+        };
+        return Ok(Outcome::Later(format!("the /2 sync with the seed: {why}")));
+      }
+    };
+    // The home workspace must have gone through (Gpt's review): a report
+    // can be `Ok` with it not held, its session failed, or left out; then
+    // no commit is sent, and the next pass tries again.
+    if check
+      && let Some(home) = repos.first()
+      && let Err(why) = home_synced(&report, home)
+    {
       return Ok(Outcome::Later(format!("the /2 sync with the seed: {why}")));
     }
     let local = Local::load_or_create(dir)?;
@@ -1003,6 +1270,30 @@ impl Net {
       Reply::Conflict(r) => Ok(self.pause(dir, journal, r)),
       Reply::Prepared(_) => Ok(Outcome::Later("unexpected reply".into())),
     }
+  }
+
+  /// Tests: a verified `/2` connection with the seed, held, and a report
+  /// in which nothing was synced.
+  async fn authenticate_only(
+    &self,
+    target: &EndpointAddr,
+    seed_id: &EndpointId,
+  ) -> std::result::Result<crate::PeerReport, AskError> {
+    let (st, id) = (self.state().clone(), *seed_id);
+    let node = tokio::task::spawn_blocking(move || st.node_for_endpoint(&id))
+      .await
+      .ok()
+      .flatten()
+      .ok_or_else(|| AskError::Unreachable("the seed is not in the roster".into()))?;
+    let (conn, _) = self
+      .dial_v2(target, node, crate::NODE_ALPN_2, Some(CONNECT))
+      .await?;
+    // Kept open past the commit.
+    tokio::spawn(async move {
+      tokio::time::sleep(Duration::from_secs(30)).await;
+      drop(conn);
+    });
+    Ok(crate::PeerReport::default())
   }
 
   /// One exchange with the seed on `stitch/migrate/2`.

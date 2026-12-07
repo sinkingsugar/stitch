@@ -31,6 +31,24 @@ use crate::node::Shared;
 /// used when the node's configuration names none.
 static SEED: Mutex<Option<String>> = Mutex::new(None);
 
+/// Where this node's migration stands (`stitch fleet migrate`, the
+/// app): the seed configured and the journal, as text.
+pub fn status(data: &Path) -> String {
+  let seed = configured_seed(data);
+  let journal = stitch_net::MigrateJournal::load(&data.join("identity")).unwrap_or_default();
+  format!(
+    "migration seed: {}\n{}",
+    seed.as_deref().unwrap_or("none configured (no migration)"),
+    journal.describe()
+  )
+}
+
+/// Clears a paused migration (the user's): the next pass goes on, and a
+/// conflict still there pauses it again. Whether it was paused.
+pub fn resume(data: &Path) -> stitch_net::Result<bool> {
+  stitch_net::migrate_resume(&data.join("identity"))
+}
+
 /// Sets the migration seed from the host's trusted configuration (the
 /// app's build), for nodes whose own configuration names none; `None`
 /// takes it back. Before or after the node starts: read at every pass.
@@ -154,7 +172,10 @@ async fn pass(s: &Arc<Shared>) -> (Next, Option<String>) {
       )),
     ),
     Ok(MigrateOutcome::Done | MigrateOutcome::IsSeed) => (Next::Idle, None),
-    Ok(MigrateOutcome::Paused(why)) => (Next::Idle, Some(format!("paused: {why}"))),
+    Ok(MigrateOutcome::Paused(why)) => {
+      tell_paused(s, &why).await;
+      (Next::Idle, Some(format!("paused: {why}")))
+    }
     Ok(MigrateOutcome::Later(why)) => (
       Next::Later,
       Some(format!("not yet ({why}); on /1 meanwhile")),
@@ -198,6 +219,27 @@ async fn be_seed(s: &Arc<Shared>) -> stitch_net::Result<()> {
   })
   .await
   .map_err(|e| stitch_net::Error::Net(e.to_string()))?
+}
+
+/// Tells the user, once per pause, that this node's migration is paused
+/// and why (pushed to the phones, shown on this desktop).
+async fn tell_paused(s: &Arc<Shared>, why: &str) {
+  let Some(dir) = s.state().identity_dir().map(Path::to_owned) else {
+    return;
+  };
+  if !stitch_net::migrate_note_pause_told(&dir, why).unwrap_or(false) {
+    return;
+  }
+  let node = s.state().node.to_string();
+  let title = format!("{node}: fleet migration paused");
+  let body = format!(
+    "The move of {node} to the fleet's new identity is paused: {why}. It keeps working on \
+     v1 meanwhile. Once that is resolved, `stitch fleet migrate --resume` on {node} (or the \
+     app's resume) lets it go on."
+  );
+  if let Err(e) = crate::notices::send(s, None, Some(&title), &body).await {
+    eprintln!("migration: notice not sent: {e}");
+  }
 }
 
 /// Tells the user (pushed to the phones, shown on this desktop).
