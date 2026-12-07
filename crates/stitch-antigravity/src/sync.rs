@@ -290,8 +290,22 @@ pub fn plan(
   }
 }
 
+/// The most of a prompt's text a fresh session's first prompt sends. agy
+/// passes on about 191 KB of a prompt's text (its text blocks joined) and
+/// cuts the rest off its end (`<truncated N bytes>`; measured 2026-12-07,
+/// agy 1.5.x, `live_agy.rs`), so a fresh session's new message, which
+/// comes last, was lost whenever the transcript before it was longer
+/// (issue 2026-12-07T091259Z-gamer-im4j). Kept well under it.
+pub const PROMPT_MAX: usize = 160_000;
+
+/// The least of the transcript a fresh prompt carries, however long the
+/// new messages are.
+const TRANSCRIPT_MIN: usize = 4_000;
+
 /// The first prompt of a fresh session: the conversation before the last
-/// run of the user's messages as a transcript, then those messages.
+/// run of the user's messages as a transcript, then those messages; the
+/// whole within `PROMPT_MAX`, the transcript keeping its latest messages
+/// and saying how to read the ones it leaves out.
 pub fn fresh_prompt(messages: &[Message]) -> Vec<Block> {
   let mut start = messages.len();
   while start > 0 {
@@ -308,21 +322,93 @@ pub fn fresh_prompt(messages: &[Message]) -> Vec<Block> {
     }
   }
   let (earlier, new) = messages.split_at(start);
+  let tail = if new.is_empty() {
+    vec![Block::Text("Go on from where the transcript ends.".into())]
+  } else {
+    blocks_of(new)
+  };
   let mut blocks = Vec::new();
   if !earlier.is_empty() {
-    blocks.push(Block::Text(transcript(earlier)));
+    let new_len: usize = tail
+      .iter()
+      .map(|b| match b {
+        Block::Text(t) => t.len(),
+        _ => 0,
+      })
+      .sum();
+    let budget = PROMPT_MAX.saturating_sub(new_len).max(TRANSCRIPT_MIN);
+    blocks.push(Block::Text(transcript_within(earlier, budget)));
   }
-  if new.is_empty() {
-    blocks.push(Block::Text("Go on from where the transcript ends.".into()));
-  } else {
-    blocks.extend(blocks_of(new));
-  }
+  blocks.extend(tail);
   blocks
 }
+
+const HEAD: &str = "[Stitch: this conversation began before this session. What was said so far, as a \
+                    transcript; the conversation goes on after it.]\n";
+const END: &str = "\n[End of the transcript.]";
 
 /// Messages as a transcript in text: who said what, the calls made and
 /// their results (long ones cut).
 pub fn transcript(messages: &[Message]) -> String {
+  let mut out = String::from(HEAD);
+  for e in entries(messages) {
+    out.push_str(&e);
+  }
+  out.push_str(END);
+  out
+}
+
+/// `transcript`, within `max` bytes: its latest messages, the earlier
+/// ones left out with a note saying so and where to read them (the
+/// thread's own record, `read_thread`); a latest message longer than
+/// all of it keeps its end.
+pub fn transcript_within(messages: &[Message], max: usize) -> String {
+  let whole = transcript(messages);
+  if whole.len() <= max {
+    return whole;
+  }
+  let entries = entries(messages);
+  // The head that says what was left out, at its longest.
+  let note = |left: usize| {
+    format!(
+      "[Stitch: this conversation began before this session. Its first {left} messages \
+       are left out here, since this prompt's length is limited: read them with \
+       `read_thread` on this thread (its ID is in your instructions) when you need what \
+       was said or done there. What was said since, as a transcript; the conversation \
+       goes on after it.]\n"
+    )
+  };
+  let room = max.saturating_sub(note(messages.len()).len() + END.len());
+  let mut used = 0;
+  let mut from = entries.len();
+  while from > 0 && used + entries[from - 1].len() <= room {
+    from -= 1;
+    used += entries[from].len();
+  }
+  let mut body = String::new();
+  if from == entries.len() {
+    // Not even the latest message fits: its end.
+    let last = &entries[entries.len() - 1];
+    // Room for the line saying so, its number at its longest.
+    let marker = format!("\n[… the first {} bytes of this message cut]", last.len()).len();
+    let mut cut = last.len() - room.saturating_sub(marker).min(last.len());
+    while !last.is_char_boundary(cut) {
+      cut += 1;
+    }
+    body.push_str(&format!("\n[… the first {cut} bytes of this message cut]"));
+    body.push_str(&last[cut..]);
+    from = entries.len() - 1;
+  } else {
+    for e in &entries[from..] {
+      body.push_str(e);
+    }
+  }
+  // One entry per message: `from` messages are left out.
+  format!("{}{body}{END}", note(from))
+}
+
+/// Each message as the transcript says it (one entry per message).
+fn entries(messages: &[Message]) -> Vec<String> {
   let mut names = std::collections::HashMap::new();
   for m in messages {
     for c in &m.content {
@@ -331,11 +417,9 @@ pub fn transcript(messages: &[Message]) -> String {
       }
     }
   }
-  let mut out = String::from(
-    "[Stitch: this conversation began before this session. What was said so far, as a \
-     transcript; the conversation goes on after it.]\n",
-  );
+  let mut all = Vec::with_capacity(messages.len());
   for m in messages {
+    let mut out = String::new();
     let who = match m.role {
       Role::User => "User",
       Role::Assistant => "Assistant",
@@ -366,9 +450,9 @@ pub fn transcript(messages: &[Message]) -> String {
       }
     }
     flush(&mut out, who, &mut text);
+    all.push(out);
   }
-  out.push_str("\n[End of the transcript.]");
-  out
+  all
 }
 
 fn flush(out: &mut String, who: &str, text: &mut Vec<Content>) {
@@ -562,6 +646,67 @@ mod tests {
       plan(Some(&synced), None, &c, true),
       Plan::Fresh { .. }
     ));
+  }
+
+  #[test]
+  fn a_long_history_keeps_the_new_message_and_the_latest_turns() {
+    // Issue im4j: ~930 KB of transcript, agy kept its first ~40 KB and
+    // the new message, last, was lost.
+    let mut m = Vec::new();
+    for i in 0..400 {
+      m.push(user(&format!("question {i}")));
+      m.push(assistant(vec![
+        Content::Text(format!("answer {i}")),
+        call(&format!("c{i}")),
+      ]));
+      m.push(Message::user(vec![result(
+        &format!("c{i}"),
+        &format!("output {i} {}", "y".repeat(RESULT_MAX)),
+      )]));
+      m.push(assistant(vec![Content::Text(format!("done {i}"))]));
+    }
+    m.push(user("let the ops thread know"));
+    assert!(transcript(&m).len() > 3_000_000);
+    let blocks = fresh_prompt(&m);
+    let total: usize = blocks
+      .iter()
+      .map(|b| match b {
+        Block::Text(t) => t.len(),
+        _ => 0,
+      })
+      .sum();
+    assert!(total <= PROMPT_MAX, "{total}");
+    assert_eq!(
+      blocks.last(),
+      Some(&Block::Text("let the ops thread know".into()))
+    );
+    let Block::Text(t) = &blocks[0] else { panic!() };
+    assert!(t.contains("done 399"), "the latest turn kept");
+    assert!(!t.contains("question 0\n"), "the oldest left out");
+    assert!(t.contains("are left out here") && t.contains("read_thread"));
+    assert!(t.ends_with("[End of the transcript.]"));
+    // A short history goes whole.
+    let short = vec![
+      user("hi"),
+      assistant(vec![Content::Text("hello".into())]),
+      user("again"),
+    ];
+    let Block::Text(t) = &fresh_prompt(&short)[0] else {
+      panic!()
+    };
+    assert_eq!(*t, transcript(&short[..2]));
+    // A latest message longer than the budget keeps its end.
+    let huge = vec![
+      assistant(vec![Content::Text(format!(
+        "{}TAIL",
+        "z".repeat(PROMPT_MAX * 2)
+      ))]),
+      user("next"),
+    ];
+    let b = fresh_prompt(&huge);
+    let Block::Text(t) = &b[0] else { panic!() };
+    assert!(t.len() <= PROMPT_MAX && t.contains("TAIL") && t.contains("bytes of this message cut"));
+    assert_eq!(b[1], Block::Text("next".into()));
   }
 
   #[test]

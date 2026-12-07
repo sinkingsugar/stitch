@@ -56,7 +56,11 @@ const COMPACTION_FLOOR: u64 = 20_000;
 pub struct Meter {
   /// The context of the session's latest request (`used`).
   last_used: u64,
-  /// The context before a compaction seen in this step.
+  /// The context before a compaction agy made in this session: every
+  /// step after it is told at least that, since Stitch's record (what
+  /// the next session starts from) did not shrink with agy's. Only
+  /// the step that saw it was, at first, so the turn's later steps told
+  /// the compacted size and Stitch never compacted (issue im4j).
   compacted_from: Option<u64>,
   /// The context the step before was told.
   prev: u64,
@@ -81,11 +85,10 @@ impl Meter {
   pub fn new_turn(&mut self) {
     self.steps = 0;
     self.told_cache = 0;
-    self.compacted_from = None;
   }
 
   fn context(&mut self) -> u64 {
-    self.compacted_from.take().unwrap_or(self.last_used)
+    self.compacted_from.unwrap_or(0).max(self.last_used)
   }
 
   /// A step that ends with a tool call: its prompt as agy last reported
@@ -189,6 +192,23 @@ mod tests {
     assert_eq!(m.used(30_000), Some(150_000));
     let u = m.end(Usage::default());
     assert_eq!(u.input_tokens + u.cache_read_tokens, 150_000);
+    // Steps after it in the same turn, and later turns, are still told
+    // at least that: Stitch's record did not shrink.
+    let mut m = Meter::default();
+    m.new_turn();
+    m.used(518_000);
+    let a = m.step();
+    assert_eq!(a.input_tokens + a.cache_read_tokens, 518_000);
+    assert_eq!(m.used(40_000), Some(518_000));
+    let b = m.step();
+    assert_eq!(b.input_tokens + b.cache_read_tokens, 518_000);
+    m.used(45_000);
+    let c = m.end(Usage::default());
+    assert_eq!(c.input_tokens + c.cache_read_tokens, 518_000);
+    m.new_turn();
+    m.used(46_000);
+    let d = m.end(Usage::default());
+    assert_eq!(d.input_tokens + d.cache_read_tokens, 518_000);
     // Small contexts falling are not compactions.
     let mut m = Meter::default();
     m.used(10_000);

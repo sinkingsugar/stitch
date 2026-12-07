@@ -430,3 +430,63 @@ async fn a_lazy_tool_past_the_budget_is_still_called() {
   let r = p.stream(&request, &mut log).await.unwrap();
   eprintln!("step 3: {}", r.text());
 }
+
+/// Numbered lines of filler, about `bytes` long.
+fn filler(from: usize, bytes: usize) -> String {
+  let mut s = String::new();
+  let mut i = from;
+  while s.len() < bytes {
+    s.push_str(&format!(
+      "line {i:06}: the quick brown fox jumps over the lazy dog, again and again.\n"
+    ));
+    i += 1;
+  }
+  s
+}
+
+/// A fresh session of a long thread (issue im4j): agy passes on about
+/// 191 KB of a prompt's text and cuts its end, where the new message is.
+/// With the transcript kept within `PROMPT_MAX`, the model sees both the
+/// latest turns and the new message. Prints the probe of agy's cap too.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "drives the real agy on the Antigravity plan"]
+async fn a_long_history_in_a_fresh_session_keeps_the_new_message() {
+  let dir = tempfile::tempdir().unwrap();
+  let p = live(dir.path());
+  // agy's cap, as measured: one message of 400 KB is cut.
+  let one = Request::new(
+    model(),
+    vec![user(&format!(
+      "{}\nThe final code word is OMEGA9. Reply with the highest line number you can see, \
+       then the final code word, else NONE.",
+      filler(0, 400_000)
+    ))],
+  );
+  let r = p.stream(&one, &mut |_| {}).await.unwrap();
+  eprintln!("400 KB in one message: {}", r.text().trim());
+  // ~800 KB of history, then the new message.
+  let mut m = Vec::new();
+  for i in 0..100 {
+    m.push(user(&filler(i * 1000, 8_000)));
+    m.push(Message {
+      role: Role::Assistant,
+      content: vec![Content::Text(format!("Noted part {i}."))],
+      native: None,
+    });
+  }
+  m.push(user("Remember the code word OMEGA9."));
+  m.push(Message {
+    role: Role::Assistant,
+    content: vec![Content::Text("Remembered.".into())],
+    native: None,
+  });
+  m.push(user(
+    "Reply on one line: the code word I asked you to remember, then the word KIWI.",
+  ));
+  let mut r = Request::new(model(), m);
+  r.cache_key = Some("live-long".into());
+  let out = p.stream(&r, &mut |_| {}).await.unwrap();
+  eprintln!("long history: {}", out.text().trim());
+  assert!(out.text().contains("OMEGA9"), "{}", out.text());
+  assert!(out.text().contains("KIWI"), "{}", out.text());
+}
