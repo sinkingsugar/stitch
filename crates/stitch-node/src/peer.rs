@@ -212,7 +212,8 @@ pub(crate) async fn the_user_alone(s: &Arc<Shared>, peer: Peer) -> Result<(), St
   if !identify(s, peer).await.is_user() {
     return Err(REFUSED.into());
   }
-  if confined(pid) {
+  // The node's own process (an app linking it, or a test) is no thread's command: as `is_the_user`.
+  if pid != std::process::id() as i32 && confined(pid) {
     return Err(format!("{REFUSED}: this one runs in a sandbox"));
   }
   Ok(())

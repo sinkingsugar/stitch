@@ -157,6 +157,12 @@ fn the_tools_drive_a_real_chrome_through_the_extension() {
   copy_dir(&run.data.join("browser/extension"), &ext);
   let mut sw = std::fs::read_to_string(ext.join("sw.js")).unwrap();
   sw.push_str("\nchrome.storage.local.set({ enabled: true, name: \"test\" }).then(hello);\n");
+  // Headless Chrome draws no frames for a background tab, so a screenshot
+  // of one hangs: the test's copy brings each new tab to the front (the
+  // background placement itself is not covered here).
+  sw.push_str(
+    "chrome.tabs.onCreated.addListener(t => chrome.tabs.update(t.id, { active: true }));\n",
+  );
   std::fs::write(ext.join("sw.js"), sw).unwrap();
   run.chrome = Some(
     Command::new(exe)
@@ -250,7 +256,8 @@ fn the_tools_drive_a_real_chrome_through_the_extension() {
   );
   assert!(!ok && out.contains("another site"), "{out}");
 
-  // A screenshot of the tab, in the background, in viewport coordinates.
+  // A screenshot of the tab, in viewport coordinates (the tab is in front
+  // here: headless Chrome draws no background tab).
   let (ok, out) = run.call("browser_screenshot", "{}");
   assert!(ok && out.contains("[image: "), "{out}");
   let (ok, out) = run.call("browser_screenshot", &format!(r#"{{"ref":"{save}"}}"#));
