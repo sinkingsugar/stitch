@@ -112,6 +112,8 @@ pub struct Status {
 }
 /// An unfinished creation (`creating.json`).
 const CREATING: &str = "creating.json";
+/// The setup lock (`Local::lock`).
+pub const SETUP_LOCK: &str = "setup.lock";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Creating {
@@ -226,17 +228,76 @@ impl Local {
     }
     Ok(dir)
   }
-  /// Refuse before any request when the profile is taken.
-  fn preflight(data: &Path) -> Result<()> {
-    if Self::dir_of(data).join("config.json").exists() {
+  /// Refuse before any request when the profile is taken: by a vault (`config.json`),
+  /// or, unless `creating` (this is that creation resuming), by an unfinished
+  /// creation (`creating.json`, whose kit nothing else may take over).
+  fn preflight(data: &Path, creating: bool) -> Result<()> {
+    let dir = Self::dir_of(data);
+    if dir.join("config.json").exists() {
       return Err(Error::Invalid(
         "a v4 vault is already set up on this node (stitch vault --v4 status)",
       ));
     }
+    if !creating && dir.join(CREATING).exists() {
+      return Err(Error::Invalid(
+        "a v4 vault's creation is unfinished on this node: finish it with stitch vault --v4 create",
+      ));
+    }
     Ok(())
   }
-  fn save_new(data: &Path, config: &LocalConfig, device: &Device) -> Result<PathBuf> {
-    Self::preflight(data)?;
+  /// The profile's setup lock (`setup.lock`, an exclusive advisory lock held while
+  /// `create` or `join` runs, released when dropped): two processes cannot both pass
+  /// the preflight. Taken before anything is read or sent; never waits.
+  fn lock(data: &Path) -> Result<fs::File> {
+    let dir = Self::private_dir(data)?;
+    let file = fs::OpenOptions::new()
+      .create(true)
+      .truncate(false)
+      .write(true)
+      .open(dir.join(SETUP_LOCK))?;
+    match file.try_lock() {
+      Ok(()) => Ok(file),
+      Err(fs::TryLockError::WouldBlock) => Err(Error::Invalid(
+        "another vault create or join is running on this profile",
+      )),
+      Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+  }
+  /// A finished creation's config must be that creation's: the same vault, device and
+  /// endpoint. Anything else is a conflict, and both files are left as they are.
+  fn matches(config: &LocalConfig, creating: &Creating, kit: &Kit) -> Result<()> {
+    let device = Device::from_secret_text(&creating.device)?;
+    if config.vault != kit.vault()
+      || config.device != device.id()
+      || config.endpoint != creating.endpoint
+    {
+      return Err(Error::Invalid(
+        "conflict: this profile's config.json is not the vault its unfinished creation (creating.json) made; both files are kept, nothing was changed",
+      ));
+    }
+    Ok(())
+  }
+  fn read_creating(dir: &Path) -> Result<Option<Creating>> {
+    match fs::read(dir.join(CREATING)) {
+      Ok(b) => Ok(Some(serde_json::from_slice::<Creating>(&b)?)),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+      Err(e) => Err(e.into()),
+    }
+  }
+  fn read_config(dir: &Path) -> Result<Option<LocalConfig>> {
+    match fs::read(dir.join("config.json")) {
+      Ok(b) => Ok(Some(serde_json::from_slice::<LocalConfig>(&b)?)),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+      Err(e) => Err(e.into()),
+    }
+  }
+  fn save_new(
+    data: &Path,
+    config: &LocalConfig,
+    device: &Device,
+    creating: bool,
+  ) -> Result<PathBuf> {
+    Self::preflight(data, creating)?;
     let dir = Self::private_dir(data)?;
     write_private(&dir, "device.key", device.secret_text().as_bytes())?;
     write_private(&dir, "config.json", &serde_json::to_vec_pretty(config)?)?;
@@ -261,16 +322,16 @@ impl Local {
   /// interrupted anywhere is finished by calling `create` again (the same statements
   /// posted again are idempotent): the same vault, the same kit. Once the caller has
   /// shown the kit, `kit_shown` removes that file; until then `create` returns it again.
+  /// `create` and `join` hold the profile's setup lock throughout; a resumed creation
+  /// whose profile already has a config checks that it is that creation's vault
+  /// (vault, device, endpoint) before returning the kit.
   pub async fn create(data: &Path, node: &str, endpoint: &str) -> Result<(Self, Kit)> {
     let endpoint = endpoint.trim_end_matches('/');
+    let _lock = Self::lock(data)?;
     let dir = Self::dir_of(data);
-    let pending = match fs::read(dir.join(CREATING)) {
-      Ok(b) => Some(serde_json::from_slice::<Creating>(&b)?),
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-      Err(e) => return Err(e.into()),
-    };
+    let pending = Self::read_creating(&dir)?;
     if pending.is_none() {
-      Self::preflight(data)?;
+      Self::preflight(data, false)?;
     }
     let creating = match pending {
       Some(p) => {
@@ -307,14 +368,16 @@ impl Local {
       }
     };
     let kit = Kit::parse(&creating.kit)?;
-    if !dir.join("config.json").exists() {
+    if let Some(config) = Self::read_config(&dir)? {
+      Self::matches(&config, &creating, &kit)?;
+    } else {
       let device = Device::from_secret_text(&creating.device)?;
       let bootstrap = Client::signed(endpoint, kit.vault(), kit.request_signer()?)?;
       for s in &creating.statements {
         bootstrap.post_statement(s).await?;
       }
       let config = Self::config_for(endpoint, kit.vault(), &creating.node, &device);
-      Self::save_new(data, &config, &device)?;
+      Self::save_new(data, &config, &device, true)?;
     }
     let local = Self::open(data)?.ok_or(Error::Invalid("vault setup"))?;
     Ok((local, kit))
@@ -322,9 +385,13 @@ impl Local {
   /// The kit of a finished creation has been shown (and kept by the user): remove it
   /// from disk.
   pub fn kit_shown(data: &Path) -> Result<()> {
+    let _lock = Self::lock(data)?;
     let dir = Self::dir_of(data);
-    if !dir.join("config.json").exists() {
+    let Some(config) = Self::read_config(&dir)? else {
       return Err(Error::Invalid("the vault's creation is not finished"));
+    };
+    if let Some(creating) = Self::read_creating(&dir)? {
+      Self::matches(&config, &creating, &Kit::parse(&creating.kit)?)?;
     }
     match fs::remove_file(dir.join(CREATING)) {
       Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -346,7 +413,8 @@ impl Local {
     kit: Option<&Kit>,
     role: Role,
   ) -> Result<Self> {
-    Self::preflight(data)?;
+    let _lock = Self::lock(data)?;
+    Self::preflight(data, false)?;
     let device = Device::generate()?;
     if let Some(kit) = kit {
       if kit.vault() != vault {
@@ -367,7 +435,7 @@ impl Local {
         .await?;
     }
     let config = Self::config_for(endpoint, vault, node, &device);
-    Self::save_new(data, &config, &device)?;
+    Self::save_new(data, &config, &device, false)?;
     Self::open(data)?.ok_or(Error::Invalid("vault setup"))
   }
   /// This (admin) device admits another device by its public keys (dual signing key and

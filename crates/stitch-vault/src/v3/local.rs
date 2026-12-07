@@ -251,6 +251,11 @@ impl Local {
     kit: Option<&Kit>,
     role: Role,
   ) -> Result<Self> {
+    // Refuse before any request when the slot is taken (the kit's admission used to be
+    // posted first, then saving failed).
+    if Self::dir_of(data).join("config.json").exists() {
+      return Err(Error::Invalid("a vault is already set up on this node"));
+    }
     let device = Device::generate()?;
     if let Some(kit) = kit {
       if kit.vault() != vault {
