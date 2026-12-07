@@ -29,6 +29,7 @@ is named; reachability from `cargo tree -i <crate> -e normal` and our code:
 | url 2.5.8 | RUSTSEC-2026-0592 (`Url::origin` on nested `blob:`) | fixed: 2.5.9 | everywhere URLs are parsed |
 | async-executor 1.14.0 | yanked | fixed: 1.14.1 | |
 | curve25519-dalek 5.0.0 | RUSTSEC-2026-0620 (AVX-512 backend scalar multiplication) | fixed: 5.1.0, 2026-11-30 | AVX-512 backend not built (no `target-cpu=native` nor its cfg); fixed anyway |
+| serde_json 1.0.154 | RUSTSEC-2026-0649 (`RawValue` deserialized from a `Map` skips JSON validation) | fixed: 1.0.157, 2026-12-07 | only `Map` → `RawValue` deserialization is affected; fixed anyway (everywhere JSON is parsed) |
 
 With `unsound`/`unmaintained = "all"` the transitive graph adds more (heapless's unsound notices; paste, ttf-parser, zvariant, zbus_names, chrono unmaintained): not in the check, open for a decision.
 
