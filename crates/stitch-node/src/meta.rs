@@ -63,6 +63,9 @@ pub(crate) fn set_in(
   } else {
     heads
   };
+  let room_title = (field == "title")
+    .then(|| value.as_str().map(str::to_owned))
+    .flatten();
   let mut draft = Draft::new(kinds::SET, author)?
     .field("field", field)?
     .field("value", value)?
@@ -72,6 +75,9 @@ pub(crate) fn set_in(
   }
   root.publish(&state.node, draft)?;
   state.index.lock().expect("index lock").refresh(root)?;
+  if let Some(t) = room_title {
+    crate::rooms::retitle_members(s, target, &t);
+  }
   Ok(())
 }
 

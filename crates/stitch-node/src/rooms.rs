@@ -297,12 +297,131 @@ fn family(model: &str) -> String {
   }
 }
 
+/// A participant's name from its handle: a model family as it writes
+/// itself (`gpt` "GPT", `deepseek` "DeepSeek"), else capitalized; a
+/// numbered handle keeps its number (`gpt-2` "GPT-2").
 fn capitalized(slug: &str) -> String {
-  let mut c = slug.chars();
-  match c.next() {
-    Some(f) => f.to_uppercase().chain(c).collect(),
-    None => String::new(),
+  let (head, rest) = match slug.split_once('-') {
+    Some((h, r)) => (h, Some(r)),
+    None => (slug, None),
+  };
+  let known = match head {
+    "gpt" => Some("GPT"),
+    "glm" => Some("GLM"),
+    "deepseek" => Some("DeepSeek"),
+    "kimi" => Some("Kimi"),
+    _ => None,
+  };
+  let head = known.map(str::to_owned).unwrap_or_else(|| {
+    let mut c = head.chars();
+    match c.next() {
+      Some(f) => f.to_uppercase().chain(c).collect(),
+      None => String::new(),
+    }
+  });
+  match rest {
+    Some(r) => format!("{head}-{r}"),
+    None => head,
   }
+}
+
+/// A spawned participant's thread title: its name and the room's.
+fn member_title(name: &str, room_title: &str) -> String {
+  format!("{name} · {room_title}")
+}
+
+/// The room's title changed (named after its first exchange, or renamed):
+/// the participants it spawned are named after it, unless the user named
+/// one. Not an error when one cannot be written.
+pub(crate) fn retitle_members(s: &Shared, room: &RecordId, room_title: &str) {
+  let members: Vec<(RecordId, String)> = {
+    let index = s.state().index.lock().expect("index lock");
+    if !is_room(&index, room) {
+      return;
+    }
+    roster(&index, room)
+      .into_iter()
+      .filter_map(|m| {
+        let lineage = index.compaction_lineage(&m.thread);
+        let spawned =
+          lineage.iter().any(|t| {
+            index.record(t).ok().flatten().is_some_and(|r| {
+              r.fields.get("in_room").and_then(Value::as_str) == Some(room.as_str())
+            })
+          });
+        let user_named = lineage.iter().any(|t| {
+          index
+            .current_user_value(t, "title")
+            .ok()
+            .flatten()
+            .is_some()
+        });
+        (spawned && !user_named).then(|| (index.compaction_newest(&m.thread), m.name))
+      })
+      .collect()
+  };
+  for (thread, name) in members {
+    let title = member_title(&name, room_title);
+    if let Err(e) = crate::meta::set(
+      s,
+      &thread,
+      "title",
+      title.as_str().into(),
+      Author::node(s.state().node.clone()),
+    ) {
+      eprintln!("room {room}: participant {thread} not retitled: {e}");
+    }
+  }
+}
+
+/// Whether what last moved `thread` is a room: it takes part in one (`in_room`,
+/// or `in_rooms`, the threads every room's roster lists across compactions)
+/// and its latest message from the user or a room is the room's relay (a
+/// `Part::RoomTurn`), not one the user typed into it directly. Reports and
+/// wakeups between turns leave that unchanged (a participant's reply to a
+/// report posts into the room). Such a thread is not a conversation of its
+/// own for the loose ends: the room is.
+pub(crate) fn room_driven(
+  s: &Shared,
+  thread: &stitch_store::IndexedRecord,
+  in_rooms: &HashSet<RecordId>,
+) -> bool {
+  let spawned = thread.fields.get("in_room").is_some();
+  let member = spawned || in_rooms.contains(&thread.id);
+  if !member {
+    return false;
+  }
+  let Ok((root, _)) = s.thread_place(&thread.id) else {
+    return false;
+  };
+  let Ok(msgs) = chat::thread_messages(&ctx_of(s, &root), &thread.id) else {
+    return false;
+  };
+  match msgs.iter().rev().find(|m| {
+    !chat::unshown(m)
+      && (chat::by_user(m)
+        || (m.role == Role::User && m.parts.iter().any(|p| matches!(p, Part::RoomTurn { .. }))))
+  }) {
+    Some(m) => m.parts.iter().any(|p| matches!(p, Part::RoomTurn { .. })),
+    None => spawned,
+  }
+}
+
+/// The threads every room's roster lists, across their compaction chains.
+pub(crate) fn rostered(index: &Index) -> HashSet<RecordId> {
+  index
+    .records_shared(kinds::THREAD)
+    .map(|rs| {
+      rs.iter()
+        .filter(|r| r.fields.get("room") == Some(&Value::Bool(true)))
+        .flat_map(|r| {
+          roster(index, &r.id)
+            .into_iter()
+            .flat_map(|m| index.compaction_lineage(&m.thread))
+        })
+        .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// A handle as given (lowercase ASCII letters, digits and `-`), or why not.
@@ -2771,7 +2890,7 @@ async fn add_member(
   let name = spec.name.clone().unwrap_or_else(|| capitalized(&slug));
   let id = RecordId::random(jiff::Timestamp::now(), &s.state().node);
   let mut draft = Draft::new(kinds::THREAD, Author::user(s.state().node.clone()))?
-    .body(format!("# {name} in {title}\n"))
+    .body(format!("# {}\n", member_title(&name, title)))
     .field("in_room", room.as_str())?
     .field("model", full.as_str())?
     .reference("spawned-by", Ref::to(room.clone()))?;

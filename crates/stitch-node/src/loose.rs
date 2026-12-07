@@ -365,6 +365,7 @@ pub(crate) fn conversations(s: &Arc<Shared>) -> Vec<Convo> {
       .filter(is_conversation)
       .collect()
   };
+  let in_rooms = crate::rooms::rostered(&s.state().index.lock().expect("index lock"));
   let running: std::collections::HashSet<String> = s
     .detached
     .steers
@@ -419,6 +420,11 @@ pub(crate) fn conversations(s: &Arc<Shared>) -> Vec<Convo> {
         value(AUTO),
       )
     };
+    // A room's participant, moved by the room: the room is the loose end,
+    // unless the user last wrote into the participant directly.
+    if crate::rooms::room_driven(s, &r, &in_rooms) {
+      continue;
+    }
     let open_here = s
       .thread_place(&r.id)
       .ok()

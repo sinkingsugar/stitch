@@ -2286,3 +2286,136 @@ async fn a_reply_owed_by_another_node_reaches_the_room_once_it_comes() {
   phone_node.wait().await.unwrap();
   mac_node.stop().await.unwrap();
 }
+
+/// A spawned participant's title.
+async fn title_of(c: &mut Client, thread: &str) -> String {
+  let row = json_of(
+    c,
+    &Request::Threads {
+      status: None,
+      since: None,
+      limit: None,
+      thread: Some(thread.into()),
+      place: None,
+      forest: None,
+    },
+  )
+  .await;
+  row["threads"][0]["title"]
+    .as_str()
+    .unwrap_or_default()
+    .to_owned()
+}
+
+async fn loose(c: &mut Client) -> String {
+  match c
+    .request(&Request::LooseEnds {
+      check: true,
+      dismiss: None,
+    })
+    .await
+    .unwrap()
+  {
+    Reply::Lines(l) => l.join("\n"),
+    other => panic!("{other:?}"),
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn participants_are_named_after_the_room_and_left_out_of_loose_ends() {
+  let s = scripts(&[
+    ("opus", &["Opus says ship it.", "Opus again."]),
+    ("gpt", &["GPT agrees."]),
+    // The loose ends' judgements, the direct turn, and the non-user turn.
+    (
+      "plain",
+      &[
+        "{\"verdict\": \"done\", \"line\": \"Shipped\"}",
+        "Because.",
+        "{\"verdict\": \"done\", \"line\": \"Explained\"}",
+        "Report noted.",
+      ],
+    ),
+  ]);
+  let (base, _seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut gpt = model("claude-opus-5-5");
+  gpt.slug = Some("gpt".into());
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Review".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![model("claude-opus-5-5"), gpt],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let ps = info["participants"].as_array().unwrap();
+  assert_eq!(ps[1]["name"], "GPT", "{info}");
+  let opus = ps[0]["thread"].as_str().unwrap().to_owned();
+  let gpt = ps[1]["thread"].as_str().unwrap().to_owned();
+  assert_eq!(title_of(&mut c, &opus).await, "Opus · Review");
+  assert_eq!(title_of(&mut c, &gpt).await, "GPT · Review");
+
+  // Renamed, the room takes its participants along; one the user named
+  // keeps its name.
+  c.request(&Request::Rename {
+    thread: gpt.clone(),
+    title: "My GPT".into(),
+  })
+  .await
+  .unwrap();
+  c.request(&Request::Rename {
+    thread: r.clone(),
+    title: "Ship review".into(),
+  })
+  .await
+  .unwrap();
+  assert_eq!(title_of(&mut c, &opus).await, "Opus · Ship review");
+  assert_eq!(title_of(&mut c, &gpt).await, "My GPT");
+
+  // A round: the room is a loose end, its participants are not.
+  say(&mut c, &r, "Ship?").await;
+  let said = loose(&mut c).await;
+  assert!(said.contains("Judged 1 of 1 conversation "), "{said}");
+
+  // Written into directly, a participant is a conversation of its own.
+  c.chat(&chat(Some(&opus), "Just you: why?", None), |_| None)
+    .await
+    .unwrap();
+  let said = loose(&mut c).await;
+  assert!(said.contains("Judged 1 of 1 conversation "), "{said}");
+
+  // A non-user message (e.g. a report or another thread) waking a participant
+  // does not turn it into a loose end of its own.
+  c.request(&Request::Send {
+    thread: gpt.clone(),
+    text: "Report: check passed.".into(),
+    from: Some(opus.clone()),
+    keep: true,
+    interject: false,
+    scopes: Vec::new(),
+  })
+  .await
+  .unwrap();
+  let mut woke = false;
+  for _ in 0..120 {
+    let (es, _) = entries(&mut c, &gpt).await;
+    if es.iter().any(|e| e["text"] == "Report noted.") {
+      woke = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(woke, "gpt answered the non-user message");
+  let said = loose(&mut c).await;
+  assert!(said.contains("Nothing to judge"), "{said}");
+  node.stop().await;
+}
