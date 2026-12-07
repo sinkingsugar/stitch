@@ -323,14 +323,21 @@ struct Slot {
   used: Instant,
 }
 
-/// The key of a tool set: its names and schemas, in name order, so a
-/// changed schema is another set.
+/// The key of a tool set: its names, descriptions and schemas, in name
+/// order, so a changed one is another set. agy lists a process's tools
+/// once, as it starts, so a set whose descriptions differ (they say the
+/// model the thread runs on, whether it is read-only, in a room, its SSH
+/// hosts) needs a process of its own: keyed by names and schemas alone,
+/// a thread was told another's model and mode, whichever thread started
+/// the process it shared.
 fn tool_key(tools: &[ToolDef]) -> String {
   let mut sorted: Vec<&ToolDef> = tools.iter().collect();
   sorted.sort_by(|a, b| a.name.cmp(&b.name));
   let mut h = blake3::Hasher::new();
   for t in sorted {
     h.update(t.name.as_bytes());
+    h.update(b"\0");
+    h.update(t.description.as_bytes());
     h.update(b"\0");
     h.update(t.input_schema.to_string().as_bytes());
     h.update(b"\0");
@@ -1470,6 +1477,23 @@ mod tests {
       description: "d".repeat(size),
       input_schema: json!({}),
     }
+  }
+
+  /// agy lists a process's tools once: a set told another model or mode
+  /// (its descriptions) is another set, with a process of its own; the
+  /// same set in another order is the same.
+  #[test]
+  fn tool_sets_differ_by_their_descriptions_too() {
+    let with = |model: &str| ToolDef {
+      name: "spawn".into(),
+      description: format!("Start a thread. This thread runs on {model}."),
+      input_schema: json!({"type": "object"}),
+    };
+    let a = [with("antigravity/gemini-4-neon"), tool("shell_run", 10)];
+    let b = [with("antigravity/claude-opus-5-5"), tool("shell_run", 10)];
+    assert_ne!(tool_key(&a), tool_key(&b));
+    let reordered = [tool("shell_run", 10), with("antigravity/gemini-4-neon")];
+    assert_eq!(tool_key(&a), tool_key(&reordered));
   }
 
   /// Past the budget, the browser's tools go lazy first, then the rarely

@@ -4810,6 +4810,21 @@ async fn chat_steered(
     .resolve_authenticated(&s.data, Some(&model))
     .await?;
   let full_model = format!("{provider_name}/{model}");
+  // The model picked is the thread's from now, kept before it may compact
+  // below: its summary, and the thread it continues in, are on it, not on
+  // the model it had (a model out of usage the user just switched away
+  // from failed the compaction, so the turn never ran on the one picked).
+  // A new chat's thread keeps it below, once its ID is chosen.
+  if let (Some(t), Some(picked)) = (&thread, &picked) {
+    let kept = if crate::modelset::ALIASES.contains(&picked.as_str()) {
+      picked
+    } else {
+      &full_model
+    };
+    if let Err(e) = crate::meta::keep_model_in(s, &root, t, kept) {
+      eprintln!("thread {t}: its model not kept: {e}");
+    }
+  }
   // Past its share of the model's window: it continues in a new thread,
   // from a summary and its last messages.
   // (Not when resuming: its step is sent again as written.) Not while a

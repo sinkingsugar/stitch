@@ -108,7 +108,7 @@ Any relevant details that will be required to continue the conversation.
 /// fallback for context/completeness when quick was chosen automatically).
 pub(crate) async fn fork(s: &Arc<Shared>, spec: ForkSpec) -> Result<RecordId> {
   let from = spec.thread.clone();
-  let id = fork_with(s, spec, Ok, &mut SummarySpent::default()).await?;
+  let id = fork_with(s, spec, Ok, &mut SummarySpent::default(), None).await?;
   // A fork of an imported thread has tools (design §2.31).
   crate::share::forked(s, &from, &id)?;
   Ok(id)
@@ -169,10 +169,16 @@ fn summarized(
 }
 
 /// The model a summary of `thread` is asked of (`[threads] summary_model`,
-/// else quick), and the thread's model it may give way to (only for the
-/// automatic quick choice: an explicitly configured summary model must
-/// either work or say why).
-async fn summary_models(s: &Arc<Shared>, thread: &RecordId) -> Result<(String, Option<String>)> {
+/// else quick), and the model it may give way to (only for the automatic
+/// quick choice: an explicitly configured summary model must either work
+/// or say why): `turn`'s, the model of the turn that compacts it (the one
+/// its client just picked, which the thread may not keep yet), else the
+/// thread's own.
+async fn summary_models(
+  s: &Arc<Shared>,
+  thread: &RecordId,
+  turn: Option<&str>,
+) -> Result<(String, Option<String>)> {
   let place = s.thread_place(thread)?.1;
   let configured = s
     .config
@@ -181,7 +187,10 @@ async fn summary_models(s: &Arc<Shared>, thread: &RecordId) -> Result<(String, O
     .and_then(|t| t.summary_model.as_deref());
   let model = crate::modelset::named(s, Some(&place), Some(configured.unwrap_or("quick"))).await;
   let fallback = if configured.is_none() {
-    Some(crate::modelset::chat_model(s, Some(thread), &place, None).await)
+    Some(match turn {
+      Some(m) => m.to_owned(),
+      None => crate::modelset::chat_model(s, Some(thread), &place, None).await,
+    })
   } else {
     None
   };
@@ -190,12 +199,14 @@ async fn summary_models(s: &Arc<Shared>, thread: &RecordId) -> Result<(String, O
 
 /// `fork`, with `more` added to the new thread's record; what its
 /// summary's model calls spent is added to `spent`, whether it is made or
-/// fails after them.
+/// fails after them; `turn`: the model of the turn it is made for
+/// (`summary_models`).
 async fn fork_with(
   s: &Arc<Shared>,
   spec: ForkSpec,
   more: impl FnOnce(Draft) -> Result<Draft>,
   spent: &mut SummarySpent,
+  turn: Option<&str>,
 ) -> Result<RecordId> {
   let (root, _) = s.thread_place(&spec.thread)?;
   let state = s.state();
@@ -212,7 +223,7 @@ async fn fork_with(
   }
   if spec.summarize {
     let before = summarized(&ctx, &continues, &spec, &taken)?;
-    let (model, fallback) = summary_models(s, &spec.thread).await?;
+    let (model, fallback) = summary_models(s, &spec.thread, turn).await?;
     let summary = summarize(
       s,
       &ctx,
@@ -336,16 +347,30 @@ async fn summarize(
     let can_fallback = i + 1 < candidates.len();
     let window = crate::window::of(s, full).await;
     if can_fallback && !summary_fits(input_bound, window) {
-      eprintln!("summary: {full} may not fit the conversation; using the thread model");
+      eprintln!("summary: {full} may not fit the conversation; using the turn's model");
       continue;
     }
-    let (provider, _, model) = s.config.resolve_authenticated(&s.data, Some(full)).await?;
+    let (provider, _, model) = match s.config.resolve_authenticated(&s.data, Some(full)).await {
+      Ok(r) => r,
+      Err(e) if can_fallback => {
+        eprintln!("summary: {full} cannot be asked ({e}); using the turn's model");
+        continue;
+      }
+      Err(e) => return Err(e),
+    };
     let mut request = Request::new(model, messages.clone());
     request.system = Some(SUMMARY_SYSTEM.into());
     request.max_tokens = summary_max_tokens(window);
     let response = match provider.stream(&request, &mut |_| {}).await {
       Ok(r) => r,
       Err(e) if can_fallback && too_long_said(&e.to_string()) => continue,
+      // Out of usage (a subscription's limit, credit gone) or refused
+      // credentials: the turn's model, maybe another provider's, may
+      // still answer.
+      Err(e) if can_fallback && gives_way(&e) => {
+        eprintln!("summary: {full} failed ({e}); using the turn's model");
+        continue;
+      }
       Err(e) => return Err(e.into()),
     };
     let usd = counted(
@@ -375,7 +400,7 @@ async fn summarize(
     }
     if !summary_complete(&response) {
       if can_fallback {
-        eprintln!("summary: {full} returned an incomplete summary; using the thread model");
+        eprintln!("summary: {full} returned an incomplete summary; using the turn's model");
         continue;
       }
       return Err(Error::Config(
@@ -385,6 +410,15 @@ async fn summarize(
     return Ok(response.text().trim().to_owned());
   }
   unreachable!("at least one summary model")
+}
+
+/// A summary model's failure the next candidate may not share: its
+/// account out of usage, no key, or its credentials refused.
+fn gives_way(e: &stitch_providers::Error) -> bool {
+  matches!(
+    e,
+    stitch_providers::Error::OutOfUsage { .. } | stitch_providers::Error::NoKey(_)
+  ) || e.is_unauthorized()
 }
 
 fn summary_input_bound(messages: &[Message]) -> u64 {
@@ -586,7 +620,11 @@ pub(crate) async fn compact_counted(
 /// least a byte: `summary_input_bound`) and by that model's window (more
 /// is refused, unpaid), and the most it may write (`summary_max_tokens`). `usd` is `None`
 /// when a model's price is not known beforehand.
-pub(crate) async fn compaction_bound(s: &Arc<Shared>, thread: &RecordId) -> Result<SummarySpent> {
+pub(crate) async fn compaction_bound(
+  s: &Arc<Shared>,
+  thread: &RecordId,
+  turn: &str,
+) -> Result<SummarySpent> {
   let (root, _) = s.thread_place(thread)?;
   let before = {
     let state = s.state();
@@ -611,7 +649,7 @@ pub(crate) async fn compaction_bound(s: &Arc<Shared>, thread: &RecordId) -> Resu
     messages.push(Message::user(vec![Content::Text(SUMMARY_PROMPT.into())]));
     summary_input_bound(&messages)
   };
-  let (model, fallback) = summary_models(s, thread).await?;
+  let (model, fallback) = summary_models(s, thread, Some(turn)).await?;
   let mut candidates = vec![model.clone()];
   candidates.extend(fallback.filter(|f| *f != model));
   let mut bound = SummarySpent {
@@ -794,9 +832,16 @@ async fn compact_as(
   };
   // A thread shorter than what is kept is summarized whole.
   let mut spent = SummarySpent::default();
-  let made = match fork_with(s, spec.clone(), carry, &mut spent).await {
+  let made = match fork_with(s, spec.clone(), carry, &mut spent, Some(outgrew)).await {
     Err(Error::Config(e)) if e.starts_with(NOTHING_TO_SUMMARIZE) => {
-      fork_with(s, ForkSpec { last: None, ..spec }, carry, &mut spent).await
+      fork_with(
+        s,
+        ForkSpec { last: None, ..spec },
+        carry,
+        &mut spent,
+        Some(outgrew),
+      )
+      .await
     }
     other => other,
   };

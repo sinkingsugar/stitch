@@ -2304,7 +2304,7 @@ async fn compact_midway(
 ) -> Compacted {
   const WHY: &str = "its last model call was refused as too long for the model's window";
   if left.usd.is_some() || left.tokens.is_some() {
-    let bound = match crate::fork::compaction_bound(s, thread).await {
+    let bound = match crate::fork::compaction_bound(s, thread, full_model).await {
       Ok(b) => b,
       Err(e) => {
         eprintln!("thread {thread}: too long, and not compacted: {e}");

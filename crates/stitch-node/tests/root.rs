@@ -4009,6 +4009,93 @@ async fn summaries_keep_the_full_source_when_quick_has_too_little_context() {
   node.wait().await.unwrap();
 }
 
+/// A model picked for a thread that must compact first (switched to, the
+/// one it ran on out of usage): its summary falls back to the model
+/// picked, not to the thread's old one, and the thread it goes on in keeps
+/// it. Before, the summary asked the old model (the node's default, out
+/// of usage), the turn failed, and the pick was never kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_as_the_model_is_switched_summarizes_on_the_one_picked() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, sent) = serve(vec![
+    answer("Hi."),
+    answer("SUMMARY-ON-PICKED"),
+    answer("On the new one."),
+  ])
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let mut config = Config::load(&data).unwrap();
+  config.threads = Some(stitch_node::config::ThreadSettings {
+    compact_at: Some(80),
+    compact_keep: Some(2),
+    titles: Some(false),
+    ..Default::default()
+  });
+  // The default's window is big; the picked model's is not: its turn
+  // compacts first (80 tokens of 90). Quick is too small to summarize.
+  config
+    .providers
+    .get_mut("anthropic")
+    .unwrap()
+    .context_window = Some(1_000_000);
+  for (name, window) in [("other", 90), ("small", 8192)] {
+    config.providers.insert(
+      name.into(),
+      ProviderConfig {
+        kind: "anthropic".into(),
+        base_url: Some(base.clone()),
+        context_window: Some(window),
+        ..ProviderConfig::default()
+      },
+    );
+  }
+  config.save(&data).unwrap();
+  keys::set(&data, "other", "sk-test", Store::File).unwrap();
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  c.request(&Request::ModelSettings {
+    input: json!({"action": "quick", "model": "small/tiny"}).to_string(),
+  })
+  .await
+  .unwrap();
+  let Reply::ChatDone { thread: first, .. } = c.chat(&chat(None, "hello"), |_| None).await.unwrap()
+  else {
+    panic!()
+  };
+  let mut req = chat(Some(&first), "go on, on the other model");
+  if let Request::Chat { model, .. } = &mut req {
+    *model = Some("other/m".into());
+  }
+  let Reply::ChatDone { thread: second, .. } = c.chat(&req, |_| None).await.unwrap() else {
+    panic!()
+  };
+  assert_ne!(first, second, "it went on in a new thread");
+  let sent = sent.lock().unwrap().clone();
+  assert_eq!(
+    sent[0]["model"], "claude-opus-5-5",
+    "the first turn: the default"
+  );
+  assert_eq!(sent[1]["model"], "m", "the summary: the model picked");
+  assert!(
+    shown(&sent[1]).iter().any(|l| l.contains("hello")),
+    "it summarized the thread"
+  );
+  assert_eq!(sent[2]["model"], "m", "the turn: the model picked");
+  let kept = home_records(&home, "thread")
+    .into_iter()
+    .find(|r| r.id.as_str() == second)
+    .expect("the new thread");
+  assert_eq!(
+    kept.fields.get("model").and_then(Value::as_str),
+    Some("other/m"),
+    "the thread it goes on in keeps the pick"
+  );
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 /// A node whose Anthropic models take `window` tokens, compacting at 80%
 /// and keeping 2 messages.
 fn small_window(data: &Path, window: u64) {
