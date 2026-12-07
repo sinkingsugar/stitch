@@ -84,6 +84,44 @@ bytes_id!(
   "A statement's hash: `blake3(domain ‖ 0 ‖ body)`, of its body, whatever signs it."
 );
 
+impl KeyId {
+  /// What a user compares between two devices (design §7, step 1): the
+  /// first 128 bits, 26 upper case base32 characters, in groups of 5 or 6.
+  pub fn fingerprint(&self) -> String {
+    fingerprint_of(&self.0)
+  }
+}
+
+impl Hash {
+  /// A genesis's fingerprint, read off the seed to pin it by hand.
+  pub fn fingerprint(&self) -> String {
+    fingerprint_of(&self.0)
+  }
+}
+
+fn fingerprint_of(bytes: &[u8; 32]) -> String {
+  let s = data_encoding::BASE32_NOPAD.encode(&bytes[..16]);
+  let mut out = String::new();
+  for (i, c) in s.chars().enumerate() {
+    if i > 0 && i % 5 == 0 && i < 25 {
+      out.push('-');
+    }
+    out.push(c);
+  }
+  out
+}
+
+/// Fingerprints compare without their dashes, in any case.
+pub fn same_fingerprint(a: &str, b: &str) -> bool {
+  let norm = |s: &str| {
+    s.chars()
+      .filter(|c| c.is_ascii_alphanumeric())
+      .map(|c| c.to_ascii_uppercase())
+      .collect::<String>()
+  };
+  norm(a) == norm(b) && !norm(a).is_empty()
+}
+
 impl NodeId {
   pub fn generate() -> Self {
     let mut b = [0u8; 16];
@@ -303,6 +341,17 @@ impl SecretBundle {
     out[..32].copy_from_slice(&self.ed25519.to_bytes());
     out[32..].copy_from_slice(self.ml_dsa_65.as_seed());
     out
+  }
+
+  /// Writes the bundle to `path` (owner-only), replacing what is there.
+  pub fn save(&self, path: &Path) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut seeds = self.to_seeds();
+    let r = create_private(&tmp, &seeds);
+    seeds.zeroize();
+    r?;
+    fs::rename(&tmp, path).map_err(io(path))
   }
 
   /// Reads the bundle, making it (readable by the owner only) on first use.

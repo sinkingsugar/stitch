@@ -18,7 +18,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, SCREEN_ALPN_2};
-use crate::link::{Dialed, Net, PeerKey};
+use crate::link::{Net, PeerKey};
 use crate::node::{AskError, NodeState};
 use crate::proto::{read_message, write_message};
 use crate::{Error, Result};
@@ -309,24 +309,24 @@ impl Net {
   /// `stitch/screen/1`, as before.
   pub async fn open_screen(&self, peer: EndpointAddr) -> Result<ScreenStream> {
     if let PeerKey::Node(node) = self.peer_key(&peer.id).await {
-      match self
-        .dial_v2(
-          &peer,
-          node,
-          SCREEN_ALPN_2,
-          SCREEN_ALPN,
-          Some(CONNECT_TIMEOUT),
-        )
+      // An upgraded node: `/2` alone, never a fallback to `/1`.
+      return match self
+        .dial_v2(&peer, node, SCREEN_ALPN_2, Some(CONNECT_TIMEOUT))
         .await
       {
-        Ok(Dialed::V2(conn, _)) | Ok(Dialed::V1(Some(conn))) => {
+        Ok((conn, _)) => {
           let (send, recv) = conn.open_bi().await.map_err(Error::net)?;
-          return Ok(ScreenStream::new(conn, send, recv));
+          Ok(ScreenStream::new(conn, send, recv))
         }
-        Ok(Dialed::V1(None)) => {}
-        Err(AskError::Unreachable(why)) => return Err(Error::Net(why)),
-        Err(AskError::Failed(e)) => return Err(e),
-      }
+        Err(AskError::Unreachable(why)) => Err(Error::Net(why)),
+        Err(AskError::Failed(e)) => Err(e),
+      };
+    }
+    if !self.v1_allowed(&peer.id).await {
+      return Err(Error::Refused(format!(
+        "{}: not a legacy peer of this pinned node: stitch/screen/1 refused",
+        peer.id.fmt_short()
+      )));
     }
     let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint().connect(peer, SCREEN_ALPN))
       .await

@@ -298,9 +298,15 @@ pub fn run(data: &Path, after: Option<u32>) -> Result<()> {
   if early_term::stopped_last(data).as_deref() == Some(me.as_str()) {
     upgrade::stopped_cleanly(&mut state, &me);
   }
-  let decided = upgrade::starting(&mut state, &me, stitch_node::STORE_FORMAT, |b| {
-    builds.kept_format(b)
-  });
+  // A pinned genesis is a line no rollback crosses (Peer identity v2).
+  let pinned = data.join("identity/fleet.toml").exists();
+  let decided = upgrade::starting_guarded(
+    &mut state,
+    &me,
+    stitch_node::STORE_FORMAT,
+    |b| builds.kept_format(b),
+    |b| upgrade::identity_guard(pinned, builds.identity(b)),
+  );
   builds.save(&state)?;
   builds.prune(&state);
   if let upgrade::Start::RollBack { to, why } = decided {
@@ -600,7 +606,15 @@ fn watch_successor(
 fn roll_back(data: &Path, exe: &Path, builds: &Builds, trying: &str, why: String) -> Result<()> {
   let mut state = builds.state();
   let format = builds.format(trying).unwrap_or(stitch_node::STORE_FORMAT);
-  let decided = upgrade::rollback_to(&mut state, trying, format, |b| builds.kept_format(b), why);
+  let pinned = data.join("identity/fleet.toml").exists();
+  let decided = upgrade::rollback_guarded(
+    &mut state,
+    trying,
+    format,
+    |b| builds.kept_format(b),
+    |b| upgrade::identity_guard(pinned, builds.identity(b)),
+    why,
+  );
   builds.save(&state)?;
   match decided {
     upgrade::Start::RollBack { to, why } => {

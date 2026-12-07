@@ -213,15 +213,35 @@ impl Net {
         },
       )
     };
-    // Peer identity v2 beside v1 (design §2.6). The order is the server's
-    // ALPN preference, for a dialer that offers both: a pinned node picks
-    // `/2`, one without a pin `/1` (and refuses `/2` alone, "no fleet
-    // pinned"); a build before them knows only `/1`.
+    // Peer identity v2 beside v1 (design §2.6). A pinned node whose
+    // legacy list is empty or disabled registers no v1 ALPN at all (`/1`
+    // and `screen/1`; `pair/1` stays, to refuse with a reason); one
+    // without a pin refuses `/2` ("no fleet pinned").
     let builder = Router::builder(endpoint);
-    let router = match (state.serves_v2, state.v2.is_some()) {
-      (false, _) => v1(builder),
-      (true, true) => v1(v2(builder)),
-      (true, false) => v2(v1(builder)),
+    let legacy_left = state.legacy().is_none_or(|l| l.active().next().is_some());
+    let pair2 = |b: RouterBuilder| {
+      b.accept(
+        crate::pair2::PAIR_ALPN_2,
+        crate::pair2::Pair2Handler {
+          state: state.clone(),
+          id,
+        },
+      )
+    };
+    let pair1 = |b: RouterBuilder| {
+      b.accept(
+        PAIR_ALPN,
+        PairHandler {
+          state: state.clone(),
+          id,
+        },
+      )
+    };
+    let router = match (state.serves_v2, state.v2.is_some(), legacy_left) {
+      (false, _, _) => v1(builder),
+      (true, true, false) => pair1(pair2(v2(builder))),
+      (true, true, true) => v1(pair2(v2(builder))),
+      (true, false, _) => pair2(v2(v1(builder))),
     };
     Net {
       router: router.spawn(),
@@ -299,25 +319,22 @@ impl Net {
     }
   }
 
-  /// Dials `node` at `peer` on a `/2` ALPN (`alpn`), offering its `/1`
-  /// counterpart (`v1`) too, and authenticates it. A peer that serves only
-  /// `/1` (a build before `/2`) picks `/1`: `Dialed::V1` with that
-  /// connection; one that pinned no fleet refuses `/2`: `Dialed::V1(None)`,
-  /// to be dialed again on `/1`. Either way the caller goes on with `/1`,
-  /// as every node did before the legacy cutoff (Peer identity v2 §7). A
-  /// peer that serves `/2` and refuses this node is an error, never a
-  /// fallback.
+  /// Dials `node` at `peer` on a `/2` ALPN (`alpn`) alone, and
+  /// authenticates it. A node of the roster is upgraded (Peer identity v2
+  /// §7, step 5): it is never offered `/1`, and nothing the peer says (a
+  /// close reason, an ALPN it picks) makes this node fall back to `/1`; a
+  /// failure is an error.
   pub(crate) async fn dial_v2(
     &self,
     peer: &EndpointAddr,
     node: NodeId,
     alpn: &[u8],
-    v1: &[u8],
     connect: Option<Duration>,
-  ) -> std::result::Result<Dialed, AskError> {
-    let conn = self.dial(peer, alpn, &[v1], connect).await?;
-    if conn.alpn() == v1 {
-      return Ok(Dialed::V1(Some(conn)));
+  ) -> std::result::Result<(Connection, Authed), AskError> {
+    let conn = self.dial(peer, alpn, &[], connect).await?;
+    if conn.alpn() != alpn {
+      conn.close(1u32.into(), b"wrong protocol");
+      return Err(AskError::Unreachable(format!("{node} did not speak /2")));
     }
     // Type-erased: the authentication's future is deep, and every caller
     // of `link` would carry its type.
@@ -329,19 +346,24 @@ impl Net {
       node,
     ));
     match auth.await {
-      Ok(a) => Ok(Dialed::V2(conn, a)),
-      Err(_)
-        if refusal(&conn, Error::Stale)
-          .to_string()
-          .contains("no fleet pinned") =>
-      {
-        Ok(Dialed::V1(None))
-      }
+      Ok(a) => Ok((conn, a)),
       Err(e) => Err(AskError::Unreachable(format!(
         "authentication of {node}: {}",
         refusal(&conn, e)
       ))),
     }
+  }
+
+  /// Whether this node may speak `/1` with `peer`: always unpinned; pinned,
+  /// only with a peer of the frozen legacy list not upgraded.
+  pub(crate) async fn v1_allowed(&self, peer: &EndpointId) -> bool {
+    if self.state.v2.is_none() {
+      return true;
+    }
+    let (st, id) = (self.state.clone(), *peer);
+    tokio::task::spawn_blocking(move || st.allows(&id).is_some())
+      .await
+      .unwrap_or(false)
   }
 
   /// The connection kept with `peer`, else one dialed within `connect`.
@@ -367,15 +389,8 @@ impl Net {
       self.state.note_path(&peer.id, &link.conn);
       return Ok(link);
     }
-    let mut v1_conn = None;
     if let PeerKey::Node(node) = key {
-      let (conn, authed) = match self.dial_v2(peer, node, NODE_ALPN_2, ALPN, connect).await? {
-        Dialed::V2(conn, authed) => (conn, authed),
-        Dialed::V1(conn) => {
-          v1_conn = conn;
-          return self.link_v1(peer, connect, v1_conn).await;
-        }
-      };
+      let (conn, authed) = self.dial_v2(peer, node, NODE_ALPN_2, connect).await?;
       // Pooled only now that it authenticated, by node ID.
       self.state.note_reached(&peer.id, &conn);
       {
@@ -393,29 +408,28 @@ impl Net {
         version: Some(VERSION),
       });
     }
-    self.link_v1(peer, connect, v1_conn).await
+    self.link_v1(peer, connect).await
   }
 
-  /// `link` on `/1`: the connection kept, else `conn` (dialed on `/2`,
-  /// where the peer picked `/1`), else one dialed.
+  /// `link` on `/1`: the connection kept, else one dialed; on a pinned
+  /// node only to a peer of the frozen legacy list not upgraded.
   async fn link_v1(
     &self,
     peer: &EndpointAddr,
     connect: Option<Duration>,
-    conn: Option<Connection>,
   ) -> std::result::Result<Link, AskError> {
+    if !self.v1_allowed(&peer.id).await {
+      return Err(AskError::Unreachable(format!(
+        "{}: not a legacy peer of this pinned node (upgraded, removed, or never on its frozen list): stitch/node/1 refused",
+        peer.id.fmt_short()
+      )));
+    }
     let key = PeerKey::Endpoint(peer.id);
     if let Some(link) = self.held(&key) {
-      if let Some(c) = conn {
-        c.close(0u32.into(), b"");
-      }
       self.state.note_path(&peer.id, &link.conn);
       return Ok(link);
     }
-    let conn = match conn {
-      Some(c) => c,
-      None => self.dial(peer, ALPN, &[], connect).await?,
-    };
+    let conn = self.dial(peer, ALPN, &[], connect).await?;
     self.state.note_reached(&peer.id, &conn);
     {
       let mut pool = self.state.pool.lock().expect("pool lock");
@@ -1085,15 +1099,6 @@ impl ProtocolHandler for Handler2 {
     serve_conn(self.state.clone(), conn, authed.name).await;
     Ok(())
   }
-}
-
-/// What dialing a node of the fleet on `/2` gave.
-pub(crate) enum Dialed {
-  /// Authenticated.
-  V2(Connection, Authed),
-  /// The peer speaks `/1` only (with the connection it picked it on), or
-  /// pinned no fleet (`None`: dial `/1`).
-  V1(Option<Connection>),
 }
 
 /// Serves the streams a peer opens on a connection, whichever side dialed.

@@ -423,6 +423,15 @@ impl Builds {
       .ok()
   }
 
+  /// The identity level of a kept build (`IDENTITY_V2` for this one and
+  /// later; 0 for a build kept before it said one).
+  pub fn identity(&self, slug: &str) -> u32 {
+    std::fs::read_to_string(self.path(slug).join("identity"))
+      .ok()
+      .and_then(|s| s.trim().parse().ok())
+      .unwrap_or(0)
+  }
+
   /// The store format of a build that can be rolled back to: kept whole
   /// (`None` for one damaged since, or not kept: a rollback to it would
   /// fail and start the failed build again, for ever).
@@ -489,6 +498,7 @@ impl Builds {
     std::fs::write(tmp.join("build"), &id.label)?;
     std::fs::write(tmp.join("hash"), &id.hash)?;
     std::fs::write(tmp.join("format"), format.to_string())?;
+    std::fs::write(tmp.join("identity"), IDENTITY_V2.to_string())?;
     sync_dir(&tmp);
     let dir = self.path(&slug);
     let _ = std::fs::remove_dir_all(&dir);
@@ -561,11 +571,24 @@ pub enum Start {
 
 /// The decision at the start of build `me` (its format `format`), with
 /// the state updated (its attempt counted). Pure, for the tests.
+#[cfg(test)]
 pub fn starting(
   state: &mut State,
   me: &str,
   format: u32,
   format_of: impl Fn(&str) -> Option<u32>,
+) -> Start {
+  starting_guarded(state, me, format, format_of, |_| None)
+}
+
+/// `starting`, with `refuses`: why a build may not be rolled back to
+/// whatever its store format (`identity_guard`), `None` if it may.
+pub fn starting_guarded(
+  state: &mut State,
+  me: &str,
+  format: u32,
+  format_of: impl Fn(&str) -> Option<u32>,
+  refuses: impl Fn(&str) -> Option<String>,
 ) -> Start {
   if state.healthy.as_deref() == Some(me) {
     state.trying = None;
@@ -576,7 +599,7 @@ pub fn starting(
   // restart, a client): the healthy one comes back at once.
   if state.failed.iter().any(|f| f == me) {
     let why = format!("build {me} failed here before");
-    return rollback_to(state, me, format, format_of, why);
+    return rollback_guarded(state, me, format, format_of, refuses, why);
   }
   if state.trying.as_deref() == Some(me) {
     state.attempts += 1;
@@ -591,7 +614,7 @@ pub fn starting(
     "build {me} started {} times without getting healthy",
     state.attempts - 1
   );
-  rollback_to(state, me, format, format_of, why)
+  rollback_guarded(state, me, format, format_of, refuses, why)
 }
 
 /// Build `me` stopped because it was asked to (a stop, a restart, a
@@ -602,12 +625,34 @@ pub fn stopped_cleanly(state: &mut State, me: &str) {
   }
 }
 
-/// Whether to go back from `me` to the healthy build, and the state for it.
-pub fn rollback_to(
+/// The identity level of a build that speaks Peer identity v2 with the
+/// one-way legacy cutoff (`stitch/pair/2`, the persisted `legacy.toml`).
+/// A kept build says its level in its `identity` file; one kept before has
+/// none (level 0).
+pub const IDENTITY_V2: u32 = 2;
+
+/// Why a node that pinned a fleet (`identity/fleet.toml`) may not roll
+/// back to a build of identity level `level` (design §2.6, Peer identity
+/// v2 §7): like a store format, a pinned genesis is a line the updater
+/// never rolls back past, since a build before it would reopen
+/// `stitch/node/1` to upgraded peers and forget the cutoff.
+pub fn identity_guard(pinned: bool, level: u32) -> Option<String> {
+  (pinned && level < IDENTITY_V2).then(|| {
+    format!(
+      "a fleet is pinned here (identity/fleet.toml) and that build predates Peer identity v2 \
+       (identity level {level}, this one needs {IDENTITY_V2}): it would reopen stitch/node/1"
+    )
+  })
+}
+
+/// Whether to go back from `me` to the healthy build, and the state for
+/// it; never to one `refuses` names a reason for (`identity_guard`).
+pub fn rollback_guarded(
   state: &mut State,
   me: &str,
   format: u32,
   format_of: impl Fn(&str) -> Option<u32>,
+  refuses: impl Fn(&str) -> Option<String>,
   why: String,
 ) -> Start {
   if !state.failed.iter().any(|f| f == me) {
@@ -618,6 +663,15 @@ pub fn rollback_to(
     state.failed.retain(|f| f != me);
     return Start::Run;
   };
+  if let Some(no) = refuses(&to) {
+    state.event = Some(format!(
+      "{why}; not rolled back to {to}: {no}. It needs you"
+    ));
+    state.failed.retain(|f| f != me);
+    state.trying = Some(me.to_owned());
+    state.attempts = MAX_ATTEMPTS;
+    return Start::Run;
+  }
   match format_of(&to) {
     Some(f) if f == format => {
       state.trying = None;
@@ -755,6 +809,66 @@ mod tests {
     // Not counted again and again.
     assert_eq!(starting(&mut s, "b", 2, old), Start::Run);
     assert_eq!(s.attempts, MAX_ATTEMPTS);
+  }
+
+  /// Peer identity v2: past a pinned genesis, a failed health check
+  /// never rolls back to a build before v2 (it would reopen `/1` to
+  /// upgraded peers), however its store format matches; unpinned, or to a
+  /// v2 build, the rollback goes on as before.
+  #[test]
+  fn no_rollback_past_a_pinned_genesis() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let pinned = || data.join("identity/fleet.toml").exists();
+    let level = |b: &str| if b == "old" { 0 } else { IDENTITY_V2 };
+    let guard = |b: &str| identity_guard(pinned(), level(b));
+    // Unpinned: the old build is rolled back to.
+    let mut s = State::default();
+    healthy(&mut s, "old");
+    for _ in 0..MAX_ATTEMPTS {
+      assert_eq!(starting_guarded(&mut s, "new", 1, fmt, guard), Start::Run);
+    }
+    assert!(matches!(
+      starting_guarded(&mut s, "new", 1, fmt, guard),
+      Start::RollBack { .. }
+    ));
+    // Pinned: refused.
+    std::fs::create_dir_all(data.join("identity")).unwrap();
+    std::fs::write(data.join("identity/fleet.toml"), "fleet = \"x\"\n").unwrap();
+    let mut s = State::default();
+    healthy(&mut s, "old");
+    for _ in 0..MAX_ATTEMPTS {
+      starting_guarded(&mut s, "new", 1, fmt, guard);
+    }
+    assert_eq!(starting_guarded(&mut s, "new", 1, fmt, guard), Start::Run);
+    let event = s.event.clone().unwrap();
+    assert!(
+      event.contains("not rolled back to old") && event.contains("fleet is pinned"),
+      "{event}"
+    );
+    assert!(s.failed.is_empty());
+    // A build that failed before: likewise.
+    let mut s = State::default();
+    healthy(&mut s, "old");
+    s.failed.push("new".into());
+    assert_eq!(starting_guarded(&mut s, "new", 1, fmt, guard), Start::Run);
+    // To a v2 build, pinned: rolled back as before.
+    let mut s = State::default();
+    healthy(&mut s, "v2-healthy");
+    s.failed.push("new".into());
+    assert!(matches!(
+      starting_guarded(&mut s, "new", 1, fmt, guard),
+      Start::RollBack { .. }
+    ));
+  }
+
+  #[test]
+  fn kept_builds_say_their_identity_level() {
+    let (_d, b, exe) = tree();
+    let one = id_of(&exe, "one");
+    b.keep(&one, &Image::open(&exe).unwrap(), &exe, 1).unwrap();
+    assert_eq!(b.identity(&one.slug()), IDENTITY_V2);
+    assert_eq!(b.identity("never-kept"), 0);
   }
 
   #[test]

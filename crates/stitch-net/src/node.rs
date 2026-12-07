@@ -96,6 +96,8 @@ pub struct NodeState {
   /// Set once the host can serve live screen streams (`stitch/screen/1`).
   pub(crate) screen_handler: OnceLock<ScreenHandler>,
   pub(crate) invitation: Mutex<Option<Invitation>>,
+  /// The open `stitch/pair/2` invitation.
+  pub(crate) invitation2: Mutex<Option<crate::pair2::Invitation2>>,
   /// When each peer was last reached, and how (`peers-seen.toml`).
   seen: Mutex<SeenPeers>,
   seen_saved: Mutex<Option<Instant>>,
@@ -139,6 +141,7 @@ impl NodeState {
       answerer: OnceLock::new(),
       screen_handler: OnceLock::new(),
       invitation: Mutex::new(None),
+      invitation2: Mutex::new(None),
       seen: Mutex::new(SeenPeers::default()),
       seen_saved: Mutex::new(None),
       trusted: Mutex::new(None),
@@ -370,13 +373,15 @@ impl NodeState {
     true
   }
 
-  /// Every other node this one trusts: the local list, then `peer` records
-  /// in the home workspace that are not revoked.
+  /// Every other node this one trusts, for dialing and naming: unpinned,
+  /// the local list, then `peer` records in the home workspace that are
+  /// not revoked; pinned (Peer identity v2), the frozen legacy peers still
+  /// on `/1` and the nodes with access in the roster (by their route's
+  /// endpoint, else their legacy one), addresses from the local list.
   ///
-  /// Both are read afresh at most `TRUSTED_FOR` apart (every incoming
-  /// connection asks), so a change another process made (a peer added to
-  /// the file, a `revoke` written into the home workspace) counts within
-  /// seconds.
+  /// Read afresh at most `TRUSTED_FOR` apart (every incoming connection
+  /// asks), so a change another process made (a peer added to the file, a
+  /// `revoke` written into the home workspace) counts within seconds.
   pub fn known_peers(&self) -> Result<Vec<Peer>> {
     let stamp = self.peers_stamp();
     if let Some((at, kept_stamp, peers)) = &*self.trusted.lock().expect("trusted lock")
@@ -385,6 +390,65 @@ impl NodeState {
     {
       return Ok(peers.clone());
     }
+    let v1 = self.v1_peers()?;
+    let out = match &self.v2 {
+      None => v1,
+      Some(v2) => {
+        let trust = self.trust();
+        let legacy = v2.legacy();
+        let addrs = |id: &str| {
+          v1.iter()
+            .find(|p| p.id == id)
+            .map(|p| p.addrs.clone())
+            .unwrap_or_default()
+        };
+        let mut out: Vec<Peer> = legacy
+          .active()
+          .map(|l| Peer {
+            name: l.name.clone(),
+            id: l.endpoint.clone(),
+            addrs: addrs(&l.endpoint),
+          })
+          .collect();
+        if let Some(roster) = trust.as_ref().and_then(|t| t.roster.as_ref().ok()) {
+          for (n, m) in &roster.access {
+            if *n == v2.id.node {
+              continue;
+            }
+            let endpoint = roster
+              .routes
+              .get(n)
+              .map(|r| r.endpoint)
+              .or(m.legacy_endpoint)
+              .and_then(|e| iroh::PublicKey::from_bytes(&e).ok());
+            let Some(endpoint) = endpoint else { continue };
+            let id = endpoint.to_string();
+            out.retain(|p| p.id != id);
+            out.push(Peer {
+              name: m.name.clone(),
+              addrs: addrs(&id),
+              id,
+            });
+          }
+        }
+        out
+      }
+    };
+    *self.trusted.lock().expect("trusted lock") = Some((Instant::now(), stamp, out.clone()));
+    Ok(out)
+  }
+
+  /// The v1 peers trusted: the local list, then `peer` records in the home
+  /// workspace that are not revoked (with an endpoint: v1's). On a pinned
+  /// node only the frozen legacy list counts for access; this is what it
+  /// was frozen from, and what may shrink it.
+  pub fn v1_peers(&self) -> Result<Vec<Peer>> {
+    self.v1_peers_with(true)
+  }
+
+  /// `v1_peers`; `refresh`: index the home workspace first (not when the
+  /// caller just did).
+  pub(crate) fn v1_peers_with(&self, refresh: bool) -> Result<Vec<Peer>> {
     let mut out = {
       let mut peers = self.peers.lock().expect("peers lock");
       if let Some(path) = &self.peers_path {
@@ -394,17 +458,13 @@ impl NodeState {
     };
     let records = {
       let mut index = self.index.lock().expect("index lock");
-      if let Some(home) = self.home() {
+      if refresh && let Some(home) = self.home() {
         index.refresh(&home)?;
       }
-      index.peer_records()?
+      index.v1_peer_endpoints()?
     };
-    for r in records {
-      let field = |k: &str| r.fields.get(k).and_then(|v| v.as_str()).map(str::to_owned);
-      if let (Some(name), Some(id)) = (field("name"), field("endpoint"))
-        && name != self.node.as_str()
-        && !out.iter().any(|p| p.id == id)
-      {
+    for (name, id) in records {
+      if name != self.node.as_str() && !out.iter().any(|p| p.id == id) {
         out.push(Peer {
           name,
           id,
@@ -412,7 +472,6 @@ impl NodeState {
         });
       }
     }
-    *self.trusted.lock().expect("trusted lock") = Some((Instant::now(), stamp, out.clone()));
     Ok(out)
   }
 
@@ -436,10 +495,18 @@ impl NodeState {
   /// Blocking: it reads the index.
   pub fn recheck_trust(&self) {
     self.forget_trusted();
-    let Ok(peers) = self.known_peers() else {
-      return;
+    // The `/1` connections kept of a node no longer trusted on `/1`: on a
+    // pinned node, any not on the legacy list still (an upgraded peer).
+    let ids: std::collections::HashSet<String> = match &self.v2 {
+      None => match self.known_peers() {
+        Ok(peers) => peers.into_iter().map(|p| p.id).collect(),
+        Err(_) => return,
+      },
+      Some(v2) => {
+        let _ = self.trust();
+        v2.legacy().active().map(|p| p.endpoint.clone()).collect()
+      }
     };
-    let ids: std::collections::HashSet<String> = peers.into_iter().map(|p| p.id).collect();
     for conn in self.pool.lock().expect("pool lock").untrusted(&ids) {
       conn.close(1u32.into(), b"not one of this user's nodes");
     }
@@ -456,7 +523,7 @@ impl NodeState {
           let roster = match (&trust.roster, carried.is_empty()) {
             (Err(_), _) => return true,
             (Ok(r), true) => Some(r.clone()),
-            (Ok(_), false) => self.handshake_roster(trust, carried).ok(),
+            (Ok(_), false) => self.handshake_roster(trust, carried).ok().map(|(r, _)| r),
           };
           !roster
             .and_then(|r| r.access.get(node).map(|m| m.key == *key))
@@ -486,11 +553,20 @@ impl NodeState {
       .map(|p| p.name.clone())
   }
 
-  /// The name of a trusted node, if `id` is one.
+  /// The name of a node `/1` (`stitch/node/1`, `stitch/screen/1`) may
+  /// serve, if `id` is one. Unpinned: a trusted node. Pinned: only a peer
+  /// of the frozen legacy list not upgraded (design §7): an upgraded
+  /// node's endpoints, its legacy one and its routes', are refused for
+  /// good, across restarts.
   ///
   /// One not among the peers kept is looked for afresh: a node admitted a
   /// moment ago (its `peer` record just synced) is let in at once.
   pub fn allows(&self, id: &EndpointId) -> Option<String> {
+    if let Some(v2) = &self.v2 {
+      // The roster first: a node upgraded a moment ago is marked now.
+      let _ = self.trust();
+      return v2.legacy().allows_v1(&id.to_string()).map(str::to_owned);
+    }
     let id = id.to_string();
     let find = |peers: Vec<Peer>| peers.into_iter().find(|p| p.id == id).map(|p| p.name);
     if let Some(name) = find(self.known_peers().ok()?) {
@@ -612,6 +688,7 @@ pub(crate) async fn bind_with(
     SCREEN_ALPN.to_vec(),
     crate::auth::NODE_ALPN_2.to_vec(),
     crate::auth::SCREEN_ALPN_2.to_vec(),
+    crate::pair2::PAIR_ALPN_2.to_vec(),
   ]);
   if let Some(port) = port {
     builder = builder

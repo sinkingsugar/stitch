@@ -277,10 +277,23 @@ fn seal_private(data: &Path, create: bool) -> Result<Option<[u8; 32]>> {
 /// The nodes' sealing keys (public, base64), as their latest `seal-key`
 /// records say.
 fn sealing_keys(index: &Index) -> BTreeMap<String, String> {
+  signed_sealing_keys(index)
+    .into_iter()
+    .map(|(n, (k, _))| (n, k))
+    .collect()
+}
+
+/// `sealing_keys`, each with its signed statement when its record has one.
+fn signed_sealing_keys(index: &Index) -> BTreeMap<String, (String, Option<String>)> {
   let mut out = BTreeMap::new();
   for r in index.records(Some(SEAL_KEY)).unwrap_or_default() {
     if let Some(k) = r.fields.get("key").and_then(Value::as_str) {
-      out.insert(r.node.clone(), k.to_owned());
+      let st = r
+        .fields
+        .get("statement")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+      out.insert(r.node.clone(), (k.to_owned(), st));
     }
   }
   out
@@ -672,6 +685,10 @@ pub(crate) struct Ctx<'a> {
   /// The other nodes this one trusts, by name.
   pub trusted: Vec<String>,
   pub vault: &'a Vault,
+  /// The node's network state: on a pinned fleet (Peer identity v2) its
+  /// sealing key is signed by its bundle, and a node's key is sealed for
+  /// only when its signature verifies; `None`, or unpinned: as before.
+  pub net: Option<&'a stitch_net::NodeState>,
 }
 
 impl Ctx<'_> {
@@ -697,18 +714,24 @@ impl Ctx<'_> {
   /// its record is not the latest of this node.
   fn own_key(&self) -> Result<[u8; 32]> {
     let private = seal_private(self.data, true)?.expect("made");
-    let public = B64.encode(crate::apns::public_of(&private));
-    let published = sealing_keys(&self.index.lock().expect("index lock"))
+    let public_raw = crate::apns::public_of(&private);
+    let public = B64.encode(public_raw);
+    // On a pinned fleet the key is signed by this node's bundle.
+    let statement = self.net.and_then(|n| n.sign_device_key(&public_raw));
+    let published = signed_sealing_keys(&self.index.lock().expect("index lock"))
       .get(self.node.as_str())
-      .is_some_and(|k| *k == public);
+      .is_some_and(|(k, st)| *k == public && (statement.is_none() || st.is_some()));
     if !published && let Some(home) = &self.home {
-      let draft = Draft::new(SEAL_KEY, Author::node(self.node.clone()))?
+      let mut draft = Draft::new(SEAL_KEY, Author::node(self.node.clone()))?
         .field("node", self.node.as_str())?
-        .field("key", public.as_str())?
-        .body(format!(
-          "# {}'s sealing key\n\nWhat other nodes seal secrets for it with.\n",
-          self.node
-        ));
+        .field("key", public.as_str())?;
+      if let Some(st) = &statement {
+        draft = draft.field("statement", st.as_str())?;
+      }
+      let draft = draft.body(format!(
+        "# {}'s sealing key\n\nWhat other nodes seal secrets for it with.\n",
+        self.node
+      ));
       home.publish(self.node, draft)?;
       self.refresh();
     }
@@ -724,9 +747,15 @@ impl Ctx<'_> {
       value: value.into(),
     })
     .map_err(|e| Error::Config(e.to_string()))?;
-    let keys = sealing_keys(&self.index.lock().expect("index lock"));
+    let keys = signed_sealing_keys(&self.index.lock().expect("index lock"));
     let mut sealed = toml::Table::new();
-    for (node, key) in keys {
+    for (node, (key, statement)) in keys {
+      // On a pinned fleet, only a key its node's current bundle signed.
+      if let Some(n) = self.net
+        && !n.device_key_ok(&node, &key, statement.as_deref())
+      {
+        continue;
+      }
       if node == self.node.as_str() || self.trusted.contains(&node) {
         sealed.insert(node, crate::apns::seal_with(INFO, &key, &content)?.into());
       }
@@ -1261,6 +1290,7 @@ fn with_ctx<T>(s: &Shared, f: impl FnOnce(&Ctx, &dyn Fn(&str) -> String) -> T) -
     node: &state.node,
     trusted,
     vault: &s.vault,
+    net: Some(state),
   };
   let places = s.places();
   let label = |scope: &str| match Place::of_key(scope) {

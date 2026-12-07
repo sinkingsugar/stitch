@@ -296,6 +296,7 @@ pub(crate) async fn ring(s: &Arc<Shared>, thread: Option<&RecordId>, reason: &st
     .into_iter()
     .filter(|d| d.node != here && d.voip.is_some() && d.key.is_some())
     .collect();
+  let devices = crate::node::verified_devices(s, devices).await;
   let instead = |s: Arc<Shared>, thread: Option<RecordId>, title: &'static str, caller: String| async move {
     crate::notices::send(&s, thread.as_ref(), Some(title), &caller)
       .await

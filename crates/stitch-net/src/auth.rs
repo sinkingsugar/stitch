@@ -41,13 +41,14 @@ use std::time::{Duration, Instant};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
-use stitch_records::kinds;
 
+use crate::legacy::Legacy;
 use crate::node::NodeState;
 use crate::trust::{
   self, Cache, DualSignature, FleetId, FleetPin, Hash, IngestLimits, Ingested, KeyId, Limits,
-  MAX_STATEMENT, NodeId, Overflow, Roster, SecretBundle, Signed,
+  NodeId, Overflow, Roster, SecretBundle, Signed,
 };
+use crate::verified::{self, Store};
 use crate::{Error, Result};
 
 /// The node protocol behind v2 authentication (frames inside unchanged:
@@ -121,38 +122,66 @@ pub(crate) struct V2 {
   pub id: Identity,
   /// The trust computed, kept a few seconds as `known_peers` is.
   local: Mutex<Option<(Instant, Arc<Trust>)>>,
-  cache: Mutex<Cache>,
+  /// One refresh at a time: concurrent callers wait for it and share it.
+  refreshing: Mutex<()>,
+  /// The node's own signature checks. Only checks that succeeded on the
+  /// node's own statements, or in a handshake that succeeded, join it
+  /// (scratch caches otherwise, `Cache::scratch`).
+  pub(crate) cache: Arc<Mutex<Cache>>,
+  /// The verified statements, read incrementally (`verified`).
+  pub(crate) store: Mutex<Store>,
+  /// The frozen legacy list (`legacy.toml`).
+  pub(crate) legacy: Mutex<Legacy>,
   failures: Mutex<HashMap<EndpointId, (Instant, u32)>>,
-  /// The bounds of a read pass (`IngestLimits::STORE`; smaller in tests).
+  /// Unauthenticated handshakes in progress, on `/2` and `pair/2`
+  /// together: a global cap (endpoint IDs cost nothing to make, so a cap
+  /// per endpoint alone bounds nothing).
+  pub(crate) handshakes: Arc<tokio::sync::Semaphore>,
+  /// The bounds of the verified set's ingest (`IngestLimits::STORE`).
   pub(crate) limits: IngestLimits,
 }
 
 /// How long the trust computed is kept before it is read again.
 const TRUST_FOR: Duration = Duration::from_secs(5);
+/// Unauthenticated handshakes in progress at once, at most.
+pub const MAX_HANDSHAKES: usize = 32;
+/// The scratch cache of one handshake.
+const HANDSHAKE_SCRATCH: usize = 1024;
+/// Revocations a handshake reads from the store for entries only its peer
+/// carries, at most (past them it is refused).
+const MAX_EXTRA_REVOCATIONS: usize = MAX_PAGES * 64;
 
-/// The record kinds and fields that carry statements, base64.
-const FIELDS: &[(&str, &str)] = &[
-  (kinds::AUTHORITY, "authority"),
-  (kinds::AUTHORITY, "batch"),
-  (kinds::PEER, "admission"),
-  (kinds::REVOKE, "revocation"),
-  (kinds::ROUTE, "route"),
-  (kinds::DEVICE, "statement"),
-];
+fn endpoint_string(bytes: &[u8; 32]) -> Option<String> {
+  iroh::PublicKey::from_bytes(bytes)
+    .ok()
+    .map(|k| k.to_string())
+}
 
 impl V2 {
-  pub(crate) fn new(id: Identity) -> V2 {
+  pub(crate) fn new(id: Identity, legacy: Legacy) -> V2 {
+    let store = Store::new(&id.dir);
     V2 {
       id,
       local: Mutex::new(None),
-      cache: Mutex::new(Cache::default()),
+      refreshing: Mutex::new(()),
+      cache: Arc::new(Mutex::new(Cache::default())),
+      store: Mutex::new(store),
+      legacy: Mutex::new(legacy),
       failures: Mutex::new(HashMap::new()),
+      handshakes: Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES)),
       limits: IngestLimits::STORE,
     }
   }
 
   pub(crate) fn forget(&self) {
     *self.local.lock().expect("trust lock") = None;
+  }
+
+  fn fresh(&self) -> Option<Arc<Trust>> {
+    match &*self.local.lock().expect("trust lock") {
+      Some((at, t)) if at.elapsed() < TRUST_FOR => Some(t.clone()),
+      _ => None,
+    }
   }
 
   /// Too many failed attempts from `remote` lately.
@@ -162,7 +191,7 @@ impl V2 {
       .is_some_and(|(at, n)| at.elapsed() < Duration::from_secs(60) && *n >= MAX_FAILURES)
   }
 
-  fn failed(&self, remote: &EndpointId) {
+  pub(crate) fn failed(&self, remote: &EndpointId) {
     let mut f = self.failures.lock().expect("failures lock");
     if f.len() > 4096 {
       f.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
@@ -173,82 +202,46 @@ impl V2 {
     }
     e.1 += 1;
   }
-}
 
-/// Reads this node's raw trust statements: the home workspace's trust
-/// records, one row at a time, and the statements kept in the identity
-/// directory, within `IngestLimits::STORE` (over them: `Overflow`, the
-/// whole pass refused). A value too large to be a statement is never read.
-pub(crate) fn read_raw(
-  state: &NodeState,
-  id: &Identity,
-  limits: &IngestLimits,
-) -> Result<std::result::Result<Vec<Vec<u8>>, Overflow>> {
-  let max_b64 = MAX_STATEMENT.div_ceil(3) * 4;
-  let mut raw: Vec<Vec<u8>> = Vec::new();
-  let (mut records, mut bytes) = (0usize, 0usize);
-  let mut over = None;
-  let mut take = |bytes_in: Vec<u8>, over: &mut Option<Overflow>| {
-    records += 1;
-    bytes += bytes_in.len();
-    if records > limits.records {
-      *over = Some(Overflow::Statements(limits.records));
-      return false;
-    }
-    if bytes > limits.bytes {
-      *over = Some(Overflow::Bytes(limits.bytes));
-      return false;
-    }
-    raw.push(bytes_in);
-    true
-  };
-  if let Some(home) = state.home() {
-    let mut index = state.index.lock().expect("index lock");
-    index.refresh(&home)?;
-    'fields: for (kind, field) in FIELDS {
-      let mut stop = false;
-      index.each_text_field(home.repo(), kind, field, max_b64, |_, value| {
-        // Too large to be a statement, or not base64: junk, not read.
-        let Some(bytes) = value.and_then(|v| data_encoding::BASE64.decode(v.as_bytes()).ok())
-        else {
-          return true;
-        };
-        stop = !take(bytes, &mut over);
-        !stop
-      })?;
-      if stop {
-        break 'fields;
-      }
+  /// A permit for one unauthenticated handshake, if the global cap allows.
+  pub(crate) fn admit_handshake(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    self.handshakes.clone().try_acquire_owned().ok()
+  }
+
+  /// The legacy list, as it stands.
+  pub(crate) fn legacy(&self) -> Legacy {
+    self.legacy.lock().expect("legacy lock").clone()
+  }
+
+  /// Changes the legacy list and saves it at once (it holds across
+  /// restarts whatever records later say).
+  pub(crate) fn update_legacy(&self, f: impl FnOnce(&mut Legacy) -> bool) {
+    let mut l = self.legacy.lock().expect("legacy lock");
+    if f(&mut l)
+      && let Err(e) = l.save(&Legacy::path(&self.id.dir))
+    {
+      eprintln!("legacy.toml: {e}");
     }
   }
-  if over.is_none()
-    && let Ok(dir) = std::fs::read_dir(id.statements_dir())
-  {
-    for entry in dir.flatten() {
-      let small = entry
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() as usize <= MAX_STATEMENT);
-      if small
-        && let Ok(bytes) = std::fs::read(entry.path())
-        && !take(bytes, &mut over)
-      {
-        break;
-      }
-    }
-  }
-  Ok(match over {
-    Some(o) => Err(o),
-    None => Ok(raw),
-  })
 }
 
 impl NodeState {
   /// Loads Peer identity v2 from `dir` (`<data>/identity`): only a node
   /// that pinned a fleet there speaks `/2`; without the pin it is exactly
-  /// as before.
+  /// as before. A pinned node without `legacy.toml` freezes its legacy
+  /// list now, from the v1 peers it trusts.
   pub fn with_identity(mut self, dir: &Path) -> Result<Self> {
     if let Some(id) = Identity::load(dir)? {
-      self.v2 = Some(V2::new(id));
+      let path = Legacy::path(dir);
+      let legacy = match Legacy::load(&path)? {
+        Some(l) => l,
+        None => {
+          let l = Legacy::freeze(&self.v1_peers()?);
+          l.save(&path)?;
+          l
+        }
+      };
+      self.v2 = Some(V2::new(id, legacy));
     }
     Ok(self)
   }
@@ -263,30 +256,51 @@ impl NodeState {
     self.v2.as_ref().map(|v| &v.id)
   }
 
+  /// The frozen legacy list, once a fleet is pinned.
+  pub fn legacy(&self) -> Option<Legacy> {
+    self.v2.as_ref().map(V2::legacy)
+  }
+
+  /// Turns `/1` off for good (`stitch fleet legacy disable`).
+  pub fn disable_legacy(&self) -> Result<()> {
+    let v2 = self.v2.as_ref().ok_or_else(no_pin)?;
+    v2.update_legacy(|l| !std::mem::replace(&mut l.disabled, true));
+    Ok(())
+  }
+
+  /// Statements verified so far, kept in `identity/verified/`.
+  pub fn verified_len(&self) -> usize {
+    self
+      .v2
+      .as_ref()
+      .map_or(0, |v| v.store.lock().expect("store lock").len())
+  }
+
   /// What this node's own statements decide (`None`: no fleet pinned),
-  /// read afresh at most every few seconds. Blocking: it reads the index.
+  /// read afresh at most every few seconds, one refresh at a time (a
+  /// caller arriving during one waits for it and shares it). Blocking: it
+  /// reads the index.
   pub fn trust(&self) -> Option<Arc<Trust>> {
     let v2 = self.v2.as_ref()?;
-    if let Some((at, t)) = &*v2.local.lock().expect("trust lock")
-      && at.elapsed() < TRUST_FOR
-    {
-      return Some(t.clone());
+    if let Some(t) = v2.fresh() {
+      return Some(t);
+    }
+    let _one = v2.refreshing.lock().expect("refresh lock");
+    if let Some(t) = v2.fresh() {
+      return Some(t);
     }
     let pin = v2.id.pin;
-    let trust = match read_raw(self, &v2.id, &v2.limits) {
-      Ok(Ok(raw)) => {
-        let mut cache = v2.cache.lock().expect("cache lock");
-        match trust::ingest_with(&pin, raw.iter().map(Vec::as_slice), &mut cache, &v2.limits) {
-          Ok(ingested) => {
-            let roster =
-              trust::evaluate_with(&pin, &ingested.statements, &mut cache, &Limits::LOCAL);
-            Trust { ingested, roster }
-          }
-          Err(o) => Trust {
-            ingested: Ingested::default(),
-            roster: Err(o),
-          },
-        }
+    let read = {
+      let mut store = v2.store.lock().expect("store lock");
+      verified::refresh(self, &pin, &mut store, &v2.cache, &v2.limits)
+    };
+    let trust = match read {
+      Ok(Ok(ingested)) => {
+        let roster = {
+          let mut cache = v2.cache.lock().expect("cache lock");
+          trust::evaluate_with(&pin, &ingested.statements, &mut cache, &Limits::LOCAL)
+        };
+        Trust { ingested, roster }
       }
       Ok(Err(o)) => Trust {
         ingested: Ingested::default(),
@@ -297,12 +311,47 @@ impl NodeState {
         return None;
       }
     };
-    if let Err(o) = &trust.roster {
-      eprintln!("trust: {o}: nobody is let in on stitch/node/2 or stitch/screen/2");
+    match &trust.roster {
+      Err(o) => eprintln!("trust: {o}: nobody is let in on stitch/node/2 or stitch/screen/2"),
+      Ok(roster) => self.mark_upgraded(roster),
     }
+    self.shrink_legacy();
     let trust = Arc::new(trust);
     *v2.local.lock().expect("trust lock") = Some((Instant::now(), trust.clone()));
     Some(trust)
+  }
+
+  /// Every node with access in `roster` is upgraded for this one (design
+  /// §7, step 5): its legacy endpoint and route endpoints are refused on
+  /// `/1` from now on, saved at once.
+  fn mark_upgraded(&self, roster: &Roster) {
+    let Some(v2) = &self.v2 else { return };
+    let me = v2.id.node;
+    v2.update_legacy(|l| {
+      let mut changed = false;
+      for (n, m) in roster.access.iter().filter(|(n, _)| **n != me) {
+        let endpoints: Vec<String> = m
+          .legacy_endpoint
+          .iter()
+          .chain(roster.routes.get(n).map(|r| &r.endpoint))
+          .filter_map(endpoint_string)
+          .collect();
+        changed |= l.upgrade(&n.to_string(), &endpoints);
+      }
+      changed
+    });
+  }
+
+  /// A frozen peer no longer among the v1 peers trusted (a v1 `revoke`,
+  /// removed from the local list) leaves the legacy list for good.
+  fn shrink_legacy(&self) {
+    let Some(v2) = &self.v2 else { return };
+    // The trust records' read just indexed the home workspace.
+    let Ok(v1) = self.v1_peers_with(false) else {
+      return;
+    };
+    let ids: std::collections::BTreeSet<String> = v1.into_iter().map(|p| p.id).collect();
+    v2.update_legacy(|l| l.shrink_to(&ids));
   }
 
   /// The node an endpoint ID routes to (its latest route, else the legacy
@@ -329,39 +378,79 @@ impl NodeState {
   }
 
   /// The roster a handshake judges by: this node's ingested statements,
-  /// those it set aside as pending, and what the peer carried, ingested
-  /// together (so a revocation held here whose entry only the peer carries
-  /// counts), never kept. Blocking.
-  pub(crate) fn handshake_roster(&self, trust: &Trust, carried: &[Signed]) -> Result<Roster> {
+  /// those it set aside as pending, the revocations of its store signed by
+  /// admins of entries only the peer carries, and what the peer carried,
+  /// ingested together, never kept. Its signature checks go to a scratch
+  /// cache (returned: the caller gives the node's cache its successes once
+  /// the handshake succeeded). Blocking.
+  pub(crate) fn handshake_roster(
+    &self,
+    trust: &Trust,
+    carried: &[Signed],
+  ) -> Result<(Roster, Cache)> {
     let v2 = self.v2.as_ref().ok_or_else(no_pin)?;
-    let extra = MAX_PAGES * Limits::HANDSHAKE.statements;
-    let extra_bytes = MAX_PAGES * Limits::HANDSHAKE.bytes;
+    let pin = v2.id.pin;
+    let mut scratch = Cache::scratch(v2.cache.clone(), HANDSHAKE_SCRATCH);
+    let held: std::collections::HashSet<Hash> =
+      trust.ingested.statements.iter().map(Signed::hash).collect();
+    let new_entries: Vec<Signed> = carried
+      .iter()
+      .filter(|s| s.kind == trust::Kind::Authority && !held.contains(&s.hash()))
+      .cloned()
+      .collect();
+    let extra = if new_entries.is_empty() {
+      Vec::new()
+    } else {
+      let known = verified::bundles(&pin, &trust.ingested.statements);
+      let mut signers = verified::bundles(&pin, &new_entries);
+      signers.retain(|k, _| !known.contains_key(k));
+      if signers.is_empty() {
+        Vec::new()
+      } else {
+        let r = verified::revocations_by(self, &pin, &signers, &mut scratch)?;
+        if r.len() > MAX_EXTRA_REVOCATIONS {
+          return Err(Error::Protocol("too many revocations to judge".into()));
+        }
+        r
+      }
+    };
+    let more = MAX_PAGES * Limits::HANDSHAKE.statements + extra.len();
+    let more_bytes =
+      MAX_PAGES * Limits::HANDSHAKE.bytes + extra.iter().map(Signed::size).sum::<usize>();
     let ingest_limits = IngestLimits {
-      records: v2.limits.records + extra,
-      bytes: v2.limits.bytes + extra_bytes,
+      records: v2.limits.records + more,
+      bytes: v2.limits.bytes + more_bytes,
       // One more: the peer may carry a body held here pending.
       pending_variants: v2.limits.pending_variants + 1,
     };
     let eval_limits = Limits {
-      statements: Limits::LOCAL.statements + extra,
-      bytes: Limits::LOCAL.bytes + extra_bytes,
+      statements: Limits::LOCAL.statements + more,
+      bytes: Limits::LOCAL.bytes + more_bytes,
       ..Limits::LOCAL
     };
-    let mut cache = v2.cache.lock().expect("cache lock");
     let all = trust
       .ingested
       .statements
       .iter()
       .chain(&trust.ingested.pending)
+      .chain(&extra)
       .chain(carried);
-    let ingested = trust::ingest_signed(&v2.id.pin, all, &mut cache, &ingest_limits)
+    let ingested = trust::ingest_signed(&pin, all, &mut scratch, &ingest_limits)
       .map_err(|o| Error::Protocol(o.to_string()))?;
-    trust::evaluate_with(&v2.id.pin, &ingested.statements, &mut cache, &eval_limits)
-      .map_err(|o| Error::Protocol(o.to_string()))
+    let roster = trust::evaluate_with(&pin, &ingested.statements, &mut scratch, &eval_limits)
+      .map_err(|o| Error::Protocol(o.to_string()))?;
+    Ok((roster, scratch))
+  }
+
+  /// A handshake succeeded: its signature checks join the node's cache.
+  pub(crate) fn keep_checks(&self, scratch: Cache) {
+    if let Some(v2) = &self.v2 {
+      v2.cache.lock().expect("cache lock").absorb(scratch);
+    }
   }
 }
 
-fn no_pin() -> Error {
+pub(crate) fn no_pin() -> Error {
   Error::Config("no fleet pinned".into())
 }
 
@@ -695,7 +784,7 @@ async fn initiate_inner(
   let n = carried.len();
   let carried = Arc::new(carried);
   let (st, tr, c) = (state.clone(), trust.clone(), carried.clone());
-  let roster = blocking(move || st.handshake_roster(&tr, &c)).await??;
+  let (roster, checks) = blocking(move || st.handshake_roster(&tr, &c)).await??;
   let name = admitted(&roster, &to, &their_key)
     .ok_or_else(|| Error::Refused("the peer is not admitted".into()))?;
   let bundle = roster.access[&to].bundle.clone();
@@ -747,6 +836,7 @@ async fn initiate_inner(
     return Err(Error::Refused("the peer's proof does not verify".into()));
   }
   let _ = s.finish();
+  state.keep_checks(checks);
   Ok(Authed {
     node: to,
     name,
@@ -775,6 +865,13 @@ pub(crate) async fn respond(
     conn.close(1u32.into(), b"too many attempts");
     return Err(Error::Refused("too many attempts".into()));
   }
+  // The global cap on handshakes in progress, before anything costs.
+  let Some(_permit) = v2.admit_handshake() else {
+    conn.close(1u32.into(), b"busy");
+    return Err(Error::Refused(
+      "busy: too many handshakes in progress".into(),
+    ));
+  };
   if let Err(e) = require_hybrid(conn) {
     v2.failed(&remote);
     return Err(e);
@@ -784,7 +881,7 @@ pub(crate) async fn respond(
     // Until the initiator's proof is checked, a stream beside this one
     // closes the connection; it opens the next only once it has this
     // node's proof, sent after.
-    let (authed, mut s, proof) = tokio::select! {
+    let (authed, mut s, proof, checks) = tokio::select! {
       r = respond_inner(state, conn, alpn, local, s, r) => r?,
       _ = conn.accept_bi() => {
         return Err(Error::Protocol("a stream opened before authentication".into()))
@@ -795,6 +892,7 @@ pub(crate) async fn respond(
     };
     send(&mut s, &AuthMsg::Proof { sig: proof }).await?;
     let _ = s.finish();
+    state.keep_checks(checks);
     Ok(authed)
   })
   .await
@@ -815,7 +913,7 @@ async fn respond_inner(
   local: EndpointId,
   mut s: SendStream,
   mut r: RecvStream,
-) -> Result<(Authed, SendStream, DualSignature)> {
+) -> Result<(Authed, SendStream, DualSignature, Cache)> {
   let v2 = state.v2.as_ref().ok_or_else(no_pin)?;
   let e = exported(conn, alpn)?;
   let me = v2.id.node;
@@ -859,7 +957,7 @@ async fn respond_inner(
   let n = carried.len();
   let carried = Arc::new(carried);
   let (st, tr, c) = (state.clone(), trust.clone(), carried.clone());
-  let roster = blocking(move || st.handshake_roster(&tr, &c)).await??;
+  let (roster, checks) = blocking(move || st.handshake_roster(&tr, &c)).await??;
   let Some(name) = admitted(&roster, &from, &their_key) else {
     refuse(conn, &mut s, "not admitted").await;
     return Err(Error::Refused(format!("{from}: not admitted")));
@@ -916,6 +1014,7 @@ async fn respond_inner(
     },
     s,
     proof,
+    checks,
   ))
 }
 

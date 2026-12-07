@@ -2534,7 +2534,13 @@ impl Stitch {
   /// Joins the user's other nodes by a ticket (`stitch invite` on one of
   /// them, scanned from its QR code): the node stops meanwhile.
   pub async fn join(&self, ticket: String) -> Result<Joined> {
-    let ticket: stitch_net::Ticket = ticket.trim().parse().map_err(StitchError::of)?;
+    // `STITCH2…` (Peer identity v2, `stitch/pair/2`) or `STITCH1…`.
+    let ticket = ticket.trim().to_owned();
+    if !ticket.to_ascii_uppercase().starts_with("STITCH2") {
+      let _: stitch_net::Ticket = ticket.parse().map_err(StitchError::of)?;
+    } else {
+      let _: stitch_net::Ticket2 = ticket.parse().map_err(StitchError::of)?;
+    }
     let (data, name) = (self.data.clone(), self.name.clone());
     let mut node = self.node.lock().await;
     let running = node.take();
@@ -2548,7 +2554,7 @@ impl Stitch {
           None => Ok(()),
         };
         let joined = match stopped {
-          Ok(()) => setup::join(&data, &name, &ticket, &setup::default_home(&data)).await,
+          Ok(()) => setup::join_text(&data, &name, &ticket, &setup::default_home(&data)).await,
           Err(e) => Err(e),
         };
         // Started again whether it joined or not.

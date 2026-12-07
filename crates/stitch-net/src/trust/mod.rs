@@ -1,7 +1,7 @@
 //! Peer identity v2 (design §2.6): identities, signed statements and
 //! `evaluate`, the one place that decides who has access. On the wire
-//! through `auth` (`stitch/node/2`, `stitch/screen/2`); `stitch/pair/2`
-//! comes next.
+//! through `auth` (`stitch/node/2`, `stitch/screen/2`) and `pair2`
+//! (`stitch/pair/2`); the fleet's changes in `fleet`.
 //!
 //! - `keys`: the stable node ID and the Ed25519 + ML-DSA-65 bundle (both
 //!   signatures required).
@@ -26,10 +26,10 @@ mod tests;
 
 pub use carry::{carry, entries_held, pages};
 pub use evaluate::{Cache, Limits, Member, Overflow, Roster, RouteHint, evaluate, evaluate_with};
-pub use ingest::{IngestLimits, Ingested, ingest, ingest_signed, ingest_with};
+pub use ingest::{IngestLimits, Ingested, Peek, check, ingest, ingest_signed, ingest_with, peek};
 pub use keys::{
   DualSignature, FleetId, Hash, KeyBundle, KeyId, ML_DSA_65_PUBLIC, ML_DSA_65_SIGNATURE, NodeId,
-  SUITE_1, SecretBundle,
+  SUITE_1, SecretBundle, same_fingerprint,
 };
 pub use statement::{
   Admin, Admission, Authority, Body, DeviceKey, ENDORSEMENT, FleetPin, Kind, MAX_STATEMENT, Reason,

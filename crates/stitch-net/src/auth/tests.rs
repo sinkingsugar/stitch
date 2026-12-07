@@ -13,6 +13,7 @@ use stitch_store::{BlobStore, Index, RecordRoot, Role};
 use super::*;
 use crate::link::{Net, PeerKey};
 use crate::node::{BlobPolicy, Discovery, Policy, bind_with};
+use crate::trust::MAX_STATEMENT;
 use crate::trust::{
   Admin, Admission, Authority, DeviceKey, KeyBundle, Reason, Revocation, Route, VERSION,
 };
@@ -200,6 +201,9 @@ struct Opts<'a> {
   classical: bool,
   /// A build before `/2`: it serves only `/1`.
   v1_only: bool,
+  /// The global cap on unauthenticated handshakes (default
+  /// `MAX_HANDSHAKES`).
+  handshakes: Option<usize>,
 }
 
 fn write_identity(dir: &Path, who: &Who, fleet: &Fleet, statements: &[&Signed]) {
@@ -221,7 +225,10 @@ fn write_identity(dir: &Path, who: &Who, fleet: &Fleet, statements: &[&Signed]) 
 
 async fn spawn(d: &Path, who: &Who, o: Opts<'_>) -> T {
   let dir = d.join(who.name);
-  let root = RecordRoot::init(&dir.join("home"), home_repo(), Role::Home).unwrap();
+  // Opened again when it exists (a node restarted).
+  let root = RecordRoot::open(&dir.join("home"))
+    .or_else(|_| RecordRoot::init(&dir.join("home"), home_repo(), Role::Home))
+    .unwrap();
   let mut allow = Peers::default();
   for p in &o.peers {
     allow
@@ -247,6 +254,9 @@ async fn spawn(d: &Path, who: &Who, o: Opts<'_>) -> T {
   .with_identity(&dir.join("identity"))
   .unwrap();
   state.serves_v2 = !o.v1_only;
+  if let (Some(cap), Some(v2)) = (o.handshakes, state.v2.as_mut()) {
+    v2.handshakes = Arc::new(tokio::sync::Semaphore::new(cap));
+  }
   let crypto = if o.classical {
     let mut p = rustls::crypto::ring::default_provider();
     p.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
@@ -304,18 +314,12 @@ async fn trust_of(t: &T) -> Arc<Trust> {
 
 /// Dials `node` at `to` on `alpn` and authenticates, as `Net` does.
 async fn auth_to(from: &T, to: &T, node: NodeId, alpn: &[u8]) -> Result<Authed> {
-  let v1 = if alpn == NODE_ALPN_2 {
-    crate::ALPN
-  } else {
-    crate::SCREEN_ALPN
-  };
   match from
     .net
-    .dial_v2(&to.addr(), node, alpn, v1, Some(Duration::from_secs(10)))
+    .dial_v2(&to.addr(), node, alpn, Some(Duration::from_secs(10)))
     .await
   {
-    Ok(crate::link::Dialed::V2(_, a)) => Ok(a),
-    Ok(crate::link::Dialed::V1(_)) => Err(Error::Net("/2 not served".into())),
+    Ok((_, a)) => Ok(a),
     Err(AskError::Unreachable(why)) => Err(Error::Net(why)),
     Err(AskError::Failed(e)) => Err(e),
   }
@@ -375,12 +379,75 @@ async fn unpinned_nodes_speak_v1_exactly_as_before() {
   assert_eq!(r.version, 3);
 }
 
-/// A pinned node of this build and a peer of the build before `/2` (it
-/// serves `/1` only, as during a rolling update), the peer even admitted
-/// in the fleet: they sync both ways on `/1`. So with a node of this
-/// build that pinned nothing: it refuses `/2`, and `/1` is used.
+/// A pinned node and the peers of its frozen legacy list that are not
+/// upgraded (one of the build before `/2`, one of this build that pinned
+/// nothing): they sync both ways on `/1`, which the pinned node dials
+/// without trying `/2`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pinned_node_syncs_with_a_v1_only_peer_and_an_unpinned_one() {
+async fn a_pinned_node_syncs_on_v1_with_its_legacy_peers() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let f = Fleet::new();
+  let (a, old, unpinned) = (Who::new("a"), Who::new("old"), Who::new("unpinned"));
+  let adm_a = f.admit(&a, 1, f.pin.genesis);
+  let ta = spawn(
+    d,
+    &a,
+    Opts {
+      fleet: Some(&f),
+      statements: vec![&adm_a],
+      peers: vec![&old, &unpinned],
+      ..Opts::default()
+    },
+  )
+  .await;
+  let told = spawn(
+    d,
+    &old,
+    Opts {
+      peers: vec![&a],
+      v1_only: true,
+      ..Opts::default()
+    },
+  )
+  .await;
+  let tun = spawn(
+    d,
+    &unpinned,
+    Opts {
+      peers: vec![&a],
+      ..Opts::default()
+    },
+  )
+  .await;
+  let legacy = ta.state().legacy().unwrap();
+  assert_eq!(
+    legacy.active().count(),
+    2,
+    "frozen when the fleet was pinned"
+  );
+  assert!(d.join("a/identity/legacy.toml").exists());
+  for (t, who) in [(&told, &old), (&tun, &unpinned)] {
+    assert_eq!(
+      ta.net.peer_key(&who.key.public()).await,
+      PeerKey::Endpoint(who.key.public())
+    );
+    note(&ta, who.name);
+    let r = ta.net.sync_with(t.addr(), &home_repo()).await.unwrap();
+    assert_eq!((r.version, r.sent > 0), (3, true), "{}", who.name);
+    assert!(ta.pooled(&PeerKey::Endpoint(who.key.public())));
+    note(t, "back");
+    let r = t.net.sync_with(ta.addr(), &home_repo()).await.unwrap();
+    assert!(r.sent > 0, "{}", who.name);
+  }
+}
+
+/// Fable's review, item 1: a peer this node holds a v2 admission of is
+/// upgraded; it is dialed on `/2` alone, never offered `/1`, and nothing
+/// it answers (serving only `/1`, closing with "no fleet pinned") makes
+/// this node fall back to `/1`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgraded_peer_is_never_dialed_on_v1() {
   let dir = tempfile::tempdir().unwrap();
   let d = dir.path();
   let f = Fleet::new();
@@ -418,20 +485,34 @@ async fn a_pinned_node_syncs_with_a_v1_only_peer_and_an_unpinned_one() {
     },
   )
   .await;
-  // a knows both as nodes of its fleet, so it tries `/2` first.
+  // Both are admitted: upgraded, persisted, off the legacy list.
   assert_eq!(
     ta.net.peer_key(&old.key.public()).await,
     PeerKey::Node(old.node)
   );
+  let legacy = crate::legacy::Legacy::load(&d.join("a/identity/legacy.toml"))
+    .unwrap()
+    .unwrap();
+  assert_eq!(legacy.active().count(), 0);
+  assert!(legacy.peers.iter().all(|p| p.upgraded.is_some()));
   for (t, who) in [(&told, &old), (&tun, &unpinned)] {
     note(&ta, who.name);
-    let r = ta.net.sync_with(t.addr(), &home_repo()).await.unwrap();
-    assert_eq!((r.version, r.sent > 0), (3, true), "{}", who.name);
-    assert!(ta.pooled(&PeerKey::Endpoint(who.key.public())));
+    let err = ta
+      .net
+      .sync_within(t.addr(), &home_repo(), Duration::from_secs(3))
+      .await
+      .unwrap_err();
+    let err = format!("{err:?}");
+    assert!(!err.contains("version 3"), "{err}");
+    assert!(
+      !ta.pooled(&PeerKey::Endpoint(who.key.public())),
+      "{}",
+      who.name
+    );
     assert!(!ta.pooled(&PeerKey::Node(who.node)));
+    // And this node refuses their `/1`.
     note(t, "back");
-    let r = t.net.sync_with(ta.addr(), &home_repo()).await.unwrap();
-    assert!(r.sent > 0, "{}", who.name);
+    assert!(t.net.sync_with(ta.addr(), &home_repo()).await.is_err());
   }
 }
 
@@ -930,6 +1011,7 @@ async fn home_trust_records_reach_the_roster_only_through_ingest() {
   assert!(roster.access.contains_key(&a.node) && roster.access.contains_key(&b.node));
   assert_eq!(roster.routes[&b.node].endpoint, [7; 32]);
   assert_eq!(roster.devices[&b.node], [1; 32]);
+  let kept = ta.state().verified_len();
 
   // Junk: a v1 record, garbage, an outsider's own admission, its device
   // key for b, a forged route, an oversized value.
@@ -994,11 +1076,8 @@ async fn home_trust_records_reach_the_roster_only_through_ingest() {
     r.devices, roster.devices,
     "a device key b's bundle did not sign"
   );
-  assert!(
-    t.ingested.dropped.values().sum::<usize>() >= 3,
-    "{:?}",
-    t.ingested.dropped
-  );
+  // Verified on ingest: none of it is kept, nor even held in memory.
+  assert_eq!(ta.state().verified_len(), kept);
 
   // A revocation record takes b out.
   record(
@@ -1011,70 +1090,1171 @@ async fn home_trust_records_reach_the_roster_only_through_ingest() {
   assert!(r.access.contains_key(&a.node) && !r.access.contains_key(&b.node));
 }
 
-/// The read pass's bounds, before anything is verified: past the records
-/// or bytes it may read, the whole pass is refused (`Overflow`) and nobody
-/// is let in on `/2`; never a truncated read that could drop a revocation.
+/// Fable's review, item 2: verified on ingest. More junk trust records
+/// than the old read bound (65,536) in the home workspace (garbage,
+/// statements by unknown keys, bad signatures under known keys, a v1
+/// record) change nothing and lock nobody out: the store keeps only what
+/// it verified, so `/2` keeps working both ways.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_flood_of_trust_records_is_refused_whole() {
+async fn more_junk_trust_records_than_the_old_bound_lock_nobody_out() {
   let dir = tempfile::tempdir().unwrap();
   let d = dir.path();
   let f = Fleet::new();
-  let a = Who::new("a");
-  let b = Who::new("b");
-  let dir_a = d.join("a");
-  let root = RecordRoot::init(&dir_a.join("home"), home_repo(), Role::Home).unwrap();
+  let (a, b) = (Who::new("a"), Who::new("b"));
   let adm_a = f.admit(&a, 1, f.pin.genesis);
   let adm_b = f.admit(&b, 1, f.pin.genesis);
-  write_identity(&dir_a, &a, &f, &[&adm_a, &adm_b]);
-  let mut state = NodeState::new(
-    "a".parse().unwrap(),
-    BTreeMap::from([(root.repo().clone(), root.clone())]),
-    Index::open_in_memory().unwrap(),
-    BlobStore::open(&dir_a.join("blobs")).unwrap(),
-    Peers::default(),
-    None,
-    POLICY,
+  let all = vec![&adm_a, &adm_b];
+  let ta = spawn(
+    d,
+    &a,
+    Opts {
+      fleet: Some(&f),
+      statements: all.clone(),
+      ..Opts::default()
+    },
   )
-  .with_identity(&dir_a.join("identity"))
-  .unwrap();
-  state.v2.as_mut().unwrap().limits = IngestLimits {
-    records: 40,
-    bytes: 1 << 20,
-    pending_variants: 4,
-  };
-  let state = Arc::new(state);
-  let roster = state.trust().unwrap().roster.clone().unwrap();
-  assert!(roster.access.contains_key(&b.node));
+  .await;
+  let tb = spawn(
+    d,
+    &b,
+    Opts {
+      fleet: Some(&f),
+      statements: all.clone(),
+      ..Opts::default()
+    },
+  )
+  .await;
+  let before = trust_of(&ta).await.roster.clone().unwrap();
+  let kept = ta.state().verified_len();
 
+  // 65,537 junk records, written as a sandbox would (files in the store),
+  // indexed once.
+  const JUNK: usize = 65_537;
   let name: NodeName = "a".parse().unwrap();
-  let flood = |n: usize| {
-    for i in 0..n {
-      let mut junk = adm_b.clone();
-      junk.sig.ml_dsa_65[i % 64] ^= 1 + (i / 64) as u8;
-      root
-        .publish(
-          &name,
-          Draft::new(kinds::PEER, Author::node(name.clone()))
-            .unwrap()
-            .field("admission", b64(&junk).as_str())
-            .unwrap(),
-        )
-        .unwrap();
-    }
+  let home = ta.home();
+  let outsider = SecretBundle::generate();
+  let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+  let mut next = || {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    rng
   };
-  // Within the bounds: junk variants of b's admission change nothing
-  // (each verified as read, one kept).
-  flood(30);
-  state.forget_trusted();
-  let t = state.trust().unwrap();
-  assert_eq!(t.roster.clone().unwrap().access, roster.access);
-  // Past them: refused whole, nobody admitted.
-  flood(20);
-  state.forget_trusted();
-  let t = state.trust().unwrap();
+  for i in 0..JUNK {
+    let value = match i % 4 {
+      // Garbage.
+      0 => format!("junk {i} {}", next()),
+      // An admission by a key nobody admitted, a new body each time.
+      1 | 2 => {
+        let mut s = adm_b.clone();
+        s.body = postcard::to_stdvec(&Admission {
+          version: VERSION,
+          fleet: f.pin.fleet,
+          node: NodeId(next().to_le_bytes().repeat(2).try_into().unwrap()),
+          name: format!("x{i}"),
+          bundle: outsider.public().clone(),
+          seq: next(),
+          authority: f.pin.genesis,
+          issued_at: i as i64,
+          legacy_endpoint: None,
+          signer: KeyId([(i % 251) as u8; 32]),
+        })
+        .unwrap();
+        b64(&s)
+      }
+      // b's admission under a flipped signature (the seed is known: each
+      // is verified once, fails, and is remembered as rejected).
+      _ if i < 1024 => {
+        let mut s = adm_b.clone();
+        s.sig.ml_dsa_65[i % 3000] ^= 1;
+        s.sig.ed25519[i % 64] ^= 1;
+        b64(&s)
+      }
+      _ => format!("AAAA{}", next()),
+    };
+    // Written as `publish` writes a record, without its fsync per file
+    // (the same files; the test's time is the index's, not the disk's).
+    let draft = Draft::new(kinds::PEER, Author::node(name.clone()))
+      .unwrap()
+      .field("admission", value.as_str())
+      .unwrap();
+    let at = stitch_records::millis(jiff::Timestamp::now());
+    let id = stitch_records::RecordId::generate(at, &name, &mut rand::rng());
+    let path = home
+      .dir()
+      .join(stitch_store::ItemPath::Record(id.clone()).to_string());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, draft.into_record(id, at).to_text()).unwrap();
+  }
+  ta.state().forget_trusted();
+  let t = trust_of(&ta).await;
+  let r = t.roster.clone().expect("no overflow, whatever the junk");
+  assert_eq!(r.access, before.access);
+  assert_eq!(ta.state().verified_len(), kept, "nothing of the junk kept");
+  // A question (what carries a remote shell) over it.
+  ta.state().set_answerer(Box::new(|peer, _| {
+    Box::pin(async move { peer.into_bytes() })
+  }));
+  assert_eq!(tb.net.ask(ta.addr(), b"q".to_vec()).await.unwrap(), b"b");
+  // `/2` both ways.
+  let authed = auth_to(&tb, &ta, a.node, NODE_ALPN_2).await.unwrap();
+  assert_eq!(authed.name, "a");
+  let authed = auth_to(&ta, &tb, b.node, NODE_ALPN_2).await.unwrap();
+  assert_eq!(authed.name, "b");
+
+  // And across a restart of a's trust (a full pass again): the same.
+  ta.state().forget_trusted();
+  let t = trust_of(&ta).await;
+  assert_eq!(t.roster.clone().unwrap().access, before.access);
+}
+
+/// A raw `/2` attempt from a fresh endpoint: `Hello` as `from` with key
+/// `key`, then `statements` as its chain; what the responder answered.
+async fn raw_attempt(
+  to: &T,
+  to_node: NodeId,
+  from: NodeId,
+  key: KeyId,
+  statements: Vec<Signed>,
+) -> String {
+  let ep = bind_with(
+    SecretKey::generate(),
+    Discovery::Local,
+    None,
+    crate::pq::shared_crypto_provider(),
+  )
+  .await
+  .unwrap();
+  let conn = ep.connect(to.addr(), NODE_ALPN_2).await.unwrap();
+  let out = async {
+    let (mut s, mut r) = conn.open_bi().await.map_err(Error::net)?;
+    send(
+      &mut s,
+      &AuthMsg::Hello {
+        version: AUTH_VERSION,
+        fleet: to.state().identity().unwrap().pin.fleet,
+        genesis: to.state().identity().unwrap().pin.genesis,
+        from,
+        to: to_node,
+        key,
+        holds: vec![],
+      },
+    )
+    .await?;
+    let _ = recv(&mut r).await?;
+    send(
+      &mut s,
+      &AuthMsg::Chain {
+        statements,
+        more: false,
+      },
+    )
+    .await?;
+    Ok::<_, Error>(format!("{:?}", recv(&mut r).await?.0))
+  }
+  .await;
+  conn.close(0u32.into(), b"");
+  ep.close().await;
+  match out {
+    Ok(s) => s,
+    Err(e) => format!("{e}"),
+  }
+}
+
+/// Fable's review, item 3: a global cap on unauthenticated handshakes in
+/// progress (endpoint IDs are free to mint, so one per endpoint bounds
+/// nothing): connections that never finish fill it and the next attempt
+/// is refused ("busy") whoever makes it; once they go, it works again.
+#[tokio::test(flavor = "multi_thread")]
+async fn unauthenticated_handshakes_have_a_global_cap() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let f = Fleet::new();
+  let (a, b) = (Who::new("a"), Who::new("b"));
+  let all = [f.admit(&a, 1, f.pin.genesis), f.admit(&b, 1, f.pin.genesis)];
+  let ta = spawn(
+    d,
+    &a,
+    Opts {
+      fleet: Some(&f),
+      statements: all.iter().collect(),
+      handshakes: Some(2),
+      ..Opts::default()
+    },
+  )
+  .await;
+  let tb = spawn(
+    d,
+    &b,
+    Opts {
+      fleet: Some(&f),
+      statements: all.iter().collect(),
+      ..Opts::default()
+    },
+  )
+  .await;
+  // Two stalled handshakes, each from its own fresh endpoint.
+  let mut stalled = Vec::new();
+  for _ in 0..2 {
+    let ep = bind_with(
+      SecretKey::generate(),
+      Discovery::Local,
+      None,
+      crate::pq::shared_crypto_provider(),
+    )
+    .await
+    .unwrap();
+    let conn = ep.connect(ta.addr(), NODE_ALPN_2).await.unwrap();
+    stalled.push((ep, conn));
+  }
+  tokio::time::sleep(Duration::from_millis(300)).await;
+  let err = auth_to(&tb, &ta, a.node, NODE_ALPN_2).await.unwrap_err();
+  assert!(err.to_string().contains("busy"), "{err}");
+  for (ep, conn) in stalled {
+    conn.close(0u32.into(), b"");
+    ep.close().await;
+  }
+  let mut ok = false;
+  for _ in 0..50 {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if auth_to(&tb, &ta, a.node, NODE_ALPN_2).await.is_ok() {
+      ok = true;
+      break;
+    }
+  }
+  assert!(ok, "the cap frees once the stalled handshakes end");
+}
+
+/// Fable's review, item 3: what an unauthenticated handshake makes the
+/// node verify (statements validly signed by a stranger's own key, junk)
+/// goes to a scratch cache, never the node's own: spam evicts nothing and
+/// adds nothing there. A handshake that succeeds adds its checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn junk_handshakes_leave_the_shared_cache_alone() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let f = Fleet::new();
+  let (a, b) = (Who::new("a"), Who::new("b"));
+  let all = [f.admit(&a, 1, f.pin.genesis), f.admit(&b, 1, f.pin.genesis)];
+  let ta = spawn(
+    d,
+    &a,
+    Opts {
+      fleet: Some(&f),
+      statements: all.iter().collect(),
+      ..Opts::default()
+    },
+  )
+  .await;
+  let tb = spawn(
+    d,
+    &b,
+    Opts {
+      fleet: Some(&f),
+      statements: all.iter().collect(),
+      ..Opts::default()
+    },
+  )
+  .await;
+  auth_to(&tb, &ta, a.node, NODE_ALPN_2).await.unwrap();
+  let keys = || -> Vec<[u8; 32]> {
+    let v2 = ta.state().v2.as_ref().unwrap();
+    v2.cache.lock().unwrap().keys().copied().collect()
+  };
+  let before = keys();
+  assert!(!before.is_empty());
+  for i in 0..12 {
+    // A stranger's own bundle signing its own admission and an entry:
+    // every signature valid, every statement useless.
+    let x = SecretBundle::generate();
+    let xn = NodeId::generate();
+    let own = Signed::sign(
+      &x,
+      &Admission {
+        version: VERSION,
+        fleet: f.pin.fleet,
+        node: xn,
+        name: format!("x{i}"),
+        bundle: x.public().clone(),
+        seq: 1,
+        authority: f.pin.genesis,
+        issued_at: 0,
+        legacy_endpoint: None,
+        signer: x.key_id(),
+      },
+    );
+    let entry = Signed::sign(
+      &x,
+      &Authority {
+        version: VERSION,
+        fleet: f.pin.fleet,
+        parents: vec![f.pin.genesis],
+        admins: vec![Admin {
+          node: xn,
+          bundle: x.public().clone(),
+        }],
+        home: None,
+        reissued: None,
+        endorser: None,
+        issued_at: 0,
+        signer: x.key_id(),
+      },
+    );
+    let mut bad = all[1].clone();
+    bad.sig.ed25519[0] ^= 1;
+    let answer = raw_attempt(&ta, a.node, xn, x.key_id(), vec![own, entry, bad]).await;
+    assert!(answer.contains("not admitted"), "{answer}");
+  }
+  assert_eq!(keys(), before, "the shared cache is untouched by junk");
+}
+
+/// Handlers that count what reaches them (a question is what carries a
+/// remote shell).
+fn counting_handlers(t: &T) -> Arc<std::sync::atomic::AtomicUsize> {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  let n = Arc::new(AtomicUsize::new(0));
+  let (q, s) = (n.clone(), n.clone());
+  t.state().set_answerer(Box::new(move |_, _| {
+    q.fetch_add(1, Ordering::SeqCst);
+    Box::pin(async move { b"ran".to_vec() })
+  }));
+  t.state().set_screen_handler(Box::new(move |_, st| {
+    s.fetch_add(1, Ordering::SeqCst);
+    Box::pin(async move { drop(st) })
+  }));
+  n
+}
+
+/// What a copy of `who`'s `node.key` (its endpoint ID), unpinned, gets
+/// from `to` on `/1`: shell (a question), sync and screen, each refused.
+async fn v1_refused_everything(d: &Path, who: &Who, to: &T, tag: &'static str) {
+  let copy = spawn(
+    d,
+    &Who {
+      name: tag,
+      key: who.key.clone(),
+      node: NodeId::generate(),
+      secret: SecretBundle::generate(),
+    },
+    Opts {
+      peers: vec![],
+      ..Opts::default()
+    },
+  )
+  .await;
+  copy
+    .state()
+    .remember([Peer {
+      name: "target".into(),
+      id: to.key.public().to_string(),
+      addrs: vec![],
+    }])
+    .unwrap();
+  assert!(copy.net.ask(to.addr(), b"rm -rf".to_vec()).await.is_err());
+  note(&copy, "pushed");
+  assert!(copy.net.sync_with(to.addr(), &home_repo()).await.is_err());
+  let screen = copy.net.open_screen(to.addr()).await;
+  if let Ok(mut s) = screen {
+    // The connection opens; the handler is never reached, and it closes.
+    let _ = s.send_client(&crate::ScreenClientMsg::ListTargets).await;
+    assert!(s.recv_server().await.is_err(), "screen/1 served a copy");
+  }
+  copy.net.shutdown().await.unwrap();
+}
+
+/// Fable's review, item 4 (and test 2, test 6): once a peer is upgraded
+/// (this node holds its v2 admission), `stitch/node/1` and
+/// `stitch/screen/1` refuse its endpoint for good: a copied `EndpointId`
+/// opens no shell, sync or screen on `/1`, nor (without the bundle) on
+/// `/2`; still so after a restart, and after the admission is gone from
+/// the node's set. A frozen peer not upgraded syncs on `/1` until a v1
+/// `revoke` removes it, which holds across a restart too; `pair/1` is
+/// refused by a pinned node.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cutoff_is_one_way_and_survives_a_restart() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let f = Fleet::new();
+  let (a, b, c) = (Who::new("a"), Who::new("b"), Who::new("c"));
+  let adm_a = f.admit(&a, 1, f.pin.genesis);
+  let adm_b = f.admit(&b, 1, f.pin.genesis);
+  let tb = spawn(
+    d,
+    &b,
+    Opts {
+      fleet: Some(&f),
+      statements: vec![&adm_a, &adm_b],
+      peers: vec![&a, &c],
+      ..Opts::default()
+    },
+  )
+  .await;
+  let reached = counting_handlers(&tb);
+  let tc = spawn(
+    d,
+    &c,
+    Opts {
+      peers: vec![&b],
+      v1_only: true,
+      ..Opts::default()
+    },
+  )
+  .await;
+  let _ = trust_of(&tb).await;
+  let legacy = tb.state().legacy().unwrap();
+  assert_eq!(legacy.allows_v1(&a.key.public().to_string()), None);
+  assert_eq!(legacy.allows_v1(&c.key.public().to_string()), Some("c"));
+
+  // a's copied key, on `/1`: nothing. On `/2`, claiming a's node with
+  // another bundle: nothing.
+  v1_refused_everything(d, &a, &tb, "copy1").await;
+  let imp = spawn(
+    d,
+    &Who {
+      name: "imp",
+      ..a.impostor()
+    },
+    Opts {
+      fleet: Some(&f),
+      statements: vec![&adm_a, &adm_b],
+      ..Opts::default()
+    },
+  )
+  .await;
+  for alpn in [NODE_ALPN_2, SCREEN_ALPN_2] {
+    let err = auth_to(&imp, &tb, b.node, alpn).await.unwrap_err();
+    assert!(err.to_string().contains("not admitted"), "{err}");
+  }
+  imp.net.shutdown().await.unwrap();
+  // c, on the frozen list and not upgraded, syncs on `/1`.
+  note(&tc, "legacy");
+  assert_eq!(
+    tc.net
+      .sync_with(tb.addr(), &home_repo())
+      .await
+      .unwrap()
+      .sent,
+    1
+  );
+  // `pair/1` is refused.
+  let ticket = crate::Ticket {
+    id: *b.key.public().as_bytes(),
+    secret: [0; 16],
+    addrs: tb.addr().ip_addrs().copied().collect(),
+  };
+  let err = tc.net.join(&ticket).await.unwrap_err();
+  assert!(err.to_string().contains("pair/1 refused"), "{err}");
+
+  // Restart b without a's admission (its verified set gone): a stays
+  // upgraded, by `legacy.toml`.
+  tb.net.shutdown().await.unwrap();
+  let _ = std::fs::remove_dir_all(d.join("b/identity/verified"));
+  std::fs::remove_dir_all(d.join("b/identity/statements")).unwrap();
+  let tb = spawn(
+    d,
+    &b,
+    Opts {
+      fleet: Some(&f),
+      statements: vec![&adm_b],
+      peers: vec![&a, &c],
+      ..Opts::default()
+    },
+  )
+  .await;
+  let reached2 = counting_handlers(&tb);
   assert!(
-    matches!(t.roster, Err(Overflow::Statements(40))),
-    "{:?}",
-    t.roster
+    !trust_of(&tb)
+      .await
+      .roster
+      .clone()
+      .unwrap()
+      .access
+      .contains_key(&a.node),
+    "a's admission is gone"
+  );
+  v1_refused_everything(d, &a, &tb, "copy2").await;
+  use std::sync::atomic::Ordering;
+  assert_eq!(
+    reached.load(Ordering::SeqCst),
+    0,
+    "no shell or screen reached"
+  );
+  assert_eq!(reached2.load(Ordering::SeqCst), 0, "nor after the restart");
+  note(&tc, "legacy again");
+  assert_eq!(
+    tc.net
+      .sync_with(tb.addr(), &home_repo())
+      .await
+      .unwrap()
+      .sent,
+    1
+  );
+
+  // A v1 `revoke` (here: c gone from the v1 peers) removes c for good.
+  tb.state()
+    .peers
+    .lock()
+    .unwrap()
+    .peers
+    .retain(|p| p.name != "c");
+  tb.state().forget_trusted();
+  let _ = trust_of(&tb).await;
+  tb.net.shutdown().await.unwrap();
+  let tb = spawn(
+    d,
+    &b,
+    Opts {
+      fleet: Some(&f),
+      statements: vec![&adm_b],
+      peers: vec![&a, &c],
+      ..Opts::default()
+    },
+  )
+  .await;
+  assert_eq!(
+    tb.state()
+      .legacy()
+      .unwrap()
+      .allows_v1(&c.key.public().to_string()),
+    None
+  );
+  // No legacy peer left: `/1` is not even served any more.
+  note(&tc, "removed");
+  assert!(
+    tc.net
+      .sync_within(tb.addr(), &home_repo(), Duration::from_secs(3))
+      .await
+      .is_err()
+  );
+}
+
+// --- Slice 2: stitch/pair/2, genesis, migration ------------------------
+
+fn id_dir(d: &Path, who: &Who) -> std::path::PathBuf {
+  d.join(who.name).join("identity")
+}
+
+fn local_addrs(t: &T) -> Vec<std::net::SocketAddr> {
+  t.addr().ip_addrs().copied().collect()
+}
+
+/// `stitch fleet genesis` on a running unpinned node `t`; the node then
+/// restarts pinned (as the CLI does).
+async fn genesis_on(d: &Path, t: T, who: &Who, peers: Vec<&Who>) -> T {
+  let st = t.state().clone();
+  let (dir, ep) = (id_dir(d, who), t.key.public());
+  tokio::task::spawn_blocking(move || crate::fleet::genesis(&st, &dir, ep, false))
+    .await
+    .unwrap()
+    .unwrap();
+  t.net.shutdown().await.unwrap();
+  spawn(
+    d,
+    who,
+    Opts {
+      peers,
+      ..Opts::default()
+    },
+  )
+  .await
+}
+
+/// Enrolls `who` (running unpinned as `t`) through a ticket of
+/// `inviter`; restarts it pinned.
+async fn enroll(d: &Path, inviter: &T, t: T, who: &Who, existing: bool, peers: Vec<&Who>) -> T {
+  let ticket = inviter
+    .net
+    .invite2(
+      Duration::from_secs(60),
+      existing.then(|| who.name.to_owned()),
+      Some(local_addrs(inviter)),
+    )
+    .unwrap();
+  let text = ticket.to_string();
+  assert!(text.starts_with("STITCH2"));
+  let ticket: crate::Ticket2 = text.parse().unwrap();
+  let e = t
+    .net
+    .enroll(&ticket, &id_dir(d, who), who.name)
+    .await
+    .unwrap();
+  assert_eq!(e.pin, inviter.state().identity().unwrap().pin);
+  t.net.shutdown().await.unwrap();
+  spawn(
+    d,
+    who,
+    Opts {
+      peers,
+      ..Opts::default()
+    },
+  )
+  .await
+}
+
+fn node_of(d: &Path, who: &Who) -> NodeId {
+  std::fs::read_to_string(id_dir(d, who).join("node-id"))
+    .unwrap()
+    .trim()
+    .parse()
+    .unwrap()
+}
+
+/// Acceptance test 1: a node enrolled through `stitch/pair/2` reaches
+/// node B with the inviter offline, B not having synced its `peer` record;
+/// then B reaches it too. Pairing never makes an admin; only an admin
+/// invites; a node with no pin serves no `pair/2`.
+#[tokio::test(flavor = "multi_thread")]
+async fn pair2_enrolls_and_the_new_node_reaches_b_with_the_inviter_offline() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (a, b, c) = (Who::new("a"), Who::new("b"), Who::new("c"));
+  let ta = spawn(d, &a, Opts::default()).await;
+  let ta = genesis_on(d, ta, &a, vec![]).await;
+  let tb = spawn(d, &b, Opts::default()).await;
+  // An unpinned node serves no `pair/2` invitation.
+  assert!(tb.net.invite2(Duration::from_secs(5), None, None).is_err());
+  let tb = enroll(d, &ta, tb, &b, false, vec![]).await;
+  let tc = spawn(d, &c, Opts::default()).await;
+  let tc = enroll(d, &ta, tc, &c, false, vec![]).await;
+  // Pairing never makes an admin, and only an admin invites.
+  let st = trust_of(&tc).await;
+  let r = st.roster.as_ref().unwrap();
+  assert_eq!(r.admins.len(), 1);
+  assert!(tb.net.invite2(Duration::from_secs(5), None, None).is_err());
+
+  // The inviter goes offline. c reaches b, which never synced c's record.
+  ta.net.shutdown().await.unwrap();
+  let (bn, cn) = (node_of(d, &b), node_of(d, &c));
+  assert!(
+    !trust_of(&tb)
+      .await
+      .roster
+      .clone()
+      .unwrap()
+      .access
+      .contains_key(&cn)
+  );
+  note(&tc, "from c");
+  let rep = tc.net.sync_with(tb.addr(), &home_repo()).await.unwrap();
+  assert_eq!(rep.version, 3);
+  assert!(tc.pooled(&PeerKey::Node(bn)));
+  // The sync brought c's records (its admission, its route): b knows c,
+  // and dials it on `/2`.
+  tb.state().forget_trusted();
+  assert!(
+    trust_of(&tb)
+      .await
+      .roster
+      .clone()
+      .unwrap()
+      .access
+      .contains_key(&cn)
+  );
+  let authed = auth_to(&tb, &tc, cn, NODE_ALPN_2).await.unwrap();
+  assert_eq!(authed.name, "c");
+}
+
+/// Acceptance test 5: a man in the middle holding the inviter's iroh key
+/// (its `node.key`, copied) relays a joiner's `stitch/pair/2` to the real
+/// inviter. The joiner stops at `InviterProof` (the tag is bound to the
+/// session it does not share), the inviter never sees a `JoinRequest`,
+/// nothing relayed holds the secret, and the ticket still works for the
+/// genuine joiner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mitm_with_the_inviters_key_cannot_use_a_pair2_ticket() {
+  use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (a, j) = (Who::new("a"), Who::new("j"));
+  let ta = spawn(d, &a, Opts::default()).await;
+  let ta = genesis_on(d, ta, &a, vec![]).await;
+  let ticket = ta
+    .net
+    .invite2(Duration::from_secs(60), None, Some(local_addrs(&ta)))
+    .unwrap();
+
+  #[derive(Clone, Debug)]
+  struct Relay {
+    to: EndpointAddr,
+    seen: Arc<std::sync::Mutex<Vec<u8>>>,
+  }
+  impl ProtocolHandler for Relay {
+    async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+      let ep = bind_with(
+        SecretKey::generate(),
+        Discovery::Local,
+        None,
+        crate::pq::shared_crypto_provider(),
+      )
+      .await
+      .unwrap();
+      let up = ep
+        .connect(self.to.clone(), crate::PAIR_ALPN_2)
+        .await
+        .unwrap();
+      let Ok((mut js, mut jr)) = conn.accept_bi().await else {
+        return Ok(());
+      };
+      let (mut us, mut ur) = up.open_bi().await.unwrap();
+      let seen = self.seen.clone();
+      let down = async move {
+        let mut buf = vec![0u8; 1 << 16];
+        while let Ok(Some(n)) = ur.read(&mut buf).await {
+          seen.lock().unwrap().extend_from_slice(&buf[..n]);
+          if js.write_all(&buf[..n]).await.is_err() {
+            break;
+          }
+        }
+      };
+      let seen = self.seen.clone();
+      let upward = async move {
+        let mut buf = vec![0u8; 1 << 16];
+        while let Ok(Some(n)) = jr.read(&mut buf).await {
+          seen.lock().unwrap().extend_from_slice(&buf[..n]);
+          if us.write_all(&buf[..n]).await.is_err() {
+            break;
+          }
+        }
+      };
+      tokio::join!(down, upward);
+      Ok(())
+    }
+  }
+  // The relay answers as a: the same iroh key, its own address.
+  let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let mitm_ep = bind_with(
+    a.key.clone(),
+    Discovery::Local,
+    None,
+    crate::pq::shared_crypto_provider(),
+  )
+  .await
+  .unwrap();
+  let port = mitm_ep
+    .bound_sockets()
+    .into_iter()
+    .find(|s| s.is_ipv4())
+    .unwrap()
+    .port();
+  let router = Router::builder(mitm_ep)
+    .accept(
+      crate::PAIR_ALPN_2,
+      Relay {
+        to: ta.addr(),
+        seen: seen.clone(),
+      },
+    )
+    .spawn();
+  let mut forged = ticket.clone();
+  forged.addrs = vec![([127, 0, 0, 1], port).into()];
+  let tj = spawn(d, &j, Opts::default()).await;
+  let err = tj
+    .net
+    .enroll(&forged, &id_dir(d, &j), "j")
+    .await
+    .unwrap_err();
+  assert!(err.to_string().contains("secret"), "{err}");
+  assert!(!id_dir(d, &j).join("fleet.toml").exists(), "nothing pinned");
+  let relayed = seen.lock().unwrap().clone();
+  assert!(!relayed.is_empty());
+  assert!(
+    !relayed.windows(32).any(|w| w == ticket.secret),
+    "the secret never crossed the wire"
+  );
+  router.shutdown().await.unwrap();
+  // The inviter saw no request: the same ticket enrolls the real joiner.
+  let e = tj.net.enroll(&ticket, &id_dir(d, &j), "j").await.unwrap();
+  assert_eq!(e.pin, ta.state().identity().unwrap().pin);
+  // And only once.
+  let k = Who::new("k");
+  let tk = spawn(d, &k, Opts::default()).await;
+  assert!(tk.net.enroll(&ticket, &id_dir(d, &k), "k").await.is_err());
+}
+
+/// The rehearsal (acceptance tests 6 and 16, the migration of §7), on a
+/// scratch copy of a v1 roster: a seed `s`, two devices that upgrade
+/// (`d1`, `d2`) and one offline through it all (`l`).
+/// 1. v1 as it was, and no v2 file anywhere before the genesis.
+/// 2. `genesis` on the seed (legacy list frozen: d1, d2, l).
+/// 3. `pair/2 --existing` enrolls d1 and d2 out of band, l offline.
+/// 4. The cutoff persists across a restart of the seed: d1's copied
+///    endpoint gets no shell, sync or screen on `/1`.
+/// 5. d2 reaches d1 directly on `/2` with the seed offline.
+/// 6. l, back, still syncs on `/1` while it is on the legacy list; then
+///    enrolls (`--existing`) and cuts over: `/2` from then on, its `/1`
+///    refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn rehearsal_of_a_v1_fleet_migrating() {
+  use std::sync::atomic::Ordering;
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (s, d1, d2, l) = (Who::new("s"), Who::new("d1"), Who::new("d2"), Who::new("l"));
+  let v1 = |me: &Who| -> Vec<&Who> {
+    [&s, &d1, &d2, &l]
+      .into_iter()
+      .filter(|w| w.name != me.name)
+      .collect()
+  };
+  let ts = spawn(
+    d,
+    &s,
+    Opts {
+      peers: v1(&s),
+      ..Opts::default()
+    },
+  )
+  .await;
+  let t1 = spawn(
+    d,
+    &d1,
+    Opts {
+      peers: v1(&d1),
+      ..Opts::default()
+    },
+  )
+  .await;
+  let t2 = spawn(
+    d,
+    &d2,
+    Opts {
+      peers: v1(&d2),
+      ..Opts::default()
+    },
+  )
+  .await;
+  let tl = spawn(
+    d,
+    &l,
+    Opts {
+      peers: v1(&l),
+      ..Opts::default()
+    },
+  )
+  .await;
+  // 1. v1 as before; nothing of v2 on disk.
+  for t in [&t1, &t2, &tl] {
+    note(t, "v1");
+    assert_eq!(
+      t.net
+        .sync_with(ts.addr(), &home_repo())
+        .await
+        .unwrap()
+        .version,
+      3
+    );
+  }
+  for w in [&s, &d1, &d2, &l] {
+    assert!(
+      !id_dir(d, w).exists(),
+      "{}: no v2 file before the genesis",
+      w.name
+    );
+  }
+  // l goes offline.
+  tl.net.shutdown().await.unwrap();
+
+  // 2. The genesis on the seed.
+  let ts = genesis_on(d, ts, &s, v1(&s)).await;
+  let frozen = ts.state().legacy().unwrap();
+  assert_eq!(frozen.active().count(), 3);
+  // d1, still v1, keeps syncing with the pinned seed meanwhile.
+  note(&t1, "before enrolling");
+  assert!(t1.net.sync_with(ts.addr(), &home_repo()).await.is_ok());
+
+  // 3. Each device once, `--existing`.
+  let t1 = enroll(d, &ts, t1, &d1, true, v1(&d1)).await;
+  let t2 = enroll(d, &ts, t2, &d2, true, v1(&d2)).await;
+  let (n1, n2) = (node_of(d, &d1), node_of(d, &d2));
+  let st = trust_of(&ts).await;
+  let r = st.roster.as_ref().unwrap();
+  assert_eq!(
+    r.access[&n1].legacy_endpoint,
+    Some(*d1.key.public().as_bytes())
+  );
+  // A wrong `--existing`: the name must come from its own v1 endpoint.
+  let x = Who::new("x");
+  let tx = spawn(d, &x, Opts::default()).await;
+  let t = ts
+    .net
+    .invite2(
+      Duration::from_secs(60),
+      Some("l".into()),
+      Some(local_addrs(&ts)),
+    )
+    .unwrap();
+  let err = tx.net.enroll(&t, &id_dir(d, &x), "l").await.unwrap_err();
+  assert!(err.to_string().contains("own v1 endpoint"), "{err}");
+  tx.net.shutdown().await.unwrap();
+
+  // 4. The seed restarts: the cutoff holds.
+  ts.net.shutdown().await.unwrap();
+  let ts = spawn(
+    d,
+    &s,
+    Opts {
+      peers: v1(&s),
+      ..Opts::default()
+    },
+  )
+  .await;
+  let reached = counting_handlers(&ts);
+  let legacy = ts.state().legacy().unwrap();
+  assert_eq!(legacy.allows_v1(&d1.key.public().to_string()), None);
+  assert_eq!(legacy.allows_v1(&l.key.public().to_string()), Some("l"));
+  v1_refused_everything(d, &d1, &ts, "copyd1").await;
+  assert_eq!(reached.load(Ordering::SeqCst), 0);
+  // d1 itself syncs with the seed on `/2`.
+  note(&t1, "on /2");
+  let rep = t1.net.sync_with(ts.addr(), &home_repo()).await.unwrap();
+  assert_eq!(rep.version, 3);
+  assert!(t1.pooled(&PeerKey::Node(node_of(d, &s))));
+
+  // 5. The seed offline: d2 reaches d1 directly, on `/2`.
+  ts.net.shutdown().await.unwrap();
+  note(&t2, "d2 to d1");
+  let rep = t2.net.sync_with(t1.addr(), &home_repo()).await.unwrap();
+  assert!(rep.sent > 0);
+  assert!(t2.pooled(&PeerKey::Node(n1)));
+  assert!(!t2.pooled(&PeerKey::Endpoint(d1.key.public())));
+
+  // 6. l comes back, still v1: it syncs with the seed and with d1 on
+  // `/1`, being on their frozen lists.
+  let ts = spawn(
+    d,
+    &s,
+    Opts {
+      peers: v1(&s),
+      ..Opts::default()
+    },
+  )
+  .await;
+  let tl = spawn(
+    d,
+    &l,
+    Opts {
+      peers: v1(&l),
+      ..Opts::default()
+    },
+  )
+  .await;
+  note(&tl, "legacy l");
+  assert!(tl.net.sync_with(ts.addr(), &home_repo()).await.is_ok());
+  assert!(tl.net.sync_with(t1.addr(), &home_repo()).await.is_ok());
+  // Then it enrolls and cuts over.
+  let tl = enroll(d, &ts, tl, &l, true, v1(&l)).await;
+  let nl = node_of(d, &l);
+  note(&tl, "l on /2");
+  let rep = tl.net.sync_with(ts.addr(), &home_repo()).await.unwrap();
+  assert_eq!(rep.version, 3);
+  assert!(tl.pooled(&PeerKey::Node(node_of(d, &s))));
+  assert_eq!(
+    ts.state()
+      .legacy()
+      .unwrap()
+      .allows_v1(&l.key.public().to_string()),
+    None
+  );
+  v1_refused_everything(d, &l, &ts, "copyl").await;
+  // d1 learns of l's admission by sync and cuts it over too.
+  note(&tl, "to d1");
+  let rep = tl.net.sync_with(t1.addr(), &home_repo()).await.unwrap();
+  assert_eq!(rep.version, 3);
+  assert!(tl.pooled(&PeerKey::Node(n1)));
+  t1.state().forget_trusted();
+  let _ = trust_of(&t1).await;
+  assert_eq!(
+    t1.state()
+      .legacy()
+      .unwrap()
+      .allows_v1(&l.key.public().to_string()),
+    None
+  );
+  let _ = (n2, nl);
+}
+
+/// The fleet's changes (§6), end to end on scratch nodes: an admin added,
+/// `legacy disable` guarded below two admins, a device admitted by the
+/// fingerprint read off it (request and welcome as text, the genesis
+/// pinned by its fingerprint), the seed rotating its own bundle
+/// (`--compromised`: the old bundle dead) with every node re-issued, an
+/// admin removed with the re-issue, and a node revoked (its kept
+/// connection closed, refused after).
+#[tokio::test(flavor = "multi_thread")]
+async fn fleet_admin_rotation_and_revocation_flows() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (s, p, n, q) = (Who::new("s"), Who::new("p"), Who::new("n"), Who::new("q"));
+  let ts = spawn(d, &s, Opts::default()).await;
+  let ts = genesis_on(d, ts, &s, vec![]).await;
+  let tp = spawn(d, &p, Opts::default()).await;
+  let tp = enroll(d, &ts, tp, &p, false, vec![]).await;
+  let tn = spawn(d, &n, Opts::default()).await;
+  let tn = enroll(d, &ts, tn, &n, false, vec![]).await;
+  let st = |t: &T| t.state().fleet_status().unwrap();
+
+  // `legacy disable` below two admins: refused unless forced.
+  assert!(ts.state().fleet_legacy_disable(false).is_err());
+  ts.state().fleet_admin_add("p").unwrap();
+  ts.state().forget_trusted();
+  let status = st(&ts);
+  assert_eq!(status.admins.len(), 2);
+  assert!(status.members.iter().any(|m| m.0 == "p" && m.4));
+  assert!(ts.state().fleet_legacy_disable(false).is_ok());
+  assert!(ts.state().legacy().unwrap().disabled);
+  // Pairing made no admin of n, and n cannot change the fleet.
+  assert!(tn.state().fleet_admin_add("n").is_err());
+
+  // q by fingerprint: a request shown on q, admitted on the seed, the
+  // welcome pinned on q under the genesis fingerprint read off the seed.
+  let local_q = crate::fleet::Local::load_or_create(&id_dir(d, &q)).unwrap();
+  let req = crate::fleet::Request::new("q", &local_q, Some(q.key.public()));
+  let text = req.to_string();
+  let req: crate::fleet::Request = text.parse().unwrap();
+  assert!(
+    ts.state()
+      .fleet_admit_request(&req, "AAAAA-BBBBB-CCCCC-DDDDD-EEEEEE", Reason::Lost)
+      .is_err(),
+    "a wrong fingerprint is refused"
+  );
+  let welcome = ts
+    .state()
+    .fleet_admit_request(&req, &local_q.fingerprint(), Reason::Lost)
+    .unwrap();
+  let welcome: crate::fleet::Welcome = welcome.to_string().parse().unwrap();
+  let genesis = ts.state().identity().unwrap().pin.genesis;
+  let (pin, qn) =
+    crate::fleet::pin_welcome(&id_dir(d, &q), &local_q, &welcome, genesis, &[]).unwrap();
+  assert_eq!(pin.genesis, genesis);
+  assert_eq!(qn, local_q.node);
+  let tq = spawn(d, &q, Opts::default()).await;
+  let authed = auth_to(&tq, &ts, node_of(d, &s), NODE_ALPN_2)
+    .await
+    .unwrap();
+  assert_eq!(authed.name, "s");
+
+  // The seed rotates itself, compromised: the old bundle is dead, every
+  // node keeps access (re-issued), the seed runs on with the new one.
+  let old = SecretBundle::from_seeds(&ts.state().identity().unwrap().secret.to_seeds());
+  // A thief's copy of the seed's identity directory, taken before.
+  let thief = d.join("stolen/identity");
+  std::fs::create_dir_all(thief.join("verified")).unwrap();
+  for f in ["fleet.toml", "node-id", "bundle.key", "legacy.toml"] {
+    std::fs::copy(id_dir(d, &s).join(f), thief.join(f)).unwrap();
+  }
+  for e in std::fs::read_dir(id_dir(d, &s).join("verified")).unwrap() {
+    let e = e.unwrap();
+    std::fs::copy(e.path(), thief.join("verified").join(e.file_name())).unwrap();
+  }
+  ts.state().fleet_rotate_admin(true).unwrap();
+  ts.net.shutdown().await.unwrap();
+  let ts = spawn(d, &s, Opts::default()).await;
+  let status = st(&ts);
+  assert!(status.admin);
+  assert_eq!(status.members.len(), 4, "{:?}", status.members);
+  assert!(
+    status
+      .admins
+      .iter()
+      .all(|(_, fp)| *fp != old.key_id().fingerprint())
+  );
+  let sn = node_of(d, &s);
+  for t in [&tp, &tn, &tq] {
+    // They learn the rotation as the seed carries it.
+    let authed = auth_to(t, &ts, sn, NODE_ALPN_2).await.unwrap();
+    assert_eq!(authed.key, ts.state().identity().unwrap().secret.key_id());
+  }
+  // The old bundle, from anywhere, opens nothing on a node that synced
+  // the rotation.
+  note(&ts, "rotated");
+  tp.net.sync_with(ts.addr(), &home_repo()).await.unwrap();
+  tp.state().forget_trusted();
+  let stolen = spawn(
+    d,
+    &Who {
+      name: "stolen",
+      key: SecretKey::generate(),
+      node: sn,
+      secret: old,
+    },
+    Opts::default(),
+  )
+  .await;
+  let pn = node_of(d, &p);
+  let err = auth_to(&stolen, &tp, pn, NODE_ALPN_2).await.unwrap_err();
+  assert!(err.to_string().contains("not admitted"), "{err}");
+
+  // p is removed as an admin (the re-issue keeps it, and everyone, in).
+  ts.state().fleet_admin_remove("p").unwrap();
+  ts.state().forget_trusted();
+  let status = st(&ts);
+  assert_eq!(status.admins.len(), 1);
+  assert_eq!(status.members.len(), 4);
+
+  // n is revoked: its kept connection closes, and it is refused after.
+  note(&tn, "before");
+  tn.net.sync_with(ts.addr(), &home_repo()).await.unwrap();
+  let nn = node_of(d, &n);
+  ts.state().fleet_revoke("n", Reason::Lost).unwrap();
+  ts.state().recheck_trust();
+  assert!(!ts.pooled(&PeerKey::Node(nn)));
+  let err = auth_to(&tn, &ts, sn, NODE_ALPN_2).await.unwrap_err();
+  assert!(err.to_string().contains("not admitted"), "{err}");
+}
+
+/// Acceptance test 17: on a pinned node, a `device` or `seal-key` record's
+/// X25519 key counts only when signed by its node's current bundle; a
+/// legacy peer not upgraded keeps its unsigned format; an unpinned node is
+/// as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn device_keys_count_only_signed_by_the_current_bundle() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let f = Fleet::new();
+  let (a, b, l) = (Who::new("a"), Who::new("b"), Who::new("l"));
+  let all = [f.admit(&a, 1, f.pin.genesis), f.admit(&b, 1, f.pin.genesis)];
+  let ta = spawn(
+    d,
+    &a,
+    Opts {
+      fleet: Some(&f),
+      statements: all.iter().collect(),
+      peers: vec![&l],
+      ..Opts::default()
+    },
+  )
+  .await;
+  let tb = spawn(
+    d,
+    &b,
+    Opts {
+      fleet: Some(&f),
+      statements: all.iter().collect(),
+      ..Opts::default()
+    },
+  )
+  .await;
+  let key = [5u8; 32];
+  let k64 = data_encoding::BASE64.encode(&key);
+  let signed = tb.state().sign_device_key(&key).unwrap();
+  assert!(ta.state().device_key_ok("b", &k64, Some(&signed)));
+  assert!(!ta.state().device_key_ok("b", &k64, None), "unsigned");
+  let other = data_encoding::BASE64.encode(&[6u8; 32]);
+  assert!(
+    !ta.state().device_key_ok("b", &other, Some(&signed)),
+    "another key"
+  );
+  let x = SecretBundle::generate();
+  let forged = crate::fleet::device_key(f.pin.fleet, b.node, &x, key);
+  assert!(
+    !ta.state().device_key_ok("b", &k64, Some(&b64(&forged))),
+    "not b's bundle"
+  );
+  assert!(ta.state().device_key_ok("l", &k64, None), "a legacy peer");
+  assert!(!ta.state().device_key_ok("nobody", &k64, None));
+  let tu = spawn(d, &Who::new("u"), Opts::default()).await;
+  assert!(tu.state().sign_device_key(&key).is_none());
+  assert!(
+    tu.state().device_key_ok("anyone", &k64, None),
+    "unpinned: as before"
   );
 }

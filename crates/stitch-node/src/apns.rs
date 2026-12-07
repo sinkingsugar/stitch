@@ -76,6 +76,10 @@ pub struct Device {
   /// Its PushKit token, for calls (`ring`): a VoIP push rings it with a
   /// real incoming call. `None`: an app from before calls.
   pub voip: Option<String>,
+  /// On a node of a pinned fleet (Peer identity v2): its `key` signed by
+  /// its bundle (`stitch/device/1`, base64). Where a fleet is pinned, a
+  /// key is pushed to only when this verifies (`NodeState::device_key_ok`).
+  pub statement: Option<String>,
 }
 
 /// The phones, as their latest `device` records say: one per node.
@@ -106,6 +110,7 @@ fn latest_records(index: &Index) -> Vec<(Device, jiff::Timestamp)> {
         env: s("env").unwrap_or_else(|| "production".into()),
         key: s("key"),
         voip,
+        statement: s("statement"),
       },
       r.created,
     ));
@@ -133,7 +138,29 @@ pub fn register(
   env: &str,
   key: &str,
 ) -> Result<bool> {
-  write(home, index, node, Token::Push(hex_token(token)?), env, key)
+  register_signed(home, index, node, token, env, key, None)
+}
+
+/// `register`, with the key's signed statement on a pinned node
+/// (`NodeState::sign_device_key`).
+pub fn register_signed(
+  home: &RecordRoot,
+  index: &Mutex<Index>,
+  node: &NodeName,
+  token: &str,
+  env: &str,
+  key: &str,
+  statement: Option<&str>,
+) -> Result<bool> {
+  write(
+    home,
+    index,
+    node,
+    Token::Push(hex_token(token)?),
+    env,
+    key,
+    statement,
+  )
 }
 
 /// Writes this phone's PushKit token (the app's `PKPushRegistry`, for
@@ -148,7 +175,28 @@ pub fn register_voip(
   env: &str,
   key: &str,
 ) -> Result<bool> {
-  write(home, index, node, Token::Voip(hex_token(voip)?), env, key)
+  register_voip_signed(home, index, node, voip, env, key, None)
+}
+
+/// `register_voip`, with the key's signed statement on a pinned node.
+pub fn register_voip_signed(
+  home: &RecordRoot,
+  index: &Mutex<Index>,
+  node: &NodeName,
+  voip: &str,
+  env: &str,
+  key: &str,
+  statement: Option<&str>,
+) -> Result<bool> {
+  write(
+    home,
+    index,
+    node,
+    Token::Voip(hex_token(voip)?),
+    env,
+    key,
+    statement,
+  )
 }
 
 /// The token a registration brings.
@@ -177,6 +225,7 @@ fn write(
   new: Token,
   env: &str,
   key: &str,
+  statement: Option<&str>,
 ) -> Result<bool> {
   if env != "sandbox" && env != "production" {
     return Err(Error::Config(
@@ -206,6 +255,14 @@ fn write(
     env: env.to_owned(),
     key: Some(key.to_owned()),
     voip,
+    // Kept from the latest when it says the same (a signature is made
+    // anew each time: hedged).
+    statement: latest
+      .as_ref()
+      .filter(|(d, _)| d.key.as_deref() == Some(key))
+      .and_then(|(d, _)| d.statement.clone())
+      .filter(|_| statement.is_some())
+      .or_else(|| statement.map(str::to_owned)),
   };
   if latest.as_ref().map(|(d, _)| d) == Some(&device) {
     return Ok(false);
@@ -217,6 +274,9 @@ fn write(
   draft = draft.field("env", env)?.field("key", key)?;
   if let Some(v) = &device.voip {
     draft = draft.field("voip", v.as_str())?;
+  }
+  if let Some(st) = &device.statement {
+    draft = draft.field("statement", st.as_str())?;
   }
   let at = after(latest.map(|(_, then)| then), jiff::Timestamp::now())?;
   home.publish_at(node, draft, at)?;
@@ -820,6 +880,7 @@ mod tests {
       env: "sandbox".into(),
       key: None,
       voip: None,
+      statement: None,
     };
     let mut push = Push {
       title: "Approve on mbp?",
@@ -878,6 +939,7 @@ mod tests {
       env: "sandbox".into(),
       key: None,
       voip: None,
+      statement: None,
     };
     assert!(push.relay_body(&phone, "SEALED").get("collapse").is_none());
   }
@@ -924,6 +986,7 @@ mod tests {
       env: var("STITCH_RING_ENV").unwrap_or_else(|| "sandbox".into()),
       key: Some(key),
       voip: Some(voip),
+      statement: None,
     };
     let node = var("STITCH_RING_NODE").unwrap_or_else(|| "mbp".into());
     let thread = var("STITCH_RING_THREAD");
@@ -987,6 +1050,7 @@ mod tests {
         env: "sandbox".into(),
         key: Some(key.clone()),
         voip: None,
+        statement: None,
       }]
     );
     // Calls: the PushKit token joins the APNs token, and each keeps the

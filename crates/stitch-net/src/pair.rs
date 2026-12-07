@@ -226,6 +226,16 @@ impl std::fmt::Debug for PairHandler {
 
 impl ProtocolHandler for PairHandler {
   async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+    // A node that pinned a fleet enrolls only through `stitch/pair/2`
+    // (Peer identity v2 §5): v1 pairing would hand its secret to whoever
+    // holds this node's TLS key, and admit by an unsigned record.
+    if self.state.v2.is_some() {
+      conn.close(
+        1u32.into(),
+        b"stitch/pair/1 refused: this node pinned a fleet (use a STITCH2 ticket)",
+      );
+      return Ok(());
+    }
     if self
       .state
       .invitation

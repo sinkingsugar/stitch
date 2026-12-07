@@ -189,6 +189,11 @@ pub struct Cache {
   seen: HashMap<[u8; 32], bool>,
   order: VecDeque<[u8; 32]>,
   capacity: usize,
+  /// A scratch cache's base: read through (only what it verified), never
+  /// written; what the scratch verified joins it only through `absorb`
+  /// (design §2.6, §4: an unauthenticated handshake's checks must not
+  /// evict a node's own).
+  base: Option<std::sync::Arc<std::sync::Mutex<Cache>>>,
 }
 
 impl Default for Cache {
@@ -206,7 +211,49 @@ impl Cache {
       seen: HashMap::new(),
       order: VecDeque::new(),
       capacity,
+      base: None,
     }
+  }
+
+  /// A scratch cache over `base`: it reads `base`'s successful checks but
+  /// writes only itself (at most `capacity`), so whatever it is made to
+  /// verify (junk, a stranger's handshake) never evicts `base`'s entries.
+  /// `absorb` hands its successes to `base` once they are known to be
+  /// worth keeping.
+  pub fn scratch(base: std::sync::Arc<std::sync::Mutex<Cache>>, capacity: usize) -> Self {
+    Cache {
+      base: Some(base),
+      ..Cache::with_capacity(capacity)
+    }
+  }
+
+  /// Takes `other`'s successful checks (a scratch cache's, after the
+  /// handshake it served succeeded). Failed checks are never taken.
+  pub fn absorb(&mut self, other: Cache) {
+    for key in other.order {
+      if other.seen.get(&key) == Some(&true) && !self.seen.contains_key(&key) {
+        self.insert(key, true);
+      }
+    }
+  }
+
+  /// The checks remembered, oldest first.
+  pub fn keys(&self) -> impl Iterator<Item = &[u8; 32]> {
+    self.order.iter()
+  }
+
+  fn insert(&mut self, key: [u8; 32], v: bool) {
+    if self.capacity == 0 {
+      return;
+    }
+    while self.seen.len() >= self.capacity {
+      let Some(old) = self.order.pop_front() else {
+        break;
+      };
+      self.seen.remove(&old);
+    }
+    self.seen.insert(key, v);
+    self.order.push_back(key);
   }
 
   /// Checks remembered.
@@ -237,17 +284,13 @@ impl Cache {
     if let Some(v) = self.seen.get(&key) {
       return *v;
     }
-    let v = bundle.verify(domain, body, sig);
-    if self.capacity > 0 {
-      while self.seen.len() >= self.capacity {
-        let Some(old) = self.order.pop_front() else {
-          break;
-        };
-        self.seen.remove(&old);
-      }
-      self.seen.insert(key, v);
-      self.order.push_back(key);
+    if let Some(base) = &self.base
+      && base.lock().expect("cache lock").seen.get(&key) == Some(&true)
+    {
+      return true;
     }
+    let v = bundle.verify(domain, body, sig);
+    self.insert(key, v);
     v
   }
 }

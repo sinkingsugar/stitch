@@ -3080,7 +3080,18 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
   let key = load_or_create_key(&data.join("node.key"))?;
   let endpoint = bind(key, discovery, config.port).await?;
   let endpoint_id = endpoint.id().to_string();
+  let own_endpoint = endpoint.id();
   let net = Net::spawn(endpoint, Arc::new(state));
+  // Peer identity v2: a pinned node says where to dial it (its route,
+  // signed by its bundle), once per new endpoint.
+  {
+    let st = net.state().clone();
+    tokio::task::spawn_blocking(move || {
+      if let Err(e) = st.ensure_route(own_endpoint) {
+        eprintln!("identity: publishing this node's route: {e}");
+      }
+    });
+  }
 
   let listener = match &socket {
     Some(socket) => {
@@ -4095,6 +4106,38 @@ pub(crate) async fn push(s: &Arc<Shared>, push: &crate::apns::Push<'_>) -> Vec<S
   lines
 }
 
+/// This node's signed statement of a push key (base64 X25519), on a
+/// pinned fleet.
+fn device_statement(s: &Shared, key: &str) -> Option<String> {
+  use base64::Engine;
+  let k = base64::engine::general_purpose::STANDARD.decode(key).ok()?;
+  s.state()
+    .sign_device_key(&<[u8; 32]>::try_from(k.as_slice()).ok()?)
+}
+
+/// The phones whose push key may be used (`NodeState::device_key_ok`).
+pub(crate) async fn verified_devices(
+  s: &Shared,
+  devices: Vec<crate::apns::Device>,
+) -> Vec<crate::apns::Device> {
+  if s.state().identity().is_none() {
+    return devices;
+  }
+  let st = s.state().clone();
+  tokio::task::spawn_blocking(move || {
+    devices
+      .into_iter()
+      .filter(|d| {
+        d.key
+          .as_deref()
+          .is_some_and(|k| st.device_key_ok(&d.node, k, d.statement.as_deref()))
+      })
+      .collect()
+  })
+  .await
+  .unwrap_or_default()
+}
+
 async fn push_to_phones(s: &Arc<Shared>, push: &crate::apns::Push<'_>) -> Vec<String> {
   // No `[apns]`: through the app team's relay.
   let settings = Config::load(&s.data)
@@ -4105,6 +4148,9 @@ async fn push_to_phones(s: &Arc<Shared>, push: &crate::apns::Push<'_>) -> Vec<St
     .into_iter()
     .filter(|d| d.node != s.state().node.as_str())
     .collect();
+  // On a pinned fleet, only keys signed by their node's current bundle
+  // (unpinned: every key, as before).
+  let devices = verified_devices(s, devices).await;
   if devices.is_empty() {
     return vec!["no phone has registered for pushes yet".into()];
   }
@@ -7128,8 +7174,16 @@ where
           .state()
           .home()
           .ok_or_else(|| Error::Config("no home workspace here".into()))?;
-        let new =
-          crate::apns::register(&home, &s.state().index, &s.state().node, &token, &env, &key)?;
+        let statement = device_statement(s, &key);
+        let new = crate::apns::register_signed(
+          &home,
+          &s.state().index,
+          &s.state().node,
+          &token,
+          &env,
+          &key,
+          statement.as_deref(),
+        )?;
         if new {
           // The nodes that push learn of it now.
           sync_one(s, home.repo()).await;
@@ -7141,13 +7195,15 @@ where
           .state()
           .home()
           .ok_or_else(|| Error::Config("no home workspace here".into()))?;
-        let new = crate::apns::register_voip(
+        let statement = device_statement(s, &key);
+        let new = crate::apns::register_voip_signed(
           &home,
           &s.state().index,
           &s.state().node,
           &token,
           &env,
           &key,
+          statement.as_deref(),
         )?;
         if new {
           sync_one(s, home.repo()).await;
@@ -7277,6 +7333,22 @@ where
           ))
         } else {
           let ticket = s.net.invite(Duration::from_secs(ttl_secs), None);
+          Ok(Reply::Ticket(ticket.to_string()))
+        }
+      }
+      Request::FleetInvite { ttl_secs, existing } => {
+        // The user's alone (design §2.6, Peer identity v2 §6): never a
+        // thread's own process, whatever it says it is.
+        if !matches!(crate::peer::identify(s, peer).await, crate::peer::Caller::User) {
+          Err(Error::Config(
+            "fleet invitations are the user's alone: refused from a thread's process".into(),
+          ))
+        } else if s.state().home().is_none() {
+          Err(Error::Config("no home workspace here".into()))
+        } else {
+          let ticket = s
+            .net
+            .invite2(Duration::from_secs(ttl_secs), existing, None)?;
           Ok(Reply::Ticket(ticket.to_string()))
         }
       }

@@ -135,3 +135,83 @@ pub async fn join(data: &Path, name: &NodeName, ticket: &Ticket, home: &Path) ->
     home: report,
   })
 }
+
+/// Joins with a ticket as text: `STITCH2…` enrolls through
+/// `stitch/pair/2` (`join2`), `STITCH1…` pairs as before (`join`).
+pub async fn join_text(data: &Path, name: &NodeName, ticket: &str, home: &Path) -> Result<Joined> {
+  let t = ticket.trim();
+  if t.to_ascii_uppercase().starts_with("STITCH2") {
+    let ticket: stitch_net::Ticket2 = t.parse()?;
+    join2(data, name, &ticket, home).await
+  } else {
+    let ticket: Ticket = t.parse()?;
+    join(data, name, &ticket, home).await
+  }
+}
+
+/// Enrolls this node in a pinned fleet through `stitch/pair/2` (Peer
+/// identity v2, design §2.6 §5): its node ID and bundle (made here if
+/// new), the admission signed by the inviter, the fleet pinned under the
+/// ticket's genesis, the legacy list frozen from the v1 peers trusted
+/// before; then the home workspace synced from the inviter on `/2`. The
+/// node of `data` must not run meanwhile.
+pub async fn join2(
+  data: &Path,
+  name: &NodeName,
+  ticket: &stitch_net::Ticket2,
+  home: &Path,
+) -> Result<Joined> {
+  let discovery = match Config::load(data)?.discovery.as_deref() {
+    Some("local") => Discovery::Local,
+    _ => Discovery::N0,
+  };
+  let lazy = Policy {
+    blobs: BlobPolicy::Lazy,
+  };
+  let key = load_or_create_key(&data.join("node.key"))?;
+  let peers_path = data.join("peers.toml");
+  let root = match RecordRoot::open(home) {
+    Ok(r) => r,
+    Err(_) => RecordRoot::init(home, "home".parse()?, Role::Home)?,
+  };
+  open_index(data)?.refresh(&root)?;
+  let state = || -> Result<NodeState> {
+    Ok(NodeState::new(
+      name.clone(),
+      [(root.repo().clone(), root.clone())].into_iter().collect(),
+      open_index(data)?,
+      BlobStore::open(&data.join("blobs"))?,
+      Peers::load(&peers_path)?,
+      Some(peers_path.clone()),
+      lazy,
+    ))
+  };
+  let identity = data.join("identity");
+  let endpoint = bind(key.clone(), discovery, None).await?;
+  let net = Net::spawn(endpoint, Arc::new(state()?));
+  let enrolled = net.enroll(ticket, &identity, name.as_str()).await;
+  net.shutdown().await?;
+  let enrolled = enrolled?;
+  let report = match &enrolled.home {
+    Some(repo) if repo == root.repo().as_str() => {
+      let endpoint = bind(key, discovery, None).await?;
+      let net = Net::spawn(endpoint, Arc::new(state()?.with_identity(&identity)?));
+      let report = net.sync_with(enrolled.inviter.addr()?, root.repo()).await;
+      net.shutdown().await?;
+      Some(report?)
+    }
+    Some(repo) => {
+      return Err(Error::Config(format!(
+        "{} holds repository {}, not {repo}",
+        home.display(),
+        root.repo()
+      )));
+    }
+    None => None,
+  };
+  Ok(Joined {
+    inviter: enrolled.inviter,
+    fleet: enrolled.peers,
+    home: report,
+  })
+}

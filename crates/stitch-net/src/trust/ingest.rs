@@ -168,6 +168,68 @@ fn decode(pin: &FleetPin, s: &Signed) -> Result<Decoded, &'static str> {
   })
 }
 
+/// What a statement says of who signed it, without verifying anything
+/// (the store's incremental reader: `verified`).
+#[derive(Clone, Debug)]
+pub struct Peek {
+  /// `None`: a batch (unsigned).
+  pub signer: Option<KeyId>,
+  pub endorser: Option<KeyId>,
+  /// Bundles it names (an entry's admins, an admission's, a batch's).
+  pub bundles: Vec<KeyBundle>,
+  /// An authority entry: the batch it names, and whether it has parents.
+  pub names_batch: Option<Hash>,
+  pub root: bool,
+}
+
+/// Decodes `s` far enough to say who must have signed it; `None` when it
+/// is malformed, of another fleet, or too large (junk for good).
+pub fn peek(pin: &FleetPin, s: &Signed) -> Option<Peek> {
+  let (names_batch, root) = if s.kind == Kind::Authority {
+    let mut sink = BTreeMap::new();
+    let a: Authority = decode_body(pin, s.hash(), &s.body, &mut sink)?;
+    (a.reissued, a.parents.is_empty())
+  } else {
+    (None, false)
+  };
+  Some(match decode(pin, s).ok()? {
+    Decoded::Batch { bundles } => Peek {
+      signer: None,
+      endorser: None,
+      bundles,
+      names_batch,
+      root,
+    },
+    Decoded::Signed {
+      signer,
+      endorser,
+      bundles,
+    } => Peek {
+      signer: Some(signer),
+      endorser,
+      bundles,
+      names_batch,
+      root,
+    },
+  })
+}
+
+/// Checks `s`'s signature (and endorsement) against `signer` (and
+/// `endorser`), through `cache`.
+pub fn check(
+  s: &Signed,
+  signer: &KeyBundle,
+  endorser: Option<&KeyBundle>,
+  cache: &mut Cache,
+) -> bool {
+  cache.verify(signer, s.kind.domain(), &s.body, &s.sig)
+    && match (endorser, &s.endorsement) {
+      (None, None) => true,
+      (Some(e), Some(end)) => cache.verify(e, ENDORSEMENT, &s.body, end),
+      _ => false,
+    }
+}
+
 /// One body as the second pass holds it.
 enum Slot {
   /// A batch: unsigned, kept once.

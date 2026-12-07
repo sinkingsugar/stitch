@@ -1065,6 +1065,29 @@ impl Index {
     Ok(out)
   }
 
+  /// The v1 `peer` records not revoked, as (name, endpoint): only those
+  /// with both as text, in one query (a home workspace flooded with
+  /// `peer` records of other shapes costs a scan, not a query each).
+  pub fn v1_peer_endpoints(&self) -> Result<Vec<(String, String)>> {
+    let mut st = self.conn.prepare_cached(
+      "SELECT json_extract(r.fields, '$.name'), json_extract(r.fields, '$.endpoint')
+       FROM records r
+       WHERE r.kind = ?1
+         AND json_type(r.fields, '$.name') = 'text'
+         AND json_type(r.fields, '$.endpoint') = 'text'
+         AND NOT EXISTS (
+           SELECT 1 FROM edges e CROSS JOIN records s ON s.id = e.src
+           WHERE e.dst = r.id AND e.rel = 'revokes' AND s.kind = ?2)
+       ORDER BY r.created, r.id",
+    )?;
+    let out = st
+      .query_map(params![kinds::PEER, kinds::REVOKE], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+      })?
+      .collect::<rusqlite::Result<_>>()?;
+    Ok(out)
+  }
+
   /// Each text value of `field` in the records of `kind` held in `repo`,
   /// one row at a time (trust records: design §2.6, Peer identity v2): `f`
   /// gets the value's length in bytes and the value itself only when it is
@@ -1079,22 +1102,63 @@ impl Index {
     max: usize,
     mut f: impl FnMut(usize, Option<&str>) -> bool,
   ) -> Result<()> {
+    self
+      .each_text_field_after(repo, kind, field, max, 0, |_, len, v| f(len, v))
+      .map(|_| ())
+  }
+
+  /// `each_text_field`, only of the rows indexed after row `after` (the
+  /// highest row a previous call returned: a reader of trust records goes
+  /// on from where it stopped instead of reading them all again), in row
+  /// order; `f` also gets each row's number. Returns the highest row read.
+  /// Row numbers are the index's own: a rebuilt index numbers anew, so a
+  /// reader also reads everything again from time to time.
+  pub fn each_text_field_after(
+    &self,
+    repo: &RepoId,
+    kind: &str,
+    field: &str,
+    max: usize,
+    after: i64,
+    mut f: impl FnMut(i64, usize, Option<&str>) -> bool,
+  ) -> Result<i64> {
     let path = format!("$.\"{}\"", field.replace('"', ""));
     let mut stmt = self.conn.prepare_cached(
-      "SELECT length(CAST(v AS BLOB)),
+      "SELECT r, length(CAST(v AS BLOB)),
               CASE WHEN length(CAST(v AS BLOB)) <= ?4 THEN v END
-       FROM (SELECT json_extract(fields, ?3) AS v FROM records
-             WHERE kind = ?1 AND repo = ?2 AND json_type(fields, ?3) = 'text')",
+       FROM (SELECT rowid AS r, json_extract(fields, ?3) AS v FROM records
+             WHERE kind = ?1 AND repo = ?2 AND rowid > ?5 AND json_type(fields, ?3) = 'text')
+       ORDER BY r",
     )?;
-    let mut rows = stmt.query(rusqlite::params![kind, repo.as_str(), path, max as i64])?;
+    let mut rows = stmt.query(rusqlite::params![
+      kind,
+      repo.as_str(),
+      path,
+      max as i64,
+      after
+    ])?;
+    let mut last = after;
     while let Some(row) = rows.next()? {
-      let len: i64 = row.get(0)?;
-      let value: Option<String> = row.get(1)?;
-      if !f(len.max(0) as usize, value.as_deref()) {
+      let at: i64 = row.get(0)?;
+      let len: i64 = row.get(1)?;
+      let value: Option<String> = row.get(2)?;
+      last = last.max(at);
+      if !f(at, len.max(0) as usize, value.as_deref()) {
         break;
       }
     }
-    Ok(())
+    Ok(last)
+  }
+
+  /// The highest row number of the records table (0 when empty).
+  pub fn last_record_row(&self) -> Result<i64> {
+    Ok(
+      self
+        .conn
+        .query_row("SELECT COALESCE(MAX(rowid), 0) FROM records", [], |r| {
+          r.get(0)
+        })?,
+    )
   }
 
   /// Threads by last activity (their newest segment, else their creation),

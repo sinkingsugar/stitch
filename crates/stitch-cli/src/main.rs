@@ -540,6 +540,14 @@ enum Command {
   Sync { peer: Option<String> },
   /// Print this node's endpoint ID.
   Id,
+  /// This node's v2 identity (Peer identity v2): its node ID and bundle
+  /// fingerprint (made on first use), and the fleet it pinned, if any.
+  Identity,
+  /// The fleet (Peer identity v2): genesis, enrollment, admins,
+  /// rotation, revocation, the legacy list. The user's alone: refused from
+  /// a thread's process.
+  #[command(subcommand)]
+  Fleet(FleetCommand),
   /// The nodes trusted by this one.
   #[command(subcommand)]
   Peer(PeerCommand),
@@ -2238,6 +2246,94 @@ enum SshHostKeyCommand {
   /// connection trusts what it finds.
   Rm {
     host: String,
+  },
+}
+
+#[derive(Subcommand)]
+enum FleetCommand {
+  /// Make the fleet on this seed device: the genesis (this node its only
+  /// admin), pinned here; the legacy list frozen from the v1 peers trusted
+  /// now. Nothing changes for any other node until it enrolls.
+  Genesis {
+    /// A new genesis over a pinned one (recovery from a stolen admin key).
+    #[arg(long)]
+    replace: bool,
+  },
+  /// The fleet as this node sees it: admins, members, forks, conflicts,
+  /// legacy and upgraded peers.
+  Status,
+  /// Show a `STITCH2` ticket (an admin only) for `stitch join` on the new
+  /// device.
+  Invite {
+    /// A v1 device of the legacy list (or one that lost its bundle),
+    /// enrolling under its own name.
+    #[arg(long)]
+    existing: Option<String>,
+    #[arg(long, default_value_t = 10)]
+    minutes: u64,
+  },
+  /// On a device without a camera or paste path: show its enrollment
+  /// request and bundle fingerprint, for `stitch fleet admit` on an admin.
+  Request,
+  /// Admit a device by its request (text, or `@file`), checking the
+  /// fingerprint read off it; prints the welcome for `stitch fleet pin`.
+  Admit {
+    name: String,
+    #[arg(long)]
+    fingerprint: String,
+    #[arg(long)]
+    request: String,
+    /// The device's previous bundle is compromised (its revocation says so).
+    #[arg(long)]
+    compromised: bool,
+  },
+  /// Pin the fleet from an admin's welcome (text, or `@file`), checked
+  /// under the genesis fingerprint read off the seed.
+  Pin {
+    welcome: String,
+    #[arg(long)]
+    genesis: String,
+  },
+  /// Admins: add or remove one.
+  #[command(subcommand)]
+  Admin(FleetAdminCommand),
+  /// Rotate this node's bundle (an admin: alone, the fleet re-issued).
+  Rotate {
+    /// The old bundle may be in someone else's hands: it is revoked.
+    #[arg(long)]
+    compromised: bool,
+  },
+  /// Revoke a node (an admin is also removed from the admins).
+  Revoke {
+    name: String,
+    #[arg(long, value_parser = ["lost", "compromised", "retired"], default_value = "lost")]
+    reason: String,
+  },
+  /// The frozen legacy list (v1 peers): `disable` ends `stitch/node/1`.
+  #[command(subcommand)]
+  Legacy(FleetLegacyCommand),
+}
+
+#[derive(Subcommand)]
+enum FleetAdminCommand {
+  /// Make a device you carry an admin (never a node that runs agents).
+  Add {
+    name: String,
+    /// Even though this machine's key custody is not in place yet.
+    #[arg(long)]
+    force: bool,
+  },
+  Remove {
+    name: String,
+  },
+}
+
+#[derive(Subcommand)]
+enum FleetLegacyCommand {
+  /// `/1` off for good (refused with fewer than two admins, unless forced).
+  Disable {
+    #[arg(long)]
+    force: bool,
   },
 }
 
@@ -5452,14 +5548,17 @@ fn run(cli: Cli) -> Result<()> {
       })?;
     }
     Command::Join { ticket, home } => {
-      let ticket: Ticket = ticket.parse()?;
+      if !ticket.trim().to_ascii_uppercase().starts_with("STITCH2") {
+        let _: Ticket = ticket.parse()?;
+      }
       let data = data_dir(&cli)?;
       let name = node_name(&cli)?;
       let restarted = stop_node(&cli)?;
       let dir = home
         .clone()
         .unwrap_or_else(|| stitch_node::setup::default_home(&data));
-      let joined = runtime()?.block_on(stitch_node::setup::join(&data, &name, &ticket, &dir))?;
+      let joined =
+        runtime()?.block_on(stitch_node::setup::join_text(&data, &name, ticket, &dir))?;
       println!("joined {} ({})", joined.inviter.name, joined.inviter.id);
       for p in &joined.fleet {
         println!("  also trusting {}", p.name);
@@ -5486,6 +5585,8 @@ fn run(cli: Cli) -> Result<()> {
         Ok::<_, Box<dyn Error>>(())
       })?;
     }
+    Command::Identity => identity_command(&cli)?,
+    Command::Fleet(cmd) => fleet_command(&cli, cmd)?,
     Command::Id => {
       let key = load_or_create_key(&data_dir(&cli)?.join("node.key"))?;
       println!("{}", key.public());
@@ -5514,6 +5615,11 @@ fn run(cli: Cli) -> Result<()> {
         if let Some(s) = seen.peer.get(&p.name) {
           println!("{:<12} {}", "", seen_line(s));
         }
+      }
+      // Peer identity v2: who has access, the admins, the legacy list.
+      if state.identity().is_some() {
+        println!();
+        print_status(&state.fleet_status()?);
       }
     }
     Command::Peer(PeerCommand::Remove { name }) => {
@@ -6292,17 +6398,268 @@ fn trust(cli: &Cli) -> Result<NodeState> {
     roots.insert(home.repo().clone(), home);
   }
   let peers_path = data.join("peers.toml");
-  Ok(NodeState::new(
-    node_name(cli)?,
-    roots,
-    index,
-    BlobStore::open(&data.join("blobs"))?,
-    Peers::load(&peers_path)?,
-    Some(peers_path),
-    Policy {
-      blobs: BlobPolicy::Lazy,
-    },
-  ))
+  // Peer identity v2 once a fleet is pinned here (nothing read or made
+  // otherwise).
+  Ok(
+    NodeState::new(
+      node_name(cli)?,
+      roots,
+      index,
+      BlobStore::open(&data.join("blobs"))?,
+      Peers::load(&peers_path)?,
+      Some(peers_path),
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    )
+    .with_identity(&data.join("identity"))?,
+  )
+}
+
+/// The fleet's changes are the user's alone (design §2.6, Peer identity
+/// v2 §6): refused in a thread's process.
+fn user_only(what: &str) -> Result<()> {
+  if std::env::var_os("STITCH_THREAD").is_some() {
+    return Err(format!("{what} is the user's alone: refused from a thread's process").into());
+  }
+  Ok(())
+}
+
+/// Text given inline, or `@file`.
+fn text_arg(v: &str) -> Result<String> {
+  match v.strip_prefix('@') {
+    Some(path) => Ok(std::fs::read_to_string(path)?),
+    None => Ok(v.to_owned()),
+  }
+}
+
+fn identity_command(cli: &Cli) -> Result<()> {
+  let data = data_dir(cli)?;
+  let local = stitch_net::fleet::Local::load_or_create(&data.join("identity"))?;
+  println!("node ID:      {}", local.node);
+  println!("fingerprint:  {}", local.fingerprint());
+  let endpoint = load_or_create_key(&data.join("node.key"))?.public();
+  println!("endpoint:     {endpoint} (a routing hint only)");
+  match stitch_net::trust::FleetPin::load(&data.join("identity/fleet.toml"))? {
+    Some(pin) => println!(
+      "fleet:        {} (genesis {})",
+      pin.fleet,
+      pin.genesis.fingerprint()
+    ),
+    None => println!("fleet:        none pinned (v1 only, as before)"),
+  }
+  Ok(())
+}
+
+fn print_status(st: &stitch_net::fleet::Status) {
+  println!(
+    "fleet {} (genesis {})",
+    st.pin.fleet,
+    st.pin.genesis.fingerprint()
+  );
+  println!(
+    "this node: {} {}{}",
+    st.node,
+    st.fingerprint,
+    if st.admin { " (admin)" } else { "" }
+  );
+  if let Some(o) = &st.overflow {
+    println!("ROSTER REFUSED: {o}: nobody is let in on /2");
+  }
+  if st.foreign_bundle {
+    println!("WARNING: an admission of this node's ID binds a bundle not its own");
+  }
+  if st.heads > 1 {
+    println!(
+      "WARNING: the authority chain is forked ({} heads): merge it",
+      st.heads
+    );
+  }
+  println!("admins (A*):");
+  for (name, fp) in &st.admins {
+    println!("  {name:<12} {fp}");
+  }
+  println!("nodes with access:");
+  for (name, node, fp, seq, admin) in &st.members {
+    let a = if *admin { " admin" } else { "" };
+    println!("  {name:<12} {node} {fp} seq {seq}{a}");
+  }
+  for n in &st.conflicts {
+    println!("  CONFLICT: {n} has conflicting admissions (denied until resolved)");
+  }
+  for n in &st.name_clashes {
+    println!("  NAME CLASH: `{n}` names more than one node: rename one");
+  }
+  let l = &st.legacy;
+  println!(
+    "legacy (v1) list{}:",
+    if l.disabled {
+      " (disabled: /1 off)"
+    } else {
+      ""
+    }
+  );
+  for p in &l.peers {
+    let state = match (&p.upgraded, p.removed) {
+      (Some(n), _) => format!("upgraded ({n}): /1 refused"),
+      (None, true) => "removed: /1 refused".into(),
+      (None, false) if l.disabled => "/1 off".into(),
+      (None, false) => "still on /1".into(),
+    };
+    println!("  {:<12} {}  {state}", p.name, p.endpoint);
+  }
+  println!("verified statements kept: {}", st.verified);
+}
+
+fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
+  let data = data_dir(cli)?;
+  let identity = data.join("identity");
+  let pinned = || -> Result<NodeState> {
+    let st = trust(cli)?;
+    if st.identity().is_none() {
+      return Err("no fleet pinned here (`stitch fleet genesis` on the seed, `stitch join STITCH2…` elsewhere)".into());
+    }
+    Ok(st)
+  };
+  let reason = |r: &str| match r {
+    "compromised" => stitch_net::trust::Reason::Compromised,
+    "retired" => stitch_net::trust::Reason::Retired,
+    _ => stitch_net::trust::Reason::Lost,
+  };
+  match cmd {
+    FleetCommand::Status => print_status(&pinned()?.fleet_status()?),
+    FleetCommand::Genesis { replace } => {
+      user_only("the genesis")?;
+      let state = trust(cli)?;
+      let endpoint = load_or_create_key(&data.join("node.key"))?.public();
+      let restarted = stop_node(cli)?;
+      let pin = stitch_net::fleet::genesis(&state, &identity, endpoint, *replace)?;
+      println!(
+        "fleet {} pinned; genesis {}",
+        pin.fleet,
+        pin.genesis.fingerprint()
+      );
+      println!("this node is its only admin; the legacy list is frozen (legacy.toml)");
+      println!(
+        "next, on each other device: `stitch fleet invite --existing <name>` here, `stitch join <ticket>` there"
+      );
+      if restarted {
+        println!("the node starts again with the next command");
+      }
+    }
+    FleetCommand::Invite { existing, minutes } => {
+      user_only("an invitation")?;
+      runtime()?.block_on(async {
+        let mut c = client(cli).await?;
+        match c
+          .request(&Request::FleetInvite {
+            ttl_secs: minutes * 60,
+            existing: existing.clone(),
+          })
+          .await?
+        {
+          Reply::Ticket(t) => {
+            print_qr(&t)?;
+            println!("fleet ticket (valid {minutes} minutes, once):\n{t}");
+            println!("on the new device: stitch join <ticket>");
+            Ok::<_, Box<dyn Error>>(())
+          }
+          Reply::Error(e) => Err(e.into()),
+          other => Err(format!("unexpected reply: {other:?}").into()),
+        }
+      })?;
+    }
+    FleetCommand::Request => {
+      let local = stitch_net::fleet::Local::load_or_create(&identity)?;
+      let endpoint = load_or_create_key(&data.join("node.key"))?.public();
+      let req = stitch_net::fleet::Request::new(node_name(cli)?.as_str(), &local, Some(endpoint));
+      println!(
+        "fingerprint (read it to the admin): {}",
+        local.fingerprint()
+      );
+      println!("{req}");
+    }
+    FleetCommand::Admit {
+      name,
+      fingerprint,
+      request,
+      compromised,
+    } => {
+      user_only("admitting a node")?;
+      let req: stitch_net::fleet::Request = text_arg(request)?.parse()?;
+      if req.name != *name {
+        return Err(format!("the request is for `{}`, not `{name}`", req.name).into());
+      }
+      let why = if *compromised { "compromised" } else { "lost" };
+      let w = pinned()?.fleet_admit_request(&req, fingerprint, reason(why))?;
+      println!(
+        "admitted {name}; on it: stitch fleet pin <welcome> --genesis <fingerprint from `stitch identity` here>"
+      );
+      println!("{w}");
+    }
+    FleetCommand::Pin { welcome, genesis } => {
+      user_only("pinning a fleet")?;
+      let w: stitch_net::fleet::Welcome = text_arg(welcome)?.parse()?;
+      let g = w
+        .statements
+        .iter()
+        .filter(|s| s.kind == stitch_net::trust::Kind::Authority)
+        .map(|s| s.hash())
+        .find(|h| stitch_net::trust::same_fingerprint(&h.fingerprint(), genesis))
+        .ok_or("no genesis of that fingerprint in the welcome")?;
+      let local = stitch_net::fleet::Local::load_or_create(&identity)?;
+      let state = trust(cli)?;
+      let v1 = state.v1_peers()?;
+      let restarted = stop_node(cli)?;
+      let (pin, node) = stitch_net::fleet::pin_welcome(&identity, &local, &w, g, &v1)?;
+      println!("fleet {} pinned as {node}", pin.fleet);
+      if restarted {
+        println!("the node starts again with the next command");
+      }
+    }
+    FleetCommand::Admin(FleetAdminCommand::Add { name, force }) => {
+      user_only("making an admin")?;
+      if cfg!(target_os = "linux") && !force {
+        return Err("admins are devices you carry: on Linux the key custody that keeps agents from reading the bundle is not in place yet (design §2.6, §8); --force to make it anyway".into());
+      }
+      let h = pinned()?.fleet_admin_add(name)?;
+      println!("{name} is an admin (entry {h})");
+    }
+    FleetCommand::Admin(FleetAdminCommand::Remove { name }) => {
+      user_only("removing an admin")?;
+      let h = pinned()?.fleet_admin_remove(name)?;
+      println!("{name} is no longer an admin; every node re-issued (entry {h})");
+    }
+    FleetCommand::Rotate { compromised } => {
+      user_only("rotating the bundle")?;
+      let state = pinned()?;
+      let admin = state.fleet_status()?.admin;
+      if !admin {
+        return Err("this node is not an admin: show `stitch fleet request` on it and admit it again on an admin (`stitch fleet admit … --compromised` if need be)".into());
+      }
+      let restarted = stop_node(cli)?;
+      let new = state.fleet_rotate_admin(*compromised)?;
+      println!("rotated: the new bundle is {}", new.key_id().fingerprint());
+      if restarted {
+        println!("the node starts again with the next command");
+      }
+    }
+    FleetCommand::Revoke { name, reason: r } => {
+      user_only("revoking a node")?;
+      pinned()?.fleet_revoke(name, reason(r))?;
+      println!("{name} revoked; the revocation spreads with the home workspace");
+    }
+    FleetCommand::Legacy(FleetLegacyCommand::Disable { force }) => {
+      user_only("disabling the legacy list")?;
+      pinned()?.fleet_legacy_disable(*force)?;
+      let restarted = stop_node(cli)?;
+      println!("stitch/node/1 and stitch/screen/1 are off for good");
+      if restarted {
+        println!("the node starts again with the next command");
+      }
+    }
+  }
+  Ok(())
 }
 
 fn main() -> ExitCode {

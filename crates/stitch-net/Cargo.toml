@@ -18,6 +18,11 @@ ed25519-dalek = "3.0.0"
 iroh = "1.3.0"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 futures-util = "0.3.34"
+# stitch/pair/2 (src/pair2.rs): the ticket secret keys HMAC-SHA-256 tags,
+# never sent; pure Rust, already in the lock.
+hkdf = "0.13.0"
+hmac = "0.13.0"
+sha2 = "0.11.1"
 # The negotiated key exchange group (`HandshakeData`, src/auth.rs): the
 # exact version iroh 1.3.0 uses, so it is the same type; only its rustls
 # glue, no aws-lc.
@@ -37,6 +42,7 @@ toml = "1.1.8"
 zeroize = "1.9.1"
 
 [dev-dependencies]
+jiff = "0.2.38"
 tempfile = "3.27.0"
 
 # The interoperability tests against rustls' stock aws-lc-rs provider

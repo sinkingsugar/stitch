@@ -173,6 +173,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::Notify { .. }
     | Request::Issue { .. }
     | Request::Invite { .. }
+    | Request::FleetInvite { .. }
     | Request::Restart { .. }
     | Request::MemoryAudit
     | Request::GuestRemove
@@ -256,6 +257,7 @@ pub fn remote_allows(r: &Request) -> bool {
   !matches!(
     r,
     Request::Invite { .. }
+      | Request::FleetInvite { .. }
       | Request::Secret { .. }
       | Request::Ssh { .. }
       | Request::WebLoginInspect { .. }

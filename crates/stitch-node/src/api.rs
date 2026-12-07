@@ -1107,6 +1107,14 @@ pub enum Request {
     label: Option<String>,
     read_only: bool,
   },
+  /// Opens a `stitch/pair/2` invitation (Peer identity v2, design §2.6;
+  /// only an admin of a pinned fleet): `existing` enrolls a device of the
+  /// frozen legacy list (or one that lost its bundle) under its own name.
+  /// `Reply::Ticket` with the `STITCH2` ticket.
+  FleetInvite {
+    ttl_secs: u64,
+    existing: Option<String>,
+  },
 }
 
 /// An event's question (docs/events.md §3): answered by a thread's
@@ -2340,6 +2348,10 @@ mod wire_tests {
         ttl_secs: 3600,
         label: some("l"),
         read_only: false,
+      },
+      FleetInvite {
+        ttl_secs: 600,
+        existing: some("phone"),
       },
       Jobs,
       StopJob { id: s("job:1") },
