@@ -7804,6 +7804,7 @@ dependencies = [
  "iroh",
  "ml-dsa",
  "ml-kem",
+ "noq-proto",
  "postcard",
  "rand 0.10.3",
  "rustls",

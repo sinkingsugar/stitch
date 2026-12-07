@@ -107,6 +107,13 @@ pub struct NodeState {
   /// only to test how a node of an older version is met.
   #[doc(hidden)]
   pub speaks: u32,
+  /// Whether `stitch/node/2` and `stitch/screen/2` are served: false only
+  /// to test how a node of a build before them is met.
+  #[doc(hidden)]
+  pub serves_v2: bool,
+  /// Peer identity v2, once a fleet is pinned (`with_identity`); `None`:
+  /// the node is exactly as before (design §2.6, "no pin, no change").
+  pub(crate) v2: Option<crate::auth::V2>,
 }
 
 impl NodeState {
@@ -137,6 +144,8 @@ impl NodeState {
       trusted: Mutex::new(None),
       pool: Mutex::new(crate::link::Pool::default()),
       speaks: crate::proto::VERSION,
+      serves_v2: true,
+      v2: None,
     }
   }
 
@@ -417,6 +426,9 @@ impl NodeState {
   /// The trusted peers are read afresh at the next connection.
   pub fn forget_trusted(&self) {
     *self.trusted.lock().expect("trusted lock") = None;
+    if let Some(v2) = &self.v2 {
+      v2.forget();
+    }
   }
 
   /// The trusted peers read afresh (home records came: a `revoke` among
@@ -430,6 +442,31 @@ impl NodeState {
     let ids: std::collections::HashSet<String> = peers.into_iter().map(|p| p.id).collect();
     for conn in self.pool.lock().expect("pool lock").untrusted(&ids) {
       conn.close(1u32.into(), b"not one of this user's nodes");
+    }
+    // `/2`: a node no longer admitted with the bundle it authenticated
+    // with loses its connections (all of them when the roster overflowed).
+    // Judged on what each carried in its authentication, as then.
+    if self.v2.is_some() {
+      let held = self.pool.lock().expect("pool lock").authenticated();
+      let trust = self.trust();
+      let gone = held
+        .into_iter()
+        .filter(|(_, node, key, carried)| {
+          let Some(trust) = &trust else { return true };
+          let roster = match (&trust.roster, carried.is_empty()) {
+            (Err(_), _) => return true,
+            (Ok(r), true) => Some(r.clone()),
+            (Ok(_), false) => self.handshake_roster(trust, carried).ok(),
+          };
+          !roster
+            .and_then(|r| r.access.get(node).map(|m| m.key == *key))
+            .unwrap_or(false)
+        })
+        .map(|(k, ..)| k)
+        .collect();
+      for conn in self.pool.lock().expect("pool lock").take(gone) {
+        conn.close(1u32.into(), b"not admitted");
+      }
     }
   }
 
@@ -573,6 +610,8 @@ pub(crate) async fn bind_with(
     ALPN.to_vec(),
     PAIR_ALPN.to_vec(),
     SCREEN_ALPN.to_vec(),
+    crate::auth::NODE_ALPN_2.to_vec(),
+    crate::auth::SCREEN_ALPN_2.to_vec(),
   ]);
   if let Some(port) = port {
     builder = builder

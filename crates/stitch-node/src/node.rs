@@ -3048,7 +3048,9 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     Some(peers_path),
     policy,
   )
-  .with_projects(data.join("projects"));
+  .with_projects(data.join("projects"))
+  // Peer identity v2 only once a fleet is pinned there (design §2.6).
+  .with_identity(&data.join("identity"))?;
   // A peer's sync that brought records: answers, cancellations,
   // assignments and memory for this node.
   let (synced, mut arrived) = mpsc::unbounded_channel::<()>();
@@ -6944,7 +6946,7 @@ where
               Ok(mut stream) => {
                 if let Err(e) = stream
                   .send_client(&stitch_net::ScreenClientMsg::Hello {
-                    version: stitch_net::SCREEN_VERSION,
+                    version: stream.version(),
                     handoff,
                     target,
                     fps,

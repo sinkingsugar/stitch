@@ -138,11 +138,13 @@ The kinds milestone 1 needs. Relations (`[refs]` keys) are listed per kind; stat
 | `toolset` | user, node | Changes to a thread's tool and skill sets (design §2.14), folded in order | `thread` |
 | `place` | node | A place's own settings and skills as one node read them from `<place>/.stitch/` (design §2.14), in the home workspace; an empty one when that node has the place without `.stitch/` (deleted) | |
 | `call` | thread | A call of a tool shared by another node, queued while that node was offline (design §2.14); taken by a `claim`, answered by a `report` | `thread`, `reports-to` |
-| `peer` | node | Admits one of the user's nodes (design §2.6), in the home workspace | |
+| `peer` | node | Admits one of the user's nodes (design §2.6), in the home workspace; with Peer identity v2 its `admission` is a signed statement, and a record without a valid one grants nothing on `/2` | |
+| `authority` | node | An entry of the fleet's authority chain (Peer identity v2, design §2.6): `authority`, and `batch` when it re-issues; the genesis is one. In the home workspace | |
+| `route` | node | Where to dial a node (Peer identity v2): `route`, signed by the node's own bundle. In the home workspace | |
 | `snapshot` | node | A change of a folder place's files (design §2.16), in the folder's store; it attaches the blobs it adds (trees and files) | |
 | `device` | node | A phone's push token (design §5, milestone 4), in the home workspace; the latest of a node stands | |
 | `app` | user | A pinned app (design §2.10), in the home workspace: a version of it, its name and icon; pinned again, a newer one supersedes the heads of the same app; one with `removed = true` unpins it | `supersedes` |
-| `revoke` | user | Withdraws a `peer` record | `revokes` |
+| `revoke` | user | Withdraws a `peer` record; with Peer identity v2, `revocation`, a signed statement | `revokes` |
 | `secret` | node | A secret synced sealed (design §2.19), in the home workspace: `name`, `scope`, `set_at` (when its value was set: the latest stands), `sealed` (a table, node → its ciphertext, base64), `rotate` (removed nodes that held it), or `removed = true` | |
 | `seal-key` | node | A node's X25519 sealing key, public half (`node`, `key`, base64), what secrets are sealed for it with; the latest of a node stands | |
 | `rewind` | user | A thread goes on from one of its messages (design §2.15, "Rewinding a thread"): `segment` and `upto` (the message's ID; neither: from its start). The latest rewind's branch is the thread's main line (§5.1); one not written by the user counts for nothing | `thread` |
@@ -168,13 +170,14 @@ Fields the index reads to derive status (§8); everything else in a record is fr
 | `claim` | `lease_until` | a date-time |
 | `close` | `result` | `done`, `dropped`, `failed` |
 | `set` | `field`, `value` | the field's name and its new value |
-| `peer` | `name`, `endpoint` | the node's name and its endpoint ID (hex) |
+| `peer` | `name`, `endpoint`, `node`, `admission` | the node's name and its endpoint ID (hex); with Peer identity v2 (design §2.6), its node ID and `admission`, the signed admission (base64 of the statement's bytes), which alone counts on `/2` |
+| `authority`, `revoke`, `route` | `authority`, `batch`; `revocation`; `route` | signed statements of Peer identity v2, base64 of their bytes; read only through `trust::ingest`, a value too large to be a statement never read |
 | `toolset` | `tools`, `skills` | entries, each `+x` (or `x`) or `-x`: groups, MCP servers or patterns, skills (design §2.14) |
 | `place` | `place`, `node`, `enable`, `disable`, `memory`, `skills_disable`, `skills` | the place's key (`folder:~/Mail`, `project:<repo>`), the node that read it, its settings (`memory` only when set), and `[[skills]]` with `name`, `description`, `text` |
 | `capabilities` | `node`, `servers`, `shared` | the servers it configures (names), and `[[shared]]` with `server` and `tools` (`name`, `description`, `schema` as JSON text) |
 | `call` | `node`, `server`, `tool`, `input` | the node to run it, the server, the tool (unprefixed), the arguments as JSON text |
 | `app` | `app`, `name`, `icon`, `manifest`, `thread`, `removed` | the app's ID (its first record's; none on the first), its name, an SF Symbol's name, the version (the blob of its manifest, also attached), the thread it was pinned from, `true` when unpinned. A manifest is a JSON blob, `{"app": 1, "name": "…", "tree": "blake3:…", "entry": "index.html", "networking": false, "thread": "<id>"}`, its tree a folder's (`snapshot`); an app's state is `set` records on its thread, field `app:<key>`, the value JSON as text (empty: removed) |
-| `device` | `token`, `env`, `key` | the APNs device token (hex); `sandbox` (a development build) or `production`; the public half of the phone's X25519 push key (base64), what pushes are sealed for |
+| `device` | `token`, `env`, `key`, `statement` | the APNs device token (hex); `sandbox` (a development build) or `production`; the public half of the phone's X25519 push key (base64), what pushes are sealed for; with Peer identity v2, `statement`: that key signed by the node's current bundle (`stitch/device/1`, base64), the only key of the node that counts once it is signed |
 | `snapshot` | `folder`, `tree`, `prev`, `changed`, `thread` | the folder's identity; the blob of its root tree; the snapshots it follows (none for a first, several for a merge); the paths it changed from the first of them (at most 200 listed); the thread whose turn made it. A tree is a JSON blob, `{"entries": {"<name>": {"t": "file", "hash": "blake3:…", "size": 12} \| {"t": "dir", "tree": "blake3:…"}}}`, names sorted |
 
 Every record may also carry `attachments` (§5.3) and any of these refs: `relates`, `depends-on`, `supersedes`. A ref's value is one ID or a list of IDs; sub-items (`<id>#F1`, `<thread>#m12`) are valid targets.

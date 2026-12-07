@@ -3,24 +3,28 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use iroh::endpoint::ConnectOptions;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router, RouterBuilder};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use stitch_records::{BlobHash, RepoId};
 use stitch_store::sync::{Fingerprint, ItemSet, Outcome, Reconciler};
 use stitch_store::{BlobStore, Error as StoreError, Inserted, ItemPath, RecordRoot, Role};
 use tokio::sync::oneshot;
 
+use crate::auth::{self, Authed, NODE_ALPN_2, SCREEN_ALPN_2};
 use crate::node::{AskError, BlobPolicy, Event, NodeState, SessionReport};
 use crate::pair::{PAIR_ALPN, PairHandler};
 use crate::proto::{
   ALPN, Frame, LEGACY, VERSION, read_frame, read_frame_idle, unexpected, write_frame,
 };
-use crate::screen::{SCREEN_ALPN, ScreenProtocolHandler};
+use crate::screen::{SCREEN_ALPN, ScreenProtocolHandler, ScreenProtocolHandler2};
+use crate::trust::{KeyId, NodeId, Signed};
 use crate::{Error, Result};
 
 /// How long a kept connection has to bring the first answer before it is
@@ -33,11 +37,20 @@ const BLOB_FETCHES: usize = 8;
 /// long.
 const UNAVAILABLE_FOR: Duration = Duration::from_secs(600);
 
+/// Who a kept connection is with: on `/1` an endpoint, on `/2` a node ID
+/// (design §2.6, Peer identity v2 §4: the pool is keyed by node ID there,
+/// an endpoint being only a routing hint).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PeerKey {
+  Endpoint(EndpointId),
+  Node(NodeId),
+}
+
 /// The connections kept with each peer: the one this node dialed and the
 /// one it accepted (both may exist when both sides dialed at once).
 #[derive(Default)]
 pub(crate) struct Pool {
-  peers: HashMap<EndpointId, Held>,
+  peers: HashMap<PeerKey, Held>,
   /// Blobs being fetched in the background, so two sessions do not fetch
   /// the same one.
   fetching: HashSet<[u8; 32]>,
@@ -46,17 +59,45 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-  /// Takes out the connections of nodes not in `trusted` (endpoint IDs).
+  /// Takes out the `/1` connections of nodes not in `trusted` (endpoint
+  /// IDs).
   pub(crate) fn untrusted(&mut self, trusted: &HashSet<String>) -> Vec<Connection> {
-    let gone: Vec<EndpointId> = self
+    let gone: Vec<PeerKey> = self
       .peers
       .keys()
-      .filter(|id| !trusted.contains(&id.to_string()))
+      .filter(|k| matches!(k, PeerKey::Endpoint(id) if !trusted.contains(&id.to_string())))
       .copied()
       .collect();
+    self.take(gone)
+  }
+
+  /// The `/2` connections kept: their node, the bundle it authenticated
+  /// with, what it carried.
+  pub(crate) fn authenticated(&self) -> Vec<(PeerKey, NodeId, KeyId, Arc<Vec<Signed>>)> {
+    self
+      .peers
+      .iter()
+      .filter_map(|(k, h)| match (k, &h.auth) {
+        (PeerKey::Node(n), Some((key, carried))) => Some((*k, *n, *key, carried.clone())),
+        (PeerKey::Node(n), None) => Some((*k, *n, KeyId([0; 32]), Arc::default())),
+        _ => None,
+      })
+      .collect()
+  }
+
+  /// Whether a live connection is kept with `key`.
+  #[cfg(test)]
+  pub(crate) fn has(&self, key: &PeerKey) -> bool {
+    self.peers.get(key).is_some_and(|h| {
+      h.dialed.as_ref().is_some_and(|(c, _)| alive(c))
+        || h.accepted.as_ref().is_some_and(|(c, _)| alive(c))
+    })
+  }
+
+  pub(crate) fn take(&mut self, gone: Vec<PeerKey>) -> Vec<Connection> {
     let mut out = Vec::new();
-    for id in gone {
-      if let Some(h) = self.peers.remove(&id) {
+    for k in gone {
+      if let Some(h) = self.peers.remove(&k) {
         out.extend(h.dialed.map(|(c, _)| c));
         out.extend(h.accepted.map(|(c, _)| c));
       }
@@ -73,6 +114,8 @@ struct Held {
   /// showed it speaks version 3 on it (a node of version 2 serves only
   /// connections it accepted).
   accepted: Option<(Connection, bool)>,
+  /// On `/2`: the bundle the peer authenticated with, and what it carried.
+  auth: Option<(KeyId, Arc<Vec<Signed>>)>,
 }
 
 fn alive(c: &Connection) -> bool {
@@ -81,6 +124,8 @@ fn alive(c: &Connection) -> bool {
 
 /// A connection to use, and whether it was just dialed.
 struct Link {
+  /// Who it is with, as the pool keeps it.
+  key: PeerKey,
   conn: Connection,
   fresh: bool,
   /// What the peer speaks on it, when known.
@@ -131,8 +176,8 @@ impl Net {
   /// Serves the protocol on `endpoint` to the peers in `state`.
   pub fn spawn(endpoint: Endpoint, state: Arc<NodeState>) -> Net {
     let id = endpoint.id();
-    let router = Router::builder(endpoint)
-      .accept(
+    let v1 = |b: RouterBuilder| {
+      b.accept(
         ALPN,
         Handler {
           state: state.clone(),
@@ -151,8 +196,37 @@ impl Net {
           state: state.clone(),
         },
       )
-      .spawn();
-    Net { router, state }
+    };
+    let v2 = |b: RouterBuilder| {
+      b.accept(
+        NODE_ALPN_2,
+        Handler2 {
+          state: state.clone(),
+          id,
+        },
+      )
+      .accept(
+        SCREEN_ALPN_2,
+        ScreenProtocolHandler2 {
+          state: state.clone(),
+          id,
+        },
+      )
+    };
+    // Peer identity v2 beside v1 (design §2.6). The order is the server's
+    // ALPN preference, for a dialer that offers both: a pinned node picks
+    // `/2`, one without a pin `/1` (and refuses `/2` alone, "no fleet
+    // pinned"); a build before them knows only `/1`.
+    let builder = Router::builder(endpoint);
+    let router = match (state.serves_v2, state.v2.is_some()) {
+      (false, _) => v1(builder),
+      (true, true) => v1(v2(builder)),
+      (true, false) => v2(v1(builder)),
+    };
+    Net {
+      router: router.spawn(),
+      state,
+    }
   }
 
   pub fn endpoint(&self) -> &Endpoint {
@@ -177,37 +251,175 @@ impl Net {
     }
   }
 
+  /// Who `peer` is, for the pool: a node of this fleet when this node
+  /// pinned one and the endpoint routes to a node with access (it is then
+  /// dialed on `/2`), else the endpoint (`/1`, as before).
+  pub(crate) async fn peer_key(&self, peer: &EndpointId) -> PeerKey {
+    if self.state.v2.is_none() {
+      return PeerKey::Endpoint(*peer);
+    }
+    let (st, id) = (self.state.clone(), *peer);
+    match tokio::task::spawn_blocking(move || st.node_for_endpoint(&id)).await {
+      Ok(Some(node)) => PeerKey::Node(node),
+      _ => PeerKey::Endpoint(*peer),
+    }
+  }
+
+  /// Dials `peer` on `alpn` (or, when it does not serve it, one of
+  /// `also`: `Connection::alpn` says which) within `connect`. Never 0-RTT.
+  async fn dial(
+    &self,
+    peer: &EndpointAddr,
+    alpn: &[u8],
+    also: &[&[u8]],
+    connect: Option<Duration>,
+  ) -> std::result::Result<Connection, AskError> {
+    let (ep, addr) = (self.endpoint().clone(), peer.clone());
+    let opts =
+      ConnectOptions::new().with_additional_alpns(also.iter().map(|a| a.to_vec()).collect());
+    let dial = async move {
+      ep.connect_with_opts(addr, alpn, opts)
+        .await
+        .map_err(Error::net)?
+        .await
+        .map_err(Error::net)
+    };
+    match connect {
+      None => dial
+        .await
+        .map_err(|e| AskError::Unreachable(Error::net(e).to_string())),
+      Some(limit) => match tokio::time::timeout(limit, dial).await {
+        Ok(Ok(conn)) => Ok(conn),
+        Ok(Err(e)) => Err(AskError::Unreachable(Error::net(e).to_string())),
+        Err(_) => Err(AskError::Unreachable(format!(
+          "not reached within {}s",
+          limit.as_secs()
+        ))),
+      },
+    }
+  }
+
+  /// Dials `node` at `peer` on a `/2` ALPN (`alpn`), offering its `/1`
+  /// counterpart (`v1`) too, and authenticates it. A peer that serves only
+  /// `/1` (a build before `/2`) picks `/1`: `Dialed::V1` with that
+  /// connection; one that pinned no fleet refuses `/2`: `Dialed::V1(None)`,
+  /// to be dialed again on `/1`. Either way the caller goes on with `/1`,
+  /// as every node did before the legacy cutoff (Peer identity v2 §7). A
+  /// peer that serves `/2` and refuses this node is an error, never a
+  /// fallback.
+  pub(crate) async fn dial_v2(
+    &self,
+    peer: &EndpointAddr,
+    node: NodeId,
+    alpn: &[u8],
+    v1: &[u8],
+    connect: Option<Duration>,
+  ) -> std::result::Result<Dialed, AskError> {
+    let conn = self.dial(peer, alpn, &[v1], connect).await?;
+    if conn.alpn() == v1 {
+      return Ok(Dialed::V1(Some(conn)));
+    }
+    // Type-erased: the authentication's future is deep, and every caller
+    // of `link` would carry its type.
+    let auth: Pin<Box<dyn Future<Output = Result<Authed>> + Send + '_>> = Box::pin(auth::initiate(
+      &self.state,
+      &conn,
+      alpn,
+      self.endpoint().id(),
+      node,
+    ));
+    match auth.await {
+      Ok(a) => Ok(Dialed::V2(conn, a)),
+      Err(_)
+        if refusal(&conn, Error::Stale)
+          .to_string()
+          .contains("no fleet pinned") =>
+      {
+        Ok(Dialed::V1(None))
+      }
+      Err(e) => Err(AskError::Unreachable(format!(
+        "authentication of {node}: {}",
+        refusal(&conn, e)
+      ))),
+    }
+  }
+
   /// The connection kept with `peer`, else one dialed within `connect`.
-  async fn link(
+  /// Type-erased: every operation awaits it, and its future (the `/2`
+  /// authentication within) is deep.
+  #[allow(clippy::type_complexity)]
+  fn link<'a>(
+    &'a self,
+    peer: &'a EndpointAddr,
+    connect: Option<Duration>,
+  ) -> Pin<Box<dyn Future<Output = std::result::Result<Link, AskError>> + Send + 'a>> {
+    Box::pin(self.link_inner(peer, connect))
+  }
+
+  async fn link_inner(
     &self,
     peer: &EndpointAddr,
     connect: Option<Duration>,
   ) -> std::result::Result<Link, AskError> {
-    if let Some(link) = self.held(&peer.id) {
+    let key = self.peer_key(&peer.id).await;
+    if let Some(link) = self.held(&key) {
       // The pool lock is released: sample the path afresh.
       self.state.note_path(&peer.id, &link.conn);
       return Ok(link);
     }
-    let dial = self.endpoint().connect(peer.clone(), ALPN);
-    let conn = match connect {
-      None => dial
-        .await
-        .map_err(|e| AskError::Unreachable(Error::net(e).to_string()))?,
-      Some(limit) => match tokio::time::timeout(limit, dial).await {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(e)) => return Err(AskError::Unreachable(Error::net(e).to_string())),
-        Err(_) => {
-          return Err(AskError::Unreachable(format!(
-            "not reached within {}s",
-            limit.as_secs()
-          )));
+    let mut v1_conn = None;
+    if let PeerKey::Node(node) = key {
+      let (conn, authed) = match self.dial_v2(peer, node, NODE_ALPN_2, ALPN, connect).await? {
+        Dialed::V2(conn, authed) => (conn, authed),
+        Dialed::V1(conn) => {
+          v1_conn = conn;
+          return self.link_v1(peer, connect, v1_conn).await;
         }
-      },
+      };
+      // Pooled only now that it authenticated, by node ID.
+      self.state.note_reached(&peer.id, &conn);
+      {
+        let mut pool = self.state.pool.lock().expect("pool lock");
+        let held = pool.peers.entry(key).or_default();
+        held.dialed = Some((conn.clone(), Some(VERSION)));
+        held.auth = Some((authed.key, authed.statements.clone()));
+      }
+      let (state, served) = (self.state.clone(), conn.clone());
+      tokio::spawn(async move { serve_conn(state, served, authed.name).await });
+      return Ok(Link {
+        key,
+        conn,
+        fresh: true,
+        version: Some(VERSION),
+      });
+    }
+    self.link_v1(peer, connect, v1_conn).await
+  }
+
+  /// `link` on `/1`: the connection kept, else `conn` (dialed on `/2`,
+  /// where the peer picked `/1`), else one dialed.
+  async fn link_v1(
+    &self,
+    peer: &EndpointAddr,
+    connect: Option<Duration>,
+    conn: Option<Connection>,
+  ) -> std::result::Result<Link, AskError> {
+    let key = PeerKey::Endpoint(peer.id);
+    if let Some(link) = self.held(&key) {
+      if let Some(c) = conn {
+        c.close(0u32.into(), b"");
+      }
+      self.state.note_path(&peer.id, &link.conn);
+      return Ok(link);
+    }
+    let conn = match conn {
+      Some(c) => c,
+      None => self.dial(peer, ALPN, &[], connect).await?,
     };
     self.state.note_reached(&peer.id, &conn);
     {
       let mut pool = self.state.pool.lock().expect("pool lock");
-      let held = pool.peers.entry(peer.id).or_default();
+      let held = pool.peers.entry(key).or_default();
       held.dialed = Some((conn.clone(), None));
     }
     // The peer may open streams on it too (not to a node of version 2).
@@ -228,18 +440,20 @@ impl Net {
       }
     });
     Ok(Link {
+      key,
       conn,
       fresh: true,
       version: None,
     })
   }
 
-  fn held(&self, id: &EndpointId) -> Option<Link> {
+  fn held(&self, key: &PeerKey) -> Option<Link> {
     let mut pool = self.state.pool.lock().expect("pool lock");
-    let held = pool.peers.get_mut(id)?;
+    let held = pool.peers.get_mut(key)?;
     if let Some((c, v)) = &held.dialed {
       if alive(c) {
         return Some(Link {
+          key: *key,
           conn: c.clone(),
           fresh: false,
           version: *v,
@@ -250,6 +464,7 @@ impl Net {
     if let Some((c, v3)) = &held.accepted {
       if alive(c) && *v3 {
         return Some(Link {
+          key: *key,
           conn: c.clone(),
           fresh: false,
           version: Some(VERSION),
@@ -263,9 +478,9 @@ impl Net {
   }
 
   /// Forgets a kept connection that did not answer.
-  fn drop_link(&self, id: &EndpointId, conn: &Connection) {
+  fn drop_link(&self, key: &PeerKey, conn: &Connection) {
     let mut pool = self.state.pool.lock().expect("pool lock");
-    if let Some(held) = pool.peers.get_mut(id) {
+    if let Some(held) = pool.peers.get_mut(key) {
       if held
         .dialed
         .as_ref()
@@ -285,12 +500,12 @@ impl Net {
   }
 
   /// Notes the version a peer speaks on a connection this node dialed.
-  fn learned(&self, id: &EndpointId, conn: &Connection, version: u32) {
+  fn learned(&self, key: &PeerKey, conn: &Connection, version: u32) {
     let mut pool = self.state.pool.lock().expect("pool lock");
     if let Some(Held {
       dialed: Some((c, v)),
       ..
-    }) = pool.peers.get_mut(id)
+    }) = pool.peers.get_mut(key)
       && c.stable_id() == conn.stable_id()
     {
       *v = Some(version);
@@ -312,6 +527,7 @@ impl Net {
   {
     let link = self.link(peer, connect).await?;
     let conn = link.conn.clone();
+    let key = link.key;
     if link.fresh {
       return op(link)
         .await
@@ -319,7 +535,7 @@ impl Net {
     }
     match op(link).await {
       Err(Error::Net(_) | Error::Stale) => {
-        self.drop_link(&peer.id, &conn);
+        self.drop_link(&key, &conn);
         let link = self.link(peer, connect).await?;
         let conn = link.conn.clone();
         op(link)
@@ -370,12 +586,12 @@ impl Net {
           let version = link.version.unwrap_or(VERSION).min(self.state.speaks);
           match initiate(&self.state, &link.conn, root.clone(), version, seal).await {
             Err(Error::Refused(why)) if version > LEGACY && why.starts_with("protocol version") => {
-              self.learned(&peer.id, &link.conn, LEGACY);
+              self.learned(&link.key, &link.conn, LEGACY);
               initiate(&self.state, &link.conn, root, LEGACY, seal).await
             }
             other => {
               if other.is_ok() {
-                self.learned(&peer.id, &link.conn, version);
+                self.learned(&link.key, &link.conn, version);
               }
               other
             }
@@ -441,7 +657,7 @@ impl Net {
           match tokio::time::timeout(FIRST_REPLY, read_frame(&mut recv)).await {
             Err(_) => Err(Error::Stale),
             Ok(Ok(Frame::Summaries { version, repos })) => {
-              self.learned(&peer.id, &link.conn, version.min(VERSION));
+              self.learned(&link.key, &link.conn, version.min(VERSION));
               Ok(Some(repos))
             }
             Ok(Ok(f)) => Err(unexpected(&f, "Summaries")),
@@ -449,7 +665,7 @@ impl Net {
             // node of version 2, which does not know the frame.
             Ok(Err(e)) if alive(&link.conn) => {
               let _ = e;
-              self.learned(&peer.id, &link.conn, LEGACY);
+              self.learned(&link.key, &link.conn, LEGACY);
               Ok(None)
             }
             Ok(Err(e)) => Err(e),
@@ -724,7 +940,7 @@ impl Net {
     let opened = match conn.open_bi().await {
       Ok(s) => s,
       Err(_) if !link.fresh => {
-        self.drop_link(&peer.id, &conn);
+        self.drop_link(&link.key, &conn);
         let link = self.link(peer, None).await.map_err(|e| match e {
           AskError::Unreachable(why) => Error::Net(why),
           AskError::Failed(e) => e,
@@ -745,7 +961,7 @@ impl Net {
     }
     .await;
     if result.is_err() && !alive(&conn) {
-      self.drop_link(&peer.id, &conn);
+      self.drop_link(&link.key, &conn);
     }
     result.map_err(|e| refusal(&conn, e))
   }
@@ -822,11 +1038,62 @@ impl ProtocolHandler for Handler {
     self.state.note_reached(&remote, &conn);
     {
       let mut pool = self.state.pool.lock().expect("pool lock");
-      pool.peers.entry(remote).or_default().accepted = Some((conn.clone(), false));
+      pool
+        .peers
+        .entry(PeerKey::Endpoint(remote))
+        .or_default()
+        .accepted = Some((conn.clone(), false));
     }
     serve_conn(self.state.clone(), conn, peer).await;
     Ok(())
   }
+}
+
+/// `stitch/node/2`: nothing is served before the peer authenticated
+/// (`auth::respond`), and the connection is pooled by its node ID only then.
+#[derive(Clone)]
+struct Handler2 {
+  state: Arc<NodeState>,
+  id: EndpointId,
+}
+
+impl std::fmt::Debug for Handler2 {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "Handler2({})", self.state.node)
+  }
+}
+
+impl ProtocolHandler for Handler2 {
+  async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+    let authed = match auth::respond(&self.state, &conn, NODE_ALPN_2, self.id).await {
+      Ok(a) => a,
+      Err(e) => {
+        if self.state.v2.is_some() {
+          eprintln!("stitch/node/2 from {}: {e}", conn.remote_id().fmt_short());
+        }
+        return Ok(());
+      }
+    };
+    self.state.note_reached(&conn.remote_id(), &conn);
+    {
+      let mut pool = self.state.pool.lock().expect("pool lock");
+      let held = pool.peers.entry(PeerKey::Node(authed.node)).or_default();
+      // Frames inside are version 3's: the peer's streams may use it.
+      held.accepted = Some((conn.clone(), true));
+      held.auth = Some((authed.key, authed.statements.clone()));
+    }
+    serve_conn(self.state.clone(), conn, authed.name).await;
+    Ok(())
+  }
+}
+
+/// What dialing a node of the fleet on `/2` gave.
+pub(crate) enum Dialed {
+  /// Authenticated.
+  V2(Connection, Authed),
+  /// The peer speaks `/1` only (with the connection it picked it on), or
+  /// pinned no fleet (`None`: dial `/1`).
+  V1(Option<Connection>),
 }
 
 /// Serves the streams a peer opens on a connection, whichever side dialed.
@@ -853,7 +1120,7 @@ fn speaks_v3(state: &NodeState, conn: &Connection) {
   if let Some(Held {
     accepted: Some((c, v3)),
     ..
-  }) = pool.peers.get_mut(&conn.remote_id())
+  }) = pool.peers.get_mut(&PeerKey::Endpoint(conn.remote_id()))
     && c.stable_id() == conn.stable_id()
   {
     *v3 = true;

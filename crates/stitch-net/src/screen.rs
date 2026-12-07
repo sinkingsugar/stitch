@@ -17,8 +17,9 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use serde::{Deserialize, Serialize};
 
-use crate::link::Net;
-use crate::node::NodeState;
+use crate::auth::{self, SCREEN_ALPN_2};
+use crate::link::{Dialed, Net, PeerKey};
+use crate::node::{AskError, NodeState};
 use crate::proto::{read_message, write_message};
 use crate::{Error, Result};
 
@@ -26,6 +27,9 @@ use crate::{Error, Result};
 pub const SCREEN_ALPN: &[u8] = b"stitch/screen/1";
 /// Current wire version of `stitch/screen/1`.
 pub const SCREEN_VERSION: u32 = 1;
+/// The wire version on `stitch/screen/2` (Peer identity v2, design §2.6):
+/// the same messages, behind the connection's authentication.
+pub const SCREEN_VERSION_2: u32 = 2;
 /// Connect timeout for opening a remote screen session.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -203,6 +207,17 @@ impl ScreenStream {
     Self { send, recv, conn }
   }
 
+  /// The screen protocol version of this stream's connection:
+  /// `SCREEN_VERSION_2` on `stitch/screen/2`, else `SCREEN_VERSION`. What
+  /// a `Hello` and a `Welcome` on it carry.
+  pub fn version(&self) -> u32 {
+    if self.conn.alpn() == SCREEN_ALPN_2 {
+      SCREEN_VERSION_2
+    } else {
+      SCREEN_VERSION
+    }
+  }
+
   pub fn split(self) -> (ScreenSender, ScreenReceiver) {
     (
       ScreenSender {
@@ -288,8 +303,31 @@ impl ScreenReceiver {
 }
 
 impl Net {
-  /// Opens a `stitch/screen/1` stream to a trusted peer node.
+  /// Opens a screen stream to a trusted peer node: on `stitch/screen/2`,
+  /// authenticated, when this node pinned a fleet and the peer is a node
+  /// of it with access; else (or when the peer does not serve `/2`) on
+  /// `stitch/screen/1`, as before.
   pub async fn open_screen(&self, peer: EndpointAddr) -> Result<ScreenStream> {
+    if let PeerKey::Node(node) = self.peer_key(&peer.id).await {
+      match self
+        .dial_v2(
+          &peer,
+          node,
+          SCREEN_ALPN_2,
+          SCREEN_ALPN,
+          Some(CONNECT_TIMEOUT),
+        )
+        .await
+      {
+        Ok(Dialed::V2(conn, _)) | Ok(Dialed::V1(Some(conn))) => {
+          let (send, recv) = conn.open_bi().await.map_err(Error::net)?;
+          return Ok(ScreenStream::new(conn, send, recv));
+        }
+        Ok(Dialed::V1(None)) => {}
+        Err(AskError::Unreachable(why)) => return Err(Error::Net(why)),
+        Err(AskError::Failed(e)) => return Err(e),
+      }
+    }
     let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint().connect(peer, SCREEN_ALPN))
       .await
       .map_err(|_| Error::Net("timed out connecting for screen stream".into()))?
@@ -331,6 +369,44 @@ impl ProtocolHandler for ScreenProtocolHandler {
     };
     let stream = ScreenStream::new(conn, send, recv);
     (handler)(peer, stream).await;
+    Ok(())
+  }
+}
+
+/// `stitch/screen/2`: the screen stream is the connection's second stream,
+/// accepted only once the peer authenticated (`auth::respond`).
+#[derive(Clone)]
+pub(crate) struct ScreenProtocolHandler2 {
+  pub state: Arc<NodeState>,
+  pub id: iroh::EndpointId,
+}
+
+impl std::fmt::Debug for ScreenProtocolHandler2 {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "ScreenProtocolHandler2({})", self.state.node)
+  }
+}
+
+impl ProtocolHandler for ScreenProtocolHandler2 {
+  async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+    let authed = match auth::respond(&self.state, &conn, SCREEN_ALPN_2, self.id).await {
+      Ok(a) => a,
+      Err(e) => {
+        if self.state.v2.is_some() {
+          eprintln!("stitch/screen/2 from {}: {e}", conn.remote_id().fmt_short());
+        }
+        return Ok(());
+      }
+    };
+    let Some(handler) = self.state.screen_handler.get() else {
+      conn.close(2u32.into(), b"screen streaming unavailable on this node");
+      return Ok(());
+    };
+    let Ok((send, recv)) = conn.accept_bi().await else {
+      return Ok(());
+    };
+    let stream = ScreenStream::new(conn, send, recv);
+    (handler)(authed.name, stream).await;
     Ok(())
   }
 }

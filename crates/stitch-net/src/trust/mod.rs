@@ -1,7 +1,7 @@
-//! Peer identity v2 (design §2.6), phase 1: identities, signed statements
-//! and `evaluate`, the one place that decides who has access. Nothing here
-//! is on the wire yet: `stitch/node/2`, `stitch/screen/2` and
-//! `stitch/pair/2` come after this is reviewed.
+//! Peer identity v2 (design §2.6): identities, signed statements and
+//! `evaluate`, the one place that decides who has access. On the wire
+//! through `auth` (`stitch/node/2`, `stitch/screen/2`); `stitch/pair/2`
+//! comes next.
 //!
 //! - `keys`: the stable node ID and the Ed25519 + ML-DSA-65 bundle (both
 //!   signatures required).
@@ -11,8 +11,12 @@
 //! - `evaluate`: the roster, as a pure function of the pin and the set of
 //!   statements, within bounds (`Limits`), refusing whole what exceeds them.
 //! - `ingest`: what a store hands `evaluate`: any amount of raw records
-//!   read, junk dropped, each body once with one verified signature.
+//!   read within bounds, junk dropped, each body once with one verified
+//!   signature; what may count once more arrives kept aside (`pending`).
+//! - `carry`: what a node carries in a handshake, the entries its peer
+//!   lacks, in pages.
 
+mod carry;
 mod evaluate;
 mod ingest;
 mod keys;
@@ -20,8 +24,9 @@ mod statement;
 #[cfg(test)]
 mod tests;
 
+pub use carry::{carry, entries_held, pages};
 pub use evaluate::{Cache, Limits, Member, Overflow, Roster, RouteHint, evaluate, evaluate_with};
-pub use ingest::{Ingested, ingest};
+pub use ingest::{IngestLimits, Ingested, ingest, ingest_signed, ingest_with};
 pub use keys::{
   DualSignature, FleetId, Hash, KeyBundle, KeyId, ML_DSA_65_PUBLIC, ML_DSA_65_SIGNATURE, NodeId,
   SUITE_1, SecretBundle,

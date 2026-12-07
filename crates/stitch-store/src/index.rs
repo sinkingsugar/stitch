@@ -1065,6 +1065,38 @@ impl Index {
     Ok(out)
   }
 
+  /// Each text value of `field` in the records of `kind` held in `repo`,
+  /// one row at a time (trust records: design §2.6, Peer identity v2): `f`
+  /// gets the value's length in bytes and the value itself only when it is
+  /// at most `max` bytes, so an oversized value is never read into memory.
+  /// `f` returns false to stop. Records without the field, or with another
+  /// type there, are skipped.
+  pub fn each_text_field(
+    &self,
+    repo: &RepoId,
+    kind: &str,
+    field: &str,
+    max: usize,
+    mut f: impl FnMut(usize, Option<&str>) -> bool,
+  ) -> Result<()> {
+    let path = format!("$.\"{}\"", field.replace('"', ""));
+    let mut stmt = self.conn.prepare_cached(
+      "SELECT length(CAST(v AS BLOB)),
+              CASE WHEN length(CAST(v AS BLOB)) <= ?4 THEN v END
+       FROM (SELECT json_extract(fields, ?3) AS v FROM records
+             WHERE kind = ?1 AND repo = ?2 AND json_type(fields, ?3) = 'text')",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![kind, repo.as_str(), path, max as i64])?;
+    while let Some(row) = rows.next()? {
+      let len: i64 = row.get(0)?;
+      let value: Option<String> = row.get(1)?;
+      if !f(len.max(0) as usize, value.as_deref()) {
+        break;
+      }
+    }
+    Ok(())
+  }
+
   /// Threads by last activity (their newest segment, else their creation),
   /// newest first.
   pub fn threads(&self) -> Result<Vec<(IndexedRecord, Timestamp)>> {

@@ -220,6 +220,14 @@ pub mod kinds {
   pub const CAPABILITIES: &str = "capabilities";
   pub const PEER: &str = "peer";
   pub const REVOKE: &str = "revoke";
+  /// An authority entry of the fleet's chain (Peer identity v2, design
+  /// §2.6): `authority`, and `batch` when it re-issues.
+  pub const AUTHORITY: &str = "authority";
+  /// Where to dial a node, signed by its own bundle (`route`).
+  pub const ROUTE: &str = "route";
+  /// A phone's push registration; with Peer identity v2 also its signed
+  /// key (`statement`).
+  pub const DEVICE: &str = "device";
   pub const PROJECT: &str = "project";
   pub const FOLDER: &str = "folder";
   pub const MEMORY: &str = "memory";

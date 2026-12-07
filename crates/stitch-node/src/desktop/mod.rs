@@ -1341,12 +1341,12 @@ impl DesktopEngine {
         max_width,
         quality,
       } => {
-        if version != SCREEN_VERSION {
+        // 1 on `stitch/screen/1`, 2 on `stitch/screen/2`.
+        let speaks = stream.version();
+        if version != speaks {
           let _ = stream
             .send_server(&ScreenServerMsg::Error {
-              message: format!(
-                "screen protocol version {version}, this node speaks {SCREEN_VERSION}"
-              ),
+              message: format!("screen protocol version {version}, this node speaks {speaks}"),
               fatal: true,
             })
             .await;
@@ -1372,7 +1372,11 @@ impl DesktopEngine {
             tokio::select! {
               biased;
               ctrl = ctrl_rx.recv() => {
-                let Some(msg) = ctrl else { break };
+                let Some(mut msg) = ctrl else { break };
+                // The session's Welcome says this connection's version.
+                if let ScreenServerMsg::Welcome { version, .. } = &mut msg {
+                  *version = speaks;
+                }
                 let ended = matches!(
                   msg,
                   ScreenServerMsg::Ended { .. } | ScreenServerMsg::Error { fatal: true, .. }

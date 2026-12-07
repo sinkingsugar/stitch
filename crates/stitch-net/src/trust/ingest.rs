@@ -3,38 +3,82 @@
 //! written by anyone who can write records, a sandbox included, so they may
 //! hold any junk: garbage bytes, unsigned or badly signed statements, one
 //! body under a flood of signatures, oversized blobs, statements validly
-//! signed by keys nobody admitted. `ingest` reads any amount of it and
-//! keeps only what `evaluate` takes, each body once, with one verified
-//! signature: junk can then neither change the roster nor make `evaluate`
-//! refuse its input (`Overflow`).
+//! signed by keys nobody admitted. `ingest` reads it and keeps only what
+//! `evaluate` takes, each body once, with one verified signature: junk can
+//! then neither change the roster nor make `evaluate` refuse its input
+//! (`Overflow`).
 //!
-//! A function of the set of raw statements, like `evaluate`: what it drops
-//! now (an admission whose authority entry is not held yet) it keeps once
-//! the rest arrives, since the store ingests its whole set again.
+//! **Memory is bounded** (`IngestLimits`), before anything is verified: a
+//! pass reads at most so many records and bytes, and refuses the whole pass
+//! past them (`Overflow`: never truncated, since a dropped revocation would
+//! be a grant; the node then grants nothing on `/2` until the flood is gone,
+//! a denial, never an access). Within them, a body keeps **one** signature:
+//! two passes over the input, the first gathering every bundle named
+//! anywhere (a key ID is its bundle's hash, so where a bundle was read does
+//! not matter), the second verifying each signature as it is read and
+//! keeping only the least one that verifies. A body whose signer's bundle is
+//! named nowhere cannot be judged yet: its distinct signatures are kept, at
+//! most `pending_variants` of them (more refuses the pass), for when the
+//! bundle arrives.
+//!
+//! A function of the set of raw statements, like `evaluate`: what it sets
+//! aside now (an admission whose authority entry is not held yet, a
+//! revocation by an admin of an entry not held yet) is `pending`, which a
+//! handshake ingests again with what the peer carries (`ingest_signed`), and
+//! which the store keeps once the rest arrives, as it ingests its whole set
+//! again.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::evaluate::{Cache, Limits, decode_body, evaluate_inner};
+use super::evaluate::{Cache, Limits, Overflow, decode_body, evaluate_inner};
 use super::keys::{DualSignature, Hash, KeyBundle, KeyId, ML_DSA_65_SIGNATURE};
 use super::statement::{
   Admission, Authority, DeviceKey, ENDORSEMENT, FleetPin, Kind, MAX_STATEMENT, ReissuedBatch,
   Revocation, Route, Signed,
 };
 
+/// What one ingest pass reads at most. Over any of them the pass is
+/// refused whole (`Overflow`), never truncated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IngestLimits {
+  /// Raw records read, junk included.
+  pub records: usize,
+  /// Bytes of the statements read (signatures included), junk included.
+  pub bytes: usize,
+  /// Distinct signatures kept for one body whose signer cannot be judged
+  /// yet (its bundle named nowhere); a body that can be judged keeps one.
+  pub pending_variants: usize,
+}
+
+impl IngestLimits {
+  /// A store's pass over its trust records: four times what a node's own
+  /// evaluation takes (`Limits::LOCAL`) in records, as many bytes.
+  pub const STORE: IngestLimits = IngestLimits {
+    records: 4 * Limits::LOCAL.statements,
+    bytes: Limits::LOCAL.bytes,
+    pending_variants: 16,
+  };
+}
+
 /// What `ingest` kept, and how much it dropped.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ingested {
   /// One per body, in hash order: what `evaluate` takes.
   pub statements: Vec<Signed>,
+  /// Well-formed statements `evaluate` does not take yet but could once
+  /// more arrives: verified ones waiting on an authority entry (one
+  /// signature each), and those whose signer's bundle is named nowhere
+  /// yet (every distinct signature, within `pending_variants`). A
+  /// handshake ingests them again with what the peer carries, so a
+  /// revocation held here is never lost for want of its entry.
+  pub pending: Vec<Signed>,
   /// Raw statements dropped, by why.
   pub dropped: BTreeMap<&'static str, usize>,
 }
 
 /// A signature, and an authority entry's endorsement.
 type Variant = (DualSignature, Option<DualSignature>);
-
-/// A body read: its decoded form, the statement, every signature seen.
-type Read = (Decoded, Signed, BTreeSet<Variant>);
 
 /// A body's decoded form: who must have signed it.
 enum Decoded {
@@ -55,6 +99,9 @@ fn well_sized(sig: &DualSignature) -> bool {
 fn decode(pin: &FleetPin, s: &Signed) -> Result<Decoded, &'static str> {
   let mut sink = BTreeMap::new();
   let hash = s.hash();
+  if s.size() > MAX_STATEMENT {
+    return Err("too large");
+  }
   if s.kind == Kind::Batch {
     if !s.sig.ed25519.is_empty() || !s.sig.ml_dsa_65.is_empty() || s.endorsement.is_some() {
       return Err("malformed");
@@ -121,98 +168,235 @@ fn decode(pin: &FleetPin, s: &Signed) -> Result<Decoded, &'static str> {
   })
 }
 
+/// One body as the second pass holds it.
+enum Slot {
+  /// A batch: unsigned, kept once.
+  Batch(Signed),
+  /// A body whose signer (and endorser) bundles are known: the least
+  /// variant verified so far, if any.
+  Judged {
+    body: Signed,
+    signer: KeyId,
+    endorser: Option<KeyId>,
+    best: Option<Variant>,
+  },
+  /// A body whose signer or endorser is named nowhere: every distinct
+  /// variant, bounded.
+  Pending {
+    body: Signed,
+    variants: BTreeSet<Variant>,
+  },
+  /// Refused on its own (malformed): later copies are dropped at once.
+  Refused,
+}
+
 /// Reads raw statements (a record's bytes each) and keeps what `evaluate`
-/// takes (module docs). Any amount of junk is read, never refused.
-pub fn ingest<'s>(
+/// takes (module docs), within `IngestLimits::STORE`. The input is read
+/// twice.
+pub fn ingest<'s, I>(pin: &FleetPin, raw: I, cache: &mut Cache) -> Result<Ingested, Overflow>
+where
+  I: IntoIterator<Item = &'s [u8]>,
+  I::IntoIter: Clone,
+{
+  ingest_with(pin, raw, cache, &IngestLimits::STORE)
+}
+
+/// `ingest` within `limits`.
+pub fn ingest_with<'s, I>(
   pin: &FleetPin,
-  raw: impl IntoIterator<Item = &'s [u8]>,
+  raw: I,
   cache: &mut Cache,
-) -> Ingested {
+  limits: &IngestLimits,
+) -> Result<Ingested, Overflow>
+where
+  I: IntoIterator<Item = &'s [u8]>,
+  I::IntoIter: Clone,
+{
+  let items = raw.into_iter().map(|bytes| {
+    if bytes.len() > MAX_STATEMENT {
+      return Err("too large");
+    }
+    Signed::from_bytes(bytes)
+      .map(Cow::Owned)
+      .map_err(|_| "not a statement")
+  });
+  run(pin, items, cache, limits)
+}
+
+/// `ingest` of statements already parsed (a node's own ingested set, its
+/// pending ones, and what a peer carried in a handshake).
+pub fn ingest_signed<'s, I>(
+  pin: &FleetPin,
+  statements: I,
+  cache: &mut Cache,
+  limits: &IngestLimits,
+) -> Result<Ingested, Overflow>
+where
+  I: IntoIterator<Item = &'s Signed>,
+  I::IntoIter: Clone,
+{
+  run(
+    pin,
+    statements.into_iter().map(|s| Ok(Cow::Borrowed(s))),
+    cache,
+    limits,
+  )
+}
+
+fn run<'s, I>(
+  pin: &FleetPin,
+  items: I,
+  cache: &mut Cache,
+  limits: &IngestLimits,
+) -> Result<Ingested, Overflow>
+where
+  I: Iterator<Item = Result<Cow<'s, Signed>, &'static str>> + Clone,
+{
+  // 1. Every bundle named anywhere, by key ID, and the bounds: nothing
+  //    else is kept from this pass.
+  let mut bundles: HashMap<KeyId, KeyBundle> = HashMap::new();
+  let (mut count, mut bytes) = (0usize, 0usize);
+  for item in items.clone() {
+    count += 1;
+    if count > limits.records {
+      return Err(Overflow::Statements(limits.records));
+    }
+    let Ok(s) = item else { continue };
+    bytes += s.size();
+    if bytes > limits.bytes {
+      return Err(Overflow::Bytes(limits.bytes));
+    }
+    if let Ok(Decoded::Signed { bundles: b, .. } | Decoded::Batch { bundles: b }) = decode(pin, &s)
+    {
+      for k in b {
+        if k.check().is_ok() {
+          bundles.entry(k.key_id()).or_insert(k);
+        }
+      }
+    }
+  }
+
+  // 2. Each body once, each signature verified as it is read: only the
+  //    least that verifies is kept (a function of the set).
   let mut dropped: BTreeMap<&'static str, usize> = BTreeMap::new();
   let mut drop = |why| *dropped.entry(why).or_default() += 1;
-
-  // 1. Each record alone: its size, its shape, its body.
-  let mut bodies: BTreeMap<Hash, Read> = BTreeMap::new();
-  for bytes in raw {
-    if bytes.len() > MAX_STATEMENT {
-      drop("too large");
-      continue;
-    }
-    let Ok(s) = Signed::from_bytes(bytes) else {
-      drop("not a statement");
-      continue;
+  let mut slots: BTreeMap<Hash, Slot> = BTreeMap::new();
+  for item in items {
+    let s = match item {
+      Ok(s) => s,
+      Err(why) => {
+        drop(why);
+        continue;
+      }
     };
     let hash = s.hash();
-    let variant = (s.sig.clone(), s.endorsement.clone());
-    if let Some((_, _, variants)) = bodies.get_mut(&hash) {
-      if !variants.insert(variant) {
-        drop("duplicate");
-      }
-      continue;
-    }
-    match decode(pin, &s) {
-      Ok(d) => {
-        bodies.insert(hash, (d, s, BTreeSet::from([variant])));
-      }
-      Err(why) => drop(why),
-    }
-  }
-
-  // 2. Every bundle named anywhere, by key ID: an ID is the hash of its
-  //    bundle, so where it was read does not matter for checking a
-  //    signature with it.
-  let mut bundles: HashMap<KeyId, KeyBundle> = HashMap::new();
-  for (d, _, _) in bodies.values() {
-    let (Decoded::Signed { bundles: b, .. } | Decoded::Batch { bundles: b }) = d;
-    for k in b {
-      if k.check().is_ok() {
-        bundles.entry(k.key_id()).or_insert_with(|| k.clone());
-      }
-    }
-  }
-
-  // 3. One verified signature per body (the least such variant: a
-  //    function of the set); bodies without one are dropped.
-  let mut verified: Vec<Signed> = Vec::new();
-  for (d, s, variants) in bodies.into_values() {
-    let Decoded::Signed {
-      signer, endorser, ..
-    } = d
-    else {
-      verified.push(s);
-      continue;
-    };
-    let Some(by) = bundles.get(&signer) else {
-      drop("signer unknown");
-      continue;
-    };
-    let endorsing = endorser.map(|e| bundles.get(&e));
-    if endorsing == Some(None) {
-      drop("signer unknown");
-      continue;
-    }
-    let domain = s.kind.domain();
-    let good = variants.into_iter().find(|(sig, end)| {
-      cache.verify(by, domain, &s.body, sig)
-        && match (endorsing.flatten(), end) {
-          (None, None) => true,
-          (Some(e), Some(end)) => cache.verify(e, ENDORSEMENT, &s.body, end),
-          _ => false,
+    let variant = || (s.sig.clone(), s.endorsement.clone());
+    let slot = match slots.entry(hash) {
+      std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+      std::collections::btree_map::Entry::Vacant(v) => {
+        let slot = match decode(pin, &s) {
+          Err(why) => {
+            drop(why);
+            Slot::Refused
+          }
+          Ok(Decoded::Batch { .. }) => Slot::Batch(s.clone().into_owned()),
+          Ok(Decoded::Signed {
+            signer, endorser, ..
+          }) => {
+            let body = Signed {
+              sig: DualSignature {
+                ed25519: vec![],
+                ml_dsa_65: vec![],
+              },
+              endorsement: None,
+              ..s.clone().into_owned()
+            };
+            if bundles.contains_key(&signer) && endorser.is_none_or(|e| bundles.contains_key(&e)) {
+              Slot::Judged {
+                body,
+                signer,
+                endorser,
+                best: None,
+              }
+            } else {
+              Slot::Pending {
+                body,
+                variants: BTreeSet::new(),
+              }
+            }
+          }
+        };
+        if matches!(slot, Slot::Refused) {
+          v.insert(slot);
+          continue;
         }
-    });
-    match good {
-      Some((sig, endorsement)) => verified.push(Signed {
+        v.insert(slot)
+      }
+    };
+    match slot {
+      Slot::Refused => drop("malformed"),
+      Slot::Batch(_) => {}
+      Slot::Pending { variants, .. } => {
+        if variants.insert(variant()) && variants.len() > limits.pending_variants {
+          return Err(Overflow::Signatures(hash));
+        }
+      }
+      Slot::Judged {
+        body,
+        signer,
+        endorser,
+        best,
+      } => {
+        let v = variant();
+        if best.as_ref().is_some_and(|b| *b <= v) {
+          continue;
+        }
+        let domain = body.kind.domain();
+        let ok = cache.verify(&bundles[signer], domain, &body.body, &v.0)
+          && match (endorser, &v.1) {
+            (None, None) => true,
+            (Some(e), Some(end)) => cache.verify(&bundles[e], ENDORSEMENT, &body.body, end),
+            _ => false,
+          };
+        if ok {
+          *best = Some(v);
+        } else {
+          drop("bad signature");
+        }
+      }
+    }
+  }
+
+  let mut verified: Vec<Signed> = Vec::new();
+  let mut pending: Vec<Signed> = Vec::new();
+  for slot in slots.into_values() {
+    match slot {
+      Slot::Refused => {}
+      Slot::Batch(s) => verified.push(s),
+      Slot::Judged {
+        body,
+        best: Some((sig, endorsement)),
+        ..
+      } => verified.push(Signed {
         sig,
         endorsement,
-        ..s
+        ..body
       }),
-      None => drop("bad signature"),
+      Slot::Judged { best: None, .. } => {}
+      Slot::Pending { body, variants } => {
+        drop("signer unknown");
+        pending.extend(variants.into_iter().map(|(sig, endorsement)| Signed {
+          sig,
+          endorsement,
+          ..body.clone()
+        }));
+      }
     }
   }
 
-  // 4. What `evaluate` takes from them: the junk validly signed by keys
+  // 3. What `evaluate` takes from them: the junk validly signed by keys
   //    nobody admitted, entries off the pinned chain, batches no valid
-  //    entry names, go.
+  //    entry names, go to `pending` (they may be taken once more comes).
   let unbounded = Limits {
     statements: usize::MAX,
     bytes: usize::MAX,
@@ -221,13 +405,16 @@ pub fn ingest<'s>(
   };
   let mut used = BTreeSet::new();
   evaluate_inner(pin, verified.iter().collect(), cache, &unbounded, &mut used);
-  let before = verified.len();
-  verified.retain(|s| used.contains(&s.hash()));
-  if before > verified.len() {
-    *dropped.entry("not taken").or_default() += before - verified.len();
+  let (taken, left): (Vec<Signed>, Vec<Signed>) =
+    verified.into_iter().partition(|s| used.contains(&s.hash()));
+  if !left.is_empty() {
+    *dropped.entry("not taken").or_default() += left.len();
   }
-  Ingested {
-    statements: verified,
+  pending.extend(left);
+  pending.sort_by(|a, b| (a.hash(), &a.sig).cmp(&(b.hash(), &b.sig)));
+  Ok(Ingested {
+    statements: taken,
+    pending,
     dropped,
-  }
+  })
 }

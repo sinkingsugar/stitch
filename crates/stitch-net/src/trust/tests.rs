@@ -861,7 +861,7 @@ fn junk_records_change_nothing_and_overflow_nothing() {
   for _ in 0..8 {
     rng.shuffle(&mut raw);
     let mut cache = Cache::default();
-    let got = ingest(&b.pin, raw.iter().map(Vec::as_slice), &mut cache);
+    let got = ingest(&b.pin, raw.iter().map(Vec::as_slice), &mut cache).unwrap();
     assert_eq!(got.statements.len(), good.len(), "{:?}", got.dropped);
     let mut want: Vec<Signed> = good.iter().map(|s| (*s).clone()).collect();
     want.sort_by_key(|s| s.hash());
@@ -891,7 +891,7 @@ fn ingest_keeps_the_roster() {
     let w = world(seed, 36);
     let raw: Vec<Vec<u8>> = w.statements.iter().map(Signed::to_bytes).collect();
     let mut cache = Cache::default();
-    let got = ingest(&w.pin, raw.iter().map(Vec::as_slice), &mut cache);
+    let got = ingest(&w.pin, raw.iter().map(Vec::as_slice), &mut cache).unwrap();
     let a = evaluate(&w.pin, &w.statements).unwrap();
     let b = evaluate(&w.pin, &got.statements).unwrap();
     assert_eq!(a.access, b.access, "seed {seed}");
@@ -902,6 +902,141 @@ fn ingest_keeps_the_roster() {
     assert_eq!(a.devices, b.devices, "seed {seed}");
     assert_eq!(a.name_clashes, b.name_clashes, "seed {seed}");
   }
+}
+
+/// Fable's note on `ingest`: its memory is bounded before anything is
+/// verified. Past the records or bytes a pass may read it is refused whole
+/// (`Overflow`, never truncated); a body that can be judged keeps one
+/// signature however many are flooded on it; one whose signer is named
+/// nowhere keeps at most `pending_variants`, past which the pass is
+/// refused too.
+#[test]
+fn ingest_bounds_its_memory_before_verifying() {
+  let d = devs();
+  let b = base();
+  let (seed, phone, out) = (&d[0], &d[1], &d[6]);
+  let p_in = admit(&seed.key, phone, phone.key.public(), 1, b.g.hash());
+  let good = [&b.g, &b.seed_in, &p_in];
+  let raw: Vec<Vec<u8>> = good.iter().map(|s| s.to_bytes()).collect();
+  let size: usize = good.iter().map(|s| s.size()).sum();
+  let tight = IngestLimits {
+    records: 3,
+    bytes: size,
+    pending_variants: 2,
+  };
+  let mut cache = Cache::default();
+  let got = ingest_with(&b.pin, raw.iter().map(Vec::as_slice), &mut cache, &tight).unwrap();
+  assert_eq!(got.statements.len(), 3);
+
+  // One record more, junk or not: refused whole.
+  let mut more = raw.clone();
+  more.push(vec![0xff; 8]);
+  assert_eq!(
+    ingest_with(&b.pin, more.iter().map(Vec::as_slice), &mut cache, &tight),
+    Err(Overflow::Statements(3))
+  );
+  // One byte more.
+  let bytes = IngestLimits {
+    records: 10,
+    bytes: size - 1,
+    ..tight
+  };
+  assert_eq!(
+    ingest_with(&b.pin, raw.iter().map(Vec::as_slice), &mut cache, &bytes),
+    Err(Overflow::Bytes(size - 1))
+  );
+
+  // A flood of signatures on a body that can be judged: one kept, the
+  // roster the same, within a handshake's one-per-body.
+  let roomy = IngestLimits {
+    records: 1000,
+    bytes: 64 << 20,
+    pending_variants: 2,
+  };
+  let mut flood = raw.clone();
+  for i in 0..200usize {
+    let mut s = p_in.clone();
+    s.sig.ml_dsa_65[i % 3000] ^= 1 + (i / 3000) as u8;
+    flood.push(s.to_bytes());
+  }
+  let got = ingest_with(&b.pin, flood.iter().map(Vec::as_slice), &mut cache, &roomy).unwrap();
+  assert_eq!(got.statements.len(), 3);
+  assert!(got.pending.is_empty());
+  assert_eq!(
+    got.statements.iter().find(|s| s.hash() == p_in.hash()),
+    Some(&p_in)
+  );
+  Limits::HANDSHAKE.check(&got.statements).unwrap();
+
+  // A body whose signer is named nowhere: its variants are pending, up to
+  // the bound.
+  let mut orphan = revoke(&out.key, phone, 1, b.g.hash());
+  orphan.sig.ed25519[0] ^= 1;
+  let mut pend = raw.clone();
+  pend.push(orphan.to_bytes());
+  orphan.sig.ed25519[1] ^= 1;
+  pend.push(orphan.to_bytes());
+  let got = ingest_with(&b.pin, pend.iter().map(Vec::as_slice), &mut cache, &roomy).unwrap();
+  assert_eq!(got.pending.len(), 2);
+  orphan.sig.ed25519[2] ^= 1;
+  pend.push(orphan.to_bytes());
+  assert!(matches!(
+    ingest_with(&b.pin, pend.iter().map(Vec::as_slice), &mut cache, &roomy),
+    Err(Overflow::Signatures(_))
+  ));
+}
+
+/// What `ingest` sets aside for want of an entry (here a revocation under
+/// an entry this node does not hold) is `pending`, and counts as soon as
+/// the entry comes with a peer's statements (`ingest_signed`): a node
+/// catching up in a handshake keeps its revocations.
+#[test]
+fn a_pending_revocation_counts_once_its_entry_arrives() {
+  let d = devs();
+  let b = base();
+  let (seed, phone) = (&d[0], &d[1]);
+  let h1 = entry(&seed.key, &[b.g.hash()], &[seed]);
+  let p_in = admit(&seed.key, phone, phone.key.public(), 1, h1.hash());
+  let cut = revoke(&seed.key, phone, 1, h1.hash());
+  // This node holds the genesis, its admission and the revocation.
+  let raw: Vec<Vec<u8>> = [&b.g, &b.seed_in, &cut]
+    .iter()
+    .map(|s| s.to_bytes())
+    .collect();
+  let mut cache = Cache::default();
+  let got = ingest(&b.pin, raw.iter().map(Vec::as_slice), &mut cache).unwrap();
+  assert_eq!(got.statements.len(), 2);
+  assert_eq!(
+    got.pending.iter().map(Signed::hash).collect::<Vec<_>>(),
+    vec![cut.hash()]
+  );
+  // The phone carries the entry and its admission: without the pending
+  // set it would have access; with it, it does not.
+  let carried = [h1.clone(), p_in.clone()];
+  let without = ingest_signed(
+    &b.pin,
+    got.statements.iter().chain(&carried),
+    &mut cache,
+    &IngestLimits::STORE,
+  )
+  .unwrap();
+  assert!(has(
+    &ev(&b.pin, &without.statements.iter().collect::<Vec<_>>()),
+    phone,
+    phone.key.public()
+  ));
+  let with = ingest_signed(
+    &b.pin,
+    got.statements.iter().chain(&got.pending).chain(&carried),
+    &mut cache,
+    &IngestLimits::STORE,
+  )
+  .unwrap();
+  assert!(!has(
+    &ev(&b.pin, &with.statements.iter().collect::<Vec<_>>()),
+    phone,
+    phone.key.public()
+  ));
 }
 
 // --- Review regressions: endorsed self-rotation ------------------------
