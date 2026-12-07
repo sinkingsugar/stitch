@@ -462,6 +462,7 @@ pub fn restart_node(data: &Path, exe: &Path, why: &str) -> Result<()> {
   match next(&sup, stitch_node::client::service_of(data)) {
     Next::ExitForSupervisor => {
       eprintln!("restarting ({why}): exiting for the service");
+      stitch_node::logstamp::flush();
       std::process::exit(EXIT_RESTART);
     }
     Next::StartService { kind, name } => {
@@ -651,6 +652,9 @@ async fn prove_healthy(data: PathBuf, me: String, on_trial: bool, done: Arc<Atom
         "upgrade: build {me}, on trial, does not answer on its socket after {} s: giving up for the healthy build",
         started.elapsed().as_secs()
       );
+      // In the log before the process ends (its watcher, and the user,
+      // read why it did).
+      stitch_node::logstamp::flush();
       std::process::exit(EXIT_UNHEALTHY);
     }
     if !said {

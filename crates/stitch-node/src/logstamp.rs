@@ -25,11 +25,62 @@ fn stamped(at: &str, line: &[u8]) -> Vec<u8> {
   out
 }
 
+/// A line `flush` sends through the pipe: not written to the log, it says
+/// that every line before it was.
+const FLUSH_MARK: &[u8] = b"\0logstamp: flushed";
+
+/// Whether `install` put the pipe in place (else `flush` has nothing to do).
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How many `FLUSH_MARK`s the reader has seen, for `flush` to wait on.
+static FLUSHED: (std::sync::Mutex<u64>, std::sync::Condvar) =
+  (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
 /// Copies `from` to `to` line by line, each stamped, until `from` ends.
 fn copy_stamped(from: impl std::io::Read, mut to: impl Write) {
   for line in std::io::BufReader::new(from).split(b'\n') {
     let Ok(line) = line else { break };
+    // After a line another thread had not ended yet, perhaps.
+    if let Some(before) = line.strip_suffix(FLUSH_MARK) {
+      if !before.is_empty() {
+        let _ = to.write_all(&stamped(&now(), before));
+      }
+      let _ = to.flush();
+      let (count, seen) = &FLUSHED;
+      *count.lock().expect("logstamp flush lock") += 1;
+      seen.notify_all();
+      continue;
+    }
     let _ = to.write_all(&stamped(&now(), &line));
+  }
+}
+
+/// Waits (2 s at most) for what this process wrote to stdout and stderr
+/// so far to be in the log: before `std::process::exit`, which would end
+/// the thread copying the pipe with the last lines still in it (a build
+/// giving up on its trial said so, and the log never had it).
+pub fn flush() {
+  use std::sync::atomic::Ordering;
+  if !INSTALLED.load(Ordering::SeqCst) {
+    return;
+  }
+  let _ = std::io::stdout().flush();
+  let (count, seen) = &FLUSHED;
+  let before = *count.lock().expect("logstamp flush lock");
+  // One write of less than `PIPE_BUF`: whole, after every line before it.
+  let mut mark = FLUSH_MARK.to_vec();
+  mark.push(b'\n');
+  if std::io::stderr().write_all(&mark).is_err() {
+    return;
+  }
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+  let mut now = count.lock().expect("logstamp flush lock");
+  while *now == before {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+      return;
+    }
+    now = seen.wait_timeout(now, left).expect("logstamp flush lock").0;
   }
 }
 
@@ -76,6 +127,7 @@ pub fn install() {
     let _ = std::io::stdout().flush();
     libc::dup2(write, 1);
     libc::close(write);
+    INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
     if panics >= 0 {
       libc::fcntl(panics, libc::F_SETFD, libc::FD_CLOEXEC);
       let panics = std::sync::Mutex::new(std::fs::File::from_raw_fd(panics));
@@ -112,5 +164,21 @@ mod tests {
       assert!(date.parse::<jiff::civil::DateTime>().is_ok(), "{line}");
       assert_eq!(&rest[1..], want, "{line}");
     }
+  }
+
+  #[test]
+  fn a_flush_mark_is_counted_not_written() {
+    let before = *FLUSHED.0.lock().unwrap();
+    let mut input = b"one\n".to_vec();
+    input.extend_from_slice(FLUSH_MARK);
+    input.extend_from_slice(b"\nhalf");
+    input.extend_from_slice(FLUSH_MARK);
+    input.extend_from_slice(b"\n");
+    let mut out = Vec::new();
+    copy_stamped(&input[..], &mut out);
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = text.lines().map(|l| &l[24..]).collect();
+    assert_eq!(lines, ["one", "half"], "{text}");
+    assert!(*FLUSHED.0.lock().unwrap() >= before + 2);
   }
 }

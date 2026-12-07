@@ -304,10 +304,18 @@ fn a_build_that_hangs_holding_the_lock_is_rolled_back() {
   assert!(made.success());
   node.install(&b);
 
+  // The node finds the build at its second look (2 × `WATCH_SECS`, 20 s),
+  // stops once idle (2 s) and starts it; its watchdog gives up after
+  // healthy_after + grace and a look at the socket (~9 s): ~31 s here,
+  // ~35 s beside a workspace's tests. What grows on a loaded machine is
+  // reading and copying the build (a debug `stitch` is over 1 GB): hashed
+  // when found and when it starts, copied when kept and, for the rollback
+  // (~35 s measured then), when installed back. The line must be in the
+  // log before the process exits (`logstamp::flush`: it was lost once).
   node.until("given up", 90, |n| {
     n.log().contains("giving up for the healthy build")
   });
-  node.until("rolled back", 60, |n| {
+  node.until("rolled back", 90, |n| {
     n.log().contains("restarting (rolled back to")
   });
   // The healthy build is back where the binary is; it hangs on the same

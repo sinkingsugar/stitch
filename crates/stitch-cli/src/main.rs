@@ -6310,6 +6310,8 @@ fn main() -> ExitCode {
     Ok(()) => ExitCode::SUCCESS,
     Err(e) => {
       eprintln!("stitch: {e}");
+      // A node's last words, in its log (no-op for other commands).
+      stitch_node::logstamp::flush();
       ExitCode::FAILURE
     }
   }
