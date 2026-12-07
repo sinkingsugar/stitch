@@ -92,17 +92,11 @@ pub fn devices(index: &Index) -> Vec<Device> {
 /// instant (two nodes' clocks), by the larger ID: the same one on every
 /// node, whatever order it read them in.
 fn latest_records(index: &Index) -> Vec<(Device, jiff::Timestamp)> {
-  let mut records = index.records(Some(DEVICE)).unwrap_or_default();
-  records.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
+  let records = stitch_net::fleet::active_registrations(index, DEVICE).unwrap_or_default();
   let mut out: Vec<(Device, jiff::Timestamp)> = Vec::new();
   for r in records {
     let s = |k: &str| r.fields.get(k).and_then(Value::as_str).map(str::to_owned);
     let (token, voip) = (s("token"), s("voip"));
-    if token.is_none() && voip.is_none() {
-      continue;
-    }
-    // Oldest first: a later record of a node replaces its earlier.
-    out.retain(|(d, _)| d.node != r.node);
     out.push((
       Device {
         node: r.node.clone(),

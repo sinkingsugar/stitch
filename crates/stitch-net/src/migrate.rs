@@ -366,14 +366,33 @@ fn resolve_seed(seed: &str, v1: &[Peer], local: &[Peer]) -> Resolved {
 /// A registration of a node's X25519 key in the seed's home workspace
 /// (`device`: a push token, a VoIP token or both; `seal-key`), as the
 /// seed's commit judges it.
-#[derive(Clone, Debug)]
-pub(crate) struct KeyRecord {
-  pub(crate) seal: bool,
-  pub(crate) push: bool,
-  pub(crate) voip: bool,
-  pub(crate) created: jiff::Timestamp,
-  pub(crate) key: Option<String>,
-  pub(crate) statement: Option<String>,
+#[derive(Default)]
+struct Registrations {
+  device: Option<stitch_store::IndexedRecord>,
+  seal: Option<stitch_store::IndexedRecord>,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+struct Required {
+  push: bool,
+  voip: bool,
+  seal: bool,
+}
+
+impl Registrations {
+  fn required(&self) -> Required {
+    let has = |k: &str| {
+      self
+        .device
+        .as_ref()
+        .is_some_and(|r| r.fields[k].is_string())
+    };
+    Required {
+      push: has("token"),
+      voip: has("voip"),
+      seal: self.seal.is_some(),
+    }
+  }
 }
 
 /// Whether `statement` signs `key_b64` for `node` with `bundle`, as
@@ -410,41 +429,36 @@ fn statement_ok(
     && bundle.verify(s.kind.domain(), &s.body, &s.sig)
 }
 
-/// What a node's registrations lack before the seed may publish its
-/// admission (Gpt's review): for each kind it registered (its latest push
-/// registration, its latest VoIP registration, its latest sealing key),
-/// that latest one signed by the admitted bundle. Empty: nothing lacks (a
-/// node with no registration lacks nothing).
-pub(crate) fn unsigned_registrations(
-  records: &[KeyRecord],
-  fleet: &trust::FleetId,
-  node: &NodeId,
-  bundle: &KeyBundle,
+/// The prepare snapshot is a floor: every capability active then must
+/// still be present, and every registration effective now must be signed.
+fn unsigned_registrations(
+  records: &Registrations,
+  required: &Required,
+  admission: &Admission,
 ) -> Vec<&'static str> {
-  let latest =
-    |f: &dyn Fn(&KeyRecord) -> bool| records.iter().filter(|r| f(r)).max_by_key(|r| r.created);
-  let mut out = Vec::new();
-  for (what, pick) in [
-    (
-      "push",
-      &(|r: &KeyRecord| !r.seal && r.push) as &dyn Fn(&KeyRecord) -> bool,
-    ),
-    ("voip", &|r: &KeyRecord| !r.seal && r.voip),
-    ("seal-key", &|r: &KeyRecord| r.seal),
+  let signed = |r: &stitch_store::IndexedRecord| {
+    statement_ok(
+      r.fields["statement"].as_str(),
+      r.fields["key"].as_str(),
+      &admission.fleet,
+      &admission.node,
+      &admission.bundle,
+    )
+  };
+  let current = records.required();
+  let device_ok = records.device.as_ref().is_some_and(signed);
+  let seal_ok = records.seal.as_ref().is_some_and(signed);
+  let mut lacking = Vec::new();
+  for (what, needed, present, valid) in [
+    ("push", required.push, current.push, device_ok),
+    ("voip", required.voip, current.voip, device_ok),
+    ("seal-key", required.seal, current.seal, seal_ok),
   ] {
-    if let Some(r) = latest(pick)
-      && !statement_ok(
-        r.statement.as_deref(),
-        r.key.as_deref(),
-        fleet,
-        node,
-        bundle,
-      )
-    {
-      out.push(what);
+    if (needed || present) && !(present && valid) {
+      lacking.push(what);
     }
   }
-  out
+  lacking
 }
 
 /// Whether a sync carried the home workspace (`home`): found the same, or
@@ -508,9 +522,24 @@ fn held_path(identity: &Path, endpoint: &EndpointId) -> PathBuf {
   identity.join("migrate-held").join(endpoint.to_string())
 }
 
-fn load_held(identity: &Path, endpoint: &EndpointId) -> Option<Signed> {
-  let bytes = std::fs::read(held_path(identity, endpoint)).ok()?;
-  Signed::from_bytes(&bytes).ok()
+#[derive(Serialize, Deserialize)]
+struct Held {
+  admission: Signed,
+  required: Required,
+}
+
+fn load_held(identity: &Path, endpoint: &EndpointId) -> Result<Option<Held>> {
+  let path = held_path(identity, endpoint);
+  match std::fs::read(&path) {
+    Ok(bytes) => postcard::from_bytes(&bytes)
+      .map(Some)
+      .map_err(|e| Error::Config(format!("invalid held admission: {e}"))),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    Err(source) => Err(Error::Io {
+      path: path.display().to_string(),
+      source,
+    }),
+  }
 }
 
 impl NodeState {
@@ -588,30 +617,23 @@ impl NodeState {
 
   /// `name`'s registrations in the home workspace (`device`, `seal-key`).
   /// Blocking.
-  fn key_records(&self, name: &str) -> Result<Vec<KeyRecord>> {
+  fn key_records(&self, name: &str) -> Result<Registrations> {
     let Some(home) = self.home() else {
-      return Ok(Vec::new());
+      return Ok(Registrations::default());
     };
     let mut index = self.index.lock().expect("index lock");
     index.refresh(&home)?;
-    let mut out = Vec::new();
-    for kind in [stitch_records::kinds::DEVICE, "seal-key"] {
-      for r in index.records(Some(kind))? {
-        if r.node != name {
-          continue;
-        }
-        let f = |k: &str| r.fields.get(k).and_then(|v| v.as_str()).map(str::to_owned);
-        out.push(KeyRecord {
-          seal: kind == "seal-key",
-          push: f("token").is_some(),
-          voip: f("voip").is_some(),
-          created: r.created,
-          key: f("key"),
-          statement: f("statement"),
-        });
-      }
-    }
-    Ok(out)
+    let latest = |kind| -> Result<_> {
+      Ok(
+        fleet::active_registrations(&index, kind)?
+          .into_iter()
+          .find(|r| r.node == name),
+      )
+    };
+    Ok(Registrations {
+      device: latest(stitch_records::kinds::DEVICE)?,
+      seal: latest(fleet::SEAL_KEY_KIND)?,
+    })
   }
 
   /// The seed's prepare: the admission held for `remote` (made now, or
@@ -631,13 +653,16 @@ impl NodeState {
     let fleet = self.identity().map(|i| i.pin.fleet);
     // One held under a fleet this node no longer pins (a new genesis
     // since) is of no use: made again.
-    let held = load_held(&dir, remote).filter(|h| {
-      h.decode::<Admission>()
-        .is_ok_and(|a| Some(a.fleet) == fleet)
-    });
+    let held = load_held(&dir, remote)
+      .map_err(|e| refused(e.to_string()))?
+      .filter(|h| {
+        h.admission
+          .decode::<Admission>()
+          .is_ok_and(|a| Some(a.fleet) == fleet)
+      });
     let adm = match held {
       Some(h) => {
-        let a: Admission = h.decode().map_err(|e| refused(e.to_string()))?;
+        let a: Admission = h.admission.decode().map_err(|e| refused(e.to_string()))?;
         if a.node != node || a.bundle.key_id() != bundle.key_id() || a.name != name {
           eprintln!(
             "migration: WARNING {name} ({}) asks admission for another identity than the one held \
@@ -648,7 +673,7 @@ impl NodeState {
             reason: "the seed holds an admission for another identity of this endpoint".into(),
           });
         }
-        h
+        h.admission
       }
       None => {
         let a = self
@@ -658,7 +683,15 @@ impl NodeState {
             e => refused(e.to_string()),
           })?;
         let path = held_path(&dir, remote);
-        write_durably(&path, &a.to_bytes()).map_err(|e| refused(e.to_string()))?;
+        let held = Held {
+          admission: a.clone(),
+          required: self
+            .key_records(name)
+            .map_err(|e| refused(e.to_string()))?
+            .required(),
+        };
+        let bytes = postcard::to_stdvec(&held).map_err(|e| refused(e.to_string()))?;
+        write_durably(&path, &bytes).map_err(|e| refused(e.to_string()))?;
         eprintln!(
           "migration: prepared an admission for {name} ({}), held until it confirms over /2",
           remote.fmt_short()
@@ -706,8 +739,13 @@ impl NodeState {
       let _ = std::fs::remove_file(held_path(&dir, remote));
       return Ok(());
     }
-    let held = load_held(&dir, remote).ok_or_else(|| refused("nothing prepared".into()))?;
-    let a: Admission = held.decode().map_err(|e| refused(e.to_string()))?;
+    let held = load_held(&dir, remote)
+      .map_err(|e| refused(e.to_string()))?
+      .ok_or_else(|| refused("nothing prepared".into()))?;
+    let a: Admission = held
+      .admission
+      .decode()
+      .map_err(|e| refused(e.to_string()))?;
     if a.node != node || a.bundle.key_id() != key || a.name != name {
       return Err(Msg::Conflict {
         reason: "the seed holds an admission for another identity of this endpoint".into(),
@@ -733,7 +771,10 @@ impl NodeState {
       .map(|i| i.pin)
       .ok_or_else(|| refused("no fleet pinned".into()))?;
     let records = self.key_records(name).map_err(|e| refused(e.to_string()))?;
-    let lacking = unsigned_registrations(&records, &pin.fleet, &node, &a.bundle);
+    if a.fleet != pin.fleet {
+      return Err(refused("held admission belongs to another fleet".into()));
+    }
+    let lacking = unsigned_registrations(&records, &held.required, &a);
     if !lacking.is_empty() {
       return Err(refused(format!(
         "its signed {} not here yet: sync over /2 first",
@@ -741,7 +782,7 @@ impl NodeState {
       )));
     }
     self
-      .publish_migration_admission(&held)
+      .publish_migration_admission(&held.admission)
       .map_err(|e| refused(e.to_string()))?;
     let _ = std::fs::remove_file(held_path(&dir, remote));
     // The roster now: the peer upgraded, its `/1` cut.

@@ -286,7 +286,7 @@ fn sealing_keys(index: &Index) -> BTreeMap<String, String> {
 /// `sealing_keys`, each with its signed statement when its record has one.
 fn signed_sealing_keys(index: &Index) -> BTreeMap<String, (String, Option<String>)> {
   let mut out = BTreeMap::new();
-  for r in index.records(Some(SEAL_KEY)).unwrap_or_default() {
+  for r in stitch_net::fleet::active_registrations(index, SEAL_KEY).unwrap_or_default() {
     if let Some(k) = r.fields.get("key").and_then(Value::as_str) {
       let st = r
         .fields

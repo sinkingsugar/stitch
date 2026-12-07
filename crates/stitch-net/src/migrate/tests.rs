@@ -124,6 +124,8 @@ fn on_v1(on: &T, who: &Who) -> bool {
 
 fn held(d: &Path, seed: &Who, who: &Who) -> Option<Signed> {
   load_held(&id_dir(d, seed), &who.key.public())
+    .unwrap()
+    .map(|h| h.admission)
 }
 
 async fn migrate(t: &T, seed: &T, name: &str) -> Outcome {
@@ -879,47 +881,111 @@ async fn a_failed_home_transfer_publishes_nothing_and_the_next_sync_commits() {
   assert!(key_ok(&ts, "p", "seal-key").await);
 }
 
-/// The seed's check of the signed replacements: per kind registered.
+fn push_record(t: &T, voip: bool) {
+  let name = &t.state().node;
+  let key = data_encoding::BASE64.encode(&[7; 32]);
+  let mut draft = Draft::new("device", Author::node(name.clone()))
+    .unwrap()
+    .field("token", "abcd1234")
+    .unwrap()
+    .field("key", key.as_str())
+    .unwrap();
+  if voip {
+    draft = draft.field("voip", "deadbeef").unwrap();
+  }
+  let last = t
+    .state()
+    .key_records(name.as_str())
+    .unwrap()
+    .device
+    .unwrap()
+    .created;
+  let at = last
+    .checked_add(jiff::SignedDuration::from_millis(1))
+    .unwrap()
+    .max(jiff::Timestamp::now());
+  t.home().publish_at(name, draft, at).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voip_retired_before_prepare_does_not_block_commit() {
+  let d = tempfile::tempdir().unwrap();
+  let (s, p) = (Who::new("s"), Who::new("p"));
+  let all = [&s, &p];
+  let ts = v1_node(d.path(), &s, &all).await;
+  seed_live(d.path(), &ts, &s).await;
+  let tp = v1_node(d.path(), &p, &all).await;
+  register_keys(&tp);
+  push_record(&tp, true);
+  push_record(&tp, false); // Supersedes the combined registration with push only.
+  tp.net.sync_with(ts.addr(), &home_repo()).await.unwrap();
+  let out = migrate(&tp, &ts, "s").await;
+  assert!(matches!(out, Outcome::Migrated { .. }), "{out:?}");
+  assert!(!on_v1(&ts, &p));
+  assert!(key_ok(&ts, "p", "device").await);
+  assert!(key_ok(&ts, "p", "seal-key").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_signed_push_cannot_erase_voip_required_at_prepare() {
+  let d = tempfile::tempdir().unwrap();
+  let (s, p) = (Who::new("s"), Who::new("p"));
+  let all = [&s, &p];
+  let ts = v1_node(d.path(), &s, &all).await;
+  seed_live(d.path(), &ts, &s).await;
+  let tp = v1_node(d.path(), &p, &all).await;
+  let (old_key, _) = register_keys(&tp);
+  push_record(&tp, true);
+  tp.net.sync_with(ts.addr(), &home_repo()).await.unwrap();
+  *tp.state().migration.crash.lock().unwrap() = Some(Crash::BeforePin);
+  let err = tp.net.migrate("s", Some(ts.addr())).await.unwrap_err();
+  assert!(err.to_string().contains("suspended"), "{err}");
+  let prepared = held(d.path(), &s, &p).unwrap();
+  push_record(&tp, false);
+  *tp.state().migration.crash.lock().unwrap() = None;
+  let out = migrate(&tp, &ts, "s").await;
+  assert!(
+    matches!(&out, Outcome::Refused(r) if r.contains("signed voip not here")),
+    "{out:?}"
+  );
+  assert_eq!(held(d.path(), &s, &p), Some(prepared));
+  assert!(
+    !trust_of(&ts)
+      .await
+      .roster
+      .as_ref()
+      .unwrap()
+      .access
+      .values()
+      .any(|m| m.name == "p")
+  );
+  assert!(on_v1(&ts, &p));
+  assert!(ts.state().device_key_ok("p", &old_key, None));
+  push_record(&tp, true); // Re-signing must keep both tokens in the effective record.
+  let out = migrate(&tp, &ts, "s").await;
+  assert!(matches!(out, Outcome::Migrated { .. }), "{out:?}");
+  assert!(held(d.path(), &s, &p).is_none());
+  assert!(!on_v1(&ts, &p));
+  assert!(key_ok(&ts, "p", "device").await);
+  assert!(key_ok(&ts, "p", "seal-key").await);
+}
+
 #[test]
-fn the_seed_commits_only_with_every_registration_signed() {
+fn another_bundles_signature_is_not_a_replacement() {
   let secret = trust::SecretBundle::generate();
   let node = NodeId::generate();
   let fleet = trust::FleetId::generate();
   let x = [5u8; 32];
   let key = data_encoding::BASE64.encode(&x);
-  let signed =
-    data_encoding::BASE64.encode(&crate::fleet::device_key(fleet, node, &secret, x).to_bytes());
   let other = trust::SecretBundle::generate();
-  let wrong =
-    data_encoding::BASE64.encode(&crate::fleet::device_key(fleet, node, &other, x).to_bytes());
-  let at = |s| jiff::Timestamp::from_second(s).unwrap();
-  let rec = |push, voip, seal, t, st: Option<&String>| KeyRecord {
-    seal,
-    push,
-    voip,
-    created: at(t),
-    key: Some(key.clone()),
-    statement: st.cloned(),
-  };
-  let check = |rs: &[KeyRecord]| unsigned_registrations(rs, &fleet, &node, secret.public());
-  // Push and VoIP registered on v1 (one record, as `apns` writes them).
-  let v1 = rec(true, true, false, 1, None);
-  assert_eq!(check(std::slice::from_ref(&v1)), ["push", "voip"]);
-  // Only the push replacement came: refused.
-  let push_only = rec(true, false, false, 2, Some(&signed));
-  assert_eq!(check(&[v1.clone(), push_only]), ["voip"]);
-  // Both: committed.
-  let both = rec(true, true, false, 2, Some(&signed));
-  assert!(check(&[v1.clone(), both.clone()]).is_empty());
-  // Signed by another bundle: not a replacement.
-  let forged = rec(true, true, false, 3, Some(&wrong));
-  assert_eq!(check(&[v1, both, forged]), ["push", "voip"]);
-  // None registered (a desktop): committed.
-  assert!(check(&[]).is_empty());
-  // A sealing key: its own replacement.
-  let seal = rec(false, false, true, 1, None);
-  assert_eq!(check(std::slice::from_ref(&seal)), ["seal-key"]);
-  assert!(check(&[seal, rec(false, false, true, 2, Some(&signed))]).is_empty());
+  let wrong = data_encoding::BASE64.encode(&fleet::device_key(fleet, node, &other, x).to_bytes());
+  assert!(!statement_ok(
+    Some(&wrong),
+    Some(&key),
+    &fleet,
+    &node,
+    secret.public()
+  ));
 }
 
 /// The joiner's check of its sync: the home workspace found the same, or

@@ -62,7 +62,32 @@ pub fn now_ms() -> i64 {
 }
 
 /// The kind of a node's sealing-key record (design §2.19).
-const SEAL_KEY_KIND: &str = "seal-key";
+pub const SEAL_KEY_KIND: &str = "seal-key";
+
+/// The effective registrations, one whole record per node. A `device`
+/// with neither token (or a `seal-key` without a key) isn't a registration.
+/// Never merge a superseded token back into the current APNs registration.
+pub fn active_registrations(
+  index: &stitch_store::Index,
+  kind: &str,
+) -> Result<Vec<stitch_store::IndexedRecord>> {
+  let mut records = index.records(Some(kind))?;
+  // Index::records orders by (created, id); take the first eligible
+  // record per node from the end, then restore chronological order.
+  let mut seen = std::collections::BTreeSet::new();
+  records.reverse();
+  records.retain(|r| {
+    let has = |k: &str| r.fields[k].is_string();
+    let eligible = match kind {
+      kinds::DEVICE => has("token") || has("voip"),
+      SEAL_KEY_KIND => has("key"),
+      _ => false,
+    };
+    eligible && seen.insert(r.node.clone())
+  });
+  records.reverse();
+  Ok(records)
+}
 
 fn b64(s: &Signed) -> String {
   data_encoding::BASE64.encode(&s.to_bytes())
@@ -815,13 +840,9 @@ impl NodeState {
       let latest = {
         let mut index = self.index.lock().expect("index lock");
         index.refresh(&home)?;
-        let mut rs: Vec<_> = index
-          .records(Some(kind))?
+        active_registrations(&index, kind)?
           .into_iter()
-          .filter(|r| r.node == self.node.as_str())
-          .collect();
-        rs.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
-        rs.pop()
+          .find(|r| r.node == self.node.as_str())
       };
       let Some(r) = latest else { continue };
       let Some(key) = r.fields.get("key").and_then(|v| v.as_str()) else {
@@ -846,6 +867,7 @@ impl NodeState {
               && d.node == v2.id.node
               && d.key == v2.id.secret.key_id()
               && d.x25519 == x
+              && s.endorsement.is_none()
               && v2
                 .id
                 .secret
@@ -875,7 +897,7 @@ impl NodeState {
         ));
       }
       // After the record it replaces, so it is the latest.
-      let now = jiff::Timestamp::now();
+      let now = stitch_records::millis(jiff::Timestamp::now());
       let at = if r.created >= now {
         r.created
           .checked_add(jiff::SignedDuration::from_millis(1))
