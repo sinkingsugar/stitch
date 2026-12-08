@@ -247,7 +247,7 @@ impl Eq for DigestSettings {}
 ///
 /// ```toml
 /// [images]
-/// model = "gemini/gemini-3-pro-image"   # default: gemini/gemini-3.1-flash-image
+/// model = "gemini/gemini-3-pro-image"   # default: gemini/gemini-nano-banana-3
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

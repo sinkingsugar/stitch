@@ -1212,6 +1212,101 @@ async fn gemini_replays_its_own_turns_and_makes_images_on_image_models() {
 }
 
 #[tokio::test]
+async fn gemini_nano_banana_3_options_and_no_max_output_tokens() {
+  let png_base = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+  let png_mask = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 5, 6, 7, 8];
+  let (base, seen) = serve(vec![
+    // Even when models.get reports outputTokenLimit, image models omit maxOutputTokens.
+    status(
+      200,
+      json!({"name": "models/gemini-nano-banana-3", "inputTokenLimit": 131_072,
+             "outputTokenLimit": 65_536, "thinking": true}),
+      "",
+    ),
+    data_sse(&[json!({"candidates": [{"content": {"parts": [
+      {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}},
+      {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+    ]}, "finishReason": "STOP"}]})]),
+    // Second call: masked edit.
+    data_sse(&[json!({"candidates": [{"content": {"parts": [
+      {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+    ]}, "finishReason": "STOP"}]})]),
+    // Third call: upscale with no prompt.
+    data_sse(&[json!({"candidates": [{"content": {"parts": [
+      {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+    ]}, "finishReason": "STOP"}]})]),
+  ])
+  .await;
+  let p = Provider::Gemini(gemini(&base));
+
+  // 1. Transparent background + 2K + multi-layer response + no maxOutputTokens.
+  let out = p
+    .generate_image(&stitch_providers::images::ImageRequest {
+      model: "gemini-nano-banana-3".into(),
+      prompt: "Split into foreground and background layers.".into(),
+      images: vec![("image/png".into(), png_base.clone())],
+      aspect_ratio: Some("4:1".into()),
+      size: Some("2K".into()),
+      background: Some("transparent".into()),
+      mask: None,
+      task: None,
+    })
+    .await
+    .unwrap();
+  assert_eq!(out.images.len(), 2);
+  let b1 = seen.lock().unwrap()[1].body.clone();
+  assert!(b1["generationConfig"].get("maxOutputTokens").is_none());
+  assert_eq!(
+    b1["generationConfig"]["imageConfig"],
+    json!({"aspectRatio": "4:1", "imageSize": "2K", "background": "TRANSPARENT"})
+  );
+
+  // 2. Hard mask editing: BASE_IMAGE + MASK metadata on the two image parts.
+  p.generate_image(&stitch_providers::images::ImageRequest {
+    model: "gemini-nano-banana-3".into(),
+    prompt: "Replace masked area with a blue mug.".into(),
+    images: vec![("image/png".into(), png_base.clone())],
+    aspect_ratio: None,
+    size: Some("2K".into()),
+    background: None,
+    mask: Some(("image/png".into(), png_mask)),
+    task: None,
+  })
+  .await
+  .unwrap();
+  let b2 = seen.lock().unwrap()[2].body.clone();
+  let parts2 = b2["contents"][0]["parts"].as_array().unwrap();
+  assert_eq!(parts2.len(), 3);
+  assert_eq!(
+    parts2[0]["imageMetadata"],
+    json!({"referenceType": "BASE_IMAGE"})
+  );
+  assert_eq!(parts2[1]["imageMetadata"], json!({"referenceType": "MASK"}));
+  assert_eq!(parts2[2]["text"], "Replace masked area with a blue mug.");
+
+  // 3. Upscale: task = UPSCALE, empty prompt sends no text part.
+  p.generate_image(&stitch_providers::images::ImageRequest {
+    model: "gemini-nano-banana-3".into(),
+    prompt: String::new(),
+    images: vec![("image/png".into(), png_base)],
+    aspect_ratio: None,
+    size: Some("4K".into()),
+    background: None,
+    mask: None,
+    task: Some("upscale".into()),
+  })
+  .await
+  .unwrap();
+  let b3 = seen.lock().unwrap()[3].body.clone();
+  let parts3 = b3["contents"][0]["parts"].as_array().unwrap();
+  assert_eq!(parts3.len(), 1);
+  assert_eq!(
+    b3["generationConfig"]["imageConfig"],
+    json!({"imageSize": "4K", "task": "UPSCALE"})
+  );
+}
+
+#[tokio::test]
 async fn gemini_refusals_and_errors() {
   let (base, _) = serve(vec![
     gemini_info("gemini-3.8-flash", 65_536),

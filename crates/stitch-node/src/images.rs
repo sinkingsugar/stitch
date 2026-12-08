@@ -269,6 +269,21 @@ pub fn resolve(blobs: &stitch_store::BlobStore, id: &str) -> Option<stitch_recor
   format!("blake3:{one}").parse().ok()
 }
 
+/// Resizes a binary PNG mask to exact `(w, h)` with nearest-neighbor sampling
+/// and encodes it as PNG (preserving mask polarity and PNG format).
+pub fn resize_mask_png(bytes: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+  let img = image::load_from_memory(bytes).map_err(|e| format!("cannot read mask: {e}"))?;
+  if img.dimensions() == (w, h) {
+    return Ok(bytes.to_vec());
+  }
+  let resized = img.resize_exact(w, h, image::imageops::FilterType::Nearest);
+  let mut out = Cursor::new(Vec::new());
+  resized
+    .write_to(&mut out, ImageFormat::Png)
+    .map_err(|e| e.to_string())?;
+  Ok(out.into_inner())
+}
+
 /// An image's width and height.
 pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
   imagesize(bytes).ok()

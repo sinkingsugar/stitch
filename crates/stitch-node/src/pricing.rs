@@ -106,10 +106,11 @@ pub fn list_price(model: &str) -> Option<(f64, f64)> {
 }
 
 /// (input, output) list prices in USD per million tokens of image models
-/// (Google's, October 2026; output at the image rate, the dearer one).
+/// (Google's, December 2026; output at the image rate, the dearer one).
 pub fn image_price(model: &str) -> Option<(f64, f64)> {
   let model = model.strip_suffix("-preview").unwrap_or(model);
   Some(match model {
+    "gemini-nano-banana-3" | "gemini-nano-banana-2.1" => (1.50, 30.0),
     "gemini-3.1-flash-image" => (0.50, 60.0),
     "gemini-3.1-flash-lite-image" => (0.50, 30.0),
     "gemini-2.5-flash-image" => (0.30, 30.0),
@@ -209,5 +210,17 @@ mod tests {
       1.32 + 3.96 + 0.044
     ));
     assert_eq!(list_price("kimi-k3.1-pro"), Some((2.0, 10.0)));
+  }
+
+  #[test]
+  fn nano_banana_models_are_priced() {
+    assert_eq!(image_price("gemini-nano-banana-3"), Some((1.50, 30.0)));
+    assert_eq!(image_price("gemini-nano-banana-2.1"), Some((1.50, 30.0)));
+    // 1K image = 1,120 output tokens at $30/M = $0.0336.
+    let u = usage(0, 1_120, 0, 0, 0);
+    assert!(close(
+      priced("gemini/gemini-nano-banana-3", &u, None).unwrap(),
+      0.0336
+    ));
   }
 }

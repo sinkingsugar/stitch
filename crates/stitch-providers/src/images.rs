@@ -18,6 +18,14 @@ pub struct ImageRequest {
   pub images: Vec<(String, Vec<u8>)>,
   /// `1:1`, `16:9`, …; `None` leaves the model's.
   pub aspect_ratio: Option<String>,
+  /// Resolution preset (`1K`, `2K`, `4K`, `8K`); `None` leaves the model's.
+  pub size: Option<String>,
+  /// Background transparency (`auto`, `opaque`, `transparent`); `None` leaves the model's.
+  pub background: Option<String>,
+  /// Binary PNG mask over `images[0]` (`(media type, bytes)`): white = edit, black = keep.
+  pub mask: Option<(String, Vec<u8>)>,
+  /// Specialized task (`upscale`, `svg_layering`); `None` lets the model decide.
+  pub task: Option<String>,
 }
 
 /// What came back.
@@ -33,8 +41,18 @@ pub struct Generated {
 
 /// The aspect ratios the tool offers (Gemini's).
 pub const ASPECT_RATIOS: &[&str] = &[
-  "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9",
+  "1:1", "1:4", "4:1", "1:8", "8:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9",
+  "21:9",
 ];
+
+/// Resolution presets the tool offers (`imageConfig.imageSize`).
+pub const SIZES: &[&str] = &["1K", "2K", "4K", "8K"];
+
+/// Background modes the tool offers (`imageConfig.background`).
+pub const BACKGROUNDS: &[&str] = &["auto", "opaque", "transparent"];
+
+/// Specialized image tasks (`imageConfig.task`).
+pub const TASKS: &[&str] = &["upscale", "svg_layering"];
 
 impl Provider {
   /// Whether `model` of this provider makes images.

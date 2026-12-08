@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stitch_providers::ToolDef;
-use stitch_providers::images::{ASPECT_RATIOS, ImageRequest};
+use stitch_providers::images::{ASPECT_RATIOS, BACKGROUNDS, ImageRequest, SIZES, TASKS};
 use stitch_records::Attachment;
 use stitch_store::BlobStore;
 
@@ -18,10 +18,11 @@ use crate::config::Config;
 use crate::tools::{Spent, ToolOutcome};
 
 /// The image model when `[images] model` names none.
-pub const DEFAULT_MODEL: &str = "gemini/gemini-3.1-flash-image";
+pub const DEFAULT_MODEL: &str = "gemini/gemini-nano-banana-3";
 
-/// Images given to the backend are fitted to this, as every image sent.
-const INPUT_SIDE: u32 = crate::images::MAX_SIDE;
+/// Images given to the backend are fitted to this (preserving 1K/2K/4K inputs
+/// for editing, masking, and 2K→8K upscaling).
+const INPUT_SIDE: u32 = 4096;
 
 /// The image model `generate_image` uses on this node (`provider/model`),
 /// or `None` when none can be asked (no key for its provider, or a model
@@ -40,22 +41,33 @@ pub(crate) fn definition(model: &str) -> ToolDef {
   ToolDef {
     name: "generate_image".into(),
     description: format!(
-      "Make an image from a prompt, or change images: name them by their IDs (`img:…`: the \
-       user's, a tool's, or ones this tool made) in `images` and say what to change. The \
-       images it makes are shown to the user in your reply, as files they keep, and come \
-       back to you with their IDs, so a later call can edit them again; the result gives each image's file on disk. Uses {model} unless \
+      "Make an image from a prompt, or edit images: name them by their IDs (`img:…`: the \
+       user's, a tool's, or ones this tool made) in `images` and say what to change. Supports \
+       transparent backgrounds (`background: \"transparent\"`), isolating objects, splitting \
+       scenes into multiple layers (returns one image per layer), hard-mask edits (`mask`), \
+       high resolution (`size`), upscaling (`task: \"upscale\"`), and layered SVGs (`task: \
+       \"svg_layering\"`). Generated images are shown to the user in your reply, as files \
+       they keep, and come back to you with their IDs and paths on disk. Uses {model} unless \
        `model` names another image model (`provider/model`)."
     ),
     input_schema: json!({
       "type": "object", "additionalProperties": false,
       "properties": {
-        "prompt": {"type": "string", "description": "What to make, or what to change in `images`."},
+        "prompt": {"type": "string",
+          "description": "What to make, or what to change in `images` (optional for `task: \"upscale\"`)."},
         "images": {"type": "array", "items": {"type": "string"},
           "description": "IDs (`img:…`) of images to edit or to work from, in order."},
         "aspect_ratio": {"type": "string", "enum": ASPECT_RATIOS},
+        "size": {"type": "string", "enum": SIZES,
+          "description": "Output resolution (`1K` default; `2K` recommended for dense text/layers; `4K`, `8K`)."},
+        "background": {"type": "string", "enum": BACKGROUNDS,
+          "description": "Background transparency (`transparent` for RGBA PNG/cutouts, `opaque`, or `auto`)."},
+        "mask": {"type": "string",
+          "description": "ID (`img:…`) of a binary PNG mask over `images[0]` (white = edit, black = keep)."},
+        "task": {"type": "string", "enum": TASKS,
+          "description": "`upscale` (no `aspect_ratio`) or `svg_layering` (returns editable SVG + PNG preview)."},
         "model": {"type": "string", "description": "Another image model, `provider/model`."}
-      },
-      "required": ["prompt"]
+      }
     }),
   }
 }
@@ -63,11 +75,20 @@ pub(crate) fn definition(model: &str) -> ToolDef {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+  #[serde(default)]
   prompt: String,
   #[serde(default)]
   images: Vec<String>,
   #[serde(default)]
   aspect_ratio: Option<String>,
+  #[serde(default)]
+  size: Option<String>,
+  #[serde(default)]
+  background: Option<String>,
+  #[serde(default)]
+  mask: Option<String>,
+  #[serde(default)]
+  task: Option<String>,
   #[serde(default)]
   model: Option<String>,
 }
@@ -93,6 +114,7 @@ pub(crate) fn extension(media_type: &str) -> &'static str {
     "image/jpeg" => "jpg",
     "image/webp" => "webp",
     "image/gif" => "gif",
+    "image/svg+xml" => "svg",
     _ => "png",
   }
 }
@@ -120,6 +142,35 @@ pub(crate) async fn generate(
       ASPECT_RATIOS.join(", ")
     ));
   }
+  if let Some(sz) = &req.size
+    && !SIZES.contains(&sz.as_str())
+  {
+    return ToolOutcome::err(format!("size is one of {}", SIZES.join(", ")));
+  }
+  if let Some(bg) = &req.background
+    && !BACKGROUNDS.contains(&bg.as_str())
+  {
+    return ToolOutcome::err(format!("background is one of {}", BACKGROUNDS.join(", ")));
+  }
+  if let Some(t) = &req.task
+    && !TASKS.contains(&t.as_str())
+  {
+    return ToolOutcome::err(format!("task is one of {}", TASKS.join(", ")));
+  }
+  let is_upscale = req.task.as_deref() == Some("upscale");
+  if is_upscale {
+    if req.images.is_empty() {
+      return ToolOutcome::err("task \"upscale\" needs at least one image in `images`");
+    }
+    if req.aspect_ratio.is_some() {
+      return ToolOutcome::err("aspect_ratio cannot be set with task \"upscale\"");
+    }
+  } else if req.prompt.trim().is_empty() {
+    return ToolOutcome::err("prompt is required");
+  }
+  if req.mask.is_some() && req.images.is_empty() {
+    return ToolOutcome::err("mask needs a base image in `images`");
+  }
   let full = req.model.clone().unwrap_or(default);
   let (provider, name, model) = match s.config.resolve_authenticated(&s.data, Some(&full)).await {
     Ok(r) => r,
@@ -129,7 +180,8 @@ pub(crate) async fn generate(
     return ToolOutcome::err(format!("{full} makes no images: name an image model"));
   }
   let mut images = Vec::new();
-  for id in &req.images {
+  let mut base_shrunk_to = None;
+  for (idx, id) in req.images.iter().enumerate() {
     let Some(hash) = crate::images::resolve(&blobs, id) else {
       return ToolOutcome::err(format!(
         "no image {id} here: use the `img:…` ID shown with it"
@@ -143,16 +195,50 @@ pub(crate) async fn generate(
       return ToolOutcome::err(format!("{id} is not an image (PNG, JPEG, GIF or WebP)"));
     };
     let fitted = match crate::images::shrink(&bytes, INPUT_SIDE) {
-      Some(f) => (f.media_type, f.data),
+      Some(f) => {
+        if idx == 0 {
+          base_shrunk_to = f.scaled.map(|s| s.to);
+        }
+        (f.media_type, f.data)
+      }
       None => (media_type.to_owned(), bytes),
     };
     images.push(fitted);
   }
+  let mask = match &req.mask {
+    Some(id) => {
+      let Some(hash) = crate::images::resolve(&blobs, id) else {
+        return ToolOutcome::err(format!(
+          "no image {id} here: use the `img:…` ID shown with it"
+        ));
+      };
+      let bytes = match std::fs::read(blobs.path(&hash)) {
+        Ok(b) => b,
+        Err(e) => return ToolOutcome::err(format!("{id}: {e}")),
+      };
+      if sniff(&bytes) != Some("image/png") {
+        return ToolOutcome::err(format!("{id} must be a PNG image to use as a mask"));
+      }
+      let data = match base_shrunk_to {
+        Some((w, h)) => match crate::images::resize_mask_png(&bytes, w, h) {
+          Ok(b) => b,
+          Err(e) => return ToolOutcome::err(format!("{id}: {e}")),
+        },
+        None => bytes,
+      };
+      Some(("image/png".to_owned(), data))
+    }
+    None => None,
+  };
   let request = ImageRequest {
     model: model.clone(),
     prompt: req.prompt,
     images,
     aspect_ratio: req.aspect_ratio,
+    size: req.size,
+    background: req.background,
+    mask,
+    task: req.task,
   };
   let made = match provider.generate_image(&request).await {
     Ok(m) => m,
@@ -217,5 +303,19 @@ pub(crate) async fn generate(
     generated,
     spent,
     ..ToolOutcome::default()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn extensions_include_svg() {
+    assert_eq!(extension("image/png"), "png");
+    assert_eq!(extension("image/jpeg"), "jpg");
+    assert_eq!(extension("image/webp"), "webp");
+    assert_eq!(extension("image/gif"), "gif");
+    assert_eq!(extension("image/svg+xml"), "svg");
   }
 }

@@ -202,7 +202,8 @@ async fn live_gemini() {
 
   // An image made, then edited in a second turn from the first's parts.
   let image_model = pick(&p, "STITCH_TEST_GEMINI_IMAGE_MODEL", |m| {
-    m.contains("flash") && m.contains("image") && !m.contains("preview")
+    m == "gemini-nano-banana-3"
+      || (m.contains("flash") && m.contains("image") && !m.contains("preview"))
   })
   .await;
   eprintln!("image model: {image_model}");
@@ -247,9 +248,13 @@ async fn live_gemini() {
   let made = p
     .generate_image(&stitch_providers::images::ImageRequest {
       model: image_model.clone(),
-      prompt: "A small green triangle on a white background.".into(),
+      prompt: "A small green triangle on a transparent background.".into(),
       images: vec![],
       aspect_ratio: Some("16:9".into()),
+      size: Some("1K".into()),
+      background: Some("transparent".into()),
+      mask: None,
+      task: None,
     })
     .await
     .expect("generate_image");
@@ -265,6 +270,10 @@ async fn live_gemini() {
         prompt: "Make the triangle purple.".into(),
         images: vec![first],
         aspect_ratio: None,
+        size: None,
+        background: None,
+        mask: None,
+        task: None,
       })
       .await
       .expect("generate_image edit");

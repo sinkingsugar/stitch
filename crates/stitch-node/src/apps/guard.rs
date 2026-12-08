@@ -358,7 +358,7 @@ impl Guard {
                spends only what can be counted"
             ));
           }
-          self.images(input, &["images"])
+          self.images(input, &["images", "mask"])
         }
         "search_web" | "browse_web" => Verdict::Run,
         // Granted with its group, priced (the grant's money counts it).

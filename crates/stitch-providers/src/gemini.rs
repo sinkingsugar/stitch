@@ -651,10 +651,14 @@ impl Gemini {
     let mut config = json!({});
     // Within the model's limit where it is known; else only a small cap
     // (titles, summaries), the model's own maximum being the default.
-    match info.output {
-      Some(o) => config["maxOutputTokens"] = json!(o.min(u64::from(r.max_tokens))),
-      None if r.max_tokens < 32_768 => config["maxOutputTokens"] = json!(r.max_tokens),
-      None => {}
+    // Nano Banana image models do not support `maxOutputTokens` and
+    // setting it can cause incomplete or failed requests.
+    if !images {
+      match info.output {
+        Some(o) => config["maxOutputTokens"] = json!(o.min(u64::from(r.max_tokens))),
+        None if r.max_tokens < 32_768 => config["maxOutputTokens"] = json!(r.max_tokens),
+        None => {}
+      }
     }
     if info.thinking.unwrap_or(!images) {
       let mut thinking = json!({"includeThoughts": true});
@@ -697,13 +701,19 @@ impl Gemini {
   }
 
   /// Makes images with an image model (`generate_image`, design §2.8,
-  /// Images): the prompt after the images it works from, one turn, the
-  /// aspect ratio asked for where one is.
+  /// Images): the prompt after the images it works from, one turn, with
+  /// any requested `imageConfig` options and mask metadata.
   pub async fn generate_image(&self, r: &crate::images::ImageRequest) -> Result<Response> {
     if !makes_images(&r.model) {
       return Err(Error::protocol(
         KIND,
         format!("{} makes no images: name an image model", r.model),
+      ));
+    }
+    if r.mask.is_some() && r.images.is_empty() {
+      return Err(Error::protocol(
+        KIND,
+        "mask needs at least one base image in `images`",
       ));
     }
     let mut content: Vec<Content> = r
@@ -714,11 +724,44 @@ impl Gemini {
         data: data.clone(),
       })
       .collect();
-    content.push(Content::Text(r.prompt.clone()));
+    if let Some((media_type, data)) = &r.mask {
+      content.push(Content::Image {
+        media_type: media_type.clone(),
+        data: data.clone(),
+      });
+    }
+    if !r.prompt.trim().is_empty() {
+      content.push(Content::Text(r.prompt.clone()));
+    }
     let request = Request::new(r.model.clone(), vec![crate::Message::user(content)]);
     let mut body = self.body(&request).await?;
+    if r.mask.is_some()
+      && let Some(parts) = body
+        .pointer_mut("/contents/0/parts")
+        .and_then(Value::as_array_mut)
+    {
+      if let Some(base) = parts.get_mut(0) {
+        base["imageMetadata"] = json!({"referenceType": "BASE_IMAGE"});
+      }
+      if let Some(mask) = parts.get_mut(r.images.len()) {
+        mask["imageMetadata"] = json!({"referenceType": "MASK"});
+      }
+    }
+    let mut img_cfg = serde_json::Map::new();
     if let Some(ratio) = &r.aspect_ratio {
-      body["generationConfig"]["imageConfig"] = json!({"aspectRatio": ratio});
+      img_cfg.insert("aspectRatio".into(), json!(ratio));
+    }
+    if let Some(size) = &r.size {
+      img_cfg.insert("imageSize".into(), json!(size));
+    }
+    if let Some(bg) = &r.background {
+      img_cfg.insert("background".into(), json!(bg.to_ascii_uppercase()));
+    }
+    if let Some(task) = &r.task {
+      img_cfg.insert("task".into(), json!(task.to_ascii_uppercase()));
+    }
+    if !img_cfg.is_empty() {
+      body["generationConfig"]["imageConfig"] = Value::Object(img_cfg);
     }
     self.send(&request, &body, &mut |_| {}).await
   }

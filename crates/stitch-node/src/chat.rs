@@ -1029,6 +1029,7 @@ fn generated_images(blobs: &BlobStore, content: &[Content], msg_n: usize) -> Res
       "image/jpeg" => "jpg",
       "image/webp" => "webp",
       "image/gif" => "gif",
+      "image/svg+xml" => "svg",
       _ => "png",
     };
     let hash = blobs.put_bytes(data)?;

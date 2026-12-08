@@ -374,8 +374,8 @@ async fn any_model_makes_images_with_generate_image_and_sees_them_after() {
   let data = dir.path().join("data");
   let made = png();
   let models = json!({"models": [
-    {"name": "models/gemini-3.1-flash-image", "supportedGenerationMethods": ["generateContent"],
-     "inputTokenLimit": 65_536, "outputTokenLimit": 32_768, "thinking": true}
+    {"name": "models/gemini-nano-banana-3", "supportedGenerationMethods": ["generateContent"],
+     "inputTokenLimit": 131_072, "outputTokenLimit": 65_536, "thinking": true}
   ]});
   let (base, seen) = serve_both(
     models,
@@ -386,7 +386,7 @@ async fn any_model_makes_images_with_generate_image_and_sees_them_after() {
       claude(
         Some((
           "generate_image",
-          json!({"prompt": "a red square", "aspect_ratio": "1:1"}),
+          json!({"prompt": "a red square", "aspect_ratio": "1:1", "background": "transparent", "size": "2K"}),
         )),
         "Drawing it.",
       ),
@@ -439,8 +439,9 @@ async fn any_model_makes_images_with_generate_image_and_sees_them_after() {
   );
   assert_eq!(
     gemini["generationConfig"]["imageConfig"],
-    json!({"aspectRatio": "1:1"})
+    json!({"aspectRatio": "1:1", "imageSize": "2K", "background": "TRANSPARENT"})
   );
+  assert!(gemini["generationConfig"].get("maxOutputTokens").is_none());
   assert!(gemini.get("tools").is_none());
   // Claude sees the image after the result, in that step and in the
   // next turn, from the reply's attachment.
@@ -461,7 +462,7 @@ async fn any_model_makes_images_with_generate_image_and_sees_them_after() {
     .unwrap()
     .to_owned();
   assert!(
-    result.starts_with("Made with gemini/gemini-3.1-flash-image: img:"),
+    result.starts_with("Made with gemini/gemini-nano-banana-3: img:"),
     "{result}"
   );
   // The result says where the image's file is on disk: the node's stored copy.
