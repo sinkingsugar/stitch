@@ -5547,12 +5547,12 @@ dependencies = [
 [[package]]
 name = "otter-core"
 version = "0.1.0"
-source = "git+https://github.com/sinkingsugar/otter#4cfbdcbcf4e1ff5d21e8ff970cbccb728dc652ad"
+source = "git+https://github.com/sinkingsugar/otter#06a199995f0fc1177b056e97cf7b7ffa91eb1116"
 
 [[package]]
 name = "otter-io"
 version = "0.1.0"
-source = "git+https://github.com/sinkingsugar/otter#4cfbdcbcf4e1ff5d21e8ff970cbccb728dc652ad"
+source = "git+https://github.com/sinkingsugar/otter#06a199995f0fc1177b056e97cf7b7ffa91eb1116"
 dependencies = [
  "otter-core",
  "reqwest",
@@ -5565,7 +5565,7 @@ dependencies = [
 [[package]]
 name = "otter-lang"
 version = "0.1.0"
-source = "git+https://github.com/sinkingsugar/otter#4cfbdcbcf4e1ff5d21e8ff970cbccb728dc652ad"
+source = "git+https://github.com/sinkingsugar/otter#06a199995f0fc1177b056e97cf7b7ffa91eb1116"
 dependencies = [
  "otter-core",
 ]
@@ -5573,7 +5573,7 @@ dependencies = [
 [[package]]
 name = "otter-sqlite"
 version = "0.1.0"
-source = "git+https://github.com/sinkingsugar/otter#4cfbdcbcf4e1ff5d21e8ff970cbccb728dc652ad"
+source = "git+https://github.com/sinkingsugar/otter#06a199995f0fc1177b056e97cf7b7ffa91eb1116"
 dependencies = [
  "otter-core",
  "otter-io",
@@ -5583,7 +5583,7 @@ dependencies = [
 [[package]]
 name = "otter-text"
 version = "0.1.0"
-source = "git+https://github.com/sinkingsugar/otter#4cfbdcbcf4e1ff5d21e8ff970cbccb728dc652ad"
+source = "git+https://github.com/sinkingsugar/otter#06a199995f0fc1177b056e97cf7b7ffa91eb1116"
 dependencies = [
  "blake2",
  "blake3",
