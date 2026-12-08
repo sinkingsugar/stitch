@@ -2248,9 +2248,9 @@ if [ "$1" = "count" ]; then
   echo "debug: connected pid=$2"
   echo "ok 12 3, 1"
 elif [ "$1" = "page" ] && [ "$3" = "1" ]; then
-  echo 'ok 5 "alpha\124beta"'
+  printf '%s\n' 'ok 5 "alpha\124beta"'
 elif [ "$1" = "page" ] && [ "$3" = "3" ]; then
-  echo 'ok 4 "gamma"'
+  printf '%s\n' 'ok 4 "gamma"'
 else
   echo "err bad args $*"
 fi
