@@ -17,6 +17,7 @@ mod helper;
 mod keys;
 mod log;
 mod pty;
+mod raw;
 mod remote;
 mod sandbox;
 mod session;
@@ -24,6 +25,7 @@ mod spawn;
 
 pub use helper::helper_main;
 pub use keys::key;
+pub use raw::{RawPty, RawPtyConfig, RawRead, RawWriteError};
 pub use regex::Regex;
 pub use remote::{BoxFuture, Remote, RemoteConfig, Resumed, remote_rc};
 pub use sandbox::Sandbox;

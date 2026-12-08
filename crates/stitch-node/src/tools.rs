@@ -1872,7 +1872,7 @@ fn noted(mut outcome: ToolOutcome, approved: bool) -> ToolOutcome {
 /// of one's own, a test's), else `stitch-shell-helper` next to this binary.
 /// Said once in the node's log when it is not there; shells then start
 /// through `/bin/sh`.
-fn shell_helper() -> Option<&'static PathBuf> {
+pub(crate) fn shell_helper() -> Option<&'static PathBuf> {
   static HELPER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
   HELPER
     .get_or_init(|| {

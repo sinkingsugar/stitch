@@ -21,17 +21,20 @@ use crate::tools::{ApprovalRequest, Approver, BoxFuture, ToolOutcome};
 /// The longest description given to the model, as for MCP tools.
 const MAX_DESCRIPTION: usize = 4_000;
 
-/// What scripts compile against: the `otter` command's catalog (built
-/// with its `sqlite` feature): core, I/O, text and `Db.Query`, and
-/// Stitch's own `Tool.Call` (`super::calls`).
+/// What scripts compile against: the `otter` command's catalog (core, I/O,
+/// text, `Db.Query`, `Process.*`/`Shell.*`), and Stitch's own `Tool.Call`
+/// (`super::calls`). Process and shell launches are governed at run time by
+/// `super::process` (`ProcessHostService` and `ProcessSandbox`).
 static CATALOG: LazyLock<Result<Catalog, String>> = LazyLock::new(|| {
   Catalog::new(&[
     otter_core::shards::CATALOG,
     otter_io::CATALOG,
     otter_text::CATALOG,
     otter_sqlite::CATALOG,
+    otter_shell::CATALOG,
     super::calls::CATALOG,
-  ])
+  ])?
+  .with_objects(&[otter_shell::OBJECTS])
 });
 
 /// The same, with a `Tool.Call` of no effects: what `otter_run`'s approval
@@ -42,8 +45,10 @@ static APPROVAL_CATALOG: LazyLock<Result<Catalog, String>> = LazyLock::new(|| {
     otter_io::CATALOG,
     otter_text::CATALOG,
     otter_sqlite::CATALOG,
+    otter_shell::CATALOG,
     super::calls::APPROVAL_CATALOG,
-  ])
+  ])?
+  .with_objects(&[otter_shell::OBJECTS])
 });
 
 /// Otter's I/O shards but its network (`Http.*`): what an app's thread's
@@ -389,6 +394,10 @@ pub struct OtterTools {
   /// The loop's capability profiles (docs/events.md): its code compiles
   /// without the shards they deny.
   pub ceiling: Option<crate::profile::Ceiling>,
+  /// Thread policy, sandbox, approver and Linux guest hooks for `Process.*`
+  /// and `Shell.*` shards (`super::process`). When `None` (app threads,
+  /// unconfigured loops), process execution is denied fail-closed.
+  pub(crate) process: Option<super::process::ProcessConfig>,
 }
 
 impl OtterTools {
@@ -580,6 +589,27 @@ impl OtterTools {
     Ok(true)
   }
 
+  /// The shard ceiling active for this thread: any capability profile's shard
+  /// rule plus `-Process.Env` in fixer mode (so fixers cannot read host
+  /// credential env vars directly via `Process.Env`).
+  fn shard_rule(&self) -> Option<crate::profile::ShardRule> {
+    let mut profiles = self
+      .ceiling
+      .as_ref()
+      .and_then(|c| c.shards())
+      .map(|r| r.0)
+      .unwrap_or_default();
+    if self.process.as_ref().is_some_and(|p| p.rules.fixer) {
+      profiles.push(crate::profile::Profile {
+        from: Some("fixer".into()),
+        shards: vec!["-Process.Env".into()],
+        trusted: true,
+        ..Default::default()
+      });
+    }
+    (!profiles.is_empty()).then_some(crate::profile::ShardRule(profiles))
+  }
+
   /// The language's own tools; `otter_run`'s `Tool.Call`s go to
   /// `dispatch` (none: there are no tools to call).
   async fn language_call(
@@ -599,7 +629,7 @@ impl OtterTools {
       "otter_describe" => return outcome(language::describe(input)),
       _ => match language::Request::parse(input, &self.cwd) {
         Ok(mut r) => {
-          r.shards = self.ceiling.as_ref().and_then(|c| c.shards());
+          r.shards = self.shard_rule();
           Arc::new(r)
         }
         Err(e) => return ToolOutcome::err(e),
@@ -638,8 +668,23 @@ impl OtterTools {
       }
       None => (None, None),
     };
+    let process = super::process::services(
+      self.process.as_ref(),
+      Some(thread),
+      read_only,
+      "otter:run",
+      tokio::runtime::Handle::try_current().ok(),
+    );
     let running = tokio::task::spawn_blocking(move || {
-      language::run(&req, &cwd, read_only, timeout, &cancel, calls)
+      language::run(
+        &req,
+        &cwd,
+        read_only,
+        timeout,
+        &cancel,
+        calls,
+        Some(process),
+      )
     });
     let waiting = super::calls::Waiting::default();
     let passed = super::calls::Passed::default();
@@ -712,9 +757,9 @@ impl OtterTools {
           .push((super::edge_talk::ENV_KEY, db.display().to_string()));
         extra.read.push(db.clone());
       }
-      // Held by a profile: its code checked against the shards it allows,
-      // before anything of it runs.
-      if let Some(rule) = self.ceiling.as_ref().and_then(|c| c.shards()) {
+      // Held by a profile (or fixer's `-Process.Env`): its code checked against
+      // the shards it allows, before anything of it runs.
+      if let Some(rule) = self.shard_rule() {
         let (origin, family) = (l.origin.clone(), l.family);
         let held = tokio::task::spawn_blocking(move || held_check(&origin, family, &rule))
           .await
@@ -737,14 +782,23 @@ impl OtterTools {
         Ok(a) => a,
         Err(why) => return ToolOutcome::err(why),
       };
+      let read_only = self.read_only || self.live.get().read_only;
+      let process = super::process::services(
+        self.process.as_ref(),
+        Some(thread),
+        read_only,
+        format!("otter:{}", l.skill),
+        tokio::runtime::Handle::try_current().ok(),
+      );
       let mut out = run(
         l.tool.clone(),
         input,
         &self.cwd,
-        self.read_only || self.live.get().read_only,
+        read_only,
         self.settings.timeout(),
         &self.scratch,
         extra,
+        Some(process),
       )
       .await;
       if approved {
@@ -767,6 +821,7 @@ impl Drop for CancelOnDrop {
 
 /// Calls `tool` with the model's arguments, on a blocking thread, its
 /// files confined to `cwd`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
   tool: Tool,
   input: &Value,
@@ -775,6 +830,7 @@ pub(crate) async fn run(
   timeout: Duration,
   scratch: &Path,
   extra: Extra,
+  process: Option<(otter_shell::ProcessSandbox, otter_shell::ProcessHostService)>,
 ) -> ToolOutcome {
   let arguments = if input.is_null() {
     String::new()
@@ -809,6 +865,16 @@ pub(crate) async fn run(
   } else {
     access
   });
+  match process {
+    Some((sandbox, host)) => {
+      services.insert(sandbox);
+      services.insert(host);
+    }
+    None => super::process::install_denied(
+      &mut services,
+      "process and shell shards are not available in this context",
+    ),
+  }
   let cancel = CancelToken::new();
   let _guard = CancelOnDrop(cancel.clone());
   let options = CallOptions {
@@ -2069,5 +2135,226 @@ mod tests {
       .await;
     println!("{}", out.output);
     assert!(out.ok, "{}", out.output);
+  }
+
+  #[tokio::test]
+  async fn skill_tool_uses_process_host_and_fixer_blocks_process_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let skill_dir = cwd.join("skills/proc/tools");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+      skill_dir.join("echo.otr"),
+      r#"
+@fn(Echo input: {input: {} env: {} working-dir: String} output: String params: {} {
+  input.input.msg | If({IsString} {ExpectString} {"hi"}) = msg
+  Process.Run("echo" args: [msg]) | String.Trim
+})
+{
+  definition: {
+    name: "proc_echo"
+    description: "Echoes a message via Process.Run."
+    parameters: {
+      type: "object"
+      properties: {msg: {type: "string"}}
+    }
+  }
+  use: "Echo"
+}
+"#,
+    )
+    .unwrap();
+    let scripts = scripts_in("proc", &cwd.join("skills/proc"));
+
+    // App threads (`family = true`) do not get `Process.*` in their catalog.
+    let family = OtterTools::new_for(&Scripts::default(), &scripts, Default::default(), true);
+    assert!(
+      family.definitions().is_empty(),
+      "app thread catalog must exclude Process.*"
+    );
+
+    // Without ProcessConfig, calling the tool fails closed at Process.Run.
+    let mut tools = OtterTools::new(&Scripts::default(), &scripts, Default::default());
+    tools.yolo = true;
+    tools.cwd = cwd.clone();
+    tools.scratch = cwd.clone();
+    tools.language = true;
+    let out = tools
+      .call(&thread(), "proc_echo", &json!({"msg": "nope"}))
+      .await;
+    assert!(!out.ok, "expected fail-closed without ProcessConfig");
+    assert!(out.output.contains("not available"), "{}", out.output);
+
+    // With ProcessConfig in sandbox mode, Process.Run works.
+    tools.process = Some(super::super::ProcessConfig {
+      rules: crate::rules::Rules {
+        mode: "sandbox".into(),
+        ..Default::default()
+      },
+      approver: None,
+      hazard: None,
+      sandbox: Some(stitch_shell::Sandbox {
+        writable: vec![cwd.clone()],
+        siblings: Vec::new(),
+        unreadable: Vec::new(),
+      }),
+      read_only_sandbox: Some(stitch_shell::Sandbox {
+        writable: Vec::new(),
+        siblings: Vec::new(),
+        unreadable: Vec::new(),
+      }),
+      cwd: cwd.clone(),
+      place_env: None,
+      redact: None,
+      guest: None,
+      guest_switch: None,
+      guest_work: None,
+      enabled: true,
+    });
+    let out = tools
+      .call(&thread(), "proc_echo", &json!({"msg": "works"}))
+      .await;
+    assert!(out.ok, "{}", out.output);
+    assert_eq!(out.output, "works");
+
+    // In fixer mode, `Process.Env` is excluded at compile time so fixers cannot
+    // inspect host credential env vars directly.
+    tools.process.as_mut().unwrap().rules.fixer = true;
+    let out = tools
+      .call(
+        &thread(),
+        "otter_run",
+        &json!({"code": "Process.Env(\"PATH\")"}),
+      )
+      .await;
+    assert!(!out.ok, "fixer should be refused Process.Env");
+    assert!(out.output.contains("Process.Env"), "{}", out.output);
+  }
+
+  #[tokio::test]
+  async fn skill_tool_paginated_process_run_under_read_only_sandbox() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let bin_dir = cwd.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let cli = bin_dir.join("query");
+    std::fs::write(
+      &cli,
+      r#"#!/bin/sh
+if [ "$1" = "count" ]; then
+  echo "debug: connected pid=$2"
+  echo "ok 12 3, 1"
+elif [ "$1" = "page" ] && [ "$3" = "1" ]; then
+  echo 'ok 5 "alpha\124beta"'
+elif [ "$1" = "page" ] && [ "$3" = "3" ]; then
+  echo 'ok 4 "gamma"'
+else
+  echo "err bad args $*"
+fi
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&cli).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&cli, perms).unwrap();
+
+    let skill_dir = cwd.join("skills/query/tools");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+      skill_dir.join("list.otr"),
+      r#"
+@fn(Query input: {args: [String] wd: String} output: String params: {} {
+  input.args = args
+  input.wd = wd
+  Process.Run("bin/query" args: args cwd: wd sandbox: {read-only: true} full: true)
+  | Take("stdout") | ExpectString | String.Split("\n") | ExpectStringSeq
+  | Filter({= l Any({l | String.Starts("ok ")} {l | String.Starts("err ")})}) = lines
+  lines | Count = n
+  n | If({Is(0)} {"err no response"} {lines | Take(n | Sub(1)) | ExpectString})
+})
+
+@fn(ListItems input: {input: {} env: {} working-dir: String} output: String params: {} {
+  input.working-dir = wd
+  input.input.pid | If({IsString} {ExpectString} {"1"}) = pid
+  {args: ["count" pid] wd: wd} | Query = head
+  head | String.Starts("ok ") | If({Is(false)} {f"count failed: {head}" | Fail} {none})
+  head | String.Replace("," "") | String.Split(" ") | ExpectStringSeq | Filter({IsNot("")}) = parts
+  parts | Take(2) | ExpectString | ParseInt = total
+  parts | Take(3) | ExpectString = flag
+
+  "" | Var(out)
+  1 | Var(i)
+  Repeat({
+    {args: ["page" pid (i | ToString)] wd: wd} | Query
+    | Regex.Replace("^ok [0-9]+ \"" "")
+    | Regex.Replace("\"$" "")
+    | String.Replace("\\124" "\n") = page
+    out | If({Is("")} {page} {f"{out}\n{page}"}) | Update(out)
+    i | Math.Add(2) | Update(i)
+  } until: {i | IsMore(total)})
+
+  f"{out}\n# total {total}, flag {flag}"
+})
+
+{
+  definition: {
+    name: "query_list"
+    description: "Fetches paginated items from bin/query in a read-only sandbox."
+    parameters: {
+      type: "object"
+      properties: {pid: {type: "string"}}
+      required: ["pid"]
+    }
+  }
+  use: "ListItems"
+}
+"#,
+    )
+    .unwrap();
+
+    let scripts = scripts_in("query", &cwd.join("skills/query"));
+    let mut tools = OtterTools::new(&Scripts::default(), &scripts, Default::default());
+    tools.yolo = true;
+    tools.cwd = cwd.clone();
+    tools.scratch = cwd.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asked_in = asked.clone();
+    tools.process = Some(super::super::ProcessConfig {
+      rules: crate::rules::Rules {
+        mode: "sandbox".into(),
+        ..Default::default()
+      },
+      approver: Some(Arc::new(move |_| {
+        asked_in.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Decision::decline(None) })
+      })),
+      hazard: None,
+      sandbox: Some(stitch_shell::Sandbox {
+        writable: vec![cwd.clone()],
+        siblings: Vec::new(),
+        unreadable: Vec::new(),
+      }),
+      read_only_sandbox: Some(stitch_shell::Sandbox {
+        writable: Vec::new(),
+        siblings: Vec::new(),
+        unreadable: Vec::new(),
+      }),
+      cwd: cwd.clone(),
+      place_env: None,
+      redact: None,
+      guest: None,
+      guest_switch: None,
+      guest_work: None,
+      enabled: true,
+    });
+    let out = tools
+      .call(&thread(), "query_list", &json!({"pid": "4242"}))
+      .await;
+    assert!(out.ok, "{}", out.output);
+    assert_eq!(out.output, "alpha\nbeta\ngamma\n# total 3, flag 1");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
   }
 }

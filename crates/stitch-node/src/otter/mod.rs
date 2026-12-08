@@ -45,9 +45,11 @@ mod decide;
 pub mod edge_talk;
 mod host;
 pub(crate) mod language;
+pub(crate) mod process;
 
 pub use host::OtterTools;
 pub(crate) use host::{Scripts, lazy_section};
+pub(crate) use process::ProcessConfig;
 
 /// The catalog scripts compile against (a capability profile's shard rule
 /// is checked over it).

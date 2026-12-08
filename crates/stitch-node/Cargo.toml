@@ -69,6 +69,9 @@ otter-text = { git = "https://github.com/sinkingsugar/otter" }
 # (edge talk's database read in place). It bundles SQLite through rusqlite
 # 0.41, the line stitch-store links.
 otter-sqlite = { git = "https://github.com/sinkingsugar/otter" }
+# `Process.*` and `Shell.*`: process execution and PTY sessions, governed by
+# Stitch's rules, approver, sandbox and (on mobile) Linux guest via ProcessHost.
+otter-shell = { git = "https://github.com/sinkingsugar/otter" }
 serde_ignored = "0.1.14"
 # The desktop's server of apps (`apps::http`), and on every target the
 # Linux guest's loopback bridge (`guest::server`, design §2.32).

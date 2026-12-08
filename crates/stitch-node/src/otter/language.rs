@@ -475,6 +475,7 @@ fn prepare(
   access: FsAccess,
   approving: bool,
   calls: Option<Arc<ToolCalls>>,
+  process: Option<(otter_shell::ProcessSandbox, otter_shell::ProcessHostService)>,
 ) -> Result<Prepared, (String, Vec<Diagnostic>)> {
   let input = req.input.as_ref();
   let program = load(req, cwd, approving).map_err(|(s, ds)| (rendered(&ds, &s), ds))?;
@@ -499,6 +500,16 @@ fn prepare(
   services.insert(access);
   if let Some(calls) = calls {
     services.insert_arc(calls);
+  }
+  match process {
+    Some((sandbox, host)) => {
+      services.insert(sandbox);
+      services.insert(host);
+    }
+    None => super::process::install_denied(
+      &mut services,
+      "process and shell shards are not available in this context",
+    ),
   }
   *mesh.services_mut() = services;
   let mut entries = Vec::new();
@@ -617,14 +628,14 @@ pub(crate) fn check(req: &Request, cwd: &Path) -> Result<String, String> {
     return Ok(ok_text(&req.name, effects, asked));
   }
   // With input: its entries composed as a run would.
-  match prepare(req, cwd, FsAccess::denied(), false, None) {
+  match prepare(req, cwd, FsAccess::denied(), false, None, None) {
     Ok(p) if req.json => Ok(format!(
       "{{\"ok\":true,\"file\":{},\"diagnostics\":[],\"effects\":{}}}",
       json_str(&req.name),
       p.effects.to_json()
     )),
     Ok(p) => {
-      let asked = prepare(req, cwd, FsAccess::denied(), true, None)
+      let asked = prepare(req, cwd, FsAccess::denied(), true, None, None)
         .map(|a| a.effects)
         .unwrap_or(p.effects);
       Ok(ok_text(&req.name, p.effects, asked))
@@ -672,7 +683,7 @@ fn ok_text(name: &str, effects: Effects, asked: Effects) -> String {
 /// (none for `Tool.Call`: each call is approved as its tool is), or why it
 /// cannot run.
 pub(crate) fn effects(req: &Request, cwd: &Path) -> Result<Effects, String> {
-  match prepare(req, cwd, FsAccess::denied(), true, None) {
+  match prepare(req, cwd, FsAccess::denied(), true, None, None) {
     Ok(p) => Ok(p.effects),
     Err((_, ds)) if req.json => Err(run_json(&req.name, &ds, &[], None)),
     Err((text, _)) => Err(text),
@@ -709,6 +720,7 @@ pub(crate) fn run(
   timeout: Duration,
   cancel: &CancelToken,
   calls: Option<Arc<ToolCalls>>,
+  process: Option<(otter_shell::ProcessSandbox, otter_shell::ProcessHostService)>,
 ) -> Result<String, String> {
   let access = FsAccess::within(cwd).unwrap_or_else(|_| FsAccess::denied());
   let access = if read_only {
@@ -717,7 +729,7 @@ pub(crate) fn run(
     access
   };
   let (ran, log) = otter_core::log::capture(|| {
-    let p = prepare(req, cwd, access, false, calls)?;
+    let p = prepare(req, cwd, access, false, calls, process)?;
     Ok::<_, (String, Vec<Diagnostic>)>(execute(p, timeout, cancel))
   });
   let ran = match ran {
@@ -754,7 +766,7 @@ pub(crate) fn check_value(
     access
   };
   let (ran, log) = otter_core::log::capture(|| {
-    let p = prepare(req, cwd, access, false, None)?;
+    let p = prepare(req, cwd, access, false, None, None)?;
     Ok::<_, (String, Vec<Diagnostic>)>(execute(p, timeout, cancel))
   });
   let ran = ran.map_err(|(text, _)| text)?;
@@ -971,7 +983,15 @@ mod tests {
   }
 
   fn run_in(v: Value, cwd: &Path, timeout: Duration) -> Result<String, String> {
-    run(&req(v, cwd), cwd, false, timeout, &CancelToken::new(), None)
+    run(
+      &req(v, cwd),
+      cwd,
+      false,
+      timeout,
+      &CancelToken::new(),
+      None,
+      None,
+    )
   }
 
   #[test]
@@ -1190,7 +1210,8 @@ mod tests {
         true,
         Duration::from_secs(5),
         &CancelToken::new(),
-        None
+        None,
+        None,
       )
       .is_err()
     );
@@ -1219,7 +1240,7 @@ mod tests {
     });
     let started = Instant::now();
     let r = req(json!({"code": "\"waiting\" | Log\nPause(30.0)"}), cwd);
-    let err = run(&r, cwd, false, Duration::from_secs(60), &cancel, None).unwrap_err();
+    let err = run(&r, cwd, false, Duration::from_secs(60), &cancel, None, None).unwrap_err();
     assert_eq!(err, "waiting\nroot: cancelled\notter_run was cancelled");
     assert!(started.elapsed() < Duration::from_secs(5));
   }
@@ -1244,6 +1265,7 @@ mod tests {
           Duration::from_secs(5),
           &CancelToken::new(),
           Some(calls),
+          None,
         )
       });
       super::super::calls::serve(

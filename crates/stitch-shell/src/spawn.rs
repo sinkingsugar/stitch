@@ -166,6 +166,13 @@ impl Child {
       .await
       .map_err(io::Error::other)?
   }
+
+  /// Waits synchronously on the current thread (used by `RawPty`'s reaper).
+  pub fn wait_blocking(mut self) -> io::Result<ExitStatus> {
+    let waiter = self.waiter.take().expect("not waited");
+    let (shell, reaped) = (self.shell, self.reaped.clone());
+    waiter.wait(shell, &reaped)
+  }
 }
 
 impl Drop for Child {

@@ -1136,6 +1136,22 @@ impl Shared {
       guest_work,
       fresh_opened: Default::default(),
     };
+    if app.is_none() {
+      otter.process = Some(crate::otter::ProcessConfig {
+        rules: shell.rules.clone(),
+        approver: shell.approver.clone(),
+        hazard: shell.hazard.clone(),
+        sandbox: shell.sandbox.clone(),
+        read_only_sandbox: shell.read_only_sandbox.clone(),
+        cwd: shell.cwd.clone(),
+        place_env: shell.place_env.clone(),
+        redact: shell.redact.clone(),
+        guest: shell.guest.clone(),
+        guest_switch: shell.guest_switch.clone(),
+        guest_work: shell.guest_work.clone(),
+        enabled: group_offered(selection, fixer, "shell") && shell.rules.mode != "off",
+      });
+    }
     NodeTools {
       shell,
       memory: self.memory.clone(),

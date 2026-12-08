@@ -185,6 +185,21 @@ impl Profile {
           )));
         }
       }
+      for e in &self.shards {
+        if let Some(pattern) = e.strip_prefix('+')
+          && let Some(shard) = otter_shell::CATALOG.iter().find(|s| {
+            std::iter::once(s.name())
+              .chain(s.desc.aliases.iter().copied())
+              .any(|n| glob(pattern, n))
+          })
+        {
+          return Err(Error::Config(format!(
+            "an untrusted profile cannot allow shard `{e}`: it takes `{}`, which runs processes \
+             or reads the host environment (never given to a turn that reads untrusted events)",
+            shard.name()
+          )));
+        }
+      }
     }
     Ok(self)
   }
@@ -208,6 +223,11 @@ impl Profile {
 
   /// Whether it lets shard `ty` be compiled in; `Err`: why not.
   pub fn allows_shard(&self, ty: &ShardType) -> std::result::Result<(), String> {
+    if !self.trusted && crate::otter::process::is_shell_shard(ty.name()) {
+      return Err(
+        "untrusted profiles never allow process or shell shards (`Process.*`, `Shell.*`)".into(),
+      );
+    }
     let names: Vec<&str> = std::iter::once(ty.name())
       .chain(ty.desc.aliases.iter().copied())
       .collect();
@@ -631,6 +651,18 @@ mod tests {
     assert!(p(serde_json::json!({"effects": ["io"], "trusted": true})).is_err());
     assert!(p(serde_json::json!({"effects": ["network"]})).is_err());
     assert!(p(serde_json::json!({"shards": ["+a b"]})).is_err());
+    for bad_shard in [
+      "+Process.Run",
+      "+Process.*",
+      "+Shell.Open",
+      "+Process.Env",
+      "+*",
+    ] {
+      assert!(
+        p(serde_json::json!({"shards": [bad_shard]})).is_err(),
+        "{bad_shard} was let into an untrusted profile"
+      );
+    }
     assert!(
       p(serde_json::json!({"tool": ["x"]})).is_err(),
       "unknown keys refused"
@@ -645,15 +677,31 @@ mod tests {
     assert!(untrusted.allows_shard(get("Math.Add")).is_ok(), "pure");
     assert!(untrusted.allows_shard(get("Http.Get")).is_ok(), "named");
     assert!(untrusted.allows_shard(get("FS.Write")).is_err(), "io");
+    assert!(untrusted.allows_shard(get("Process.Run")).is_err(), "shell");
+    assert!(untrusted.allows_shard(get("Shell.Open")).is_err(), "shell");
     assert!(
       untrusted.allows_shard(get("Tool.Call")).is_ok(),
       "a gateway"
+    );
+    let io_untrusted = p(serde_json::json!({"effects": ["io", "suspends"]})).unwrap();
+    assert!(
+      io_untrusted.allows_shard(get("Process.Run")).is_err(),
+      "untrusted never allows Process.* even with io+suspends effects"
+    );
+    assert!(
+      io_untrusted.allows_shard(get("Process.Env")).is_err(),
+      "untrusted never allows Process.Env"
+    );
+    assert!(
+      io_untrusted.allows_shard(get("Shell.Open")).is_err(),
+      "untrusted never allows Shell.*"
     );
     let timed = p(serde_json::json!({"effects": ["time", "suspends"]})).unwrap();
     assert!(timed.allows_shard(get("Pause")).is_ok());
     let trusted = p(serde_json::json!({"shards": ["-FS.*"], "trusted": true})).unwrap();
     assert!(trusted.allows_shard(get("FS.Write")).is_err());
     assert!(trusted.allows_shard(get("Http.Get")).is_ok());
+    assert!(trusted.allows_shard(get("Process.Run")).is_ok());
     let rule = ShardRule(vec![untrusted, trusted]);
     let restricted = rule.catalog(catalog).unwrap();
     assert!(restricted.get("FS.Write").is_none());
