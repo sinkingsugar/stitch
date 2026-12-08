@@ -27,8 +27,8 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
 
-const SDK_VERSION = "0.3.0-261129-61519ce";
-const SDK_SHA256 = "bc59260593b515412e072c9184256b758416d46c17f18609c5090019e2349f5c";
+const SDK_VERSION = "0.3.0-261208-e33fa0c";
+const SDK_SHA256 = "0b150f2c66cba963174b7a90ff82a08b4a1e536b022313e19a893f5f78a24926";
 // The tool image's own revision: bumped when the package set changes.
 const TOOLS_REVISION = 2;
 const PACKAGES = [

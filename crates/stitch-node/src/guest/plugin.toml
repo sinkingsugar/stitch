@@ -12,7 +12,7 @@
 # directory: the old one is removed when the new one is installed.
 
 name = "Linux shell"
-version = "0.3.0-261129-61519ce+tools2"
+version = "0.3.0-261208-e33fa0c+tools2"
 summary = """A Linux machine on this device for the agent's shell: Linux compiled to \
 WebAssembly runs unmodified Alpine Linux (aarch64) programs inside a hidden web view (on a \
 computer, headless Chrome 137 or newer). \
@@ -38,9 +38,9 @@ license = "Each package under its own license (mostly GPL, MIT and BSD): https:/
 
 [[file]]
 name = "sdk"
-url = "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261129-61519ce.tgz"
-size = 6850595
-sha256 = "bc59260593b515412e072c9184256b758416d46c17f18609c5090019e2349f5c"
+url = "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261208-e33fa0c.tgz"
+size = 6703401
+sha256 = "0b150f2c66cba963174b7a90ff82a08b4a1e536b022313e19a893f5f78a24926"
 # The npm tarball: its package/dist/ is the SDK the page loads.
 unpack = "npm"
 
