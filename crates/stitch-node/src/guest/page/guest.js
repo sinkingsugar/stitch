@@ -138,6 +138,9 @@ const handlers = {
       memoryFallbackMiB: [],
       jit: true,
       worker: true,
+      // The SMP kernel's CPUs (docs/design.md §2.32): the SDK brings up as
+      // many as the view can start threads for, and says why where it cannot.
+      cpus: 4,
       net: m.net ? { kind: "net", backend: { kind: "wisp", servers: wsBase + "wisp" } } : undefined,
     });
     vm.onOutput?.((b) => {
@@ -146,6 +149,11 @@ const handlers = {
     vm.exited.then((e) => send({ t: "exited", how: e, console: consoleTail }));
     // The first program: the guest's server answers.
     await vm.exec("true", []);
+    const st = vm.stats?.();
+    say(
+      `cpus: ${st?.cpus ?? "?"}` +
+        (st?.cpuLimit ? ` (asked for ${st.cpuLimit.requested}: ${st.cpuLimit.reason})` : ""),
+    );
     return { ms: Math.round(performance.now() - t0), transport: vm.transport ?? null };
   },
   async mount(m) {
