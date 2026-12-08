@@ -20,6 +20,7 @@ import "./digest/state";
 import { RichComposer as Composer } from "./transcript/Composer";
 import { Replies } from "./transcript/Replies";
 import { actionBlocks, replyBlocks } from "./transcript/suggested";
+import { timeBanners } from "./transcript/timestamps";
 import { Actions } from "./transcript/Actions";
 import { ScopeChips } from "./transcript/ScopePicker";
 import { chipsOf } from "./scopes";
@@ -346,6 +347,8 @@ function ThreadView() {
       </main>
     );
   if (S.homeView.value || !S.selected.value) return Nav.homeMode.value === "map" ? null : <Home lead={<HomeSwitch />} />;
+  // Smart timestamp banners (design §2.3): first message, day change, or >= 1h gap.
+  const stamps = timeBanners(items);
   if (!t) {
     // A thread outside the list's window: its transcript shows while its
     // row is read (`Threads { thread }`).
@@ -358,7 +361,10 @@ function ThreadView() {
           <div class="hctl"><span class="meta">{S.selected.value}</span></div>
         </header>
         <div class="transcript" ref={box}>
-          {items.map((e, i) => <Row key={keys[i]} e={e} />)}
+          {items.map((e, i) => {
+            const stamp = stamps.get(i);
+            return <Fragment key={keys[i]}>{stamp && <div class="tstamp" title={stamp.full}><span>{stamp.label}</span></div>}<Row e={e} /></Fragment>;
+          })}
         </div>
         {S.error.value && <div class="err" onClick={() => (S.error.value = null)}>{S.error.value}</div>}
       </main>
@@ -388,11 +394,12 @@ function ThreadView() {
         <DigestBlock key={t.id} thread={t.id} />
         <Earlier box={box} />
         {items.map((e, i) => {
+          const stamp = stamps.get(i);
           const b = blocks.get(i);
           const a = sets.get(i);
           // The call itself is not shown: its buttons stand for it.
           const call = e.kind === "tool" && (!!e.replies?.length || (!!e.actions?.length && e.result?.ok !== false));
-          return <Fragment key={keys[i]}>{!call && <Row e={e} />}{a && <Actions b={a} thread={t.id} />}{b && <Replies b={b} onPick={(text) => void S.send(text)} />}</Fragment>;
+          return <Fragment key={keys[i]}>{stamp && <div class="tstamp" title={stamp.full}><span>{stamp.label}</span></div>}{!call && <Row e={e} />}{a && <Actions b={a} thread={t.id} />}{b && <Replies b={b} onPick={(text) => void S.send(text)} />}</Fragment>;
         })}
         <Working t={t} />
       </div>

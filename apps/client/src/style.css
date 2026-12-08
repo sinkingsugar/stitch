@@ -76,6 +76,10 @@ details pre { margin: 8px 0 2px; max-height: 300px; overflow: auto; font: 12px/1
 details.tool.bad { border-color: rgba(239,112,109,.5); } details.tool.run summary::after { content: " …"; color: var(--mint); }
 details.think { font-style: italic; }
 .note { color: var(--ink2); font-size: 12px; text-align: center; }
+.tstamp { display: flex; align-items: center; gap: 10px; color: var(--ink2); font-size: 11.5px; opacity: .78; margin: 8px 0 0; user-select: none; }
+.tstamp:first-child { margin-top: 0; }
+.tstamp::before, .tstamp::after { content: ""; flex: 1; border-top: 1px solid var(--edge); opacity: .55; }
+.tstamp span { white-space: nowrap; }
 .compacted { color: var(--ink2); font-size: 12px; margin: 6px 0; }
 .compacted .cline { display: flex; align-items: center; gap: 8px; }
 .compacted .cline::before, .compacted .cline::after { content: ""; flex: 1; border-top: 1px solid var(--line, rgba(127,127,127,.35)); }

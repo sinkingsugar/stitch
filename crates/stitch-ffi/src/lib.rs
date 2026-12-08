@@ -644,6 +644,10 @@ pub struct Entry {
   /// shown as foreign.
   #[uniffi(default = false)]
   pub shared: bool,
+  /// When the entry happened, in seconds since the epoch (`None` for
+  /// entries without a time, such as tool calls and results).
+  #[uniffi(default = None)]
+  pub at: Option<i64>,
 }
 
 /// Where a fork leaves the thread it continues (a `forked` entry).
@@ -4096,6 +4100,7 @@ impl Stitch {
         source_id: e.source.as_ref().and_then(|(_, m)| m.clone()),
         in_context: e.context,
         shared: e.shared,
+        at: e.at.map(|t| t.as_second()),
         replies: e
           .replies
           .iter()

@@ -231,14 +231,18 @@ fn a_compacted_chat_reads_as_one_conversation_in_the_app() {
   assert!(
     entries[..d]
       .iter()
-      .any(|e| e.text == "hello" && e.id.is_none())
+      .any(|e| e.text == "hello" && e.id.is_none() && e.at.is_some_and(|t| t > 0))
   );
-  assert!(entries[d + 1..].iter().any(|e| e.text.contains("Second.")));
+  assert!(
+    entries[d + 1..]
+      .iter()
+      .any(|e| e.text.contains("Second.") && e.at.is_some_and(|t| t > 0))
+  );
   assert!(entries.iter().filter(|e| e.compaction.is_some()).count() == 1);
   // What a chat shows first: the transcript's last entries, read from the
   // newest thread of the chain back (`lineage_tail`), entry for entry the
   // whole one's end, at every length; and whether more come before.
-  let key = |e: &stitch_ffi::Entry| (e.who.clone(), e.text.clone(), e.id.clone());
+  let key = |e: &stitch_ffi::Entry| (e.who.clone(), e.text.clone(), e.id.clone(), e.at);
   for n in 1..=entries.len() + 1 {
     let tail = wait(stitch.clone().transcript_tail(new.clone(), n as u32)).unwrap();
     let from = entries.len().saturating_sub(n);
