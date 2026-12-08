@@ -112,9 +112,9 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
     ToolDef {
       name: "otter_search".into(),
       description: "Search the Otter catalog (the shards code and tools here can use: the core, \
-        `Http.*`, `FS.*`, `Regex.*`, `Hash.*` and more) by name, alias or summary, as `otter \
-        search <text>` does, best first. Each match is `Name (input -> output): summary`. Never \
-        guess a shard: search, then otter_describe it."
+        `Http.*`, `FS.*`, `Process.*`, `Shell.*`, `Regex.*`, `Hash.*` and more) by name, alias or \
+        summary, as `otter search <text>` does, best first. Each match is `Name (input -> output): \
+        summary`. Never guess a shard: search, then otter_describe it."
         .into(),
       input_schema: json!({
         "type": "object", "additionalProperties": false,

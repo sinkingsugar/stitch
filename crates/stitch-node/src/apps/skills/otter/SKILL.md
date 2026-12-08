@@ -168,6 +168,33 @@ page | Count
 // effects: io, time, suspends
 ```
 
+### Processes and shells (`Process.*`, `Shell.*`)
+
+`Process.Run` (argv, no shell), `Process.Shell` (a shell command line),
+`Process.Sandbox` (tighten the OS sandbox for the rest of the mesh), and
+persistent PTY sessions (`Shell.Open`, `Shell.Exec`, `Shell.Send`,
+`Shell.WaitFor`, `Shell.Read`, `Shell.Close`) are in the catalog for
+`otter_run` and skill tools (search and describe them first).
+
+```otter
+Process.Run("git" args: ["status" "--short"] sandbox: {read-only: true})
+// effects: io, time, suspends
+```
+
+- **Same rules as the shell tool:** every launch goes through the thread's
+  shell rules, hazard guard, OS sandbox, place `[env]`, and approver (a
+  command reaching beyond the sandbox asks; read-only threads refuse
+  writing commands and `Shell.Open`). Scripts may only narrow the
+  thread's sandbox (`sandbox: {read-only: true}` or `Process.Sandbox`),
+  never widen it.
+- **Where they are refused:** schedule `check`s, event `filter`s, app
+  threads, and untrusted event profiles cannot launch processes or shells.
+  On mobile nodes without local process spawning, `Process.Run` and
+  `Process.Shell` delegate to the thread's Linux guest VM when enabled.
+- **Use `Process.Run` over `Process.Shell`** whenever arguments come from
+  tool inputs, to avoid shell quoting and injection bugs. Pass `full: true`
+  when you need `{code stdout stderr}` instead of failing on non-zero exit.
+
 ### The thread's tools from code: `Tool.Call`
 
 In `otter_run`, `Tool.Call` calls any tool this thread has, by name, as if
