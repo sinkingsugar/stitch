@@ -2,11 +2,9 @@
 //! migration*): an already-paired v1 fleet moves to v2 in place, with no
 //! ticket, no QR code and no prompt, under the trust it already has.
 //!
-//! - **One designated seed**, named in trusted local configuration
-//!   (`[fleet] migration_seed`, or the app's build configuration through
-//!   the host): never the first peer that answers, never a record. The
-//!   seed makes the genesis live (the host's job) and serves this ALPN; a
-//!   node of its frozen legacy list dials it.
+//! - **Seed discovery** probes the inherited v1 roster (including synced
+//!   records), checking live proofs before selecting a unique genesis.
+//!   A local configuration override can restrict this to a designated seed.
 //! - **Inherited trust:** the seed admits only a live connection from an
 //!   endpoint on its frozen legacy list (not upgraded, not removed),
 //!   under the name it knows that peer by; the joiner accepts only the
@@ -99,6 +97,7 @@ pub(crate) enum Crash {
 enum Op {
   Prepare,
   Commit,
+  Probe,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -186,6 +185,7 @@ fn transcript(
   put(match op {
     Op::Prepare => b"prepare",
     Op::Commit => b"commit",
+    Op::Probe => b"probe",
   });
   put(e);
   put(&pin.fleet.0);
@@ -913,7 +913,7 @@ impl MigrateHandler {
     .await
     .map_err(Error::net)?;
     let known = match op {
-      Op::Prepare => frozen,
+      Op::Prepare | Op::Probe => frozen,
       Op::Commit => frozen.or(member),
     };
     let reason = match &known {
@@ -954,6 +954,10 @@ impl MigrateHandler {
       },
     )
     .await?;
+    if op == Op::Probe {
+      let _ = s.finish();
+      return Ok(()); // A proof only: no admission or registration snapshot.
+    }
     let sig = match recv(&mut r, MAX_SMALL).await? {
       Msg::JoinerProof { sig } => sig,
       _ => return Err(Error::Protocol("expected JoinerProof".into())),
@@ -973,6 +977,7 @@ impl MigrateHandler {
     let _one = state.migration.lock.lock().await;
     let st = state.clone();
     let reply = tokio::task::spawn_blocking(move || match op {
+      Op::Probe => unreachable!("probe already answered"),
       Op::Prepare => st
         .migration_prepare(&remote, &name, node, &bundle)
         .map(|welcome| Msg::Prepared { welcome }),
@@ -1005,7 +1010,7 @@ fn check_seed(
   statements: &[Signed],
   seed: &NodeId,
   endpoint: &EndpointId,
-) -> Result<(FleetPin, KeyBundle)> {
+) -> Result<(FleetPin, KeyBundle, Option<String>)> {
   let g = statements
     .iter()
     .find(|s| {
@@ -1038,7 +1043,7 @@ fn check_seed(
       "the seed's admission names another v1 endpoint than the designated seed's".into(),
     ));
   }
-  Ok((pin, m.bundle.clone()))
+  Ok((pin, m.bundle.clone(), g.decode::<trust::Authority>()?.home))
 }
 
 /// Tests: whether the joiner skips the home transfer (`/2` only), and
@@ -1059,6 +1064,7 @@ fn transfer_hooks(_: &NodeState) -> (bool, bool) {
 
 /// How an exchange with the seed ended.
 enum Reply {
+  Offered(Hash),
   Prepared(Box<(Welcome, FleetPin)>),
   Committed,
   Refused(String),
@@ -1075,6 +1081,15 @@ impl Net {
   /// time to time until it is done or paused; a failure on the way leaves
   /// this node as it was, on `/1`.
   pub async fn migrate(&self, seed: &str, addr: Option<EndpointAddr>) -> Result<Outcome> {
+    self.migrate_with(Some(seed), addr).await
+  }
+
+  /// Default public builds discover the seed among their existing v1 peers.
+  pub async fn discover_migration(&self) -> Result<Outcome> {
+    self.migrate_with(None, None).await
+  }
+
+  async fn migrate_with(&self, seed: Option<&str>, addr: Option<EndpointAddr>) -> Result<Outcome> {
     let state = self.state().clone();
     let Some(dir) = state.identity_dir().map(Path::to_owned) else {
       return Err(Error::Config("no identity directory".into()));
@@ -1085,23 +1100,78 @@ impl Net {
       return Ok(Outcome::Paused(p.clone()));
     }
     let me = self.endpoint().id();
-    if seed == state.node.as_str() || seed == me.to_string() {
+    if seed.is_some_and(|s| s == state.node.as_str() || s == me.to_string()) {
       return Ok(Outcome::IsSeed);
+    }
+    let incomplete = matches!(journal.state.as_deref(), Some("prepared" | "pinned"));
+    if seed.is_none() && !incomplete && dir.join("fleet.toml").try_exists().map_err(Error::net)? {
+      return Ok(Outcome::Done);
     }
     let st = state.clone();
     let (v1, local) =
       tokio::task::spawn_blocking(move || -> Result<_> { Ok((st.v1_peers()?, st.local_peers()?)) })
         .await
         .map_err(Error::net)??;
-    // The designated seed, from trusted configuration; nothing else is
-    // ever asked. An endpoint ID is taken as it is (one of this node's v1
-    // peers); a name only from the local list (`peers.toml`), never from
-    // records, which anyone who can write one could plant (Fable's
-    // review): one match, or nothing is done.
-    let peer = match resolve_seed(seed, &v1, &local) {
-      Resolved::One(p) => p,
-      Resolved::None(why) => return Ok(Outcome::Refused(why)),
-      Resolved::Several(why) => return Ok(self.pause(&dir, &mut journal, why)),
+    let mut expected = journal.genesis();
+    if incomplete && (journal.seed.is_none() || expected.is_none()) {
+      return Ok(self.pause(
+        &dir,
+        &mut journal,
+        "incomplete migration journal lacks a valid seed or genesis".into(),
+      ));
+    }
+    let peer = if let Some(seed) = seed.or(journal.seed.as_deref()) {
+      match resolve_seed(seed, &v1, &local) {
+        Resolved::One(p) => p,
+        Resolved::None(why) => return Ok(Outcome::Refused(why)),
+        Resolved::Several(why) => return Ok(self.pause(&dir, &mut journal, why)),
+      }
+    } else {
+      use futures_util::{StreamExt, stream};
+      let mut seen = BTreeSet::from([me]);
+      let candidates: Vec<_> = v1
+        .into_iter()
+        .filter_map(|p| {
+          let addr = p.addr().ok()?;
+          seen.insert(addr.id).then_some((p, addr))
+        })
+        .collect();
+      if candidates.is_empty() {
+        return Ok(Outcome::Done);
+      }
+      // Probe with throwaway credentials, never creating a local identity file.
+      let ephemeral = Local {
+        node: NodeId::generate(),
+        secret: trust::SecretBundle::generate(),
+        dir: dir.clone(),
+      };
+      let probe = &ephemeral;
+      let mut offers = stream::iter(candidates)
+        .map(|(p, addr)| async move {
+          match self.exchange(Op::Probe, &addr, &addr.id, probe, None).await {
+            Ok(Reply::Offered(genesis)) => Some((p, genesis)),
+            _ => None,
+          }
+        })
+        .buffer_unordered(8);
+      let mut chosen = None;
+      while let Some(offer) = offers.next().await {
+        if let Some((peer, genesis)) = offer {
+          if expected.is_some_and(|g| g != genesis) {
+            return Ok(self.pause(
+              &dir,
+              &mut journal,
+              "paired migration seeds offer different geneses".into(),
+            ));
+          }
+          expected = Some(genesis);
+          chosen.get_or_insert(peer);
+        }
+      }
+      let Some(peer) = chosen else {
+        return Ok(Outcome::Done);
+      };
+      peer
     };
     let seed_id = peer.endpoint_id()?;
     if let Some(j) = journal.seed.clone()
@@ -1146,7 +1216,7 @@ impl Net {
     // Phase A: the seed holds an admission for this node.
     let local = Local::load_or_create(&dir)?;
     let reply = match self
-      .exchange(Op::Prepare, &target, &seed_id, &local, journal.genesis())
+      .exchange(Op::Prepare, &target, &seed_id, &local, expected)
       .await
     {
       Ok(r) => r,
@@ -1156,7 +1226,7 @@ impl Net {
       Reply::Prepared(b) => *b,
       Reply::Refused(r) => return Ok(Outcome::Refused(r)),
       Reply::Conflict(r) => return Ok(self.pause(&dir, &mut journal, r)),
-      Reply::Committed => return Ok(Outcome::Later("unexpected reply".into())),
+      Reply::Offered(_) | Reply::Committed => return Ok(Outcome::Later("unexpected reply".into())),
     };
     // What the seed offers must be this node, in this home workspace.
     let adm: Admission = welcome
@@ -1309,7 +1379,7 @@ impl Net {
       }
       Reply::Refused(r) => Ok(Outcome::Refused(r)),
       Reply::Conflict(r) => Ok(self.pause(dir, journal, r)),
-      Reply::Prepared(_) => Ok(Outcome::Later("unexpected reply".into())),
+      Reply::Offered(_) | Reply::Prepared(_) => Ok(Outcome::Later("unexpected reply".into())),
     }
   }
 
@@ -1403,7 +1473,7 @@ impl Net {
       Msg::Refused { reason } => return Ok(Reply::Refused(reason)),
       _ => return Err(Error::Protocol("expected SeedProof".into())),
     };
-    let (pin, seed_bundle) = match check_seed(&statements, &seed, &remote) {
+    let (pin, seed_bundle, home) = match check_seed(&statements, &seed, &remote) {
       Ok(x) => x,
       Err(Error::Refused(r)) => return Ok(Reply::Conflict(r)),
       Err(e) => return Err(e),
@@ -1417,6 +1487,12 @@ impl Net {
     );
     if !seed_bundle.verify(DOMAIN, &role(&t, b"seed"), &sig) {
       return Err(Error::Refused("the seed's proof does not verify".into()));
+    }
+    if op == Op::Probe {
+      if home.is_none() || home != self.state().home().map(|h| h.repo().to_string()) {
+        return Err(Error::Refused("different home workspace".into()));
+      }
+      return Ok(Reply::Offered(pin.genesis));
     }
     // A genesis other than the one prepared or pinned: never guessed.
     if let Some(g) = expect
@@ -1462,6 +1538,7 @@ mod tests;
 pub(crate) async fn probe_prepare(net: &Net, addr: EndpointAddr, local: &Local) -> String {
   let id = addr.id;
   match net.exchange(Op::Prepare, &addr, &id, local, None).await {
+    Ok(Reply::Offered(_)) => "offered".into(),
     Ok(Reply::Prepared(_)) => "prepared".into(),
     Ok(Reply::Committed) => "committed".into(),
     Ok(Reply::Refused(r)) => format!("refused: {r}"),

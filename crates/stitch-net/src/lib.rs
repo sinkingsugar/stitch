@@ -32,6 +32,7 @@ pub use auth::{
 };
 pub use error::Error;
 pub use identity::{Peer, Peers, load_or_create_key};
+pub use legacy::{migrate_seed_marked, migrate_seed_path, set_migrate_seed_marker};
 pub use link::{Net, PeerReport, PeerSync, RepoState};
 pub use migrate::{
   Journal as MigrateJournal, MIGRATE_ALPN, Outcome as MigrateOutcome, SeedProgress,

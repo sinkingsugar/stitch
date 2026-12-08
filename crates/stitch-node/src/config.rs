@@ -131,9 +131,8 @@ pub struct Config {
 ///
 /// ```toml
 /// [fleet]
-/// migration_seed = "mac"   # a node name or endpoint ID of this node's v1
-///                          # peers, or this node's own: the one seed of
-///                          # the fleet's migration (unset: no migration)
+/// migration_seed = "desktop"  # optional override: a v1 peer name or endpoint ID,
+///                             # or this node's own (unset: automatic discovery)
 /// ```
 ///
 /// This node's own configuration, never a synced record: the seed is

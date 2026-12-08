@@ -1330,19 +1330,9 @@ pub fn configured_name(data_dir: String) -> Option<String> {
   Config::load(Path::new(&data_dir)).ok()?.node
 }
 
-/// The fleet's designated migration seed (a node name or endpoint ID of
-/// this node's peers) from the app's own build configuration, for Peer
-/// identity v2's zero-touch migration (design §2.6): used when the node's
-/// `[fleet] migration_seed` names none; `None` takes it back. Given before
-/// or after `Stitch.open`. Never from anything synced.
-#[uniffi::export]
-pub fn set_migration_seed(seed: Option<String>) {
-  stitch_node::fleet_migrate::set_seed(seed);
-}
-
 /// Where the zero-touch migration of the node in `data_dir` stands, as
-/// text: the seed configured, the journal's state, and why it is paused
-/// if it is (for the app to show).
+/// text: the mode/seed, the journal's state, and why it is paused if it
+/// is (for the app to show).
 #[uniffi::export]
 pub fn migration_status(data_dir: String) -> String {
   stitch_node::fleet_migrate::status(Path::new(&data_dir))

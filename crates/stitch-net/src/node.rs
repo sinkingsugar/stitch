@@ -499,12 +499,15 @@ impl NodeState {
       }
       peers.peers.clone()
     };
+    let Some(home) = self.home() else {
+      return Ok(out);
+    };
     let records = {
       let mut index = self.index.lock().expect("index lock");
-      if refresh && let Some(home) = self.home() {
+      if refresh {
         index.refresh(&home)?;
       }
-      index.v1_peer_endpoints()?
+      index.v1_peer_endpoints(home.repo())?
     };
     for (name, id) in records {
       if name != self.node.as_str() && !out.iter().any(|p| p.id == id) {

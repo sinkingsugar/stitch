@@ -1068,11 +1068,11 @@ impl Index {
   /// The v1 `peer` records not revoked, as (name, endpoint): only those
   /// with both as text, in one query (a home workspace flooded with
   /// `peer` records of other shapes costs a scan, not a query each).
-  pub fn v1_peer_endpoints(&self) -> Result<Vec<(String, String)>> {
+  pub fn v1_peer_endpoints(&self, home: &RepoId) -> Result<Vec<(String, String)>> {
     let mut st = self.conn.prepare_cached(
       "SELECT json_extract(r.fields, '$.name'), json_extract(r.fields, '$.endpoint')
        FROM records r
-       WHERE r.kind = ?1
+       WHERE r.kind = ?1 AND r.repo = ?3
          AND json_type(r.fields, '$.name') = 'text'
          AND json_type(r.fields, '$.endpoint') = 'text'
          AND NOT EXISTS (
@@ -1081,7 +1081,7 @@ impl Index {
        ORDER BY r.created, r.id",
     )?;
     let out = st
-      .query_map(params![kinds::PEER, kinds::REVOKE], |row| {
+      .query_map(params![kinds::PEER, kinds::REVOKE, home.as_str()], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
       })?
       .collect::<rusqlite::Result<_>>()?;

@@ -2312,12 +2312,21 @@ enum FleetCommand {
   /// The frozen legacy list (v1 peers): `disable` ends `stitch/node/1`.
   #[command(subcommand)]
   Legacy(FleetLegacyCommand),
-  /// The zero-touch migration on this node (`[fleet] migration_seed`):
-  /// where it stands, and why it is paused if it is.
+  /// Zero-touch migration to Peer identity v2: start or stop serving as
+  /// this fleet's migration seed, check where migration stands, or clear
+  /// a pause.
   Migrate {
+    /// Start this node as the fleet's migration seed (creates the fleet
+    /// genesis live if unpinned and serves `stitch/migrate/2` so already-paired
+    /// devices discover and migrate automatically).
+    #[arg(long, conflicts_with_all = ["stop", "resume"])]
+    start: bool,
+    /// Stop this node from serving as a migration seed.
+    #[arg(long, conflicts_with_all = ["start", "resume"])]
+    stop: bool,
     /// Clear a pause (only the pause: a conflict still there pauses it
     /// again at the next pass).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["start", "stop"])]
     resume: bool,
   },
 }
@@ -6657,13 +6666,52 @@ fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
       pinned()?.fleet_revoke(name, reason(r))?;
       println!("{name} revoked; the revocation spreads with the home workspace");
     }
-    FleetCommand::Migrate { resume } => {
-      if *resume {
+    FleetCommand::Migrate {
+      start,
+      stop,
+      resume,
+    } => {
+      if *start {
+        user_only("starting fleet migration")?;
+        let state = trust(cli)?;
+        stitch_node::fleet_migrate::start_seed(&data, &state)?;
+        if stitch_node::running(&data) {
+          println!(
+            "migration seed started; paired devices will migrate automatically \
+             (`stitch fleet migrate` for status, `--stop` to stop)"
+          );
+        } else {
+          println!(
+            "migration seed enabled; starts when the node runs, and paired devices will migrate \
+             automatically (`stitch fleet migrate` for status, `--stop` to stop)"
+          );
+        }
+      } else if *stop {
+        user_only("stopping fleet migration")?;
+        let configured = stitch_node::fleet_migrate::configured_seed(&data)?;
+        let removed = stitch_node::fleet_migrate::stop_seed(&data)?;
+        if let Some(seed) = configured
+          && stitch_node::fleet_migrate::is_self_seed(&data, node_name(cli)?.as_str(), &seed)
+        {
+          return Err(
+            format!(
+              "[fleet] migration_seed = \"{seed}\" in config.toml still keeps this node serving \
+               as migration seed; remove it from config.toml to stop"
+            )
+            .into(),
+          );
+        }
+        if removed {
+          println!("migration seed stopped");
+        } else {
+          println!("migration seed was not enabled");
+        }
+      } else if *resume {
         user_only("resuming a migration")?;
         if stitch_node::fleet_migrate::resume(&data)? {
-          println!("resumed: the node tries again at its next pass (within minutes)");
+          println!("resumed");
         } else {
-          println!("not paused: nothing to resume");
+          println!("not paused");
         }
       }
       println!("{}", stitch_node::fleet_migrate::status(&data));

@@ -1,12 +1,10 @@
 //! Zero-touch migration to Peer identity v2 on running nodes (design
 //! §2.6, *Zero-touch migration*), Gpt's scenario: a phone and two
 //! desktops paired on v1, the phone registered for pushes, then offline.
-//! The Mac is made the migration seed in its configuration while one of
-//! its turns waits on the model: it makes the genesis live and the Pi
-//! moves to its fleet by itself, and the turn ends as it would have, the
-//! node never restarted. The phone comes back with the seed configured
-//! (as the app's build gives it): it moves by itself, no ticket, no
-//! prompt, nothing registered again; the Mac's notice of its admission
+//! One desktop is marked as seed while a turn waits on the model. The
+//! other desktop discovers it and migrates; the turn ends normally. The
+//! returning phone discovers the seed from v1 records alone, no ticket,
+//! prompt or re-registration. The seed's notice of the phone's admission
 //! is pushed to it at once, sealed for the key it registered on v1; and
 //! its records reach it over a verified `/2` (its `/1` is cut). A node
 //! with no seed configured writes nothing of v2.
@@ -20,7 +18,7 @@ use serde_json::{Value, json};
 use stitch_net::{BlobPolicy, Discovery, Net, NodeState, Peers, Policy, Ticket, bind};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
-use stitch_node::config::{ApnsSettings, AppsSettings, Config, FleetSettings, ProviderConfig};
+use stitch_node::config::{ApnsSettings, AppsSettings, Config, ProviderConfig};
 use stitch_node::keys::{self, Store};
 use stitch_store::{BlobStore, Index, RecordRoot, Role};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -168,14 +166,8 @@ fn config(data: &Path, name: &str, port: u16, anthropic: &str) {
   keys::set(data, "anthropic", "sk-test", Store::File).unwrap();
 }
 
-/// Names the migration seed in a node's configuration (read by the node
-/// at its next pass, running or not).
-fn set_seed(data: &Path, seed: &str) {
-  let mut c = Config::load(data).unwrap();
-  c.fleet = Some(FleetSettings {
-    migration_seed: Some(seed.into()),
-  });
-  c.save(data).unwrap();
+fn enable_seed(data: &Path) {
+  stitch_net::set_migrate_seed_marker(&data.join("identity"), true).unwrap();
 }
 
 /// Joins `data` to the inviter of `ticket`, as `stitch join` does.
@@ -271,7 +263,7 @@ async fn sync(c: &mut Client) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_offline_phone_moves_by_itself_and_its_pushes_go_on() {
+async fn generic_desktop_and_record_only_phone_migrate_live_and_keep_pushes() {
   // Passes a second apart (the default is a minute).
   stitch_node::fleet_migrate::set_pass_interval(Duration::from_secs(1));
   let dir = tempfile::tempdir().unwrap();
@@ -316,6 +308,21 @@ async fn an_offline_phone_moves_by_itself_and_its_pushes_go_on() {
   let pi_node = stitch_node::start(&pi).await.unwrap();
   let mut r = Client::connect(&pi).await.unwrap();
 
+  // Publishing a synced secret registers a real v1 sealing key.
+  let reply = p
+    .request(&Request::Secret {
+      cwd: None,
+      op: stitch_node::api::SecretOp::Set {
+        name: "example".into(),
+        scope: "global".into(),
+        value: Some("fixture".into()),
+        device_only: Some(false),
+        file: true,
+      },
+    })
+    .await
+    .unwrap();
+  assert!(matches!(reply, Reply::Lines(_)), "{reply:?}");
   // The phone registers for pushes on v1: its token, its key.
   let private = [9u8; 32];
   let public =
@@ -330,6 +337,16 @@ async fn an_offline_phone_moves_by_itself_and_its_pushes_go_on() {
     .await
     .unwrap();
   assert!(matches!(reply, Reply::Ok), "{reply:?}");
+  let voip = "cafe".repeat(16);
+  let reply = p
+    .request(&Request::RegisterVoip {
+      token: voip.clone(),
+      env: "sandbox".into(),
+      key: public.clone(),
+    })
+    .await
+    .unwrap();
+  assert!(matches!(reply, Reply::Ok), "{reply:?}");
   until(
     "the phone's registration on the Mac and the Pi",
     async || {
@@ -337,24 +354,31 @@ async fn an_offline_phone_moves_by_itself_and_its_pushes_go_on() {
       sync(&mut m).await;
       sync(&mut r).await;
       [&mac, &pi].iter().all(|n| {
-        records(n, "device")
-          .iter()
-          .any(|r| r.fields["token"] == json!(token))
+        records(n, "device").iter().any(|r| {
+          r.fields.get("token") == Some(&json!(token)) && r.fields.get("voip") == Some(&json!(voip))
+        })
       })
     },
   )
   .await;
-  // The phone goes offline, its seed already configured by its next
-  // build (as the app's configuration gives it). By the Mac's endpoint
-  // ID: the phone invited the Mac, so it knows it only through the Mac's
-  // `peer` record, and a name is never taken from records.
+  // As the inviter, this phone knows the seed only from its v1 peer record.
   drop(p);
   phone_node.stop().await.unwrap();
   let mac_id = stitch_net::load_or_create_key(&mac.join("node.key"))
     .unwrap()
     .public()
     .to_string();
-  set_seed(&phone, &mac_id);
+  assert!(
+    Peers::load(&phone.join("peers.toml"))
+      .unwrap()
+      .peers
+      .is_empty()
+  );
+  assert!(
+    records(&phone, "peer")
+      .iter()
+      .any(|r| r.fields.get("endpoint") == Some(&json!(mac_id)))
+  );
   assert!(!mac.join("identity").exists() && !pi.join("identity").exists());
 
   // A turn on the Mac waits on its model throughout the move.
@@ -379,9 +403,8 @@ async fn an_offline_phone_moves_by_itself_and_its_pushes_go_on() {
     !mac_sent.lock().unwrap().is_empty()
   })
   .await;
-  // The Mac and the Pi are told the seed, while running.
-  set_seed(&mac, "mac");
-  set_seed(&pi, "mac");
+  // The only user action, on one running desktop.
+  enable_seed(&mac);
   until("the Mac's genesis, live", async || {
     mac.join("identity").join("fleet.toml").exists()
   })
@@ -436,6 +459,12 @@ async fn an_offline_phone_moves_by_itself_and_its_pushes_go_on() {
     .max_by_key(|r| r.created)
     .unwrap();
   assert_eq!(device.fields["key"], json!(public), "the same key");
+  assert_eq!(device.fields["voip"], json!(voip));
+  assert!(
+    records(&mac, "seal-key")
+      .iter()
+      .any(|r| r.node == "phone" && r.fields.get("statement").is_some())
+  );
   assert!(
     device.fields.get("statement").is_some(),
     "signed in the move"
@@ -461,6 +490,71 @@ async fn an_offline_phone_moves_by_itself_and_its_pushes_go_on() {
   phone_node.stop().await.unwrap();
   pi_node.stop().await.unwrap();
   mac_node.stop().await.unwrap();
+}
+
+/// Two reachable v1 peers enabled independently, before the joiner starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn competing_seeds_pause_notify_and_hold_no_admission() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (api, _) = serve(None, |_| answer("unused")).await;
+  let mut peers = Peers::default();
+  for name in ["left", "right", "joiner"] {
+    let data = d.join(name);
+    let port = free_port();
+    config(&data, name, port, &api);
+    let home = RecordRoot::init(&data.join("home"), "home".parse().unwrap(), Role::Home).unwrap();
+    Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&home)
+      .unwrap();
+    peers
+      .add(stitch_net::Peer {
+        name: name.into(),
+        id: stitch_net::load_or_create_key(&data.join("node.key"))
+          .unwrap()
+          .public()
+          .to_string(),
+        addrs: vec![([127, 0, 0, 1], port).into()],
+      })
+      .unwrap();
+  }
+  for p in &peers.peers {
+    let mut list = peers.clone();
+    list.peers.retain(|other| other.id != p.id);
+    list.save(&d.join(&p.name).join("peers.toml")).unwrap();
+  }
+  let mut nodes = Vec::new();
+  for name in ["left", "right"] {
+    let data = d.join(name);
+    enable_seed(&data);
+    nodes.push(stitch_node::start(&data).await.unwrap());
+    until("seed live", async || {
+      data.join("identity/fleet.toml").exists()
+    })
+    .await;
+  }
+  let data = d.join("joiner");
+  let joiner = stitch_node::start(&data).await.unwrap();
+  until("competing seed notice", async || {
+    joiner
+      .take_notices()
+      .iter()
+      .any(|n| n.title.contains("paused") && n.body.contains("different geneses"))
+  })
+  .await;
+  let journal = stitch_net::MigrateJournal::load(&data.join("identity")).unwrap();
+  assert!(journal.paused.is_some() && journal.seed.is_none());
+  for file in ["fleet.toml", "legacy.toml", "bundle.key"] {
+    assert!(!data.join("identity").join(file).exists());
+  }
+  for name in ["left", "right"] {
+    assert!(!d.join(name).join("identity/migrate-held").exists());
+  }
+  joiner.stop().await.unwrap();
+  for node in nodes {
+    node.stop().await.unwrap();
+  }
 }
 
 /// No seed configured: a running node writes nothing of v2 and serves no

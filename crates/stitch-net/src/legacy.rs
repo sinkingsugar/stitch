@@ -15,6 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Peer, Result};
 
+fn durable_tmp(path: &Path) -> PathBuf {
+  let mut tmp = path.as_os_str().to_os_string();
+  tmp.push(".tmp");
+  PathBuf::from(tmp)
+}
+
 /// Writes `path` whole and durably: a temporary file, synced, renamed
 /// into place, the directory synced (the cutoff and the pin must survive a
 /// crash or a power loss as written).
@@ -26,7 +32,7 @@ pub(crate) fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
   };
   let parent = path.parent().unwrap_or(Path::new("."));
   std::fs::create_dir_all(parent).map_err(io)?;
-  let tmp = path.with_extension("toml.tmp");
+  let tmp = durable_tmp(path);
   {
     let mut f = std::fs::File::create(&tmp).map_err(io)?;
     f.write_all(bytes).map_err(io)?;
@@ -37,6 +43,44 @@ pub(crate) fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
     let _ = d.sync_all();
   }
   Ok(())
+}
+
+/// Path to the durable local marker enabling this node as its fleet's
+/// migration seed (`<identity>/migrate-seed`).
+pub fn migrate_seed_path(identity: &Path) -> PathBuf {
+  identity.join("migrate-seed")
+}
+
+/// Whether the local migration seed marker is present.
+pub fn migrate_seed_marked(identity: &Path) -> bool {
+  migrate_seed_path(identity).is_file()
+}
+
+/// Writes (durably) or removes `<identity>/migrate-seed`. Returns whether
+/// the marker's presence changed.
+pub fn set_migrate_seed_marker(identity: &Path, enabled: bool) -> Result<bool> {
+  let path = migrate_seed_path(identity);
+  if enabled {
+    let existed = path.is_file();
+    write_durably(&path, b"enabled\n")?;
+    Ok(!existed)
+  } else {
+    match std::fs::remove_file(&path) {
+      Ok(()) => {
+        if let Some(parent) = path.parent()
+          && let Ok(d) = std::fs::File::open(parent)
+        {
+          let _ = d.sync_all();
+        }
+        Ok(true)
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+      Err(source) => Err(Error::Io {
+        path: path.display().to_string(),
+        source,
+      }),
+    }
+  }
 }
 
 /// One peer of the frozen list.
@@ -201,5 +245,26 @@ mod tests {
     let mut off = back.clone();
     off.disabled = true;
     assert_eq!(off.allows_v1("eb"), None);
+  }
+
+  #[test]
+  fn migrate_seed_marker_writes_and_removes_durably() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = dir.path().join("identity");
+    assert!(!migrate_seed_marked(&id));
+    assert!(!set_migrate_seed_marker(&id, false).unwrap());
+    assert!(!id.exists(), "clearing an absent marker creates nothing");
+    assert!(set_migrate_seed_marker(&id, true).unwrap());
+    assert!(migrate_seed_marked(&id));
+    assert!(!set_migrate_seed_marker(&id, true).unwrap());
+    assert!(migrate_seed_marked(&id));
+    assert!(set_migrate_seed_marker(&id, false).unwrap());
+    assert!(!migrate_seed_marked(&id));
+    assert!(!set_migrate_seed_marker(&id, false).unwrap());
+    // Ensure extensionless marker and `.toml` progress file never share a temp path.
+    assert_ne!(
+      durable_tmp(&migrate_seed_path(&id)),
+      durable_tmp(&id.join("migrate-seed.toml")),
+    );
   }
 }

@@ -392,7 +392,16 @@ async fn a_phone_suspended_mid_migration_resumes_at_both_points() {
       note(&tp, "on /1 meanwhile");
       tp.net.sync_with(ts.addr(), &home_repo()).await.unwrap();
     }
-    let out = migrate(&tp, &ts, "s").await;
+    tp.state()
+      .peers
+      .lock()
+      .unwrap()
+      .peers
+      .iter_mut()
+      .find(|p| p.id == ts.addr().id.to_string())
+      .unwrap()
+      .addrs = ts.addr().ip_addrs().copied().collect();
+    let out = tp.net.discover_migration().await.unwrap();
     assert!(matches!(out, Outcome::Migrated { .. }), "{out:?}");
     assert!(held(d, &s, who).is_none(), "committed: no longer held");
     // The admission published is the one first held: one seq, never two.
@@ -691,6 +700,23 @@ async fn unconfigured_nodes_do_not_migrate() {
   assert!(tp.pooled(&PeerKey::Endpoint(s.key.public())));
   for w in [&s, &p] {
     assert!(!id_dir(d, w).exists(), "{}: nothing of v2 on disk", w.name);
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paired_v1_nodes_without_a_seed_probe_without_writing_v2_files() {
+  let tmp = tempfile::tempdir().unwrap();
+  let (a, b) = (Who::new("a"), Who::new("b"));
+  let all = [&a, &b];
+  let ta = v1_node(tmp.path(), &a, &all).await;
+  let tb = v1_node(tmp.path(), &b, &all).await;
+  for (local, remote) in [(&ta, &tb), (&tb, &ta)] {
+    local.state().peers.lock().unwrap().peers[0].addrs =
+      remote.addr().ip_addrs().copied().collect();
+    assert_eq!(local.net.discover_migration().await.unwrap(), Outcome::Done);
+  }
+  for who in all {
+    assert!(!id_dir(tmp.path(), who).exists());
   }
 }
 
