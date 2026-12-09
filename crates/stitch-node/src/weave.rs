@@ -4168,6 +4168,81 @@ fn wait_targets(
     .collect()
 }
 
+/// When `parent` last asked a thread (`lineage`: it and what it was
+/// compacted into) for a report, by the records, which outlive the node:
+/// a message sent to it from another node (an assignment reporting to
+/// `parent`), or a turn of it started for `parent` (a claim reporting to
+/// it). A report older than that answers an earlier ask (issue
+/// 2026-12-09T125819Z-gamer-2xby: the node restarted between a `send` and
+/// the `wait`, its asks in memory lost, and the wait took the report of
+/// the turn before).
+fn asked_in_records(
+  index: &stitch_store::Index,
+  parent: &RecordId,
+  lineage: &[RecordId],
+) -> Option<Timestamp> {
+  let to_parent = |r: &stitch_store::IndexedRecord| {
+    index.edges_from(&r.id).is_ok_and(|e| {
+      e.iter()
+        .any(|e| e.rel == "reports-to" && &e.dst.id == parent)
+    })
+  };
+  // Not a message sent to keep its reply (`wake = false`): no report is
+  // asked of it.
+  let asks =
+    |r: &stitch_store::IndexedRecord| r.fields.get("wake").and_then(Value::as_bool) != Some(false);
+  lineage
+    .iter()
+    .flat_map(|t| {
+      let sent = index
+        .sources(kinds::ASSIGNMENT, "thread", t, None)
+        .unwrap_or_default();
+      let turns = index
+        .sources(kinds::CLAIM, "thread", t, None)
+        .unwrap_or_default();
+      sent.into_iter().chain(turns)
+    })
+    .filter(|r| to_parent(r) && asks(r))
+    .map(|r| r.created)
+    .max()
+}
+
+/// Since when a report from a thread (`lineage`) answers `parent`'s wait:
+/// its latest ask, in memory (`asked`, the epoch when none: the node
+/// restarted since) or in the records, whichever is later.
+fn asked_since(
+  index: &stitch_store::Index,
+  parent: &RecordId,
+  lineage: &[RecordId],
+  asked: Timestamp,
+) -> Timestamp {
+  asked_in_records(index, parent, lineage).map_or(asked, |r| r.max(asked))
+}
+
+/// The latest report to `parent` from a thread (`lineage`) since `since`.
+fn report_since(
+  index: &stitch_store::Index,
+  parent: &RecordId,
+  lineage: &[RecordId],
+  since: Timestamp,
+) -> Option<stitch_store::IndexedRecord> {
+  let to_me: Vec<RecordId> = index
+    .sources(kinds::REPORT, "reports-to", parent, None)
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
+  lineage
+    .iter()
+    .flat_map(|t| {
+      index
+        .sources(kinds::REPORT, "thread", t, None)
+        .unwrap_or_default()
+    })
+    .filter(|r| to_me.contains(&r.id) && r.created >= since)
+    .max_by_key(|r| r.created)
+}
+
 /// Waits for reports to `parent` from `threads` (all the threads it
 /// spawned or sent to that have not reported, when empty): until they are
 /// in, something else comes for `parent` (woven into its loop next: the
@@ -4252,25 +4327,22 @@ pub(crate) async fn wait(
     .expect("waiting lock")
     .insert(parent.to_string());
   let waiting = Waiting(s, parent.to_string());
+  // Asked since then: what is in memory, or the records' when later (the
+  // node restarted since the ask, or it was asked from another node).
+  let targets: Vec<(RecordId, Timestamp)> = targets
+    .into_iter()
+    .map(|(t, at)| {
+      let lineage = crate::fork::lineage(s, &t);
+      let index = s.state().index.lock().expect("index lock");
+      let at = asked_since(&index, parent, &lineage, at);
+      (t, at)
+    })
+    .collect();
   let report_of = |t: &RecordId, since: Timestamp| {
     // A thread compacted into another reports from there.
     let lineage = crate::fork::lineage(s, t);
     let index = s.state().index.lock().expect("index lock");
-    let to_me: Vec<RecordId> = index
-      .sources(kinds::REPORT, "reports-to", parent, None)
-      .unwrap_or_default()
-      .into_iter()
-      .map(|r| r.id)
-      .collect();
-    lineage
-      .iter()
-      .flat_map(|t| {
-        index
-          .sources(kinds::REPORT, "thread", t, None)
-          .unwrap_or_default()
-      })
-      .filter(|r| to_me.contains(&r.id) && r.created >= since)
-      .max_by_key(|r| r.created)
+    report_since(&index, parent, &lineage, since)
   };
   let starting = |t: &RecordId| {
     s.detached
@@ -4540,6 +4612,101 @@ mod tests {
     assert_eq!(targets[0].1, at("2026-11-02T09:06:00Z"));
     let twice = vec![child.parse().unwrap(), child.parse().unwrap()];
     assert_eq!(wait_targets(&asked, twice), targets);
+  }
+
+  /// Issue 2026-12-09T125819Z-gamer-2xby: a thread reported, was sent to
+  /// again from another node and works on it; the sender's node restarted
+  /// meanwhile (its asks in memory lost), so a `wait` for it must not take
+  /// the report of the turn before.
+  #[test]
+  fn a_wait_after_a_restart_does_not_take_the_report_before_the_last_send() {
+    use stitch_records::{Author, Draft, NodeName, Ref};
+    use stitch_store::{Index, RecordRoot, Role};
+    let dir = tempfile::tempdir().unwrap();
+    let gamer: NodeName = "gamer".parse().unwrap();
+    let beast: NodeName = "beast".parse().unwrap();
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let publish = |node: &NodeName, draft: Draft, index: &mut Index| {
+      // Records a moment apart, as a turn's are.
+      std::thread::sleep(std::time::Duration::from_millis(3));
+      let id = root.publish(node, draft).unwrap().id;
+      index.refresh(&root).unwrap();
+      id
+    };
+    let parent = publish(
+      &gamer,
+      Draft::new(kinds::THREAD, Author::user(gamer.clone())).unwrap(),
+      &mut index,
+    );
+    let child = publish(
+      &beast,
+      Draft::new(kinds::THREAD, Author::user(beast.clone()))
+        .unwrap()
+        .field("detached", true)
+        .unwrap()
+        .reference("spawned-by", Ref::to(parent.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+      &mut index,
+    );
+    let report = |index: &mut Index| {
+      let d = Draft::new(kinds::REPORT, Author::node(beast.clone()))
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(child.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap();
+      publish(&beast, d, index)
+    };
+    let lineage = [child.clone()];
+    // Its first turn's report, which a wait took.
+    let first = report(&mut index);
+    // Sent to from gamer (`forward`), and beast runs the turn (`mark_turn`).
+    publish(
+      &gamer,
+      Draft::new(kinds::ASSIGNMENT, Author::user(gamer.clone()))
+        .unwrap()
+        .field("node", "beast")
+        .unwrap()
+        .field("thread", child.as_str())
+        .unwrap()
+        .field("continue", true)
+        .unwrap()
+        .reference("thread", Ref::to(child.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+      &mut index,
+    );
+    publish(
+      &beast,
+      Draft::new(kinds::CLAIM, Author::node(beast.clone()))
+        .unwrap()
+        .reference("thread", Ref::to(child.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+      &mut index,
+    );
+    // gamer restarted: nothing asked in memory.
+    let since = asked_since(&index, &parent, &lineage, Timestamp::UNIX_EPOCH);
+    assert!(
+      report_since(&index, &parent, &lineage, since).is_none(),
+      "the report before the send ({first}) is taken as its answer"
+    );
+    // Its new turn's report is.
+    let second = report(&mut index);
+    assert_eq!(
+      report_since(&index, &parent, &lineage, since).map(|r| r.id),
+      Some(second)
+    );
+    // An ask in memory later than the records' still counts.
+    let later = Timestamp::now() + jiff::SignedDuration::from_secs(60);
+    assert_eq!(asked_since(&index, &parent, &lineage, later), later);
   }
 
   #[test]
