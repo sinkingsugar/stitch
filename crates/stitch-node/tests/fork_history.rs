@@ -85,6 +85,7 @@ async fn fork(c: &mut Client, thread: &RecordId, last: Option<usize>) -> RecordI
       no_attachments: false,
       no_tools: false,
       summarize: false,
+      as_chat: false,
     })
     .await
     .unwrap()

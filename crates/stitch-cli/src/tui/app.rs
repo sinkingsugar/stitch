@@ -47,6 +47,8 @@ pub struct Family {
   pub place: Option<String>,
   pub parent: Option<(String, String)>,
   pub children: usize,
+  /// Whether this thread is a room (design §2.27).
+  pub room: bool,
 }
 
 /// Something on the attention list; a question can be answered here.
@@ -240,12 +242,16 @@ pub enum ForkRow {
   Attachments,
   Tools,
   Summary,
+  /// On a room: distill into a 1:1 chat instead of keeping the room.
+  AsChat,
 }
 
-/// The fork form: what `/fork [N] [-a] [-t] [-s] [@m12]` types, picked.
+/// The fork form: what `/fork [N] [-a] [-t] [-s] [-c] [@m12]` types, picked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForkForm {
   pub thread: String,
+  /// Whether `thread` is a room (shows the `AsChat` option).
+  pub is_room: bool,
   /// Its last `last` messages, else all of it.
   pub last_on: bool,
   /// N as typed (digits).
@@ -260,6 +266,8 @@ pub struct ForkForm {
   pub no_attachments: bool,
   pub no_tools: bool,
   pub summarize: bool,
+  /// On a room: distill into a 1:1 chat instead of keeping the room.
+  pub as_chat: bool,
   /// The row selected, among `rows()`.
   pub row: usize,
   /// The command it stands for (`fork`, `compact`).
@@ -267,9 +275,10 @@ pub struct ForkForm {
 }
 
 impl ForkForm {
-  fn new(thread: String, name: &'static str) -> ForkForm {
+  fn new(thread: String, name: &'static str, is_room: bool) -> ForkForm {
     ForkForm {
       thread,
+      is_room,
       last_on: false,
       last: "10".into(),
       last_typed: false,
@@ -278,6 +287,7 @@ impl ForkForm {
       no_attachments: false,
       no_tools: false,
       summarize: false,
+      as_chat: false,
       row: 0,
       name,
     }
@@ -289,6 +299,9 @@ impl ForkForm {
       rows.push(ForkRow::Upto);
     }
     rows.extend([ForkRow::Attachments, ForkRow::Tools, ForkRow::Summary]);
+    if self.is_room {
+      rows.push(ForkRow::AsChat);
+    }
     rows
   }
 
@@ -299,6 +312,7 @@ impl ForkForm {
       ForkRow::Attachments => self.no_attachments = !self.no_attachments,
       ForkRow::Tools => self.no_tools = !self.no_tools,
       ForkRow::Summary => self.summarize = !self.summarize,
+      ForkRow::AsChat => self.as_chat = !self.as_chat,
     }
   }
 
@@ -326,6 +340,7 @@ impl ForkForm {
       (self.no_attachments, "-a"),
       (self.no_tools, "-t"),
       (self.summarize, "-s"),
+      (self.is_room && self.as_chat, "-c"),
     ] {
       if on {
         out.push(' ');
@@ -878,6 +893,8 @@ pub enum Action {
     no_attachments: bool,
     no_tools: bool,
     summarize: bool,
+    /// On a room: distill into a 1:1 chat instead of keeping the room.
+    as_chat: bool,
   },
   /// Continue a thread with a message; its reply is reported to the open
   /// thread.
@@ -2252,11 +2269,12 @@ impl App {
         f.last.pop();
         f.row = 0;
       }
-      KeyCode::Char(c @ ('a' | 't' | 's' | 'u')) => {
+      KeyCode::Char(c @ ('a' | 't' | 's' | 'u' | 'c')) => {
         let r = match c {
           'a' => ForkRow::Attachments,
           't' => ForkRow::Tools,
           's' => ForkRow::Summary,
+          'c' => ForkRow::AsChat,
           _ => ForkRow::Upto,
         };
         if let Some(i) = rows.iter().position(|x| *x == r) {
@@ -2300,6 +2318,7 @@ impl App {
       no_attachments: f.no_attachments,
       no_tools: f.no_tools,
       summarize: f.summarize,
+      as_chat: f.is_room && f.as_chat,
     }
   }
 
@@ -2388,6 +2407,10 @@ impl App {
         ForkRow::Summary => (
           format!("{} a summary of what is not kept", check(f.summarize)),
           "-s",
+        ),
+        ForkRow::AsChat => (
+          format!("{} into a 1:1 chat (instead of a room)", check(f.as_chat)),
+          "-c",
         ),
       };
       let text = format!("{} {text}", if i == sel { "›" } else { " " });
@@ -2563,10 +2586,15 @@ impl App {
           no_attachments: false,
           no_tools: false,
           summarize: false,
+          as_chat: false,
         }
       }
       MsgAction::ForkOptions => {
-        let mut form = ForkForm::new(thread, "fork");
+        let is_room = self
+          .family
+          .as_ref()
+          .is_some_and(|f| f.id == thread && f.room);
+        let mut form = ForkForm::new(thread, "fork", is_room);
         form.upto = Some(id);
         form.upto_on = true;
         self.open_fork(form);
@@ -2966,7 +2994,15 @@ impl App {
           // preset: a summary, then the last 10); typed flags stay the
           // fast path.
           if arg.trim().is_empty() && name != "summarize" {
-            let mut form = ForkForm::new(thread, if name == "fork" { "fork" } else { "compact" });
+            let is_room = self
+              .family
+              .as_ref()
+              .is_some_and(|f| f.id == thread && f.room);
+            let mut form = ForkForm::new(
+              thread,
+              if name == "fork" { "fork" } else { "compact" },
+              is_room,
+            );
             if name == "compact" {
               form.last_on = true;
               form.summarize = true;
@@ -2975,19 +3011,22 @@ impl App {
             return Action::None;
           }
           let mut last = None;
-          let (mut no_attachments, mut no_tools, mut summary) = (false, false, false);
+          let (mut no_attachments, mut no_tools, mut summary, mut as_chat) =
+            (false, false, false, false);
           let mut upto = None;
           for w in arg.split_whitespace() {
             match w {
               "-a" | "--no-attachments" => no_attachments = true,
               "-t" | "--no-tools" => no_tools = true,
               "-s" | "--summarize" => summary = true,
+              "-c" | "--as-chat" => as_chat = true,
               // Up to a message (the message picker's options).
               m if m.len() > 1 && m.starts_with('@') => upto = Some(m[1..].to_owned()),
               n => match n.parse::<usize>() {
                 Ok(n) if n > 0 => last = Some(n),
                 _ => {
-                  self.status = format!("/{name}: `{n}` is not a count, @message, -a, -t or -s");
+                  self.status =
+                    format!("/{name}: `{n}` is not a count, @message, -a, -t, -s or -c");
                   return Action::None;
                 }
               },
@@ -3012,6 +3051,7 @@ impl App {
             no_attachments,
             no_tools,
             summarize,
+            as_chat,
           };
         }
         "spawn" => {
@@ -5884,6 +5924,7 @@ mod tests {
       place: Some("~/devel/otter".into()),
       parent: Some(("t2".into(), "Second".into())),
       children: 0,
+      room: false,
     });
     app.opened(Some("t9".into()), &[]);
     assert_eq!(
@@ -6191,6 +6232,7 @@ mod tests {
         no_attachments: false,
         no_tools: true,
         summarize: false,
+        as_chat: false,
       }
     );
     assert_eq!(
@@ -6202,6 +6244,19 @@ mod tests {
         no_attachments: false,
         no_tools: false,
         summarize: true,
+        as_chat: false,
+      }
+    );
+    assert_eq!(
+      fork(&mut app, "/summarize -c"),
+      Action::Fork {
+        thread: "t1".into(),
+        upto: None,
+        last: None,
+        no_attachments: false,
+        no_tools: false,
+        summarize: true,
+        as_chat: true,
       }
     );
     assert!(matches!(
@@ -6209,6 +6264,7 @@ mod tests {
       Action::Fork {
         last: None,
         summarize: true,
+        as_chat: false,
         ..
       }
     ));
@@ -6251,6 +6307,7 @@ mod tests {
         no_attachments: false,
         no_tools: false,
         summarize: false,
+        as_chat: false,
       }
     );
     assert_eq!(app.overlay, Overlay::None);
@@ -6282,6 +6339,7 @@ mod tests {
         no_attachments: false,
         no_tools: true,
         summarize: true,
+        as_chat: false,
       }
     );
     // Esc: no fork.
@@ -6311,6 +6369,31 @@ mod tests {
         no_attachments: false,
         no_tools: false,
         summarize: true,
+        as_chat: false,
+      }
+    );
+    // On a room, the form offers distilling into a 1:1 chat (`c` / `-c`).
+    app.family = Some(Family {
+      id: "t1".into(),
+      title: "Room".into(),
+      room: true,
+      ..Default::default()
+    });
+    open(&mut app, "/fork");
+    let s = screen(&app);
+    assert!(s.contains("into a 1:1 chat"), "{s}");
+    app.on_key(key(KeyCode::Char('c')));
+    assert!(screen(&app).contains("as typed: /fork -c"));
+    assert_eq!(
+      app.on_key(key(KeyCode::Enter)),
+      Action::Fork {
+        thread: "t1".into(),
+        upto: None,
+        last: None,
+        no_attachments: false,
+        no_tools: false,
+        summarize: false,
+        as_chat: true,
       }
     );
   }
@@ -6343,6 +6426,7 @@ mod tests {
         no_attachments: true,
         no_tools: false,
         summarize: false,
+        as_chat: false,
       }
     );
     esc_esc(&mut app);
@@ -7031,6 +7115,7 @@ mod tests {
         no_attachments: false,
         no_tools: false,
         summarize: false,
+        as_chat: false,
       }
     );
     assert_eq!(app.overlay, Overlay::None);
@@ -7077,6 +7162,7 @@ mod tests {
         no_attachments: true,
         no_tools: true,
         summarize: true,
+        as_chat: false,
       }
     );
     // Copy: its text, without the attachment lines.

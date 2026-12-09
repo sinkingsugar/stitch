@@ -2062,6 +2062,10 @@ pub(crate) fn messages_from<'e>(
   let mut shared_calls: std::collections::HashSet<&str> = Default::default();
   // Shared messages come after the import's note, or a fence of their own.
   let mut fenced = false;
+  // Consecutive room replies (`participant:<slug>:<thread>`) merge into one
+  // assistant message with `[slug · model]:` speaker headers so summaries and
+  // 1:1 forks of rooms keep attribution and strict user/assistant alternation.
+  let mut last_room_reply = false;
   for e in events {
     {
       match e {
@@ -2077,6 +2081,19 @@ pub(crate) fn messages_from<'e>(
             )]));
           }
           let mut content = parts_content(&m.parts, blobs)?;
+          let room_speaker = (m.role == Role::Assistant)
+            .then(|| m.from.as_deref().and_then(crate::rooms::speaker_of))
+            .flatten();
+          if let Some((slug, _)) = &room_speaker {
+            let header = match &m.model {
+              Some(model) => format!("[{slug} · {model}]:"),
+              None => format!("[{slug}]:"),
+            };
+            match content.first_mut() {
+              Some(Content::Text(t)) => *t = format!("{header} {t}"),
+              _ => content.insert(0, Content::Text(header)),
+            }
+          }
           if let Some(note) = time_note_for(m, last_at) {
             content.insert(0, Content::Text(note));
           }
@@ -2087,21 +2104,43 @@ pub(crate) fn messages_from<'e>(
             );
           }
           last_at = msg_time(m).or(last_at);
-          messages.push(match m.role {
-            Role::Assistant => Message {
-              role: PRole::Assistant,
-              content,
-              native: m
-                .native
-                .clone()
-                .and_then(|v| unpack_native(v, &m.parts, &calls))
-                .and_then(|v| serde_json::from_value::<Native>(v).ok()),
-            },
-            Role::User | Role::System => Message::user(content),
-          });
+          if room_speaker.is_some()
+            && last_room_reply
+            && let Some(last) = messages.last_mut()
+            && last.role == PRole::Assistant
+            && last.native.is_none()
+          {
+            if let Some(Content::Text(prev)) = last.content.last_mut()
+              && let Some(Content::Text(first)) = content.first()
+            {
+              prev.push_str("\n\n");
+              prev.push_str(first);
+              last.content.extend(content.into_iter().skip(1));
+            } else {
+              last.content.extend(content);
+            }
+          } else {
+            messages.push(match m.role {
+              Role::Assistant => Message {
+                role: PRole::Assistant,
+                content,
+                native: if room_speaker.is_some() {
+                  None
+                } else {
+                  m.native
+                    .clone()
+                    .and_then(|v| unpack_native(v, &m.parts, &calls))
+                    .and_then(|v| serde_json::from_value::<Native>(v).ok())
+                },
+              },
+              Role::User | Role::System => Message::user(content),
+            });
+          }
+          last_room_reply = room_speaker.is_some();
           count += 1;
         }
         Event::ToolCall(c) if shared_turn => {
+          last_room_reply = false;
           shared_calls.insert(c.id.as_str());
           let text = Content::Text(crate::share::call_text(c));
           match messages.last_mut() {
@@ -2121,6 +2160,7 @@ pub(crate) fn messages_from<'e>(
           }
         }
         Event::ToolCall(c) => {
+          last_room_reply = false;
           if let Some(last) = messages.last_mut()
             && last.role == PRole::Assistant
           {

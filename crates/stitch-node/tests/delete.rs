@@ -294,6 +294,7 @@ async fn a_thread_deleted_while_a_node_is_offline_stays_deleted() {
       no_attachments: false,
       no_tools: false,
       summarize: false,
+      as_chat: false,
     })
     .await
     .unwrap()

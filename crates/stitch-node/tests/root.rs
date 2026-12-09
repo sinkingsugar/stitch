@@ -1588,6 +1588,7 @@ async fn a_detached_loop_at_work_is_resumed_only_in_a_fork() {
       no_attachments: false,
       no_tools: false,
       summarize: false,
+      as_chat: false,
     })
     .await
     .unwrap()
@@ -3567,6 +3568,7 @@ async fn forks_take_what_they_are_asked_and_summaries_stand_for_the_rest() {
     no_attachments: false,
     no_tools,
     summarize,
+    as_chat: false,
   };
 
   // Up to a message: what came after it is not there.
@@ -3680,6 +3682,7 @@ async fn a_forks_transcript_shows_what_it_inherits() {
     no_attachments: false,
     no_tools: false,
     summarize,
+    as_chat: false,
   };
   async fn transcript(c: &mut Client, thread: &str) -> serde_json::Value {
     let Reply::Lines(l) = c
@@ -3850,6 +3853,7 @@ async fn auxiliary_models_prefer_quick_and_respect_overrides() {
       no_attachments: false,
       no_tools: false,
       summarize: true,
+      as_chat: false,
     })
     .await
     .unwrap();
@@ -3929,6 +3933,7 @@ async fn incomplete_quick_summaries_fall_back_but_explicit_overrides_do_not() {
         no_attachments: false,
         no_tools: false,
         summarize: true,
+        as_chat: false,
       })
       .await;
     if explicit {
@@ -3992,6 +3997,7 @@ async fn summaries_keep_the_full_source_when_quick_has_too_little_context() {
     no_attachments: false,
     no_tools: false,
     summarize: true,
+    as_chat: false,
   })
   .await
   .unwrap();
@@ -4645,6 +4651,7 @@ async fn a_fork_names_a_system_prompt_this_node_lacks() {
       no_attachments: false,
       no_tools: false,
       summarize: false,
+      as_chat: false,
     })
     .await;
   let Ok(Reply::Forked(fork)) = forked else {
@@ -5111,6 +5118,7 @@ async fn a_compaction_the_user_asked_for_is_spent_on_the_chain_once() {
       no_attachments: false,
       no_tools: false,
       summarize: true,
+      as_chat: false,
     })
     .await
     .unwrap()
@@ -5152,6 +5160,7 @@ async fn a_failed_compactions_summary_is_spent_still() {
       no_attachments: false,
       no_tools: false,
       summarize: true,
+      as_chat: false,
     })
     .await;
   assert!(

@@ -52,6 +52,7 @@ export function HeaderExtras({ t }: { t: ThreadItem }) {
               {item("Fork…", () => (A.dialog.value = { k: "fork", upto: null, preset: "fork" }))}
               {item("Compact… (summary + last 10)", () => (A.dialog.value = { k: "fork", upto: null, preset: "compact" }))}
               {item("Summarize & continue", () => (A.dialog.value = { k: "fork", upto: null, preset: "summarize" }))}
+              {t.room && item("Summarize into 1:1 chat…", () => (A.dialog.value = { k: "fork", upto: null, preset: "to_chat" }))}
               <hr />
               {(() => {
                 const sc = askScope(t.id, t.title, M.loaded.value ? M.model.value : null, S.threads.value);
@@ -123,14 +124,28 @@ function Fork({ t, d }: { t: ThreadItem; d: Extract<A.Dialog, { k: "fork" }> }) 
   const [noAtt, setNoAtt] = useState(false);
   const [noTools, setNoTools] = useState(false);
   const [sum, setSum] = useState(d.preset !== "fork");
+  const [asChat, setAsChat] = useState(d.preset === "to_chat");
   const last = lastOn ? Math.max(1, n | 0) : null;
   const k = keeps(S.entries.value, d.upto, last, sum);
   const refused = (k.kept === 0 && !sum) || (sum && k.summarized === 0);
   const go = async () => {
     close();
-    await A.fork(t.id, { upto: d.upto, last, no_attachments: noAtt, no_tools: noTools, summarize: sum });
+    await A.fork(t.id, {
+      upto: d.upto,
+      last,
+      no_attachments: noAtt,
+      no_tools: noTools,
+      summarize: sum,
+      as_chat: t.room ? asChat : false,
+    });
   };
-  const title = d.preset === "compact" ? "Compact" : d.preset === "summarize" ? "Summarize & continue" : "Fork";
+  const title = d.preset === "compact"
+    ? "Compact"
+    : d.preset === "summarize"
+      ? "Summarize & continue"
+      : d.preset === "to_chat"
+        ? "Summarize into 1:1 chat"
+        : "Fork";
   return (
     <Modal title={`${title}${d.upto ? ` from ${d.upto}` : ""}`} onClose={close}>
       <div class="frm">
@@ -142,12 +157,19 @@ function Fork({ t, d }: { t: ThreadItem; d: Extract<A.Dialog, { k: "fork" }> }) 
         <label><input type="checkbox" checked={noAtt} onChange={(e) => setNoAtt(e.currentTarget.checked)} /> Without attachments</label>
         <label><input type="checkbox" checked={noTools} onChange={(e) => setNoTools(e.currentTarget.checked)} /> Without tool calls</label>
         <label><input type="checkbox" checked={sum} onChange={(e) => setSum(e.currentTarget.checked)} /> Summarize what is not kept (a model call)</label>
+        {t.room && <label><input type="checkbox" checked={asChat} onChange={(e) => setAsChat(e.currentTarget.checked)} /> Into a 1:1 chat (instead of a room)</label>}
       </div>
       <div class="meta">
         Keeps {k.kept} of {k.all} messages{sum ? ` + a summary of ${k.summarized}` : ""}.
         {refused && <span class="warn"> The node would refuse this: {sum ? "nothing is left for a summary" : "nothing is kept"}.</span>}
       </div>
-      <div class="meta">A fork reads what it keeps from this thread: its own transcript shows what is said after the fork (and the summary).</div>
+      <div class="meta">
+        {t.room
+          ? asChat
+            ? "Distills this room into a new 1:1 chat with speaker attribution; the room stays as it is."
+            : "Stays a room with the same participants and fresh context, seeded from what this fork keeps."
+          : "A fork reads what it keeps from this thread: its own transcript shows what is said after the fork (and the summary)."}
+      </div>
       <div class="btns end"><button onClick={close}>Cancel</button><button class="primary" disabled={refused} onClick={() => void go()}>{title}</button></div>
     </Modal>
   );

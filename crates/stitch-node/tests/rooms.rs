@@ -2419,3 +2419,336 @@ async fn participants_are_named_after_the_room_and_left_out_of_loose_ends() {
   assert!(said.contains("Nothing to judge"), "{said}");
   node.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compacting_a_room_keeps_it_a_room_with_fresh_participants_and_attributed_summary() {
+  let s = scripts(&[
+    (
+      "opus",
+      &[
+        "Opus round one.",
+        "Opus round two.",
+        "Opus after compact.",
+        "Opus round four.",
+      ],
+    ),
+    (
+      "sonnet",
+      &[
+        "Sonnet round one.",
+        "Sonnet round two.",
+        "Sonnet after compact.",
+        "Sonnet round four.",
+      ],
+    ),
+    (
+      "plain",
+      &["Summary: Opus and Sonnet discussed round one together."],
+    ),
+  ]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let info = room(
+    &mut c,
+    &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+    Some("parallel"),
+    Some(1),
+  )
+  .await;
+  let r1 = info["room"].as_str().unwrap().to_owned();
+  // Mute haiku so we verify muted state carries over across compaction.
+  let updated = json_of(
+    &mut c,
+    &Request::RoomUpdate {
+      thread: r1.clone(),
+      add: Vec::new(),
+      remove: Vec::new(),
+      mute: vec!["haiku".into()],
+      unmute: Vec::new(),
+      mode: None,
+      hop_cap: None,
+    },
+  )
+  .await;
+  let old_threads: Vec<String> = updated["participants"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|p| p["thread"].as_str().unwrap().to_owned())
+    .collect();
+
+  // Two rounds: 6 messages total (u1, opus1, sonnet1, u2, opus2, sonnet2).
+  say(&mut c, &r1, "First question").await;
+  say(&mut c, &r1, "Second question").await;
+
+  // Compact: summarize + keep last 3 messages (u2, opus2, sonnet2).
+  let Reply::Forked(r2) = c
+    .request(&Request::Fork {
+      thread: r1.clone(),
+      upto: None,
+      last: Some(3),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Reply::Forked");
+  };
+  assert_ne!(r1, r2);
+
+  // The summarizer saw attributed, merged speaker replies from round one.
+  let plain_calls = of(&seen, "plain");
+  assert_eq!(plain_calls.len(), 1);
+  let sum_msgs = plain_calls[0]["messages"].as_array().unwrap();
+  // User ("First question") -> single merged Assistant -> User (SUMMARY_PROMPT).
+  assert_eq!(sum_msgs.len(), 3, "{sum_msgs:?}");
+  assert_eq!(sum_msgs[0]["role"], "user");
+  assert_eq!(sum_msgs[1]["role"], "assistant");
+  let sum_asst = sum_msgs[1].to_string();
+  assert!(
+    sum_asst.contains("[opus · anthropic/claude-opus-5-5]: Opus round one."),
+    "{sum_asst}"
+  );
+  assert!(
+    sum_asst.contains("[sonnet · anthropic/claude-sonnet-5-5]: Sonnet round one."),
+    "{sum_asst}"
+  );
+
+  // r2 is still a room with the same policy, slugs, muted flags, and fresh participant threads.
+  let info2 = json_of(&mut c, &Request::RoomInfo { thread: r2.clone() }).await;
+  assert_eq!(info2["mode"], "parallel");
+  assert_eq!(info2["hop_cap"], 1);
+  // Asking RoomInfo on the old room ID follows the compaction chain to r2.
+  let via_old = json_of(&mut c, &Request::RoomInfo { thread: r1.clone() }).await;
+  assert_eq!(via_old["room"], r2);
+  let new_parts = info2["participants"].as_array().unwrap();
+  assert_eq!(new_parts.len(), 3);
+  assert_eq!(new_parts[0]["slug"], "opus");
+  assert_eq!(new_parts[0]["muted"], false);
+  assert_eq!(new_parts[1]["slug"], "sonnet");
+  assert_eq!(new_parts[1]["muted"], false);
+  assert_eq!(new_parts[2]["slug"], "haiku");
+  assert_eq!(new_parts[2]["muted"], true);
+  for (old, p) in old_threads.iter().zip(new_parts) {
+    assert_ne!(
+      old,
+      p["thread"].as_str().unwrap(),
+      "compacted room spawns fresh participant threads"
+    );
+  }
+
+  // Transcript shows the compacted divider without a bogus 0k window, and carries `room`.
+  let (es, tr) = entries(&mut c, &r2).await;
+  assert_eq!(tr["room"]["room"], r2);
+  let divider = es
+    .iter()
+    .find(|e| e["kind"] == "compacted")
+    .expect("compacted divider");
+  assert_eq!(divider["said"], "compacted here: summary + last 3 messages");
+
+  // Sending round 3 (even via old ID r1!) runs on r2: fresh participants get
+  // the summary + kept round 2 messages + round 3 question.
+  say(&mut c, &r1, "Third question").await;
+  let opus_calls = of(&seen, "opus");
+  assert_eq!(opus_calls.len(), 3);
+  let r3_prompt = opus_calls[2]["messages"].to_string();
+  assert!(
+    r3_prompt.contains("[Stitch]: [This conversation continues an earlier one."),
+    "{r3_prompt}"
+  );
+  assert!(
+    r3_prompt.contains("Summary: Opus and Sonnet discussed round one together."),
+    "{r3_prompt}"
+  );
+  assert!(r3_prompt.contains("Second question"), "{r3_prompt}");
+  assert!(
+    r3_prompt.contains("[Opus · anthropic/claude-opus-5-5]: Opus round two."),
+    "{r3_prompt}"
+  );
+  assert!(r3_prompt.contains("Third question"), "{r3_prompt}");
+  assert!(!r3_prompt.contains("First question"), "{r3_prompt}");
+
+  // Round 4 relays only round 3's replies + round 4 (no past:* / m* cursor collision).
+  say(&mut c, &r2, "Fourth question").await;
+  let opus_calls = of(&seen, "opus");
+  assert_eq!(opus_calls.len(), 4);
+  let last_msg = opus_calls[3]["messages"]
+    .as_array()
+    .unwrap()
+    .last()
+    .unwrap()
+    .to_string();
+  assert!(last_msg.contains("Sonnet after compact."), "{last_msg}");
+  assert!(last_msg.contains("Fourth question"), "{last_msg}");
+  assert!(
+    !last_msg.contains("Summary: Opus and Sonnet"),
+    "summary must not be re-relayed on turn 2: {last_msg}"
+  );
+  assert!(
+    !last_msg.contains("Second question"),
+    "kept history must not be re-relayed on turn 2: {last_msg}"
+  );
+  node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forking_a_room_stays_a_room_and_as_chat_distills_into_one_to_one() {
+  let s = scripts(&[
+    (
+      "opus",
+      &["Opus round one.", "Opus round two.", "Opus in forked room."],
+    ),
+    (
+      "sonnet",
+      &[
+        "Sonnet round one.",
+        "Sonnet round two.",
+        "Sonnet in forked room.",
+      ],
+    ),
+    (
+      "plain",
+      &[
+        "Room summary for forked room.",
+        "Room summary for 1:1 chat.",
+        "One-to-one continuation answer.",
+      ],
+    ),
+  ]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let info = room(
+    &mut c,
+    &["claude-opus-5-5", "claude-sonnet-5-5"],
+    None,
+    None,
+  )
+  .await;
+  let r1 = info["room"].as_str().unwrap().to_owned();
+
+  say(&mut c, &r1, "Round one").await;
+  say(&mut c, &r1, "Round two").await;
+
+  // 1. Summarize & continue (as_chat = false) creates a separate room.
+  let Reply::Forked(r_fork) = c
+    .request(&Request::Fork {
+      thread: r1.clone(),
+      upto: None,
+      last: None,
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Reply::Forked");
+  };
+  assert_ne!(r1, r_fork);
+  let fork_info = json_of(
+    &mut c,
+    &Request::RoomInfo {
+      thread: r_fork.clone(),
+    },
+  )
+  .await;
+  assert_eq!(fork_info["room"], r_fork);
+  assert_eq!(fork_info["participants"].as_array().unwrap().len(), 2);
+  // Original room is NOT compacted away.
+  let orig_info = json_of(&mut c, &Request::RoomInfo { thread: r1.clone() }).await;
+  assert_eq!(orig_info["room"], r1);
+
+  say(&mut c, &r_fork, "Continue in forked room").await;
+  let opus_calls = of(&seen, "opus");
+  assert_eq!(opus_calls.len(), 3);
+  let fork_prompt = opus_calls[2]["messages"].to_string();
+  assert!(
+    fork_prompt.contains("Room summary for forked room."),
+    "{fork_prompt}"
+  );
+  assert!(
+    fork_prompt.contains("Continue in forked room"),
+    "{fork_prompt}"
+  );
+
+  // 2. Summarize + last 3 into a 1:1 chat (as_chat = true): stays a separate
+  // fork (never compacts/hides r1!), creates a normal 1:1 chat with speaker attribution.
+  let Reply::Forked(chat_id) = c
+    .request(&Request::Fork {
+      thread: r1.clone(),
+      upto: None,
+      last: Some(3),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: true,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Reply::Forked");
+  };
+  // r1 is still its own active room (not compacted away).
+  let orig_after = json_of(&mut c, &Request::RoomInfo { thread: r1.clone() }).await;
+  assert_eq!(orig_after["room"], r1);
+  // chat_id is NOT a room.
+  assert!(
+    matches!(
+      c.request(&Request::RoomInfo {
+        thread: chat_id.clone()
+      })
+      .await,
+      Ok(Reply::Error(_)) | Err(_)
+    ),
+    "1:1 fork must not be a room"
+  );
+  // Transcript has no `room`, links `forked_from` to r1, and labels ancestor speakers by name.
+  let (es, tr) = entries(&mut c, &chat_id).await;
+  assert!(tr.get("room").is_none_or(Value::is_null), "{tr}");
+  assert_eq!(tr["forked_from"]["thread"], r1);
+  assert!(
+    es.iter()
+      .any(|e| e["ancestor"] == true && e["speaker"]["name"] == "Opus"),
+    "ancestor room messages keep participant display name: {es:?}"
+  );
+
+  // Chatting in the 1:1 fork sends the summary + attributed, merged room replies + new message.
+  let done = c
+    .chat(&chat(Some(&chat_id), "Now just you: decide.", None), |_| {
+      None
+    })
+    .await
+    .unwrap();
+  assert!(matches!(done, Reply::ChatDone { .. }), "{done:?}");
+  let plain_calls = of(&seen, "plain");
+  assert_eq!(plain_calls.len(), 3);
+  let chat_msgs = plain_calls[2]["messages"].as_array().unwrap();
+  let chat_dump = serde_json::to_string(chat_msgs).unwrap();
+  assert!(
+    chat_dump.contains("Room summary for 1:1 chat."),
+    "{chat_dump}"
+  );
+  assert!(
+    chat_dump.contains("[opus · anthropic/claude-opus-5-5]: Opus round two."),
+    "{chat_dump}"
+  );
+  assert!(
+    chat_dump.contains("[sonnet · anthropic/claude-sonnet-5-5]: Sonnet round two."),
+    "{chat_dump}"
+  );
+  assert!(chat_dump.contains("Now just you: decide."), "{chat_dump}");
+  // Strict alternation: no two consecutive assistant turns.
+  for pair in chat_msgs.windows(2) {
+    assert!(
+      !(pair[0]["role"] == "assistant" && pair[1]["role"] == "assistant"),
+      "consecutive assistant turns must be merged: {chat_msgs:?}"
+    );
+  }
+  node.stop().await;
+}

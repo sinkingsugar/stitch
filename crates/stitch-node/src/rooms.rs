@@ -1378,7 +1378,29 @@ enum Spoke {
 /// The room's messages, in order.
 fn room_messages(s: &Shared, room: &RecordId) -> Result<Vec<Msg>> {
   let (root, _) = s.thread_place(room)?;
-  chat::thread_messages(&ctx_of(s, &root), room)
+  let ctx = ctx_of(s, &root);
+  // A forked or compacted room carries what it inherits (summary + kept
+  // messages) ahead of its own messages, with synthetic `past:<n>` IDs so
+  // they never collide with the room's own `m1`, `m2`, … cursors.
+  let mut msgs: Vec<Msg> = chat::inherited(&ctx, room)?
+    .into_iter()
+    .filter_map(|e| match e {
+      Event::Msg(mut m) => {
+        if m.id == "summary" && m.from.is_none() {
+          m.from = Some(SEED_FROM.into());
+        }
+        Some(m)
+      }
+      _ => None,
+    })
+    .enumerate()
+    .map(|(i, mut m)| {
+      m.id = format!("past:{i}");
+      m
+    })
+    .collect();
+  msgs.extend(chat::thread_messages(&ctx, room)?);
+  Ok(msgs)
 }
 
 fn message_text(parts: &[Part]) -> String {
@@ -1817,6 +1839,7 @@ pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg])
   let Some((room, slug)) = room_of(s, thread) else {
     return;
   };
+  let room = crate::fork::current(s, &room);
   let (text, attachments) = reply_from(turn);
   if attachments.is_empty() && (text.trim().is_empty() || is_pass(&text)) {
     return;
@@ -2404,7 +2427,8 @@ pub(crate) fn asking_in(s: &Shared, thread: &RecordId) -> Option<(RecordId, Memb
   let member = roster(&index, &room)
     .into_iter()
     .find(|m| chain.contains(&m.thread))?;
-  Some((room, member))
+  let active = index.compaction_newest(&room);
+  Some((active, member))
 }
 
 /// A participant's question settled (design §2.27): a note of it written
@@ -3150,6 +3174,123 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
     .await?;
   }
   info(s, &id)
+}
+
+/// Copies `from_room`'s roster and policy onto a newly forked or compacted
+/// room `to_room`, spawning fresh participant threads matching each member's
+/// model, mode, tools/skills, node pin and muted state.
+pub(crate) fn clone_room_state(
+  s: &Arc<Shared>,
+  from_room: &RecordId,
+  to_room: &RecordId,
+  title: &str,
+  root: &stitch_store::RecordRoot,
+  place: &crate::place::Place,
+  folder: Option<&Value>,
+) -> Result<()> {
+  let (src_members, pol, room_taint) = {
+    let index = s.state().index.lock().expect("index lock");
+    (
+      roster(&index, from_room),
+      policy(&index, from_room),
+      crate::profile::taint_of(&index, from_room),
+    )
+  };
+  let mut new_members = Vec::with_capacity(src_members.len());
+  for m in src_members {
+    let src = crate::fork::current(s, &m.thread);
+    let (model, no_tools, read_only, guest, tools, skills) = {
+      let index = s.state().index.lock().expect("index lock");
+      let rec = index.record(&src)?;
+      let model = crate::meta::thread_model(&index, &src).unwrap_or_else(|| "default".into());
+      let no_tools = rec
+        .as_ref()
+        .and_then(|r| r.fields.get("tools"))
+        .and_then(Value::as_bool)
+        == Some(false);
+      let read_only = crate::meta::read_only(&index, &src);
+      let guest = crate::meta::guest_on(&index, &src);
+      let (tools, skills) = crate::toolset::thread_changes(&index, &src);
+      (model, no_tools, read_only, guest, tools, skills)
+    };
+    let runner = crate::weave::pinned_elsewhere(s, &src).or_else(|| {
+      (!crate::meta::can_run_programs())
+        .then(|| crate::weave::owner_elsewhere(s, &src))
+        .flatten()
+    });
+    let id = RecordId::random(jiff::Timestamp::now(), &s.state().node);
+    let mut draft = Draft::new(kinds::THREAD, Author::user(s.state().node.clone()))?
+      .body(format!("# {}\n", member_title(&m.name, title)))
+      .field("in_room", to_room.as_str())?
+      .field("model", model.as_str())?
+      .reference("spawned-by", Ref::to(to_room.clone()))?;
+    draft = with_folder(draft, folder)?;
+    if no_tools {
+      draft = draft.field("tools", false)?;
+    } else {
+      if read_only {
+        draft = draft.field("approval", "read-only")?;
+      }
+      if guest {
+        draft = draft.field("guest", true)?;
+      }
+      // Reuse the source participant's system prompt reference when present
+      // (works even when its blob is on another node only), else build fresh.
+      let raw = s
+        .thread_place(&src)
+        .ok()
+        .and_then(|(r, _)| r.read_record(&src).ok());
+      if let Some(raw) = raw
+        .as_ref()
+        .filter(|r| r.field_str("system").is_some() || r.field_str("system_prompt").is_some())
+      {
+        draft = chat::with_system_of(draft, raw)?;
+      } else {
+        let start = s.start_dir(place, None, Some(&id));
+        let selection = s.selection(place, start.as_deref(), Some(&id));
+        let context = s.context(place, start.as_deref(), &selection, Some(&id));
+        draft = chat::with_system(&s.state().blobs, draft, &s.system_prompt(false, &context))?;
+      }
+    }
+    let record = draft.into_record(id.clone(), jiff::Timestamp::now());
+    root.publish_record(&record)?;
+    s.state().index.lock().expect("index lock").refresh(root)?;
+    if !tools.is_empty() || !skills.is_empty() {
+      crate::toolset::write_changes(
+        root,
+        &s.state().index,
+        &s.state().node,
+        &id,
+        &tools,
+        &skills,
+      )?;
+    }
+    // Out of memory, recalling: the room is what memory observes.
+    s.memory.switch(s.state(), root, &id, false, true)?;
+    if let Some(n) = runner {
+      crate::meta::set(
+        s,
+        &id,
+        "runs-on",
+        n.into(),
+        Author::user(s.state().node.clone()),
+      )?;
+    }
+    if !room_taint.is_empty() {
+      crate::profile::write(s, &id, &room_taint)?;
+    }
+    new_members.push(Member {
+      slug: m.slug,
+      name: m.name,
+      thread: id,
+      muted: m.muted,
+    });
+  }
+  save_roster(s, to_room, &new_members)?;
+  if pol != Policy::default() {
+    save_policy(s, to_room, &pol)?;
+  }
+  Ok(())
 }
 
 /// What a room is: its title, place, policy and participants.

@@ -29,6 +29,8 @@ pub struct ForkSpec {
   pub no_tools: bool,
   /// A summary stands for what is not kept (all of it, without `last`).
   pub summarize: bool,
+  /// On a room: fork into a 1:1 chat instead of keeping the room.
+  pub as_chat: bool,
 }
 
 const NOTHING_TO_SUMMARIZE: &str = "nothing to summarize";
@@ -108,7 +110,28 @@ Any relevant details that will be required to continue the conversation.
 /// fallback for context/completeness when quick was chosen automatically).
 pub(crate) async fn fork(s: &Arc<Shared>, spec: ForkSpec) -> Result<RecordId> {
   let from = spec.thread.clone();
-  let id = fork_with(s, spec, Ok, &mut SummarySpent::default(), None).await?;
+  let stay_room = !spec.as_chat && crate::rooms::is_room_here(s, &from);
+  let budget = stay_room
+    .then(|| {
+      s.thread_place(&from)
+        .ok()
+        .and_then(|(r, _)| r.read_record(&from).ok())
+        .and_then(|rec| rec.fields.get("budget").cloned())
+    })
+    .flatten();
+  let id = fork_with(
+    s,
+    spec,
+    |mut draft| {
+      if let Some(b) = budget {
+        draft = draft.field("budget", b)?;
+      }
+      Ok(draft)
+    },
+    &mut SummarySpent::default(),
+    None,
+  )
+  .await?;
   // A fork of an imported thread has tools (design §2.31).
   crate::share::forked(s, &from, &id)?;
   Ok(id)
@@ -208,7 +231,7 @@ async fn fork_with(
   spent: &mut SummarySpent,
   turn: Option<&str>,
 ) -> Result<RecordId> {
-  let (root, _) = s.thread_place(&spec.thread)?;
+  let (root, place) = s.thread_place(&spec.thread)?;
   let state = s.state();
   let ctx = ChatContext {
     node: &state.node,
@@ -217,6 +240,8 @@ async fn fork_with(
     blobs: &state.blobs,
   };
   let original = root.read_record(&spec.thread)?;
+  let from_room = crate::rooms::is_room(&state.index.lock().expect("index lock"), &spec.thread);
+  let stay_room = from_room && !spec.as_chat;
   let (mut continues, taken) = continues_of(&ctx, &spec)?;
   if taken.is_empty() && !spec.summarize {
     return Err(Error::Config("nothing to fork: no message is kept".into()));
@@ -232,6 +257,7 @@ async fn fork_with(
       &model,
       fallback.as_deref(),
       spent,
+      from_room,
     )
     .await?;
     continues.shape.summary = Some(summary);
@@ -246,20 +272,27 @@ async fn fork_with(
     .title(&spec.thread)?
     .unwrap_or_else(|| "Chat".into());
   let title = title.trim_start_matches(['⑂', '↻', '✂', ' ']).to_owned();
-  let mut draft = Draft::new(kinds::THREAD, Author::user(state.node.clone()))?
-    .body(format!("# {} {title}\n", prefix(&spec)));
-  // Named, not read: the blob may be on another node only (design §5,
-  // milestone 4: a phone's fork of a thread a Mac started).
-  draft = crate::chat::with_system_of(draft, &original)?;
+  let headed = format!("{} {title}", prefix(&spec));
+  let mut draft =
+    Draft::new(kinds::THREAD, Author::user(state.node.clone()))?.body(format!("# {headed}\n"));
+  if stay_room {
+    draft = draft.field("room", true)?.field("titled", true)?;
+  } else {
+    // Named, not read: the blob may be on another node only (design §5,
+    // milestone 4: a phone's fork of a thread a Mac started).
+    draft = crate::chat::with_system_of(draft, &original)?;
+  }
   if let Some(folder) = original.fields.get("folder") {
     draft = draft.field("folder", folder.clone())?;
   }
   let draft = more(continues.write(draft)?)?;
-  // Its tools and skills as the thread had them changed.
   let id = RecordId::random(jiff::Timestamp::now(), &state.node);
-  let (tools, skills) =
-    crate::toolset::thread_changes(&state.index.lock().expect("index lock"), &spec.thread);
-  crate::toolset::write_changes(&root, &state.index, &state.node, &id, &tools, &skills)?;
+  if !stay_room {
+    // Its tools and skills as the thread had them changed.
+    let (tools, skills) =
+      crate::toolset::thread_changes(&state.index.lock().expect("index lock"), &spec.thread);
+    crate::toolset::write_changes(&root, &state.index, &state.node, &id, &tools, &skills)?;
+  }
   let record = draft.into_record(id, jiff::Timestamp::now());
   root.publish_record(&record)?;
   state.index.lock().expect("index lock").refresh(&root)?;
@@ -268,6 +301,26 @@ async fn fork_with(
   let taint = crate::profile::taint_of(&state.index.lock().expect("index lock"), &spec.thread);
   if !taint.is_empty() {
     crate::profile::write(s, &record.id, &taint)?;
+  }
+  if stay_room {
+    let folder = state
+      .index
+      .lock()
+      .expect("index lock")
+      .record(&spec.thread)?
+      .and_then(|r| r.fields.get("folder").cloned());
+    if let Err(e) = crate::rooms::clone_room_state(
+      s,
+      &spec.thread,
+      &record.id,
+      &headed,
+      &root,
+      &place,
+      folder.as_ref(),
+    ) {
+      crate::delete::purge_one(s, &record.id).await;
+      return Err(e);
+    }
   }
   Ok(record.id)
 }
@@ -324,6 +377,7 @@ fn counted(
 
 /// A summary of `events` by a model; what its calls spent is added to
 /// `spent`, those of a summary that then fails too.
+#[allow(clippy::too_many_arguments)]
 async fn summarize(
   s: &Arc<Shared>,
   ctx: &ChatContext<'_>,
@@ -332,9 +386,18 @@ async fn summarize(
   model: &str,
   fallback: Option<&str>,
   spent: &mut SummarySpent,
+  from_room: bool,
 ) -> Result<String> {
   let (mut messages, _) = crate::chat::messages_from(events.iter(), ctx.blobs)?;
-  messages.push(Message::user(vec![Content::Text(SUMMARY_PROMPT.into())]));
+  let prompt = if from_room {
+    format!(
+      "{SUMMARY_PROMPT}\n\nNote: this conversation took place in a multi-participant room \
+       (`[slug · model]: …`); preserve who proposed or argued each key point when relevant."
+    )
+  } else {
+    SUMMARY_PROMPT.into()
+  };
+  messages.push(Message::user(vec![Content::Text(prompt)]));
   // Deliberately conservative (bytes, including attachment payloads, not
   // a tokenizer). Never truncate history to squeeze it into quick.
   let input_bound = summary_input_bound(&messages);
@@ -693,6 +756,7 @@ fn is_compaction(spec: &ForkSpec) -> bool {
     && spec.upto.is_none()
     && !spec.no_attachments
     && !spec.no_tools
+    && !spec.as_chat
 }
 
 /// A fork as `Request::Fork` asks it: a compaction when it is one
@@ -718,6 +782,11 @@ pub(crate) async fn compact_by_user(
   keep: usize,
 ) -> Result<(RecordId, Compaction)> {
   let thread = current(s, thread);
+  if crate::rooms::is_room_here(s, &thread) && s.rooms.running(&thread) {
+    return Err(Error::Config(format!(
+      "a round runs in room {thread}: compact it once the round is over"
+    )));
+  }
   let Ok(_held) = s.detached.locks.of(&thread).try_lock_owned() else {
     return Err(Error::Config(format!(
       "a turn runs on thread {thread}: compact it once the turn is over"
@@ -760,8 +829,16 @@ async fn compact_as(
   keep: usize,
   by_user: bool,
 ) -> Result<(RecordId, Compaction, SummarySpent)> {
-  let window = crate::window::of(s, outgrew).await;
-  let tokens = {
+  let is_room = crate::rooms::is_room_here(s, thread);
+  let window = if is_room {
+    0
+  } else {
+    crate::window::of(s, outgrew).await
+  };
+  let compacted_model = if is_room { "room" } else { outgrew };
+  let tokens = if is_room {
+    None
+  } else {
     let (root, _) = s.thread_place(thread)?;
     let state = s.state();
     let ctx = ChatContext {
@@ -802,7 +879,7 @@ async fn compact_as(
   let model = crate::meta::thread_model(&s.state().index.lock().expect("index lock"), thread);
   let carry = |mut draft: Draft| -> Result<Draft> {
     draft = draft.field("compacted", true)?;
-    draft = draft.field("compacted_model", outgrew)?;
+    draft = draft.field("compacted_model", compacted_model)?;
     draft = draft.field("compacted_window", window as i64)?;
     if by_user {
       draft = draft.field("compacted_by_user", true)?;
@@ -820,7 +897,7 @@ async fn compact_as(
         draft = draft.field(key, v.clone())?;
       }
     }
-    if let Some(m) = &model {
+    if !is_room && let Some(m) = &model {
       draft = draft.field("model", m.as_str())?;
     }
     for rel in ["spawned-by", "reports-to", "assignment"] {
@@ -909,6 +986,7 @@ fn compaction_spec(thread: &RecordId, keep: usize) -> ForkSpec {
     no_attachments: false,
     no_tools: false,
     summarize: true,
+    as_chat: false,
   }
 }
 

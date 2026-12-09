@@ -28,7 +28,7 @@ list when given no argument.
 | `/pin` | Pin this thread first in lists (again: unpin) |
 | `/quote` | A new thread with this one attached as quoted material |
 | `/search [--here] <words>` | Every thread's messages, by words and meaning; Enter opens one |
-| `/fork [N] [-a] [-t] [-s] [@m12]` | A new thread continuing this one: all or the last N messages, `-a` no attachments, `-t` no tool calls, `-s` a summary of what is not kept, `@m12` up to that message; alone: a form |
+| `/fork [N] [-a] [-t] [-s] [-c] [@m12]` | A new thread continuing this one: all or the last N messages, `-a` no attachments, `-t` no tool calls, `-s` a summary of what is not kept, `-c` on a room: distill into a 1:1 chat instead of keeping the room, `@m12` up to that message; alone: a form |
 | `/summarize` | A new thread continuing this one from a summary |
 | `/compact [N]` | A new thread: a summary, then the last N messages (10) |
 | `/attach <file>` | Attach a file to the next message |

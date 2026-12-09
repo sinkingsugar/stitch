@@ -2181,8 +2181,9 @@ impl Stitch {
   /// it, up to a message (`upto`, an `Entry::id`; the latest by default),
   /// all of it or its `last` messages, with or without its attachments and
   /// tool calls; `summarize`: a summary stands for what is not kept (all of
-  /// it, or what comes before the `last` messages). Returns the new
-  /// thread, whose first message is the next one sent to it.
+  /// it, or what comes before the `last` messages). On a room, the fork
+  /// stays a room (same roster and policy, fresh participants). Returns the
+  /// new thread, whose first message is the next one sent to it.
   pub async fn fork(
     &self,
     thread: String,
@@ -2192,6 +2193,33 @@ impl Stitch {
     no_tools: bool,
     summarize: bool,
   ) -> Result<String> {
+    self
+      .fork_with(
+        thread,
+        upto,
+        last,
+        no_attachments,
+        no_tools,
+        summarize,
+        false,
+      )
+      .await
+  }
+
+  /// Like `fork`, with `as_chat`: on a room, `as_chat = true` distills it
+  /// into a 1:1 chat (always a separate fork, leaving the room intact)
+  /// instead of keeping it a room. Ignored on a 1:1 thread.
+  #[allow(clippy::too_many_arguments)]
+  pub async fn fork_with(
+    &self,
+    thread: String,
+    upto: Option<String>,
+    last: Option<u32>,
+    no_attachments: bool,
+    no_tools: bool,
+    summarize: bool,
+    as_chat: bool,
+  ) -> Result<String> {
     let req = Request::Fork {
       thread,
       upto,
@@ -2199,6 +2227,7 @@ impl Stitch {
       no_attachments,
       no_tools,
       summarize,
+      as_chat,
     };
     match self.request(req).await? {
       Reply::Forked(id) => Ok(id),

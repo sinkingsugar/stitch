@@ -94,4 +94,5 @@ test("a compacted conversation is one: old IDs open the newest, and a compaction
 test("the divider says the figures as the node does", () => {
   expect(S.compactedSaid(compaction("a", "b"))).toBe("compacted here (162k of 200k window): summary + last 10 messages");
   expect(S.compactedSaid({ ...compaction("a", "b"), tokens: null, kept: 0 })).toBe("compacted here (past the 200k window): a summary");
+  expect(S.compactedSaid({ ...compaction("a", "b"), window: 0, tokens: null, kept: 10 })).toBe("compacted here: summary + last 10 messages");
 });

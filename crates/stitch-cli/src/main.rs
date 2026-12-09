@@ -290,6 +290,9 @@ enum Command {
     /// before `--last`).
     #[arg(long)]
     summarize: bool,
+    /// On a room: distill into a 1:1 chat instead of keeping the room.
+    #[arg(long)]
+    as_chat: bool,
   },
   /// What runs in the background: shell commands on this node (with the
   /// job that tells their thread when they end) and detached threads on
@@ -4459,6 +4462,7 @@ fn run(cli: Cli) -> Result<()> {
       no_attachments,
       no_tools,
       summarize,
+      as_chat,
     } => {
       let thread = if thread == "last" {
         let mut index = open_index(&cli)?;
@@ -4492,6 +4496,7 @@ fn run(cli: Cli) -> Result<()> {
             no_attachments: *no_attachments,
             no_tools: *no_tools,
             summarize: *summarize,
+            as_chat: *as_chat,
           })
           .await?
         {

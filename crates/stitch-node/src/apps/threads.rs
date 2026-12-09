@@ -2360,14 +2360,22 @@ pub(crate) fn transcript(s: &Arc<Shared>, thread: &RecordId, window: Window) -> 
     }
   }
   let mut out = Vec::new();
-  // A room's roster, for its replies' speakers (design §2.27).
+  // A room's roster, for its replies' speakers (design §2.27); on a 1:1
+  // chat forked from a room, the source room's roster names its ancestor
+  // replies too.
   let (room, roster) = {
     let index = s.state().index.lock().expect("index lock");
     let room = crate::rooms::is_room(&index, thread);
     let roster = if room {
       crate::rooms::participants(&index, thread)
     } else {
-      Vec::new()
+      past_of
+        .iter()
+        .rev()
+        .find_map(|(t, _)| {
+          crate::rooms::is_room(&index, t).then(|| crate::rooms::participants(&index, t))
+        })
+        .unwrap_or_default()
     };
     (room, roster)
   };

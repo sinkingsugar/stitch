@@ -110,7 +110,7 @@ export const turnStatus = signal<TurnStatus | null>(null);
 /** A new thread being created: its first message, shown pending until the node names the thread. */
 export const creating = signal<{ text: string; images: Staged[]; scopes?: StagedScope[] } | null>(null);
 /** Where the next new thread goes (`PlaceInfo.key`; none: global). */
-export const newPlace = signal<string | null>(localStorage.getItem("stitch.place"));
+export const newPlace = signal<string | null>(typeof localStorage !== "undefined" ? localStorage.getItem("stitch.place") : null);
 export const places = signal<{ key: string; label: string }[]>([]);
 /** The node the next new thread's turns run on (`Chat.node`); none: this one. */
 export const newNode = signal<string | null>(null);
@@ -874,11 +874,13 @@ export const cancel = () =>
 
 /** A compaction's divider line, as the node says it (`Compaction::said`). */
 export function compactedSaid(c: Compaction): string {
-  const figures = c.tokens != null
-    ? `${Math.floor(c.tokens / 1000)}k of ${Math.floor(c.window / 1000)}k window`
-    : `past the ${Math.floor(c.window / 1000)}k window`;
+  const figures = c.window > 0
+    ? (c.tokens != null
+      ? `${Math.floor(c.tokens / 1000)}k of ${Math.floor(c.window / 1000)}k window`
+      : `past the ${Math.floor(c.window / 1000)}k window`)
+    : null;
   const rest = c.kept === 0 ? "a summary" : c.kept === 1 ? "summary + the last message" : `summary + last ${c.kept} messages`;
-  return `compacted here (${figures}): ${rest}`;
+  return figures ? `compacted here (${figures}): ${rest}` : `compacted here: ${rest}`;
 }
 
 /** Shows what a route says (the browser's back and forward, a reload, a link). */

@@ -433,7 +433,14 @@ export class MockConn implements Api {
         es = es.slice(cut);
         if (f.summarize) es.unshift(user(`(Summary of ${msgs.length - Math.min(keep, msgs.length)} earlier messages — the mock cannot summarize.)`));
       }
-      threads.unshift(t({ id, title: (f.summarize ? "↻ " : "⑂ ") + src.title, last_step: ago(0), last_words: "" }));
+      const stayRoom = !!src.room && !f.as_chat;
+      threads.unshift(t({
+        id,
+        title: (f.summarize ? (f.last != null ? "✂ " : "↻ ") : "⑂ ") + src.title,
+        last_step: ago(0),
+        last_words: "",
+        ...(stayRoom ? { room: true, room_mode: src.room_mode, participants: structuredClone(src.participants) } : {}),
+      }));
       transcripts[id] = es.map((e) => (e.kind === "user" || e.kind === "assistant" || e.kind === "tool") ? { ...e, inherited: true } : e);
       forks[id] = { thread: src.id, title: src.title };
       this.changed.forEach((x) => x());

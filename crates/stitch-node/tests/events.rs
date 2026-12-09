@@ -1412,6 +1412,7 @@ async fn summarize_and_truncate_compacts_the_thread() {
     no_attachments: false,
     no_tools: false,
     summarize: true,
+    as_chat: false,
   };
   let Reply::Forked(new) = c.request(&fork(&thread, Some(2))).await.unwrap() else {
     panic!()
@@ -1529,6 +1530,7 @@ async fn schedule_listings_name_the_compacted_threads_successor() {
       no_attachments: false,
       no_tools: false,
       summarize: true,
+      as_chat: false,
     })
     .await
     .unwrap()
@@ -2187,6 +2189,7 @@ async fn an_untrusted_profile_holds_the_woken_turn_and_taints_the_thread() {
       no_attachments: false,
       no_tools: false,
       summarize: false,
+      as_chat: false,
     })
     .await
     .unwrap()

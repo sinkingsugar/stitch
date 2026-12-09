@@ -375,6 +375,7 @@ impl Store {
       place: (p != self.here).then(|| p.label(self.node.as_str(), &places)),
       parent: parent_of(&index, &id).map(|p| (p.to_string(), title(&p))),
       children,
+      room: stitch_node::rooms::is_room(&index, &id),
     })
   }
 
@@ -1543,8 +1544,8 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
             };
             side_request(&tx, &store, &exe, req);
           }
-          Action::Fork { thread, upto, last, no_attachments, no_tools, summarize } => {
-            let req = Request::Fork { thread, upto, last, no_attachments, no_tools, summarize };
+          Action::Fork { thread, upto, last, no_attachments, no_tools, summarize, as_chat } => {
+            let req = Request::Fork { thread, upto, last, no_attachments, no_tools, summarize, as_chat };
             let (tx, data, exe) = (tx.clone(), store.data.clone(), exe.clone());
             tokio::spawn(async move {
               match async { Client::connect_or_start(&data, &exe).await?.request(&req).await }.await {

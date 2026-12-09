@@ -166,6 +166,13 @@ pub(crate) async fn request(
   Ok(lines)
 }
 
+/// Writes a tombstone for one thread and purges it locally (without
+/// spawning a network sync, so callers inside turn loops stay acyclic).
+pub(crate) async fn purge_one(s: &Arc<Shared>, thread: &RecordId) {
+  let _ = delete(s, std::slice::from_ref(thread));
+  honour(s).await;
+}
+
 /// Writes the tombstones: a `deletion` record by the user in each
 /// thread's repository, naming the threads deleted there.
 fn delete(s: &Shared, threads: &[RecordId]) -> Result<()> {

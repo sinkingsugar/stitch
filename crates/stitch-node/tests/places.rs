@@ -642,6 +642,7 @@ async fn a_thread_with_no_place_has_a_working_folder_of_its_own() {
       no_attachments: false,
       no_tools: false,
       summarize: false,
+      as_chat: false,
     })
     .await
     .unwrap()

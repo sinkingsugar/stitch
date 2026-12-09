@@ -6667,6 +6667,7 @@ where
         no_attachments,
         no_tools,
         summarize,
+        as_chat,
       } => {
         let r = async {
           let spec = crate::fork::ForkSpec {
@@ -6676,6 +6677,7 @@ where
             no_attachments,
             no_tools,
             summarize,
+            as_chat,
           };
           // What it reads that is on other nodes only (a summary reads the
           // attachments) is fetched once, and the fork tried again.
@@ -6802,7 +6804,7 @@ where
       Request::RoomInfo { thread } => thread
         .parse::<RecordId>()
         .map_err(Error::from)
-        .and_then(|t| crate::rooms::info(s, &t))
+        .and_then(|t| crate::rooms::info(s, &crate::fork::current(s, &t)))
         .map(|v| Reply::Lines(vec![v.to_string()])),
       Request::RoomUpdate {
         thread,
@@ -6814,6 +6816,7 @@ where
         hop_cap,
       } => async {
         let t: RecordId = thread.parse()?;
+        let t = crate::fork::current(s, &t);
         crate::rooms::update(
           s,
           &t,

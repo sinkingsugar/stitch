@@ -110,6 +110,11 @@ Users rarely know up front that a chat needs a group. From any ordinary 1:1 thre
 2. Spawns the newly chosen model(s) (`read_only: true` by default) as Participant #2+, seeding their first turn with `T`'s `Part::Scope` briefing (and recent exchange preview) so they are immediately caught up without copying or corrupting `T`.
 3. Opens `R` (with a back-link to `T`).
 
+### Forking, compacting, and distilling a room
+
+- **Stay a room (default):** `Fork`, `Compact` (summarize + last N), and `Summarize & continue` on a room keep it a room (`room = true`), carrying its `room-policy`, budget, and folder, and spawning fresh participant threads matching each roster member's slug, name, model, tool/approval/guest mode, tool/skill overrides, runner pin, and muted state. `room_messages` prepends what the new room inherits (`past:<n>` IDs, summary as `[Stitch]`) ahead of its own `m1`, `m2`, … messages so fresh participants receive the summary and kept messages on their first turn and incremental deltas after. Compaction (`Summarize + last N` at the latest message) replaces the room in place along its compaction chain (refused while a round is running).
+- **Distill into a 1:1 chat (`as_chat: true`):** available via `stitch fork --as-chat`, TUI `-c` / fork form, web client **Summarize into 1:1 chat…** (and Fork modal toggle), and FFI `fork_with`. Always creates a separate 1:1 fork without compacting or hiding the room. Both the summarizer and 1:1 forks read room replies with `[slug · model]:` speaker headers merged into alternating assistant turns (`chat::messages_from`).
+
 ---
 
 ## 5. Clients and voice calls

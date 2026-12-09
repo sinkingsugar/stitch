@@ -1633,6 +1633,7 @@ stitch fork <thread> --upto m12          # up to a message (`stitch thread` show
 stitch fork <thread> --last 6 --no-tools --no-attachments
 stitch fork <thread> --summarize         # from a summary of it
 stitch fork <thread> --summarize --last 10   # a summary, then its last 10 messages
+stitch fork <room> --summarize --as-chat     # distill a room into a 1:1 chat (otherwise stays a room)
 stitch chat -t <new> "go on"             # its first message
 ```
 

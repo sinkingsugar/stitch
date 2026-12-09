@@ -397,7 +397,9 @@ pub enum Request {
   },
   /// Forks a thread (design §2.9): a new thread continuing it from a
   /// message, read from it; `summarize`: a summary stands for what is not
-  /// kept (all of it, or what comes before the `last` messages).
+  /// kept (all of it, or what comes before the `last` messages). On a room,
+  /// the fork stays a room (same roster and policy, fresh participants)
+  /// unless `as_chat` is set, which distills it into a 1:1 chat instead.
   Fork {
     thread: String,
     /// Up to this message (`m12`); the latest by default.
@@ -406,6 +408,10 @@ pub enum Request {
     no_attachments: bool,
     no_tools: bool,
     summarize: bool,
+    /// On a room: distill into a 1:1 chat instead of keeping the room
+    /// (default false: stays a room). Ignored on a 1:1 thread.
+    #[serde(default)]
+    as_chat: bool,
   },
   /// Names a thread (a `set` of its title).
   Rename {
@@ -1330,16 +1336,20 @@ impl Compaction {
   /// the rules): "compacted here (162k of 200k window): summary + last 10
   /// messages".
   pub fn said(&self) -> String {
-    let figures = match self.tokens {
-      Some(t) => format!("{}k of {}k window", t / 1000, self.window / 1000),
-      None => format!("past the {}k window", self.window / 1000),
+    let figures = match (self.tokens, self.window) {
+      (Some(t), w) if w > 0 => Some(format!("{}k of {}k window", t / 1000, w / 1000)),
+      (None, w) if w > 0 => Some(format!("past the {}k window", w / 1000)),
+      _ => None,
     };
     let rest = match self.kept {
       0 => "a summary".to_owned(),
       1 => "summary + the last message".to_owned(),
       n => format!("summary + last {n} messages"),
     };
-    format!("compacted here ({figures}): {rest}")
+    match figures {
+      Some(f) => format!("compacted here ({f}): {rest}"),
+      None => format!("compacted here: {rest}"),
+    }
   }
 }
 
@@ -2232,6 +2242,7 @@ mod wire_tests {
         no_attachments: true,
         no_tools: true,
         summarize: true,
+        as_chat: true,
       },
       Rename {
         thread: s("t"),
@@ -3066,5 +3077,22 @@ mod wire_tests {
     let at = chat.find("pub struct CallInFlight").unwrap();
     let end = chat[at..].find("impl StepInFlight").unwrap();
     assert!(!chat[at..at + end].contains("skip_serializing_if"));
+  }
+
+  #[test]
+  fn fork_defaults_as_chat_false_and_room_compaction_omits_zero_window() {
+    let raw = r#"{"Fork":{"thread":"t1","upto":null,"last":10,"no_attachments":false,"no_tools":false,"summarize":true}}"#;
+    let parsed: Request = serde_json::from_str(raw).unwrap();
+    assert!(matches!(parsed, Request::Fork { as_chat: false, .. }));
+    let c = Compaction {
+      from: "r1".into(),
+      to: "r2".into(),
+      model: "room".into(),
+      window: 0,
+      tokens: None,
+      kept: 10,
+      summary: "s".into(),
+    };
+    assert_eq!(c.said(), "compacted here: summary + last 10 messages");
   }
 }

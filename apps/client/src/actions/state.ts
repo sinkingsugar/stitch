@@ -14,7 +14,7 @@ import { parse as parseDoomed, type Doomed } from "./doomed";
 
 export type Dialog =
   | { k: "rename" }
-  | { k: "fork"; upto: string | null; preset: "fork" | "compact" | "summarize" }
+  | { k: "fork"; upto: string | null; preset: "fork" | "compact" | "summarize" | "to_chat" }
   | { k: "delete" }
   | { k: "rewind"; id: string; text: string }
   | { k: "tools" }
@@ -152,12 +152,13 @@ export interface ForkOpts {
   no_attachments: boolean;
   no_tools: boolean;
   summarize: boolean;
+  as_chat?: boolean;
 }
 
 /** Forks (compact and summarize are forks with a summary) and opens the new thread. */
 export const fork = (thread: string, o: ForkOpts) =>
   run(o.summarize ? "summarizing (a model call)" : "forking", async () => {
-    const r = await S.rpc({ Fork: { thread, ...o } });
+    const r = await S.rpc({ Fork: { thread, ...o, as_chat: o.as_chat ?? false } });
     if (typeof r === "object" && "Forked" in r) {
       await S.refresh();
       await S.select(r.Forked);
