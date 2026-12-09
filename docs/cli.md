@@ -47,20 +47,23 @@ Commands:
   var           Variables: values that are not secret, synced as records, given to shells by their names
   model         Models, ranked as agents see them, and your settings for them (reserved, tier, price, note), synced to every node
   ssh           SSH hosts (design §2.20): records every node knows, the shell tools' `host`; their host keys; this device's key and authorizing it
-  auth          Subscription sign-in (Anthropic, OpenAI/Codex, Grok)
+  auth          Subscription sign-in (Anthropic, OpenAI/Codex, Grok; Google Antigravity through its `agy` CLI)
   apns          Push notifications to your phones, sent by this node through Apple's push service with your own key
   app           Apps agents made (design §2.10): pinned ones, opened in the browser
   dashboard     The dashboard: your threads on every node, what needs you, jobs, live; pinned (with the phone too) and opened in the browser
-  client        Open the web client (the node's own UI for a browser: conversations, home, approvals) and print its address
+  client        Open the web client (the node's own UI for a browser: conversations, home, approvals) and print its address; or sign remote browsers in and out (`approve`, `sessions`, `revoke`)
   loose-ends    Loose ends: the conversations that wait on you. Judges first (the decision model, the quick model where it is unsure, on those not judged at their latest step), then lists; the node does it hourly by itself (`[loose_ends]`)
   invite        Show a pairing ticket (QR code and text) for a new node
   join          Join the user's nodes with a ticket from `stitch invite`
   sync          Sync with every known node now, or with one
   id            Print this node's endpoint ID
+  identity      This node's v2 identity (Peer identity v2): its node ID and bundle fingerprint (made on first use), and the fleet it pinned, if any
+  fleet         The fleet (Peer identity v2): genesis, enrollment, admins, rotation, revocation, the legacy list. The user's alone: refused from a thread's process
   peer          The nodes trusted by this one
   project       Projects: every git checkout is one, known by its first commit
   browser       The user's own Chrome through Stitch's extension, and the headless Chromium the web tools drive
   memory        Memory: what was said and seen, recalled across conversations
+  guest         The Linux guest (an ephemeral Alpine VM in headless Chrome, the shell tools' host `linux`): its plugin, installed with consent
   folder        Folders outside git: the same `~` path is the same folder on every node; these join or part others
   new           Write a new record and print its ID
   show          Print a record and its derived status
@@ -1448,6 +1451,7 @@ Usage: stitch thread [OPTIONS] [ID]
        stitch thread <COMMAND>
 
 Commands:
+  guest   A thread's Linux sandbox (the shell tools' host `linux`, an Alpine VM in headless Chrome with only its folder): shown, or turned `on` or `off`. Off by default; the user's switch, never an agent's
   tools   A thread's tools: listed, or changed first (`+github -web +github__get_*`; groups: shell, web, viewer, weave, memory)
   skills  A thread's skills: listed, or changed first (`-release +mail`)
   rm      Delete threads for good, on every node (design §2.5): each with its compaction chain, never the threads they spawned or their forks, which stay. Lists them and asks first
@@ -1463,6 +1467,24 @@ Options:
       --read-only    Make the thread read-only (from its next tool call): its shells write only temporary directories, only read-only commands run. Prints the mode
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --writable     Make the thread writable (from its next turn). Prints the mode
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch thread guest`
+
+```text
+A thread's Linux sandbox (the shell tools' host `linux`, an Alpine VM in headless Chrome with only its folder): shown, or turned `on` or `off`. Off by default; the user's switch, never an agent's
+
+Usage: stitch thread guest [OPTIONS] <ID> [STATE]
+
+Arguments:
+  <ID>     A thread ID, or `last`
+  [STATE]  `on` or `off`
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
 ```
@@ -2418,13 +2440,13 @@ Options:
 ### `stitch auth`
 
 ```text
-Subscription sign-in (Anthropic, OpenAI/Codex, Grok)
+Subscription sign-in (Anthropic, OpenAI/Codex, Grok; Google Antigravity through its `agy` CLI)
 
 Usage: stitch auth [OPTIONS] <COMMAND>
 
 Commands:
-  login   Sign in: a subscription (`anthropic`, `openai`, `grok`: a browser sign-in URL, then the local callback), or `github` (a code to enter at github.com/login/device)
-  logout  Remove the local subscription session (API keys are separate)
+  login   Sign in: a subscription (`anthropic`, `openai`, `grok`: a browser sign-in URL, then the local callback; `--remote` on a headless or remote node), `antigravity` (Google's `agy` signs in: a URL to open anywhere, then the code pasted here; works over SSH), or `github` (a code to enter at github.com/login/device)
+  logout  Remove the local subscription session (API keys are separate). `antigravity`: says how (agy's sign-in is agy's: its `/logout`)
   status  Show local sign-in state without printing or refreshing tokens
   help    Print this message or the help of the given subcommand(s)
 
@@ -2438,7 +2460,7 @@ Options:
 #### `stitch auth login`
 
 ```text
-Sign in: a subscription (`anthropic`, `openai`, `grok`: a browser sign-in URL, then the local callback), or `github` (a code to enter at github.com/login/device)
+Sign in: a subscription (`anthropic`, `openai`, `grok`: a browser sign-in URL, then the local callback; `--remote` on a headless or remote node), `antigravity` (Google's `agy` signs in: a URL to open anywhere, then the code pasted here; works over SSH), or `github` (a code to enter at github.com/login/device)
 
 Usage: stitch auth login [OPTIONS] <PROVIDER>
 
@@ -2448,6 +2470,7 @@ Arguments:
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
       --file         Store tokens in an owner-only file instead of the keychain
+      --remote       No local callback: open the URL in a browser anywhere, then paste back the localhost URL it ended on (the page fails to load; that is expected). For a headless node or over SSH, without port forwarding
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
@@ -2456,7 +2479,7 @@ Options:
 #### `stitch auth logout`
 
 ```text
-Remove the local subscription session (API keys are separate)
+Remove the local subscription session (API keys are separate). `antigravity`: says how (agy's sign-in is agy's: its `/logout`)
 
 Usage: stitch auth logout [OPTIONS] <PROVIDER>
 
@@ -2589,6 +2612,7 @@ Commands:
   allow-live       Let an app see your threads, jobs and approvals (`stitch.live`): a pinned app by name or ID, or an app in its conversation by its name and `--thread`. Opened in a browser, an app has no other way to ask
   allow-threads    Show what an app's `stitch-app.json` asks for threads of its own (places as resolved here, tools, skills, models, budgets) and the hash of those needs; grant exactly them with `--needs <hash>`. A changed manifest asks again. A pinned app by name or ID, or an app in its conversation by its exact name and `--thread`
   allow-container  Show what an app asks of containers (design §2.23): its build (the Containerfile, shown, or its change since the last build grant; the build runs the app's code with internet access), its commands, its shell, each with a hash; grant each with its hash. A changed Containerfile or tool asks again. Linux with rootless podman only
+  allow-service    Show what services an app asks to reach (design §2.10, "Services"): TCP ports on your nodes' loopback (each with its node and the paths its pages may ask), with the hash of all of them; grant exactly that with `--grant <hash>`. A changed declaration asks again
   storage          Apps' container images and caches on this node, with their sizes; or one app's removed (`--rm <name>`: its images and cache, rebuilt at its next run; its data folder stays)
   help             Print this message or the help of the given subcommand(s)
 
@@ -2746,6 +2770,26 @@ Options:
   -h, --help             Print help
 ```
 
+#### `stitch app allow-service`
+
+```text
+Show what services an app asks to reach (design §2.10, "Services"): TCP ports on your nodes' loopback (each with its node and the paths its pages may ask), with the hash of all of them; grant exactly that with `--grant <hash>`. A changed declaration asks again
+
+Usage: stitch app allow-service [OPTIONS] <APP>
+
+Arguments:
+  <APP>
+
+Options:
+      --data <DATA>      The node's data directory [env: STITCH_DATA]
+      --thread <THREAD>  The thread whose conversation shows the app (not pinned)
+      --grant <GRANT>    Grant the services shown with this hash
+      --root <ROOT>      The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --deny             Take it back: its pages reach none of them
+      --node <NODE>      Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help             Print help
+```
+
 #### `stitch app storage`
 
 ```text
@@ -2778,18 +2822,100 @@ Options:
 ### `stitch client`
 
 ```text
-Open the web client (the node's own UI for a browser: conversations, home, approvals) and print its address
+Open the web client (the node's own UI for a browser: conversations, home, approvals) and print its address; or sign remote browsers in and out (`approve`, `sessions`, `revoke`)
 
-Usage: stitch client [OPTIONS]
+Usage: stitch client [OPTIONS] [COMMAND]
+
+Commands:
+  approve   Let a remote browser in: the text of the QR code its login page shows (`stitch://web-login?node=…&c=…`), or its challenge with `--node`; or a web gateway's (`stitch://web-relay?…`, as `relay`)
+  relay     Let a browser in through a web gateway: the text of the QR code its page shows (`stitch://web-relay?g=…&r=…`). The node dials the gateway and checks the browser's keys end to end. (`approve` takes these links too.)
+  sessions  The remote browsers signed in, on one node or every node that answers
+  revoke    Sign a remote browser out (by its session's ID), or all of a node's
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
       --data <DATA>      The node's data directory [env: STITCH_DATA]
-      --no-open          Print the address only; open no browser
       --root <ROOT>      The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>      Overrides the node name from config.toml [env: STITCH_NODE]
+      --no-open          Print the address only; open no browser
       --thread <THREAD>  Open on this conversation (`#/t/<id>`)
       --map              Open on the map of conversations (`#/map`)
-      --node <NODE>      Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help             Print help
+```
+
+#### `stitch client approve`
+
+```text
+Let a remote browser in: the text of the QR code its login page shows (`stitch://web-login?node=…&c=…`), or its challenge with `--node`; or a web gateway's (`stitch://web-relay?…`, as `relay`)
+
+Usage: stitch client approve [OPTIONS] <LOGIN>
+
+Arguments:
+  <LOGIN>  The QR code's text, or the challenge
+
+Options:
+      --data <DATA>    The node's data directory [env: STITCH_DATA]
+      --node <NODE>    The node the browser signs in to (default: the QR code's, else this one)
+      --root <ROOT>    The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --ttl <TTL>      How long the session lasts: `30m`, `8h`, `7d` (a minute .. 30 days) [default: 8h]
+      --label <LABEL>  A name for the session (default: the browser, "Chrome on macOS")
+      --read-only      The browser may only read: no messages, approvals or changes
+      --deny           Turn the browser away instead
+  -y, --yes            Approve without asking (for scripts); otherwise the browser is shown and a terminal asks
+  -h, --help           Print help
+```
+
+#### `stitch client relay`
+
+```text
+Let a browser in through a web gateway: the text of the QR code its page shows (`stitch://web-relay?g=…&r=…`). The node dials the gateway and checks the browser's keys end to end. (`approve` takes these links too.)
+
+Usage: stitch client relay [OPTIONS] <URL>
+
+Arguments:
+  <URL>  The QR code's text
+
+Options:
+      --data <DATA>    The node's data directory [env: STITCH_DATA]
+      --node <NODE>    The node the browser signs in to (default: this one)
+      --root <ROOT>    The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --ttl <TTL>      How long the session lasts: `30m`, `8h`, `7d` (a minute .. 30 days) [default: 8h]
+      --label <LABEL>  A name for the session (default: "A browser through <gateway>")
+      --read-only      The browser may only read: no messages, approvals or changes
+  -y, --yes            Connect without asking (for scripts); otherwise a terminal asks
+  -h, --help           Print help
+```
+
+#### `stitch client sessions`
+
+```text
+The remote browsers signed in, on one node or every node that answers
+
+Usage: stitch client sessions [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --node <NODE>
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+  -h, --help         Print help
+```
+
+#### `stitch client revoke`
+
+```text
+Sign a remote browser out (by its session's ID), or all of a node's
+
+Usage: stitch client revoke [OPTIONS] [ID]
+
+Arguments:
+  [ID]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --node <NODE>  The node it is on (default: this one)
+      --all          Every session of the node
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+  -h, --help         Print help
 ```
 
 ### `stitch loose-ends`
@@ -2871,6 +2997,280 @@ Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+### `stitch identity`
+
+```text
+This node's v2 identity (Peer identity v2): its node ID and bundle fingerprint (made on first use), and the fleet it pinned, if any
+
+Usage: stitch identity [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+### `stitch fleet`
+
+```text
+The fleet (Peer identity v2): genesis, enrollment, admins, rotation, revocation, the legacy list. The user's alone: refused from a thread's process
+
+Usage: stitch fleet [OPTIONS] <COMMAND>
+
+Commands:
+  genesis  Make the fleet on this seed device: the genesis (this node its only admin), pinned here; the legacy list frozen from the v1 peers trusted now. Nothing changes for any other node until it enrolls
+  status   The fleet as this node sees it: admins, members, forks, conflicts, legacy and upgraded peers
+  invite   Show a `STITCH2` ticket (an admin only) for `stitch join` on the new device
+  request  On a device without a camera or paste path: show its enrollment request and bundle fingerprint, for `stitch fleet admit` on an admin
+  admit    Admit a device by its request (text, or `@file`), checking the fingerprint read off it; prints the welcome for `stitch fleet pin`
+  pin      Pin the fleet from an admin's welcome (text, or `@file`), checked under the genesis fingerprint read off the seed
+  admin    Admins: add or remove one
+  rotate   Rotate this node's bundle (an admin: alone, the fleet re-issued)
+  revoke   Revoke a node (an admin is also removed from the admins)
+  legacy   The frozen legacy list (v1 peers): `disable` ends `stitch/node/1`
+  migrate  Zero-touch migration to Peer identity v2: start or stop serving as this fleet's migration seed, check where migration stands, or clear a pause
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch fleet genesis`
+
+```text
+Make the fleet on this seed device: the genesis (this node its only admin), pinned here; the legacy list frozen from the v1 peers trusted now. Nothing changes for any other node until it enrolls
+
+Usage: stitch fleet genesis [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --replace      A new genesis over a pinned one (recovery from a stolen admin key)
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch fleet status`
+
+```text
+The fleet as this node sees it: admins, members, forks, conflicts, legacy and upgraded peers
+
+Usage: stitch fleet status [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch fleet invite`
+
+```text
+Show a `STITCH2` ticket (an admin only) for `stitch join` on the new device
+
+Usage: stitch fleet invite [OPTIONS]
+
+Options:
+      --data <DATA>          The node's data directory [env: STITCH_DATA]
+      --existing <EXISTING>  A v1 device of the legacy list (or one that lost its bundle), enrolling under its own name
+      --minutes <MINUTES>    [default: 10]
+      --root <ROOT>          The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>          Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help                 Print help
+```
+
+#### `stitch fleet request`
+
+```text
+On a device without a camera or paste path: show its enrollment request and bundle fingerprint, for `stitch fleet admit` on an admin
+
+Usage: stitch fleet request [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch fleet admit`
+
+```text
+Admit a device by its request (text, or `@file`), checking the fingerprint read off it; prints the welcome for `stitch fleet pin`
+
+Usage: stitch fleet admit [OPTIONS] --fingerprint <FINGERPRINT> --request <REQUEST> <NAME>
+
+Arguments:
+  <NAME>
+
+Options:
+      --data <DATA>                The node's data directory [env: STITCH_DATA]
+      --fingerprint <FINGERPRINT>
+      --request <REQUEST>
+      --root <ROOT>                The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --compromised                The device's previous bundle is compromised (its revocation says so)
+      --node <NODE>                Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help                       Print help
+```
+
+#### `stitch fleet pin`
+
+```text
+Pin the fleet from an admin's welcome (text, or `@file`), checked under the genesis fingerprint read off the seed
+
+Usage: stitch fleet pin [OPTIONS] --genesis <GENESIS> <WELCOME>
+
+Arguments:
+  <WELCOME>
+
+Options:
+      --data <DATA>        The node's data directory [env: STITCH_DATA]
+      --genesis <GENESIS>
+      --root <ROOT>        The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>        Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help               Print help
+```
+
+#### `stitch fleet admin`
+
+```text
+Admins: add or remove one
+
+Usage: stitch fleet admin [OPTIONS] <COMMAND>
+
+Commands:
+  add     Make a device you carry an admin (never a node that runs agents)
+  remove
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+##### `stitch fleet admin add`
+
+```text
+Make a device you carry an admin (never a node that runs agents)
+
+Usage: stitch fleet admin add [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --force        Even though this machine's key custody is not in place yet
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+##### `stitch fleet admin remove`
+
+```text
+Usage: stitch fleet admin remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch fleet rotate`
+
+```text
+Rotate this node's bundle (an admin: alone, the fleet re-issued)
+
+Usage: stitch fleet rotate [OPTIONS]
+
+Options:
+      --compromised  The old bundle may be in someone else's hands: it is revoked
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch fleet revoke`
+
+```text
+Revoke a node (an admin is also removed from the admins)
+
+Usage: stitch fleet revoke [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+
+Options:
+      --data <DATA>      The node's data directory [env: STITCH_DATA]
+      --reason <REASON>  [default: lost] [possible values: lost, compromised, retired]
+      --root <ROOT>      The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>      Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help             Print help
+```
+
+#### `stitch fleet legacy`
+
+```text
+The frozen legacy list (v1 peers): `disable` ends `stitch/node/1`
+
+Usage: stitch fleet legacy [OPTIONS] <COMMAND>
+
+Commands:
+  disable  `/1` off for good (refused with fewer than two admins, unless forced)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+##### `stitch fleet legacy disable`
+
+```text
+`/1` off for good (refused with fewer than two admins, unless forced)
+
+Usage: stitch fleet legacy disable [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --force
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch fleet migrate`
+
+```text
+Zero-touch migration to Peer identity v2: start or stop serving as this fleet's migration seed, check where migration stands, or clear a pause
+
+Usage: stitch fleet migrate [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --start        Start this node as the fleet's migration seed (creates the fleet genesis live if unpinned and serves `stitch/migrate/2` so already-paired devices discover and migrate automatically)
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --stop         Stop this node from serving as a migration seed
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+      --resume       Clear a pause (only the pause: a conflict still there pauses it again at the next pass)
   -h, --help         Print help
 ```
 
@@ -3193,6 +3593,116 @@ Options:
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
+```
+
+### `stitch guest`
+
+```text
+The Linux guest (an ephemeral Alpine VM in headless Chrome, the shell tools' host `linux`): its plugin, installed with consent
+
+Usage: stitch guest [OPTIONS] <COMMAND>
+
+Commands:
+  status   Its plugin, its host (headless Chrome here, 137 or newer), and whether it runs
+  install  Download its plugin (unkernel's SDK and an Alpine tool image, about 80 MB), after showing what it is, its sources and licenses
+  remove   Remove its plugin: running guests stop, their sessions ended
+  on       Turn it on for this node (`[guest] enabled`; on when installed)
+  off      Turn it off without removing it: no `linux` host, no guest started, running ones stopped
+  reset    Wipe the guests' disks (packages and files outside /work): every one, or a thread's on a desktop; each is made again, empty, at its next boot, and a running one stops
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch guest status`
+
+```text
+Its plugin, its host (headless Chrome here, 137 or newer), and whether it runs
+
+Usage: stitch guest status [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch guest install`
+
+```text
+Download its plugin (unkernel's SDK and an Alpine tool image, about 80 MB), after showing what it is, its sources and licenses
+
+Usage: stitch guest install [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+  -y, --yes          Do not ask
+      --from <FROM>  Install from a directory holding the pinned files as they download (`just guest-assets`' output), checked the same; nothing fetched
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch guest remove`
+
+```text
+Remove its plugin: running guests stop, their sessions ended
+
+Usage: stitch guest remove [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch guest on`
+
+```text
+Turn it on for this node (`[guest] enabled`; on when installed)
+
+Usage: stitch guest on [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch guest off`
+
+```text
+Turn it off without removing it: no `linux` host, no guest started, running ones stopped
+
+Usage: stitch guest off [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch guest reset`
+
+```text
+Wipe the guests' disks (packages and files outside /work): every one, or a thread's on a desktop; each is made again, empty, at its next boot, and a running one stops
+
+Usage: stitch guest reset [OPTIONS]
+
+Options:
+      --data <DATA>      The node's data directory [env: STITCH_DATA]
+      --thread <THREAD>  Only this thread's guest's disk
+      --root <ROOT>      The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>      Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help             Print help
 ```
 
 ### `stitch folder`

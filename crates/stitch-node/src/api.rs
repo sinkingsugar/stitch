@@ -1119,6 +1119,20 @@ pub enum Request {
     ttl_secs: u64,
     existing: Option<String>,
   },
+  /// The user grants an app's services (design §2.10, "Services") what
+  /// its latest version declares, by the hash shown (`grant`); none
+  /// given, only shown; `deny` takes them back. `Reply::Lines` says what.
+  AppServices {
+    app: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    thread: Option<String>,
+    #[serde(default)]
+    deny: bool,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    grant: Option<String>,
+  },
 }
 
 /// An event's question (docs/events.md §3): answered by a thread's
@@ -2357,6 +2371,12 @@ mod wire_tests {
       FleetInvite {
         ttl_secs: 600,
         existing: some("phone"),
+      },
+      AppServices {
+        app: s("a"),
+        thread: some("t"),
+        deny: false,
+        grant: some("h"),
       },
       Jobs,
       StopJob { id: s("job:1") },

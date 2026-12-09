@@ -231,6 +231,7 @@ fn request(host: &str, method: &str, path: &str) -> AppRequest {
     host: host.into(),
     path: path.into(),
     method: method.into(),
+    headers: Vec::new(),
     body: Vec::new(),
   }
 }

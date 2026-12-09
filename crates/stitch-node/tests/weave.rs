@@ -2921,6 +2921,7 @@ async fn a_pinned_app_on_the_phone_reports_to_its_thread_on_the_mac() {
       host,
       path: "/_stitch/report".into(),
       method: "POST".into(),
+      headers: Vec::new(),
       body: b"{\"refresh\":true}".to_vec(),
     })
     .await;

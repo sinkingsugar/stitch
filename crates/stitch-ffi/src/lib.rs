@@ -3292,6 +3292,7 @@ impl Stitch {
         host,
         path,
         method,
+        headers: Vec::new(),
         body,
       }),
       None => {

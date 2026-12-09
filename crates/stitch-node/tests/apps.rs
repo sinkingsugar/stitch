@@ -191,6 +191,7 @@ fn get(host: &str, path: &str) -> AppRequest {
     host: host.into(),
     path: path.into(),
     method: "GET".into(),
+    headers: Vec::new(),
     body: Vec::new(),
   }
 }
@@ -200,6 +201,7 @@ fn post(host: &str, path: &str, body: Value) -> AppRequest {
     host: host.into(),
     path: path.into(),
     method: "POST".into(),
+    headers: Vec::new(),
     body: body.to_string().into_bytes(),
   }
 }

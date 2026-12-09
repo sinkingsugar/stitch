@@ -695,3 +695,128 @@ async fn screen_stream_transfers_frames_and_rejects_untrusted() {
     assert!(bad.recv_server().await.is_err());
   }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn service_tunnels_carry_bytes_and_refuse_strangers_and_refusals() {
+  use stitch_net::{SVC_VERSION, SvcError, SvcIo, SvcOpen, SvcRefusal};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  for name in ["phone-root", "desktop-root", "stranger-root"] {
+    RecordRoot::init(&d.join(name), "proj".parse().unwrap(), Role::Project).unwrap();
+  }
+  let (pk, dk, sk) = (
+    SecretKey::generate(),
+    SecretKey::generate(),
+    SecretKey::generate(),
+  );
+  let phone = node(
+    d,
+    "phone",
+    &d.join("phone-root"),
+    PHONE,
+    pk.clone(),
+    &[("desktop", &dk)],
+  )
+  .await;
+  let desktop = node(
+    d,
+    "desktop",
+    &d.join("desktop-root"),
+    LAPTOP,
+    dk.clone(),
+    &[("phone", &pk)],
+  )
+  .await;
+  let stranger = node(
+    d,
+    "stranger",
+    &d.join("stranger-root"),
+    PHONE,
+    sk,
+    &[("desktop", &dk)],
+  )
+  .await;
+
+  let open = |service: &str| SvcOpen {
+    version: SVC_VERSION,
+    thread: "t".into(),
+    app: "App".into(),
+    service: service.into(),
+  };
+
+  // No handler yet: refused as unavailable.
+  match phone.net.open_svc(desktop.addr(), &open("echo")).await {
+    Err(SvcError::Refused(SvcRefusal::Unavailable, _)) => {}
+    Err(e) => panic!("unexpected: {e}"),
+    Ok(_) => panic!("served without a handler"),
+  }
+
+  // The host's handler: `echo` is an in-memory echo, `nope` is refused.
+  desktop.state().set_svc_handler(Box::new(|peer, open| {
+    Box::pin(async move {
+      assert_eq!(peer, "phone");
+      match open.service.as_str() {
+        "echo" => {
+          let (a, mut b) = tokio::io::duplex(1 << 16);
+          tokio::spawn(async move {
+            let mut buf = vec![0u8; 1 << 16];
+            loop {
+              let n = b.read(&mut buf).await.unwrap_or(0);
+              if n == 0 {
+                break;
+              }
+              if b.write_all(&buf[..n]).await.is_err() {
+                break;
+              }
+            }
+          });
+          Ok(Box::new(a) as Box<dyn SvcIo>)
+        }
+        _ => Err((SvcRefusal::Consent, "not granted".to_owned())),
+      }
+    })
+  }));
+
+  // Several tunnels on the one connection kept, a large payload each.
+  let payload = payload_of(3 * 1024 * 1024);
+  for _ in 0..3 {
+    let mut t = phone
+      .net
+      .open_svc(desktop.addr(), &open("echo"))
+      .await
+      .unwrap();
+    let (mut r, mut w) = tokio::io::split(&mut t);
+    let sent = payload.clone();
+    let (wrote, back) = tokio::join!(
+      async move {
+        w.write_all(&sent).await.unwrap();
+        w.shutdown().await.unwrap();
+      },
+      async move {
+        let mut back = vec![0u8; 3 * 1024 * 1024];
+        r.read_exact(&mut back).await.unwrap();
+        back
+      }
+    );
+    let () = wrote;
+    assert!(back == payload);
+  }
+
+  match phone.net.open_svc(desktop.addr(), &open("nope")).await {
+    Err(SvcError::Refused(SvcRefusal::Consent, why)) => assert_eq!(why, "not granted"),
+    Err(e) => panic!("unexpected: {e}"),
+    Ok(_) => panic!("refused service served"),
+  }
+
+  // A stranger is not let in at all.
+  assert!(matches!(
+    stranger.net.open_svc(desktop.addr(), &open("echo")).await,
+    Err(SvcError::Unreachable(_))
+  ));
+}
+
+fn payload_of(n: usize) -> Vec<u8> {
+  (0..n).map(|i| (i % 251) as u8).collect()
+}

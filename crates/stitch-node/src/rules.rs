@@ -2614,10 +2614,13 @@ fn beyond(words: &[String], rules: &Rules) -> bool {
         // `schedule add` does; publishing, listing and status do not.
         // Lifting a thread's taint (untrusted events) is the user's.
         "event" => matches!(what, "subscribe" | "unsubscribe" | "untaint"),
-        // Only the user lets an app read live state, or run threads.
+        // Only the user lets an app read live state, run threads or
+        // containers, or reach services.
         "app" => {
-          matches!(what, "allow-live" | "allow-threads" | "allow-container")
-            || (what == "storage" && words.iter().any(|w| w == "--rm"))
+          matches!(
+            what,
+            "allow-live" | "allow-threads" | "allow-container" | "allow-service"
+          ) || (what == "storage" && words.iter().any(|w| w == "--rm"))
         }
         "thread" => writes(words),
         _ => false,
@@ -3555,6 +3558,7 @@ mod tests {
       "stitch app allow-live Dashboard",
       "stitch app allow-threads Atelier",
       "stitch app allow-container Atelier --build abc",
+      "stitch app allow-service Comfy --thread t --grant abc",
       "stitch app storage --rm Atelier",
       "stitch thread tools t1 +web",
       "stitch thread rm t1",

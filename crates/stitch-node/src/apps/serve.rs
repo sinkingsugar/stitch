@@ -20,6 +20,8 @@
 //!   let read it; `/_stitch/events` with `live=N` also answers when it
 //!   changed since N. A POST to `…/loose-ends` (`check`, `dismiss=<id>`)
 //!   from the built-in dashboard alone.
+//! - `/_svc/<name>/…` and `/_stitch/services`: services on the user's
+//!   nodes the app declares and the user granted (`services`);
 //! - `/_stitch/threads…`: the app's own threads, within the user's grant
 //!   (`threads`, design §2.22); `/_stitch/events` with `threads=N`
 //!   answers when a thread moved since N.
@@ -44,6 +46,9 @@ pub struct Request {
   /// The path, with its query.
   pub path: String,
   pub method: String,
+  /// Its headers, where the transport has them (a browser's; the phone's
+  /// web view gives none).
+  pub headers: Vec<(String, String)>,
   pub body: Vec<u8>,
 }
 
@@ -151,6 +156,15 @@ pub(crate) async fn serve_with(
     opened.pinned.as_ref().is_some_and(super::live::is_client),
     remote,
   );
+  // An app service (`services`): proxied, on the path as sent.
+  if path.starts_with("/_svc/") {
+    let raw = req.path.clone();
+    let r = super::services::proxy(s, &opened.m, &raw, req).await;
+    return match csp {
+      Some(c) => r.header("Content-Security-Policy", c),
+      None => r,
+    };
+  }
   let r = match path.strip_prefix("/_stitch/") {
     Some(api) => self::api(s, &opened, api, &query, &req).await,
     None => file(s, &opened, &path, client).await,
@@ -536,6 +550,8 @@ async fn api(s: &Arc<Shared>, o: &Opened, api: &str, query: &str, req: &Request)
       "pinned": o.pinned.is_some(),
       "networking": o.m.networking,
     })),
+    // Its services (`services`): what it declares, and the grant.
+    ("services", false) => Response::json(&super::services::page_said(s, &o.m)),
     ("state", false) => {
       let Some(t) = thread else {
         return Response::json(&json!({"state": {}, "generation": 0}));

@@ -62,6 +62,7 @@ pub mod live;
 pub mod relay;
 pub mod remote;
 pub mod serve;
+pub mod services;
 pub mod threads;
 #[cfg(not(mobile))]
 pub(crate) mod ws;
@@ -952,6 +953,23 @@ pub(crate) async fn request(
         tokio::spawn(async move { crate::node::sync_one(&s, t.0.repo()).await });
       }
       Ok(Reply::Lines(said.1))
+    }
+    Request::AppServices {
+      app,
+      thread,
+      deny,
+      grant,
+    } => {
+      let (t, said) = services::allow(s, &app, thread.as_deref(), deny, grant.as_deref())?;
+      // The grant syncs with the app's conversation at once, to the node
+      // running the service.
+      if (deny || grant.is_some())
+        && let Ok(place) = s.thread_place(&t)
+      {
+        let s = s.clone();
+        tokio::spawn(async move { crate::node::sync_one(&s, place.0.repo()).await });
+      }
+      Ok(Reply::Lines(said))
     }
     Request::AppContainer {
       app,

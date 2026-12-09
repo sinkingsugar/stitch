@@ -214,6 +214,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::AppUnpin { .. }
     | Request::AppLive { .. }
     | Request::AppContainer { .. }
+    | Request::AppServices { .. }
     | Request::AppStorage { .. }
     | Request::Resume { .. }
     | Request::Suspend
@@ -273,6 +274,7 @@ pub fn remote_allows(r: &Request) -> bool {
       | Request::AppThreads { .. }
       | Request::AppLive { .. }
       | Request::AppContainer { .. }
+      | Request::AppServices { .. }
       | Request::AppExport { .. }
       | Request::BrowserLink { .. }
       | Request::BrowserMsg(_)

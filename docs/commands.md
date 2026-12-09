@@ -186,6 +186,7 @@ For authentication and trust choices, see [the SSH guide](features.md#secrets-va
 | `app allow-live <app> [--thread <id>] [--deny]` | Grant/revoke live thread/job/approval reads |
 | `app allow-threads <app> [--thread <id>]` | Preview needs; `--needs <hash>` grants; `--deny` revokes and cancels work |
 | `app allow-container <app> [--thread <id>]` | Preview; `--build`, `--run`, `--shell` grant exact hashes; `--deny` revokes |
+| `app allow-service <app> [--thread <id>]` | Preview the services its pages reach; `--grant <hash>` grants exactly them; `--deny` revokes |
 | `app storage [--rm <name>]` | Inspect/remove container images and caches, not app data |
 | `dashboard` | Pin and open built-in live dashboard |
 | `apns set <p8> --key-id <id> --team-id <team>` | Own-team APNs key; `--file` |

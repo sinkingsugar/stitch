@@ -196,6 +196,12 @@ impl Net {
           state: state.clone(),
         },
       )
+      .accept(
+        crate::svc::SVC_ALPN,
+        crate::svc::SvcProtocolHandler {
+          state: state.clone(),
+        },
+      )
     };
     let v2 = |b: RouterBuilder| {
       b.accept(
@@ -208,6 +214,13 @@ impl Net {
       .accept(
         SCREEN_ALPN_2,
         ScreenProtocolHandler2 {
+          state: state.clone(),
+          id,
+        },
+      )
+      .accept(
+        crate::svc::SVC_ALPN_2,
+        crate::svc::SvcProtocolHandler2 {
           state: state.clone(),
           id,
         },

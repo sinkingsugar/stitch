@@ -2691,3 +2691,60 @@ async fn a_replaced_ticket_admits_nothing_and_leaves_the_new_one_usable() {
   let m = r.access.values().find(|m| m.name == "l").unwrap();
   assert_eq!(m.legacy_endpoint, Some(*l.key.public().as_bytes()));
 }
+
+/// App service tunnels on `stitch/svc/2`: an admitted node's open is
+/// served (its name the authenticated one); once it is revoked, the kept
+/// tunnel connection is closed and nothing opens again.
+#[tokio::test(flavor = "multi_thread")]
+async fn service_tunnels_ride_svc_2_and_a_revocation_closes_them() {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let f = Fleet::new();
+  let (a, b) = (Who::new("a"), Who::new("b"));
+  let adm_a = f.admit(&a, 1, f.pin.genesis);
+  let adm_b = f.admit(&b, 1, f.pin.genesis);
+  let opts = || Opts {
+    fleet: Some(&f),
+    statements: vec![&adm_a, &adm_b],
+    ..Opts::default()
+  };
+  let ta = spawn(d, &a, opts()).await;
+  let tb = spawn(d, &b, opts()).await;
+  tb.state().set_svc_handler(Box::new(|peer, open| {
+    Box::pin(async move {
+      let (x, mut y) = tokio::io::duplex(1024);
+      let said = format!("{peer}:{}:{}", open.app, open.service);
+      tokio::spawn(async move {
+        let _ = y.write_all(said.as_bytes()).await;
+        let _ = y.shutdown().await;
+        let mut sink = Vec::new();
+        let _ = y.read_to_end(&mut sink).await;
+      });
+      Ok(Box::new(x) as Box<dyn crate::SvcIo>)
+    })
+  }));
+  let open = crate::SvcOpen {
+    version: crate::SVC_VERSION,
+    thread: "t".into(),
+    app: "App".into(),
+    service: "gw".into(),
+  };
+  let mut t = ta.net.open_svc(tb.addr(), &open).await.unwrap();
+  let mut got = String::new();
+  t.read_to_string(&mut got).await.unwrap();
+  assert_eq!(got, "a:App:gw");
+  drop(t);
+
+  record(
+    &tb,
+    kinds::REVOKE,
+    "revocation",
+    &f.revoke(&a, 1, f.pin.genesis),
+  );
+  let st = tb.state().clone();
+  tokio::task::spawn_blocking(move || st.recheck_trust())
+    .await
+    .unwrap();
+  assert!(ta.net.open_svc(tb.addr(), &open).await.is_err());
+}

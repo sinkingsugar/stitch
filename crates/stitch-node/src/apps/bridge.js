@@ -9,6 +9,8 @@
 //   the phone; `stitch app allow-live` for a browser);
 // - `stitch.files`: the app's data folder (list, read, write, remove),
 //   design §2.23;
+// - `stitch.service(name)`: a service on one of the user's nodes the app
+//   declares and the user granted (`/_svc/<name>/…`), design §2.10;
 // - `stitch.threads`: threads of the app's own (create, list, send,
 //   messages, cancel) within what the user granted its manifest
 //   (`stitch-app.json`; `stitch app allow-threads`), design §2.22;
@@ -501,6 +503,71 @@
     },
   };
 
+  // --- Services on the user's nodes (design §2.10, "Services") ----------------
+  //
+  // `/_svc/<name>/<path>` on this origin is the service's `<path>`, through
+  // the user's nodes, once the user granted what `stitch-app.json` declares.
+  // Plain fetch works in a browser; `service(name).fetch` works everywhere
+  // (the phone's web view gives the node no request headers: they go in the
+  // query), and tells the tunnel's errors from the service's own answers.
+  var appScheme = location.protocol === 'stitch-app:';
+  function b64url(text) {
+    var bytes = new TextEncoder().encode(text), bin = '';
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function svcFailed(r) {
+    var kind = r.headers.get('X-Stitch-Service-Error');
+    if (!kind) return Promise.resolve(r);
+    return r.text().then(function (t) {
+      var d = null;
+      try { d = JSON.parse(t); } catch (e) {}
+      var e = new Error((d && d.error) || t || ('HTTP ' + r.status));
+      e.status = r.status;
+      // consent | path | undeclared: the app's grant or declaration;
+      // unreachable | timeout: the node; down: nothing listens there;
+      // unavailable | protocol: the node or the service failed otherwise.
+      e.kind = kind;
+      if (d && d.consent) {
+        e.consent = d.consent; // 'ask', 'changed' or 'denied'
+        e.allow = d.allow; // the command that grants it
+        e.needs = d.needs; // what it asks, a line each
+      }
+      throw e;
+    });
+  }
+  function service(name) {
+    var base = '/_svc/' + encodeURIComponent(String(name));
+    function url(path) {
+      path = path === undefined ? '/' : String(path);
+      return base + (path.charAt(0) === '/' ? path : '/' + path);
+    }
+    return {
+      name: String(name),
+      url: url,
+      // As `fetch`, for a path of the service; rejects with `e.kind` when
+      // the tunnel failed, resolves with the service's answer otherwise.
+      fetch: function (path, init) {
+        if (!appScheme) return fetch(url(path), init).then(svcFailed);
+        var req = new Request(url(path), init);
+        var headers = [];
+        req.headers.forEach(function (v, k) { headers.push([k, v]); });
+        var method = req.method.toUpperCase();
+        var body = method === 'GET' || method === 'HEAD' ? Promise.resolve(undefined) : req.arrayBuffer();
+        return body.then(function (b) {
+          var u = new URL(req.url);
+          if (headers.length) u.searchParams.set('__stitch_h', b64url(JSON.stringify(headers)));
+          return fetch(u.pathname + u.search, { method: method, body: b, cache: 'no-store', signal: init && init.signal });
+        }).then(svcFailed);
+      },
+      // {consent: allowed|ask|changed|denied|none, services: {name: {node,
+      // port, paths}}, needs: [line…], allow: 'stitch app allow-service …'}.
+      status: function () {
+        return fetch('/_stitch/services', { cache: 'no-store' }).then(function (r) { return r.json(); });
+      },
+    };
+  }
+
   window.stitch = {
     name: start.name,
     version: start.version,
@@ -510,6 +577,7 @@
     live: liveApi,
     threads: threadsApi,
     files: filesApi,
+    service: service,
   };
   // What edge talk's embeds called it.
   window.embedAPI = window.stitch;

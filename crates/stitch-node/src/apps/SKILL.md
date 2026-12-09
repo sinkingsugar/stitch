@@ -224,6 +224,38 @@ When its threads must run programs (Blender, a converter), the app ships a `Cont
 - Its threads get `app_command` (`{command, args}`). What the command writes to `/out` comes back into the data folder under `out/<command>-<time>-<id>/`; images are also attached to the thread's reply, so `stitch.threads.messages` shows them. Links, FIFOs and anything past the caps are left out.
 - `stitch app storage` shows the images on the node; `--rm <name>` removes an app's.
 
+## Services on the user's nodes
+
+An app can use a local HTTP API on one of the user's nodes (a model server, an image generator's gateway, a home service listening on `127.0.0.1`), from the phone off the LAN too, through the user's own nodes: no port is opened, nothing is public. Declare it in `stitch-app.json` (it needs no `threads`):
+
+```json
+"services": {
+  "comfy-gateway": {"node": "beast", "port": 8189, "paths": ["/api/"], "description": "ComfyUI gateway"}
+}
+```
+
+- `node`: the node's name (`stitch node status` lists them); `port`: on that node's `127.0.0.1` only; `paths`: the path prefixes the page may ask (leave it out for every path). At most 8 services.
+- The user grants it once: `stitch app allow-service "<name>" --thread <this thread>` shows what it asks and the command, with `--grant <hash>`, that grants exactly that. A changed `services` needs a new grant: say so when you change it.
+- The page asks `/_svc/<service>/<path>` on its own origin. Use `stitch.service(name)`: `fetch(path, init)` works like `fetch` everywhere (on the phone it carries the headers, a `FormData`'s multipart boundary included, which the phone's web view would drop); `url(path)` gives the address for an `<img src>` or a plain GET; `status()` says `{consent, services, needs, allow}`.
+
+```js
+const gw = stitch.service('comfy-gateway');
+try {
+  const r = await gw.fetch('/api/status');            // the service's own answer, any status
+  const form = new FormData(); form.append('image', file);
+  const job = await (await gw.fetch('/api/edit', {method: 'POST', body: form})).json();
+  img.src = gw.url(`/api/image?id=${job.id}`);
+} catch (e) {
+  // The tunnel failed, not the service: e.kind is 'consent' (show e.allow), 'unreachable'
+  // (the node is offline), 'down' (nothing listens on the port), 'timeout', 'path', 'undeclared'.
+}
+```
+
+- The service's own errors come back as ordinary responses (`r.ok` false); only the tunnel's reject (a plain `fetch` sees them as answers with the header `X-Stitch-Service-Error`).
+- Plain HTTP only: requests and answers are carried whole (64 MiB each), so poll for progress instead of streaming; no WebSocket. Each request is cheap (the nodes keep their connection), so polling every second is fine.
+- The page's cookies never reach the service and the service's never reach the page; its CORS does not matter (same origin).
+- Stitch does not start or stop the service: run it as a service of its own on that node (a systemd user unit), or a small always-on gateway that starts and stops the heavy one.
+
 ## Files out and in
 
 - Downloads work as on the web (`<a download>`, a Blob through `URL.createObjectURL`, SheetJS's `writeFile`, pdfmake's `.download()`): on the phone they open the share sheet, to save or send.

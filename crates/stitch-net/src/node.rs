@@ -17,6 +17,7 @@ use crate::pair::{Invitation, PAIR_ALPN};
 use crate::proto::ALPN;
 use crate::screen::{SCREEN_ALPN, ScreenHandler};
 use crate::seen::SeenPeers;
+use crate::trust::{KeyId, NodeId, Signed};
 use crate::{Error, Peer, Peers, Result};
 
 /// How a node finds others and is found.
@@ -116,6 +117,9 @@ pub struct NodeState {
   pub(crate) answerer: OnceLock<Answerer>,
   /// Set once the host can serve live screen streams (`stitch/screen/1`).
   pub(crate) screen_handler: OnceLock<ScreenHandler>,
+  /// App service tunnels (`stitch/svc/1` and `/2`): who serves them here,
+  /// the connections dialed and accepted for them.
+  pub(crate) svc: crate::svc::SvcState,
   pub(crate) invitation: Mutex<Option<Invitation>>,
   /// The open `stitch/pair/2` invitation.
   pub(crate) invitation2: Mutex<Option<crate::pair2::Invitation2>>,
@@ -170,6 +174,7 @@ impl NodeState {
       observer: None,
       answerer: OnceLock::new(),
       screen_handler: OnceLock::new(),
+      svc: Default::default(),
       invitation: Mutex::new(None),
       invitation2: Mutex::new(None),
       #[cfg(test)]
@@ -561,26 +566,33 @@ impl NodeState {
     // Judged on what each carried in its authentication, as then.
     if self.v2().is_some() {
       let held = self.pool.lock().expect("pool lock").authenticated();
-      let trust = self.trust();
       let gone = held
         .into_iter()
-        .filter(|(_, node, key, carried)| {
-          let Some(trust) = &trust else { return true };
-          let roster = match (&trust.roster, carried.is_empty()) {
-            (Err(_), _) => return true,
-            (Ok(r), true) => Some(r.clone()),
-            (Ok(_), false) => self.handshake_roster(trust, carried).ok().map(|(r, _)| r),
-          };
-          !roster
-            .and_then(|r| r.access.get(node).map(|m| m.key == *key))
-            .unwrap_or(false)
-        })
+        .filter(|(_, node, key, carried)| !self.still_admitted(*node, *key, carried))
         .map(|(k, ..)| k)
         .collect();
       for conn in self.pool.lock().expect("pool lock").take(gone) {
         conn.close(1u32.into(), b"not admitted");
       }
     }
+    // The service tunnels accepted (`svc`), likewise.
+    crate::svc::close_unadmitted(self);
+  }
+
+  /// Whether `node` still has access with the bundle `key` it
+  /// authenticated with, judged with what it carried then. Blocking.
+  pub(crate) fn still_admitted(&self, node: NodeId, key: KeyId, carried: &[Signed]) -> bool {
+    let Some(trust) = self.trust() else {
+      return false;
+    };
+    let roster = match (&trust.roster, carried.is_empty()) {
+      (Err(_), _) => return false,
+      (Ok(r), true) => Some(r.clone()),
+      (Ok(_), false) => self.handshake_roster(&trust, carried).ok().map(|(r, _)| r),
+    };
+    roster
+      .and_then(|r| r.access.get(&node).map(|m| m.key == key))
+      .unwrap_or(false)
   }
 
   /// The name of a trusted node, from what is kept only.
@@ -680,6 +692,12 @@ impl NodeState {
     let _ = self.screen_handler.set(handler);
   }
 
+  /// Who serves app service tunnels (`stitch/svc/1`, `/2`); only the
+  /// first set counts.
+  pub fn set_svc_handler(&self, handler: crate::svc::SvcHandler) {
+    let _ = self.svc.handler.set(handler);
+  }
+
   pub(crate) fn emit(&self, event: Event) {
     if let Some(observe) = &self.observer {
       observe(&event);
@@ -736,6 +754,8 @@ pub(crate) async fn bind_with(
     crate::auth::SCREEN_ALPN_2.to_vec(),
     crate::pair2::PAIR_ALPN_2.to_vec(),
     crate::migrate::MIGRATE_ALPN.to_vec(),
+    crate::svc::SVC_ALPN.to_vec(),
+    crate::svc::SVC_ALPN_2.to_vec(),
   ]);
   if let Some(port) = port {
     builder = builder

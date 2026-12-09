@@ -74,8 +74,9 @@ otter-sqlite = { git = "https://github.com/sinkingsugar/otter" }
 otter-shell = { git = "https://github.com/sinkingsugar/otter" }
 serde_ignored = "0.1.14"
 # The desktop's server of apps (`apps::http`), and on every target the
-# Linux guest's loopback bridge (`guest::server`, design §2.32).
-hyper = { version = "1.12.0", features = ["server", "http1"] }
+# Linux guest's loopback bridge (`guest::server`, design §2.32); its
+# client, app services' HTTP through their tunnels (`apps::services`).
+hyper = { version = "1.12.0", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 # The web client's WebSocket (design §2.24) and the guest's, over hyper's
 # upgrade (`handshake`: the guest's bridge derives the upgrade's accept

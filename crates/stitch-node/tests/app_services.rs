@@ -1,0 +1,570 @@
+//! App services (design §2.10, "Services"): an app shown on the phone
+//! declares an HTTP service on the Mac's loopback; once the user grants
+//! it, the phone's pages reach it at `/_svc/<name>/…` through the peer
+//! tunnel (`stitch/svc/1`), headers, bodies and errors as the page needs
+//! them; without the grant, off its paths, or with the Mac away, the
+//! tunnel says so apart from the service's own answers.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+use stitch_net::{BlobPolicy, Discovery, Net, NodeState, Peers, Policy, Ticket, bind};
+use stitch_node::api::{Reply, Request};
+use stitch_node::apps::serve::{Request as AppRequest, Response};
+use stitch_node::client::Client;
+use stitch_node::config::{AppsSettings, Config, ProviderConfig};
+use stitch_node::keys::{self, Store};
+use stitch_store::{BlobStore, Index, RecordRoot, Role};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// Answers model requests in order.
+async fn model(responses: Vec<String>) -> String {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let base = format!("http://{}", listener.local_addr().unwrap());
+  tokio::spawn(async move {
+    for response in responses {
+      let (mut sock, _) = listener.accept().await.unwrap();
+      let _ = read_request(&mut sock).await;
+      sock.write_all(response.as_bytes()).await.unwrap();
+      sock.shutdown().await.unwrap();
+    }
+  });
+  base
+}
+
+/// One HTTP/1.1 request off a socket: its head (lowercase) and body.
+async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
+  let mut buf = Vec::new();
+  let mut chunk = [0u8; 65536];
+  loop {
+    let n = sock.read(&mut chunk).await.ok()?;
+    if n == 0 {
+      return None;
+    }
+    buf.extend_from_slice(&chunk[..n]);
+    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+      let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+      let len: usize = head
+        .to_ascii_lowercase()
+        .lines()
+        .find_map(|l| {
+          l.strip_prefix("content-length:")
+            .map(|v| v.trim().parse().unwrap())
+        })
+        .unwrap_or(0);
+      while buf.len() < end + 4 + len {
+        let n = sock.read(&mut chunk).await.ok()?;
+        if n == 0 {
+          return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+      }
+      return Some((head, buf[end + 4..end + 4 + len].to_vec()));
+    }
+  }
+}
+
+/// The service: says what it got (request line, headers, body size), with
+/// a cookie the page must never get; `/api/big` answers 3 MiB, `/api/fail`
+/// a 500 of its own.
+async fn service(listener: TcpListener) {
+  loop {
+    let Ok((mut sock, _)) = listener.accept().await else {
+      return;
+    };
+    tokio::spawn(async move {
+      // Keep-alive: several requests may come on one connection.
+      while let Some((head, body)) = read_request(&mut sock).await {
+        let line = head.lines().next().unwrap_or("").to_owned();
+        let headers: Vec<String> = head.lines().skip(1).map(str::to_owned).collect();
+        let (status, out): (&str, Vec<u8>) = if line.starts_with("GET /api/big") {
+          (
+            "200 OK",
+            (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect(),
+          )
+        } else if line.starts_with("GET /api/fail") {
+          (
+            "500 Internal Server Error",
+            b"{\"error\":\"its own\"}".to_vec(),
+          )
+        } else {
+          (
+            "200 OK",
+            json!({"line": line, "headers": headers, "body": body.len(),
+                   "sum": body.iter().map(|b| *b as u64).sum::<u64>()})
+            .to_string()
+            .into_bytes(),
+          )
+        };
+        let reply = format!(
+          "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nset-cookie: s=1\r\nx-service: yes\r\ncontent-length: {}\r\n\r\n",
+          out.len()
+        );
+        if sock.write_all(reply.as_bytes()).await.is_err() || sock.write_all(&out).await.is_err() {
+          return;
+        }
+      }
+    });
+  }
+}
+
+fn sse(events: Vec<(&str, Value)>) -> String {
+  let body: String = events
+    .iter()
+    .map(|(n, d)| format!("event: {n}\ndata: {d}\n\n"))
+    .collect();
+  format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}")
+}
+
+fn tool_use(id: &str, name: &str, input: Value) -> String {
+  sse(vec![
+    (
+      "message_start",
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50}}}),
+    ),
+    (
+      "content_block_start",
+      json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+    ),
+    (
+      "content_block_delta",
+      json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+    ),
+    (
+      "content_block_stop",
+      json!({"type": "content_block_stop", "index": 0}),
+    ),
+    (
+      "message_delta",
+      json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}),
+    ),
+    ("message_stop", json!({"type": "message_stop"})),
+  ])
+}
+
+fn answer(text: &str) -> String {
+  sse(vec![
+    (
+      "message_start",
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 80}}}),
+    ),
+    (
+      "content_block_start",
+      json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+    ),
+    (
+      "content_block_delta",
+      json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+    ),
+    (
+      "content_block_stop",
+      json!({"type": "content_block_stop", "index": 0}),
+    ),
+    (
+      "message_delta",
+      json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}),
+    ),
+    ("message_stop", json!({"type": "message_stop"})),
+  ])
+}
+
+fn free_udp_port() -> u16 {
+  std::net::UdpSocket::bind("127.0.0.1:0")
+    .unwrap()
+    .local_addr()
+    .unwrap()
+    .port()
+}
+
+fn config(data: &Path, name: &str, port: u16, anthropic: &str) {
+  let mut c = Config {
+    node: Some(name.into()),
+    discovery: Some("local".into()),
+    sync_interval_secs: Some(0),
+    threads: Some(stitch_node::config::ThreadSettings {
+      titles: Some(false),
+      ..Default::default()
+    }),
+    port: Some(port),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
+    ..Config::default()
+  };
+  c.providers.insert(
+    "anthropic".into(),
+    ProviderConfig {
+      kind: "anthropic".into(),
+      base_url: Some(anthropic.into()),
+      ..ProviderConfig::default()
+    },
+  );
+  c.save(data).unwrap();
+  keys::set(data, "anthropic", "sk-test", Store::File).unwrap();
+}
+
+/// Joins `data` to the inviter of `ticket`, as `stitch join` does.
+async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
+  let key = stitch_net::load_or_create_key(&data.join("node.key")).unwrap();
+  let index = || Index::open(&data.join("index.sqlite")).unwrap();
+  let state = |roots| {
+    let peers_path = data.join("peers.toml");
+    NodeState::new(
+      name.parse().unwrap(),
+      roots,
+      index(),
+      BlobStore::open(&data.join("blobs")).unwrap(),
+      Peers::load(&peers_path).unwrap(),
+      Some(peers_path),
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    )
+  };
+  let endpoint = bind(key.clone(), Discovery::Local, Some(port))
+    .await
+    .unwrap();
+  let net = Net::spawn(endpoint, Arc::new(state(Default::default())));
+  let joined = net.join(ticket).await.unwrap();
+  net.shutdown().await.unwrap();
+  let repo = joined.home.expect("the inviter holds the home workspace");
+  let root = RecordRoot::init(&data.join("home"), repo.parse().unwrap(), Role::Home).unwrap();
+  index().refresh(&root).unwrap();
+  let roots = [(root.repo().clone(), root.clone())].into_iter().collect();
+  let endpoint = bind(key, Discovery::Local, Some(port)).await.unwrap();
+  let net = Net::spawn(endpoint, Arc::new(state(roots)));
+  net
+    .sync_with(joined.inviter.addr().unwrap(), root.repo())
+    .await
+    .unwrap();
+  net.shutdown().await.unwrap();
+}
+
+fn chat(text: &str, cwd: &Path) -> Request {
+  Request::Chat {
+    thread: None,
+    text: text.into(),
+    attachments: vec![],
+    model: None,
+    repo: None,
+    cwd: Some(cwd.display().to_string()),
+    global: true,
+    env: Vec::new(),
+    tools: Vec::new(),
+    skills: Vec::new(),
+    place: None,
+    memory: None,
+    end_user: None,
+    node: None,
+    spoken: false,
+    scopes: Vec::new(),
+  }
+}
+
+fn req(
+  host: &str,
+  method: &str,
+  path: &str,
+  headers: &[(&str, &str)],
+  body: Vec<u8>,
+) -> AppRequest {
+  AppRequest {
+    host: host.into(),
+    path: path.into(),
+    method: method.into(),
+    headers: headers
+      .iter()
+      .map(|(k, v)| (k.to_string(), v.to_string()))
+      .collect(),
+    body,
+  }
+}
+
+fn json_of(r: &Response) -> Value {
+  serde_json::from_slice(&r.body)
+    .unwrap_or_else(|_| panic!("{} {}", r.status, String::from_utf8_lossy(&r.body)))
+}
+
+/// The version of the app a thread showed last, as its host.
+async fn shown_host(c: &mut Client, thread: &str) -> String {
+  let Reply::Apps { apps, .. } = c
+    .request(&Request::AppPin {
+      what: thread.into(),
+      name: Some("Probe".into()),
+      icon: None,
+      fixed: Some(true),
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  c.request(&Request::AppUnpin {
+    app: apps[0].id.clone(),
+  })
+  .await
+  .unwrap();
+  stitch_node::apps::version_host(&apps[0].version.parse().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_app_reaches_a_granted_service_on_the_mac() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  // The service, on the Mac's loopback.
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let svc_port = listener.local_addr().unwrap().port();
+  let served = tokio::spawn(service(listener));
+
+  let app = d.join("work/gw");
+  std::fs::create_dir_all(&app).unwrap();
+  std::fs::write(app.join("index.html"), "<p>gateway</p>").unwrap();
+  std::fs::write(
+    app.join("stitch-app.json"),
+    json!({"services": {"gw": {"node": "mac", "port": svc_port, "paths": ["/api/"],
+                               "description": "the test gateway"}}})
+    .to_string(),
+  )
+  .unwrap();
+  let phone_api = model(vec![
+    tool_use(
+      "c1",
+      "show_app",
+      json!({"path": app.display().to_string(), "name": "Gateway"}),
+    ),
+    answer("Shown."),
+  ])
+  .await;
+  let mac_api = model(vec![]).await;
+  let (phone, mac) = (d.join("phone"), d.join("mac"));
+  let (phone_port, mac_port) = (free_udp_port(), free_udp_port());
+  config(&phone, "phone", phone_port, &phone_api);
+  config(&mac, "mac", mac_port, &mac_api);
+  let home = RecordRoot::init(&d.join("phone-home"), "home".parse().unwrap(), Role::Home).unwrap();
+  Index::open(&phone.join("index.sqlite"))
+    .unwrap()
+    .refresh(&home)
+    .unwrap();
+  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let mut p = Client::connect(&phone).await.unwrap();
+  let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
+    panic!()
+  };
+  join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
+  let mac_node = stitch_node::start(&mac).await.unwrap();
+
+  let Reply::ChatDone { thread, .. } = p
+    .chat(&chat("a gateway app", &d.join("work")), |_| None)
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let host = shown_host(&mut p, &thread).await;
+
+  // Not granted: the tunnel's own refusal, saying how to grant it.
+  let r = phone_node
+    .serve_app(req(&host, "GET", "/_svc/gw/api/status", &[], vec![]))
+    .await;
+  assert_eq!(r.status, 403);
+  assert_eq!(r.get("X-Stitch-Service-Error"), Some("consent"));
+  let refused = json_of(&r);
+  assert_eq!(refused["consent"], "ask", "{refused}");
+  assert!(
+    refused["allow"].as_str().unwrap().starts_with(&format!(
+      "stitch app allow-service \"Gateway\" --thread {thread} --grant "
+    )),
+    "{refused}"
+  );
+  let status = json_of(
+    &phone_node
+      .serve_app(req(&host, "GET", "/_stitch/services", &[], vec![]))
+      .await,
+  );
+  assert_eq!(status["services"]["gw"]["port"], svc_port);
+  assert_eq!(status["consent"], "ask");
+
+  // The user sees it, then grants exactly that.
+  let Reply::Lines(shown) = p
+    .request(&Request::AppServices {
+      app: "Gateway".into(),
+      thread: Some(thread.clone()),
+      deny: false,
+      grant: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let shown = shown.join("\n");
+  assert!(
+    shown.contains(&format!(
+      "gw: 127.0.0.1:{svc_port} on node mac, paths /api/"
+    )),
+    "{shown}"
+  );
+  let hash = shown.rsplit("--grant ").next().unwrap().trim().to_owned();
+  assert!(
+    p.request(&Request::AppServices {
+      app: "Gateway".into(),
+      thread: Some(thread.clone()),
+      deny: false,
+      grant: Some("0000".into()),
+    })
+    .await
+    .is_err()
+  );
+  p.request(&Request::AppServices {
+    app: "Gateway".into(),
+    thread: Some(thread.clone()),
+    deny: false,
+    grant: Some(hash),
+  })
+  .await
+  .unwrap();
+
+  // Once the grant reached the Mac (its own check), the request goes
+  // through: until then the Mac refuses it as not granted there.
+  let mut ok = None;
+  for _ in 0..200 {
+    let r = phone_node
+      .serve_app(req(
+        &host,
+        "GET",
+        "/_svc/gw/api/status?x=1",
+        &[("Cookie", "stitch=secret"), ("Accept", "application/json")],
+        vec![],
+      ))
+      .await;
+    if r.status == 200 {
+      ok = Some(r);
+      break;
+    }
+    assert_eq!(
+      r.get("X-Stitch-Service-Error"),
+      Some("consent"),
+      "{}",
+      r.status
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  let r = ok.expect("the grant reached the Mac");
+  let got = json_of(&r);
+  assert_eq!(got["line"], "GET /api/status?x=1 HTTP/1.1");
+  let headers = got["headers"].to_string().to_ascii_lowercase();
+  assert!(
+    headers.contains(&format!("host: 127.0.0.1:{svc_port}")),
+    "{headers}"
+  );
+  assert!(headers.contains("accept: application/json"), "{headers}");
+  assert!(
+    !headers.contains("cookie"),
+    "the node's cookie leaked: {headers}"
+  );
+  assert_eq!(r.get("x-service"), Some("yes"));
+  assert_eq!(r.get("set-cookie"), None);
+  assert!(r.get("X-Stitch-Service-Error").is_none());
+
+  // A multipart upload as the phone's bridge sends it: its headers in the
+  // query, its body whole.
+  let body: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 7) as u8).collect();
+  let sum: u64 = body.iter().map(|b| *b as u64).sum();
+  let carried = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    .encode(br#"[["content-type","multipart/form-data; boundary=XyZ"]]"#);
+  let r = phone_node
+    .serve_app(req(
+      &host,
+      "POST",
+      &format!("/_svc/gw/api/edit?__stitch_h={carried}"),
+      &[],
+      body.clone(),
+    ))
+    .await;
+  assert_eq!(r.status, 200);
+  let got = json_of(&r);
+  assert_eq!(got["line"], "POST /api/edit HTTP/1.1");
+  assert_eq!(got["body"], body.len());
+  assert_eq!(got["sum"], sum);
+  assert!(
+    got["headers"]
+      .to_string()
+      .contains("multipart/form-data; boundary=XyZ"),
+    "{got}"
+  );
+
+  // Large answers, and many small requests in a row (one connection kept).
+  let r = phone_node
+    .serve_app(req(&host, "GET", "/_svc/gw/api/big", &[], vec![]))
+    .await;
+  assert_eq!(r.status, 200);
+  assert_eq!(r.body.len(), 3 * 1024 * 1024);
+  let started = std::time::Instant::now();
+  for _ in 0..20 {
+    let r = phone_node
+      .serve_app(req(&host, "GET", "/_svc/gw/api/job/1", &[], vec![]))
+      .await;
+    assert_eq!(r.status, 200);
+  }
+  assert!(started.elapsed() < Duration::from_secs(10));
+
+  // The service's own error is the page's to read, unmarked.
+  let r = phone_node
+    .serve_app(req(&host, "GET", "/_svc/gw/api/fail", &[], vec![]))
+    .await;
+  assert_eq!(r.status, 500);
+  assert!(r.get("X-Stitch-Service-Error").is_none());
+
+  // Off its paths, or undeclared: refused here, nothing sent.
+  for (path, kind) in [
+    ("/_svc/gw/admin", "path"),
+    ("/_svc/gw/api/../admin", "path"),
+    ("/_svc/gw/api/%2e%2e/admin", "path"),
+    ("/_svc/other/api/x", "undeclared"),
+  ] {
+    let r = phone_node
+      .serve_app(req(&host, "GET", path, &[], vec![]))
+      .await;
+    assert_eq!(r.get("X-Stitch-Service-Error"), Some(kind), "{path}");
+  }
+
+  // Nothing listening on the port: `down`.
+  served.abort();
+  let _ = served.await;
+  let mut down = None;
+  for _ in 0..50 {
+    let r = phone_node
+      .serve_app(req(&host, "GET", "/_svc/gw/api/status", &[], vec![]))
+      .await;
+    if r.get("X-Stitch-Service-Error") == Some("down") {
+      down = Some(r);
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  assert_eq!(down.expect("down").status, 503);
+
+  // The user takes it back: refused at once.
+  p.request(&Request::AppServices {
+    app: "Gateway".into(),
+    thread: Some(thread.clone()),
+    deny: true,
+    grant: None,
+  })
+  .await
+  .unwrap();
+  let r = phone_node
+    .serve_app(req(&host, "GET", "/_svc/gw/api/status", &[], vec![]))
+    .await;
+  assert_eq!(r.get("X-Stitch-Service-Error"), Some("consent"));
+  assert_eq!(json_of(&r)["consent"], "denied");
+
+  drop(p);
+  mac_node.stop().await.unwrap();
+  phone_node.stop().await.unwrap();
+}

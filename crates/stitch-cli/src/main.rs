@@ -1937,6 +1937,22 @@ enum AppCommand {
     #[arg(long, conflicts_with_all = ["build", "run", "shell"])]
     deny: bool,
   },
+  /// Show what services an app asks to reach (design §2.10, "Services"):
+  /// TCP ports on your nodes' loopback (each with its node and the paths
+  /// its pages may ask), with the hash of all of them; grant exactly that
+  /// with `--grant <hash>`. A changed declaration asks again.
+  AllowService {
+    app: String,
+    /// The thread whose conversation shows the app (not pinned).
+    #[arg(long)]
+    thread: Option<String>,
+    /// Grant the services shown with this hash.
+    #[arg(long)]
+    grant: Option<String>,
+    /// Take it back: its pages reach none of them.
+    #[arg(long, conflicts_with = "grant")]
+    deny: bool,
+  },
   /// Apps' container images and caches on this node, with their sizes; or
   /// one app's removed (`--rm <name>`: its images and cache, rebuilt at its
   /// next run; its data folder stays).
@@ -5162,6 +5178,17 @@ fn run(cli: Cli) -> Result<()> {
           build: build.clone(),
           run: run.clone(),
           shell: shell.clone(),
+        },
+        AppCommand::AllowService {
+          app,
+          thread,
+          grant,
+          deny,
+        } => Request::AppServices {
+          app: app.clone(),
+          thread: thread.clone(),
+          deny: *deny,
+          grant: grant.clone(),
         },
         AppCommand::Storage { remove } => Request::AppStorage {
           remove: remove.clone(),

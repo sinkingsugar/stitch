@@ -34,6 +34,8 @@ use crate::{Error, Result};
 pub const PORT: u16 = 7177;
 /// Largest request body taken.
 const MAX_BODY: usize = 16 << 20;
+/// A request to an app's service (`services`), at most.
+const MAX_SVC_BODY: usize = 64 << 20;
 const COOKIE: &str = "stitch";
 
 /// Where this node serves apps, and the token a browser needs.
@@ -333,11 +335,24 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
   }
   let (origin, site) = (header("origin"), header("sec-fetch-site"));
   let gzip = header("accept-encoding").is_some_and(|a| a.contains("gzip"));
-  // The web client's uploads (any file) have a larger limit of their own.
+  // The web client's uploads (any file) have a larger limit of their own;
+  // so do app services' requests, which take the page's headers along.
+  let is_svc = path.starts_with("/_svc/");
   let limit = if super::blob::is_blob_path(path.split('?').next().unwrap_or(&path)) {
     super::blob::MAX_UPLOAD
+  } else if is_svc {
+    MAX_SVC_BODY
   } else {
     MAX_BODY
+  };
+  let headers: Vec<(String, String)> = if is_svc {
+    req
+      .headers()
+      .iter()
+      .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+      .collect()
+  } else {
+    Vec::new()
   };
   let body = match Limited::new(req.into_body(), limit).collect().await {
     Ok(b) => b.to_bytes().to_vec(),
@@ -378,6 +393,7 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
       host: name,
       path,
       method,
+      headers,
       body,
     },
     Client::Browser { gzip },
@@ -460,6 +476,7 @@ async fn remote_request(
         host: client,
         path,
         method,
+        headers: Vec::new(),
         body: Vec::new(),
       },
       Client::Browser { gzip },
@@ -571,6 +588,7 @@ async fn remote_request(
       host: client,
       path,
       method,
+      headers: Vec::new(),
       body,
     },
     Client::Browser { gzip },

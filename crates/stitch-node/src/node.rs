@@ -3333,6 +3333,21 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
         }
       })
     }));
+  // App services (design §2.10): a peer's tunnel to a service of an app,
+  // checked against the grant here, connected on this node's loopback.
+  let weak_svc = Arc::downgrade(&shared);
+  shared.state().set_svc_handler(Box::new(move |_peer, open| {
+    let s = weak_svc.clone();
+    Box::pin(async move {
+      match s.upgrade() {
+        Some(s) => crate::apps::services::connect_here(&s, &open).await,
+        None => Err((
+          stitch_net::SvcRefusal::Unavailable,
+          "the node is stopping".to_owned(),
+        )),
+      }
+    })
+  }));
   // Memory folds what the records hold, then sleeps once a day fleet-wide.
   if shared.memory.available() {
     let s = shared.clone();
@@ -7301,6 +7316,7 @@ where
       | Request::AppLive { .. }
       | Request::AppThreads { .. }
       | Request::AppContainer { .. }
+      | Request::AppServices { .. }
       | Request::AppStorage { .. }
       | Request::AppExport { .. }
       | Request::Dashboard

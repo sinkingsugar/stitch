@@ -77,6 +77,10 @@ pub struct Needs {
   /// §2.23), granted apart from its threads.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub container: Option<super::containers::spec::ContainerNeeds>,
+  /// TCP services on the user's nodes its pages reach (design §2.10,
+  /// "Services"), granted apart.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub services: Option<super::services::Services>,
 }
 
 /// An app's data folder (design §2.23): its user's files, apart from its
@@ -202,6 +206,9 @@ impl Needs {
       }
       self.container = Some(c.checked()?);
     }
+    if let Some(sv) = self.services.take() {
+      self.services = Some(super::services::checked(sv)?);
+    }
     Ok(self)
   }
 
@@ -232,6 +239,7 @@ impl Needs {
     let threads = Needs {
       threads: self.threads.clone(),
       container: None,
+      services: None,
     };
     let bytes = serde_json::to_vec(&threads).unwrap_or_default();
     blake3::hash(&bytes).to_hex()[..16].to_owned()
