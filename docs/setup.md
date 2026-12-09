@@ -647,12 +647,36 @@ To verify, use one of these:
   from the cache, then the output (`…, 512 to cache` when some was written
   to it).
 
-**Prompt caching** is on. Anthropic caches for five minutes by default;
-`cache_ttl = "1h"` keeps a thread's prompt cached for an hour, worth it when
-its turns come more than five minutes apart (detached threads waiting on
-reports, a chat you come back to): writes cost twice input instead of 1.25
-times, reads the same. OpenAI and xAI cache unasked; a thread's requests
-carry its ID so they reach the cache that holds its prompt.
+**Prompt caching** is on, per node in `config.toml` (restart with
+`stitch node restart` after changing it). Anthropic caches for five minutes by
+default (`1.25×` input on writes, `0.1×` on reads — `0.05×` on Opus 5.5,
+`0.025×` on Fable 5.1/5.2). Setting `cache_ttl = "1h"` keeps a thread's prompt
+cached for an hour (`2×` input on writes, reads the same):
+
+```toml
+[providers.anthropic]
+kind = "anthropic"          # required when adding a [providers.*] table
+cache_ttl = "1h"            # "5m" (default) or "1h"; omit base_url to keep OAuth
+```
+
+`1h` pays off on nodes running long threads whose turns pause 5–60 minutes
+(coding sessions, detached threads waiting on reports); leave it at `5m` on
+devices mostly used for short chats or pauses longer than an hour.
+
+Other providers' `cache_ttl` support:
+
+- **Kimi** (`[providers.kimi]`, `kind = "anthropic"`,
+  `base_url = "https://api.moonshot.ai/anthropic"`): `"5m"` (default, `1×`
+  input on writes) or `"1h"` (`2×` input).
+- **OpenRouter** (`[providers.openrouter]`, `kind = "openai"`,
+  `base_url = "https://openrouter.ai/api/v1"`): `"5m"` (default) or `"1h"`,
+  applied to Claude models routed through OpenRouter.
+- **OpenAI API** (`[providers.openai]`, `kind = "responses"` or `"openai"`,
+  `base_url = "https://api.openai.com/v1"`): `"30m"` on GPT-5.6 and later
+  (API key only; not Codex subscriptions).
+- **xAI, DeepSeek, Gemini (and Codex subscriptions):** cache automatically with
+  no `cache_ttl` setting; OpenAI and xAI requests carry the thread ID so they
+  route to the cache holding its prompt.
 
 Threads see what a node runs through the `models` tool.
 
