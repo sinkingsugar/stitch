@@ -2646,12 +2646,25 @@ impl Stitch {
   }
 
   /// The next turn's effective model, including a thread's deliberate
-  /// choice and the place's synced default, without pinning that default.
+  /// choice and the place's default (following `thread`'s pinned runner
+  /// when it runs elsewhere), without pinning that default.
   pub async fn effective_model(
     &self,
     thread: Option<String>,
     place: Option<String>,
     model: Option<String>,
+  ) -> Result<String> {
+    self.effective_model_on(thread, place, model, None).await
+  }
+
+  /// Like `effective_model`, resolving on `node` (this node when `None`,
+  /// unless `thread` is pinned elsewhere).
+  pub async fn effective_model_on(
+    &self,
+    thread: Option<String>,
+    place: Option<String>,
+    model: Option<String>,
+    node: Option<String>,
   ) -> Result<String> {
     match self
       .request(Request::EffectiveModel {
@@ -2659,6 +2672,7 @@ impl Stitch {
         place,
         cwd: None,
         model,
+        node,
       })
       .await?
     {

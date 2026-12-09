@@ -505,6 +505,47 @@ pub(crate) async fn chat_model(
   named(s, Some(place), model.or(inherited.as_deref())).await
 }
 
+/// Best-effort effective model for a peer that could not answer
+/// `Question::EffectiveModel` (offline, or an older build): explicit pick,
+/// thread choice, place settings, `peer_default` (from `Question::Runs` on an
+/// older build), then synced choice — never this node's `config.toml`
+/// `default_model`/`quick_model`.
+pub(crate) fn remote_fallback(
+  s: &Shared,
+  thread: Option<&stitch_records::RecordId>,
+  place: &Place,
+  model: Option<&str>,
+  peer_default: Option<&str>,
+) -> String {
+  let inherited =
+    thread.and_then(|t| crate::meta::thread_model(&s.state().index.lock().expect("index lock"), t));
+  let chosen_model = model.or(inherited.as_deref());
+  let place_role = |role: &str| {
+    let models = s.place_files(place).settings.models;
+    match role {
+      "quick" => models.quick,
+      _ => models.default,
+    }
+  };
+  let fallback_default = || {
+    place_role("default")
+      .or_else(|| peer_default.map(str::to_owned))
+      .or_else(|| synced(s, "default"))
+      .unwrap_or_else(|| crate::config::DEFAULT_MODEL.into())
+  };
+  match chosen_model {
+    None | Some("default") => fallback_default(),
+    Some("quick") => place_role("quick")
+      .or_else(|| synced(s, "quick"))
+      .unwrap_or_else(|| {
+        let d = fallback_default();
+        let settings = settings(s);
+        pick_quick(&d, &|m| !reserved(&settings, m)).0
+      }),
+    Some(m) => m.to_owned(),
+  }
+}
+
 // ---------------------------------------------------------------------
 // The user's requests (`stitch model`).
 

@@ -65,7 +65,13 @@ function NodePicker() {
   return (
     <label class="placepick" title="Where the new thread's turns run">
       <span class="meta">on</span>
-      <select value={S.newNode.value ?? ""} onChange={(e) => (S.newNode.value = e.currentTarget.value || null)}>
+      <select value={S.newNode.value ?? ""} onChange={(e) => {
+        const next = e.currentTarget.value || null;
+        if (next !== S.newNode.value) {
+          S.newNode.value = next;
+          A.clearConcretePick("new");
+        }
+      }}>
         <option value="">{attention.value?.node ?? "this node"} (here)</option>
         {choices.map((r) => <option key={r.name} value={r.name}>{r.name}{unreached(r)}</option>)}
       </select>

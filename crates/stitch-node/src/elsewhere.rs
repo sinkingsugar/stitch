@@ -708,6 +708,73 @@ pub(crate) async fn new_thread_on(
   Ok(id)
 }
 
+/// The effective chat model on peer `node` (`Question::EffectiveModel`),
+/// falling back without this node's `config.toml` overrides when `node` is
+/// offline or runs a build from before the question.
+pub(crate) async fn effective_model(
+  s: &Arc<Shared>,
+  node: &str,
+  thread: Option<&RecordId>,
+  place: &crate::place::Place,
+  model: Option<&str>,
+) -> String {
+  // An explicit concrete model needs no round trip.
+  if let Some(m) = model
+    && !crate::modelset::ALIASES.contains(&m)
+  {
+    return m.to_owned();
+  }
+  let q = Question::EffectiveModel {
+    thread: thread.map(ToString::to_string),
+    place: Some(place.key()),
+    model: model.map(str::to_owned),
+  };
+  match ask_how(s, node, &q, Some(QUICK_REPLY)).await {
+    Ok(Reply::Lines(lines)) => {
+      if let Some(m) = lines.into_iter().next().filter(|m| !m.is_empty()) {
+        return m;
+      }
+      crate::modelset::remote_fallback(s, thread, place, model, None)
+    }
+    Err(Unasked::Unknown) => {
+      // An older build: `Question::Runs` still tells us its default.
+      let peer_default = match reach(s, node).await {
+        Reach::Reached { default, .. } => default,
+        _ => None,
+      };
+      crate::modelset::remote_fallback(s, thread, place, model, peer_default.as_deref())
+    }
+    _ => crate::modelset::remote_fallback(s, thread, place, model, None),
+  }
+}
+
+/// Answers a peer's `Question::EffectiveModel`: resolves the effective chat
+/// model on this node (its `config.toml`, provider auth, place settings, and
+/// thread choice when the thread is synced here).
+pub(crate) async fn answer_effective_model(
+  s: &Arc<Shared>,
+  thread: Option<&str>,
+  place: Option<&str>,
+  model: Option<&str>,
+) -> Reply {
+  let thread = thread
+    .and_then(|t| t.parse::<RecordId>().ok())
+    .map(|t| crate::fork::current(s, &t));
+  let (thread, place) = if let Some(t) = thread
+    && let Ok((_, p)) = s.thread_place(&t)
+  {
+    (Some(t), p)
+  } else {
+    let p = place
+      .and_then(|p| s.place_named(p).ok().map(|(_, p, _)| p))
+      .unwrap_or(crate::place::Place::Global);
+    (None, p)
+  };
+  Reply::Lines(vec![
+    crate::modelset::chat_model(s, thread.as_ref(), &place, model).await,
+  ])
+}
+
 /// Stops the loop running on `thread` here (`Question::Interrupt`).
 pub(crate) fn answer_interrupt(s: &Arc<Shared>, thread: &str) -> Reply {
   let steer = s

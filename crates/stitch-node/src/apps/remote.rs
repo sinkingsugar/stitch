@@ -1660,6 +1660,7 @@ mod tests {
         place: None,
         cwd: None,
         model: None,
+        node: None,
       },
       Request::Cancel { thread: "t".into() },
     ] {

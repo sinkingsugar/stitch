@@ -733,6 +733,12 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
       else if (outboxes.has(t.id)) outboxes.set(t.id, O.locals(O.mark(outboxes.get(t.id)!, mine.at, to, why)));
     };
     try {
+      const clearPick = (id: string, sent: string | null) => {
+        if (!sent || picks.value[id] !== sent) return;
+        const m = { ...picks.value };
+        delete m[id];
+        picks.value = m;
+      };
       // A thread another node runs (its owner's by default, or the one the user
       // chose with `RunOn`) is typed as a `Chat`, the web client's: the node
       // passes it to that node, woven into a turn there or a turn of its own,
@@ -740,13 +746,17 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
       // "Run here" (`RunOn` none) makes the thread this node's again.
       const here = attention.value?.node;
       if (here && t.node !== here) {
+        const sentPick = picks.value[t.id] ?? null;
+        let queued = false;
         set("starting");
         apply(t.id, "Started");
         try {
           await api.stream(chatRequest(t.id, text, files, scopes), (r) => {
+            if (typeof r === "object" && "ChatDone" in r && r.ChatDone.stop === "queued") queued = true;
             const ev = replyEvent(r);
             if (ev) apply(t.id, ev);
           });
+          if (!queued) clearPick(t.id, sentPick);
         } finally {
           apply(t.id, "Ended");
         }
@@ -755,8 +765,10 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
       // Attachments go with a chat turn (`Send` has none): the files are
       // already in the node's store (`blake3:…`); its turn streams to followers.
       if (files.length || (picks.value[t.id] && !runningNow(t))) {
+        const sentPick = picks.value[t.id] ?? null;
         set(runningNow(t) ? "queued" : "starting");
         await api.stream(chatRequest(t.id, text, files, scopes), () => {});
+        clearPick(t.id, sentPick);
         return;
       }
       // Always `interject`: the node weaves it into the turn running, or
@@ -797,6 +809,9 @@ export const newThread = (text: string, files: Staged[] = [], scopes: StagedScop
   guarded(async () => {
     let opened: Promise<void> = Promise.resolve();
     let named: string | null = null;
+    const sentPick = picks.value[NEW] ?? null;
+    let queued = false;
+    let ok = false;
     creating.value = { text, images: files, scopes };
     // The navigation the pending view belongs to: going home or elsewhere
     // meanwhile leaves it, and the named thread then does not pull the user back.
@@ -804,8 +819,12 @@ export const newThread = (text: string, files: Staged[] = [], scopes: StagedScop
     const done = () => { if (creating.value?.text === text) creating.value = null; };
     try {
       await api.stream(chatRequest(null, text, files, scopes), (r) => {
+        if (typeof r === "object" && "ChatDone" in r && r.ChatDone.stop === "queued") queued = true;
         if (typeof r === "object" && "Thread" in r) {
           named = r.Thread;
+          // Carry the pick onto the newly named thread while its first turn runs
+          // (on a remote node, `keep_model` is written there and synced later).
+          if (sentPick && !picks.value[r.Thread]) picks.value = { ...picks.value, [r.Thread]: sentPick };
           provisional.set(r.Thread, provisionalRow(r.Thread, text));
           // The stream lasts the whole first turn: the pending view ends here, once named.
           opened = refresh().then(async () => {
@@ -818,6 +837,7 @@ export const newThread = (text: string, files: Staged[] = [], scopes: StagedScop
           });
         }
       });
+      ok = true;
       await opened;
     } finally {
       done();
@@ -828,9 +848,11 @@ export const newThread = (text: string, files: Staged[] = [], scopes: StagedScop
         if (extra.value[named]?.state === "working" && selected.value === named) void readExtra(named);
       }
       newNode.value = null;
-      if (picks.value[NEW]) {
+      const clearNamed = named && ok && !queued && sentPick && picks.value[named] === sentPick;
+      if (picks.value[NEW] || clearNamed) {
         const m = { ...picks.value };
         delete m[NEW];
+        if (clearNamed && named) delete m[named];
         picks.value = m;
       }
     }

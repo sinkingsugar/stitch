@@ -728,7 +728,13 @@ struct TuiState {
 }
 
 enum UiEvent {
-  EffectiveModel(Option<String>, Option<String>, bool, String),
+  EffectiveModel(
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+    Option<String>,
+  ),
   /// The poller's answer to a `Poll` (`None`: nothing changed).
   Polled(Poll, Option<Box<Polled>>),
   AuthUrl(String),
@@ -1429,6 +1435,8 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
   let mut tick = tokio::time::interval(Duration::from_secs(2));
   // A question for the open thread's call in flight is out.
   let mut asking_in_flight = false;
+  // A question for the effective model is out (avoids piling up peer RPCs on tick).
+  let mut asking_effective_model = false;
   // The spinner's frames, while a turn is pending or followed in a call.
   let mut spin = tokio::time::interval(Duration::from_millis(120));
   spin.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1439,10 +1447,16 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
   let mut asked_global = app.global;
   let mut model_context = None;
   let result = loop {
-    let context = (app.thread.clone(), app.model.clone(), app.global);
+    let context = (
+      app.thread.clone(),
+      app.model.clone(),
+      app.global,
+      app.runs_on.clone(),
+    );
     if model_context.as_ref() != Some(&context) {
       app.default_model = "asking node…".into();
       ask_effective_model(&tx, &store, &exe, &app);
+      asking_effective_model = true;
       model_context = Some(context);
     }
     if app.thread.is_none() && app.global != asked_global {
@@ -2087,8 +2101,17 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
             ask_memory(&tx, &store, &exe, app.thread.clone(), app.global);
           }
         }
-        UiEvent::EffectiveModel(thread, model, global, effective) => {
-          if (thread, model, global) == (app.thread.clone(), app.model.clone(), app.global) {
+        UiEvent::EffectiveModel(thread, model, global, runs_on, effective) => {
+          asking_effective_model = false;
+          if let Some(effective) = effective
+            && (thread, model, global, runs_on)
+              == (
+                app.thread.clone(),
+                app.model.clone(),
+                app.global,
+                app.runs_on.clone(),
+              )
+          {
             app.default_model = effective;
           }
         }
@@ -2130,7 +2153,10 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
       },
       _ = spin.tick(), if app.pending.is_some() || app.in_flight_call().is_some() => {}
       _ = tick.tick() => {
-        ask_effective_model(&tx, &store, &exe, &app);
+        if !asking_effective_model {
+          ask_effective_model(&tx, &store, &exe, &app);
+          asking_effective_model = true;
+        }
         if !asking_in_flight {
           asking_in_flight = ask_in_flight(&tx, &store, &app);
         }
@@ -2352,7 +2378,12 @@ fn ask_effective_model(
   app: &App,
 ) {
   let (tx, data, exe) = (tx.clone(), store.data.clone(), exe.to_owned());
-  let (thread, model, global) = (app.thread.clone(), app.model.clone(), app.global);
+  let (thread, model, global, runs_on) = (
+    app.thread.clone(),
+    app.model.clone(),
+    app.global,
+    app.runs_on.clone(),
+  );
   tokio::spawn(async move {
     let request = Request::EffectiveModel {
       thread: thread.clone(),
@@ -2361,13 +2392,18 @@ fn ask_effective_model(
       cwd: std::env::current_dir()
         .ok()
         .map(|d| d.display().to_string()),
+      node: runs_on.clone(),
     };
-    if let Ok(mut c) = Client::connect_or_start(&data, &exe).await
+    let effective = if let Ok(mut c) = Client::connect_or_start(&data, &exe).await
       && let Ok(Reply::Lines(lines)) = c.request(&request).await
-      && let Some(effective) = lines.into_iter().next()
     {
-      let _ = tx.send(UiEvent::EffectiveModel(thread, model, global, effective));
-    }
+      lines.into_iter().next()
+    } else {
+      None
+    };
+    let _ = tx.send(UiEvent::EffectiveModel(
+      thread, model, global, runs_on, effective,
+    ));
   });
 }
 

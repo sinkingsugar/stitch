@@ -5760,6 +5760,13 @@ pub(crate) enum Question {
     label: Option<String>,
     read_only: bool,
   },
+  /// The effective chat model on this node (`Request::EffectiveModel`, design
+  /// §2.7, "A thread's model"): `Reply::Lines` with one `provider/model`.
+  EffectiveModel {
+    thread: Option<String>,
+    place: Option<String>,
+    model: Option<String>,
+  },
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -5790,6 +5797,19 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
       | Question::WebSessionRevoke { .. }),
     ) => crate::apps::remote::answer(s, peer, q),
     Ok(q @ Question::WebRelayConnect { .. }) => crate::apps::relay::answer(s, peer, q).await,
+    Ok(Question::EffectiveModel {
+      thread,
+      place,
+      model,
+    }) => {
+      crate::elsewhere::answer_effective_model(
+        s,
+        thread.as_deref(),
+        place.as_deref(),
+        model.as_deref(),
+      )
+      .await
+    }
     Err(e) => Reply::Error(format!("a question this node does not know: {e}")),
   };
   postcard::to_stdvec(&reply).unwrap_or_default()
@@ -7515,8 +7535,12 @@ where
         place,
         cwd,
         model,
+        node,
       } => {
-        let thread = thread.map(|t| t.parse::<RecordId>()).transpose()?;
+        let thread = thread
+          .map(|t| t.parse::<RecordId>())
+          .transpose()?
+          .map(|t| crate::fork::current(s, &t));
         let place = if let Some(t) = &thread {
           s.thread_place(t)?.1
         } else if let Some(p) = place {
@@ -7526,9 +7550,23 @@ where
           s.saw(&here);
           here.0
         };
-        Ok(Reply::Lines(vec![
-          crate::modelset::chat_model(s, thread.as_ref(), &place, model.as_deref()).await,
-        ]))
+        let me = s.state().node.as_str();
+        let target = match node.as_deref().filter(|n| !n.is_empty()) {
+          Some("here") => None,
+          Some(n) if n == me => None,
+          Some(n) => Some(n.to_owned()),
+          None => thread
+            .as_ref()
+            .and_then(|t| crate::weave::pinned_elsewhere(s, t)),
+        };
+        let resolved = match target.as_deref() {
+          Some(peer) => {
+            crate::elsewhere::effective_model(s, peer, thread.as_ref(), &place, model.as_deref())
+              .await
+          }
+          None => crate::modelset::chat_model(s, thread.as_ref(), &place, model.as_deref()).await,
+        };
+        Ok(Reply::Lines(vec![resolved]))
       }
       Request::Models { node } => match node.filter(|n| n != s.state().node.as_str()) {
         Some(node) => peer_models(s, &node).await,

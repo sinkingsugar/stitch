@@ -2877,14 +2877,26 @@ async fn add_member(
     _ => (asked, None),
   };
   let node = spec.node.clone().filter(|n| !n.is_empty()).or(at);
-  let full = crate::modelset::named(s, Some(place), Some(asked)).await;
-  if node.is_none() {
-    // Refused now, not at its first turn.
-    s.config.resolve_authenticated(&s.data, Some(&full)).await?;
-  }
+  let remote = node.as_deref().filter(|n| *n != s.state().node.as_str());
+  // A remote participant with an alias (`default`, `quick`) keeps the alias so
+  // it resolves on that node (not against this node's `config.toml`); ask that
+  // node what it resolves to only for the default slug.
+  let (stored_model, slug_model) = match remote {
+    Some(peer) if crate::modelset::ALIASES.contains(&asked) => {
+      let resolved = crate::elsewhere::effective_model(s, peer, None, place, Some(asked)).await;
+      (asked.to_owned(), resolved)
+    }
+    Some(_) => (asked.to_owned(), asked.to_owned()),
+    None => {
+      let full = crate::modelset::named(s, Some(place), Some(asked)).await;
+      // Refused now, not at its first turn.
+      s.config.resolve_authenticated(&s.data, Some(&full)).await?;
+      (full.clone(), full)
+    }
+  };
   let base = match spec.slug.as_deref() {
     Some(sl) => valid_slug(sl)?,
-    None => family(&full),
+    None => family(&slug_model),
   };
   let slug = unique_slug(&base, taken);
   let name = spec.name.clone().unwrap_or_else(|| capitalized(&slug));
@@ -2892,7 +2904,7 @@ async fn add_member(
   let mut draft = Draft::new(kinds::THREAD, Author::user(s.state().node.clone()))?
     .body(format!("# {}\n", member_title(&name, title)))
     .field("in_room", room.as_str())?
-    .field("model", full.as_str())?
+    .field("model", stored_model.as_str())?
     .reference("spawned-by", Ref::to(room.clone()))?;
   draft = with_folder(draft, folder)?;
   if !spec.tools {

@@ -2,6 +2,7 @@ import { useEffect } from "preact/hooks";
 import type { ThreadItem } from "../model";
 import { attention } from "../home/state";
 import { refresh } from "../store";
+import { clearConcretePick } from "../actions/state";
 import { loadRuns, runOn, runners, runsError, unreached } from "./state";
 
 /** "Runs on <node>" in the thread header, with the "Continue on…" menu. A
@@ -14,6 +15,7 @@ export function RunsOn({ t }: { t: ThreadItem }) {
   const go = async (e: Event, node: string | null) => {
     (e.currentTarget as HTMLElement).closest("details")!.removeAttribute("open");
     await runOn(t.id, node);
+    clearConcretePick(t.id);
     await refresh();
   };
   return (

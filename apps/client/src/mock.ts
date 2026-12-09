@@ -451,10 +451,16 @@ export class MockConn implements Api {
       }
       return { Lines: gone.map((g) => `${g.id}\t${g.title}\tthis`) };
     } else if (typeof req === "object" && "Models" in req) {
+      if (req.Models.node && req.Models.node !== "gamer") {
+        return { Models: { models: ["openai/gpt-6-astra", "anthropic/claude-opus-5-5"], problems: [], default: "openai/gpt-6-astra" } };
+      }
       return { Models: { models: ["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5", "openai/gpt-6-astra", "google/gemini-3-pro", "mock/mock"], problems: ["grok: no key"], default: "anthropic/claude-opus-5-5" } };
     } else if (typeof req === "object" && "EffectiveModel" in req) {
       const m = req.EffectiveModel.model;
-      return { Lines: [m && m !== "default" ? (m === "quick" ? "anthropic/claude-haiku-4-5" : m) : "anthropic/claude-opus-5-5"] };
+      const remote = req.EffectiveModel.node && req.EffectiveModel.node !== "gamer";
+      const def = remote ? "openai/gpt-6-astra" : "anthropic/claude-opus-5-5";
+      const quick = remote ? "openai/gpt-6-mini" : "anthropic/claude-haiku-4-5";
+      return { Lines: [m && m !== "default" ? (m === "quick" ? quick : m) : def] };
     } else if (typeof req === "object" && "Toolset" in req) {
       const ch = [...req.Toolset.tools, ...req.Toolset.skills];
       for (const c of ch) for (const it of [...toolSet.tools, ...toolSet.skills]) if (it.name === c.slice(1)) it.on = c[0] === "+";

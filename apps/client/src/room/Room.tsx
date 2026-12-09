@@ -18,12 +18,20 @@ import { create, mention, newRoom, placeKey, stopOne, update, type RoomSeed } fr
 const allRows = () => [...S.threads.value, ...Object.values(S.placeRows.value).flat()];
 const titleOf = (id: string) => allRows().find((r) => r.id === id || r.earlier?.includes(id))?.title ?? id;
 
-let modelsCache: A.ModelList | null = null;
-/** The models the node offers (`Models`), read once. */
-function useModels(): A.ModelList | null {
-  const [m, setM] = useState<A.ModelList | null>(modelsCache);
-  useEffect(() => { if (!modelsCache) A.models().then((x) => setM((modelsCache = x)), () => setM({ models: [], problems: [], default: "" })); }, []);
-  return m;
+/** The models `node` offers (`Models`), cached per node. */
+function useModels(node: string | null = null): { list: A.ModelList | null; err: string } {
+  const [list, setList] = useState<A.ModelList | null>(() => A.cachedModels(node));
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    const hit = A.cachedModels(node);
+    if (hit) { setList(hit); setErr(""); return; }
+    let live = true;
+    setList(null);
+    setErr("");
+    A.models(node).then((x) => { if (live) setList(x); }, (e) => { if (live) setErr(String(e)); });
+    return () => { live = false; };
+  }, [node]);
+  return { list, err };
 }
 
 // ---- speakers and notes in the transcript
@@ -155,20 +163,20 @@ function Pill({ r, p }: { r: RoomInfo; p: RoomParticipant }) {
 
 /** Picks a model: a list, how it may act, and where it runs. */
 function ModelAdder({ onAdd, exclude = [], label = "Add" }: { onAdd: (p: ModelPick) => void; exclude?: string[]; label?: string }) {
-  const m = useModels();
   useEffect(() => { if (!runners.value.length) void loadRunners(); }, []);
   const [model, setModel] = useState("");
   const [access, setAccess] = useState<ModelPick["access"]>("read-only");
   const [node, setNode] = useState("");
+  const { list: m, err } = useModels(node || null);
   const list = (m?.models ?? []).filter((x) => !exclude.includes(x));
-  const chosen = model || list[0] || "";
+  const chosen = model || list[0] || (m || err ? "default" : "");
   const nodes = runners.value.filter((r) => r.runs !== false);
   return (
     <div class="madder">
       <select aria-label="Model" value={chosen} onChange={(e) => setModel(e.currentTarget.value)}>
         {list.map((x) => <option key={x} value={x}>{x}{x === m?.default ? " (default)" : ""}</option>)}
-        <option value="default">default (the synced default)</option>
-        <option value="quick">quick (the quick model)</option>
+        <option value="default">default ({node ? `${node}'s default` : "the node's default"})</option>
+        <option value="quick">quick ({node ? `${node}'s quick model` : "the quick model"})</option>
       </select>
       <select aria-label="What it may do" value={access} onChange={(e) => setAccess(e.currentTarget.value as ModelPick["access"])}>
         <option value="read-only" title="Reads and searches; a write or a command that changes something asks you first">read-only (asks before writing)</option>
@@ -176,13 +184,14 @@ function ModelAdder({ onAdd, exclude = [], label = "Add" }: { onAdd: (p: ModelPi
         <option value="no-tools" title="An opinion only">no tools</option>
       </select>
       {nodes.length > 0 && (
-        <select aria-label="Where it runs" value={node} onChange={(e) => setNode(e.currentTarget.value)}>
+        <select aria-label="Where it runs" value={node} onChange={(e) => { setNode(e.currentTarget.value); setModel(""); }}>
           <option value="">here</option>
           {nodes.map((r) => <option key={r.name} value={r.name}>@{r.name}{unreached(r)}</option>)}
         </select>
       )}
       <button disabled={!chosen} onClick={() => onAdd({ model: chosen, access, node: node || null })}>{label}</button>
-      {!m && <span class="meta">loading models…</span>}
+      {!m && !err && <span class="meta">loading models{node ? ` on ${node}` : ""}…</span>}
+      {err && <span class="warn">{err}</span>}
     </div>
   );
 }
@@ -268,7 +277,7 @@ export function NewRoomDialog() {
 }
 
 function NewRoomForm({ seed }: { seed: RoomSeed }) {
-  const m = useModels();
+  const { list: m } = useModels();
   const [pulled, setPulled] = useState(!!seed.from);
   const from = seed.from ?? (pulled ? seed.pullable ?? null : null);
   const [picks, setPicks] = useState<ModelPick[] | null>(null);
@@ -291,7 +300,8 @@ function NewRoomForm({ seed }: { seed: RoomSeed }) {
   useEffect(() => {
     if (!m || picks) return;
     const seedPicks = (cur: string | null) => setPicks(secondOpinions(cur, m.models, from ? 1 : 2).map((model) => ({ model, access: "read-only" })));
-    if (from) A.effectiveModel(from.id, null).then(seedPicks, () => seedPicks(null));
+    const fromNode = from ? (allRows().find((r) => r.id === from.id || r.earlier?.includes(from.id))?.node ?? null) : null;
+    if (from) A.effectiveModel(from.id, null, null, fromNode).then(seedPicks, () => seedPicks(null));
     else seedPicks(null);
   }, [m]);
   const key = place !== undefined ? place : seed.place != null ? placeKey(seed.place) : S.newPlace.value;

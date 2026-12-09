@@ -2599,6 +2599,10 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     if !missing.is_empty() {
       crate::node::fetch_blobs(s, &missing).await;
     }
+    let picked = record
+      .field_str("model")
+      .filter(|_| chat)
+      .map(str::to_owned);
     let scope = crate::scopes::of_record(s, &record).await;
     if record.field_bool("interject") == Some(true)
       && crate::detached::interject_with(
@@ -2611,6 +2615,38 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
         scope.clone(),
       )
     {
+      if let Some(m) = picked.as_deref() {
+        // Keep the model the client picked for the thread's next turns when
+        // this node runs it (the running turn keeps its own model).
+        let place = s.thread_place(&thread).ok().map(|(_, p)| p);
+        let resolved = crate::modelset::named(s, place.as_ref(), Some(m)).await;
+        match s
+          .config
+          .resolve_authenticated(&s.data, Some(&resolved))
+          .await
+        {
+          Ok((_, provider, model)) => {
+            let full = format!("{provider}/{model}");
+            let kept = if crate::modelset::ALIASES.contains(&m) {
+              m
+            } else {
+              &full
+            };
+            if let Err(e) = crate::meta::keep_model_in(s, &root, &thread, kept) {
+              eprintln!("thread {thread}: its model not kept: {e}");
+            }
+          }
+          Err(e) => {
+            let note = format!(
+              "[{} does not run {m} ({e}): keeping the thread's current model.]",
+              s.state().node
+            );
+            eprintln!("thread {thread}: {note}");
+            s.live
+              .push(thread.as_str(), crate::live::LiveEvent::Note(note));
+          }
+        }
+      }
       if chat {
         s.live.serve(thread.as_str(), a.id.as_str());
       }
@@ -2628,10 +2664,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
         chat: chat.then(|| a.id.clone()),
         attachments,
         // The model its client picked, when this node runs it.
-        model: record
-          .field_str("model")
-          .filter(|_| chat)
-          .map(str::to_owned),
+        model: picked,
         // Said in a voice call there: its reply is read aloud.
         spoken: chat && record.field_bool("spoken") == Some(true),
         scope,

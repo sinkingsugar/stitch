@@ -1642,6 +1642,103 @@ async fn an_interjection_for_another_node_goes_into_its_running_turn() {
   mac_node.stop().await.unwrap();
 }
 
+/// A remote chat that interjects into a running turn on another node still
+/// persists its picked model (`keep_model`) so subsequent turns run on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_chat_interject_keeps_its_picked_model_for_the_next_turn() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (phone_api, _phone_sent) = keyed(vec![(
+    "TALK",
+    vec![
+      tool_call(
+        "t1",
+        "spawn",
+        json!({"node": "mac", "goal": "JOB: slow work"}),
+      ),
+      answer("Started on mac."),
+    ],
+  )])
+  .await;
+  let (mac_api, mac_sent) = keyed(vec![(
+    "JOB",
+    vec![
+      format!("SLOW {}", tool_call("j1", "wait", json!({}))),
+      format!("SLOW {}", tool_call("j2", "wait", json!({}))),
+      answer("First turn done."),
+      answer("Second turn on the picked model."),
+    ],
+  )])
+  .await;
+  let (phone, mac) = (d.join("phone"), d.join("mac"));
+  let (phone_port, mac_port) = (free_port(), free_port());
+  config(&phone, "phone", phone_port, &phone_api);
+  config(&mac, "mac", mac_port, &mac_api);
+  let home = RecordRoot::init(&d.join("phone-home"), "home".parse().unwrap(), Role::Home).unwrap();
+  Index::open(&phone.join("index.sqlite"))
+    .unwrap()
+    .refresh(&home)
+    .unwrap();
+  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let mut p = Client::connect(&phone).await.unwrap();
+  let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
+    panic!()
+  };
+  join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
+  let mac_node = stitch_node::start(&mac).await.unwrap();
+
+  let mut results = Vec::new();
+  p.chat(&global_chat(None, "TALK: spawn on mac"), |r| {
+    if let Reply::ToolResult { output, .. } = r {
+      results.push(output.clone());
+    }
+    None
+  })
+  .await
+  .unwrap();
+  let spawned = results
+    .iter()
+    .find_map(|r| r.strip_prefix("Spawned thread "))
+    .and_then(|r| r.split_whitespace().next())
+    .unwrap_or_else(|| panic!("{results:?}"))
+    .to_owned();
+  until("the Mac to start", || !of(&mac_sent, "JOB").is_empty()).await;
+  p.request(&Request::Sync { peer: None }).await.unwrap();
+  // Pin to mac so Chat from phone goes through `elsewhere::chat`.
+  p.request(&Request::RunOn {
+    thread: spawned.clone(),
+    node: Some("mac".into()),
+  })
+  .await
+  .unwrap();
+
+  // Interject via Chat with an explicit picked model while mac's turn runs.
+  let mut interject_chat = global_chat(Some(spawned.clone()), "Switch model for next turn");
+  if let Request::Chat { model, .. } = &mut interject_chat {
+    *model = Some("anthropic/claude-sonnet-5-5".into());
+  }
+  p.chat(&interject_chat, |_| None).await.unwrap();
+  until("first turn on mac to end", || {
+    of(&mac_sent, "JOB").len() >= 3
+  })
+  .await;
+
+  // Next turn with no model picked must run on the model picked during the interject.
+  p.chat(
+    &global_chat(Some(spawned.clone()), "Follow-up turn"),
+    |_| None,
+  )
+  .await
+  .unwrap();
+  let asked = of(&mac_sent, "JOB");
+  assert_eq!(asked.len(), 4, "{asked:?}");
+  assert_eq!(asked[3]["model"], "claude-sonnet-5-5");
+
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
 fn thread_scope(id: &str) -> stitch_node::api::ScopeTarget {
   stitch_node::api::ScopeTarget {
     kind: stitch_records::ScopeKind::Thread,
@@ -4700,6 +4797,7 @@ async fn a_new_chats_pick_is_kept_though_its_first_turn_never_ends() {
       model: None,
       place: None,
       cwd: None,
+      node: None,
     })
     .await
     .unwrap();
@@ -4728,6 +4826,7 @@ async fn effective_models_follow_roles_but_preserve_deliberate_picks() {
     model: model.map(str::to_owned),
     place: Some("global".into()),
     cwd: None,
+    node: None,
   };
   model_settings(
     &mut c,

@@ -194,23 +194,48 @@ export interface ModelList {
   problems: string[];
   default: string;
 }
-export async function models(): Promise<ModelList> {
-  const r = await S.rpc({ Models: { node: null } });
+const MODELS_TTL = 5 * 60_000;
+const modelsCache = new Map<string, { at: number; list: ModelList }>();
+const nodeKey = (node: string | null | undefined) => node ?? "";
+export function cachedModels(node: string | null = null): ModelList | null {
+  const hit = modelsCache.get(nodeKey(node));
+  return hit && Date.now() - hit.at < MODELS_TTL ? hit.list : null;
+}
+export function clearModelsCache() {
+  modelsCache.clear();
+}
+export async function models(node: string | null = null): Promise<ModelList> {
+  const hit = cachedModels(node);
+  if (hit) return hit;
+  const r = await S.rpc({ Models: { node } });
   if (typeof r !== "object" || !("Models" in r)) throw new Error("unexpected reply");
+  modelsCache.set(nodeKey(node), { at: Date.now(), list: r.Models });
   return r.Models;
 }
 /** The model the next turn would use (the node's resolver), given the pick. */
-export async function effectiveModel(thread: string | null, pick: string | null, place: string | null = null): Promise<string> {
-  const r = await S.rpc({ EffectiveModel: { thread, place, cwd: null, model: pick } });
+export async function effectiveModel(
+  thread: string | null,
+  pick: string | null,
+  place: string | null = null,
+  node: string | null = null,
+): Promise<string> {
+  const r = await S.rpc({ EffectiveModel: { thread, place, cwd: null, model: pick, node } });
   if (typeof r !== "object" || !("Lines" in r)) throw new Error("unexpected reply");
   return r.Lines[0] ?? "";
 }
+/** `default` and `quick` resolve on whichever node runs the turn. */
+export const isModelAlias = (model: string | null | undefined) => model === "default" || model === "quick";
 /** `thread`: a thread's ID, or "new" for the next new thread. */
 export const pickModel = (thread: string, model: string | null) => {
   const m = { ...S.picks.value };
   if (model) m[thread] = model;
   else delete m[thread];
   S.picks.value = m;
+};
+/** Drops a concrete model pick when switching the target node; keeps aliases (`default`, `quick`). */
+export const clearConcretePick = (thread: string) => {
+  const cur = S.picks.value[thread];
+  if (cur && !isModelAlias(cur)) pickModel(thread, null);
 };
 
 export interface Sets {

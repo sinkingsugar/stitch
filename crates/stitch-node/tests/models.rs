@@ -132,6 +132,7 @@ async fn effective_models_use_the_place_even_before_its_first_chat() {
     place: place.map(str::to_owned),
     cwd: Some(project.display().to_string()),
     model: model.map(str::to_owned),
+    node: None,
   };
   let Reply::Lines(lines) = c.request(&request(None, None)).await.unwrap() else {
     panic!()
@@ -326,4 +327,197 @@ async fn a_node_asks_another_for_its_models() {
     c.request(&Request::Stop).await.unwrap();
     n.wait().await.unwrap();
   }
+}
+
+/// `EffectiveModel` with a target `node` (or a thread pinned to one) resolves
+/// on that peer using its `config.toml`, not the asking node's; when the peer
+/// is offline it falls back without leaking the local `config.toml` overrides.
+/// A remote room participant with an alias (`default`, `quick`) keeps the alias
+/// instead of expanding it against the local node's `config.toml`.
+#[tokio::test(flavor = "multi_thread")]
+async fn effective_model_resolves_on_the_target_peer_not_local_config() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (data_a, data_b) = (d.join("a"), d.join("b"));
+  let (port_a, port_b) = (free_port(), free_port());
+  setup(
+    &data_a,
+    &d.join("home-a"),
+    "mbp",
+    Some(serve().await),
+    Some(port_a),
+  );
+  // Give Node A explicit local `config.toml` overrides that must not leak onto Node B.
+  let mut cfg_a = Config::load(&data_a).unwrap();
+  cfg_a.default_model = Some("anthropic/claude-sonnet-5-5".into());
+  cfg_a.quick_model = Some("anthropic/claude-haiku-5-5".into());
+  cfg_a.save(&data_a).unwrap();
+
+  setup(&data_b, &d.join("home-b"), "nas", None, Some(port_b));
+  let mut cfg_b = Config::load(&data_b).unwrap();
+  cfg_b.default_model = Some("openai/gpt-6-astra".into());
+  cfg_b.quick_model = Some("openai/gpt-6-mini".into());
+  cfg_b.providers.insert(
+    "openai".into(),
+    ProviderConfig {
+      kind: "openai".into(),
+      base_url: Some("http://127.0.0.1:1".into()),
+      ..ProviderConfig::default()
+    },
+  );
+  cfg_b.save(&data_b).unwrap();
+
+  let node_a = stitch_node::start(&data_a).await.unwrap();
+  let node_b = stitch_node::start(&data_b).await.unwrap();
+  for (data, name, id, port) in [
+    (&data_a, "nas", &node_b.endpoint, port_b),
+    (&data_b, "mbp", &node_a.endpoint, port_a),
+  ] {
+    let mut peers = Peers::default();
+    peers
+      .add(Peer {
+        name: name.into(),
+        id: id.clone(),
+        addrs: vec![([127, 0, 0, 1], port).into()],
+      })
+      .unwrap();
+    peers.save(&data.join("peers.toml")).unwrap();
+  }
+  let mut a = Client::connect(&data_a).await.unwrap();
+  let mut b = Client::connect(&data_b).await.unwrap();
+
+  let ask_eff =
+    |node: Option<&str>, thread: Option<&str>, model: Option<&str>| Request::EffectiveModel {
+      thread: thread.map(str::to_owned),
+      place: Some("global".into()),
+      cwd: None,
+      model: model.map(str::to_owned),
+      node: node.map(str::to_owned),
+    };
+
+  // Local: uses mbp's config.toml overrides.
+  let Reply::Lines(lines) = a.request(&ask_eff(None, None, None)).await.unwrap() else {
+    panic!()
+  };
+  assert_eq!(lines, ["anthropic/claude-sonnet-5-5"]);
+  let Reply::Lines(lines) = a
+    .request(&ask_eff(None, None, Some("quick")))
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert_eq!(lines, ["anthropic/claude-haiku-5-5"]);
+
+  // Targeting nas: resolves on nas (nas's config.toml, not mbp's).
+  let Reply::Lines(lines) = a.request(&ask_eff(Some("nas"), None, None)).await.unwrap() else {
+    panic!()
+  };
+  assert_eq!(lines, ["openai/gpt-6-astra"]);
+  let Reply::Lines(lines) = a
+    .request(&ask_eff(Some("nas"), None, Some("default")))
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert_eq!(lines, ["openai/gpt-6-astra"]);
+  let Reply::Lines(lines) = a
+    .request(&ask_eff(Some("nas"), None, Some("quick")))
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert_eq!(lines, ["openai/gpt-6-mini"]);
+  // Concrete pick returns immediately without altering it.
+  let Reply::Lines(lines) = a
+    .request(&ask_eff(Some("nas"), None, Some("openai/gpt-6-pro")))
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert_eq!(lines, ["openai/gpt-6-pro"]);
+
+  // A room created on mbp with a remote `default` participant on nas keeps the
+  // alias on the participant thread (not mbp's concrete default_model) and
+  // derives the slug from nas's resolved model (`gpt`).
+  let Reply::Lines(lines) = a
+    .request(&Request::RoomCreate {
+      title: Some("Remote alias".into()),
+      place: Some("global".into()),
+      from_thread: None,
+      participants: vec![stitch_node::api::RoomParticipantSpec {
+        model: Some("default".into()),
+        thread: None,
+        name: None,
+        slug: None,
+        node: Some("nas".into()),
+        tools: true,
+        read_only: true,
+      }],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let info: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+  let p = &info["participants"][0];
+  assert_eq!(
+    p["model"], "default",
+    "alias kept for remote participant: {info}"
+  );
+  assert_eq!(p["slug"], "gpt", "slug derived from nas's default: {info}");
+  let participant_thread = p["thread"].as_str().unwrap();
+  // The participant thread is pinned to nas: EffectiveModel with `node: None`
+  // follows the pin and resolves on nas.
+  let Reply::Lines(lines) = a
+    .request(&ask_eff(None, Some(participant_thread), None))
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert_eq!(lines, ["openai/gpt-6-astra"]);
+  // Explicitly naming `mbp` resolves locally.
+  let Reply::Lines(lines) = a
+    .request(&ask_eff(Some("mbp"), Some(participant_thread), None))
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert_eq!(lines, ["anthropic/claude-sonnet-5-5"]);
+
+  // Stop nas: offline fallback must not leak mbp's config.toml overrides.
+  b.request(&Request::Stop).await.unwrap();
+  node_b.wait().await.unwrap();
+  let Reply::Lines(lines) = a.request(&ask_eff(Some("nas"), None, None)).await.unwrap() else {
+    panic!()
+  };
+  assert_ne!(
+    lines[0], "anthropic/claude-sonnet-5-5",
+    "must not leak local config default_model"
+  );
+  assert_eq!(lines, [stitch_node::config::DEFAULT_MODEL]);
+  let Reply::Lines(lines) = a
+    .request(&ask_eff(Some("nas"), None, Some("quick")))
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert_ne!(
+    lines[0], "anthropic/claude-haiku-5-5",
+    "must not leak local config quick_model"
+  );
+
+  a.request(&Request::Stop).await.unwrap();
+  node_a.wait().await.unwrap();
 }

@@ -230,13 +230,17 @@ pub enum Request {
     node: Option<String>,
   },
   /// The effective chat model, resolved exactly as a turn: explicit pick,
-  /// thread choice, then the place's runnable default. Answers `Lines`
-  /// with one provider/model; does not list providers or spend a call.
+  /// thread choice, then the place's runnable default, on `node` (when
+  /// another node is named, or when `thread` is pinned to one). Answers
+  /// `Lines` with one provider/model; does not list providers or spend a call.
   EffectiveModel {
     thread: Option<String>,
     place: Option<String>,
     cwd: Option<String>,
     model: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    node: Option<String>,
   },
   /// Memory's drift check: decisions by novelty band, strengths.
   MemoryAudit,
@@ -2135,6 +2139,7 @@ mod wire_tests {
         place: some("p"),
         cwd: some("/"),
         model: some("m"),
+        node: some("n"),
       },
       MemoryAudit,
       MemoryNotes,
