@@ -133,6 +133,30 @@ pub fn makes_images(model: &str) -> bool {
   m.contains("-image") || m.contains("nano-banana")
 }
 
+/// Capabilities of Gemini's image models.
+pub fn image_capabilities(model: &str) -> Option<crate::images::ImageCapabilities> {
+  if !makes_images(model) {
+    return None;
+  }
+  Some(crate::images::ImageCapabilities {
+    note: "Gemini API; fast, transparent, layers, masks, 1K-8K, upscale, layered SVG",
+    aspect_ratios: crate::images::ASPECT_RATIOS,
+    sizes: crate::images::SIZES,
+    backgrounds: crate::images::BACKGROUNDS,
+    mask: true,
+    tasks: crate::images::TASKS,
+    max_images: None,
+  })
+}
+
+/// The primary image model Gemini advertises for `generate_image`.
+pub fn image_models() -> Vec<crate::images::ImageModel> {
+  vec![crate::images::ImageModel {
+    id: "gemini-nano-banana-3".into(),
+    capabilities: image_capabilities("gemini-nano-banana-3").expect("nano banana 3 makes images"),
+  }]
+}
+
 /// Whether `model` answers decisions (`gemini-decision-*`, the Decisions
 /// API) rather than chats.
 pub fn decides(model: &str) -> bool {

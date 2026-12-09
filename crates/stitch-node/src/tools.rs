@@ -245,9 +245,9 @@ pub(crate) struct NodeTools {
   /// A user is at a client of this node: browser sessions start
   /// cooperative, in their window (else agent-alone).
   pub attended: bool,
-  /// The image model behind `generate_image` (`provider/model`); `None`
-  /// when the node has none it can ask.
-  pub image_model: Option<String>,
+  /// The image models behind `generate_image` (default and available list);
+  /// `None` when the node has none it can ask.
+  pub images: Option<crate::imagegen::Catalog>,
   /// A chat the user is in: a turn at its step limit asks them for more
   /// (`ToolRunner::more_steps`).
   pub asks_more_steps: bool,
@@ -327,12 +327,12 @@ impl NodeTools {
             .call(name, &input, self.search_key.as_deref())
             .await
         }
-        "generate_image" => match &self.image_model {
-          Some(m) => {
+        "generate_image" => match &self.images {
+          Some(cat) => {
             let mut out = crate::imagegen::generate(
               self.shared.upgrade(),
               self.blobs.clone(),
-              m.clone(),
+              cat.default.clone(),
               input,
             )
             .await;
@@ -553,17 +553,18 @@ impl NodeTools {
         thread,
         input,
       )),
-      "generate_image" => match &self.image_model {
-        Some(m) => Box::pin(crate::imagegen::generate(
+      "generate_image" => match &self.images {
+        Some(cat) => Box::pin(crate::imagegen::generate(
           self.shared.upgrade(),
           self.blobs.clone(),
-          m.clone(),
+          cat.default.clone(),
           input.clone(),
         )),
         None => Box::pin(async {
           ToolOutcome::err(
             "generate_image needs an image model this node can ask: a Gemini key \
-             (`stitch key set gemini`), or `[images] model` in config.toml",
+             (`stitch key set gemini`), Google Antigravity (`stitch auth login antigravity`), \
+             or `[images] model` in config.toml",
           )
         }),
       },
@@ -996,9 +997,9 @@ impl NodeTools {
       self.on("maps"),
     ));
     if self.on("images")
-      && let Some(m) = &self.image_model
+      && let Some(cat) = &self.images
     {
-      out.push(crate::imagegen::definition(m));
+      out.push(crate::imagegen::definition(cat));
     }
     if self.reads_skills() {
       let mut names: Vec<String> = self.remote_skills.iter().map(|k| k.name.clone()).collect();

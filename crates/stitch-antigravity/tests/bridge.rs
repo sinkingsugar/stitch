@@ -69,6 +69,18 @@ fn main() {
       "sessions_outlive_the_node_and_new_tools_restart_agy",
       || Box::pin(sessions_outlive_the_node_and_new_tools_restart_agy()),
     ),
+    (
+      "image_generation_runs_headless_agy_with_hook_and_cleans_up",
+      || Box::pin(image_generation_runs_headless_agy_with_hook_and_cleans_up()),
+    ),
+    (
+      "image_generation_fallback_finds_image_without_path_in_reply",
+      || Box::pin(image_generation_fallback_finds_image_without_path_in_reply()),
+    ),
+    (
+      "image_generation_surfaces_quota_and_validation_errors",
+      || Box::pin(image_generation_surfaces_quota_and_validation_errors()),
+    ),
   ];
   let filter: Vec<String> = std::env::args()
     .skip(1)
@@ -752,6 +764,155 @@ async fn processes_are_bounded_and_reaped() {
   assert_eq!(env.count("session/resume"), resumed + 1);
 }
 
+fn tiny_png() -> Vec<u8> {
+  // Minimal valid 1x1 PNG header + body bytes for sniffing/round-trip.
+  b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89".to_vec()
+}
+
+async fn image_generation_runs_headless_agy_with_hook_and_cleans_up() {
+  let env = Env::new();
+  let p = env.provider();
+  assert!(p.makes_images("image-generator"));
+  assert!(!p.makes_images("fake-pro"));
+  let caps = p.image_capabilities("image-generator").unwrap();
+  assert!(!caps.mask);
+  assert!(caps.tasks.is_empty());
+  assert!(caps.sizes.is_empty());
+  assert_eq!(caps.max_images, Some(3));
+
+  let req = stitch_providers::images::ImageRequest {
+    model: "image-generator".into(),
+    prompt: "draw a green leaf".into(),
+    images: vec![("image/png".into(), tiny_png())],
+    aspect_ratio: Some("1:1".into()),
+    size: None,
+    background: Some("transparent".into()),
+    mask: None,
+    task: None,
+  };
+  let made = p.generate_image(&req).await.unwrap();
+  assert_eq!(made.model, "image-generator");
+  assert_eq!(made.images.len(), 1);
+  assert_eq!(made.images[0].0, "image/png");
+  assert!(made.images[0].1.starts_with(b"\x89PNG"));
+  assert_eq!(made.usage.input_tokens, 1200);
+  assert_eq!(made.usage.output_tokens, 55);
+  assert_eq!(made.usage.cache_read_tokens, 400);
+
+  // Scratch run directory is removed on return.
+  let runs_dir = env.opts.dir.join("images");
+  let remaining: Vec<_> = std::fs::read_dir(&runs_dir)
+    .unwrap()
+    .filter_map(|e| e.ok())
+    .collect();
+  assert!(
+    remaining.is_empty(),
+    "scratch run dirs left behind: {remaining:?}"
+  );
+}
+
+async fn image_generation_fallback_finds_image_without_path_in_reply() {
+  let env = Env::new();
+  let p = env.provider();
+  let req = stitch_providers::images::ImageRequest {
+    model: "image-generator".into(),
+    prompt: "fallback-no-path: draw a blue circle".into(),
+    images: vec![("image/png".into(), tiny_png())],
+    aspect_ratio: None,
+    size: None,
+    background: None,
+    mask: None,
+    task: None,
+  };
+  let made = p.generate_image(&req).await.unwrap();
+  assert_eq!(made.images.len(), 1);
+  assert_eq!(made.images[0].0, "image/png");
+  // Must not have picked up the input image or .system_generated media.
+  assert_eq!(made.images[0].1, b"\x89PNG-fallback-output");
+}
+
+async fn image_generation_surfaces_quota_and_validation_errors() {
+  let env = Env::new();
+  let p = env.provider();
+
+  // Unsupported parameters fail before spawning agy.
+  let err = p
+    .generate_image(&stitch_providers::images::ImageRequest {
+      model: "image-generator".into(),
+      prompt: "edit".into(),
+      images: vec![("image/png".into(), tiny_png())],
+      aspect_ratio: None,
+      size: None,
+      background: None,
+      mask: Some(("image/png".into(), tiny_png())),
+      task: None,
+    })
+    .await
+    .unwrap_err();
+  assert!(err.to_string().contains("mask"), "{err}");
+
+  let err = p
+    .generate_image(&stitch_providers::images::ImageRequest {
+      model: "image-generator".into(),
+      prompt: "hi".into(),
+      images: vec![],
+      aspect_ratio: None,
+      size: Some("2K".into()),
+      background: None,
+      mask: None,
+      task: None,
+    })
+    .await
+    .unwrap_err();
+  assert!(err.to_string().contains("size"), "{err}");
+
+  let err = p
+    .generate_image(&stitch_providers::images::ImageRequest {
+      model: "image-generator".into(),
+      prompt: "hi".into(),
+      images: vec![],
+      aspect_ratio: None,
+      size: None,
+      background: None,
+      mask: None,
+      task: Some("svg_layering".into()),
+    })
+    .await
+    .unwrap_err();
+  assert!(err.to_string().contains("task"), "{err}");
+
+  let err = p
+    .generate_image(&stitch_providers::images::ImageRequest {
+      model: "image-generator".into(),
+      prompt: "combine".into(),
+      images: vec![("image/png".into(), tiny_png()); 4],
+      aspect_ratio: None,
+      size: None,
+      background: None,
+      mask: None,
+      task: None,
+    })
+    .await
+    .unwrap_err();
+  assert!(err.to_string().contains("at most 3"), "{err}");
+
+  // Quota error from agy maps to OutOfUsage.
+  let err = p
+    .generate_image(&stitch_providers::images::ImageRequest {
+      model: "image-generator".into(),
+      prompt: "quota-error".into(),
+      images: vec![],
+      aspect_ratio: None,
+      size: None,
+      background: None,
+      mask: None,
+      task: None,
+    })
+    .await
+    .unwrap_err();
+  assert!(matches!(err, Error::OutOfUsage { .. }), "{err:?}");
+}
+
 /// The fake `agy acp`.
 mod fake {
   use std::collections::HashMap;
@@ -999,11 +1160,101 @@ mod fake {
   }
 
   pub fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "-p") {
+      let prompt = args.get(pos + 1).map(String::as_str).unwrap_or("");
+      run_headless_image(prompt);
+      return;
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
       .enable_all()
       .build()
       .unwrap();
     rt.block_on(run());
+  }
+
+  fn run_headless_image(prompt: &str) {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let run_dir = PathBuf::from(std::env::var_os(stitch_antigravity::hook::IMAGE_DIR_ENV).unwrap());
+    // Verify hook and isolated config were provisioned.
+    let hooks: Value =
+      serde_json::from_slice(&std::fs::read(home.join(".gemini/config/hooks.json")).unwrap())
+        .unwrap();
+    assert_eq!(hooks["stitch-gate"]["PreToolUse"][0]["matcher"], "*");
+    assert!(
+      home
+        .join(".gemini/antigravity-cli/antigravity-oauth-token")
+        .exists()
+    );
+
+    let conv_id = "conv-img-1";
+    let brain_conv = home.join(".gemini/antigravity-cli/brain").join(conv_id);
+    let sys_media = brain_conv.join(".system_generated/logs/media");
+    std::fs::create_dir_all(&sys_media).unwrap();
+    // Write a decoy internal media file that must never be returned.
+    std::fs::write(sys_media.join("step_1_media_0.png"), b"\x89PNG-decoy").unwrap();
+
+    if prompt.contains("quota-error") {
+      println!(
+        "{}",
+        json!({
+          "event": "result",
+          "result": {
+            "conversation_id": conv_id,
+            "status": "ERROR",
+            "response": "",
+            "error": "⚠ RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Resets in 2h0m0s.",
+            "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
+          }
+        })
+      );
+      return;
+    }
+
+    if prompt.contains("fallback-no-path") {
+      assert!(run_dir.join("work/input_1.png").is_file());
+      let out = brain_conv.join("generated_fallback.png");
+      std::fs::write(&out, b"\x89PNG-fallback-output").unwrap();
+      println!("{}", json!({"event": "init", "conversation_id": conv_id}));
+      println!(
+        "{}",
+        json!({
+          "event": "result",
+          "result": {
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": "Done! Generated the image.",
+            "usage": {"input_tokens": 900, "output_tokens": 40, "cache_read_tokens": 100}
+          }
+        })
+      );
+      return;
+    }
+
+    // Normal generation + edit path: check prompt includes options and input image path.
+    assert!(prompt.contains("Aspect ratio: 1:1"), "prompt: {prompt}");
+    assert!(
+      prompt.contains("Background: transparent"),
+      "prompt: {prompt}"
+    );
+    assert!(prompt.contains("input_1.png"), "prompt: {prompt}");
+    assert!(run_dir.join("work/input_1.png").is_file());
+
+    let out = brain_conv.join("green_leaf_12345.png");
+    std::fs::write(&out, b"\x89PNG-generated-leaf").unwrap();
+    println!("{}", json!({"event": "init", "conversation_id": conv_id}));
+    println!(
+      "{}",
+      json!({
+        "event": "result",
+        "result": {
+          "conversation_id": conv_id,
+          "status": "SUCCESS",
+          "response": format!("`{}`", out.display()),
+          "usage": {"input_tokens": 1200, "output_tokens": 55, "cache_read_tokens": 400}
+        }
+      })
+    );
   }
 
   async fn run() {

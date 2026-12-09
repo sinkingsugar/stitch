@@ -236,6 +236,34 @@ pub trait External: Send + Sync + std::fmt::Debug {
     request: &'a Request,
     on_event: &'a mut (dyn FnMut(Event) + Send),
   ) -> BoxFuture<'a, Result<Response>>;
+  /// Primary image models this provider offers (`generate_image`).
+  fn image_models(&self) -> Vec<images::ImageModel> {
+    Vec::new()
+  }
+  /// Whether `model` of this provider makes images.
+  fn makes_images(&self, model: &str) -> bool {
+    self.image_models().iter().any(|m| m.id == model)
+  }
+  /// What `model` of this provider supports, if it makes images.
+  fn image_capabilities(&self, model: &str) -> Option<images::ImageCapabilities> {
+    self
+      .image_models()
+      .into_iter()
+      .find(|m| m.id == model)
+      .map(|m| m.capabilities)
+  }
+  /// Makes images, where this provider can.
+  fn generate_image<'a>(
+    &'a self,
+    _request: &'a images::ImageRequest,
+  ) -> BoxFuture<'a, Result<images::Generated>> {
+    Box::pin(async {
+      Err(Error::Protocol {
+        provider: self.kind(),
+        message: "this kind of provider makes no images".into(),
+      })
+    })
+  }
 }
 
 /// A configured provider.

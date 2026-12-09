@@ -95,10 +95,11 @@ environment; keys serve providers without one. `STITCH_<PROVIDER>_API_KEY`,
 `GOOGLE_API_KEY`) are supported. Gemini is built in like the others (`gemini/<model>`,
 its models listed from Google's API; keys only, no sign-in): it reads audio and
 video attachments, and its image models (`gemini/gemini-3.1-flash-image`, …)
-answer with images, which arrive as the reply's attachments. With a Gemini key,
-any model (Claude's, GPT's) can make and edit images too, with the
-`generate_image` tool (`[images] model` picks the image model); its images come
-in the reply the same way. In the app a reply's images show large in its
+answer with images, which arrive as the reply's attachments. With a Gemini key or Google Antigravity sign-in, any model (Claude's, GPT's)
+can make and edit images too, with the `generate_image` tool (`[images] model`
+picks the default image model, and `model` in a call picks any available backend
+such as `gemini/gemini-nano-banana-3` or `antigravity/image-generator`); its
+images come in the reply the same way. In the app a reply's images show large in its
 bubble; a tap opens them full screen to zoom, share, save, copy, mark up, or
 send back with what to change. Sign-in works only with the built-in `anthropic`,
 `openai`, and `grok` providers at their official endpoints; custom endpoints

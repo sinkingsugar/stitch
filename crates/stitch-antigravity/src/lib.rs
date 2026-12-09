@@ -25,6 +25,7 @@ mod acp;
 pub mod context;
 mod errors;
 pub mod hook;
+pub mod imagegen;
 mod mcp;
 pub mod sync;
 
@@ -281,6 +282,15 @@ impl External for Antigravity {
   ) -> BoxFuture<'a, Result<Response>> {
     let level = thought_level(self.effort.as_deref());
     Box::pin(self.bridge.stream(request, level, on_event))
+  }
+  fn image_models(&self) -> Vec<stitch_providers::images::ImageModel> {
+    imagegen::image_models()
+  }
+  fn generate_image<'a>(
+    &'a self,
+    request: &'a stitch_providers::images::ImageRequest,
+  ) -> BoxFuture<'a, Result<stitch_providers::images::Generated>> {
+    Box::pin(self.bridge.generate_image(request))
   }
 }
 
@@ -590,6 +600,15 @@ impl Bridge {
       });
     }
     Ok(())
+  }
+
+  /// Generates or edits images through headless `agy -p` (`antigravity/image-generator`).
+  pub async fn generate_image(
+    &self,
+    request: &stitch_providers::images::ImageRequest,
+  ) -> Result<stitch_providers::images::Generated> {
+    self.ready()?;
+    imagegen::generate(&self.opts, request).await
   }
 
   fn save(&self, st: &ThreadState) {

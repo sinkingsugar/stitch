@@ -575,13 +575,16 @@ API, kept there 48 hours), and its image models answer with images, saved as
 the reply's attachments. `effort` in `[providers.gemini]` sets the thinking
 level (`minimal`, `low`, `medium`, `high`, as the model takes).
 
-With a Gemini key every thread also has `generate_image` (any model calls it
-to make or edit images; turn it off with `-images`, as other tool groups). Its
-model, in `config.toml`:
+With a Gemini key or Google Antigravity sign-in (`stitch auth login
+antigravity`), every thread also has `generate_image` (any model calls it
+to make or edit images; turn it off with `-images`, as other tool groups).
+When both are set up, `generate_image` defaults to Gemini and lists every
+available backend so models can also choose `antigravity/image-generator`
+explicitly. To override the default in `config.toml`:
 
 ```toml
 [images]
-model = "gemini/gemini-3-pro-image"   # default: gemini/gemini-3.1-flash-image
+model = "antigravity/image-generator"   # default: gemini/gemini-nano-banana-3 (or antigravity/image-generator if only Antigravity is signed in)
 ```
 
 **Which wins, a key or a subscription.** A subscription you signed in to wins

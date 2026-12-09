@@ -490,3 +490,56 @@ async fn a_long_history_in_a_fresh_session_keeps_the_new_message() {
   assert!(out.text().contains("OMEGA9"), "{}", out.text());
   assert!(out.text().contains("KIWI"), "{}", out.text());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "drives the real agy on the Antigravity plan"]
+async fn generate_image_makes_and_edits_through_agy() {
+  let dir = tempfile::tempdir().unwrap();
+  let p = live(dir.path());
+  let made = p
+    .generate_image(&stitch_providers::images::ImageRequest {
+      model: stitch_antigravity::imagegen::IMAGE_MODEL.into(),
+      prompt: "A simple minimal flat icon of a single green leaf".into(),
+      images: Vec::new(),
+      aspect_ratio: Some("1:1".into()),
+      size: None,
+      background: Some("transparent".into()),
+      mask: None,
+      task: None,
+    })
+    .await
+    .expect("generate_image");
+  eprintln!(
+    "made {} image(s), usage {:?}, text {:?}",
+    made.images.len(),
+    made.usage,
+    made.text
+  );
+  assert!(!made.images.is_empty(), "expected at least one image");
+  assert_eq!(made.images[0].0, "image/png");
+  assert!(made.images[0].1.starts_with(b"\x89PNG"));
+
+  let edited = p
+    .generate_image(&stitch_providers::images::ImageRequest {
+      model: stitch_antigravity::imagegen::IMAGE_MODEL.into(),
+      prompt: "Change the green leaf into a simple flat blue star".into(),
+      images: vec![made.images[0].clone()],
+      aspect_ratio: Some("1:1".into()),
+      size: None,
+      background: None,
+      mask: None,
+      task: None,
+    })
+    .await
+    .expect("generate_image edit");
+  eprintln!(
+    "edited {} image(s), usage {:?}, text {:?}",
+    edited.images.len(),
+    edited.usage,
+    edited.text
+  );
+  assert!(
+    !edited.images.is_empty(),
+    "expected at least one edited image"
+  );
+}

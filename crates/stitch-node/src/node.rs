@@ -1195,7 +1195,7 @@ impl Shared {
       edits,
       started: std::time::Instant::now(),
       attended: client_env.is_some(),
-      image_model: crate::imagegen::model(&self.config, &self.data),
+      images: crate::imagegen::catalog(&self.config, &self.data),
       asks_more_steps: false,
       guard,
       ceiling,
