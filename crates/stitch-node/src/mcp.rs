@@ -483,6 +483,16 @@ pub(crate) fn kill_group(pgid: u32, signal: libc::c_int) {
   }
 }
 
+/// Whether process group `pgid` still has a process (a zombie counts).
+#[allow(unsafe_code)]
+pub(crate) fn group_exists(pgid: u32) -> bool {
+  let Ok(pgid) = libc::pid_t::try_from(pgid) else {
+    return false;
+  };
+  // SAFETY: killpg takes plain integers and touches no memory of ours.
+  unsafe { libc::killpg(pgid, 0) == 0 }
+}
+
 impl Drop for Conn {
   fn drop(&mut self) {
     if let Some(s) = self.service.get_mut().expect("mcp lock").as_ref() {

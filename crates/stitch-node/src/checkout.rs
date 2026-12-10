@@ -395,22 +395,52 @@ async fn git_clone(
         format!("Authorization: Basic {basic}"),
       );
   }
-  let child = cmd.spawn().map_err(|e| format!("git: {e}"))?;
+  let mut child = cmd.spawn().map_err(|e| format!("git: {e}"))?;
   let mut guard = Unfinished {
     pgid: child.id(),
     dest: dest.to_owned(),
   };
-  let out = tokio::time::timeout(limit, child.wait_with_output())
-    .await
-    .map_err(|_| format!("not done in {} minutes", limit.as_secs() / 60))?
-    .map_err(|e| format!("git: {e}"))?;
+  let mut stderr = child.stderr.take();
+  let run = async {
+    let mut err = Vec::new();
+    let read = async {
+      if let Some(s) = stderr.as_mut() {
+        let _ = tokio::io::AsyncReadExt::read_to_end(s, &mut err).await;
+      }
+    };
+    let (status, ()) = tokio::join!(child.wait(), read);
+    status.map(|s| (s, err))
+  };
+  let out = match tokio::time::timeout(limit, run).await {
+    Ok(r) => r.map_err(|e| format!("git: {e}"))?,
+    Err(_) => {
+      // Kill is asynchronous: reap git and wait for its group to be gone
+      // before removing, or something still writing recreates the clone.
+      // The guard stays armed until removal is done: if this future is
+      // cancelled meanwhile, its Drop still kills and removes.
+      if let Some(pgid) = guard.pgid {
+        crate::mcp::kill_group(pgid, libc::SIGKILL);
+        let _ = child.wait().await;
+        for _ in 0..100 {
+          if !crate::mcp::group_exists(pgid) {
+            break;
+          }
+          tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_dir_all(dest);
+        guard.pgid = None;
+      }
+      return Err(format!("not done in {} minutes", limit.as_secs() / 60));
+    }
+  };
   // Reaped: its group is gone (or another's now), and git removes a clone
   // it failed itself.
   guard.pgid = None;
-  if out.status.success() {
+  let (status, stderr) = out;
+  if status.success() {
     return Ok(());
   }
-  let err = String::from_utf8_lossy(&out.stderr);
+  let err = String::from_utf8_lossy(&stderr);
   let tail: Vec<&str> = err.lines().rev().take(4).collect();
   Err(tail.into_iter().rev().collect::<Vec<_>>().join(" / "))
 }
@@ -426,7 +456,21 @@ impl Drop for Unfinished {
   fn drop(&mut self) {
     if let Some(pgid) = self.pgid {
       crate::mcp::kill_group(pgid, libc::SIGKILL);
-      let _ = std::fs::remove_dir_all(&self.dest);
+      // The kill is asynchronous: remove once the group is gone (bounded),
+      // off the runtime's threads.
+      let dest = self.dest.clone();
+      let spawned = std::thread::Builder::new().spawn(move || {
+        for _ in 0..100 {
+          if !crate::mcp::group_exists(pgid) {
+            break;
+          }
+          std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&dest);
+      });
+      if spawned.is_err() {
+        let _ = std::fs::remove_dir_all(&self.dest);
+      }
     }
   }
 }
@@ -521,11 +565,20 @@ mod tests {
     repo_at(&base.join("origin"), "origin");
     let src = base.join("origin");
     let dest = base.join("clones/copy");
-    let e = git_clone(src.to_str().unwrap(), &dest, None, Duration::ZERO)
-      .await
-      .unwrap_err();
-    assert!(e.starts_with("not done"), "{e}");
-    assert!(!dest.exists());
+    // Under load git can be done before it is first waited for: try again.
+    let mut timed_out = false;
+    for _ in 0..50 {
+      match git_clone(src.to_str().unwrap(), &dest, None, Duration::ZERO).await {
+        Ok(()) => std::fs::remove_dir_all(&dest).unwrap(),
+        Err(e) => {
+          assert!(e.starts_with("not done"), "{e}");
+          assert!(!dest.exists());
+          timed_out = true;
+          break;
+        }
+      }
+    }
+    assert!(timed_out);
     // In time, it is there.
     git_clone(src.to_str().unwrap(), &dest, None, CLONE_TIME)
       .await
