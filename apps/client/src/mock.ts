@@ -19,7 +19,7 @@ const t = (o: Partial<ThreadItem> & { id: string; title: string }): ThreadItem =
 
 const threads: ThreadItem[] = [
   t({ id: "2026-11-02T0950Z-gamer-a1", title: "Web client front end", goal: "Implement the web client's front end, per design §2.24.\nSidebar grouped by place, transcript with tool entries, composer with attachments, and a reconnecting banner.\nKeep it Preact, no router.", state: "working", said: "working", last_step: ago(20), cost: 3.2, model_calls: 41, last_words: "Writing the connection layer." }),
-  t({ id: "2026-11-02T0951Z-gamer-a2", title: "Push the release branch", state: "blocked", said: "blocked", detached: true, parent: "2026-11-02T0950Z-gamer-a1", question: { id: "question-7", command: "git push origin release/0.2 --tags" }, last_step: ago(300), last_words: "Tagged v0.2.0; pushing needs your approval." }),
+  t({ id: "2026-11-02T0951Z-gamer-a2", title: "Push the release branch", state: "blocked", said: "blocked", detached: true, parent: "2026-11-02T0950Z-gamer-a1", question: { id: "question-7", command: "git push origin release/0.2 --tags", grant: ["git push"] }, last_step: ago(300), last_words: "Tagged v0.2.0; pushing needs your approval." }),
   t({ id: "2026-11-02T0952Z-gamer-a3", title: "Read the design doc", unread: true, detached: true, parent: "2026-11-02T0950Z-gamer-a1", state: "working", said: "working", last_step: ago(8), cost: 0.4, last_words: "Reading §2.24.", in_flight: { name: "shell", headline: "$ rg -n 'Request::' crates", summary: "rg -n 'Request::' crates/stitch-node/src", since: ago(95) } }),
   t({ id: "2026-11-02T0953Z-gamer-a4", title: "Check the protocol types", unread: true, detached: true, parent: "2026-11-02T0951Z-gamer-a2", outcome: "done", said: "idle: reported done", last_step: ago(1500), cost: 0.9, last_words: "ts-rs output matches." }),
   t({ id: "2026-11-01T1810Z-mbp-b1", title: "Otter host tools: the filesystem, shell and HTTP shards the agent-orchestrator host needs", unread: true, node: "mbp", place: "otter", outcome: "done", said: "idle: reported done", last_step: ago(7200), cost: 6.1, last_words: "Merged as PR #11; CI green." }),
@@ -49,7 +49,7 @@ export function makeForest(big = false): ThreadItem[] {
     const title = `${pick(verbs)} ${pick(things)}${rnd() < 0.3 ? " again" : rnd() < 0.3 ? " behind a flag" : ""}`;
     const r = rnd();
     const state: ThreadItem["state"] = ageH < 0.5 && r < 0.5 ? "working" : r < 0.04 ? "blocked" : r < 0.1 ? "cancelled" : "idle";
-    const q = state === "blocked" && rnd() < 0.6 ? { id: "q-" + id, command: "git push origin main" } : null;
+    const q = state === "blocked" && rnd() < 0.6 ? { id: "q-" + id, command: "git push origin main", grant: ["git push"] } : null;
     const row = t({
       id, title, place, parent, node: nodes[k % 4]!, state, said: state, question: q, detached: !!parent,
       started: ago((ageH + 1 + rnd() * 3) * 3600), last_step: ago(ageH * 3600), model_calls: 3 + Math.floor(rnd() * 60),
@@ -204,7 +204,7 @@ threads.push(
   t({ id: ROOM, title: rooms[ROOM]!.title, goal: rooms[ROOM]!.title, room: true, participants: rooms[ROOM]!.participants, room_mode: "sequential", last_step: ago(40), cost: 0.31, model_calls: 3, last_words: "GPT: cap the backoff at 30 s and say “Reconnecting” for plain drops." }),
   t({ id: ROOM_P2, title: "Gemini in “Web client front end · room”", node: "mbp", parent: ROOM, parent_title: rooms[ROOM]!.title, detached: true, read_only: true, last_step: ago(120), cost: 0.21, last_words: "Only restarts should say “Node restarting”." }),
   // A read-only participant waiting on the user (design §2.27): the room shows its question.
-  t({ id: ROOM_P3, title: "GPT in “Web client front end · room”", parent: ROOM, parent_title: rooms[ROOM]!.title, detached: true, read_only: true, state: "blocked", said: "blocked", question: { id: "question-room", command: `GPT (read-only, in room “${rooms[ROOM]!.title}”) wants to write apps/client/src/conn.ts` }, last_step: ago(40), cost: 0.1, last_words: "Cap the backoff at 30 s." }),
+  t({ id: ROOM_P3, title: "GPT in “Web client front end · room”", parent: ROOM, parent_title: rooms[ROOM]!.title, detached: true, read_only: true, state: "blocked", said: "blocked", question: { id: "question-room", command: `GPT (read-only, in room “${rooms[ROOM]!.title}”) wants to write apps/client/src/conn.ts`, grant: ["make GPT writable"] }, last_step: ago(40), cost: 0.1, last_words: "Cap the backoff at 30 s." }),
 );
 const said = (sp: RoomParticipant, text: string): Entry => ({ ...asst(text), from: `participant:${sp.slug}:${sp.thread}`, speaker: { slug: sp.slug, name: sp.name, thread: sp.thread, model: sp.model } }) as Entry;
 {

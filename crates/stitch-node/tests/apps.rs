@@ -1130,6 +1130,7 @@ async fn an_app_reads_live_state_once_the_user_lets_it() {
   assert_eq!(child["parent"], thread.as_str(), "{forest}");
   assert_eq!(child["state"], "blocked");
   assert_eq!(child["question"]["command"], "git push origin main");
+  assert_eq!(child["question"]["grant"], json!(["git push"]), "{child}");
   for k in [
     "title",
     "goal",

@@ -27,7 +27,7 @@ export interface MThread {
   placeKey: string;
   parent: string | null;
   state: string;
-  question: { id: string; command: string } | null;
+  question: ThreadItem["question"];
   headline: string;
   lastWords: string;
   unread: boolean;

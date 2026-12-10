@@ -6,6 +6,9 @@ import * as A from "../actions/state";
 import * as M from "./state";
 import { attachTarget } from "./ScopeTray";
 import { openNewRoom } from "../room/state";
+import { desktopHandoffOf, openScreen } from "../screen/state";
+import { alwaysTitle, grantOf } from "../approval";
+import { questions } from "../home/state";
 import { scopeOfThread, toggleScope, type StagedScope } from "../scopes";
 import { ago, depthOf, flatten, fmtTime, money, placeName, resolve, selOfThread, stateLabel, subCount, threadOf, kindOf, type Effort, type MThread, type Place, type Sel } from "./model";
 
@@ -90,17 +93,37 @@ function ThreadCard({ t, s }: { t: MThread; s: Sel }) {
       <div class="meta">{fmtTime(t.s)} → {fmtTime(t.e)} <span class="dim">({ago(t.e)})</span></div>
       <button class="primary open" onClick={() => M.openSel(s)}>Open</button>
       <AskRow t={t} />
-      {q && (
-        <div class="approval ask">
-          <div class="q">Allow this command?</div>
-          <code>{q.command}</code>
-          <div class="btns">
-            <button class="primary" onClick={() => void S.answer(q.id, true)}>Allow</button>
-            <button onClick={() => void S.answer(q.id, true, true)}>Always</button>
-            <button class="danger" onClick={() => void S.answer(q.id, false)}>Decline</button>
+      {q && (() => {
+        const handoff = desktopHandoffOf(q);
+        const grant = grantOf(q, questions.value);
+        return (
+          <div class="approval ask">
+            <div class="q">{handoff ? "Desktop handoff — your turn" : "Allow this command?"}</div>
+            <code>{q.command}</code>
+            <div class="btns">
+              {handoff && (
+                <button
+                  class="primary"
+                  onClick={() =>
+                    openScreen({
+                      node: handoff.node,
+                      handoff: handoff.handoff,
+                      target: handoff.target,
+                      reason: q.command,
+                      thread: t.id,
+                    })
+                  }
+                >
+                  Open screen
+                </button>
+              )}
+              <button class={handoff ? "" : "primary"} onClick={() => void S.answer(q.id, true)}>{handoff ? "Done" : "Allow"}</button>
+              {grant.length > 0 && <button title={alwaysTitle(grant)} onClick={() => void S.answer(q.id, true, true)}>Always</button>}
+              <button class="danger" onClick={() => void S.answer(q.id, false)}>Decline</button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
       {!q && t.need && <div class="head asks">Waiting on you{row?.outcome ? `: ${row.outcome}` : ""}. Answer it in the conversation, or in Needs you.</div>}
       {head && <div class="head">{head}</div>}
       {goal && goal !== head && <div class="goal">{goal}</div>}

@@ -117,7 +117,9 @@ export function roomAsks(roster: RoomParticipant[], rows: ThreadRow[], questions
     const row = rowOf(p, rows);
     const chain = new Set([p.thread, ...(row ? [row.id, ...(row.earlier ?? [])] : [])]);
     const listed = questions.find((q) => q.thread && chain.has(q.thread));
-    const q = row?.question ? { ...row.question, thread: row.id, grant: listed?.id === row.question.id ? listed.grant : undefined } : listed;
+    const q = row?.question
+      ? { ...row.question, thread: row.id, grant: row.question.grant ?? (listed?.id === row.question.id ? listed.grant : undefined) }
+      : listed;
     if (q) out.push({ participant: p, question: q, ...askText(p, q.command) });
   }
   return out;

@@ -5,6 +5,7 @@ import * as H from "./state";
 import type { AutoMode, LiveJob, LooseAuto, Schedule, Question } from "./payload";
 import { ago, dayOf, dotOf, hhmm, lastOf, outcomeOf, sentence, spoken, titleOf, until, useTick, when, now, type Dot } from "./util";
 import { desktopHandoffOf, openScreen } from "../screen/state";
+import { alwaysTitle, grantOf } from "../approval";
 
 export const Dotc = ({ c }: { c: Dot | "paused" | "sched" }) => <i class={"dot " + c} />;
 const GOOD = /exit 0|matched|quiet/;
@@ -36,6 +37,7 @@ const Quiet = ({ children }: { children: preact.ComponentChildren }) => <div cla
 
 function Ask({ q }: { q: Question }) {
   const handoff = desktopHandoffOf(q);
+  const grant = grantOf(q);
   return (
     <div class="hrow ask">
       <Dotc c="waiting" />
@@ -66,7 +68,7 @@ function Ask({ q }: { q: Question }) {
               </button>
             )}
             <button class={handoff ? "" : "primary"} onClick={() => void src.answer!(q.id, true, false)}>{handoff ? "Done" : "Allow"}</button>
-            {!handoff && <button title={q.grant.length ? "Allow, and from then on: " + q.grant.join(", ") : "Allow, and remember"} onClick={() => void src.answer!(q.id, true, true)}>Always</button>}
+            {grant.length > 0 && <button title={alwaysTitle(grant)} onClick={() => void src.answer!(q.id, true, true)}>Always</button>}
             <button class="danger" onClick={() => void src.answer!(q.id, false, false)}>Decline</button>
             {q.thread && <button onClick={() => open(q.thread)}>Open thread</button>}
           </div>

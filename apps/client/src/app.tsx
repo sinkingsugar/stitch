@@ -26,8 +26,9 @@ import { ScopeChips } from "./transcript/ScopePicker";
 import { chipsOf } from "./scopes";
 import { ScreenModal } from "./screen/ScreenModal";
 import { desktopHandoffOf, openScreen } from "./screen/state";
+import { alwaysTitle, grantOf } from "./approval";
 import * as O from "./transcript/outbox";
-import { attention } from "./home/state";
+import { attention, questions } from "./home/state";
 import { loadRunners, runners, unreached } from "./runs/state";
 import * as Nav from "./nav";
 import { MapView, HomeSwitch } from "./map/MapView";
@@ -228,6 +229,7 @@ function Approval({ t }: { t: ThreadItem }) {
   const q = t.question;
   if (!q) return null;
   const handoff = desktopHandoffOf(q);
+  const grant = grantOf(q, questions.value);
   return (
     <div class="approval">
       <div class="q">{handoff ? "Desktop handoff — your turn" : "Allow this command?"}</div>
@@ -250,7 +252,7 @@ function Approval({ t }: { t: ThreadItem }) {
           </button>
         )}
         <button class={handoff ? "" : "primary"} onClick={() => void S.answer(q.id, true)}>{handoff ? "Done" : "Allow"}</button>
-        {!handoff && <button onClick={() => void S.answer(q.id, true, true)}>Always</button>}
+        {grant.length > 0 && <button title={alwaysTitle(grant)} onClick={() => void S.answer(q.id, true, true)}>Always</button>}
         <button class="danger" onClick={() => void S.answer(q.id, false)}>Decline</button>
       </div>
     </div>

@@ -7,6 +7,7 @@ import { useEffect, useState } from "preact/hooks";
 import * as S from "../store";
 import * as A from "../actions/state";
 import { attention, questions } from "../home/state";
+import { alwaysTitle, grantOf } from "../approval";
 import { loadRunners, runners, unreached } from "../runs/state";
 import { StagedScopes, ScopePicker } from "../transcript/ScopePicker";
 import { toggleScope, type StagedScope } from "../scopes";
@@ -106,7 +107,7 @@ export function currentAsks(): RoomAsk[] {
 function AskCard({ a }: { a: RoomAsk }) {
   const [why, setWhy] = useState("");
   const p = a.participant;
-  const always = a.question.grant?.length ? `Always: ${a.question.grant.join(", ")}` : `Always allow this for ${p.name}`;
+  const grant = grantOf(a.question);
   return (
     <div class="approval rask" style={`--sc:${speakerColor(p.slug)}`}>
       <div class="speaker">
@@ -120,7 +121,7 @@ function AskCard({ a }: { a: RoomAsk }) {
       {a.what && <code>{a.what}</code>}
       <div class="btns">
         <button class="primary" onClick={() => void S.answer(a.question.id, true)}>Allow</button>
-        <button title={always} onClick={() => void S.answer(a.question.id, true, true)}>Always</button>
+        {grant.length > 0 && <button title={alwaysTitle(grant)} onClick={() => void S.answer(a.question.id, true, true)}>Always</button>}
         <input class="rwhy" placeholder="Why not (optional)" aria-label={`Why ${p.name} may not`} value={why} onInput={(e) => setWhy(e.currentTarget.value)} />
         <button class="danger" onClick={() => void S.answer(a.question.id, false, false, why.trim() || null)}>Decline</button>
       </div>

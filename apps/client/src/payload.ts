@@ -40,6 +40,7 @@ export interface ThreadRow {
     id: string;
     command: string;
     desktop_handoff?: { node: string; handoff: string; target: string } | null;
+    grant?: string[];
   } | null;
   started: string | null;
   last_step: string | null;

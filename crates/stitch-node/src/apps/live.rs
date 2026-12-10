@@ -605,16 +605,15 @@ pub(crate) fn threads(
       "outcome": r.outcome,
       "said": r.state,
       "question": r.question.as_ref().map(|(q, c)| {
-        let handoff = s
+        let rec = s
           .state()
           .index
           .lock()
           .expect("index lock")
           .record(q)
           .ok()
-          .flatten()
-          .and_then(|rec| desktop_handoff_of(&rec.fields));
-        json!({"id": q.to_string(), "command": c, "desktop_handoff": handoff})
+          .flatten();
+        thread_question(q, c, rec.as_ref().map(|r| &r.fields))
       }),
       "started": stamp(r.started),
       "last_step": stamp(r.last_step),
@@ -732,7 +731,7 @@ pub(crate) fn attention(s: &Arc<Shared>) -> Value {
       "command": field("command"),
       "approval": r.fields.get("approval").and_then(Value::as_bool) == Some(true),
       "desktop_handoff": desktop_handoff_of(&r.fields),
-      "grant": r.fields.get("grant").cloned().unwrap_or(json!([])),
+      "grant": grant_of(&r.fields),
       "asked": r.created.to_string(),
     }));
   }
@@ -759,6 +758,29 @@ fn desktop_handoff_of(fields: &Value) -> Option<Value> {
     "handoff": handoff,
     "target": target,
   }))
+}
+
+/// What answering "always" grants for a question (`[]` when there is no
+/// grant, e.g. `edit_file` outside the place or a guard-stopped command).
+fn grant_of(fields: &Value) -> Value {
+  fields
+    .get("grant")
+    .filter(|v| v.is_array())
+    .cloned()
+    .unwrap_or_else(|| json!([]))
+}
+
+/// The `question` object on a thread row (`live::threads`): carries `grant`
+/// alongside `desktop_handoff` so clients hide "Always" when nothing is granted.
+fn thread_question(id: &RecordId, command: &str, fields: Option<&Value>) -> Value {
+  let handoff = fields.and_then(desktop_handoff_of);
+  let grant = fields.map(grant_of).unwrap_or_else(|| json!([]));
+  json!({
+    "id": id.to_string(),
+    "command": command,
+    "desktop_handoff": handoff,
+    "grant": grant,
+  })
 }
 
 /// The threads that wait on the user without an approval of their own (an
@@ -1404,6 +1426,44 @@ mod tests {
         "handoff": "dh-1",
         "target": "window:0x1",
       }))
+    );
+  }
+
+  #[test]
+  fn thread_question_includes_grant_or_empty_array() {
+    let id: RecordId = "2026-12-10T121917Z-mbp-g3bc".parse().unwrap();
+    let edit = json!({
+      "approval": true,
+      "session": "files",
+      "command": "edit_file /tmp/a.rs",
+    });
+    assert_eq!(
+      thread_question(&id, "edit_file /tmp/a.rs", Some(&edit)),
+      json!({
+        "id": "2026-12-10T121917Z-mbp-g3bc",
+        "command": "edit_file /tmp/a.rs",
+        "desktop_handoff": null,
+        "grant": [],
+      })
+    );
+    let push = json!({
+      "approval": true,
+      "session": "main",
+      "command": "git push origin main",
+      "grant": ["git push"],
+    });
+    assert_eq!(
+      thread_question(&id, "git push origin main", Some(&push)),
+      json!({
+        "id": "2026-12-10T121917Z-mbp-g3bc",
+        "command": "git push origin main",
+        "desktop_handoff": null,
+        "grant": ["git push"],
+      })
+    );
+    assert_eq!(
+      thread_question(&id, "edit_file /tmp/a.rs", None)["grant"],
+      json!([])
     );
   }
 }

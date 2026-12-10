@@ -194,9 +194,11 @@ describe("participants' questions in the room", () => {
     expect(asks.map((a) => [a.participant.slug, a.question.id, a.text])).toEqual([["gemini", "q2", "Gemini wants to run"], ["gpt-2", "q4", "Big Model wants to write x"]]);
     expect(asks[1]!.question.grant).toEqual(["make Big Model writable"]);
     expect(L.waitingLine(asks)).toBe("Gemini and Big Model are waiting for your approval");
-    // The row's question wins, the list's grant with it.
+    // The row's question wins, the list's grant with it; an explicit grant on the row wins over the list.
     const both = L.roomAsks(roster, [row("t-opus", { question: { id: "q5", command: ask } })], [{ id: "q5", command: ask, thread: "t-opus", grant: ["make Opus writable"] }]);
     expect(both.map((a) => [a.question.id, a.question.grant])).toEqual([["q5", ["make Opus writable"]]]);
+    const own = L.roomAsks(roster, [row("t-opus", { question: { id: "q6", command: "edit_file /tmp/a", grant: [] } })], [{ id: "q6", command: "edit_file /tmp/a", thread: "t-opus", grant: ["stale"] }]);
+    expect(own.map((a) => [a.question.id, a.question.grant])).toEqual([["q6", []]]);
     expect(L.roomAsks(roster, [], [])).toEqual([]);
     expect(L.waitingLine([])).toBeNull();
   });
