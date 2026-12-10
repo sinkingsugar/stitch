@@ -11,6 +11,9 @@
 //! in agy's schema directory of that server
 //! (`$HOME/.gemini/antigravity-cli/mcp/stitch/<tool>.json`, where agy
 //! writes each tool's schema for the model to read before calling it).
+//! `read_file` also passes for the media agy offloads from tool results
+//! (images the model could not otherwise see):
+//! `$HOME/.gemini/antigravity-cli/brain/<conversation>/.system_generated/steps/<n>/media_*`.
 //!
 //! The hook is a hidden `stitch` subcommand (`stitch antigravity-hook`):
 //! agy runs it with the call as JSON on its input, and reads the
@@ -38,9 +41,27 @@ fn a_schema(path: &str, dir: &Path) -> bool {
     && file.is_file()
 }
 
+/// Whether `path` is a media file agy offloaded from a tool result:
+/// `<brain>/<conversation>/.system_generated/steps/<n>/media_*`, a regular
+/// file, symbolic links and `..` resolved.
+fn a_media(path: &str, brain: &Path) -> bool {
+  let (Ok(file), Ok(brain)) = (std::fs::canonicalize(path), std::fs::canonicalize(brain)) else {
+    return false;
+  };
+  let Ok(rest) = file.strip_prefix(&brain) else {
+    return false;
+  };
+  let parts: Vec<_> = rest.components().map(|c| c.as_os_str()).collect();
+  parts.len() == 5
+    && parts[1] == ".system_generated"
+    && parts[2] == "steps"
+    && parts[4].to_string_lossy().starts_with("media_")
+    && file.is_file()
+}
+
 /// The decision for a hook input (`{"toolCall": {"name": …, "args": …},
-/// …}`); `schemas`: agy's schema directory of Stitch's server.
-pub fn decision(input: &Value, schemas: Option<&Path>) -> Value {
+/// …}`); `home`: agy's `$HOME`, which scopes the files it may read.
+pub fn decision(input: &Value, home: Option<&Path>) -> Value {
   let name = input
     .pointer("/toolCall/name")
     .and_then(Value::as_str)
@@ -54,8 +75,10 @@ pub fn decision(input: &Value, schemas: Option<&Path>) -> Value {
   let pass = match name {
     n if n.starts_with("mcp_") => true,
     "call_mcp_tool" => arg("ServerName") == Some(crate::mcp::SERVER),
-    "read_file" => match (arg("Path").or_else(|| arg("AbsolutePath")), schemas) {
-      (Some(p), Some(dir)) => a_schema(p, dir),
+    "read_file" => match (arg("Path").or_else(|| arg("AbsolutePath")), home) {
+      (Some(p), Some(home)) => {
+        a_schema(p, &schema_dir(home)) || a_media(p, &home.join(".gemini/antigravity-cli/brain"))
+      }
       _ => false,
     },
     _ => false,
@@ -141,8 +164,8 @@ pub fn run() -> i32 {
   let out = match std::env::var_os(IMAGE_DIR_ENV).filter(|v| !v.is_empty()) {
     Some(dir) => image_decision(&input, Path::new(&dir)),
     None => {
-      let schemas = std::env::var_os("HOME").map(|h| schema_dir(Path::new(&h)));
-      decision(&input, schemas.as_deref())
+      let home = std::env::var_os("HOME").map(PathBuf::from);
+      decision(&input, home.as_deref())
     }
   };
   println!("{out}");
@@ -197,7 +220,7 @@ mod tests {
     #[cfg(unix)]
     std::os::unix::fs::symlink(home.join("elsewhere.json"), schemas.join("link.json")).unwrap();
     std::fs::write(home.join("elsewhere.json"), "{}").unwrap();
-    let d = |n: &str, args: Value| decision(&call(n, args), Some(&schemas))["decision"].clone();
+    let d = |n: &str, args: Value| decision(&call(n, args), Some(home))["decision"].clone();
 
     let mcp = |server: &str| json!({"ServerName": server, "ToolName": "schedule", "Arguments": {}});
     assert_eq!(d("call_mcp_tool", mcp("stitch")), "auto_approve");
@@ -235,6 +258,42 @@ mod tests {
       )["decision"],
       "deny"
     );
+  }
+
+  /// Media agy offloads from tool results (issue 2026-12-10T064948Z-kqnf):
+  /// readable only as `brain/<conv>/.system_generated/steps/<n>/media_*`.
+  #[test]
+  fn offloaded_tool_media_is_readable_and_nothing_else_in_brain() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let brain = home.join(".gemini/antigravity-cli/brain");
+    let step = brain.join("conv/.system_generated/steps/3");
+    std::fs::create_dir_all(&step).unwrap();
+    std::fs::write(step.join("media_0.jpg"), "x").unwrap();
+    std::fs::write(step.join("output.txt"), "x").unwrap();
+    std::fs::write(brain.join("conv/notes.md"), "x").unwrap();
+    std::fs::write(brain.join("media_1.jpg"), "x").unwrap();
+    std::fs::write(home.join("media_2.jpg"), "x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(home.join("media_2.jpg"), step.join("media_9.jpg")).unwrap();
+    let d = |args: Value| decision(&call("read_file", args), Some(home))["decision"].clone();
+    let read = |p: PathBuf| json!({"Path": p.to_string_lossy()});
+    assert_eq!(d(read(step.join("media_0.jpg"))), "auto_approve");
+    assert_eq!(
+      d(json!({"AbsolutePath": step.join("media_0.jpg").to_string_lossy()})),
+      "auto_approve"
+    );
+    for refused in [
+      step.join("output.txt"),
+      brain.join("conv/notes.md"),
+      brain.join("media_1.jpg"),
+      home.join("media_2.jpg"),
+      step.join("media_9.jpg"),
+      step.join("../../../../../../media_2.jpg"),
+      step.join("media_missing.jpg"),
+    ] {
+      assert_eq!(d(read(refused.clone())), "deny", "{refused:?}");
+    }
   }
 
   #[test]
