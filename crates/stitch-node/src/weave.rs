@@ -4243,6 +4243,128 @@ fn report_since(
     .max_by_key(|r| r.created)
 }
 
+/// The threads `parent` asked for a report, by its own records, each with
+/// its latest ask there: the threads it spawned (here: the thread's record;
+/// on another node: the assignment), sent to on another node (an
+/// assignment), or sent to here after they reported (a turn's claim).
+/// Never a message sent to keep its reply (`wake = false`). Read from
+/// what points at `parent`, not from every thread of the node.
+fn asked_threads_in_records(
+  index: &stitch_store::Index,
+  parent: &RecordId,
+) -> Vec<(RecordId, Timestamp)> {
+  let asks =
+    |r: &stitch_store::IndexedRecord| r.fields.get("wake").and_then(Value::as_bool) != Some(false);
+  let mut out: Vec<(RecordId, Timestamp)> = Vec::new();
+  let mut add = |t: RecordId, at: Timestamp| match out.iter_mut().find(|(o, _)| *o == t) {
+    Some((_, a)) => *a = (*a).max(at),
+    None => out.push((t, at)),
+  };
+  for t in index
+    .sources(kinds::THREAD, "spawned-by", parent, None)
+    .unwrap_or_default()
+  {
+    if asks(&t) {
+      add(t.id, t.created);
+    }
+  }
+  for a in index
+    .sources(kinds::ASSIGNMENT, "reports-to", parent, None)
+    .unwrap_or_default()
+  {
+    if let Some(t) = a
+      .fields
+      .get("thread")
+      .and_then(Value::as_str)
+      .and_then(|t| t.parse::<RecordId>().ok())
+      && asks(&a)
+    {
+      add(t, a.created);
+    }
+  }
+  for c in index
+    .sources(kinds::CLAIM, "reports-to", parent, None)
+    .unwrap_or_default()
+  {
+    if let Some(t) = index
+      .edges_from(&c.id)
+      .ok()
+      .and_then(|e| e.into_iter().find(|e| e.rel == "thread"))
+      && asks(&c)
+    {
+      add(t.dst.id, c.created);
+    }
+  }
+  out
+}
+
+/// Of the threads `parent` asked (`asked`, each with its lineage and its
+/// latest ask), those still out by the records: no report to `parent`
+/// since their latest ask (issue 2026-12-09T235645Z-beast-8xu4: after a
+/// restart, the asks in memory lost, a `wait` with no threads found none
+/// out).
+fn still_out_in_records(
+  index: &stitch_store::Index,
+  parent: &RecordId,
+  asked: Vec<(RecordId, Vec<RecordId>, Timestamp)>,
+) -> Vec<(RecordId, Timestamp)> {
+  asked
+    .into_iter()
+    .filter_map(|(t, lineage, at)| {
+      let at = asked_since(index, parent, &lineage, at);
+      report_since(index, parent, &lineage, at)
+        .is_none()
+        .then_some((t, at))
+    })
+    .collect()
+}
+
+/// The asks in memory (`asked`), and after them the threads still out by
+/// the records that are not among them: the asks a restart lost. A thread
+/// that ended without a report (its start failed or was withdrawn) is not
+/// waited for.
+fn with_out_in_records(
+  s: &Arc<Shared>,
+  parent: &RecordId,
+  mut asked: Vec<(String, Timestamp)>,
+) -> Vec<(String, Timestamp)> {
+  let found = {
+    let index = s.state().index.lock().expect("index lock");
+    asked_threads_in_records(&index, parent)
+  };
+  let found: Vec<(RecordId, Vec<RecordId>, Timestamp)> = found
+    .into_iter()
+    .filter(|(t, _)| !asked.iter().any(|(a, _)| a == t.as_str()))
+    .map(|(t, at)| {
+      let lineage = crate::fork::lineage(s, &t);
+      (t, lineage, at)
+    })
+    .collect();
+  // A thread compacted into another is waited for once, by the first.
+  let found: Vec<_> = found
+    .iter()
+    .filter(|(t, _, _)| {
+      !found
+        .iter()
+        .any(|(o, lineage, _)| o != t && lineage.contains(t))
+    })
+    .cloned()
+    .collect();
+  if found.is_empty() {
+    return asked;
+  }
+  let out = {
+    let index = s.state().index.lock().expect("index lock");
+    still_out_in_records(&index, parent, found)
+  };
+  for (t, at) in out {
+    if state_of(s, &t).1 != "ended" {
+      asked.push((t.to_string(), at));
+    }
+  }
+  asked
+}
+
 /// Waits for reports to `parent` from `threads` (all the threads it
 /// spawned or sent to that have not reported, when empty): until they are
 /// in, something else comes for `parent` (woven into its loop next: the
@@ -4262,6 +4384,7 @@ pub(crate) async fn wait(
     .get(parent.as_str())
     .cloned()
     .unwrap_or_default();
+  let asked = with_out_in_records(s, parent, asked);
   let targets = wait_targets(&asked, threads);
   // Only threads this one spawned or sent to report to it: any other (an
   // ID the model made up, issue 2026-11-30T133603Z-gamer-4w2e) would be
@@ -4707,6 +4830,107 @@ mod tests {
     // An ask in memory later than the records' still counts.
     let later = Timestamp::now() + jiff::SignedDuration::from_secs(60);
     assert_eq!(asked_since(&index, &parent, &lineage, later), later);
+  }
+
+  /// Issue 2026-12-09T235645Z-beast-8xu4: the node restarted (its asks in
+  /// memory lost) while threads this one spawned or sent to were out; a
+  /// `wait` with no threads must still find them out, by the records, and
+  /// not one that reported since its last ask.
+  #[test]
+  fn a_wait_with_no_threads_after_a_restart_finds_the_threads_still_out() {
+    use stitch_records::{Author, Draft, NodeName, Ref};
+    use stitch_store::{Index, RecordRoot, Role};
+    let dir = tempfile::tempdir().unwrap();
+    let beast: NodeName = "beast".parse().unwrap();
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let publish = |draft: Draft, index: &mut Index| {
+      std::thread::sleep(std::time::Duration::from_millis(3));
+      let id = root.publish(&beast, draft).unwrap().id;
+      index.refresh(&root).unwrap();
+      id
+    };
+    let parent = publish(
+      Draft::new(kinds::THREAD, Author::user(beast.clone())).unwrap(),
+      &mut index,
+    );
+    let spawn = |wake: bool, index: &mut Index| {
+      let mut d = Draft::new(kinds::THREAD, Author::user(beast.clone()))
+        .unwrap()
+        .field("detached", true)
+        .unwrap()
+        .reference("spawned-by", Ref::to(parent.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap();
+      if !wake {
+        d = d.field("wake", false).unwrap();
+      }
+      publish(d, index)
+    };
+    let report = |child: &RecordId, index: &mut Index| {
+      let d = Draft::new(kinds::REPORT, Author::node(beast.clone()))
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(child.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap();
+      publish(d, index)
+    };
+    // Spawned, still working.
+    let working = spawn(true, &mut index);
+    // Spawned and reported.
+    let reported = spawn(true, &mut index);
+    report(&reported, &mut index);
+    // Reported, then sent to again here (a turn's claim): out again.
+    let sent = spawn(true, &mut index);
+    report(&sent, &mut index);
+    publish(
+      Draft::new(kinds::CLAIM, Author::node(beast.clone()))
+        .unwrap()
+        .reference("thread", Ref::to(sent.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+      &mut index,
+    );
+    // Spawned to keep its report: nothing asked of it.
+    spawn(false, &mut index);
+    // Spawned on another node, its thread not synced yet: the assignment.
+    let remote = RecordId::random(Timestamp::now(), &"gamer".parse().unwrap());
+    publish(
+      Draft::new(kinds::ASSIGNMENT, Author::user(beast.clone()))
+        .unwrap()
+        .field("node", "gamer")
+        .unwrap()
+        .field("thread", remote.as_str())
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+      &mut index,
+    );
+    let out = |index: &Index| {
+      let asked = asked_threads_in_records(index, &parent)
+        .into_iter()
+        .map(|(t, at)| (t.clone(), vec![t], at))
+        .collect();
+      let mut out: Vec<RecordId> = still_out_in_records(index, &parent, asked)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+      out.sort();
+      out
+    };
+    let mut expected = vec![working.clone(), sent.clone(), remote.clone()];
+    expected.sort();
+    assert_eq!(out(&index), expected);
+    // Their reports come: none is out.
+    report(&working, &mut index);
+    report(&sent, &mut index);
+    report(&remote, &mut index);
+    assert_eq!(out(&index), Vec::<RecordId>::new());
   }
 
   #[test]
