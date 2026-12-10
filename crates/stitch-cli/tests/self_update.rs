@@ -604,6 +604,44 @@ fn build_label_script_agrees_with_build_rs() {
   assert!(rest(built).contains(" engram "), "{built}");
 }
 
+/// A node following `fleet` whose main is ahead of origin/fleet only by
+/// commits origin/main already has (a `git pull origin main`, a fast-forward
+/// that was pushed) is put back on origin/fleet, the old head kept in
+/// refs/stitch-update/main-before; commits origin has nowhere still stop it.
+#[test]
+fn a_followers_main_with_only_published_commits_is_put_back_on_its_branch() {
+  let w = World::new("follow-published");
+  let fleet = [("STITCH_FOLLOW", "fleet")];
+  let stitch = w.dir("stitch");
+  git(&stitch, &["push", "-q", "origin", "main:fleet"]);
+  let on_fleet = git(&stitch, &["rev-parse", "HEAD"]);
+  let ahead = w.upstream("stitch", "README", "main moved");
+  git(&stitch, &["fetch", "-q", "origin"]);
+  git(&stitch, &["reset", "-q", "--hard", "origin/main"]);
+  assert_eq!(git(&stitch, &["rev-parse", "HEAD"]), ahead);
+
+  let out = w.run(&fleet, &[]);
+  assert!(out.contains("put main back on origin/fleet"), "{out}");
+  assert!(w.installed().contains(&on_fleet[..12]), "{out}");
+  assert_eq!(git(&stitch, &["rev-parse", "HEAD"]), on_fleet, "{out}");
+  assert_eq!(
+    git(&stitch, &["rev-parse", "refs/stitch-update/main-before"]),
+    ahead
+  );
+
+  // A commit that is nowhere on origin: not touched, not built.
+  git(&stitch, &["merge", "-q", "--ff-only", &ahead]);
+  write(&stitch.join("local"), "mine", false);
+  git(&stitch, &["add", "-A"]);
+  git(&stitch, &["commit", "-q", "-m", "local work"]);
+  let mine = git(&stitch, &["rev-parse", "HEAD"]);
+  let before = w.installed();
+  let out = w.run(&fleet, &["--force"]);
+  assert!(out.contains("has commits origin/fleet has not"), "{out}");
+  assert_eq!(w.installed(), before, "{out}");
+  assert_eq!(git(&stitch, &["rev-parse", "HEAD"]), mine);
+}
+
 /// The canary's trial restarts with every main commit it installs, and the
 /// next run comes after ~30 minutes, by when main has moved: a build in its
 /// trial is finished (and promoted) before a newer main is taken.

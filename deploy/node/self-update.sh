@@ -120,7 +120,10 @@ skip() {
   exit 0
 }
 
-# The checkout, exactly origin/$follow, or why not. (Before Otter and
+# The checkout, exactly origin/$follow, or why not. A main with commits
+# origin/$follow lacks is put back on it only when all of them are already
+# on origin/main (published, so nothing is lost; the old head stays in
+# refs/stitch-update/main-before); real unpushed work stops the update. (Before Otter and
 # engram were git dependencies it was three checkouts: an older script
 # still checks ../otter and ../engram once, then runs this one.)
 for i in "${!repos[@]}"; do
@@ -139,11 +142,25 @@ for i in "${!repos[@]}"; do
     skip "$repo: no origin/$follow yet: nothing to follow"
   fi
   remote=$(git -C "$repo" rev-parse "origin/$follow")
-  if ! git -C "$repo" merge --ff-only --quiet "origin/$follow" 2>/dev/null; then
-    skip "$repo: its main and origin/$follow have diverged ($(git -C "$repo" rev-parse --short HEAD) vs $(git -C "$repo" rev-parse --short "$remote")): not updating; put main back on origin/$follow"
-  fi
-  if [ "$(git -C "$repo" rev-parse HEAD)" != "$remote" ]; then
-    skip "$repo: its main has commits origin/$follow has not ($(git -C "$repo" log --oneline "$remote..HEAD" | wc -l | tr -d ' ')): not updating; only what is on origin is built"
+  [ "$follow" = main ] || git -C "$repo" fetch --quiet origin main 2>/dev/null || true
+  if ! git -C "$repo" merge --ff-only --quiet "origin/$follow" 2>/dev/null \
+    || [ "$(git -C "$repo" rev-parse HEAD)" != "$remote" ]; then
+    head=$(git -C "$repo" rev-parse HEAD)
+    # Ahead of or diverged from origin/$follow, but nothing of it is unpushed
+    # (a `git pull origin main`, a fast-forward already pushed): main goes
+    # back on origin/$follow, the old head kept.
+    if git -C "$repo" merge-base --is-ancestor HEAD origin/main 2>/dev/null \
+      || git -C "$repo" merge-base --is-ancestor HEAD "$remote"; then
+      n=$(git -C "$repo" rev-list --count "$remote..HEAD" | tr -d ' ')
+      git -C "$repo" update-ref refs/stitch-update/main-before HEAD
+      git -C "$repo" reset --quiet --keep "$remote" \
+        || skip "$repo: its main has $n commits already on origin/main that origin/$follow has not, and could not be put back on origin/$follow: not updating"
+      echo "$repo: its main had $n commits already on origin/main that origin/$follow has not: put main back on origin/$follow (was $(git -C "$repo" rev-parse --short "$head"), kept as refs/stitch-update/main-before)"
+    elif ! git -C "$repo" merge-base --is-ancestor "$remote" HEAD; then
+      skip "$repo: its main and origin/$follow have diverged ($(git -C "$repo" rev-parse --short HEAD) vs $(git -C "$repo" rev-parse --short "$remote")): not updating; put main back on origin/$follow"
+    else
+      skip "$repo: its main has commits origin/$follow has not ($(git -C "$repo" log --oneline "$remote..HEAD" | wc -l | tr -d ' ')): not updating; only what is on origin is built"
+    fi
   fi
 done
 follow=${follows[0]}
