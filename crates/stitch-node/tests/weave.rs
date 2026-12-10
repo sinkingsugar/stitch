@@ -4455,6 +4455,81 @@ async fn a_message_for_another_node_carries_its_files_and_the_model_picked() {
   mac_node.stop().await.unwrap();
 }
 
+/// Issue 2026-12-06T125857Z-gamer-yfxx: a photo queued on the phone to a
+/// turn the Mac runs, arriving while that turn's last step (an answer, no
+/// tool calls) is being written, is pushed into the loop but never taken
+/// (the loop weaves only between tool calls); the turn that follows for
+/// it, as the loop ends, had the message's text without its file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_queued_to_a_remote_turn_at_its_last_step_reaches_the_next_turn() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (phone_node, mac_node, mut p, _phone_sent, mac_sent) = keyed_pair(
+    d,
+    vec![("TALK", vec![answer("Hello from the phone.")])],
+    vec![(
+      "TALK",
+      vec![
+        format!("SLOW {}", answer("Looking at the shelf.")),
+        answer("I see the sugar."),
+      ],
+    )],
+    false,
+  )
+  .await;
+  let thread = chat_thread(&mut p, "TALK: hello").await;
+  p.request(&run_on(&thread, Some("mac"))).await.unwrap();
+
+  let file = d.join("photo.txt");
+  std::fs::write(&file, "PHOTO-OF-THE-SUGAR").unwrap();
+  let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
+  let queue = {
+    let (sent, file) = (mac_sent.clone(), file.display().to_string());
+    tokio::spawn(async move {
+      // The Mac is writing its last step: the photo is queued then.
+      until("the Mac's last step", || !of(&sent, "TALK").is_empty()).await;
+      to_chat
+        .send(Request::Interject {
+          id: 1,
+          text: "I got this sugar".into(),
+          attachments: vec![file],
+          scopes: Vec::new(),
+        })
+        .unwrap();
+    })
+  };
+  let done = p
+    .chat_with(
+      &global_chat(Some(thread.clone()), "TALK: which one?"),
+      Some(outgoing),
+      |_| None,
+    )
+    .await
+    .unwrap();
+  assert!(matches!(done, Reply::ChatDone { .. }), "{done:?}");
+  queue.await.unwrap();
+  until("the Mac's turn for the queued message", || {
+    of(&mac_sent, "TALK").len() >= 2
+  })
+  .await;
+  let next = &of(&mac_sent, "TALK")[1];
+  let last = next["messages"]
+    .as_array()
+    .unwrap()
+    .last()
+    .unwrap()
+    .to_string();
+  assert!(last.contains("I got this sugar"), "{last}");
+  assert!(
+    last.contains("PHOTO-OF-THE-SUGAR"),
+    "the queued message's file: {last}"
+  );
+
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
 /// The `spawn` tool's description in a request: what it says the thread
 /// runs on.
 fn spawn_says(body: &Value) -> String {

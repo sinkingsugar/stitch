@@ -537,7 +537,9 @@ impl Drop for Steering {
       if let Some(asker) = i.asker {
         // Sent to it, too late for this loop: a turn of its own, as a
         // message sent while nothing runs (the user's own with a chat's
-        // limits, as `weave::send_as` starts it).
+        // limits, as `weave::send_as` starts it), with its files and
+        // scopes: a photo sent from the phone as the loop wrote its last
+        // step lost them here (issue 2026-12-06T125857Z-gamer-yfxx).
         turn_with(
           self.s.clone(),
           self.thread.clone(),
@@ -548,6 +550,8 @@ impl Drop for Steering {
           asker.keep,
           TurnOpts {
             typed: asker.typed,
+            attachments: i.attachments,
+            scope: i.scope,
             ..TurnOpts::default()
           },
         );
