@@ -1004,3 +1004,169 @@ async fn a_place_out_of_memory_says_so_before_any_turn() {
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn inspect_penalize_and_forget_across_node_restart() {
+  let Ok(model) = std::env::var("STITCH_EMBED_MODEL") else {
+    eprintln!("skipping: set STITCH_EMBED_MODEL to EmbeddingGemma 2");
+    return;
+  };
+  let dir = tempfile::tempdir().unwrap();
+  let data = dir.path().join("data");
+  let (base, _) = serve(
+    vec![
+      answer("The cobalt turbine runs at 4100 RPM with nitrogen coolant."),
+      answer("The titanium lathe runs at 1800 RPM with argon purge."),
+    ],
+    answer("\u{2060}"),
+  )
+  .await;
+  setup(&data, &dir.path().join("home"), &base);
+  std::fs::create_dir_all(data.join("models")).unwrap();
+  std::os::unix::fs::symlink(&model, data.join("models/embeddinggemma-2-Q8_0.gguf")).unwrap();
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  let Reply::ChatDone { thread, .. } = c
+    .chat(
+      &chat(None, "What speed does the cobalt turbine run at?"),
+      |_| None,
+    )
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let Reply::ChatDone { .. } = c
+    .chat(
+      &chat(Some(&thread), "What speed does the titanium lathe run at?"),
+      |_| None,
+    )
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  facts(&mut c, 4).await;
+
+  // MemoryRecall finds the cobalt turbine answer episodically with its handle.
+  let Reply::Lines(lines) = c
+    .request(&Request::MemoryRecall {
+      query: "cobalt turbine nitrogen coolant RPM".into(),
+      limit: Some(5),
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let joined = lines.join("\n");
+  assert!(
+    joined.contains("Episodic memory (") && joined.contains("4100 RPM"),
+    "{joined}"
+  );
+  assert!(joined.contains("Cortex (top "), "{joined}");
+
+  // Extract the first episodic hit's handle and place.
+  let hit_line = lines
+    .iter()
+    .find(|l| l.contains(&format!("{thread}#")))
+    .expect("hit line with thread#msg");
+  let handle = hit_line.split_whitespace().next().unwrap().to_owned();
+  assert_eq!(handle.len(), 16, "{hit_line}");
+
+  // MemoryShow inspects that handle.
+  let Reply::Lines(shown) = c
+    .request(&Request::MemoryShow {
+      target: handle.clone(),
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let shown_text = shown.join("\n");
+  assert!(
+    shown_text.contains(&format!("handle:   {handle}")) && shown_text.contains("status:   live"),
+    "{shown_text}"
+  );
+
+  // MemoryPenalize halves its strength.
+  let Reply::Lines(pen) = c
+    .request(&Request::MemoryPenalize {
+      targets: vec![handle.clone()],
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert!(pen[0].starts_with("penalized "), "{pen:?}");
+
+  // Forget both the cobalt question (m1) and its answer (m2).
+  let Reply::Lines(forgot) = c
+    .request(&Request::MemoryForget {
+      targets: vec![format!("{thread}#m1"), format!("{thread}#m2")],
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert_eq!(forgot.len(), 2, "{forgot:?}");
+
+  // Immediately after forget, cobalt turbine is gone from recall (episodic & archive),
+  // while titanium lathe stays.
+  let Reply::Lines(after) = c
+    .request(&Request::MemoryRecall {
+      query: "cobalt turbine nitrogen coolant RPM".into(),
+      limit: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let after_text = after.join("\n");
+  assert!(!after_text.contains("4100 RPM"), "{after_text}");
+
+  // Survives a node restart (re-folded from records).
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::Lines(restarted) = c
+    .request(&Request::MemoryRecall {
+      query: "cobalt turbine nitrogen coolant RPM".into(),
+      limit: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert!(
+    !restarted.join("\n").contains("4100 RPM"),
+    "{}",
+    restarted.join("\n")
+  );
+  let Reply::Lines(kept) = c
+    .request(&Request::MemoryRecall {
+      query: "titanium lathe argon purge RPM".into(),
+      limit: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert!(
+    kept.join("\n").contains("1800 RPM"),
+    "other message in same thread stays:\n{}",
+    kept.join("\n")
+  );
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}

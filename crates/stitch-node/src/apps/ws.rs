@@ -639,6 +639,9 @@ fn gated(r: &Request) -> bool {
       | Request::EffectiveModel { .. }
       | Request::Instructions { .. }
       | Request::MemoryNotes
+      | Request::MemoryRecall { .. }
+      | Request::MemoryGists { .. }
+      | Request::MemoryShow { .. }
       | Request::LooseEnds { .. }
       // A room read; making or changing one (`RoomCreate`, `RoomUpdate`)
       // is the user's doing and runs at once.

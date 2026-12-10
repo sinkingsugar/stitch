@@ -247,6 +247,36 @@ pub enum Request {
   /// Every unasked note's memories with their measures and outcome, as
   /// tab-separated lines (header first): what recalibrating takes.
   MemoryNotes,
+  /// Runs episodic and archive recall as the model sees it, with handles,
+  /// scores and stats (`stitch memory recall`). `limit`, when set, also
+  /// shows the top `limit` closest cortex entries.
+  MemoryRecall {
+    query: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    limit: Option<usize>,
+  },
+  /// Lists consolidated gists (`stitch memory gists`). `all` includes
+  /// forgotten ones.
+  MemoryGists {
+    #[serde(default)]
+    all: bool,
+  },
+  /// Inspects one memory by handle (`<16-hex>`, `gist:<16-hex>`) or
+  /// `<thread>#<msg>` (`stitch memory show`).
+  MemoryShow {
+    target: String,
+  },
+  /// Permanently forgets one or more memories by handle or `<thread>#<msg>`,
+  /// synced across nodes (`stitch memory forget`).
+  MemoryForget {
+    targets: Vec<String>,
+  },
+  /// Halves the strength of one or more living memory episodes by handle or
+  /// `<thread>#<msg>`, synced across nodes (`stitch memory penalize`).
+  MemoryPenalize {
+    targets: Vec<String>,
+  },
   /// The Linux guest (design §2.32): its plugin, host and whether it runs,
   /// as lines (`stitch guest status`).
   GuestStatus,
@@ -2167,6 +2197,14 @@ mod wire_tests {
       },
       MemoryAudit,
       MemoryNotes,
+      MemoryRecall {
+        query: s("q"),
+        limit: Some(10),
+      },
+      MemoryGists { all: true },
+      MemoryShow { target: s("t#m1") },
+      MemoryForget { targets: strs() },
+      MemoryPenalize { targets: strs() },
       GuestStatus,
       GuestRemove,
       GuestReset { thread: some("t") },

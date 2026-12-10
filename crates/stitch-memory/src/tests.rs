@@ -532,3 +532,114 @@ fn the_cortex_follows_what_is_remembered() {
   f.apply(&at("c", 0), &off(true));
   assert_eq!(f.cortex(&v, 1.0, 5, &|_| true)[0].0, h);
 }
+
+#[test]
+fn forget_drops_messages_gists_and_reverts_supersession() {
+  let v1 = vector(61);
+  let v2 = vector(62);
+  let mut f = Fold::new();
+  // Normal episode + merged Strengthen + supersession.
+  let p1 = place(1, 1);
+  let p2 = place(2, 1);
+  let p3 = place(3, 1);
+  let (h1, h2, h3) = (handle(&p1), handle(&p2), handle(&p3));
+  f.apply(&at("a1", 0), &observe(&p1, &v1));
+  f.apply(
+    &at("a2", 0),
+    &Fact::Observe {
+      place: p2.clone(),
+      embedding: pack(&near(&v1, 63, 0.02)),
+      demand: 0.0,
+      own: false,
+      supersedes: true,
+    },
+  );
+  assert_eq!(f.entry(h2).unwrap().kind, Kind::Strengthen);
+  assert_eq!(f.resolve(h1), Some(p2.as_str()));
+
+  // Forgetting the superseding handle h2 directly reverts h1 back to p1.
+  f.apply(&at("a3", 0), &Fact::Forget { handles: vec![h2] });
+  assert!(f.entry(h2).unwrap().forgotten);
+  assert!(f.is_erased(h2));
+  assert!(f.is_erased_message("t2", "m1"));
+  assert_eq!(f.resolve(h2), None);
+  assert_eq!(f.resolve(h1), Some(p1.as_str()));
+  assert!(f.eligible(h1, None));
+
+  // Forgetting h1 drops h1 from episodes and cortex; knows() stays true.
+  f.apply(&at("a4", 0), &Fact::Forget { handles: vec![h1] });
+  assert!(f.entry(h1).unwrap().forgotten);
+  assert!(f.is_erased(h1));
+  assert!(f.knows(h1));
+  assert!(f.stats(h1).is_none());
+  assert_eq!(f.resolve(h1), None);
+  assert!(!f.eligible(h1, None));
+  assert_eq!(f.sizes().0, 0);
+
+  // Forgetting an unobserved handle prevents future observation.
+  f.apply(&at("a5", 0), &Fact::Forget { handles: vec![h3] });
+  assert!(f.knows(h3));
+  assert!(f.is_erased(h3));
+  assert!(f.apply(&at("a6", 0), &observe(&p3, &v2)).is_none());
+  assert!(f.entry(h3).is_none());
+
+  // Forgetting a gist removes it from episodes, cortex, gists(), and kept members.
+  let p4 = place(4, 1);
+  let h4 = handle(&p4);
+  f.apply(&at("b1", 0), &observe(&p4, &v2));
+  let gist_text = "bad hallucinated summary";
+  let gh = handle(&format!("gist:{gist_text}"));
+  f.apply(
+    &at("b2", 0),
+    &Fact::Gist {
+      text: gist_text.into(),
+      embedding: pack(&v2),
+      kept: vec![h4],
+      dropped: vec![],
+    },
+  );
+  assert_eq!(f.gists(false).len(), 1);
+  assert_eq!(f.gists(false)[0].handle, gh);
+  assert!(f.stats(gh).is_some());
+
+  f.apply(&at("b3", 0), &Fact::Forget { handles: vec![gh] });
+  assert!(f.gists(false).is_empty());
+  assert_eq!(f.gists(true).len(), 1);
+  assert!(f.gists(true)[0].forgotten, "marked forgotten");
+  assert!(f.stats(gh).is_none());
+  assert!(
+    f.entry(h4).unwrap().forgotten,
+    "kept member forgotten with gist"
+  );
+  assert_eq!(f.sizes().0, 0);
+
+  // Checkpoint round-trip preserves erased set and forgotten state byte-for-byte.
+  let bytes = f.to_bytes();
+  let back = Fold::from_bytes(&bytes).expect("round-trips");
+  assert_eq!(back.to_bytes(), bytes);
+  assert!(back.is_erased(h1) && back.is_erased(h2) && back.is_erased(h3) && back.is_erased(gh));
+}
+
+#[test]
+fn forget_of_superseded_base_also_erases_resolved_target() {
+  let v = vector(71);
+  let p1 = place(1, 1);
+  let p2 = place(2, 1);
+  let (h1, h2) = (handle(&p1), handle(&p2));
+  let mut f = Fold::new();
+  f.apply(&at("a1", 0), &observe(&p1, &v));
+  f.apply(
+    &at("a2", 0),
+    &Fact::Observe {
+      place: p2.clone(),
+      embedding: pack(&near(&v, 72, 0.02)),
+      demand: 0.0,
+      own: false,
+      supersedes: true,
+    },
+  );
+  assert_eq!(f.resolve(h1), Some(p2.as_str()));
+  f.apply(&at("a3", 0), &Fact::Forget { handles: vec![h1] });
+  assert!(f.is_erased(h1) && f.is_erased(h2));
+  assert!(f.entry(h1).unwrap().forgotten && f.entry(h2).unwrap().forgotten);
+}

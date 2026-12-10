@@ -1334,6 +1334,45 @@ enum MemoryCommand {
   /// each memory's raw and centered distance, and whether it helped, was
   /// dismissed or ignored (the data to recalibrate the note gates with).
   Notes,
+  /// Run episodic and archive recall as the model sees it, with handles,
+  /// scores and stats (add --limit to also inspect top cortex matches).
+  Recall {
+    /// What to query for.
+    #[arg(required = true)]
+    query: Vec<String>,
+    /// Also show the top N closest living memories in the cortex.
+    #[arg(short, long)]
+    limit: Option<usize>,
+  },
+  /// List consolidated gists (REM summaries) with their handles and stats.
+  Gists {
+    /// Include forgotten gists too.
+    #[arg(long)]
+    all: bool,
+  },
+  /// Inspect one memory by handle (16 hex digits), `gist:<handle>`, or
+  /// `<thread>#<msg>`.
+  Show {
+    /// Handle (`0123456789abcdef`, `gist:<handle>`) or `<thread>#<msg>`.
+    target: String,
+  },
+  /// Permanently forget one or more memories (by 16-hex handle,
+  /// `gist:<handle>`, or `<thread>#<msg>`): drops them from episodic
+  /// memory, gists, and recall's archive, synced across nodes.
+  Forget {
+    /// One or more handles (`0123456789abcdef`, `gist:<handle>`) or
+    /// `<thread>#<msg>` targets.
+    #[arg(required = true)]
+    targets: Vec<String>,
+  },
+  /// Halve the strength of one or more living memory episodes (by 16-hex
+  /// handle, `gist:<handle>`, or `<thread>#<msg>`), synced across nodes.
+  Penalize {
+    /// One or more handles (`0123456789abcdef`, `gist:<handle>`) or
+    /// `<thread>#<msg>` targets.
+    #[arg(required = true)]
+    targets: Vec<String>,
+  },
   /// Take a thread out of memory: it is no longer remembered, and what it
   /// held is no longer recalled anywhere (reversible).
   Off {
@@ -5908,6 +5947,85 @@ fn run(cli: Cli) -> Result<()> {
     Command::Memory(MemoryCommand::Audit) => {
       runtime()?.block_on(async {
         if let Reply::Lines(lines) = client(&cli).await?.request(&Request::MemoryAudit).await? {
+          for l in lines {
+            println!("{l}");
+          }
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Memory(MemoryCommand::Recall { query, limit }) => {
+      runtime()?.block_on(async {
+        if let Reply::Lines(lines) = client(&cli)
+          .await?
+          .request(&Request::MemoryRecall {
+            query: query.join(" "),
+            limit: *limit,
+          })
+          .await?
+        {
+          for l in lines {
+            println!("{l}");
+          }
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Memory(MemoryCommand::Gists { all }) => {
+      runtime()?.block_on(async {
+        if let Reply::Lines(lines) = client(&cli)
+          .await?
+          .request(&Request::MemoryGists { all: *all })
+          .await?
+        {
+          for l in lines {
+            println!("{l}");
+          }
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Memory(MemoryCommand::Show { target }) => {
+      runtime()?.block_on(async {
+        if let Reply::Lines(lines) = client(&cli)
+          .await?
+          .request(&Request::MemoryShow {
+            target: target.clone(),
+          })
+          .await?
+        {
+          for l in lines {
+            println!("{l}");
+          }
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Memory(MemoryCommand::Forget { targets }) => {
+      runtime()?.block_on(async {
+        if let Reply::Lines(lines) = client(&cli)
+          .await?
+          .request(&Request::MemoryForget {
+            targets: targets.clone(),
+          })
+          .await?
+        {
+          for l in lines {
+            println!("{l}");
+          }
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Memory(MemoryCommand::Penalize { targets }) => {
+      runtime()?.block_on(async {
+        if let Reply::Lines(lines) = client(&cli)
+          .await?
+          .request(&Request::MemoryPenalize {
+            targets: targets.clone(),
+          })
+          .await?
+        {
           for l in lines {
             println!("{l}");
           }

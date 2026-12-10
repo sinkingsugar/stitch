@@ -864,6 +864,7 @@ Options:
       --node <NODE>     Overrides the node name from config.toml [env: STITCH_NODE]
       --no-tools        What was said only: no tool calls or results
       --summarize       A summary stands for what is not kept (all of it, or what comes before `--last`)
+      --as-chat         On a room: distill into a 1:1 chat instead of keeping the room
   -h, --help            Print help
 ```
 
@@ -3489,13 +3490,18 @@ Memory: what was said and seen, recalled across conversations
 Usage: stitch memory [OPTIONS] <COMMAND>
 
 Commands:
-  install  Download EmbeddingGemma 2 into the data directory (about 310 MB, and 555 MB more for images), which turns memory on
-  status   Whether memory runs here, and how much it holds
-  audit    The drift check: decisions by novelty band, and strengths (run it after any change of thresholds or model)
-  notes    Every unasked note's memories, tab-separated: the cue's measures, each memory's raw and centered distance, and whether it helped, was dismissed or ignored (the data to recalibrate the note gates with)
-  off      Take a thread out of memory: it is no longer remembered, and what it held is no longer recalled anywhere (reversible)
-  on       Bring a thread back into memory, remembering what it holds
-  help     Print this message or the help of the given subcommand(s)
+  install   Download EmbeddingGemma 2 into the data directory (about 310 MB, and 555 MB more for images), which turns memory on
+  status    Whether memory runs here, and how much it holds
+  audit     The drift check: decisions by novelty band, and strengths (run it after any change of thresholds or model)
+  notes     Every unasked note's memories, tab-separated: the cue's measures, each memory's raw and centered distance, and whether it helped, was dismissed or ignored (the data to recalibrate the note gates with)
+  recall    Run episodic and archive recall as the model sees it, with handles, scores and stats (add --limit to also inspect top cortex matches)
+  gists     List consolidated gists (REM summaries) with their handles and stats
+  show      Inspect one memory by handle (16 hex digits), `gist:<handle>`, or `<thread>#<msg>`
+  forget    Permanently forget one or more memories (by 16-hex handle, `gist:<handle>`, or `<thread>#<msg>`): drops them from episodic memory, gists, and recall's archive, synced across nodes
+  penalize  Halve the strength of one or more living memory episodes (by 16-hex handle, `gist:<handle>`, or `<thread>#<msg>`), synced across nodes
+  off       Take a thread out of memory: it is no longer remembered, and what it held is no longer recalled anywhere (reversible)
+  on        Bring a thread back into memory, remembering what it holds
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
@@ -3553,6 +3559,90 @@ Options:
 Every unasked note's memories, tab-separated: the cue's measures, each memory's raw and centered distance, and whether it helped, was dismissed or ignored (the data to recalibrate the note gates with)
 
 Usage: stitch memory notes [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch memory recall`
+
+```text
+Run episodic and archive recall as the model sees it, with handles, scores and stats (add --limit to also inspect top cortex matches)
+
+Usage: stitch memory recall [OPTIONS] <QUERY>...
+
+Arguments:
+  <QUERY>...  What to query for
+
+Options:
+      --data <DATA>    The node's data directory [env: STITCH_DATA]
+  -l, --limit <LIMIT>  Also show the top N closest living memories in the cortex
+      --root <ROOT>    The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>    Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help           Print help
+```
+
+#### `stitch memory gists`
+
+```text
+List consolidated gists (REM summaries) with their handles and stats
+
+Usage: stitch memory gists [OPTIONS]
+
+Options:
+      --all          Include forgotten gists too
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch memory show`
+
+```text
+Inspect one memory by handle (16 hex digits), `gist:<handle>`, or `<thread>#<msg>`
+
+Usage: stitch memory show [OPTIONS] <TARGET>
+
+Arguments:
+  <TARGET>  Handle (`0123456789abcdef`, `gist:<handle>`) or `<thread>#<msg>`
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch memory forget`
+
+```text
+Permanently forget one or more memories (by 16-hex handle, `gist:<handle>`, or `<thread>#<msg>`): drops them from episodic memory, gists, and recall's archive, synced across nodes
+
+Usage: stitch memory forget [OPTIONS] <TARGETS>...
+
+Arguments:
+  <TARGETS>...  One or more handles (`0123456789abcdef`, `gist:<handle>`) or `<thread>#<msg>` targets
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch memory penalize`
+
+```text
+Halve the strength of one or more living memory episodes (by 16-hex handle, `gist:<handle>`, or `<thread>#<msg>`), synced across nodes
+
+Usage: stitch memory penalize [OPTIONS] <TARGETS>...
+
+Arguments:
+  <TARGETS>...  One or more handles (`0123456789abcdef`, `gist:<handle>`) or `<thread>#<msg>` targets
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]

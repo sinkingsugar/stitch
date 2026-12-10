@@ -411,13 +411,15 @@ fn cited(text: &str) -> Vec<u64> {
 /// A resolved memory.
 struct Recollection {
   handle: u64,
+  /// Resolved place (`repo:thread#msg[:aN]` or `gist:<hex>`).
+  place: String,
   sender: String,
   at: Timestamp,
   title: String,
   /// Its own text.
   text: String,
-  /// For a user's message, the answer that followed.
-  answer: Option<String>,
+  /// For a user's message, the answer that followed: `(msg_id, handle, text)`.
+  answer: Option<(String, u64, String)>,
   stats: Option<Stats>,
 }
 
@@ -425,7 +427,7 @@ impl Recollection {
   /// The text the model reads: a question with its answer.
   fn paired(&self) -> String {
     match &self.answer {
-      Some(a) => format!(
+      Some((_, _, a)) => format!(
         "{} ↳ answered: {}",
         self.text,
         cap_words(
@@ -779,6 +781,7 @@ impl Memory {
     if let Some(text) = gist {
       return Some(Recollection {
         handle: h,
+        place,
         sender: "gist".into(),
         at: Timestamp::from_second(secs).ok()?,
         title: String::new(),
@@ -825,13 +828,26 @@ impl Memory {
       }
       None => message_text(&m.parts),
     };
-    // A question's information lives in its answer: pair them.
+    // A question's information lives in its answer: pair them, unless the
+    // answer itself was explicitly forgotten.
     let answer = (m.role == Role::User && image.is_none())
       .then(|| {
-        msgs[at + 1..]
-          .iter()
-          .find(|(_, answer)| *answer)
-          .map(|(n, _)| message_text(&n.parts))
+        let (n, _) = msgs[at + 1..].iter().find(|(_, answer)| *answer)?;
+        let (ans_handle, erased) = {
+          let s = self.state.lock().expect("memory lock");
+          let fold = s.fold();
+          let h = fold
+            .find_by_thread_msg(thread.as_str(), &n.id)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| stitch_memory::handle(&format!("{repo}:{thread}#{}", n.id)));
+          let erased = fold.is_erased(h) || fold.is_erased_message(thread.as_str(), &n.id);
+          (h, erased)
+        };
+        if erased {
+          return None;
+        }
+        Some((n.id.clone(), ans_handle, message_text(&n.parts)))
       })
       .flatten();
     let title = state
@@ -844,6 +860,7 @@ impl Memory {
       .unwrap_or_default();
     Some(Recollection {
       handle: h,
+      place,
       sender: match m.role {
         Role::User => "user".into(),
         _ => m.model.clone().unwrap_or_else(|| "assistant".into()),
@@ -1446,11 +1463,12 @@ impl Memory {
     keep: &(dyn Fn(&RecordId) -> bool + Sync),
     top: usize,
   ) -> Vec<SearchHit> {
-    let words = self
-      .archive
-      .lock()
-      .expect("archive lock")
-      .scored(state, query, keep, SEARCH_DEPTH);
+    let words = self.archive.lock().expect("archive lock").scored(
+      state,
+      query,
+      &|d| keep(&d.thread),
+      SEARCH_DEPTH,
+    );
     let mut meaning: Vec<(RecordId, String)> = Vec::new();
     if let Some(cue) = self.embed(query, true).await {
       let s = self.state.lock().expect("memory lock");
@@ -1629,26 +1647,19 @@ impl Memory {
         }
       });
     }
-    // Threads out of memory stay out of the keyword search too.
-    let off: BTreeSet<String> = {
-      let s = self.state.lock().expect("memory lock");
-      state
-        .index
-        .lock()
-        .expect("index lock")
-        .threads()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(r, _)| r.id.to_string())
-        .filter(|t| s.fold().is_off(t))
-        .collect()
-    };
+    // Threads out of memory and explicitly forgotten messages stay out of
+    // the keyword search too.
+    let (off, erased_handles, erased_msgs) = self.archive_exclusions(state);
     let archive = self
       .archive
       .lock()
       .expect("archive lock")
-      .search(state, query, &|t| {
-        t != thread && !off.contains(t.as_str()) && in_scope(t.as_str())
+      .search(state, query, &|d| {
+        d.thread != *thread
+          && !off.contains(d.thread.as_str())
+          && in_scope(d.thread.as_str())
+          && !erased_handles.contains(&d.handle)
+          && !erased_msgs.contains(&(d.thread.to_string(), d.msg.clone()))
       });
     let archive = if for_user {
       user_first(archive, |d| d.agent)
@@ -1825,6 +1836,700 @@ impl Memory {
     ));
     out
   }
+
+  /// Threads out of memory, plus explicitly forgotten handles and `(thread,
+  /// msg)` pairs: what `recall`'s keyword archive skips.
+  fn archive_exclusions(
+    &self,
+    state: &NodeState,
+  ) -> (BTreeSet<String>, BTreeSet<u64>, BTreeSet<(String, String)>) {
+    let s = self.state.lock().expect("memory lock");
+    let fold = s.fold();
+    let off: BTreeSet<String> = state
+      .index
+      .lock()
+      .expect("index lock")
+      .threads()
+      .unwrap_or_default()
+      .into_iter()
+      .map(|(r, _)| r.id.to_string())
+      .filter(|t| fold.is_off(t))
+      .collect();
+    let erased_handles = fold.erased_handles().clone();
+    let erased_msgs: BTreeSet<(String, String)> = erased_handles
+      .iter()
+      .filter_map(|h| {
+        let e = fold.entry(*h)?;
+        let t = stitch_memory::thread_of(&e.place)?;
+        let m = stitch_memory::msg_of(&e.place)?;
+        if m.contains(':') {
+          return None;
+        }
+        Some((t.to_owned(), m.to_owned()))
+      })
+      .collect();
+    (off, erased_handles, erased_msgs)
+  }
+
+  /// Resolves a user-supplied memory target (`<16-hex>`, `gist:<16-hex>`,
+  /// `<thread>#<msg>[:aN]`, or `<repo>:<thread>#<msg>[:aN]`) to its handle
+  /// and canonical place. Rejects unknown handles or missing messages so
+  /// typos fail cleanly before writing.
+  fn resolve_target(&self, state: &NodeState, raw: &str) -> crate::Result<ResolvedTarget> {
+    let target = raw.trim();
+    if target.is_empty() {
+      return Err(crate::Error::Config("memory target cannot be empty".into()));
+    }
+    if let Some((head, msg)) = target.split_once('#') {
+      let thread_str = head.rsplit_once(':').map_or(head, |(_, t)| t);
+      if thread_str.is_empty() || msg.is_empty() {
+        return Err(crate::Error::Config(format!(
+          "invalid memory target `{target}`: expected `<thread>#<msg>`"
+        )));
+      }
+      {
+        let s = self.state.lock().expect("memory lock");
+        let fold = s.fold();
+        if let Some(h) = fold.find_by_thread_msg(thread_str, msg).into_iter().next() {
+          let place = fold
+            .entry(h)
+            .map(|e| e.place.clone())
+            .unwrap_or_else(|| target.to_owned());
+          return Ok(ResolvedTarget { handle: h, place });
+        }
+      }
+      let thread: RecordId = thread_str.parse()?;
+      let repo = state
+        .index
+        .lock()
+        .expect("index lock")
+        .record(&thread)?
+        .map(|r| r.repo)
+        .ok_or_else(|| crate::Error::Config(format!("unknown thread `{thread}`")))?;
+      let root = state
+        .root(&repo)
+        .ok_or_else(|| crate::Error::Config(format!("repository `{repo}` is not open")))?;
+      let events = Self::events(state, &root, &thread);
+      let msgs = messages_and_answers(&events);
+      let (msg_id, image) = match msg.split_once(':') {
+        Some((m, a)) => (m, Some(a)),
+        None => (msg, None),
+      };
+      let m = msgs
+        .iter()
+        .find(|(m, _)| m.id == msg_id)
+        .map(|(m, _)| *m)
+        .ok_or_else(|| {
+          crate::Error::Config(format!("no message `{msg_id}` in thread `{thread}`"))
+        })?;
+      if let Some(a) = image {
+        let ok = a
+          .strip_prefix('a')
+          .and_then(|n| n.parse::<usize>().ok())
+          .and_then(|i| m.parts.get(i))
+          .is_some_and(|p| matches!(p, Part::Attachment { .. }));
+        if !ok {
+          return Err(crate::Error::Config(format!(
+            "no attachment `{a}` on message `{msg_id}` in thread `{thread}`"
+          )));
+        }
+      }
+      let place = format!("{repo}:{thread}#{msg}");
+      let handle = stitch_memory::handle(&place);
+      return Ok(ResolvedTarget { handle, place });
+    }
+    let bare = target.strip_prefix("gist:").unwrap_or(target);
+    let Some(h) = unhex(bare) else {
+      return Err(crate::Error::Config(format!(
+        "unknown memory target `{target}`: expected a 16-hex handle, `gist:<handle>`, or `<thread>#<msg>`"
+      )));
+    };
+    let s = self.state.lock().expect("memory lock");
+    let fold = s.fold();
+    if let Some(e) = fold.entry(h) {
+      return Ok(ResolvedTarget {
+        handle: h,
+        place: e.place.clone(),
+      });
+    }
+    if fold.is_erased(h) {
+      return Ok(ResolvedTarget {
+        handle: h,
+        place: hex(h),
+      });
+    }
+    Err(crate::Error::Config(format!(
+      "unknown memory handle `{target}`"
+    )))
+  }
+
+  /// Runs episodic and archive recall as the model sees it, formatted for
+  /// inspection with handles, source places, scores and episode stats.
+  /// When `limit` is set, also shows the top `limit` closest cortex entries.
+  pub async fn inspect_recall(
+    &self,
+    state: &NodeState,
+    query: &str,
+    limit: Option<usize>,
+  ) -> Vec<String> {
+    self.refresh(state);
+    let query = query.trim();
+    if query.is_empty() {
+      return vec!["query cannot be empty".into()];
+    }
+    let mut out = Vec::new();
+    if !self.available() {
+      out.push("(episodic memory is not installed on this node — showing archive only)".into());
+    } else if let Some(cue) = self.embed(query, true).await {
+      let (hits, cortex) = {
+        let s = self.state.lock().expect("memory lock");
+        let fold = s.fold();
+        let hits = fold.recall(&cue, &|h| fold.eligible(h, None));
+        let cortex = limit.map(|n| fold.cortex(&cue, 2.0, n, &|h| fold.eligible(h, None)));
+        (hits, cortex)
+      };
+      if hits.is_empty() {
+        out.push("Episodic memory: none".into());
+      } else {
+        out.push(format!("Episodic memory ({}):", hits.len()));
+        for h in hits {
+          self.format_inspect_hit(state, h.handle, h.cosine, Some(h.associative), &mut out);
+        }
+      }
+      if let Some(cortex) = cortex {
+        if !out.is_empty() {
+          out.push(String::new());
+        }
+        if cortex.is_empty() {
+          out.push("Cortex: none".into());
+        } else {
+          out.push(format!("Cortex (top {}):", cortex.len()));
+          for (h, cos) in cortex {
+            self.format_inspect_hit(state, h, cos, None, &mut out);
+          }
+        }
+      }
+    } else {
+      out.push("(failed to encode query — showing archive only)".into());
+    }
+    let (off, erased_handles, erased_msgs) = self.archive_exclusions(state);
+    let archive = self
+      .archive
+      .lock()
+      .expect("archive lock")
+      .search(state, query, &|d| {
+        !off.contains(d.thread.as_str())
+          && !erased_handles.contains(&d.handle)
+          && !erased_msgs.contains(&(d.thread.to_string(), d.msg.clone()))
+      });
+    if !out.is_empty() {
+      out.push(String::new());
+    }
+    if archive.is_empty() {
+      out.push("Archive (keyword): none".into());
+    } else {
+      out.push(format!("Archive (keyword, {}):", archive.len()));
+      for d in archive {
+        let title = if d.title.is_empty() {
+          String::new()
+        } else {
+          format!("  \"{}\"", d.title)
+        };
+        out.push(format!(
+          "{}  {}#{}  {}  {}{title}",
+          hex(d.handle),
+          d.thread,
+          d.msg,
+          d.at.strftime("%Y-%m-%d"),
+          d.sender
+        ));
+        out.push(format!(
+          "    {}",
+          one_line(&cap_words(&d.text, ARCHIVE_WORDS, " (…)"))
+        ));
+      }
+    }
+    out
+  }
+
+  fn format_inspect_hit(
+    &self,
+    state: &NodeState,
+    h: u64,
+    cos: f32,
+    associative: Option<bool>,
+    out: &mut Vec<String>,
+  ) {
+    let (orig_place, resolved_to, shown) = {
+      let s = self.state.lock().expect("memory lock");
+      let fold = s.fold();
+      let e = fold.entry(h);
+      (
+        e.map(|e| e.place.clone()).unwrap_or_else(|| hex(h)),
+        e.and_then(|e| e.resolved),
+        fold.shown(h),
+      )
+    };
+    let Some(r) = self.resolve(state, h) else {
+      out.push(format!(
+        "{}  {}  (unresolved)",
+        hex(h),
+        short_place(&orig_place)
+      ));
+      return;
+    };
+    let place = if resolved_to.is_some() {
+      format!("{} -> {}", short_place(&orig_place), short_place(&r.place))
+    } else {
+      short_place(&r.place)
+    };
+    let via = match associative {
+      Some(true) => "  assoc",
+      Some(false) => "  cortex",
+      None => "",
+    };
+    let stats = match r.stats {
+      Some(s) => format!(
+        "  seen={}x  strength={:.2}  shown={}x{}",
+        s.count,
+        s.strength,
+        shown,
+        if s.used { "  helped" } else { "" }
+      ),
+      None => format!("  merged  shown={}x", shown),
+    };
+    let title = if r.title.is_empty() {
+      String::new()
+    } else {
+      format!("  \"{}\"", r.title)
+    };
+    out.push(format!(
+      "{}  {}  cos={:.2}{via}{stats}  {}  {}{title}",
+      hex(h),
+      place,
+      cos,
+      r.at.strftime("%Y-%m-%d"),
+      r.sender
+    ));
+    out.push(format!(
+      "    {}",
+      one_line(&cap_words(&r.text, QUOTE_WORDS, " (…)"))
+    ));
+    if let Some((ans_msg, ans_h, ans_text)) = &r.answer {
+      let ans_ref = stitch_memory::thread_of(&r.place)
+        .map(|t| format!("{t}#{ans_msg}, {}", hex(*ans_h)))
+        .unwrap_or_else(|| format!("{ans_msg}, {}", hex(*ans_h)));
+      out.push(format!(
+        "    ↳ answered ({ans_ref}): {}",
+        one_line(&cap_words(ans_text, ANSWER_WORDS, " (…)"))
+      ));
+    }
+  }
+
+  /// Lists consolidated gists (living only unless `include_forgotten`),
+  /// newest first, with handles, stats and full text.
+  pub fn list_gists(&self, state: &NodeState, include_forgotten: bool) -> Vec<String> {
+    self.refresh(state);
+    let s = self.state.lock().expect("memory lock");
+    let fold = s.fold();
+    let gists = fold.gists(include_forgotten);
+    if gists.is_empty() {
+      return vec!["no gists".into()];
+    }
+    let mut out = Vec::new();
+    for g in gists {
+      let date = Timestamp::from_second(g.secs)
+        .map(|t| t.strftime("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| "unknown".into());
+      let shown = fold.shown(g.handle);
+      let st = match g.stats {
+        Some(s) => format!(
+          "strength={:.2}  seen={}x  shown={}x{}",
+          s.strength,
+          s.count,
+          shown,
+          if s.used { "  helped" } else { "" }
+        ),
+        None => format!("shown={}x", shown),
+      };
+      let flag = if g.forgotten { "  [forgotten]" } else { "" };
+      out.push(format!(
+        "{}  {date}  {st}  members={}{flag}",
+        hex(g.handle),
+        g.members
+      ));
+      for line in g.text.lines() {
+        out.push(format!("    {line}"));
+      }
+    }
+    out
+  }
+
+  /// Inspects one memory by handle (`<16-hex>`, `gist:<16-hex>`) or
+  /// `<thread>#<msg>`.
+  pub fn show_memory(&self, state: &NodeState, target: &str) -> crate::Result<Vec<String>> {
+    self.refresh(state);
+    let resolved = self.resolve_target(state, target)?;
+    let h = resolved.handle;
+    let mut out = Vec::new();
+    out.push(format!("handle:   {}", hex(h)));
+    out.push(format!("place:    {}", resolved.place));
+    let (entry, erased, thread_off, stats, shown, target_place, resolved_place, merged, gist_text) = {
+      let s = self.state.lock().expect("memory lock");
+      let fold = s.fold();
+      let e = fold.entry(h).cloned();
+      let thread_off = stitch_memory::thread_of(&resolved.place).is_some_and(|t| fold.is_off(t));
+      let target_place = e
+        .as_ref()
+        .and_then(|e| e.target)
+        .map(|t| (t, fold.entry(t).map(|x| short_place(&x.place))));
+      let resolved_place = e
+        .as_ref()
+        .and_then(|e| e.resolved)
+        .map(|r| (r, fold.entry(r).map(|x| short_place(&x.place))));
+      let merged = fold.merged(h).to_vec();
+      let gist_text = fold.gist(h).map(str::to_owned);
+      (
+        e,
+        fold.is_erased(h),
+        thread_off,
+        fold.stats(h),
+        fold.shown(h),
+        target_place,
+        resolved_place,
+        merged,
+        gist_text,
+      )
+    };
+    if let Some(e) = &entry {
+      out.push(format!("kind:     {}", e.kind.as_str()));
+      let status = if erased {
+        "erased"
+      } else if e.forgotten {
+        "forgotten"
+      } else if thread_off {
+        "live (thread off)"
+      } else {
+        "live"
+      };
+      out.push(format!("status:   {status}"));
+      if let Ok(ts) = Timestamp::from_second(e.secs) {
+        out.push(format!("at:       {}", ts.strftime("%Y-%m-%d %H:%M:%SZ")));
+      }
+      out.push(format!("novelty:  {:.3}", e.novelty));
+      match stats {
+        Some(s) => out.push(format!(
+          "episode:  strength={:.2}, seen={}x, used={}, shown={}x",
+          s.strength, s.count, s.used, shown
+        )),
+        None => out.push(format!("episode:  none (shown={}x)", shown)),
+      }
+      if let Some((t, tp)) = target_place {
+        out.push(format!(
+          "target:   {}{}",
+          hex(t),
+          tp.map(|p| format!(" ({p})")).unwrap_or_default()
+        ));
+      }
+      if let Some((r, rp)) = resolved_place {
+        out.push(format!(
+          "resolved: {}{}",
+          hex(r),
+          rp.map(|p| format!(" ({p})")).unwrap_or_default()
+        ));
+      }
+      if !merged.is_empty() {
+        let preview: Vec<String> = merged.iter().take(8).map(|m| hex(*m)).collect();
+        let more = if merged.len() > 8 {
+          format!(", +{} more", merged.len() - 8)
+        } else {
+          String::new()
+        };
+        out.push(format!(
+          "merged:   {} ({}{more})",
+          merged.len(),
+          preview.join(", ")
+        ));
+      }
+    } else {
+      let status = if erased {
+        "erased (unobserved)"
+      } else if thread_off {
+        "unobserved (thread off)"
+      } else {
+        "unobserved"
+      };
+      out.push(format!("status:   {status}"));
+    }
+
+    if let Some(r) = self.resolve(state, h) {
+      let title = if r.title.is_empty() {
+        String::new()
+      } else {
+        format!("  \"{}\"", r.title)
+      };
+      out.push(format!(
+        "source:   {}  {}{title}",
+        r.at.strftime("%Y-%m-%d"),
+        r.sender
+      ));
+      out.push("text:".into());
+      for line in r.text.lines() {
+        out.push(format!("  {line}"));
+      }
+      if let Some((ans_msg, ans_h, ans_text)) = &r.answer {
+        let ans_ref = stitch_memory::thread_of(&r.place)
+          .map(|t| format!("{t}#{ans_msg}, {}", hex(*ans_h)))
+          .unwrap_or_else(|| format!("{ans_msg}, {}", hex(*ans_h)));
+        out.push(format!("answer ({ans_ref}):"));
+        for line in ans_text.lines() {
+          out.push(format!("  {line}"));
+        }
+      }
+    } else if let Some(text) = gist_text {
+      out.push("text:".into());
+      for line in text.lines() {
+        out.push(format!("  {line}"));
+      }
+    } else if let Some((date, sender, title, text)) = self.message_preview(state, &resolved.place) {
+      let title = if title.is_empty() {
+        String::new()
+      } else {
+        format!("  \"{title}\"")
+      };
+      out.push(format!("source:   {date}  {sender}{title}"));
+      out.push("text:".into());
+      for line in text.lines() {
+        out.push(format!("  {line}"));
+      }
+    }
+    Ok(out)
+  }
+
+  /// Reads the text of a message place even if it is forgotten or unobserved.
+  fn message_preview(
+    &self,
+    state: &NodeState,
+    place: &str,
+  ) -> Option<(String, String, String, String)> {
+    let (head, msg) = place.split_once('#')?;
+    let thread: RecordId = stitch_memory::thread_of(place)?.parse().ok()?;
+    let (msg, image) = match msg.split_once(':') {
+      Some((m, a)) => (m, Some(a)),
+      None => (msg, None),
+    };
+    let repo = state
+      .index
+      .lock()
+      .expect("index lock")
+      .record(&thread)
+      .ok()
+      .flatten()
+      .map(|r| r.repo)
+      .or_else(|| head.rsplit_once(':').and_then(|(r, _)| r.parse().ok()))?;
+    let root = state.root(&repo)?;
+    let events = Self::events(state, &root, &thread);
+    let msgs = messages_and_answers(&events);
+    let m = msgs.iter().find(|(m, _)| m.id == msg)?.0;
+    let text = match image {
+      Some(a) => {
+        let i: usize = a.strip_prefix('a')?.parse().ok()?;
+        match m.parts.get(i)? {
+          Part::Attachment { att } => format!(
+            "[an image{}]",
+            att
+              .name
+              .as_deref()
+              .map(|n| format!(" `{n}`"))
+              .unwrap_or_default()
+          ),
+          _ => return None,
+        }
+      }
+      None => message_text(&m.parts),
+    };
+    let title = state
+      .index
+      .lock()
+      .expect("index lock")
+      .title(&thread)
+      .ok()
+      .flatten()
+      .unwrap_or_default();
+    let sender = match m.role {
+      Role::User => "user".into(),
+      _ => m.model.clone().unwrap_or_else(|| "assistant".into()),
+    };
+    Some((m.at.strftime("%Y-%m-%d").to_string(), sender, title, text))
+  }
+
+  /// Permanently forgets one or more memories by writing a synced
+  /// `Fact::Forget` record in the home workspace.
+  pub fn forget_memories(
+    &self,
+    state: &NodeState,
+    targets: &[String],
+  ) -> crate::Result<Vec<String>> {
+    self.refresh(state);
+    if targets.is_empty() {
+      return Err(crate::Error::Config(
+        "name one or more memory handles or `<thread>#<msg>` targets to forget".into(),
+      ));
+    }
+    let resolved: Vec<ResolvedTarget> = targets
+      .iter()
+      .map(|t| self.resolve_target(state, t))
+      .collect::<crate::Result<_>>()?;
+    let home = state
+      .home()
+      .ok_or_else(|| crate::Error::Config("no home workspace on this node".into()))?;
+    let mut to_write = Vec::new();
+    let mut purge: BTreeSet<u64> = BTreeSet::new();
+    let mut summary = Vec::new();
+    {
+      let s = self.state.lock().expect("memory lock");
+      let fold = s.fold();
+      for r in &resolved {
+        let already = fold.is_erased(r.handle) && fold.entry(r.handle).is_none_or(|e| e.forgotten);
+        let merged = fold.merged(r.handle).len();
+        if already {
+          summary.push(format!(
+            "already forgotten: {} ({})",
+            hex(r.handle),
+            short_place(&r.place)
+          ));
+          continue;
+        }
+        if !to_write.contains(&r.handle) {
+          to_write.push(r.handle);
+        }
+        purge.insert(r.handle);
+        purge.extend(fold.merged(r.handle).iter().copied());
+        if let Some(res) = fold.entry(r.handle).and_then(|e| e.resolved) {
+          purge.insert(res);
+        }
+        let extra = if merged > 0 {
+          format!(" (+{merged} merged)")
+        } else {
+          String::new()
+        };
+        summary.push(format!(
+          "forgot {} ({}){extra}",
+          hex(r.handle),
+          short_place(&r.place)
+        ));
+      }
+    }
+    if !to_write.is_empty() {
+      self.write(state, &home, vec![Fact::Forget { handles: to_write }])?;
+      let mut sessions = self.sessions.lock().expect("sessions lock");
+      for s in sessions.values_mut() {
+        s.buffer.retain(|h| !purge.contains(h));
+      }
+    }
+    Ok(summary)
+  }
+
+  /// Knocks down the strength of one or more living memory episodes by half
+  /// via a synced `Fact::Penalize` record in the home workspace.
+  pub fn penalize_memories(
+    &self,
+    state: &NodeState,
+    targets: &[String],
+  ) -> crate::Result<Vec<String>> {
+    self.refresh(state);
+    if targets.is_empty() {
+      return Err(crate::Error::Config(
+        "name one or more memory handles or `<thread>#<msg>` targets to penalize".into(),
+      ));
+    }
+    let resolved: Vec<ResolvedTarget> = targets
+      .iter()
+      .map(|t| self.resolve_target(state, t))
+      .collect::<crate::Result<_>>()?;
+    let home = state
+      .home()
+      .ok_or_else(|| crate::Error::Config("no home workspace on this node".into()))?;
+    let mut before: Vec<(ResolvedTarget, f32)> = Vec::new();
+    {
+      let s = self.state.lock().expect("memory lock");
+      let fold = s.fold();
+      for r in resolved {
+        match fold.stats(r.handle) {
+          Some(st) => before.push((r, st.strength)),
+          None => {
+            if let Some(e) = fold.entry(r.handle) {
+              if e.forgotten {
+                return Err(crate::Error::Config(format!(
+                  "{} ({}) is already forgotten",
+                  hex(r.handle),
+                  short_place(&r.place)
+                )));
+              }
+              if let Some(t) = e.target
+                && fold.stats(t).is_some()
+              {
+                return Err(crate::Error::Config(format!(
+                  "{} ({}) merged into episode {}; penalize {} or forget {}",
+                  hex(r.handle),
+                  short_place(&r.place),
+                  hex(t),
+                  hex(t),
+                  hex(r.handle)
+                )));
+              }
+            }
+            return Err(crate::Error::Config(format!(
+              "{} ({}) is not a living episode",
+              hex(r.handle),
+              short_place(&r.place)
+            )));
+          }
+        }
+      }
+    }
+    let handles: Vec<u64> = before.iter().map(|(r, _)| r.handle).collect();
+    self.write(state, &home, vec![Fact::Penalize { handles }])?;
+    let s = self.state.lock().expect("memory lock");
+    let fold = s.fold();
+    Ok(
+      before
+        .into_iter()
+        .map(|(r, old)| {
+          let new = fold.stats(r.handle).map_or(0.0, |st| st.strength);
+          format!(
+            "penalized {} ({}): strength {:.2} -> {:.2}",
+            hex(r.handle),
+            short_place(&r.place),
+            old,
+            new
+          )
+        })
+        .collect(),
+    )
+  }
+}
+
+struct ResolvedTarget {
+  handle: u64,
+  place: String,
+}
+
+fn short_place(place: &str) -> String {
+  if place.starts_with("gist:") {
+    return "gist".into();
+  }
+  if let (Some(t), Some(m)) = (
+    stitch_memory::thread_of(place),
+    stitch_memory::msg_of(place),
+  ) {
+    return format!("{t}#{m}");
+  }
+  place.to_owned()
+}
+
+fn one_line(text: &str) -> String {
+  text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A gist writer's answer: the paragraph, and the fragments it dropped
@@ -1912,6 +2617,9 @@ fn to_toml(f: &Fact) -> toml::Value {
         t.insert("recall".into(), true.into());
       }
     }
+    Fact::Forget { handles } => {
+      t.insert("forget".into(), hexes(handles));
+    }
   }
   toml::Value::Table(t)
 }
@@ -1949,6 +2657,11 @@ fn parse(f: &Value) -> Option<Fact> {
       thread: thread.to_owned(),
       on,
       recall: !on && flag("recall"),
+    });
+  }
+  if f.get("forget").is_some() {
+    return Some(Fact::Forget {
+      handles: handles_of(f.get("forget")),
     });
   }
   if f.get("penalize").is_some() {
@@ -2008,6 +2721,8 @@ struct Doc {
   thread: RecordId,
   /// The message (`m12`).
   msg: String,
+  /// The message's handle (`handle("{repo}:{thread}#{msg}")`).
+  handle: u64,
   title: String,
   at: Timestamp,
   sender: String,
@@ -2061,6 +2776,7 @@ impl Archive {
           Some(Doc {
             thread: r.id.clone(),
             msg: m.id.clone(),
+            handle: stitch_memory::handle(&format!("{}:{}#{}", r.repo, r.id, m.id)),
             title: title.clone(),
             at: m.at,
             sender: match m.role {
@@ -2094,13 +2810,8 @@ impl Archive {
       .collect()
   }
 
-  /// The best matches for `query` in the threads `keep` allows.
-  fn search(
-    &mut self,
-    state: &NodeState,
-    query: &str,
-    keep: &dyn Fn(&RecordId) -> bool,
-  ) -> Vec<Doc> {
+  /// The best matches for `query` in the messages `keep` allows.
+  fn search(&mut self, state: &NodeState, query: &str, keep: &dyn Fn(&Doc) -> bool) -> Vec<Doc> {
     self
       .scored(state, query, keep, ARCHIVE_TOP)
       .into_iter()
@@ -2116,13 +2827,13 @@ impl Archive {
       .and_then(|(_, _, docs)| docs.iter().find(|d| d.msg == msg))
   }
 
-  /// The `top` best matches for `query` in the threads `keep` allows,
+  /// The `top` best matches for `query` in the messages `keep` allows,
   /// with their BM25 scores.
   fn scored(
     &mut self,
     state: &NodeState,
     query: &str,
-    keep: &dyn Fn(&RecordId) -> bool,
+    keep: &dyn Fn(&Doc) -> bool,
     top: usize,
   ) -> Vec<(f32, Doc)> {
     let q: BTreeSet<String> = stitch_memory::terms(query).into_iter().collect();
@@ -2134,7 +2845,7 @@ impl Archive {
       .threads
       .values()
       .flat_map(|(_, _, d)| d)
-      .filter(|d| keep(&d.thread))
+      .filter(|d| keep(d))
       .collect();
     if docs.is_empty() {
       return Vec::new();
@@ -2397,10 +3108,275 @@ mod tests {
         on: false,
         recall: true,
       },
+      Fact::Forget {
+        handles: vec![0x1234, 0xabcd_ef01_2345_6789],
+      },
     ];
     for f in facts {
       let json = serde_json::to_value(to_toml(&f)).unwrap();
       assert_eq!(parse(&json), Some(f));
     }
+  }
+
+  /// Inspect (`gists`, `show`, `recall`), `penalize`, and `forget` over a real
+  /// store: forgetting a bad assistant reply drops it from episodic memory,
+  /// `recall`'s keyword archive, paired answers on its question, and parked
+  /// ambient buffers; forgetting a gist removes the gist and its kept members.
+  #[tokio::test]
+  async fn inspect_penalize_and_forget_work_end_to_end() {
+    use std::collections::BTreeMap;
+
+    use stitch_net::{BlobPolicy, Peers, Policy};
+    use stitch_records::{Author, Draft, Event, Msg, Part, RecordId, Role, kinds};
+    use stitch_store::{BlobStore, Index, RecordRoot, Role as RepoRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let home = RecordRoot::init(&d.join("home"), "home".parse().unwrap(), RepoRole::Home).unwrap();
+    let mut index = Index::open(&d.join("index.sqlite")).unwrap();
+    index.refresh(&home).unwrap();
+    let mut roots = BTreeMap::new();
+    roots.insert(home.repo().clone(), home.clone());
+    let state = NodeState::new(
+      "test".parse().unwrap(),
+      roots,
+      index,
+      BlobStore::open(&d.join("blobs")).unwrap(),
+      Peers::default(),
+      None,
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    );
+
+    let thread: RecordId = "2026-12-01T100000Z-test-aaaa".parse().unwrap();
+    let other: RecordId = "2026-12-01T110000Z-test-bbbb".parse().unwrap();
+    let now = Timestamp::now();
+    let events = vec![
+      Event::Msg(Msg {
+        id: "m1".into(),
+        at: now,
+        role: Role::User,
+        from: None,
+        model: None,
+        parts: vec![Part::Text {
+          text: "What port does the zirconium reactor listen on?".into(),
+        }],
+        native: None,
+      }),
+      Event::Msg(Msg {
+        id: "m2".into(),
+        at: now,
+        role: Role::Assistant,
+        from: None,
+        model: Some("test/model".into()),
+        parts: vec![Part::Text {
+          text: "The zirconium reactor listens on port 99999 hallucinated.".into(),
+        }],
+        native: None,
+      }),
+      Event::Msg(Msg {
+        id: "m3".into(),
+        at: now,
+        role: Role::User,
+        from: None,
+        model: None,
+        parts: vec![Part::Text {
+          text: "Actually the tungsten smelter runs on port 4242.".into(),
+        }],
+        native: None,
+      }),
+    ];
+    let rec = Draft::new(kinds::THREAD, Author::node(state.node.clone()))
+      .unwrap()
+      .field("title", "Reactor ports")
+      .unwrap()
+      .into_record(thread.clone(), now);
+    home.publish_record(&rec).unwrap();
+    home
+      .append_step_from(&state.node, &thread, None, None, events)
+      .unwrap();
+    state.index.lock().unwrap().refresh(&home).unwrap();
+
+    let memory = Memory::new(d, &MemorySettings::default());
+    let p1 = format!("home:{thread}#m1");
+    let p2 = format!("home:{thread}#m2");
+    let (h1, h2) = (stitch_memory::handle(&p1), stitch_memory::handle(&p2));
+    let emb = |seed: usize| -> Vec<i8> {
+      (0..stitch_memory::center().dim)
+        .map(|i| if i == seed { 100 } else { 0 })
+        .collect()
+    };
+    let gist_text = "Bad gist claiming zirconium reactor uses port 99999.";
+    let gh = stitch_memory::handle(&format!("gist:{gist_text}"));
+    memory
+      .write(
+        &state,
+        &home,
+        vec![
+          Fact::Observe {
+            place: p1.clone(),
+            embedding: emb(1),
+            demand: 0.0,
+            own: true,
+            supersedes: false,
+          },
+          Fact::Observe {
+            place: p2.clone(),
+            embedding: emb(2),
+            demand: 0.0,
+            own: true,
+            supersedes: false,
+          },
+          Fact::Gist {
+            text: gist_text.into(),
+            embedding: emb(3),
+            kept: vec![],
+            dropped: vec![],
+          },
+        ],
+      )
+      .unwrap();
+
+    // Park h2 in a session's ambient buffer to verify forget purges it.
+    memory.with_session(&other, |s| s.buffer.push(h2));
+
+    // gists lists the active gist.
+    let gists = memory.list_gists(&state, false).join("\n");
+    assert!(
+      gists.contains(&hex(gh)) && gists.contains(gist_text),
+      "{gists}"
+    );
+
+    // show works by hex handle, gist:<hex>, <thread>#<msg>, and unobserved msg.
+    let shown_h1 = memory.show_memory(&state, &hex(h1)).unwrap().join("\n");
+    assert!(
+      shown_h1.contains("status:   live")
+        && shown_h1.contains("zirconium reactor")
+        && shown_h1.contains(&hex(h2)),
+      "m1 pairs its answer m2 before forget:\n{shown_h1}"
+    );
+    let shown_gist = memory
+      .show_memory(&state, &format!("gist:{}", hex(gh)))
+      .unwrap()
+      .join("\n");
+    assert!(shown_gist.contains("kind:     gist") && shown_gist.contains(gist_text));
+    let shown_unobserved = memory
+      .show_memory(&state, &format!("{thread}#m3"))
+      .unwrap()
+      .join("\n");
+    assert!(
+      shown_unobserved.contains("status:   unobserved")
+        && shown_unobserved.contains("tungsten smelter"),
+      "{shown_unobserved}"
+    );
+
+    // inspect_recall finds m2 in the archive before forget.
+    let before_recall = memory
+      .inspect_recall(&state, "hallucinated zirconium 99999", None)
+      .await
+      .join("\n");
+    assert!(
+      before_recall.contains(&format!("{thread}#m2")),
+      "{before_recall}"
+    );
+
+    // penalize halves m1's strength.
+    let before_strength = memory
+      .state
+      .lock()
+      .unwrap()
+      .fold()
+      .stats(h1)
+      .unwrap()
+      .strength;
+    let pen = memory
+      .penalize_memories(&state, &[format!("{thread}#m1")])
+      .unwrap();
+    let after_strength = memory
+      .state
+      .lock()
+      .unwrap()
+      .fold()
+      .stats(h1)
+      .unwrap()
+      .strength;
+    assert!(after_strength < before_strength, "{pen:?}");
+    assert!(pen[0].contains("penalized"), "{pen:?}");
+
+    // Unknown handle fails cleanly without writing.
+    assert!(
+      memory
+        .forget_memories(&state, &["0000000000000000".into()])
+        .is_err()
+    );
+    assert!(
+      memory
+        .forget_memories(&state, &[format!("{thread}#m999")])
+        .is_err()
+    );
+
+    // Forget bad assistant reply m2 by <thread>#<msg> and the bad gist by hex.
+    let res = memory
+      .forget_memories(&state, &[format!("{thread}#m2"), hex(gh)])
+      .unwrap();
+    assert_eq!(res.len(), 2, "{res:?}");
+    assert!(res[0].starts_with("forgot ") && res[1].starts_with("forgot "));
+
+    // Second forget reports already forgotten.
+    let again = memory.forget_memories(&state, &[hex(h2)]).unwrap();
+    assert!(again[0].starts_with("already forgotten:"), "{again:?}");
+
+    // Session buffer was purged of h2.
+    assert!(memory.with_session(&other, |s| s.buffer.is_empty()));
+
+    // Gist is gone from active gists, still visible with --all.
+    assert_eq!(memory.list_gists(&state, false), vec!["no gists"]);
+    let all_gists = memory.list_gists(&state, true).join("\n");
+    assert!(all_gists.contains("[forgotten]") && all_gists.contains(&hex(gh)));
+
+    // m1 no longer pairs the erased bad answer m2!
+    let r1 = memory.resolve(&state, h1).expect("m1 stays live");
+    assert!(r1.answer.is_none(), "erased answer must not pair onto m1");
+
+    // recall_tool and inspect_recall no longer return m2 from the archive!
+    let tool_out = memory
+      .recall_tool(
+        &state,
+        &other,
+        &json!({"query": "hallucinated 99999"}),
+        None,
+      )
+      .await;
+    assert!(
+      !tool_out.output.contains("hallucinated"),
+      "erased m2 must stay out of recall archive:\n{}",
+      tool_out.output
+    );
+    let after_recall = memory
+      .inspect_recall(&state, "hallucinated 99999", None)
+      .await
+      .join("\n");
+    assert!(
+      !after_recall.contains(&format!("{thread}#m2")),
+      "erased m2 must stay out of inspect_recall:\n{after_recall}"
+    );
+
+    // Unobserved m3 can also be forgotten to keep it out of recall's archive.
+    let m3_before = memory
+      .recall_tool(&state, &other, &json!({"query": "tungsten smelter"}), None)
+      .await;
+    assert!(m3_before.output.contains("tungsten smelter"));
+    memory
+      .forget_memories(&state, &[format!("{thread}#m3")])
+      .unwrap();
+    let m3_after = memory
+      .recall_tool(&state, &other, &json!({"query": "tungsten smelter"}), None)
+      .await;
+    assert!(
+      !m3_after.output.contains("tungsten smelter"),
+      "erased unobserved message must stay out of recall archive:\n{}",
+      m3_after.output
+    );
   }
 }

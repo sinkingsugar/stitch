@@ -7511,6 +7511,27 @@ where
           .and_then(|r| r)
           .map(Reply::Lines)
       }
+      Request::MemoryRecall { query, limit } => Ok(Reply::Lines(
+        s.memory.inspect_recall(s.state(), &query, limit).await,
+      )),
+      Request::MemoryGists { all } => Ok(Reply::Lines(s.memory.list_gists(s.state(), all))),
+      Request::MemoryShow { target } => Ok(Reply::Lines(s.memory.show_memory(s.state(), &target)?)),
+      Request::MemoryForget { targets } => {
+        let lines = s.memory.forget_memories(s.state(), &targets)?;
+        if let Some(home) = s.state().home() {
+          let (s, repo) = (s.clone(), home.repo().clone());
+          tokio::spawn(async move { sync_one(&s, &repo).await });
+        }
+        Ok(Reply::Lines(lines))
+      }
+      Request::MemoryPenalize { targets } => {
+        let lines = s.memory.penalize_memories(s.state(), &targets)?;
+        if let Some(home) = s.state().home() {
+          let (s, repo) = (s.clone(), home.repo().clone());
+          tokio::spawn(async move { sync_one(&s, &repo).await });
+        }
+        Ok(Reply::Lines(lines))
+      }
       Request::Yolo { on } => {
         let to = on.map(|on| if on { "yolo" } else { "ask" });
         set_mode(s, peer, to, None).await

@@ -203,6 +203,12 @@ pub fn thread_of(place: &str) -> Option<&str> {
   Some(head.rsplit_once(':').map_or(head, |(_, t)| t))
 }
 
+/// The message part of a place (`m12`, or `m12:a0` for an image);
+/// `None` for a gist.
+pub fn msg_of(place: &str) -> Option<&str> {
+  place.split_once('#').map(|(_, m)| m)
+}
+
 /// A gist's place, by its handle.
 pub fn gist_place(h: u64) -> String {
   format!("gist:{h:016x}")
@@ -247,6 +253,10 @@ pub enum Fact {
     on: bool,
     recall: bool,
   },
+  /// Memories forgotten by the user (messages, images, or gists): dropped
+  /// from the graph, the cortex, and recall's archive, and never observed
+  /// or recalled again.
+  Forget { handles: Vec<u64> },
 }
 
 /// Where a fact is in the total order (its record, then its position),
@@ -329,6 +339,17 @@ pub struct Hit {
   pub cosine: f32,
   /// Proposed by association (the graph), not only by similarity.
   pub associative: bool,
+}
+
+/// A gist's summary row, for inspection (`Fold::gists`).
+#[derive(Clone, Debug)]
+pub struct GistInfo<'a> {
+  pub handle: u64,
+  pub secs: i64,
+  pub text: &'a str,
+  pub stats: Option<Stats>,
+  pub forgotten: bool,
+  pub members: usize,
 }
 
 /// An episode's state, for a note's diagnostics.
@@ -471,6 +492,10 @@ pub struct Fold {
   recalling: BTreeSet<String>,
   /// Gists' text by handle.
   gists: HashMap<u64, String>,
+  /// Handles explicitly forgotten by the user (`Fact::Forget`): excluded
+  /// from episodic memory, never re-observed, and excluded from recall's
+  /// keyword archive and paired answers.
+  erased: BTreeSet<u64>,
   last: Option<(String, u32)>,
   folded: usize,
 }
@@ -495,6 +520,7 @@ impl Fold {
       switched: BTreeSet::new(),
       recalling: BTreeSet::new(),
       gists: HashMap::new(),
+      erased: BTreeSet::new(),
       last: None,
       folded: 0,
     }
@@ -533,9 +559,73 @@ impl Fold {
     self.last.as_ref().map(|(r, _)| r.as_str())
   }
 
-  /// Whether the handle has been observed.
+  /// Whether the handle has been observed or explicitly forgotten.
   pub fn knows(&self, handle: u64) -> bool {
-    self.log.contains_key(&handle)
+    self.log.contains_key(&handle) || self.erased.contains(&handle)
+  }
+
+  /// Whether the handle was explicitly forgotten (`Fact::Forget`).
+  pub fn is_erased(&self, handle: u64) -> bool {
+    self.erased.contains(&handle)
+  }
+
+  /// All explicitly forgotten handles (`Fact::Forget`).
+  pub fn erased_handles(&self) -> &BTreeSet<u64> {
+    &self.erased
+  }
+
+  /// Whether a message (`thread`, `msg`, without image suffix) was
+  /// explicitly forgotten by handle, whatever repository it was observed in.
+  pub fn is_erased_message(&self, thread: &str, msg: &str) -> bool {
+    self.erased.iter().any(|h| {
+      self
+        .log
+        .get(h)
+        .is_some_and(|e| thread_of(&e.place) == Some(thread) && msg_of(&e.place) == Some(msg))
+    })
+  }
+
+  /// Handles observed for `(thread, msg)` (where `msg` may include `:aN`).
+  pub fn find_by_thread_msg(&self, thread: &str, msg: &str) -> Vec<u64> {
+    let mut out: Vec<u64> = self
+      .log
+      .iter()
+      .filter(|(_, e)| thread_of(&e.place) == Some(thread) && msg_of(&e.place) == Some(msg))
+      .map(|(&h, _)| h)
+      .collect();
+    out.sort_unstable();
+    out
+  }
+
+  /// Handles merged into `handle` (Strengthens into its episode, or a gist's
+  /// kept members).
+  pub fn merged(&self, handle: u64) -> &[u64] {
+    self.merged.get(&handle).map_or(&[], Vec::as_slice)
+  }
+
+  /// Gists in the fold (living only unless `include_forgotten`), newest
+  /// first.
+  pub fn gists(&self, include_forgotten: bool) -> Vec<GistInfo<'_>> {
+    let mut out: Vec<GistInfo<'_>> = self
+      .gists
+      .iter()
+      .filter_map(|(&handle, text)| {
+        let e = self.log.get(&handle)?;
+        if e.forgotten && !include_forgotten {
+          return None;
+        }
+        Some(GistInfo {
+          handle,
+          secs: e.secs,
+          text: text.as_str(),
+          stats: self.stats(handle),
+          forgotten: e.forgotten,
+          members: self.merged(handle).len(),
+        })
+      })
+      .collect();
+    out.sort_by(|a, b| b.secs.cmp(&a.secs).then(a.handle.cmp(&b.handle)));
+    out
   }
 
   /// The log entry of a handle.
@@ -580,8 +670,10 @@ impl Fold {
         supersedes,
       } => {
         let h = handle(place);
-        // Observed twice (two nodes healing the same hole): once counts.
-        if self.log.contains_key(&h) || embedding.len() != center().dim {
+        // Observed twice (two nodes healing the same hole), or explicitly
+        // forgotten before it was ever observed: once counts / stays gone.
+        if self.log.contains_key(&h) || self.erased.contains(&h) || embedding.len() != center().dim
+        {
           return None;
         }
         let a = observe_in(&mut self.mem, &unpack(embedding), h, *demand, *own);
@@ -710,6 +802,20 @@ impl Fold {
         }
         None
       }
+      Fact::Forget { handles } => {
+        for &h in handles {
+          self.erased.insert(h);
+          if let Some(r) = self.log.get(&h).and_then(|e| e.resolved) {
+            self.erased.insert(r);
+          }
+          let gone = self.forget(h);
+          for g in gone {
+            self.mem.remove_episode(g);
+          }
+          self.mem.remove_episode(h);
+        }
+        None
+      }
     }
   }
 
@@ -794,9 +900,12 @@ impl Fold {
     self.place(h);
   }
 
-  /// Forgets a memory, and what merged into it.
-  fn forget(&mut self, h: u64) {
+  /// Forgets a memory, and what merged into it; returns the handles newly
+  /// forgotten. Any living memory that resolved to one of them (superseded
+  /// by a handle now forgotten) reverts to its own place.
+  fn forget(&mut self, h: u64) -> Vec<u64> {
     let mut todo = vec![h];
+    let mut gone = Vec::new();
     while let Some(h) = todo.pop() {
       let before = self.thread_now(h);
       let Some(e) = self.log.get_mut(&h) else {
@@ -807,6 +916,7 @@ impl Fold {
       }
       e.forgotten = true;
       e.resolved = None;
+      gone.push(h);
       if let Some(t) = before
         && let Some(s) = self.by_thread.get_mut(&t)
       {
@@ -822,6 +932,18 @@ impl Fold {
         todo.extend(m);
       }
     }
+    if !gone.is_empty() {
+      let revert: Vec<u64> = self
+        .log
+        .iter()
+        .filter(|(_, e)| !e.forgotten && e.resolved.is_some_and(|r| gone.contains(&r)))
+        .map(|(&k, _)| k)
+        .collect();
+      for k in revert {
+        self.set_resolved(k, None);
+      }
+    }
+    gone
   }
 
   /// Folds `facts` from nothing, in order.
@@ -875,7 +997,11 @@ impl Fold {
     if e.forgotten {
       return None;
     }
-    match e.resolved.and_then(|r| self.log.get(&r)) {
+    match e
+      .resolved
+      .and_then(|r| self.log.get(&r))
+      .filter(|newer| !newer.forgotten)
+    {
       Some(newer) => Some(&newer.place),
       None => Some(&e.place),
     }

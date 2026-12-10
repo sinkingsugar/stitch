@@ -9,7 +9,7 @@ use engram::IdentityStore;
 use crate::{At, Entry, Fact, Fold, Kind, Mem, center, configure};
 
 const MAGIC: &[u8; 4] = b"SFLD";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 #[derive(Default)]
 struct W(Vec<u8>);
@@ -214,6 +214,7 @@ impl Fold {
       w.u64(h);
       w.str(text);
     }
+    w.handles(self.erased.iter().copied());
     match &self.last {
       None => w.u8(0),
       Some((r, p)) => {
@@ -278,6 +279,7 @@ impl Fold {
     let gists = (0..n)
       .map(|_| Some((r.u64()?, r.str()?)))
       .collect::<Option<HashMap<u64, String>>>()?;
+    let erased = r.handles()?.into_iter().collect();
     let last = match r.u8()? {
       0 => None,
       1 => Some((r.str()?, r.u32()?)),
@@ -299,6 +301,7 @@ impl Fold {
       switched,
       recalling,
       gists,
+      erased,
       last,
       folded,
     })
@@ -353,6 +356,10 @@ pub(crate) fn fact_bytes(at: &At, f: &Fact) -> Vec<u8> {
       w.str(thread);
       w.u8(u8::from(*on));
       w.u8(u8::from(*recall));
+    }
+    Fact::Forget { handles } => {
+      w.u8(6);
+      w.handles(handles.iter().copied());
     }
   }
   w.0

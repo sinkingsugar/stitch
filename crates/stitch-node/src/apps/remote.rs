@@ -134,6 +134,9 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::ScreenTargets { .. }
     | Request::ScreenHandoffs
     | Request::MemoryNotes
+    | Request::MemoryRecall { .. }
+    | Request::MemoryGists { .. }
+    | Request::MemoryShow { .. }
     | Request::Memory { .. }
     | Request::GuestStatus
     | Request::GuestInfo => true,
@@ -176,6 +179,8 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::FleetInvite { .. }
     | Request::Restart { .. }
     | Request::MemoryAudit
+    | Request::MemoryForget { .. }
+    | Request::MemoryPenalize { .. }
     | Request::GuestRemove
     | Request::GuestReset { .. }
     | Request::GuestSet { .. }

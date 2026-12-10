@@ -174,6 +174,11 @@ For authentication and trust choices, see [the SSH guide](features.md#secrets-va
 | `memory status` | State and counts |
 | `memory audit` | Drift diagnostics |
 | `memory notes` | TSV of ambient memory notes and outcomes |
+| `memory recall <query>... [--limit N]` | Run episodic and archive recall with handles, scores and stats; `--limit` also inspects top cortex matches |
+| `memory gists [--all]` | List consolidated gists (REM summaries) with handles and stats |
+| `memory show <target>` | Inspect one memory by 16-hex handle, `gist:<handle>`, or `<thread>#<msg>` |
+| `memory forget <target>...` | Permanently forget one or more messages or gists across episodic memory, gists and recall's archive |
+| `memory penalize <target>...` | Halve the strength of one or more living memory episodes |
 | `memory on [thread]` / `memory off [thread]` | Include/exclude a thread from memory; latest here when omitted |
 | `browser install` | Extension files and native messaging host; `--profile-dir` targets test profiles |
 | `browser install headless` | Download Chromium for isolated web tools instead |
