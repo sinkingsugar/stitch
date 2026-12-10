@@ -51,8 +51,11 @@ pub const MAPS_TOOLS: &[&str] = &["find_nearby"];
 ///   calendar_ids?, query?, limit}` → `{lists: [Calendar], reminders:
 ///   [Reminder], total}` (a `Reminder`'s `list`, `list_id`)
 /// - `get_reminder` `{id}` → `Reminder`
-/// - `add_reminder` `{title, due?, notes?, calendar_id?, priority, alarm}` →
-///   `Reminder`
+/// - `add_reminder` `{title, due?, notes?, calendar_id?, priority, alarm,
+///   location?: {query, proximity: "arriving"|"leaving", radius_m}}` →
+///   `Reminder`, with `location_note` when the place was searched without
+///   the user's location (a `Reminder`'s `location`, when it alerts at a
+///   place: `{name, address?, latitude, longitude, radius_m, proximity}`)
 /// - `complete_reminder` `{id, completed}` → `Reminder`
 /// - `delete_reminder` `{id}` → `Reminder`
 /// - `find_nearby` `{query, category?, near?, radius_m, limit}` →
@@ -121,6 +124,11 @@ pub(crate) fn definitions(calendar: bool, maps: bool) -> Vec<ToolDef> {
     .collect()
 }
 
+/// A reminder's place: how close counts as there, in metres (the least
+/// and the most), and by default.
+const LOCATION_RADIUS: (i64, i64) = (50, 10_000);
+const LOCATION_RADIUS_DEFAULT: i64 = 150;
+
 const WHEN: &str = "YYYY-MM-DD for a day, YYYY-MM-DDTHH:MM for a time where the user is (the device's time zone), or with an offset (…+01:00, …Z) for an exact instant.";
 
 pub(crate) fn all_definitions() -> Vec<ToolDef> {
@@ -188,7 +196,7 @@ pub(crate) fn all_definitions() -> Vec<ToolDef> {
     },
     ToolDef {
       name: "reminder_add".into(),
-      description: "Add a reminder to the user's Reminders.".into(),
+      description: "Add a reminder to the user's Reminders: due at a time, and/or alerting when the user arrives at or leaves a place (resolved with Apple Maps; the answer names the place it found, with address and coordinates: check it is the right one).".into(),
       input_schema: json!({
         "type": "object", "additionalProperties": false,
         "properties": {
@@ -196,7 +204,10 @@ pub(crate) fn all_definitions() -> Vec<ToolDef> {
           "due": when("When it is due (a time alerts then; a day alone has no alert)"),
           "notes": {"type": "string"},
           "list": {"type": "string", "description": "The list: its name, or the id reminders lists where two share a name (default: the user's default list)."},
-          "priority": {"type": "string", "enum": ["none", "low", "medium", "high"]}
+          "priority": {"type": "string", "enum": ["none", "low", "medium", "high"]},
+          "location": {"type": "string", "description": "Alert when arriving at or leaving this place: a name or an address (\"Esselunga Milano 2\", \"Via Roma 3, Segrate\"), searched with Apple Maps near the user."},
+          "proximity": {"type": "string", "enum": ["arriving", "leaving"], "description": "With location: alert on arriving (default) or on leaving."},
+          "radius_m": {"type": "integer", "minimum": LOCATION_RADIUS.0, "maximum": LOCATION_RADIUS.1, "description": "With location: how close counts as there, in metres (default 150)."}
         },
         "required": ["title"]
       }),
@@ -406,6 +417,31 @@ pub(crate) fn request(name: &str, input: &Value) -> Result<Request, String> {
       // A due time alerts, as the Reminders app's own do.
       let timed = out.get("due").is_some_and(|d| d.get("date").is_none());
       out.insert("alarm".into(), timed.into());
+      // A place: the device resolves it (Apple Maps) and alerts on
+      // arriving or leaving (an `EKAlarm` with an `EKStructuredLocation`).
+      match text(input, "location") {
+        Some(place) => {
+          let proximity = text(input, "proximity").unwrap_or("arriving");
+          if !matches!(proximity, "arriving" | "leaving") {
+            return Err("`proximity` is arriving or leaving".into());
+          }
+          let (min, max) = LOCATION_RADIUS;
+          let radius = int(input, "radius_m", LOCATION_RADIUS_DEFAULT, min, max)?;
+          out.insert(
+            "location".into(),
+            json!({"query": place, "proximity": proximity, "radius_m": radius}),
+          );
+        }
+        None => {
+          for k in ["proximity", "radius_m"] {
+            if !input.get(k).is_none_or(Value::is_null) {
+              return Err(format!(
+                "`{k}` goes with `location`, the place to remind at"
+              ));
+            }
+          }
+        }
+      }
       ("add_reminder", Kind::Write)
     }
     "reminder_complete" => {
@@ -1168,7 +1204,39 @@ fn reminder_line(r: &Value) -> String {
     l.push_str(&format!(" [{}]", s(r, "list")));
   }
   l.push_str(priority(r["priority"].as_i64().unwrap_or(0)));
+  if let Some(at) = r.get("location").filter(|v| v.is_object()) {
+    l.push_str(&place_trigger(at));
+  }
   l
+}
+
+/// A reminder's place, as the device resolved it: ` · when arriving at
+/// Esselunga (its address · 45.48812,9.27012 · within 150 m)`.
+fn place_trigger(at: &Value) -> String {
+  let when = if s(at, "proximity") == "leaving" {
+    "when leaving"
+  } else {
+    "when arriving at"
+  };
+  let mut what = Vec::new();
+  if !s(at, "address").is_empty() {
+    what.push(s(at, "address").to_owned());
+  }
+  if let (Some(la), Some(lo)) = (at["latitude"].as_f64(), at["longitude"].as_f64()) {
+    what.push(format!("{la:.5},{lo:.5}"));
+  }
+  if let Some(r) = at["radius_m"].as_f64().filter(|r| *r > 0.0) {
+    what.push(format!("within {}", far(r)));
+  }
+  let name = match s(at, "name") {
+    "" => "a place",
+    n => n,
+  };
+  if what.is_empty() {
+    format!(" · {when} {name}")
+  } else {
+    format!(" · {when} {name} ({})", what.join(" · "))
+  }
 }
 
 fn with_id(line: String, v: &Value) -> String {
@@ -1264,7 +1332,14 @@ pub(crate) fn render(op: &str, v: &Value) -> String {
     "add_event" => format!("Added the event {}", with_id(event_line(v), v)),
     "delete_event" => format!("Deleted the event {}", event_line(v)),
     "get_event" => with_id(event_line(v), v),
-    "add_reminder" => format!("Added the reminder {}", with_id(reminder_line(v), v)),
+    "add_reminder" => {
+      let mut out = format!("Added the reminder {}", with_id(reminder_line(v), v));
+      // How the place was found, when not near the user (no location).
+      if !s(v, "location_note").is_empty() {
+        out.push_str(&format!("\n  {}", s(v, "location_note")));
+      }
+      out
+    }
     "complete_reminder" => {
       let done = if v["completed"] == true {
         "Done"
@@ -1438,6 +1513,72 @@ mod tests {
       json!({"query": "pharmacy", "category": "Pharmacy", "radius_m": 4000, "limit": 15})
     );
     assert!(request("find_nearby", &json!({"query": "x", "radius_m": 1})).is_err());
+  }
+
+  #[test]
+  fn reminders_remind_at_a_place() {
+    // A place, arriving by default, 150 m by default.
+    let r = request(
+      "reminder_add",
+      &json!({"title": "Milk", "location": " Esselunga Milano 2 "}),
+    )
+    .unwrap();
+    assert_eq!(
+      r.input["location"],
+      json!({"query": "Esselunga Milano 2", "proximity": "arriving", "radius_m": 150})
+    );
+    let r = request(
+      "reminder_add",
+      &json!({"title": "Keys", "location": "Via Roma 3, Segrate", "proximity": "leaving", "radius_m": 300}),
+    )
+    .unwrap();
+    assert_eq!(
+      r.input["location"],
+      json!({"query": "Via Roma 3, Segrate", "proximity": "leaving", "radius_m": 300})
+    );
+    // Checked: the proximity, the radius, and neither without a place.
+    for bad in [
+      json!({"title": "x", "location": "Home", "proximity": "near"}),
+      json!({"title": "x", "location": "Home", "radius_m": 10}),
+      json!({"title": "x", "location": "Home", "radius_m": 20_000}),
+      json!({"title": "x", "proximity": "leaving"}),
+      json!({"title": "x", "radius_m": 200}),
+    ] {
+      assert!(request("reminder_add", &bad).is_err(), "{bad}");
+    }
+    assert!(
+      request("reminder_add", &json!({"title": "x"}))
+        .unwrap()
+        .input
+        .get("location")
+        .is_none()
+    );
+
+    // The add says the place it resolved, for the caller to check.
+    let added = json!({"id": "R2", "title": "Milk", "list": "Shopping",
+      "location": {"name": "Esselunga", "address": "Via Fratelli Cervi, 20054 Segrate MI, Italy",
+                   "latitude": 45.4881234, "longitude": 9.2701234, "radius_m": 150, "proximity": "arriving"}});
+    assert_eq!(
+      render("add_reminder", &added),
+      "Added the reminder “Milk” [Shopping] · when arriving at Esselunga (Via Fratelli Cervi, 20054 Segrate MI, Italy · 45.48812,9.27012 · within 150 m) · id: R2"
+    );
+    let noted = json!({"id": "R3", "title": "Keys",
+      "location": {"name": "Via Roma 3", "latitude": 45.0, "longitude": 9.0, "radius_m": 1500, "proximity": "leaving"},
+      "location_note": "searched without the user's location (not allowed)"});
+    assert_eq!(
+      render("add_reminder", &noted),
+      "Added the reminder “Keys” · when leaving Via Roma 3 (45.00000,9.00000 · within 1.5 km) · id: R3\n  \
+       searched without the user's location (not allowed)"
+    );
+    // And the listing shows it.
+    let listed =
+      json!({"status": "incomplete", "lists": [{"name": "Shopping"}], "reminders": [noted]});
+    assert!(
+      render("reminders", &listed)
+        .contains("- “Keys” · when leaving Via Roma 3 (45.00000,9.00000 · within 1.5 km) · id: R3"),
+      "{}",
+      render("reminders", &listed)
+    );
   }
 
   /// A device that records the operations asked of it.
