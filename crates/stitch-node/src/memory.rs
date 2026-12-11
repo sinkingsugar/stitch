@@ -195,6 +195,23 @@ fn substantial_recollection(r: &Recollection) -> bool {
     || stitch_memory::substantial(&r.text)
 }
 
+/// Canonical destination key for deduplicating resolved recollections: gists
+/// keep `gist:<hex>`, while messages (and their `:aN` image attachments)
+/// normalize to `<thread>#<base_msg>` so multiple handles resolving to the
+/// same message never duplicate in output.
+fn canonical_dest(place: &str) -> String {
+  if place.starts_with("gist:") {
+    return place.to_owned();
+  }
+  match (
+    stitch_memory::thread_of(place),
+    stitch_memory::msg_of(place),
+  ) {
+    (Some(t), Some(m)) => format!("{t}#{}", m.split(':').next().unwrap_or(m)),
+    _ => place.to_owned(),
+  }
+}
+
 /// A thread's cue: the user's last message, as stored, and its novelty.
 #[derive(Clone)]
 struct Cue {
@@ -874,8 +891,15 @@ impl Memory {
     let msgs = messages_and_answers(&events);
     let at = msgs.iter().position(|(m, _)| m.id == msg)?;
     let m = msgs[at].0;
-    if !observable_message(m) {
+    let raw_text = message_text(&m.parts);
+    if !observable_message(m) || stitch_memory::skip_marked(&raw_text) {
       return None;
+    }
+    if image.is_some() {
+      let s = self.state.lock().expect("memory lock");
+      if s.fold().is_erased(h) || s.fold().is_parent_erased(&place) {
+        return None;
+      }
     }
     let text = match image {
       Some(a) => {
@@ -890,17 +914,16 @@ impl Memory {
                 .map(|n| format!(" `{n}`"))
                 .unwrap_or_default()
             );
-            let caption = message_text(&m.parts);
-            if caption.trim().is_empty() {
+            if raw_text.trim().is_empty() {
               label
             } else {
-              format!("{label} {caption}")
+              format!("{label} {raw_text}")
             }
           }
           _ => return None,
         }
       }
-      None => message_text(&m.parts),
+      None => raw_text,
     };
     // A question's information lives in its answer (including a user's photo
     // message and the model's analysis of it): pair them, unless the answer
@@ -1070,6 +1093,7 @@ impl Memory {
     let mut measured: Vec<Value> = Vec::new();
     let mut lines = String::new();
     let mut quoted: Vec<String> = Vec::new();
+    let mut seen_dests: BTreeSet<String> = BTreeSet::new();
     for h in candidates {
       if shown.len() >= AMBIENT_BUDGET || (wandering && !shown.is_empty()) {
         break;
@@ -1095,6 +1119,9 @@ impl Memory {
       };
       // The floor judges the memory's own words, not its paired answer.
       if !substantial_recollection(&r) {
+        continue;
+      }
+      if !seen_dests.insert(canonical_dest(&r.place)) {
         continue;
       }
       let text = r.paired();
@@ -1384,10 +1411,12 @@ impl Memory {
         if !pick(m) || todo.len() >= HEAL_BATCH || relayed.contains(&m.id) {
           continue;
         }
-        // Not anyone's words: tools' output, memory's own notes, harness plumbing.
-        let said =
-          observable_message(m) && !text.trim().is_empty() && !stitch_memory::skip_marked(&text);
-        if said && !s.fold().knows(stitch_memory::handle(&base)) {
+        // Not anyone's words: tools' output, memory's own notes, harness
+        // plumbing, or skip-marked messages: skip both text and images.
+        if !observable_message(m) || stitch_memory::skip_marked(&text) {
+          continue;
+        }
+        if !text.trim().is_empty() && !s.fold().knows(stitch_memory::handle(&base)) {
           let item = match cached.get(&base) {
             Some(v) => Item::Embedded(v.clone()),
             None => Item::Text(text.clone()),
@@ -1601,7 +1630,7 @@ impl Memory {
         };
         let ok = archive
           .doc(&thread, &msg)
-          .is_some_and(|d| stitch_memory::substantial(&d.text));
+          .is_some_and(|d| !d.skip_marked && stitch_memory::substantial(&d.text));
         if ok && keep(&thread) && !meaning.iter().any(|(t, m)| *t == thread && *m == msg) {
           meaning.push((thread, msg));
           if meaning.len() >= SEARCH_DEPTH {
@@ -1626,7 +1655,7 @@ impl Memory {
           None => (raw_msg.to_owned(), None),
         };
         if keep(&thread)
-          && archive.doc(&thread, &msg).is_some()
+          && archive.doc(&thread, &msg).is_some_and(|d| !d.skip_marked)
           && !images.iter().any(|(t, m, _)| *t == thread && *m == msg)
         {
           images.push((thread, msg, part_idx));
@@ -1663,13 +1692,11 @@ impl Memory {
         e.3 = Some(*part_idx);
       }
     }
-    let mut ranked: Vec<_> = fused.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
     let mut archive = self.archive.lock().expect("archive lock");
     archive.refresh(state);
-    let hits: Vec<(SearchHit, bool)> = ranked
+    let mut hits: Vec<(f32, Timestamp, String, String, SearchHit, bool)> = fused
       .into_iter()
-      .filter_map(|((thread, msg), (_, by_words, by_meaning, by_image))| {
+      .filter_map(|((thread, msg), (score, by_words, by_meaning, by_image))| {
         let d = archive.doc(&thread, &msg)?;
         let snippet = if !d.text.trim().is_empty() {
           snippet(&d.text, query)
@@ -1688,10 +1715,11 @@ impl Memory {
             None => "[image]".into(),
           }
         };
+        let thread_s = thread.to_string();
         let hit = SearchHit {
-          thread: thread.to_string(),
+          thread: thread_s.clone(),
           title: d.title.clone(),
-          msg,
+          msg: msg.clone(),
           at: d.at.to_string(),
           sender: d.sender.clone(),
           snippet,
@@ -1707,14 +1735,23 @@ impl Memory {
           }
           .into(),
         };
-        Some((hit, d.agent))
+        Some((score, d.at, thread_s, msg, hit, d.agent))
       })
       .collect();
+    // Deterministic RRF ordering: score descending, then newest first, then
+    // canonical thread and message identity.
+    hits.sort_by(|a, b| {
+      b.0
+        .total_cmp(&a.0)
+        .then_with(|| b.1.cmp(&a.1))
+        .then_with(|| b.2.cmp(&a.2))
+        .then_with(|| a.3.cmp(&b.3))
+    });
     // The user searches: their own conversations first, then what
     // threads among themselves said.
-    user_first(hits, |(_, agent)| *agent)
+    user_first(hits, |(_, _, _, _, _, agent)| *agent)
       .into_iter()
-      .map(|(h, _)| h)
+      .map(|(_, _, _, _, h, _)| h)
       .take(top)
       .collect()
   }
@@ -1823,16 +1860,13 @@ impl Memory {
       };
       let mut lines = String::new();
       let mut shown = Vec::new();
-      let mut shown_msgs: BTreeSet<(String, String)> = BTreeSet::new();
+      let mut shown_dests: BTreeSet<String> = BTreeSet::new();
       for h in hits {
         if let Some(r) = self.resolve(state, h.handle)
           && substantial_recollection(&r)
         {
-          if let (Some(t), Some(m)) = (
-            stitch_memory::thread_of(&r.place),
-            stitch_memory::msg_of(&r.place),
-          ) {
-            shown_msgs.insert((t.to_owned(), m.split(':').next().unwrap_or(m).to_owned()));
+          if !shown_dests.insert(canonical_dest(&r.place)) {
+            continue;
           }
           lines.push_str(&r.line(&r.paired()));
           shown.push(h.handle);
@@ -1852,14 +1886,7 @@ impl Memory {
           continue;
         }
         if let Some(r) = self.resolve_archived_image(state, h) {
-          let key = (
-            stitch_memory::thread_of(&r.place).unwrap_or("").to_owned(),
-            stitch_memory::msg_of(&r.place)
-              .map(|m| m.split(':').next().unwrap_or(m))
-              .unwrap_or("")
-              .to_owned(),
-          );
-          if !shown_msgs.insert(key) {
+          if !shown_dests.insert(canonical_dest(&r.place)) {
             continue;
           }
           img_lines.push_str(&r.line(&r.paired()));
@@ -2269,6 +2296,7 @@ impl Memory {
       };
       let mut ep_lines = Vec::new();
       let mut ep_count = 0usize;
+      let mut ep_seen = BTreeSet::new();
       for (h, ccos) in hits {
         if self.format_inspect_hit(
           state,
@@ -2278,6 +2306,7 @@ impl Memory {
           Some(h.associative),
           true,
           false,
+          &mut ep_seen,
           &mut ep_lines,
         ) {
           ep_count += 1;
@@ -2296,11 +2325,22 @@ impl Memory {
         let max_n = limit.unwrap_or(0);
         let mut cx_lines = Vec::new();
         let mut cx_count = 0usize;
+        let mut cx_seen = BTreeSet::new();
         for (h, cos, ccos) in cortex {
           if cx_count >= max_n {
             break;
           }
-          if self.format_inspect_hit(state, h, cos, ccos, None, true, false, &mut cx_lines) {
+          if self.format_inspect_hit(
+            state,
+            h,
+            cos,
+            ccos,
+            None,
+            true,
+            false,
+            &mut cx_seen,
+            &mut cx_lines,
+          ) {
             cx_count += 1;
           }
         }
@@ -2314,11 +2354,22 @@ impl Memory {
       let max_imgs = limit.unwrap_or(ARCHIVE_TOP);
       let mut img_lines = Vec::new();
       let mut img_count = 0usize;
+      let mut img_seen = BTreeSet::new();
       for (h, cos, ccos) in img_hits {
         if img_count >= max_imgs {
           break;
         }
-        if self.format_inspect_hit(state, h, cos, ccos, None, false, true, &mut img_lines) {
+        if self.format_inspect_hit(
+          state,
+          h,
+          cos,
+          ccos,
+          None,
+          false,
+          true,
+          &mut img_seen,
+          &mut img_lines,
+        ) {
           img_count += 1;
         }
       }
@@ -2385,6 +2436,7 @@ impl Memory {
     associative: Option<bool>,
     require_substantial: bool,
     archived_image: bool,
+    seen_dests: &mut BTreeSet<String>,
     out: &mut Vec<String>,
   ) -> bool {
     let (orig_place, resolved_to, shown, forgotten) = {
@@ -2406,6 +2458,9 @@ impl Memory {
       return false;
     };
     if require_substantial && !substantial_recollection(&r) {
+      return false;
+    }
+    if !seen_dests.insert(canonical_dest(&r.place)) {
       return false;
     }
     let place = if !archived_image && resolved_to.is_some() {
@@ -2723,7 +2778,25 @@ impl Memory {
       let s = self.state.lock().expect("memory lock");
       let fold = s.fold();
       for r in &resolved {
-        let already = fold.is_erased(r.handle) && fold.entry(r.handle).is_none_or(|e| e.forgotten);
+        // Forgetting a whole message (`<thread>#<msg>`, no `:aN`) also forgets
+        // all of its observed image attachment handles so its text and photos
+        // cannot resurface via visual search.
+        let mut child_handles: Vec<u64> = Vec::new();
+        if !stitch_memory::is_image_place(&r.place)
+          && let (Some(t), Some(m)) = (
+            stitch_memory::thread_of(&r.place),
+            stitch_memory::msg_of(&r.place),
+          )
+        {
+          for ch in fold.find_message_and_attachments(t, m) {
+            if ch != r.handle && !fold.is_erased(ch) {
+              child_handles.push(ch);
+            }
+          }
+        }
+        let already = fold.is_erased(r.handle)
+          && fold.entry(r.handle).is_none_or(|e| e.forgotten)
+          && child_handles.is_empty();
         let merged = fold.merged(r.handle).len();
         if already {
           summary.push(format!(
@@ -2736,15 +2809,23 @@ impl Memory {
         if !to_write.contains(&r.handle) {
           to_write.push(r.handle);
         }
+        for ch in &child_handles {
+          if !to_write.contains(ch) {
+            to_write.push(*ch);
+          }
+          purge.insert(*ch);
+          purge.extend(fold.merged(*ch).iter().copied());
+        }
         purge.insert(r.handle);
         purge.extend(fold.merged(r.handle).iter().copied());
         if let Some(res) = fold.entry(r.handle).and_then(|e| e.resolved) {
           purge.insert(res);
         }
-        let extra = if merged > 0 {
-          format!(" (+{merged} merged)")
-        } else {
-          String::new()
+        let extra = match (merged, child_handles.len()) {
+          (0, 0) => String::new(),
+          (m, 0) => format!(" (+{m} merged)"),
+          (0, c) => format!(" (+{c} images)"),
+          (m, c) => format!(" (+{m} merged, +{c} images)"),
         };
         summary.push(format!(
           "forgot {} ({}){extra}",
@@ -3063,6 +3144,9 @@ struct Doc {
   /// Image attachments on this message (`(part_index, optional_filename)`), so
   /// photo-only messages stay searchable by visual similarity and format cleanly.
   images: Vec<(usize, Option<String>)>,
+  /// Whether the raw message carried an engram skip/dismiss marker (excluded
+  /// from semantic/visual memory retrieval while keeping keyword search).
+  skip_marked: bool,
   terms: HashMap<String, u32>,
   len: usize,
   /// Its thread is agent-to-agent (`agents_only`).
@@ -3100,7 +3184,9 @@ impl Archive {
           _ => None,
         })
         .filter_map(|m| {
-          let text = stitch_memory::without_markers(&message_text(&m.parts));
+          let raw_text = message_text(&m.parts);
+          let skip_marked = stitch_memory::skip_marked(&raw_text);
+          let text = stitch_memory::without_markers(&raw_text);
           let images: Vec<(usize, Option<String>)> = m
             .parts
             .iter()
@@ -3132,6 +3218,7 @@ impl Archive {
             },
             text,
             images,
+            skip_marked,
             len: words.len(),
             terms,
             agent,
@@ -4050,5 +4137,87 @@ mod tests {
     // Explicitly forgetting h3 hides it from resolve_archived_image.
     memory.forget_memories(&state, &[hex(h3)]).unwrap();
     assert!(memory.resolve_archived_image(&state, h3).is_none());
+
+    // Forgetting parent message m1 (without :a1) also forgets its image m1:a1
+    // so neither its caption nor its photo can resurface.
+    let m1_res = memory
+      .forget_memories(&state, &[format!("{thread}#m1")])
+      .unwrap();
+    assert!(
+      m1_res[0].contains("+1 images"),
+      "forgetting parent message should report cascaded image: {m1_res:?}"
+    );
+    assert!(memory.resolve_archived_image(&state, h1).is_none());
+
+    // Skip-marked messages never resolve (even if an older image fact existed)
+    // and are flagged skip_marked in Archive while remaining keyword-searchable.
+    let skip_thread: RecordId = "2026-11-09T100000Z-test-abcd".parse().unwrap();
+    let skip_events = vec![Event::Msg(Msg {
+      id: "m1".into(),
+      at: now,
+      role: Role::Assistant,
+      from: None,
+      model: Some("test/model".into()),
+      parts: vec![
+        Part::Text {
+          text: format!("Dismissed reply with photo.{}", stitch_memory::DISMISS),
+        },
+        Part::Attachment {
+          att: Attachment {
+            hash: fake_hash,
+            media_type: "image/jpeg".into(),
+            name: Some("dismissed.jpg".into()),
+            bytes: 111,
+          },
+        },
+      ],
+      native: None,
+    })];
+    let skip_rec = Draft::new(kinds::THREAD, Author::node(state.node.clone()))
+      .unwrap()
+      .field("title", "Skip marked thread")
+      .unwrap()
+      .into_record(skip_thread.clone(), now);
+    home.publish_record(&skip_rec).unwrap();
+    home
+      .append_step_from(&state.node, &skip_thread, None, None, skip_events)
+      .unwrap();
+    state.index.lock().unwrap().refresh(&home).unwrap();
+    let p_skip = format!("home:{skip_thread}#m1:a1");
+    let h_skip = stitch_memory::handle(&p_skip);
+    memory
+      .write(
+        &state,
+        &home,
+        vec![Fact::Observe {
+          place: p_skip,
+          embedding: emb(13),
+          demand: 0.0,
+          own: true,
+          supersedes: false,
+        }],
+      )
+      .unwrap();
+    assert!(
+      memory.resolve_archived_image(&state, h_skip).is_none(),
+      "skip-marked message image must not resolve"
+    );
+    {
+      let mut archive = memory.archive.lock().unwrap();
+      archive.refresh(&state);
+      let d = archive.doc(&skip_thread, "m1").expect("indexed for words");
+      assert!(d.skip_marked);
+      assert!(!d.text.contains(stitch_memory::DISMISS));
+    }
+
+    // canonical_dest collapses text and attachment variants onto the same destination.
+    assert_eq!(
+      canonical_dest(&format!("home:{thread}#m1")),
+      canonical_dest(&format!("home:{thread}#m1:a1"))
+    );
+    assert_eq!(
+      canonical_dest("gist:0123456789abcdef"),
+      "gist:0123456789abcdef"
+    );
   }
 }

@@ -417,7 +417,7 @@ fn configure(mem: &mut Mem) {
 /// under another is discarded.
 pub fn tuning_tag() -> u64 {
   let t = format!(
-    "fold-4|{K}|{DUP_JACCARD}|{LINK_JACCARD}|{RECALL_ANCHOR}|{RECALL_FLOOR}|{SURFACE_THRESHOLD}|\
+    "fold-5|{K}|{DUP_JACCARD}|{LINK_JACCARD}|{RECALL_ANCHOR}|{RECALL_FLOOR}|{SURFACE_THRESHOLD}|\
      {SAME_THREAD_DUP_OVERLAP}|{PENALIZE_FACTOR}|{PENALIZE_INJECTIONS}|{PENALIZE_USED_INJECTIONS}|\
      {PENALIZE_WINDOW_SECS}|{STRENGTH_DECAY}|{USED_STRENGTH_DECAY}|{GIST_INIT_STRENGTH}|\
      {SLEEP_MIN_INTERVAL_SECS}|{:016x}|{}",
@@ -534,6 +534,10 @@ pub struct Fold {
   /// from episodic memory, never re-observed, and excluded from recall's
   /// keyword archive and paired answers.
   erased: BTreeSet<u64>,
+  /// Handles genuinely credited by `Fact::Credit { used }`: distinguishes
+  /// real recall utility (`helped`) from gists that start `used = true` in
+  /// engram solely to select the slower consolidated decay curve.
+  credited: BTreeSet<u64>,
   /// Timestamp (seconds) of the last effective sleep, to deduplicate
   /// concurrent sleeps from unsynced nodes within `SLEEP_MIN_INTERVAL_SECS`.
   last_sleep_secs: Option<i64>,
@@ -563,6 +567,7 @@ impl Fold {
       recalling: BTreeSet::new(),
       gists: HashMap::new(),
       erased: BTreeSet::new(),
+      credited: BTreeSet::new(),
       last_sleep_secs: None,
       last: None,
       folded: 0,
@@ -638,6 +643,40 @@ impl Fold {
       .collect();
     out.sort_unstable();
     out
+  }
+
+  /// Handles observed for `(thread, msg)` and any image attachments on it
+  /// (`msg` or `msg:aN`).
+  pub fn find_message_and_attachments(&self, thread: &str, msg: &str) -> Vec<u64> {
+    let prefix = format!("{msg}:");
+    let mut out: Vec<u64> = self
+      .log
+      .iter()
+      .filter(|(_, e)| {
+        thread_of(&e.place) == Some(thread)
+          && msg_of(&e.place).is_some_and(|m| m == msg || m.starts_with(&prefix))
+      })
+      .map(|(&h, _)| h)
+      .collect();
+    out.sort_unstable();
+    out
+  }
+
+  /// Whether an image place's parent message (`...#mN`) was explicitly
+  /// forgotten (`Fact::Forget`), whether or not the parent message had been
+  /// observed first.
+  pub fn is_parent_erased(&self, place: &str) -> bool {
+    let Some((head, raw_msg)) = place.split_once('#') else {
+      return false;
+    };
+    let Some((base_msg, _)) = raw_msg.split_once(':') else {
+      return false;
+    };
+    let parent_place = format!("{head}#{base_msg}");
+    if self.erased.contains(&handle(&parent_place)) {
+      return true;
+    }
+    thread_of(place).is_some_and(|t| self.is_erased_message(t, base_msg))
   }
 
   /// Handles merged into `handle` (Strengthens into its episode, or a gist's
@@ -752,6 +791,9 @@ impl Fold {
           self.shown.entry(*h).or_default().push(at.secs);
         }
         if !used.is_empty() {
+          for h in used {
+            self.credited.insert(*h);
+          }
           self.mem.credit(used, true);
         }
         None
@@ -873,13 +915,16 @@ impl Fold {
       Fact::Forget { handles } => {
         for &h in handles {
           self.erased.insert(h);
+          self.credited.remove(&h);
           self.image_vectors.remove(&h);
           if let Some(r) = self.log.get(&h).and_then(|e| e.resolved) {
             self.erased.insert(r);
+            self.credited.remove(&r);
             self.image_vectors.remove(&r);
           }
           let gone = self.forget(h);
           for g in gone {
+            self.credited.remove(&g);
             self.image_vectors.remove(&g);
             self.mem.remove_episode(g);
           }
@@ -999,6 +1044,7 @@ impl Fold {
       self.vectors.remove(&h);
       self.parked.remove(&h);
       self.shown.remove(&h);
+      self.credited.remove(&h);
       if let Some(m) = self.merged.remove(&h) {
         todo.extend(m);
       }
@@ -1079,21 +1125,28 @@ impl Fold {
   }
 
   /// Whether a memory may be recalled into `thread`: not forgotten, its
-  /// (current) place neither in that thread nor in one out of memory.
+  /// (current) place neither in that thread nor in one out of memory, and
+  /// (for an image attachment) its parent message not explicitly forgotten.
   pub fn eligible(&self, h: u64, thread: Option<&str>) -> bool {
-    self.resolve(h).is_some_and(|p| match thread_of(p) {
-      Some(t) => Some(t) != thread && !self.off.contains(t),
-      None => true,
+    self.resolve(h).is_some_and(|p| {
+      if is_image_place(p) && self.is_parent_erased(p) {
+        return false;
+      }
+      match thread_of(p) {
+        Some(t) => Some(t) != thread && !self.off.contains(t),
+        None => true,
+      }
     })
   }
 
-  /// An episode's state, when the handle has one.
+  /// An episode's state, when the handle has one. `used` reflects genuine
+  /// recall credit (`Fact::Credit`), not gist birth durability.
   pub fn stats(&self, h: u64) -> Option<Stats> {
     let g = self.mem.graph();
     g.episode_of(&h).and_then(|e| g.get(e)).map(|e| Stats {
       strength: e.strength,
       count: e.count,
-      used: e.used,
+      used: e.used && self.credited.contains(&h),
     })
   }
 
@@ -1114,14 +1167,16 @@ impl Fold {
   }
 
   /// Whether an archived image `h` is eligible for visual search or recall
-  /// from `thread`: not explicitly forgotten (`Fact::Forget`), not from
-  /// `thread`, and its thread is not out of memory.
+  /// from `thread`: neither `h` nor its parent message was explicitly
+  /// forgotten (`Fact::Forget`), not from `thread`, and its thread is not out
+  /// of memory.
   pub fn image_eligible(&self, h: u64, thread: Option<&str>) -> bool {
     if self.erased.contains(&h) {
       return false;
     }
     self.log.get(&h).is_some_and(|e| {
       is_image_place(&e.place)
+        && !self.is_parent_erased(&e.place)
         && match thread_of(&e.place) {
           Some(t) => Some(t) != thread && !self.off.contains(t),
           None => false,

@@ -717,10 +717,14 @@ fn gists_are_durable_and_duplicate_or_image_clusters_are_skipped() {
   assert_eq!(f.gists(false).len(), 1);
   let gh = handle(&format!("gist:{g1}"));
   let gs = f.stats(gh).expect("gist alive");
-  assert!(gs.used, "gists start marked used for durable decay");
+  assert!(
+    !gs.used,
+    "unshown gist must not report helped before Fact::Credit"
+  );
   assert!(gs.strength >= GIST_INIT_STRENGTH);
   // Across 30 daily sleeps, the raw un-credited episode prunes while the
-  // durable gist survives with strength well above prune floor.
+  // durable gist survives with strength well above prune floor (engram's
+  // internal used flag still selects USED_STRENGTH_DECAY).
   for i in 1..=30 {
     f.apply(&At::new(format!("s{i:02}"), 0, (9 + i) * DAY), &Fact::Sleep);
   }
@@ -728,10 +732,19 @@ fn gists_are_durable_and_duplicate_or_image_clusters_are_skipped() {
     f.stats(raw_h).is_none(),
     "raw episode should prune by 30 sleeps"
   );
-  assert!(
-    f.stats(gh).is_some(),
-    "durable gist should survive 30 sleeps"
+  let gs_after = f.stats(gh).expect("durable gist should survive 30 sleeps");
+  assert!(!gs_after.used, "still not credited yet");
+  // Once genuinely credited, stats.used turns true and survives checkpointing.
+  f.apply(
+    &At::new("z1", 0, 41 * DAY),
+    &Fact::Credit {
+      shown: vec![gh],
+      used: vec![gh],
+    },
   );
+  assert!(f.stats(gh).unwrap().used, "credited gist reports helped");
+  let restored = Fold::from_bytes(&f.to_bytes()).expect("v5 round-trip");
+  assert!(restored.stats(gh).unwrap().used);
 
   // Image-only clusters never qualify for gist_due.
   let mut img_fold = Fold::new();
@@ -917,4 +930,53 @@ fn recall_uses_image_thresholds_for_living_images() {
     !hs.contains(&handle(txt_p)),
     "text in [0.30, 0.44) ccos band must still be rejected: {hits:?}"
   );
+}
+
+#[test]
+fn forgetting_parent_message_hides_its_images_while_attachment_forget_stays_scoped() {
+  let mut f = Fold::new();
+  let t1 = vector(111);
+  let t2 = vector(222);
+  let m1 = "home:t1#m1";
+  let m1_img = "home:t1#m1:a1";
+  let m2 = "home:t1#m2";
+  let m2_img = "home:t1#m2:a1";
+  let (h1, h1_img, h2, h2_img) = (handle(m1), handle(m1_img), handle(m2), handle(m2_img));
+
+  f.apply(&at("a1", 0), &observe(m1, &t1));
+  f.apply(&at("a2", 0), &observe(m1_img, &t1));
+  f.apply(&at("a3", 0), &observe(m2, &t2));
+  f.apply(&at("a4", 0), &observe(m2_img, &t2));
+
+  assert_eq!(f.find_message_and_attachments("t1", "m1"), {
+    let mut v = vec![h1, h1_img];
+    v.sort_unstable();
+    v
+  });
+
+  // Forgetting ONLY the parent text handle m1 hides m1:a1 from both living
+  // eligibility and permanent image search (even for historical forgets).
+  f.apply(&at("b1", 0), &Fact::Forget { handles: vec![h1] });
+  assert!(!f.eligible(h1_img, None));
+  assert!(!f.image_eligible(h1_img, None));
+  assert!(
+    f.search_images(
+      &near(&t1, 112, 0.1),
+      IMAGE_SEARCH_RAW_DISTANCE,
+      IMAGE_CENTERED_DISTANCE,
+      5,
+      &|h| f.image_eligible(h, None),
+    )
+    .is_empty()
+  );
+
+  // Forgetting ONLY an attachment m2:a1 hides the attachment while leaving m2 live.
+  f.apply(
+    &at("b2", 0),
+    &Fact::Forget {
+      handles: vec![h2_img],
+    },
+  );
+  assert!(!f.image_eligible(h2_img, None));
+  assert!(f.eligible(h2, None));
 }
