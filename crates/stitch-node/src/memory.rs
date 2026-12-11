@@ -156,6 +156,45 @@ fn only_of(fields: &Value, threads: &BTreeSet<String>) -> bool {
     })
 }
 
+/// Whether a message is conversational content worth observing, indexing, and
+/// recalling — excluding system messages, tool output, memory notes, and
+/// internal harness plumbing (spawned reports, wake-ups, job notices, schedule
+/// prompts, loose-ends nudges, and inter-thread relay headers).
+fn observable_message(m: &Msg) -> bool {
+  if m.role == Role::System {
+    return false;
+  }
+  if let Some(from) = m.from.as_deref()
+    && (matches!(from, "tool" | "memory" | "stitch" | "loose-ends")
+      || from.starts_with("schedule "))
+  {
+    return false;
+  }
+  if m.role == Role::User {
+    let text = message_text(&m.parts);
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("[Report ")
+      || trimmed.starts_with("[Stitch:")
+      || trimmed.starts_with("[Job ")
+      || trimmed.starts_with("[Message from thread ")
+      || trimmed.starts_with("[Schedule ")
+    {
+      return false;
+    }
+  }
+  true
+}
+
+/// Whether a memory's text is substantial enough to surface (images always
+/// pass, since their short `[an image ...]` placeholder stands for visual
+/// content matched by the vision projector).
+fn substantial_recollection(r: &Recollection) -> bool {
+  r.place
+    .split_once('#')
+    .is_some_and(|(_, m)| m.contains(':'))
+    || stitch_memory::substantial(&r.text)
+}
+
 /// A thread's cue: the user's last message, as stored, and its novelty.
 #[derive(Clone)]
 struct Cue {
@@ -811,6 +850,9 @@ impl Memory {
     let msgs = messages_and_answers(&events);
     let at = msgs.iter().position(|(m, _)| m.id == msg)?;
     let m = msgs[at].0;
+    if !observable_message(m) {
+      return None;
+    }
     let text = match image {
       Some(a) => {
         let i: usize = a.strip_prefix('a')?.parse().ok()?;
@@ -968,13 +1010,21 @@ impl Memory {
     let t = thread.as_str();
     if fresh {
       // The cortex proposes too (a mixed-topic cue never seeds the graph),
-      // eligible memories only, filtered before its limit; first in line.
+      // eligible memories only, gated and ranked by centered doc → doc
+      // distance so cone-mean chaff cannot crowd out real matches; first in
+      // line. Over-fetch slightly so filtered/insubstantial entries do not
+      // starve the budget.
       let proposed: Vec<u64> = {
         let s = self.state.lock().expect("memory lock");
         s.fold()
-          .cortex(&cue.raw, ceiling, PROPOSER_TOP, &|h| {
-            s.fold().eligible(h, Some(t))
-          })
+          .cortex_centered(
+            &cue.raw,
+            false,
+            ceiling,
+            stitch_memory::AMBIENT_CENTERED_DISTANCE,
+            PROPOSER_TOP * 2,
+            &|h| s.fold().eligible(h, Some(t)),
+          )
           .into_iter()
           .map(|(h, _)| h)
           .collect()
@@ -1011,7 +1061,7 @@ impl Memory {
         continue;
       };
       // The floor judges the memory's own words, not its paired answer.
-      if !stitch_memory::substantial(&r.text) {
+      if !substantial_recollection(&r) {
         continue;
       }
       let text = r.paired();
@@ -1019,14 +1069,15 @@ impl Memory {
         continue;
       }
       quoted.push(text.clone());
-      lines.push_str(&r.line(&cap_words(
+      let shown_text = cap_words(
         &text,
         QUOTE_WORDS,
         " (…long memory truncated; recall retrieves it in full)",
-      )));
+      );
+      lines.push_str(&r.line(&shown_text));
       shown.push(Shown {
         handle: h,
-        text,
+        text: shown_text,
         own: r.text,
       });
       measured.push(json!({"handle": hex(h), "raw": round3(raw), "centered": round3(centered)}));
@@ -1198,14 +1249,19 @@ impl Memory {
     mut shown: Vec<Shown>,
     answer: &str,
   ) -> Vec<Fact> {
-    let tool = self.with_session(thread, |s| std::mem::take(&mut s.tool_shown));
+    let (tool, cue) = self.with_session(thread, |s| {
+      (
+        std::mem::take(&mut s.tool_shown),
+        s.cue.as_ref().map(|c| c.text.clone()).unwrap_or_default(),
+      )
+    });
     for h in tool {
       if shown.iter().all(|s| s.handle != h)
         && let Some(r) = self.resolve(state, h)
       {
         shown.push(Shown {
           handle: h,
-          text: r.paired(),
+          text: cap_words(&r.paired(), QUOTE_WORDS, ""),
           own: r.text,
         });
       }
@@ -1223,7 +1279,8 @@ impl Memory {
     let used: Vec<u64> = shown
       .iter()
       .filter(|s| {
-        stitch_memory::substantial(&s.own) && stitch_memory::credit_earned(&s.text, &for_credit)
+        stitch_memory::substantial(&s.own)
+          && stitch_memory::credit_earned_with_cue(&s.text, &for_credit, &cue)
       })
       .map(|s| s.handle)
       .collect();
@@ -1294,11 +1351,9 @@ impl Memory {
         if !pick(m) || todo.len() >= HEAL_BATCH || relayed.contains(&m.id) {
           continue;
         }
-        // Not anyone's words: tools' output, memory's own notes.
-        let said = m.role != Role::System
-          && !matches!(m.from.as_deref(), Some("tool" | "memory"))
-          && !text.trim().is_empty()
-          && !stitch_memory::skip_marked(&text);
+        // Not anyone's words: tools' output, memory's own notes, harness plumbing.
+        let said =
+          observable_message(m) && !text.trim().is_empty() && !stitch_memory::skip_marked(&text);
         if said && !s.fold().knows(stitch_memory::handle(&base)) {
           let item = match cached.get(&base) {
             Some(v) => Item::Embedded(v.clone()),
@@ -1471,26 +1526,41 @@ impl Memory {
     );
     let mut meaning: Vec<(RecordId, String)> = Vec::new();
     if let Some(cue) = self.embed(query, true).await {
-      let s = self.state.lock().expect("memory lock");
-      let near = s
-        .fold()
-        .cortex(&cue, SEARCH_MAX_DISTANCE, SEARCH_DEPTH, &|h| {
-          s.fold().eligible(h, None)
-        });
-      for (h, _) in near {
-        let Some(place) = s.fold().resolve(h) else {
-          continue;
-        };
+      let near = {
+        let s = self.state.lock().expect("memory lock");
+        s.fold()
+          .cortex_centered(
+            &cue,
+            true,
+            SEARCH_MAX_DISTANCE,
+            stitch_memory::SEARCH_CENTERED_DISTANCE,
+            SEARCH_DEPTH * 2,
+            &|h| s.fold().eligible(h, None),
+          )
+          .into_iter()
+          .filter_map(|(h, _)| s.fold().resolve(h).map(str::to_owned))
+          .collect::<Vec<_>>()
+      };
+      let archive = self.archive.lock().expect("archive lock");
+      for place in near {
         let (Some(thread), Some(msg)) = (
-          stitch_memory::thread_of(place).and_then(|t| t.parse::<RecordId>().ok()),
+          stitch_memory::thread_of(&place).and_then(|t| t.parse::<RecordId>().ok()),
           place
             .split_once('#')
             .map(|(_, m)| m.split(':').next().unwrap_or(m).to_owned()),
         ) else {
           continue;
         };
-        if keep(&thread) && !meaning.iter().any(|(t, m)| *t == thread && *m == msg) {
+        let is_image = place.split_once('#').is_some_and(|(_, m)| m.contains(':'));
+        let ok = is_image
+          || archive
+            .doc(&thread, &msg)
+            .is_some_and(|d| stitch_memory::substantial(&d.text));
+        if ok && keep(&thread) && !meaning.iter().any(|(t, m)| *t == thread && *m == msg) {
           meaning.push((thread, msg));
+          if meaning.len() >= SEARCH_DEPTH {
+            break;
+          }
         }
       }
     }
@@ -1627,7 +1697,9 @@ impl Memory {
       let mut lines = String::new();
       let mut shown = Vec::new();
       for h in hits {
-        if let Some(r) = self.resolve(state, h.handle) {
+        if let Some(r) = self.resolve(state, h.handle)
+          && substantial_recollection(&r)
+        {
           lines.push_str(&r.line(&r.paired()));
           shown.push(h.handle);
         }
@@ -1981,47 +2053,100 @@ impl Memory {
     if !self.available() {
       out.push("(episodic memory is not installed on this node — showing archive only)".into());
     } else if let Some(cue) = self.embed(query, true).await {
+      let agents = {
+        let mut a = self.archive.lock().expect("archive lock");
+        a.refresh(state);
+        a.agent_threads()
+      };
       let (hits, cortex) = {
         let s = self.state.lock().expect("memory lock");
         let fold = s.fold();
-        let hits = fold.recall(&cue, &|h| fold.eligible(h, None));
-        let cortex = limit.map(|n| fold.cortex(&cue, 2.0, n, &|h| fold.eligible(h, None)));
+        let raw_hits = fold.recall(&cue, &|h| fold.eligible(h, None));
+        let hits: Vec<(stitch_memory::Hit, Option<f32>)> = user_first(raw_hits, |h| {
+          fold
+            .resolve(h.handle)
+            .and_then(stitch_memory::thread_of)
+            .is_some_and(|t| agents.contains(t))
+        })
+        .into_iter()
+        .map(|h| {
+          let ccos = fold
+            .query_centered_distance(&cue, h.handle)
+            .map(|d| 1.0 - d);
+          (h, ccos)
+        })
+        .collect();
+        let cortex = limit.map(|n| {
+          fold
+            .cortex_centered(&cue, true, 2.0, 2.0, n * 3, &|h| fold.eligible(h, None))
+            .into_iter()
+            .map(|(h, cos)| {
+              let ccos = fold.query_centered_distance(&cue, h).map(|d| 1.0 - d);
+              (h, cos, ccos)
+            })
+            .collect::<Vec<_>>()
+        });
         (hits, cortex)
       };
-      if hits.is_empty() {
+      let mut ep_lines = Vec::new();
+      let mut ep_count = 0usize;
+      for (h, ccos) in hits {
+        if self.format_inspect_hit(
+          state,
+          h.handle,
+          h.cosine,
+          ccos,
+          Some(h.associative),
+          true,
+          &mut ep_lines,
+        ) {
+          ep_count += 1;
+        }
+      }
+      if ep_count == 0 {
         out.push("Episodic memory: none".into());
       } else {
-        out.push(format!("Episodic memory ({}):", hits.len()));
-        for h in hits {
-          self.format_inspect_hit(state, h.handle, h.cosine, Some(h.associative), &mut out);
-        }
+        out.push(format!("Episodic memory ({ep_count}):"));
+        out.extend(ep_lines);
       }
       if let Some(cortex) = cortex {
         if !out.is_empty() {
           out.push(String::new());
         }
-        if cortex.is_empty() {
+        let max_n = limit.unwrap_or(0);
+        let mut cx_lines = Vec::new();
+        let mut cx_count = 0usize;
+        for (h, cos, ccos) in cortex {
+          if cx_count >= max_n {
+            break;
+          }
+          if self.format_inspect_hit(state, h, cos, ccos, None, true, &mut cx_lines) {
+            cx_count += 1;
+          }
+        }
+        if cx_count == 0 {
           out.push("Cortex: none".into());
         } else {
-          out.push(format!("Cortex (top {}):", cortex.len()));
-          for (h, cos) in cortex {
-            self.format_inspect_hit(state, h, cos, None, &mut out);
-          }
+          out.push(format!("Cortex (top {cx_count}):"));
+          out.extend(cx_lines);
         }
       }
     } else {
       out.push("(failed to encode query — showing archive only)".into());
     }
     let (off, erased_handles, erased_msgs) = self.archive_exclusions(state);
-    let archive = self
-      .archive
-      .lock()
-      .expect("archive lock")
-      .search(state, query, &|d| {
-        !off.contains(d.thread.as_str())
-          && !erased_handles.contains(&d.handle)
-          && !erased_msgs.contains(&(d.thread.to_string(), d.msg.clone()))
-      });
+    let archive = user_first(
+      self
+        .archive
+        .lock()
+        .expect("archive lock")
+        .search(state, query, &|d| {
+          !off.contains(d.thread.as_str())
+            && !erased_handles.contains(&d.handle)
+            && !erased_msgs.contains(&(d.thread.to_string(), d.msg.clone()))
+        }),
+      |d| d.agent,
+    );
     if !out.is_empty() {
       out.push(String::new());
     }
@@ -2052,14 +2177,17 @@ impl Memory {
     out
   }
 
+  #[allow(clippy::too_many_arguments)]
   fn format_inspect_hit(
     &self,
     state: &NodeState,
     h: u64,
     cos: f32,
+    ccos: Option<f32>,
     associative: Option<bool>,
+    require_substantial: bool,
     out: &mut Vec<String>,
-  ) {
+  ) -> bool {
     let (orig_place, resolved_to, shown) = {
       let s = self.state.lock().expect("memory lock");
       let fold = s.fold();
@@ -2071,13 +2199,11 @@ impl Memory {
       )
     };
     let Some(r) = self.resolve(state, h) else {
-      out.push(format!(
-        "{}  {}  (unresolved)",
-        hex(h),
-        short_place(&orig_place)
-      ));
-      return;
+      return false;
     };
+    if require_substantial && !substantial_recollection(&r) {
+      return false;
+    }
     let place = if resolved_to.is_some() {
       format!("{} -> {}", short_place(&orig_place), short_place(&r.place))
     } else {
@@ -2088,6 +2214,7 @@ impl Memory {
       Some(false) => "  cortex",
       None => "",
     };
+    let centered = ccos.map(|c| format!("  ccos={c:.2}")).unwrap_or_default();
     let stats = match r.stats {
       Some(s) => format!(
         "  seen={}x  strength={:.2}  shown={}x{}",
@@ -2104,7 +2231,7 @@ impl Memory {
       format!("  \"{}\"", r.title)
     };
     out.push(format!(
-      "{}  {}  cos={:.2}{via}{stats}  {}  {}{title}",
+      "{}  {}  cos={:.2}{centered}{via}{stats}  {}  {}{title}",
       hex(h),
       place,
       cos,
@@ -2124,6 +2251,7 @@ impl Memory {
         one_line(&cap_words(ans_text, ANSWER_WORDS, " (…)"))
       ));
     }
+    true
   }
 
   /// Lists consolidated gists (living only unless `include_forgotten`),
@@ -2760,7 +2888,7 @@ impl Archive {
       let docs = events
         .iter()
         .filter_map(|e| match e {
-          Event::Msg(m) if !matches!(m.from.as_deref(), Some("tool" | "memory")) => Some(m),
+          Event::Msg(m) if observable_message(m) => Some(m),
           _ => None,
         })
         .filter_map(|m| {
@@ -2887,6 +3015,90 @@ impl Archive {
       .map(|(s, d)| (s, d.clone()))
       .collect()
   }
+}
+
+/// A parsed memory entry from a stored `<recalled-memories>` note, for
+/// surfacing automatic injections in clients (web, TUI, FFI).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RecalledItem {
+  pub handle: String,
+  pub meta: String,
+  pub text: String,
+}
+
+/// Parses `- [id <hex>, <meta>]: <text>` items out of a `Part::Recalled` block.
+/// Falls back to bare handles when the block has an older/unrecognized format.
+pub(crate) fn parse_recalled_items(recalled: &str, handles: &[String]) -> Vec<RecalledItem> {
+  let mut items = Vec::new();
+  for line in recalled.lines() {
+    let Some(rest) = line.strip_prefix("- [") else {
+      continue;
+    };
+    let Some((bracket, text)) = rest.split_once("]: ") else {
+      continue;
+    };
+    let (handle, meta) = if let Some(after_id) = bracket.strip_prefix("id ") {
+      match after_id.split_once(", ") {
+        Some((h, m)) => (h.trim().to_owned(), m.trim().to_owned()),
+        None => (after_id.trim().to_owned(), String::new()),
+      }
+    } else {
+      (String::new(), bracket.trim().to_owned())
+    };
+    items.push(RecalledItem {
+      handle,
+      meta,
+      text: text.trim().to_owned(),
+    });
+  }
+  if items.is_empty() && !handles.is_empty() {
+    for h in handles {
+      items.push(RecalledItem {
+        handle: h.clone(),
+        meta: String::new(),
+        text: String::new(),
+      });
+    }
+  }
+  items
+}
+
+/// One-line summary of a `Part::Recalled` block for plain-text transcripts
+/// (TUI / FFI), keeping the `[memories recalled` prefix.
+pub(crate) fn recalled_summary(recalled: &str, handles: &[String]) -> String {
+  let items = parse_recalled_items(recalled, handles);
+  if items.is_empty() {
+    return "[memories recalled]\n".into();
+  }
+  let parts: Vec<String> = items
+    .iter()
+    .map(|item| {
+      let short_id = if item.handle.len() > 8 {
+        &item.handle[..8]
+      } else {
+        &item.handle
+      };
+      // Pull `"Source title"` from `in "..."` in meta if present, else snippet.
+      let label = item
+        .meta
+        .split_once("in \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(title, _)| title.to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| cap_words(&item.text, 8, "…"));
+      match (short_id.is_empty(), label.is_empty()) {
+        (false, false) => format!("{short_id} \"{label}\""),
+        (false, true) => short_id.to_owned(),
+        (true, false) => format!("\"{label}\""),
+        (true, true) => "memory".into(),
+      }
+    })
+    .collect();
+  format!(
+    "[memories recalled ({}): {}]\n",
+    items.len(),
+    parts.join(", ")
+  )
 }
 
 /// A message found by `Memory::search`.
@@ -3378,5 +3590,78 @@ mod tests {
       "erased unobserved message must stay out of recall archive:\n{}",
       m3_after.output
     );
+  }
+
+  #[test]
+  fn observable_message_filters_harness_plumbing() {
+    let mk = |role: Role, from: Option<&str>, text: &str| Msg {
+      id: "m1".into(),
+      at: Timestamp::now(),
+      role,
+      from: from.map(str::to_owned),
+      model: None,
+      parts: vec![Part::Text { text: text.into() }],
+      native: None,
+    };
+    assert!(observable_message(&mk(
+      Role::User,
+      Some("user@laptop"),
+      "What is the BTicino 506 frame?"
+    )));
+    assert!(observable_message(&mk(
+      Role::Assistant,
+      None,
+      "BTicino Living Now uses a 6-module frame."
+    )));
+    assert!(observable_message(&mk(
+      Role::Assistant,
+      Some("participant:claude:2026-12-10T100000Z-node-abcd"),
+      "Room reply"
+    )));
+    assert!(!observable_message(&mk(
+      Role::User,
+      Some("stitch"),
+      "[Report 2026-12-10T100000Z-node-abcd from node: done]"
+    )));
+    assert!(!observable_message(&mk(
+      Role::User,
+      Some("stitch"),
+      "[Stitch: the wake-up this thread set fired]"
+    )));
+    assert!(!observable_message(&mk(
+      Role::User,
+      Some("schedule 2026-12-10T100000Z-node-abcd"),
+      "Morning brief"
+    )));
+    assert!(!observable_message(&mk(
+      Role::User,
+      Some("loose-ends"),
+      "Reminder"
+    )));
+    assert!(!observable_message(&mk(
+      Role::User,
+      None,
+      "[Message from thread 2026-12-10T100000Z-node-abcd: hello]"
+    )));
+  }
+
+  #[test]
+  fn recalled_items_parse_and_summarize() {
+    let block = "<recalled-memories>\nAssociative memory surfaced these past messages.\n\
+      - [id 95ca6154484a64a7, 6d ago, claude-opus-5-5, in \"Vimar Linea shopping list\", seen 2x]: Here is the list.\n\
+      - [id 7d8a6ce13ab6606a, 1d ago, user, in \"Sicily trip\"]: Flights are booked.\n\
+      </recalled-memories>";
+    let handles = vec!["95ca6154484a64a7".to_owned(), "7d8a6ce13ab6606a".to_owned()];
+    let items = parse_recalled_items(block, &handles);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].handle, "95ca6154484a64a7");
+    assert!(items[0].meta.contains("Vimar Linea shopping list"));
+    assert_eq!(items[0].text, "Here is the list.");
+    let summary = recalled_summary(block, &handles);
+    assert_eq!(
+      summary,
+      "[memories recalled (2): 95ca6154 \"Vimar Linea shopping list\", 7d8a6ce1 \"Sicily trip\"]\n"
+    );
+    assert_eq!(recalled_summary("", &[]), "[memories recalled]\n");
   }
 }

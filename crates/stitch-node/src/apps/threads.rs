@@ -2425,11 +2425,27 @@ pub(crate) fn transcript(s: &Arc<Shared>, thread: &RecordId, window: Window) -> 
         let mut files = Vec::new();
         let mut spoken = false;
         let mut scopes: Vec<Value> = Vec::new();
+        let mut recalled: Vec<Value> = Vec::new();
         let mut room_turn = None;
         let (from, model) = (m.from.clone(), m.model.clone());
         for p in m.parts {
           match p {
             Part::Text { text: t } => text.push(t),
+            // Memories recalled unasked for this turn: surfaced as a
+            // collapsed chip in the client so the user can inspect them.
+            Part::Recalled {
+              recalled: block,
+              handles,
+              ..
+            } => {
+              for item in crate::memory::parse_recalled_items(&block, &handles) {
+                recalled.push(json!({
+                  "handle": item.handle,
+                  "meta": item.meta,
+                  "text": item.text,
+                }));
+              }
+            }
             // A participant's thread: where the room's relay stood, never
             // the room's note.
             Part::RoomTurn {
@@ -2483,6 +2499,9 @@ pub(crate) fn transcript(s: &Arc<Shared>, thread: &RecordId, window: Window) -> 
         }
         if !scopes.is_empty() {
           out.last_mut().expect("just pushed")["scopes"] = Value::Array(scopes);
+        }
+        if !recalled.is_empty() {
+          out.last_mut().expect("just pushed")["recalled"] = Value::Array(recalled);
         }
         if let Some(rt) = room_turn {
           out.last_mut().expect("just pushed")["room_turn"] = rt;

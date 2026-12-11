@@ -157,11 +157,30 @@ pub fn overlap(memory: &str, answer: &str) -> f32 {
 
 /// Whether a shown memory helped the answer (see the module docs).
 pub fn credit_earned(memory: &str, answer: &str) -> bool {
+  credit_earned_with_cue(memory, answer, "")
+}
+
+/// Whether a shown memory helped the answer beyond words already present in
+/// the user's `cue`: only distinctive tokens introduced by `memory` itself
+/// count toward credit, preventing generic topic overlap with the prompt from
+/// falsely crediting an irrelevant memory.
+pub fn credit_earned_with_cue(memory: &str, answer: &str, cue: &str) -> bool {
   let all = tokens(memory);
   if all.len() <= 1 {
     return trigram_overlap(memory, answer) >= FEEDBACK_OVERLAP;
   }
-  let words: BTreeSet<&String> = all.iter().filter(|t| is_distinctive(t)).collect();
+  let cue_words: BTreeSet<String> = if cue.is_empty() {
+    BTreeSet::new()
+  } else {
+    tokens(cue)
+      .into_iter()
+      .filter(|t| is_distinctive(t))
+      .collect()
+  };
+  let words: BTreeSet<&String> = all
+    .iter()
+    .filter(|t| is_distinctive(t) && !cue_words.contains(t.as_str()))
+    .collect();
   if words.is_empty() {
     return false;
   }
@@ -268,6 +287,21 @@ mod tests {
     assert!(credit_earned(
       "甲状腺の薬を毎朝五十マイクログラム飲んでいます",
       "毎朝五十マイクログラムの甲状腺の薬ですね"
+    ));
+    // Cue-word overlap alone earns no credit; words introduced by the memory
+    // itself carried into the answer do.
+    let cue = "why did thread permissions keep asking to edit files in the repository";
+    let noise_mem = "Report from node: thread permissions check repository files edit status";
+    let answer =
+      "The thread kept asking permissions to edit files in the repository because of scope.";
+    assert!(credit_earned(noise_mem, answer));
+    assert!(!credit_earned_with_cue(noise_mem, answer, cue));
+    let helpful_mem = "Italian 506 rectangular wall box fits BTicino Living Now 6-module frame";
+    let helpful_ans = "For a 506 rectangular box, BTicino Living Now uses a 6-module frame.";
+    assert!(credit_earned_with_cue(
+      helpful_mem,
+      helpful_ans,
+      "what supports a 6 plugs box?"
     ));
   }
 

@@ -9,7 +9,7 @@ use engram::IdentityStore;
 use crate::{At, Entry, Fact, Fold, Kind, Mem, center, configure};
 
 const MAGIC: &[u8; 4] = b"SFLD";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 
 #[derive(Default)]
 struct W(Vec<u8>);
@@ -215,6 +215,13 @@ impl Fold {
       w.str(text);
     }
     w.handles(self.erased.iter().copied());
+    match self.last_sleep_secs {
+      None => w.u8(0),
+      Some(s) => {
+        w.u8(1);
+        w.i64(s);
+      }
+    }
     match &self.last {
       None => w.u8(0),
       Some((r, p)) => {
@@ -280,6 +287,11 @@ impl Fold {
       .map(|_| Some((r.u64()?, r.str()?)))
       .collect::<Option<HashMap<u64, String>>>()?;
     let erased = r.handles()?.into_iter().collect();
+    let last_sleep_secs = match r.u8()? {
+      0 => None,
+      1 => Some(r.i64()?),
+      _ => return None,
+    };
     let last = match r.u8()? {
       0 => None,
       1 => Some((r.str()?, r.u32()?)),
@@ -302,6 +314,7 @@ impl Fold {
       recalling,
       gists,
       erased,
+      last_sleep_secs,
       last,
       folded,
     })

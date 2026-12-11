@@ -643,3 +643,128 @@ fn forget_of_superseded_base_also_erases_resolved_target() {
   assert!(f.is_erased(h1) && f.is_erased(h2));
   assert!(f.entry(h1).unwrap().forgotten && f.entry(h2).unwrap().forgotten);
 }
+
+#[test]
+fn concurrent_sleeps_within_window_are_deduplicated_and_settle_cleanly() {
+  let mut f = Fold::new();
+  let p = place(1, 1);
+  let h = handle(&p);
+  f.apply(&At::new("a1", 0, 100), &observe(&p, &vector(11)));
+  let s0 = f.stats(h).unwrap().strength;
+  // First sleep decays once.
+  f.apply(&At::new("s1", 0, 100 + DAY), &Fact::Sleep);
+  let s1 = f.stats(h).unwrap().strength;
+  assert!(
+    (s1 - s0 * STRENGTH_DECAY).abs() < 1e-5,
+    "expected one decay: {s0} -> {s1}"
+  );
+  // Concurrent peer sleep 1 hour later is ignored (no double decay), and
+  // checkpoint round-trips byte-for-byte.
+  f.apply(&At::new("s2", 0, 100 + DAY + 3600), &Fact::Sleep);
+  let s2 = f.stats(h).unwrap().strength;
+  assert!(
+    (s2 - s1).abs() < 1e-6,
+    "duplicate sleep decayed: {s1} -> {s2}"
+  );
+  let bytes = f.to_bytes();
+  let back = Fold::from_bytes(&bytes).expect("round-trips");
+  assert_eq!(back.to_bytes(), bytes);
+  // Another sleep >20h after the first effective sleep decays again.
+  f.apply(
+    &At::new("s3", 0, 100 + DAY + SLEEP_MIN_INTERVAL_SECS),
+    &Fact::Sleep,
+  );
+  let s3 = f.stats(h).unwrap().strength;
+  assert!((s3 - s1 * STRENGTH_DECAY).abs() < 1e-5);
+}
+
+#[test]
+fn gists_are_durable_and_duplicate_or_image_clusters_are_skipped() {
+  let mut f = Fold::new();
+  let topic = vector(88);
+  let raw_p = place(9, 1);
+  let raw_h = handle(&raw_p);
+  f.apply(&At::new("a0", 0, 0), &observe(&raw_p, &vector(89)));
+  let mut kept = Vec::new();
+  for i in 1..=GIST_MIN_MEMBERS as u64 {
+    let p = place(1, i);
+    f.apply(
+      &At::new(format!("b{i}"), 0, i as i64),
+      &observe(&p, &near(&topic, 100 + i, 0.25)),
+    );
+    kept.push(handle(&p));
+  }
+  let g1 = "Consolidated durable topic summary.";
+  f.apply(
+    &At::new("g1", 0, 8 * DAY),
+    &Fact::Gist {
+      text: g1.into(),
+      embedding: pack(&topic),
+      kept: kept.clone(),
+      dropped: vec![],
+    },
+  );
+  // Concurrent duplicate gist for the same already-resolved cluster is ignored.
+  f.apply(
+    &At::new("g2", 0, 8 * DAY + 60),
+    &Fact::Gist {
+      text: "Duplicate summary of the same cluster.".into(),
+      embedding: pack(&topic),
+      kept: kept.clone(),
+      dropped: vec![],
+    },
+  );
+  assert_eq!(f.gists(false).len(), 1);
+  let gh = handle(&format!("gist:{g1}"));
+  let gs = f.stats(gh).expect("gist alive");
+  assert!(gs.used, "gists start marked used for durable decay");
+  assert!(gs.strength >= GIST_INIT_STRENGTH);
+  // Across 30 daily sleeps, the raw un-credited episode prunes while the
+  // durable gist survives with strength well above prune floor.
+  for i in 1..=30 {
+    f.apply(&At::new(format!("s{i:02}"), 0, (9 + i) * DAY), &Fact::Sleep);
+  }
+  assert!(
+    f.stats(raw_h).is_none(),
+    "raw episode should prune by 30 sleeps"
+  );
+  assert!(
+    f.stats(gh).is_some(),
+    "durable gist should survive 30 sleeps"
+  );
+
+  // Image-only clusters never qualify for gist_due.
+  let mut img_fold = Fold::new();
+  let img_topic = vector(303);
+  for i in 1..=GIST_MIN_MEMBERS as u64 {
+    let p = format!("home:t2#m{i}:a0");
+    img_fold.apply(
+      &At::new(format!("i{i}"), 0, i as i64),
+      &observe(&p, &near(&img_topic, 400 + i, 0.25)),
+    );
+  }
+  assert!(
+    img_fold.gist_due(10 * DAY).is_empty(),
+    "image-only cluster must not trigger gist_due"
+  );
+}
+
+#[test]
+fn cortex_centered_rejects_cone_mean_chaff() {
+  let mut f = Fold::new();
+  let topic = vector(77);
+  let target = place(1, 1);
+  let chaff = place(2, 1);
+  // A cone-mean vector sits close to doc_center in raw cosine to everything,
+  // but has near-zero residual once centered.
+  let mut cone_mean = center().doc_center.clone();
+  stitch_llama::normalize(&mut cone_mean);
+  f.apply(&at("a1", 0), &observe(&chaff, &cone_mean));
+  f.apply(&at("a2", 0), &observe(&target, &near(&topic, 78, 0.2)));
+  let hits = f.cortex_centered(&near(&topic, 79, 0.2), false, 0.4, 0.49, 5, &|_| true);
+  assert_eq!(hits.first().map(|(h, _)| *h), Some(handle(&target)));
+  assert!(
+    hits.iter().all(|(h, _)| *h != handle(&chaff)),
+    "cone-mean chaff must be rejected by centered distance: {hits:?}"
+  );
+}

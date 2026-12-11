@@ -75,6 +75,13 @@ pub const FUSION_TOP: usize = 3;
 /// memory, or one it is linked to, must reach (0.65 → 0.340).
 pub const FUSION_MAX_DISTANCE: f32 = 0.327;
 pub const DELIBERATE_FLOOR_DISTANCE: f32 = 0.340;
+/// Centered cosine distances (`query - query_center` vs `doc - doc_center`)
+/// for deliberate recall and user search: raw cosine in EmbeddingGemma 2's
+/// anisotropic cone puts short reactive chaff ("Send pls") at raw cos ≈ 0.71
+/// against unrelated queries; centering separates genuine matches from cone
+/// mean noise.
+pub const DELIBERATE_CENTERED_DISTANCE: f32 = 0.56;
+pub const SEARCH_CENTERED_DISTANCE: f32 = 0.60;
 /// Cosine distances, stored message → stored content, for unasked recall,
 /// adapted to the cue's novelty: an established topic is strict
 /// (0.55 → 0.310), the middle is fusion's (0.60 → 0.322), new territory
@@ -108,6 +115,17 @@ pub const ANSWER_WORDS: usize = 80;
 pub const SAME_THREAD_DUP_OVERLAP: f32 = 0.5;
 /// Strength kept by a dismissed or freeloading memory.
 pub const PENALIZE_FACTOR: f32 = 0.5;
+/// Sleep decay per cycle: raw episodes (0.95 → ~24 sleeps / ~20 days from
+/// strength 1.0 before pruning at 0.30) and used/consolidated episodes
+/// (0.985 → ~105 days for a gist born at 2.0).
+pub const STRENGTH_DECAY: f32 = 0.95;
+pub const USED_STRENGTH_DECAY: f32 = 0.985;
+/// Initial minimum strength for a REM-consolidated gist.
+pub const GIST_INIT_STRENGTH: f32 = 2.0;
+/// Minimum seconds between effective sleeps in the fold: concurrent sleeps
+/// written by unsynced peers within this window are deduplicated so multi-node
+/// fleets do not double-decay.
+pub const SLEEP_MIN_INTERVAL_SECS: i64 = 20 * 3600;
 /// Sleep audit: shown this often and never helped; or, having helped once,
 /// shown this often in the last fourteen days.
 pub const PENALIZE_INJECTIONS: usize = 3;
@@ -375,6 +393,8 @@ fn configure(mem: &mut Mem) {
   mem.params.recall_anchor = RECALL_ANCHOR;
   mem.params.recall_floor = RECALL_FLOOR;
   mem.params.surface_threshold = SURFACE_THRESHOLD;
+  mem.params.strength_decay = STRENGTH_DECAY;
+  mem.params.used_strength_decay = USED_STRENGTH_DECAY;
   mem.gate.dup_jaccard = DUP_JACCARD;
   mem.gate.link_jaccard = LINK_JACCARD;
 }
@@ -384,9 +404,10 @@ fn configure(mem: &mut Mem) {
 /// under another is discarded.
 pub fn tuning_tag() -> u64 {
   let t = format!(
-    "fold-2|{K}|{DUP_JACCARD}|{LINK_JACCARD}|{RECALL_ANCHOR}|{RECALL_FLOOR}|{SURFACE_THRESHOLD}|\
+    "fold-3|{K}|{DUP_JACCARD}|{LINK_JACCARD}|{RECALL_ANCHOR}|{RECALL_FLOOR}|{SURFACE_THRESHOLD}|\
      {SAME_THREAD_DUP_OVERLAP}|{PENALIZE_FACTOR}|{PENALIZE_INJECTIONS}|{PENALIZE_USED_INJECTIONS}|\
-     {PENALIZE_WINDOW_SECS}|{:016x}|{}",
+     {PENALIZE_WINDOW_SECS}|{STRENGTH_DECAY}|{USED_STRENGTH_DECAY}|{GIST_INIT_STRENGTH}|\
+     {SLEEP_MIN_INTERVAL_SECS}|{:016x}|{}",
     center().tag_u64,
     center().dim,
   );
@@ -496,6 +517,9 @@ pub struct Fold {
   /// from episodic memory, never re-observed, and excluded from recall's
   /// keyword archive and paired answers.
   erased: BTreeSet<u64>,
+  /// Timestamp (seconds) of the last effective sleep, to deduplicate
+  /// concurrent sleeps from unsynced nodes within `SLEEP_MIN_INTERVAL_SECS`.
+  last_sleep_secs: Option<i64>,
   last: Option<(String, u32)>,
   folded: usize,
 }
@@ -521,6 +545,7 @@ impl Fold {
       recalling: BTreeSet::new(),
       gists: HashMap::new(),
       erased: BTreeSet::new(),
+      last_sleep_secs: None,
       last: None,
       folded: 0,
     }
@@ -717,6 +742,17 @@ impl Fold {
         None
       }
       Fact::Sleep => {
+        // Deduplicate concurrent sleeps written by unsynced peers within
+        // `SLEEP_MIN_INTERVAL_SECS`, still settling so checkpoints at every
+        // `Fact::Sleep` match a fold from scratch bit for bit.
+        if self
+          .last_sleep_secs
+          .is_some_and(|prev| at.secs.saturating_sub(prev) < SLEEP_MIN_INTERVAL_SECS)
+        {
+          self.settle();
+          return None;
+        }
+        self.last_sleep_secs = Some(at.secs);
         // The audit first, so a knock decays and prunes in this cycle.
         for h in self.freeloaders(at.secs) {
           self.mem.penalize_episode(h, PENALIZE_FACTOR);
@@ -737,20 +773,31 @@ impl Fold {
         if embedding.len() != center().dim {
           return None;
         }
+        // Concurrent sleeps on two nodes can condense the same cluster twice:
+        // if every kept member already resolves to an existing living gist,
+        // skip the duplicate.
+        if !kept.is_empty()
+          && kept
+            .iter()
+            .all(|h| self.resolve(*h).is_some_and(|p| p.starts_with("gist:")))
+        {
+          return None;
+        }
         let gh = handle(&format!("gist:{text}"));
-        // The gist inherits what its kept fragments earned.
-        let (mut strength, mut count, mut used) = (1.0f32, 0u32, false);
+        // Consolidated semantic memory starts durable (`used = true`, strength
+        // at least `GIST_INIT_STRENGTH`) so it uses the slower decay curve and
+        // inherits any higher strength/count its kept fragments earned.
+        let (mut strength, mut count) = (GIST_INIT_STRENGTH, 0u32);
         for h in kept.iter().filter(|&&h| h != gh) {
           if let Some(s) = self.stats(*h) {
             strength = strength.max(s.strength);
             count += s.count;
-            used |= s.used;
           }
         }
         let doc = centered(&unpack(embedding), &center().doc_center);
         self
           .mem
-          .upsert_episode(&doc, gh, strength, count.max(1), used);
+          .upsert_episode(&doc, gh, strength, count.max(1), true);
         self.gists.insert(gh, text.clone());
         self.log.insert(
           gh,
@@ -1036,16 +1083,16 @@ impl Fold {
     self.vectors.get(&h).or_else(|| self.parked.get(&h))
   }
 
-  /// `distance` with both sides centered (see `AMBIENT_CENTERED_DISTANCE`).
-  pub fn centered_distance(&self, cue: &[f32], h: u64) -> Option<f32> {
-    let c = &center().doc_center;
-    let v = self.vector(h)?;
-    if cue.len() != c.len() || v.len() != c.len() {
+  /// Centered cosine distance between `cue` (centered by `cue_center`) and
+  /// stored vector `v` (centered by `doc_center`).
+  fn centered_pair(cue: &[f32], cue_center: &[f32], v: &[i8]) -> Option<f32> {
+    let dc = &center().doc_center;
+    if cue.len() != cue_center.len() || v.len() != dc.len() {
       return None;
     }
     let (mut d, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
-    for ((x, &y), m) in cue.iter().zip(v).zip(c) {
-      let (x, y) = (x - m, f32::from(y) / 127.0 - m);
+    for ((x, &y), (cm, dm)) in cue.iter().zip(v).zip(cue_center.iter().zip(dc)) {
+      let (x, y) = (x - cm, f32::from(y) / 127.0 - dm);
       d += x * y;
       na += x * x;
       nb += y * y;
@@ -1053,7 +1100,21 @@ impl Fold {
     Some(1.0 - d / (na * nb).sqrt().max(1e-9))
   }
 
-  /// The closest memories to `cue` within `max_distance` that `keep`
+  /// `distance` with both sides centered by `doc_center` (for ambient
+  /// doc → doc recall; see `AMBIENT_CENTERED_DISTANCE`).
+  pub fn centered_distance(&self, cue: &[f32], h: u64) -> Option<f32> {
+    let v = self.vector(h)?;
+    Self::centered_pair(cue, &center().doc_center, v)
+  }
+
+  /// `distance` with `query` centered by `query_center` and the stored memory
+  /// centered by `doc_center` (for deliberate query → doc recall and search).
+  pub fn query_centered_distance(&self, query: &[f32], h: u64) -> Option<f32> {
+    let v = self.vector(h)?;
+    Self::centered_pair(query, &center().query_center, v)
+  }
+
+  /// The closest memories to `cue` within `max_distance` (raw) that `keep`
   /// allows, filtered before the limit; ties broken by handle. Only
   /// memories eligible somewhere are scanned (not forgotten, not of a
   /// thread out of memory): `keep` decides among them.
@@ -1076,30 +1137,85 @@ impl Fold {
     out
   }
 
+  /// Like `cortex`, but gates on both raw and centered distance and ranks by
+  /// centered cosine (highest first), returning `(handle, raw_cosine)`.
+  /// `query`: true for `QUERY_PREFIX` cues (`query_center`), false for
+  /// `DOC_PREFIX` cues (`doc_center`).
+  pub fn cortex_centered(
+    &self,
+    cue: &[f32],
+    query: bool,
+    max_raw_distance: f32,
+    max_centered_distance: f32,
+    top: usize,
+    keep: &dyn Fn(u64) -> bool,
+  ) -> Vec<(u64, f32)> {
+    let cc = if query {
+      &center().query_center
+    } else {
+      &center().doc_center
+    };
+    let mut out: Vec<(u64, f32, f32)> = self
+      .vectors
+      .iter()
+      .filter(|(h, _)| keep(**h))
+      .filter_map(|(h, v)| {
+        let raw_cos = cosine_i8(cue, v);
+        if 1.0 - raw_cos > max_raw_distance {
+          return None;
+        }
+        let cdist = Self::centered_pair(cue, cc, v)?;
+        if cdist > max_centered_distance {
+          return None;
+        }
+        Some((*h, raw_cos, cdist))
+      })
+      .collect();
+    out.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
+    out.truncate(top);
+    out
+      .into_iter()
+      .map(|(h, raw_cos, _)| (h, raw_cos))
+      .collect()
+  }
+
   /// A deliberate recall of `query` (a raw, int8 round-tripped query
   /// embedding): the graph's associations at full demand, fused with the
   /// closest stored content; a memory survives only when it, or one it is
-  /// linked to, is within the relevance floor. `keep` hides handles (the
-  /// current thread's, those out of memory). The graph is not touched.
+  /// linked to, is within the raw and centered relevance floor. `keep` hides
+  /// handles (the current thread's, those out of memory). The graph is not
+  /// touched.
   pub fn recall(&self, query: &[f32], keep: &dyn Fn(u64) -> bool) -> Vec<Hit> {
     if query.len() != center().dim || (self.vectors.is_empty() && self.parked.is_empty()) {
       return Vec::new();
     }
     let q = centered(query, &center().query_center);
     let mut copy = self.mem.clone();
+    // Over-fetch before filtering by `keep` so same-thread or excluded
+    // episodes do not crowd out associative hits.
     let mut handles: Vec<(u64, bool)> = copy
-      .recall_with_demand(&q, 1.0, RECALL_TOP)
+      .recall_with_demand(&q, 1.0, RECALL_TOP * 4)
       .into_iter()
       .filter(|h| keep(*h))
+      .take(RECALL_TOP)
       .map(|h| (h, true))
       .collect();
-    for (h, _) in self.cortex(query, FUSION_MAX_DISTANCE, FUSION_TOP, keep) {
+    for (h, _) in self.cortex_centered(
+      query,
+      true,
+      FUSION_MAX_DISTANCE,
+      DELIBERATE_CENTERED_DISTANCE,
+      FUSION_TOP,
+      keep,
+    ) {
       if !handles.iter().any(|(x, _)| *x == h) {
         handles.push((h, false));
       }
     }
     // The relevance floor: associative leaps ride on a relevant seed, any
-    // remembered memory (one aside too).
+    // remembered memory (one aside too), verified under both raw and centered
+    // query → doc distance.
+    let qc = &center().query_center;
     let near: BTreeSet<u64> = self
       .vectors
       .iter()
@@ -1107,6 +1223,7 @@ impl Fold {
       .filter(|(h, v)| {
         self.log.get(h).is_some_and(|e| !e.forgotten)
           && 1.0 - cosine_i8(query, v) <= DELIBERATE_FLOOR_DISTANCE
+          && Self::centered_pair(query, qc, v).is_some_and(|d| d <= DELIBERATE_CENTERED_DISTANCE)
       })
       .map(|(h, _)| *h)
       .collect();
@@ -1163,11 +1280,20 @@ impl Fold {
   /// its strongest members (at most `GIST_MAX_FRAGMENTS`), none from a
   /// thread out of memory. Empty when none is due.
   pub fn gist_due(&self, now: i64) -> Vec<u64> {
-    let alive = |h: u64| self.mem.graph().episode_of(&h).is_some();
+    let is_image = |h: u64| {
+      self
+        .resolve(h)
+        .and_then(msg_of)
+        .is_some_and(|m| m.contains(':'))
+    };
+    let alive = |h: u64| self.mem.graph().episode_of(&h).is_some() && !is_image(h);
     let mut adj: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-    // Over the living episodes, not the whole log.
+    // Over the living non-image episodes, not the whole log.
     for (_, ep) in self.mem.graph().iter() {
       let h = ep.payload;
+      if is_image(h) {
+        continue;
+      }
       if let Some(e) = self.log.get(&h)
         && let Some(t) = e.target
         && matches!(e.kind, Kind::Link | Kind::Strengthen)

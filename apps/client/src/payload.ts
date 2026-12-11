@@ -162,9 +162,16 @@ export interface ActionButton {
   wake: boolean;
 }
 
+/** A memory injected automatically into a user turn (design §2.9). */
+export interface RecalledMemory {
+  handle: string;
+  meta: string;
+  text: string;
+}
+
 /** A transcript entry; `n` numbers the lineage's events. */
 export type TranscriptEntry =
-  | { n: number; id?: string; /** The message's durable name, `<thread>#<id>` (also for an earlier thread's of a compaction chain, and a fork's past): what a digest's items cite. */ mid?: string | null; /** Of a fork's past: whether the fork's model reads it. */ inherited?: boolean; /** Of the history a fork continues (design §2.15): read-only here, from `source`. */ ancestor?: boolean; source?: PastSource; /** Of a conversation another user shared (design §2.31). */ shared?: boolean; kind: "user" | "assistant"; from: string | null; at: string; text: string; images: ImageRef[]; files?: FileRef[]; /** Said in a voice call (design §2.26): a transcription, marked. */ spoken?: boolean; /** Threads and efforts attached to it (design §2.27): chips; their briefing is the model's, not shown. */ scopes?: ScopeChip[]; /** A room's reply: who said it (design §2.27). */ speaker?: Speaker; /** A participant's relayed room message. */ room_turn?: RoomTurnRef; /** Sent from here, not yet in the node's transcript. */ pending?: boolean; /** Where it stands meanwhile (transcript/outbox.ts). */ outgoing?: import("./transcript/outbox").Outgoing; /** Why it was not sent. */ failed?: string }
+  | { n: number; id?: string; /** The message's durable name, `<thread>#<id>` (also for an earlier thread's of a compaction chain, and a fork's past): what a digest's items cite. */ mid?: string | null; /** Of a fork's past: whether the fork's model reads it. */ inherited?: boolean; /** Of the history a fork continues (design §2.15): read-only here, from `source`. */ ancestor?: boolean; source?: PastSource; /** Of a conversation another user shared (design §2.31). */ shared?: boolean; kind: "user" | "assistant"; from: string | null; at: string; text: string; images: ImageRef[]; files?: FileRef[]; /** Said in a voice call (design §2.26): a transcription, marked. */ spoken?: boolean; /** Threads and efforts attached to it (design §2.27): chips; their briefing is the model's, not shown. */ scopes?: ScopeChip[]; /** Memories recalled automatically for this turn (design §2.9). */ recalled?: RecalledMemory[]; /** A room's reply: who said it (design §2.27). */ speaker?: Speaker; /** A participant's relayed room message. */ room_turn?: RoomTurnRef; /** Sent from here, not yet in the node's transcript. */ pending?: boolean; /** Where it stands meanwhile (transcript/outbox.ts). */ outgoing?: import("./transcript/outbox").Outgoing; /** Why it was not sent. */ failed?: string }
   | {
       n: number;
       inherited?: boolean;

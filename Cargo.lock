@@ -1954,7 +1954,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 [[package]]
 name = "engram-fit"
 version = "0.1.0"
-source = "git+https://github.com/sinkingsugar/engram#6a23bab696745d22c2fc964e943eeee3e45f61d0"
+source = "git+https://github.com/sinkingsugar/engram#8d63877477d1c5659e19d3b3318ab51243b5a439"
 dependencies = [
  "anyhow",
  "clap",
@@ -1967,7 +1967,7 @@ dependencies = [
 [[package]]
 name = "engram-gate"
 version = "0.1.0"
-source = "git+https://github.com/sinkingsugar/engram#6a23bab696745d22c2fc964e943eeee3e45f61d0"
+source = "git+https://github.com/sinkingsugar/engram#8d63877477d1c5659e19d3b3318ab51243b5a439"
 
 [[package]]
 name = "enum-assoc"

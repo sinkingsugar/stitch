@@ -5171,7 +5171,9 @@ fn push_shown(e: Event, out: &mut Vec<Shown>) {
             continue;
           }
           Part::Context { .. } => "[instructions updated]\n".into(),
-          Part::Recalled { .. } => "[memories recalled]\n".into(),
+          Part::Recalled {
+            recalled, handles, ..
+          } => crate::memory::recalled_summary(recalled, handles),
           // Chips in clients (`scopes`); a line in the plain
           // transcript, never the briefing itself.
           Part::Scope { scopes: items, .. } => {

@@ -23,6 +23,7 @@ import { actionBlocks, replyBlocks } from "./transcript/suggested";
 import { timeBanners } from "./transcript/timestamps";
 import { Actions } from "./transcript/Actions";
 import { ScopeChips } from "./transcript/ScopePicker";
+import { RecalledChips } from "./transcript/RecalledChips";
 import { chipsOf } from "./scopes";
 import { ScreenModal } from "./screen/ScreenModal";
 import { desktopHandoffOf, openScreen } from "./screen/state";
@@ -164,7 +165,7 @@ function Item({ e }: { e: Entry }) {
     case "user": {
       const line = e.pending ? O.said(e, !!S.room.value) : null;
       const cls = "msg user" + (e.pending && e.outgoing !== "running" ? " pending" : "") + (e.outgoing === "failed" ? " failed" : "") + (e.spoken ? " spoken" : "");
-      return <div class={cls}><RoomTag e={e} />{e.spoken && <Said />}<ScopeChips scopes={e.scopes} />{e.text && <Md text={e.text} />}<Images images={e.images} /><Files files={e.files} />{line && <div class={"sending " + (e.outgoing ?? "")}>{line}</div>}</div>;
+      return <div class={cls}><RoomTag e={e} />{e.spoken && <Said />}<ScopeChips scopes={e.scopes} /><RecalledChips items={e.recalled} />{e.text && <Md text={e.text} />}<Images images={e.images} /><Files files={e.files} />{line && <div class={"sending " + (e.outgoing ?? "")}>{line}</div>}</div>;
     }
     case "assistant": return <div class={"msg asst" + (e.speaker ? " spoke" : "")} style={e.speaker ? `--sc:${speakerColor(e.speaker.slug)}` : undefined}>{e.speaker && <SpeakerHead s={e.speaker} />}<Md text={e.text} /><Images images={e.images} /><Files files={e.files} /></div>;
     case "live-assistant":

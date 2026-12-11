@@ -6,7 +6,8 @@
 use std::path::PathBuf;
 
 use stitch_memory::{
-  At, Encoder, Fact, Fold, ModelFiles, PROPOSER_TOP, ambient_ceiling, handle, pack,
+  AMBIENT_CENTERED_DISTANCE, At, Encoder, Fact, Fold, ModelFiles, PROPOSER_TOP, ambient_ceiling,
+  handle, pack,
 };
 
 fn observe(place: &str, v: &[f32]) -> Fact {
@@ -72,6 +73,25 @@ fn what_was_said_comes_back_to_a_question() {
   let nothing = ask("what is the boiling point of tungsten?");
   assert!(nothing.is_empty(), "unrelated: {nothing:?}");
 
+  // Short reactive chaff sits near the cone center in raw cosine, but
+  // centered query -> doc distance must reject it on unrelated queries.
+  for (i, chaff) in ["Send pls", "Send it now", "yeah go ahead let's wrap"]
+    .iter()
+    .enumerate()
+  {
+    let v = enc.document(chaff).unwrap();
+    fold.apply(
+      &At::new(format!("r01{i}"), 0, 0),
+      &observe(&format!("home:chaff#m{i}"), &v),
+    );
+  }
+  let chaff_cue = enc.query("KrisFlyer miles balance").unwrap();
+  let chaff_hits = fold.recall(&chaff_cue, &|_| true);
+  assert!(
+    chaff_hits.is_empty(),
+    "unrelated query must not recall short reactive chaff: {chaff_hits:?}"
+  );
+
   // Unasked, the user's message (embedded as it will be stored) is the
   // cue, under the ceiling its novelty sets: a close match is volunteered,
   // an unrelated message volunteers nothing.
@@ -79,7 +99,14 @@ fn what_was_said_comes_back_to_a_question() {
     let cue = enc.document(text).unwrap();
     let novelty = fold.peek("home:u#m1", &cue, 0.0).novelty;
     let (ceiling, _) = ambient_ceiling(novelty);
-    fold.cortex(&cue, ceiling, PROPOSER_TOP, &|_| true)
+    fold.cortex_centered(
+      &cue,
+      false,
+      ceiling,
+      AMBIENT_CENTERED_DISTANCE,
+      PROPOSER_TOP,
+      &|_| true,
+    )
   };
   let volunteered = unasked("remind me what we decided for the lead sheet chord export layout");
   eprintln!("volunteered: {volunteered:?}");
