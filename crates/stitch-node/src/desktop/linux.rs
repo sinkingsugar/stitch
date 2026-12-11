@@ -212,6 +212,10 @@ struct HyprMonitor {
   height: u32,
   #[serde(default = "one_f64")]
   scale: f64,
+  #[serde(default, rename = "activeWorkspace")]
+  active_workspace: HyprWorkspace,
+  #[serde(default, rename = "specialWorkspace")]
+  special_workspace: HyprWorkspace,
 }
 
 fn one_f64() -> f64 {
@@ -230,9 +234,31 @@ struct HyprClient {
   workspace: HyprWorkspace,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct HyprWorkspace {
+  #[serde(default)]
+  id: i64,
+  #[serde(default)]
   name: String,
+}
+
+/// Whether a window's pixels are on a display: a capture is a screen region,
+/// so a window on a workspace no monitor shows (or a hidden one) would give
+/// whatever else is at its coordinates. A special workspace's id is 0 when
+/// none is shown.
+fn window_shown(c: &HyprClient, monitors: &[HyprMonitor]) -> Result<(), String> {
+  let shown = !c.hidden
+    && monitors.iter().any(|m| {
+      m.active_workspace.id == c.workspace.id
+        || (m.special_workspace.id != 0 && m.special_workspace.id == c.workspace.id)
+    });
+  if shown {
+    return Ok(());
+  }
+  Err(format!(
+    "window {} is on workspace {}, which no display shows: it cannot be captured until it is shown (a desktop_act on it without wait_change_ms or expose_ms focuses it first)",
+    c.address, c.workspace.name
+  ))
 }
 
 struct Geometry {
@@ -543,6 +569,21 @@ impl LinuxBackend {
     (0, 0, w, h)
   }
 
+  /// Refuses a capture of a window target that no display shows.
+  async fn ensure_shown(target_id: &str) -> Result<(), String> {
+    let Some(addr) = target_id.strip_prefix("window:") else {
+      return Ok(());
+    };
+    let (Some(clients), Some(monitors)) = (Self::hypr_clients().await, Self::hypr_monitors().await)
+    else {
+      return Ok(());
+    };
+    match clients.iter().find(|c| c.address == addr) {
+      Some(c) => window_shown(c, &monitors),
+      None => Ok(()),
+    }
+  }
+
   async fn resolve_geometry(&self, target_id: &str) -> Result<Geometry, String> {
     if let Some(name) = target_id.strip_prefix("display:") {
       if name == "default" {
@@ -837,6 +878,7 @@ impl SurfaceBackend for LinuxBackend {
   ) -> BackendFuture<'_, Result<CapturedFrame, String>> {
     let target_id = target_id.to_owned();
     Box::pin(async move {
+      Self::ensure_shown(&target_id).await?;
       let geom = self.resolve_geometry(&target_id).await?;
       let (args, scale) = grim_args(&geom, max_width, quality);
       // Shrinking: a raw capture, shrunk and encoded here (grim's own
@@ -924,6 +966,7 @@ impl SurfaceBackend for LinuxBackend {
   ) -> BackendFuture<'_, Result<PixelFrame, String>> {
     let target_id = target_id.to_owned();
     Box::pin(async move {
+      Self::ensure_shown(&target_id).await?;
       let geom = self.resolve_geometry(&target_id).await?;
       let args = grim_raw_args(&geom);
       let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1077,6 +1120,36 @@ impl SurfaceBackend for LinuxBackend {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  const MONITORS: &str = r#"[{"id":0,"name":"DP-1","description":"d","x":0,"y":0,"width":3840,"height":2160,"scale":2.0,
+    "activeWorkspace":{"id":1,"name":"1"},"specialWorkspace":{"id":-98,"name":"special:magic"}},
+    {"id":1,"name":"DP-2","x":3840,"y":0,"width":1920,"height":1080,
+    "activeWorkspace":{"id":3,"name":"3"},"specialWorkspace":{"id":0,"name":""}}]"#;
+
+  fn client(ws_id: i64, ws: &str, hidden: bool) -> HyprClient {
+    serde_json::from_str(&format!(
+      r#"{{"address":"0xa","mapped":true,"hidden":{hidden},"at":[0,0],"size":[10,10],
+      "workspace":{{"id":{ws_id},"name":"{ws}"}},"class":"c","title":"t"}}"#
+    ))
+    .unwrap()
+  }
+
+  #[test]
+  fn window_shown_only_on_displayed_workspaces() {
+    let m: Vec<HyprMonitor> = serde_json::from_str(MONITORS).unwrap();
+    assert!(window_shown(&client(1, "1", false), &m).is_ok());
+    assert!(window_shown(&client(3, "3", false), &m).is_ok());
+    assert!(window_shown(&client(-98, "special:magic", false), &m).is_ok());
+    let err = window_shown(&client(2, "2", false), &m).unwrap_err();
+    assert!(err.contains("workspace 2") && err.contains("no display shows"));
+    assert!(window_shown(&client(1, "1", true), &m).is_err());
+    // an unshown special workspace (id 0 on its monitor) matches nothing
+    assert!(window_shown(&client(0, "special:x", false), &m).is_err());
+    // older JSON without the workspace fields still parses
+    let old: Vec<HyprMonitor> =
+      serde_json::from_str(r#"[{"name":"A","x":0,"y":0,"width":1,"height":1}]"#).unwrap();
+    assert!(window_shown(&client(1, "1", false), &old).is_err());
+  }
 
   /// A window target (a nested gamescope's frame, as on a two-4K-display
   /// Hyprland desktop, 2026-12-04): captured at its logical size whatever
