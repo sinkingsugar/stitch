@@ -81,6 +81,79 @@ pub(crate) fn unsendable(media_type: &str, bytes: usize) -> String {
   )
 }
 
+/// The media type an audio file's bytes declare by their signature: WAV,
+/// MP3 (an ID3 tag or an MPEG frame), AAC (ADTS), OGG, FLAC, AIFF, WebM
+/// (Matroska) and MP4 (an ISO base media file: M4A); `None` when they
+/// match none of them. Only for a file already known to be audio: an MP4
+/// or WebM may hold video too.
+pub fn sniff_audio(bytes: &[u8]) -> Option<&'static str> {
+  match bytes {
+    [
+      b'R',
+      b'I',
+      b'F',
+      b'F',
+      _,
+      _,
+      _,
+      _,
+      b'W',
+      b'A',
+      b'V',
+      b'E',
+      ..,
+    ] => Some("audio/wav"),
+    [b'I', b'D', b'3', ..] => Some("audio/mpeg"),
+    // ADTS (AAC): the frame sync and layer `00`; MPEG audio: a layer.
+    [0xFF, b, ..] if b & 0xF6 == 0xF0 => Some("audio/aac"),
+    [0xFF, b, ..] if b & 0xE0 == 0xE0 && b & 0x06 != 0 => Some("audio/mpeg"),
+    [b'O', b'g', b'g', b'S', ..] => Some("audio/ogg"),
+    [b'f', b'L', b'a', b'C', ..] => Some("audio/flac"),
+    [
+      b'F',
+      b'O',
+      b'R',
+      b'M',
+      _,
+      _,
+      _,
+      _,
+      b'A',
+      b'I',
+      b'F',
+      b'F' | b'C',
+      ..,
+    ] => Some("audio/aiff"),
+    [0x1A, 0x45, 0xDF, 0xA3, ..] => Some("audio/webm"),
+    [_, _, _, _, b'f', b't', b'y', b'p', ..] => Some("audio/mp4"),
+    _ => None,
+  }
+}
+
+/// The type to send audio as: what its bytes say, else its label with
+/// the usual aliases folded (`audio/x-wav` is `audio/wav`, `audio/mp3`
+/// `audio/mpeg`, `audio/x-m4a` `audio/mp4`).
+pub fn audio_type(declared: &str, bytes: &[u8]) -> String {
+  if let Some(t) = sniff_audio(bytes) {
+    return t.to_owned();
+  }
+  let label = declared
+    .split(';')
+    .next()
+    .unwrap_or_default()
+    .trim()
+    .to_ascii_lowercase();
+  match label.as_str() {
+    "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "audio/wav".into(),
+    "audio/mp3" | "audio/x-mp3" | "audio/mpeg3" | "audio/x-mpeg" => "audio/mpeg".into(),
+    "audio/m4a" | "audio/x-m4a" => "audio/mp4".into(),
+    "audio/opus" | "audio/vorbis" | "audio/x-ogg" => "audio/ogg".into(),
+    "audio/x-flac" => "audio/flac".into(),
+    "audio/x-aiff" => "audio/aiff".into(),
+    _ => label,
+  }
+}
+
 /// A PNG's bytes labelled JPEG, as a `Photo.jpg` that is PNG is stored.
 #[cfg(test)]
 pub(crate) fn png_labelled_jpeg() -> crate::Content {
@@ -141,6 +214,28 @@ mod tests {
     assert_eq!(sniff_image(b"RIFF\x24\0\0\0WAVEfmt "), None);
     assert_eq!(sniff_image(&boxed(b"isom", &[b"mp41"])), None);
     assert_eq!(sniff_image(b"%PDF-1.7"), None);
+  }
+
+  #[test]
+  fn audio_signatures_and_labels() {
+    assert_eq!(sniff_audio(b"RIFF\x24\0\0\0WAVEfmt "), Some("audio/wav"));
+    assert_eq!(sniff_audio(b"ID3\x04\0"), Some("audio/mpeg"));
+    assert_eq!(sniff_audio(&[0xFF, 0xFB, 0x90]), Some("audio/mpeg"));
+    assert_eq!(sniff_audio(&[0xFF, 0xF1, 0x50]), Some("audio/aac"));
+    assert_eq!(sniff_audio(b"OggS\0\x02"), Some("audio/ogg"));
+    assert_eq!(sniff_audio(b"fLaC\0\0"), Some("audio/flac"));
+    assert_eq!(sniff_audio(b"FORM\0\0\0\x10AIFFCOMM"), Some("audio/aiff"));
+    assert_eq!(
+      sniff_audio(&[0x1A, 0x45, 0xDF, 0xA3, 1]),
+      Some("audio/webm")
+    );
+    assert_eq!(sniff_audio(&boxed(b"M4A ", &[b"isom"])), Some("audio/mp4"));
+    assert_eq!(sniff_audio(b"hello"), None);
+    // The bytes win; else the label, its aliases folded.
+    assert_eq!(audio_type("audio/mpeg", b"fLaC\0"), "audio/flac");
+    assert_eq!(audio_type("audio/x-m4a", b""), "audio/mp4");
+    assert_eq!(audio_type("Audio/X-WAV; codecs=1", b""), "audio/wav");
+    assert_eq!(audio_type("audio/mp3", b""), "audio/mpeg");
   }
 
   #[test]

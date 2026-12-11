@@ -24,7 +24,7 @@ pub use error::{Error, Exhausted};
 pub use gemini::Gemini;
 pub use http::{attribute, attribution, with_attribution};
 pub use openai::{DEEPSEEK_URL, OPENROUTER_URL, OpenAiCompat};
-pub use responses::Responses;
+pub use responses::{Responses, reads_audio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -56,8 +56,9 @@ pub enum Content {
     data: Vec<u8>,
   },
   /// A file left where it is (audio, video), read only by an adapter that
-  /// takes it (Gemini); every other one sends a note naming it, so its
-  /// bytes are never loaded for them. The path is content-addressed (a
+  /// takes it (Gemini; audio on the Responses API for a model that hears,
+  /// `responses::reads_audio`); every other one sends a note naming it, so
+  /// its bytes are never loaded for them. The path is content-addressed (a
   /// blob), so what is at it never changes.
   File {
     media_type: String,
@@ -456,7 +457,8 @@ impl Provider {
 }
 
 /// What an adapter sends for a file it cannot read (audio or video
-/// anywhere but Gemini): a note naming it, so the model knows it is there.
+/// anywhere but Gemini, and audio to a Responses model that hears): a
+/// note naming it, so the model knows it is there.
 pub(crate) fn unreadable(c: &Content) -> String {
   match c {
     Content::Document {

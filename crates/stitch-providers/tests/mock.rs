@@ -626,6 +626,65 @@ async fn codex_responses_stream_and_replay_multimodal_and_tools() {
 }
 
 #[tokio::test]
+async fn a_large_recording_is_uploaded_once_and_sent_by_its_file_id() {
+  use stitch_providers::Responses;
+  let done = sse(&[(
+    "response.completed",
+    json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"A piano."}]}]}}),
+  )]);
+  let (base, seen) = serve(vec![ok(json!({"id": "file-song"})), done.clone(), done]).await;
+  let dir = std::env::temp_dir().join(format!("stitch-upload-{}", std::process::id()));
+  std::fs::create_dir_all(&dir).unwrap();
+  let path = dir.join("song.wav");
+  let wav = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+  std::fs::write(&path, &wav).unwrap();
+  let mut p = Responses::new(base, "key".into());
+  p.audio_inline_max = 8;
+  let r = Request::new(
+    "gpt-6.3-astra",
+    vec![Message::user(vec![
+      Content::File {
+        media_type: "audio/x-wav".into(),
+        name: Some("song.wav".into()),
+        path: path.clone(),
+        bytes: wav.len() as u64,
+      },
+      Content::Text("What is this?".into()),
+    ])],
+  );
+  assert_eq!(p.stream(&r, &mut |_| {}).await.unwrap().text(), "A piano.");
+  // Asked again (the next step of the turn): the upload is used again.
+  p.stream(&r, &mut |_| {}).await.unwrap();
+  assert_eq!(
+    paths(&seen),
+    ["POST /files", "POST /responses", "POST /responses"]
+  );
+  let seen = seen.lock().unwrap();
+  let upload = String::from_utf8_lossy(&seen[0].raw);
+  assert!(
+    seen[0]
+      .header("content-type")
+      .unwrap()
+      .starts_with("multipart/form-data; boundary=")
+  );
+  assert!(
+    upload.contains("name=\"purpose\"\r\n\r\nuser_data"),
+    "{upload}"
+  );
+  assert!(upload.contains("filename=\"song.wav\"\r\nContent-Type: audio/wav"));
+  assert!(upload.contains("WAVEfmt "));
+  for s in &seen[1..] {
+    let content = &s.body["input"][0]["content"];
+    assert_eq!(content[0]["text"], "[Audio `song.wav` (audio/wav):]");
+    assert_eq!(
+      content[1],
+      json!({"type": "input_audio", "file_id": "file-song"})
+    );
+  }
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn responses_truncation_and_failure_are_not_success() {
   use stitch_providers::Responses;
   for response in [

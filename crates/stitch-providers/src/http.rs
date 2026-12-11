@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 use serde_json::Value;
 
 use crate::sse::{SseEvent, SseParser};
@@ -304,6 +304,29 @@ pub(crate) async fn post_json_within(
   json_reply_within(
     provider,
     client().post(url).headers(attributed(headers)).json(body),
+    timeout,
+  )
+  .await
+}
+
+/// A POST of raw `body` (an upload, `content_type` saying its form)
+/// returning JSON, within `timeout`, sent once.
+pub(crate) async fn post_bytes_json(
+  provider: &'static str,
+  url: &str,
+  mut headers: HeaderMap,
+  content_type: &str,
+  body: Vec<u8>,
+  timeout: Duration,
+) -> Result<Value> {
+  headers.insert(
+    reqwest::header::CONTENT_TYPE,
+    HeaderValue::from_str(content_type)
+      .map_err(|_| Error::protocol(provider, "an invalid content type"))?,
+  );
+  json_reply_within(
+    provider,
+    client().post(url).headers(attributed(headers)).body(body),
     timeout,
   )
   .await

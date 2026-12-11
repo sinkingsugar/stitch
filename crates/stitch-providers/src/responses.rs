@@ -4,12 +4,18 @@
 //! its ID as `prompt_cache_key` (and Codex's `session-id`, which the
 //! ChatGPT backend routes by), so they reach the machine that cached it.
 use crate::{
-  Content, Error, Event, Native, Request, Response, Result, Role, StopReason, Usage, native_for,
+  Content, Error, Event, Message, Native, Request, Response, Result, Role, StopReason, Usage,
+  native_for,
 };
 use crate::{http::post_sse, sse::SseEvent};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub(crate) const KIND: &str = "responses";
 #[derive(Clone)]
@@ -25,6 +31,9 @@ pub struct Responses {
   /// A managed subscription's token source, asked for `api_key` before
   /// each request (`Provider::stream`).
   pub tokens: Option<crate::oauth::Tokens>,
+  /// Audio up to this size goes inline, larger through the Files API
+  /// (`AUDIO_INLINE_MAX`; smaller in tests).
+  pub audio_inline_max: u64,
 }
 impl std::fmt::Debug for Responses {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -47,6 +56,7 @@ impl Responses {
       grok: false,
       cache_ttl: None,
       tokens: None,
+      audio_inline_max: AUDIO_INLINE_MAX,
     }
   }
   pub fn codex(token: String, account_id: String) -> Self {
@@ -55,9 +65,16 @@ impl Responses {
       ..Self::new("https://chatgpt.com/backend-api/codex", token)
     }
   }
+  #[cfg(test)]
   fn body(&self, r: &Request) -> Value {
+    self.body_with(r, &crate::lift_images(&r.messages), &Heard::new())
+  }
+
+  /// The request's body for `messages` (the request's, images lifted),
+  /// each audio file `hearing` planned for sent as its parts say.
+  fn body_with(&self, r: &Request, messages: &[Message], audio: &Heard) -> Value {
     let mut input = Vec::new();
-    for m in &crate::lift_images(&r.messages) {
+    for (mi, m) in messages.iter().enumerate() {
       if m.role == Role::Assistant
         && let Some(items) = native_for(m, KIND, &r.model).and_then(Value::as_array)
       {
@@ -70,19 +87,25 @@ impl Responses {
           input.push(json!({"role": if m.role == Role::User {"user"} else {"assistant"}, "content": std::mem::take(parts)}));
         }
       };
-      for c in &crate::portable(&m.content) {
-        match c {
-          Content::Text(text) => parts.push(json!({"type": if m.role == Role::User {"input_text"} else {"output_text"}, "text":text})),
-          Content::File {..} => parts.push(json!({"type":"input_text", "text":crate::unreadable(c)})),
-          Content::Image {media_type, data} => parts.push(json!({"type":"input_image", "image_url":format!("data:{media_type};base64,{}",B64.encode(data))})),
-          Content::Document {media_type, name, data} => parts.push(json!({"type":"input_file", "filename":name.as_deref().unwrap_or("document.pdf"), "file_data":format!("data:{media_type};base64,{}",B64.encode(data))})),
-          Content::ToolCall {id, name, input: args} => {
-            flush(&mut parts, &mut input);
-            input.push(json!({"type":"function_call", "call_id":id, "name":name, "arguments":crate::replay_tool_input(args).to_string()}));
-          }
-          Content::ToolResult {id, output, ..} => {
-            flush(&mut parts, &mut input);
-            input.push(json!({"type":"function_call_output", "call_id":id, "output":output}));
+      for (ci, original) in m.content.iter().enumerate() {
+        if let Some(heard) = audio.get(&(mi, ci)) {
+          parts.extend(heard.iter().cloned());
+          continue;
+        }
+        for c in &crate::portable(std::slice::from_ref(original)) {
+          match c {
+            Content::Text(text) => parts.push(json!({"type": if m.role == Role::User {"input_text"} else {"output_text"}, "text":text})),
+            Content::File {..} => parts.push(json!({"type":"input_text", "text":crate::unreadable(c)})),
+            Content::Image {media_type, data} => parts.push(json!({"type":"input_image", "image_url":format!("data:{media_type};base64,{}",B64.encode(data))})),
+            Content::Document {media_type, name, data} => parts.push(json!({"type":"input_file", "filename":name.as_deref().unwrap_or("document.pdf"), "file_data":format!("data:{media_type};base64,{}",B64.encode(data))})),
+            Content::ToolCall {id, name, input: args} => {
+              flush(&mut parts, &mut input);
+              input.push(json!({"type":"function_call", "call_id":id, "name":name, "arguments":crate::replay_tool_input(args).to_string()}));
+            }
+            Content::ToolResult {id, output, ..} => {
+              flush(&mut parts, &mut input);
+              input.push(json!({"type":"function_call_output", "call_id":id, "output":output}));
+            }
           }
         }
       }
@@ -178,18 +201,303 @@ impl Responses {
     if self.api_key.is_empty() {
       return Err(Error::NoKey(KIND));
     }
+    let messages = crate::lift_images(&r.messages);
+    let audio = self.heard(self.hearing(&r.model, &messages)).await?;
     let mut state = State::default();
     post_sse(
       KIND,
       &format!("{}/responses", self.base_url.trim_end_matches('/')),
       self.headers(r.cache_key.as_deref())?,
-      &self.body(r),
+      &self.body_with(r, &messages, &audio),
       |e| state.event(e, emit),
     )
     .await?;
     state.finish(&r.model)
   }
+
+  /// Whether this endpoint has OpenAI's Files API (the public API with a
+  /// key; the Codex backend and xAI do not).
+  fn uploads(&self) -> bool {
+    self.account_id.is_none() && !self.grok && !self.base_url.contains("x.ai")
+  }
+
+  /// What each audio file of `messages` becomes, for a model that hears
+  /// (`reads_audio`; none planned for another, which sends notes): the
+  /// recordings of the latest message holding one it takes, inline or
+  /// uploaded, up to `AUDIO_REQUEST_MAX` together; every other audio file a
+  /// note saying why it is not heard. Only the latest message's, because a
+  /// request takes 64 MiB of decoded audio at most, the history's included:
+  /// an older recording is attached again to be heard again.
+  fn hearing(&self, model: &str, messages: &[Message]) -> Hearing {
+    let mut plan = Hearing::new();
+    if !reads_audio(model) || self.grok {
+      return plan;
+    }
+    let mut files = Vec::new();
+    for (mi, m) in messages.iter().enumerate() {
+      for (ci, c) in m.content.iter().enumerate() {
+        if let Content::File {
+          media_type,
+          name,
+          path,
+          bytes,
+        } = c
+          && media_type.to_ascii_lowercase().starts_with("audio/")
+        {
+          let t = crate::media::audio_type(media_type, &head(path));
+          files.push((
+            mi,
+            ci,
+            t,
+            name.as_deref().unwrap_or("attachment"),
+            path,
+            *bytes,
+          ));
+        }
+      }
+    }
+    let latest = files
+      .iter()
+      .filter(|f| AUDIO_TYPES.contains(&f.2.as_str()))
+      .map(|f| f.0)
+      .max();
+    let mut total = 0u64;
+    for (mi, ci, t, name, path, bytes) in files {
+      let what = format!("[Attached `{name}` ({t}, {bytes} bytes)");
+      let hear = if !AUDIO_TYPES.contains(&t.as_str()) {
+        Hear::Note(format!(
+          "{what}: this model hears WAV, MP3, M4A, WebM and OGG audio, not {t}; \
+           convert it to one of those to have it heard.]"
+        ))
+      } else if Some(mi) != latest {
+        Hear::Note(format!(
+          "{what}, earlier: not sent again, since a request carries only the latest \
+           message's recordings (64 MiB of audio at most); attach it again to hear it again.]"
+        ))
+      } else if bytes > AUDIO_UPLOAD_MAX || (bytes > self.audio_inline_max && !self.uploads()) {
+        let most = match self.uploads() {
+          true => "100 MiB",
+          false => "36 MiB on this endpoint",
+        };
+        Hear::Note(format!(
+          "{what}: too large to send to this model ({most} at most); \
+           send a shorter or more compressed recording (MP3, M4A).]"
+        ))
+      } else if total + bytes > AUDIO_REQUEST_MAX {
+        Hear::Note(format!(
+          "{what}: not sent, as this message's other recordings fill the request's \
+           64 MiB of audio; attach it in a message of its own.]"
+        ))
+      } else {
+        total += bytes;
+        let named = format!("[Audio `{name}` ({t}):]");
+        match bytes > self.audio_inline_max {
+          true => Hear::Upload {
+            media_type: t,
+            name: name.to_owned(),
+            path: path.clone(),
+            bytes,
+            named,
+          },
+          false => Hear::Inline {
+            media_type: t,
+            path: path.clone(),
+            named,
+          },
+        }
+      };
+      plan.insert((mi, ci), hear);
+    }
+    plan
+  }
+
+  /// The parts each planned audio file goes as: read for inline ones,
+  /// uploaded (once per process) for large ones.
+  async fn heard(&self, plan: Hearing) -> Result<Heard> {
+    let mut heard = Heard::new();
+    for (at, hear) in plan {
+      let parts = match hear {
+        Hear::Note(text) => vec![json!({"type": "input_text", "text": text})],
+        Hear::Inline {
+          media_type,
+          path,
+          named,
+        } => {
+          let data = std::fs::read(&path)
+            .map_err(|e| Error::protocol(KIND, format!("{}: {e}", path.display())))?;
+          vec![
+            json!({"type": "input_text", "text": named}),
+            json!({"type": "input_audio",
+              "audio_url": format!("data:{media_type};base64,{}", B64.encode(data))}),
+          ]
+        }
+        Hear::Upload {
+          media_type,
+          name,
+          path,
+          bytes,
+          named,
+        } => {
+          let id = self.upload(&media_type, &name, &path, bytes).await?;
+          vec![
+            json!({"type": "input_text", "text": named}),
+            json!({"type": "input_audio", "file_id": id}),
+          ]
+        }
+      };
+      heard.insert(at, parts);
+    }
+    Ok(heard)
+  }
+
+  /// A file in OpenAI's Files API (`purpose: user_data`) for the blob at
+  /// `path`: the one this process uploaded before (a blob's path names its
+  /// content), else uploaded now, to expire after `UPLOAD_EXPIRES`.
+  async fn upload(&self, media_type: &str, name: &str, path: &Path, bytes: u64) -> Result<String> {
+    let key = {
+      let mut h = Sha256::new();
+      for part in [self.base_url.as_bytes(), self.api_key.as_bytes()] {
+        h.update(part);
+        h.update([0]);
+      }
+      h.update(path.to_string_lossy().as_bytes());
+      h.update(bytes.to_le_bytes());
+      B64.encode(h.finalize())
+    };
+    if let Some((id, at)) = uploaded().lock().expect("uploads").get(&key)
+      && at.elapsed() < UPLOAD_KEPT
+    {
+      return Ok(id.clone());
+    }
+    let data =
+      std::fs::read(path).map_err(|e| Error::protocol(KIND, format!("{}: {e}", path.display())))?;
+    let boundary = format!("stitch-{}", &key.replace(['/', '+', '='], "")[..16]);
+    let mut body = Vec::with_capacity(data.len() + 1024);
+    let field = |body: &mut Vec<u8>, name: &str, value: &str| {
+      body.extend_from_slice(
+        format!(
+          "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        )
+        .as_bytes(),
+      );
+    };
+    field(&mut body, "purpose", "user_data");
+    field(&mut body, "expires_after[anchor]", "created_at");
+    field(
+      &mut body,
+      "expires_after[seconds]",
+      &UPLOAD_EXPIRES.as_secs().to_string(),
+    );
+    let filename: String = name
+      .chars()
+      .map(|c| if c == '"' || c.is_control() { '_' } else { c })
+      .collect();
+    body.extend_from_slice(
+      format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+         filename=\"{filename}\"\r\nContent-Type: {media_type}\r\n\r\n"
+      )
+      .as_bytes(),
+    );
+    body.extend_from_slice(&data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let reply = crate::http::post_bytes_json(
+      KIND,
+      &format!("{}/files", self.base_url.trim_end_matches('/')),
+      self.headers(None)?,
+      &format!("multipart/form-data; boundary={boundary}"),
+      body,
+      Duration::from_secs(600),
+    )
+    .await?;
+    let id = reply["id"]
+      .as_str()
+      .ok_or_else(|| Error::protocol(KIND, "an upload reply without a file ID"))?
+      .to_owned();
+    uploaded()
+      .lock()
+      .expect("uploads")
+      .insert(key, (id.clone(), Instant::now()));
+    Ok(id)
+  }
 }
+
+/// The models that hear audio (`input_audio`, on the Responses API only),
+/// by the start of their name, so dated snapshots and variants count:
+/// GPT-6.3 Astra, the first (2026-12-11). A later model that hears is a
+/// line here.
+const HEARS_AUDIO: &[&str] = &["gpt-6.3-astra"];
+
+/// Whether `model` hears audio sent to it (a provider's prefix, as in
+/// `openai/gpt-6.3-astra`, aside).
+pub fn reads_audio(model: &str) -> bool {
+  let m = model
+    .rsplit('/')
+    .next()
+    .unwrap_or(model)
+    .to_ascii_lowercase();
+  HEARS_AUDIO.iter().any(|p| m.starts_with(p))
+}
+
+/// The audio types the Responses API takes as files (checked live
+/// 2026-12-11; FLAC and AIFF are refused). Raw PCM is left out: it needs
+/// its sample rate, which nothing records.
+const AUDIO_TYPES: &[&str] = &[
+  "audio/wav",
+  "audio/mpeg",
+  "audio/mp4",
+  "audio/webm",
+  "audio/ogg",
+];
+
+/// Audio up to this size goes inline: the API takes a data URL of 50 MiB,
+/// base64 and prefix included.
+pub const AUDIO_INLINE_MAX: u64 = 36 << 20;
+/// The Files API's limit for a file.
+const AUDIO_UPLOAD_MAX: u64 = 100 << 20;
+/// The audio one request carries, by the files' sizes. The API's limit is
+/// 64 MiB of *decoded* audio, which a compressed file may pass under this;
+/// the API then refuses it (`audio_too_large`).
+const AUDIO_REQUEST_MAX: u64 = 64 << 20;
+/// How long an uploaded file lives, and how long this process uses it
+/// again (a day less).
+const UPLOAD_EXPIRES: Duration = Duration::from_secs(7 * 24 * 3600);
+const UPLOAD_KEPT: Duration = Duration::from_secs(6 * 24 * 3600);
+
+fn uploaded() -> &'static Mutex<HashMap<String, (String, Instant)>> {
+  static UPLOADS: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+  UPLOADS.get_or_init(Default::default)
+}
+
+/// A file's first bytes, for its signature.
+fn head(path: &Path) -> Vec<u8> {
+  use std::io::Read;
+  let mut head = Vec::with_capacity(16);
+  if let Ok(f) = std::fs::File::open(path) {
+    let _ = f.take(16).read_to_end(&mut head);
+  }
+  head
+}
+
+/// What an audio file becomes in a request, by its place (message, content).
+enum Hear {
+  Inline {
+    media_type: String,
+    path: PathBuf,
+    named: String,
+  },
+  Upload {
+    media_type: String,
+    name: String,
+    path: PathBuf,
+    bytes: u64,
+    named: String,
+  },
+  Note(String),
+}
+type Hearing = HashMap<(usize, usize), Hear>;
+/// The parts each audio file goes as, by its place.
+type Heard = HashMap<(usize, usize), Vec<Value>>;
 #[derive(Default)]
 struct State {
   response: Option<Value>,
@@ -388,6 +696,90 @@ mod tests {
     let b = p.body(&r);
     let url = b["input"][0]["content"][0]["image_url"].as_str().unwrap();
     assert!(url.starts_with("data:image/png;base64,"), "{url}");
+  }
+
+  /// An audio file in a temporary directory, as a blob is.
+  fn audio_file(dir: &Path, name: &str, bytes: &[u8], media_type: &str) -> Content {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    Content::File {
+      media_type: media_type.into(),
+      name: Some(name.into()),
+      path,
+      bytes: bytes.len() as u64,
+    }
+  }
+
+  fn texts(v: &Value) -> Vec<String> {
+    v.as_array()
+      .unwrap()
+      .iter()
+      .filter_map(|p| p["text"].as_str().map(str::to_owned))
+      .collect()
+  }
+
+  #[tokio::test]
+  async fn a_model_that_hears_gets_the_latest_recordings_and_notes_for_the_rest() {
+    let dir = std::env::temp_dir().join(format!("stitch-hear-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mp3 = b"ID3\x04\0\0\0\0\0\0song";
+    let old = audio_file(&dir, "old.mp3", mp3, "audio/mpeg");
+    // Labelled MP3 by its name, FLAC by its bytes: a note.
+    let flac = audio_file(&dir, "track.mp3", b"fLaC\0\0\0\x22", "audio/mpeg");
+    let new = audio_file(
+      &dir,
+      "new.m4a",
+      b"\0\0\0\x18ftypM4A \0\0\0\0",
+      "audio/x-m4a",
+    );
+    let messages = vec![
+      Message::user(vec![old, Content::Text("first".into())]),
+      Message::user(vec![Content::Text("listen".into()), new, flac]),
+    ];
+    let p = Responses::codex("token".into(), "account".into());
+    let mut r = Request::new("gpt-6.3-astra", messages.clone());
+    let heard = p.heard(p.hearing(&r.model, &messages)).await.unwrap();
+    let b = p.body_with(&r, &messages, &heard);
+    let first = &b["input"][0]["content"];
+    assert!(texts(first)[0].contains("`old.mp3`"), "{first}");
+    assert!(texts(first)[0].contains("not sent again"), "{first}");
+    let second = &b["input"][1]["content"];
+    assert_eq!(second[1]["text"], "[Audio `new.m4a` (audio/mp4):]");
+    let url = second[2]["audio_url"].as_str().unwrap();
+    assert!(url.starts_with("data:audio/mp4;base64,"), "{url}");
+    assert!(
+      second[3]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not audio/flac")
+    );
+    assert_eq!(second.as_array().unwrap().len(), 4);
+
+    // Too large for inline where there is no Files API: a note.
+    let mut small = p.clone();
+    small.audio_inline_max = 4;
+    let heard = small
+      .heard(small.hearing(&r.model, &messages))
+      .await
+      .unwrap();
+    let b = small.body_with(&r, &messages, &heard);
+    assert!(texts(&b["input"][1]["content"])[1].contains("too large"));
+
+    // A model that does not hear: every recording a note, none read.
+    r.model = "gpt-6.2-astra".into();
+    assert!(p.hearing(&r.model, &messages).is_empty());
+    let b = p.body(&r);
+    assert!(texts(&b["input"][1]["content"])[1].contains("cannot read it"));
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn which_models_hear() {
+    assert!(reads_audio("gpt-6.3-astra"));
+    assert!(reads_audio("gpt-6.3-astra-2026-12-11"));
+    assert!(reads_audio("openai/GPT-6.3-Astra"));
+    assert!(!reads_audio("gpt-6.2-astra"));
+    assert!(!reads_audio("gpt-audio-1.5"));
   }
 
   #[test]

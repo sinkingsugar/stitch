@@ -925,8 +925,9 @@ pub fn content_for(blobs: &BlobStore, a: &Attachment) -> Result<Content> {
       data: read()?,
     },
     // Left in the blob store: read only by an adapter that takes it
-    // (Gemini, which uploads a large one once); every other one sends a
-    // note naming it without reading it.
+    // (Gemini, which uploads a large one once; the Responses API's audio
+    // for a model that hears); every other one sends a note naming it
+    // without reading it.
     t if (t.starts_with("audio/") || t.starts_with("video/")) && a.bytes <= MAX_MEDIA => {
       Content::File {
         media_type: a.media_type.clone(),
