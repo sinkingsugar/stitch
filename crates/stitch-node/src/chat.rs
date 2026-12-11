@@ -1676,9 +1676,13 @@ pub fn with_system(blobs: &BlobStore, mut draft: Draft, system: &str) -> Result<
   Ok(draft.field("system_prompt", hash.to_string())?)
 }
 
-/// How many tokens the thread's latest step sent the model (its prompt,
-/// cached or not): how full its context window is.
-pub(crate) fn last_prompt_tokens(ctx: &ChatContext<'_>, thread: &RecordId) -> Result<Option<u64>> {
+/// The thread's latest step's usage, with the model that reported it: its
+/// prompt (cached or not) is how full its context window is
+/// (`fork::prompt_tokens`).
+pub(crate) fn last_usage(
+  ctx: &ChatContext<'_>,
+  thread: &RecordId,
+) -> Result<Option<stitch_records::Usage>> {
   let (segments, _) = chain(ctx, thread)?;
   Ok(
     segments
@@ -1686,9 +1690,7 @@ pub(crate) fn last_prompt_tokens(ctx: &ChatContext<'_>, thread: &RecordId) -> Re
       .rev()
       .flat_map(|s| s.events.iter().rev())
       .find_map(|e| match e {
-        Event::Usage(u) => Some(
-          u.input_tokens + u.cache_read_tokens.unwrap_or(0) + u.cache_write_tokens.unwrap_or(0),
-        ),
+        Event::Usage(u) => Some(u.clone()),
         _ => None,
       }),
   )
