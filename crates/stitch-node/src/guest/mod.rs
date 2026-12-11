@@ -286,6 +286,13 @@ pub fn status_here(data: &Path, config: &crate::config::Config) -> Vec<String> {
   status(data, guest.as_ref())
 }
 
+/// Whether the node's guest is available (on, its plugin installed, its
+/// host ready): on a node that runs no programs, its turns' local shell
+/// (`node.rs`'s turn note, the app's "Continue here").
+pub fn available_here(data: &Path, config: &crate::config::Config) -> bool {
+  for_node(data, config).is_some_and(|g| g.available())
+}
+
 /// What the status says of the guest (`stitch guest status`, `stitch node
 /// status`): the plugin, the host, whether it is available and runs.
 pub fn status(data: &Path, guest: Option<&Arc<Guest>>) -> Vec<String> {

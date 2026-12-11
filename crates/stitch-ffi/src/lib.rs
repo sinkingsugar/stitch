@@ -2462,6 +2462,16 @@ impl Stitch {
     stitch_node::meta::can_run_programs()
   }
 
+  /// Whether a turn run here has a local shell: the device runs programs,
+  /// or its Linux guest is available (design §2.32: on, its plugin
+  /// installed, a web view lent), where `shell_*` run. Routing still
+  /// follows `runs_programs_here`; this is what "here" offers ("Continue
+  /// here" with a Linux shell rather than "Ask here (no shells)").
+  pub fn shell_here(&self) -> bool {
+    stitch_node::meta::can_run_programs()
+      || Config::load(&self.data).is_ok_and(|c| stitch_node::guest::available_here(&self.data, &c))
+  }
+
   /// Whether a thread is read-only (the user's last switch, else as it
   /// was created).
   pub async fn thread_read_only(self: Arc<Self>, thread: String) -> Result<bool> {

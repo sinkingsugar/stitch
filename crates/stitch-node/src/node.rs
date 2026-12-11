@@ -2099,8 +2099,7 @@ impl Shared {
       }
     }
     if !stitch_shell::CAN_SPAWN {
-      let guest = crate::guest::for_node(&self.data, &self.config).is_some_and(|g| g.available());
-      if guest {
+      if crate::guest::available_here(&self.data, &self.config) {
         out.push_str(crate::prompt::GUEST);
       } else {
         out.push_str(
