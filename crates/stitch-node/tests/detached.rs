@@ -49,12 +49,24 @@ async fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
           break;
         }
       }
+      if response == HANG {
+        // A model call that never answers (a long first step): the
+        // connection is held open, unanswered.
+        tokio::spawn(async move {
+          let _held = sock;
+          std::future::pending::<()>().await;
+        });
+        continue;
+      }
       sock.write_all(response.as_bytes()).await.unwrap();
       sock.shutdown().await.unwrap();
     }
   });
   (base, seen)
 }
+
+/// A response `serve` never gives: that model call hangs.
+const HANG: &str = "HANG";
 
 fn sse(events: Vec<(&str, Value)>) -> String {
   let body: String = events
@@ -516,6 +528,82 @@ async fn budgets_stop_threads_and_cancelling_closes_their_questions() {
   assert!(
     c.request(&Request::Cancel { thread: slow }).await.is_err(),
     "not running any more"
+  );
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// A cancel that stops a turn the user typed before its first step was
+/// written keeps their message in the thread (issue
+/// 2026-12-11T081822Z-mbp-hmqk: a chat typed on another node was
+/// cancelled during its first model call, and the message, written only
+/// with that step, was lost).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_before_the_first_step_keeps_the_users_message() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, sent) = serve(vec![answer("Done the first time."), HANG.into()]).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  let Reply::Detached(t) = c.request(&detach("Say it", None, None)).await.unwrap() else {
+    panic!()
+  };
+  until("its first report", || {
+    records(&home, "report")
+      .into_iter()
+      .find(|r| refs(&home, r, "thread").as_deref() == Some(t.as_str()))
+  })
+  .await;
+  // The user writes in it: a turn of its own, whose model call hangs.
+  c.request(&Request::Send {
+    thread: t.clone(),
+    text: "very weird, it's one I used often".into(),
+    from: None,
+    keep: false,
+    interject: true,
+    scopes: Vec::new(),
+  })
+  .await
+  .unwrap();
+  until("its model call", || {
+    (sent.lock().unwrap().len() >= 2).then_some(())
+  })
+  .await;
+  c.request(&Request::Cancel { thread: t.clone() })
+    .await
+    .unwrap();
+  let read = Request::Transcript {
+    thread: t.clone(),
+    after: None,
+    before: None,
+    tail: None,
+  };
+  let mut last = Value::Null;
+  for _ in 0..100 {
+    let Reply::Lines(l) = c.request(&read).await.unwrap() else {
+      panic!()
+    };
+    last = serde_json::from_str(&l[0]).unwrap();
+    let kept = last["entries"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .any(|e| e["kind"] == "user" && e["text"] == "very weird, it's one I used often");
+    if kept {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  let entries = last["entries"].as_array().unwrap();
+  assert!(
+    entries
+      .iter()
+      .any(|e| e["kind"] == "user" && e["text"] == "very weird, it's one I used often"),
+    "the user's message is kept: {last}"
   );
 
   c.request(&Request::Stop).await.unwrap();

@@ -287,6 +287,69 @@ fn keep_unrun(s: &Arc<Shared>, thread: &RecordId, from: &str, text: &str, note: 
   }
 }
 
+/// Held by a turn while it sends the user's message: a message is written
+/// with its first step, so a cancel that aborts the turn before that step
+/// (a long first model call) would drop it. Dropped still armed (the task
+/// aborted), with nothing written since `head` and a `cancelled` report
+/// written since `reports`, it keeps the message in the thread (issue
+/// 2026-12-11T081822Z-mbp-hmqk). Not on a delete or a rewind: they write
+/// no such report.
+struct KeptIfCancelled {
+  s: Arc<Shared>,
+  thread: RecordId,
+  from: String,
+  text: String,
+  head: Option<RecordId>,
+  reports: Vec<RecordId>,
+  armed: bool,
+}
+
+impl Drop for KeptIfCancelled {
+  fn drop(&mut self) {
+    if !self.armed {
+      return;
+    }
+    let cancelled = {
+      let index = self.s.state().index.lock().expect("index lock");
+      index
+        .sources(kinds::REPORT, "thread", &self.thread, None)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|r| {
+          r.fields.get("outcome").and_then(Value::as_str) == Some("cancelled")
+            && !self.reports.contains(&r.id)
+        })
+    };
+    if !cancelled {
+      return;
+    }
+    let unwritten = self.s.thread_place(&self.thread).is_ok_and(|(root, _)| {
+      let state = self.s.state();
+      let ctx = ChatContext {
+        node: &state.node,
+        root: &root,
+        index: &state.index,
+        blobs: &state.blobs,
+      };
+      chat::line_head(&ctx, &self.thread).ok().flatten() == self.head
+    });
+    if unwritten {
+      eprintln!(
+        "thread {}: cancelled before its first step: the user's message kept",
+        self.thread
+      );
+      keep_unrun(
+        &self.s,
+        &self.thread,
+        &self.from,
+        &self.text,
+        "[Stitch: this turn was cancelled before it answered: no reply. The message is kept \
+         here.]",
+      );
+    }
+  }
+}
+
 /// A loop task on a thread, as `cancel` and `stop_reported` see it.
 struct Loop {
   serial: u64,
@@ -2401,7 +2464,9 @@ fn keeps_shells(s: &Shared) -> bool {
 /// Stops a detached thread; its report says it was cancelled. One
 /// running on another node stops when the report reaches it (it is
 /// nudged).
-pub(crate) fn cancel(s: &Arc<Shared>, thread: &RecordId) -> Result<()> {
+/// `via`: who asked, for the node's log (the request and its client).
+pub(crate) fn cancel(s: &Arc<Shared>, thread: &RecordId, via: &str) -> Result<()> {
+  eprintln!("thread {thread}: cancel asked by {via}");
   cancel_with(s, thread, "Cancelled by the user.").map(|_| ())
 }
 
@@ -2417,6 +2482,22 @@ pub(crate) enum CancelledAt {
 
 /// `cancel`, its report saying `text`.
 pub(crate) fn cancel_with(s: &Arc<Shared>, thread: &RecordId, text: &str) -> Result<CancelledAt> {
+  let done = cancel_here_or_there(s, thread, text);
+  // Every cancel in the node's log: what it stopped, and how.
+  let how = match &done {
+    Ok(CancelledAt::Here) => "stopped here".to_owned(),
+    Ok(CancelledAt::There(n)) => format!("its report written for {n}, which runs it"),
+    Ok(CancelledAt::Pending(n)) => format!("its assignment for {n} withdrawn"),
+    Err(e) => format!("nothing stopped: {e}"),
+  };
+  eprintln!(
+    "thread {thread}: cancel ({}): {how}",
+    text.lines().next().unwrap_or("")
+  );
+  done
+}
+
+fn cancel_here_or_there(s: &Arc<Shared>, thread: &RecordId, text: &str) -> Result<CancelledAt> {
   // A thread compacted into another runs there.
   let thread = &crate::fork::current(s, thread);
   if s
@@ -3520,7 +3601,24 @@ pub(crate) fn turn_with(
             };
             let key = thread.to_string();
             let head = chat::line_head(&ctx, &thread).ok().flatten();
+            // The user's own message, kept if a cancel stops the turn
+            // before its first step writes it (`KeptIfCancelled`).
+            let user_said =
+              !compacted && (chat_steps || sent.1 == "user" || sent.1.starts_with("user@"));
+            let mut kept = user_said.then(|| KeptIfCancelled {
+              s: s.clone(),
+              thread: thread.clone(),
+              from: sent.1.clone(),
+              text: sent.0.clone(),
+              head: head.clone(),
+              reports: reports_of(&s, &thread),
+              armed: true,
+            });
             let result = chat::send(&ctx, input, &*tools, &mut |e| s.live.event(&key, &e)).await;
+            // Returned: whatever it wrote or not is the turn's to say.
+            if let Some(k) = &mut kept {
+              k.armed = false;
+            }
             drop(tools);
             // Too long for the model after all, the turn grown past its
             // window midway (its start's check saw it under the share):

@@ -4537,12 +4537,16 @@ async fn jobs(s: &Arc<Shared>) -> Result<Vec<crate::api::Job>> {
 }
 
 /// Stops a job (see `Request::StopJob`).
-async fn stop_job(s: &Arc<Shared>, id: &str) -> Result<String> {
+async fn stop_job(s: &Arc<Shared>, id: &str, peer: crate::peer::Peer) -> Result<String> {
   match id.contains('/') || id.starts_with("job:") {
     true => s.shells.stop(id).await.map_err(Error::Config),
     false => {
       let thread: RecordId = id.parse()?;
-      crate::detached::cancel(s, &thread)?;
+      crate::detached::cancel(
+        s,
+        &thread,
+        &format!("StopJob from {}", crate::peer::describe(peer)),
+      )?;
       Ok(format!("thread {thread} cancelled"))
     }
   }
@@ -6706,7 +6710,7 @@ where
         r
       }
       Request::Jobs => jobs(s).await.map(Reply::Jobs),
-      Request::StopJob { id } => stop_job(s, &id).await.map(|l| Reply::Lines(vec![l])),
+      Request::StopJob { id } => stop_job(s, &id, peer).await.map(|l| Reply::Lines(vec![l])),
       Request::Event {
         topic,
         payload,
@@ -6773,7 +6777,7 @@ where
           if crate::rooms::is_room_here(s, &t) {
             return Err(Error::Config(format!("no round runs in room {t} here")));
           }
-          crate::detached::cancel(s, &t)
+          crate::detached::cancel(s, &t, &format!("Cancel from {}", crate::peer::describe(peer)))
         })
         .map(|()| Reply::Ok),
       Request::RoomCreate {

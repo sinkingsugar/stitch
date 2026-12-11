@@ -135,6 +135,34 @@ impl Peer {
   }
 }
 
+/// The peer, for the node's log: the client kind, or the process and its
+/// command line where it can be read (the TUI, `stitch cancel`, a shell's).
+pub(crate) fn describe(peer: Peer) -> String {
+  match peer {
+    Peer::App => "the app".into(),
+    Peer::Web => "the web client".into(),
+    Peer::RemoteWeb => "a remote web client".into(),
+    Peer::Process(None) => "a process on the socket".into(),
+    Peer::Process(Some(pid)) => {
+      let cmd = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| {
+          b.split(|c| *c == 0)
+            .filter(|a| !a.is_empty())
+            .take(3)
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+        })
+        .unwrap_or_default();
+      if cmd.is_empty() {
+        format!("process {pid}")
+      } else {
+        format!("process {pid} ({cmd})")
+      }
+    }
+  }
+}
+
 /// Who the peer is. A socket peer whose process cannot be told is never
 /// the user.
 pub(crate) async fn identify(s: &Arc<Shared>, peer: Peer) -> Caller {
