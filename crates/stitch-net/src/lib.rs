@@ -52,8 +52,8 @@ pub use screen::{
 };
 pub use seen::{PathKind, Seen, SeenPeers, ago, is_local_ip};
 pub use svc::{
-  SVC_ALPN, SVC_ALPN_2, SVC_VERSION, SvcError, SvcHandler, SvcIo, SvcOpen, SvcRefusal, SvcReply,
-  SvcStream,
+  SVC_ALPN, SVC_ALPN_2, SVC_VERSION, SVC_VERSION_MIN, SvcError, SvcHandler, SvcIo, SvcOpen,
+  SvcRefusal, SvcReply, SvcStream,
 };
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

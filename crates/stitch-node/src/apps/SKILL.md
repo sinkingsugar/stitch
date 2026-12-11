@@ -230,7 +230,7 @@ An app can use a local HTTP API on one of the user's nodes (a model server, an i
 
 ```json
 "services": {
-  "comfy-gateway": {"node": "beast", "port": 8189, "paths": ["/api/"], "description": "ComfyUI gateway"}
+  "images": {"node": "desktop", "port": 8189, "paths": ["/api/"], "description": "image generator"}
 }
 ```
 
@@ -239,7 +239,7 @@ An app can use a local HTTP API on one of the user's nodes (a model server, an i
 - The page asks `/_svc/<service>/<path>` on its own origin. Use `stitch.service(name)`: `fetch(path, init)` works like `fetch` everywhere (on the phone it carries the headers, a `FormData`'s multipart boundary included, which the phone's web view would drop); `url(path)` gives the address for an `<img src>` or a plain GET; `status()` says `{consent, services, needs, allow}`.
 
 ```js
-const gw = stitch.service('comfy-gateway');
+const gw = stitch.service('images');
 try {
   const r = await gw.fetch('/api/status');            // the service's own answer, any status
   const form = new FormData(); form.append('image', file);
@@ -247,7 +247,8 @@ try {
   img.src = gw.url(`/api/image?id=${job.id}`);
 } catch (e) {
   // The tunnel failed, not the service: e.kind is 'consent' (show e.allow), 'unreachable'
-  // (the node is offline), 'down' (nothing listens on the port), 'timeout', 'path', 'undeclared';
+  // (the node is offline), 'down' (nothing listens on the port, or it failed to start),
+  // 'starting' (only with {wait: false}, below), 'timeout', 'path', 'undeclared';
   // through a web gateway also 'size' (over 14 MB) and 'read-only' (a read-only session).
 }
 ```
@@ -255,7 +256,32 @@ try {
 - The service's own errors come back as ordinary responses (`r.ok` false); only the tunnel's reject (a plain `fetch` sees them as answers with the header `X-Stitch-Service-Error`).
 - Plain HTTP only: requests and answers are carried whole (64 MiB each; 14 MB in a browser signed in through a web gateway), so poll for progress instead of streaming; no WebSocket. Each request is cheap (the nodes keep their connection), so polling every second is fine.
 - The page's cookies never reach the service and the service's never reach the page; its CORS does not matter (same origin).
-- Stitch does not start or stop the service: run it as a service of its own on that node (a systemd user unit), or a small always-on gateway that starts and stops the heavy one.
+- A service without `start` (below) is not started or stopped by Stitch: it runs on its own on that node (a systemd user unit, enabled).
+
+### Heavy services, started on demand
+
+A service that should not run all the time (an image or language model's server holding a GPU) is started by the node on the first request and stopped when unused. It must be a systemd user unit on that node (Linux), installed by the user and disabled at boot (`systemctl --user disable`); the node never runs a command of yours:
+
+```json
+"services": {
+  "images": {"node": "desktop", "port": 8188, "paths": ["/api/"], "description": "image generator",
+             "start": {"systemd": "imagegen.service", "ready": "/api/health", "timeout_secs": 300, "idle_secs": 900}}
+}
+```
+
+- `systemd`: the user unit's name (`name.service`). `ready`: a path that answers 2xx/3xx to a GET once the service is ready (left out: its port accepting connections). `timeout_secs`: how long it may take to come up (300 by default, at most 1800). `idle_secs`: stopped after this many seconds without a request (60 to a week; left out: never stopped).
+- The grant shows the unit, so a changed `start` needs a new grant like any change to `services`.
+- The first request starts it and waits up to 10 s; past that the tunnel answers `starting`, and `stitch.service(name).fetch` asks again each second until it is up (or `down` when it fails or times out). Show it:
+
+```js
+const gw = stitch.service('images', {onStarting: ({elapsed}) => status.textContent = `Starting the model… ${elapsed}s`});
+const r = await gw.fetch('/api/edit', {method: 'POST', body: form});   // resolves once it is up
+```
+
+- `{wait: false}` rejects with `e.kind === 'starting'` instead, for a page that polls its own way. `url(path)` (an `<img src>`) does not wait: ask through `fetch` first.
+- Any request keeps it up: a page polling a job keeps the service running; a job left with no page polling must finish within `idle_secs`.
+- A unit the user started themselves is used but never stopped by Stitch.
+- Linux nodes only (systemd); elsewhere the service must already be running. What these fields do not cover still needs a small always-on gateway of the app's own, declared as a plain service.
 
 ## Files out and in
 

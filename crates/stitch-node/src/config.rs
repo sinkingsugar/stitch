@@ -279,6 +279,11 @@ pub struct AppsSettings {
     deserialize_with = "remote_host_de"
   )]
   pub remote_host: Option<String>,
+  /// The `systemctl` services started on demand are started and stopped
+  /// with (design §2.34); `systemctl` on the PATH by default. A stand-in,
+  /// for tests.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub systemctl: Option<String>,
 }
 
 impl AppsSettings {

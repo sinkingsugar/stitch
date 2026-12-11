@@ -72,6 +72,18 @@ pub struct ServiceNeeds {
   /// What it is, for the grant.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub description: Option<String>,
+  /// Started on demand and stopped when idle (design §2.34, "On
+  /// demand"); none: Stitch neither starts nor stops it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub start: Option<super::lifecycle::StartNeeds>,
+}
+
+/// A plain path: `/`-led, nothing that leaves it or reads as a query.
+pub(crate) fn plain_path(p: &str) -> bool {
+  p.starts_with('/')
+    && !p.contains(['?', '#', '%', '\\'])
+    && !p.split('/').any(|seg| seg == ".." || seg == ".")
+    && !p.chars().any(|c| c.is_control() || c == ' ')
 }
 
 /// An app's services, by name.
@@ -112,11 +124,7 @@ pub fn checked(mut services: Services) -> std::result::Result<Services, String> 
     }
     for p in &mut s.paths {
       *p = p.trim().to_owned();
-      if !p.starts_with('/')
-        || p.contains(['?', '#', '%', '\\'])
-        || p.split('/').any(|seg| seg == ".." || seg == ".")
-        || p.chars().any(|c| c.is_control() || c == ' ')
-      {
+      if !plain_path(p) {
         return Err(format!(
           "services.{name}.paths: `{p}`: a plain path prefix starting with `/`"
         ));
@@ -128,6 +136,9 @@ pub fn checked(mut services: Services) -> std::result::Result<Services, String> 
       return Err(format!(
         "services.{name}.description: at most 300 characters"
       ));
+    }
+    if let Some(start) = s.start.as_mut() {
+      start.checked(name)?;
     }
   }
   Ok(services)
@@ -145,7 +156,7 @@ pub fn said(services: &Services) -> Vec<String> {
     .iter()
     .map(|(n, s)| {
       format!(
-        "{n}: 127.0.0.1:{} on node {}, {}{}",
+        "{n}: 127.0.0.1:{} on node {}, {}{}{}",
         s.port,
         s.node,
         if s.paths.is_empty() {
@@ -153,6 +164,10 @@ pub fn said(services: &Services) -> Vec<String> {
         } else {
           format!("paths {}", s.paths.join(", "))
         },
+        s.start
+          .as_ref()
+          .map(|st| format!("; {}", st.said()))
+          .unwrap_or_default(),
         s.description
           .as_ref()
           .map(|d| format!(" ({d})"))
@@ -321,7 +336,7 @@ pub(crate) fn allow(
 /// then its port on this node's loopback connected. The host's
 /// `SvcHandler`, and the local path of a page served here.
 pub(crate) async fn connect_here(
-  s: &Shared,
+  s: &Arc<Shared>,
   open: &SvcOpen,
 ) -> std::result::Result<Box<dyn SvcIo>, (SvcRefusal, String)> {
   let refuse = |why: String| (SvcRefusal::Consent, why);
@@ -360,6 +375,12 @@ pub(crate) async fn connect_here(
       open.service, open.app, svc.node
     )));
   }
+  if let Some(start) = &svc.start {
+    // Started on demand: here when it is up, else started and waited for.
+    return super::lifecycle::connect(s, svc.port, start)
+      .await
+      .map(|io| Box::new(io) as Box<dyn SvcIo>);
+  }
   let addr = std::net::SocketAddr::from(([127, 0, 0, 1], svc.port));
   match tokio::time::timeout(CONNECT_TIME, tokio::net::TcpStream::connect(addr)).await {
     Ok(Ok(tcp)) => {
@@ -387,6 +408,10 @@ fn failed(status: u16, kind: &str, why: impl Into<String>, m: &Manifest, s: &Sha
     v["needs"] = p["needs"].clone();
   }
   let mut r = Response::json(&v).header(ERROR_HEADER, kind);
+  if kind == "starting" {
+    // Started on demand, not up yet: the page asks again.
+    r = r.header("Retry-After", "1");
+  }
   r.status = status;
   r
 }
@@ -573,6 +598,7 @@ async fn tunnel(
     SvcRefusal::Consent => (403, "consent"),
     SvcRefusal::Down => (503, "down"),
     SvcRefusal::Unavailable => (501, "unavailable"),
+    SvcRefusal::Starting => (503, "starting"),
   };
   if node == s.state().node.as_str() {
     return connect_here(s, open).await.map_err(|(k, why)| {
@@ -677,10 +703,11 @@ mod tests {
     BTreeMap::from([(
       "gw".to_owned(),
       ServiceNeeds {
-        node: "beast".into(),
+        node: "desktop".into(),
         port: 8189,
         paths: paths.iter().map(|p| p.to_string()).collect(),
         description: None,
+        start: None,
       },
     )])
   }

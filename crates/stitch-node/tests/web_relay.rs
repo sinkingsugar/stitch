@@ -59,6 +59,7 @@ async fn start(dir: &Path) -> (stitch_node::NodeHandle, Client) {
     apps: Some(AppsSettings {
       port: Some(free_port()),
       remote_host: None,
+      ..Default::default()
     }),
     ..Config::default()
   };

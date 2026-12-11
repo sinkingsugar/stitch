@@ -184,7 +184,7 @@ fn free_udp_port() -> u16 {
     .port()
 }
 
-fn config(data: &Path, name: &str, port: u16, anthropic: &str) {
+fn config(data: &Path, name: &str, port: u16, anthropic: &str, systemctl: Option<&Path>) {
   let mut c = Config {
     node: Some(name.into()),
     discovery: Some("local".into()),
@@ -196,6 +196,7 @@ fn config(data: &Path, name: &str, port: u16, anthropic: &str) {
     port: Some(port),
     apps: Some(AppsSettings {
       port: Some(0),
+      systemctl: systemctl.map(|p| p.display().to_string()),
       ..Default::default()
     }),
     ..Config::default()
@@ -330,21 +331,33 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
-  let dir = tempfile::tempdir().unwrap();
-  let d = std::fs::canonicalize(dir.path()).unwrap();
-  // The service, on the Mac's loopback.
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let svc_port = listener.local_addr().unwrap().port();
-  let served = tokio::spawn(service(listener));
+  let dir = tempfile::tempdir().unwrap();
+  setup_with(dir, svc_port, tokio::spawn(service(listener)), None).await
+}
+
+/// `setup` with the service's port and what serves it given, and its
+/// declaration's `start` (on demand).
+async fn setup_with(
+  dir: tempfile::TempDir,
+  svc_port: u16,
+  served: tokio::task::JoinHandle<()>,
+  start: Option<Value>,
+) -> Setup {
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let mut gw = json!({"node": "mac", "port": svc_port, "paths": ["/api/"],
+                      "description": "the test gateway"});
+  if let Some(start) = start {
+    gw["start"] = start;
+  }
 
   let app = d.join("work/gw");
   std::fs::create_dir_all(&app).unwrap();
   std::fs::write(app.join("index.html"), "<p>gateway</p>").unwrap();
   std::fs::write(
     app.join("stitch-app.json"),
-    json!({"services": {"gw": {"node": "mac", "port": svc_port, "paths": ["/api/"],
-                               "description": "the test gateway"}}})
-    .to_string(),
+    json!({"services": {"gw": gw}}).to_string(),
   )
   .unwrap();
   let phone_api = model(vec![
@@ -359,8 +372,15 @@ async fn setup() -> Setup {
   let mac_api = model(vec![]).await;
   let (phone, mac) = (d.join("phone"), d.join("mac"));
   let (phone_port, mac_port) = (free_udp_port(), free_udp_port());
-  config(&phone, "phone", phone_port, &phone_api);
-  config(&mac, "mac", mac_port, &mac_api);
+  config(&phone, "phone", phone_port, &phone_api, None);
+  let systemctl = d.join("systemd/systemctl");
+  config(
+    &mac,
+    "mac",
+    mac_port,
+    &mac_api,
+    systemctl.exists().then_some(systemctl.as_path()),
+  );
   let home = RecordRoot::init(&d.join("phone-home"), "home".parse().unwrap(), Role::Home).unwrap();
   Index::open(&phone.join("index.sqlite"))
     .unwrap()
@@ -763,4 +783,145 @@ async fn a_gateway_page_reaches_a_granted_service_through_the_relay() {
   drop(p);
   mac_node.stop().await.unwrap();
   phone_node.stop().await.unwrap();
+}
+
+/// A service started on demand (design §2.34, "On demand"): its port is
+/// closed until the node starts its systemd user unit (here a stand-in
+/// for `systemctl`, `[apps] systemctl`); the first requests are held, then
+/// answered `starting` (the page asks again), then reach it once it is up;
+/// the unit is started once, and the node remembers it started it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_is_started_on_demand() {
+  use std::os::unix::fs::PermissionsExt;
+  let dir = tempfile::tempdir().unwrap();
+  let fake = std::fs::canonicalize(dir.path()).unwrap().join("systemd");
+  std::fs::create_dir_all(&fake).unwrap();
+  let systemctl = fake.join("systemctl");
+  std::fs::write(
+    &systemctl,
+    r#"#!/bin/sh
+d="$(dirname "$0")"
+[ "$1" = --user ] || exit 2
+shift
+echo "$*" >> "$d/calls"
+case "$1" in
+  show)
+    echo LoadState=loaded
+    echo "ActiveState=$(cat "$d/state" 2>/dev/null || echo inactive)"
+    echo "InvocationID=$(cat "$d/inv" 2>/dev/null)";;
+  start) echo activating > "$d/state"; echo inv-1 > "$d/inv";;
+  stop) echo inactive > "$d/state";;
+  *) exit 1;;
+esac
+"#,
+  )
+  .unwrap();
+  std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+  // The unit's service: bound only a while after its start (longer than
+  // a request is held), then active.
+  let svc_port = TcpListener::bind("127.0.0.1:0")
+    .await
+    .unwrap()
+    .local_addr()
+    .unwrap()
+    .port();
+  let state = fake.clone();
+  let served = tokio::spawn(async move {
+    while std::fs::read_to_string(state.join("state"))
+      .unwrap_or_default()
+      .trim()
+      != "activating"
+    {
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    let listener = TcpListener::bind(("127.0.0.1", svc_port)).await.unwrap();
+    std::fs::write(state.join("state"), "active\n").unwrap();
+    service(listener).await;
+  });
+  let Setup {
+    _dir,
+    phone_node,
+    mac_node,
+    mut p,
+    thread,
+    host,
+    svc_port: _,
+    served,
+  } = setup_with(
+    dir,
+    svc_port,
+    served,
+    Some(json!({"systemd": "gw.service", "ready": "/api/status", "idle_secs": 600})),
+  )
+  .await;
+
+  let shown = grant(&mut p, &thread).await;
+  assert!(
+    shown.contains("started on demand as systemd user unit gw.service (ready when /api/status answers), stopped after 600 s unused"),
+    "{shown}"
+  );
+
+  // Two pages asking at once, again and again, as `stitch.service` does.
+  let ask = |path: &'static str| {
+    let (node, host) = (&phone_node, host.clone());
+    async move {
+      let mut kinds = Vec::new();
+      for _ in 0..300 {
+        let r = node.serve_app(req(&host, "GET", path, &[], vec![])).await;
+        if r.status == 200 {
+          return (kinds, r);
+        }
+        let kind = r.get("X-Stitch-Service-Error").unwrap_or("none").to_owned();
+        assert!(
+          kind == "consent" || kind == "starting",
+          "{} {kind}",
+          r.status
+        );
+        if kind == "starting" {
+          assert_eq!(r.status, 503);
+          assert_eq!(r.get("Retry-After"), Some("1"));
+        }
+        kinds.push(kind);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+      }
+      panic!("never up: {kinds:?}");
+    }
+  };
+  let ((a, ra), (b, rb)) = tokio::join!(ask("/_svc/gw/api/a"), ask("/_svc/gw/api/b"));
+  assert!(a.iter().chain(&b).any(|k| k == "starting"), "{a:?} {b:?}");
+  assert_eq!(json_of(&ra)["line"], "GET /api/a HTTP/1.1");
+  assert_eq!(json_of(&rb)["line"], "GET /api/b HTTP/1.1");
+
+  let calls = std::fs::read_to_string(fake.join("calls")).unwrap();
+  assert_eq!(
+    calls
+      .lines()
+      .filter(|l| l.starts_with("start"))
+      .collect::<Vec<_>>(),
+    vec!["start --no-block gw.service"],
+    "{calls}"
+  );
+  // Up: the next request goes straight through, asking systemd nothing.
+  let before = calls.lines().count();
+  let r = phone_node
+    .serve_app(req(&host, "GET", "/_svc/gw/api/c", &[], vec![]))
+    .await;
+  assert_eq!(r.status, 200);
+  let calls = std::fs::read_to_string(fake.join("calls")).unwrap();
+  assert_eq!(calls.lines().count(), before, "{calls}");
+  // What it started, kept for its next run.
+  let mac = std::fs::canonicalize(_dir.path()).unwrap().join("mac");
+  let units = std::fs::read_to_string(mac.join("apps/units.json")).unwrap();
+  let units: Value = serde_json::from_str(&units).unwrap();
+  assert_eq!(units["gw.service"]["invocation"], "inv-1", "{units}");
+  assert_eq!(units["gw.service"]["idle_secs"], 600, "{units}");
+
+  served.abort();
+  let _ = served.await;
+  drop(p);
+  phone_node.stop().await.unwrap();
+  mac_node.stop().await.unwrap();
 }

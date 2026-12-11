@@ -526,6 +526,7 @@
       e.status = r.status;
       // consent | path | undeclared: the app's grant or declaration;
       // unreachable | timeout: the node; down: nothing listens there;
+      // starting: started on demand, not up yet (asked again by `fetch`);
       // unavailable | protocol: the node or the service failed otherwise.
       e.kind = kind;
       if (d && d.consent) {
@@ -536,7 +537,11 @@
       throw e;
     });
   }
-  function service(name) {
+  // `opts.onStarting({elapsed, error})`: called while a service declared
+  // with `start` comes up (each second or so); `opts.wait: false` rejects
+  // with `e.kind === 'starting'` instead of asking again.
+  function service(name, opts) {
+    opts = opts || {};
     var base = '/_svc/' + encodeURIComponent(String(name));
     function url(path) {
       path = path === undefined ? '/' : String(path);
@@ -547,18 +552,39 @@
       url: url,
       // As `fetch`, for a path of the service; rejects with `e.kind` when
       // the tunnel failed, resolves with the service's answer otherwise.
+      // A service started on demand is waited for: nothing reached it
+      // while it was `starting`, so the request is sent again as it was.
       fetch: function (path, init) {
-        if (!appScheme) return fetch(url(path), init).then(svcFailed);
-        var req = new Request(url(path), init);
-        var headers = [];
-        req.headers.forEach(function (v, k) { headers.push([k, v]); });
-        var method = req.method.toUpperCase();
-        var body = method === 'GET' || method === 'HEAD' ? Promise.resolve(undefined) : req.arrayBuffer();
-        return body.then(function (b) {
+        var send;
+        if (!appScheme) {
+          var plain = new Request(url(path), init);
+          send = function () { return fetch(plain.clone()); };
+        } else {
+          var req = new Request(url(path), init);
+          var headers = [];
+          req.headers.forEach(function (v, k) { headers.push([k, v]); });
+          var method = req.method.toUpperCase();
+          var body = method === 'GET' || method === 'HEAD' ? Promise.resolve(undefined) : req.arrayBuffer();
           var u = new URL(req.url);
           if (headers.length) u.searchParams.set('__stitch_h', b64url(JSON.stringify(headers)));
-          return fetch(u.pathname + u.search, { method: method, body: b, cache: 'no-store', signal: init && init.signal });
-        }).then(svcFailed);
+          send = function () {
+            return body.then(function (b) {
+              return fetch(u.pathname + u.search, { method: method, body: b, cache: 'no-store', signal: init && init.signal });
+            });
+          };
+        }
+        var first = Date.now();
+        function attempt() {
+          return send().then(svcFailed).catch(function (e) {
+            if (e.kind !== 'starting' || opts.wait === false) throw e;
+            if (init && init.signal && init.signal.aborted) throw e;
+            if (opts.onStarting) {
+              try { opts.onStarting({ elapsed: Math.round((Date.now() - first) / 1000), error: e.message }); } catch (_) {}
+            }
+            return new Promise(function (r) { setTimeout(r, 1000); }).then(attempt);
+          });
+        }
+        return attempt();
       },
       // {consent: allowed|ask|changed|denied|none, services: {name: {node,
       // port, paths}}, needs: [line…], allow: 'stitch app allow-service …'}.

@@ -41,8 +41,12 @@ use crate::trust::{KeyId, NodeId, Signed};
 pub const SVC_ALPN: &[u8] = b"stitch/svc/1";
 /// ALPN of service tunnels behind v2 authentication.
 pub const SVC_ALPN_2: &[u8] = b"stitch/svc/2";
-/// The version an `SvcOpen` carries.
-pub const SVC_VERSION: u32 = 1;
+/// The version an `SvcOpen` carries: 2 hears `SvcRefusal::Starting`
+/// (a service started on demand, not up yet); 1 hears it as `Down`.
+pub const SVC_VERSION: u32 = 2;
+/// The oldest version served (and the one a dialer falls back to when a
+/// node of an older build refuses its version).
+pub const SVC_VERSION_MIN: u32 = 1;
 /// How long reaching a peer may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the serving node may take to answer an open (its grant
@@ -74,6 +78,10 @@ pub enum SvcRefusal {
   Down,
   /// This node serves no tunnels, or something else failed.
   Unavailable,
+  /// Granted, and started on demand: not up yet, ask again. Sent only to
+  /// dialers of version 2 or later (older ones hear `Down`); appended
+  /// last, so the earlier variants keep their encoding.
+  Starting,
 }
 
 impl SvcRefusal {
@@ -82,6 +90,7 @@ impl SvcRefusal {
       SvcRefusal::Consent => "consent",
       SvcRefusal::Down => "down",
       SvcRefusal::Unavailable => "unavailable",
+      SvcRefusal::Starting => "starting",
     }
   }
 }
@@ -206,6 +215,25 @@ impl Net {
   /// authenticated, when the peer is a node of this node's fleet;
   /// `stitch/svc/1` between unpinned nodes).
   pub async fn open_svc(
+    &self,
+    peer: EndpointAddr,
+    open: &SvcOpen,
+  ) -> std::result::Result<SvcStream, SvcError> {
+    match self.open_svc_once(peer.clone(), open).await {
+      // A node of an older build refuses a newer version as unavailable:
+      // asked again in the oldest one (it then never hears `Starting`).
+      Err(SvcError::Refused(SvcRefusal::Unavailable, _)) if open.version > SVC_VERSION_MIN => {
+        let older = SvcOpen {
+          version: SVC_VERSION_MIN,
+          ..open.clone()
+        };
+        self.open_svc_once(peer, &older).await
+      }
+      r => r,
+    }
+  }
+
+  async fn open_svc_once(
     &self,
     peer: EndpointAddr,
     open: &SvcOpen,
@@ -371,7 +399,7 @@ async fn serve_stream(
     _ => return,
   };
   let refuse = |kind, why: String| SvcReply::Refused { kind, why };
-  let connected = if open.version != SVC_VERSION {
+  let connected = if !(SVC_VERSION_MIN..=SVC_VERSION).contains(&open.version) {
     Err(refuse(
       SvcRefusal::Unavailable,
       format!(
@@ -385,7 +413,14 @@ async fn serve_stream(
         SvcRefusal::Unavailable,
         format!("{} serves no app services", state.node),
       )),
-      Some(h) => h(peer, open).await.map_err(|(k, why)| refuse(k, why)),
+      Some(h) => {
+        let version = open.version;
+        h(peer, open).await.map_err(|(k, why)| match k {
+          // A dialer of version 1 cannot read `Starting`.
+          SvcRefusal::Starting if version < 2 => refuse(SvcRefusal::Down, why),
+          k => refuse(k, why),
+        })
+      }
     }
   };
   let mut io = match connected {

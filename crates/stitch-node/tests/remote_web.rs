@@ -41,6 +41,7 @@ fn setup(data: &Path, home: &Path, port: u16) {
       port: Some(port),
       // Normalized when read: case, a trailing dot, the default port.
       remote_host: Some("Stitch.Example.com.:443".into()),
+      ..Default::default()
     }),
     ..Config::default()
   };

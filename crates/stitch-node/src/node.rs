@@ -3334,6 +3334,7 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     }));
   // App services (design §2.10): a peer's tunnel to a service of an app,
   // checked against the grant here, connected on this node's loopback.
+  crate::apps::lifecycle::resume(&shared);
   let weak_svc = Arc::downgrade(&shared);
   shared.state().set_svc_handler(Box::new(move |_peer, open| {
     let s = weak_svc.clone();

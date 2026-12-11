@@ -58,6 +58,7 @@ pub(crate) mod guard;
 #[cfg(not(mobile))]
 pub mod http;
 mod libs;
+pub(crate) mod lifecycle;
 pub mod live;
 pub mod relay;
 #[cfg(not(mobile))]
@@ -1118,6 +1119,9 @@ pub(crate) struct Apps {
   pub(crate) live: live::Live,
   /// App threads: owners of threads starting, rate limits (`threads`).
   pub(crate) family: threads::Family,
+  /// Services started on demand: what runs, what this node started
+  /// (`lifecycle`).
+  pub(crate) units: lifecycle::Units,
   /// Remote browsers: logins waiting, sessions (`remote`).
   #[cfg(not(mobile))]
   pub(crate) remote: remote::RemoteAuth,

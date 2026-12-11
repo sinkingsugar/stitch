@@ -774,6 +774,7 @@ async fn service_tunnels_carry_bytes_and_refuse_strangers_and_refusals() {
           });
           Ok(Box::new(a) as Box<dyn SvcIo>)
         }
+        "slow" => Err((SvcRefusal::Starting, "starting".to_owned())),
         _ => Err((SvcRefusal::Consent, "not granted".to_owned())),
       }
     })
@@ -809,6 +810,40 @@ async fn service_tunnels_carry_bytes_and_refuse_strangers_and_refusals() {
     Err(e) => panic!("unexpected: {e}"),
     Ok(_) => panic!("refused service served"),
   }
+
+  // A service started on demand, not up yet: `Starting` for a dialer of
+  // version 2, `Down` for one of version 1, which cannot read it.
+  match phone.net.open_svc(desktop.addr(), &open("slow")).await {
+    Err(SvcError::Refused(SvcRefusal::Starting, why)) => assert_eq!(why, "starting"),
+    Err(e) => panic!("unexpected: {e}"),
+    Ok(_) => panic!("a starting service served"),
+  }
+  let old = SvcOpen {
+    version: 1,
+    ..open("slow")
+  };
+  match phone.net.open_svc(desktop.addr(), &old).await {
+    Err(SvcError::Refused(SvcRefusal::Down, why)) => assert_eq!(why, "starting"),
+    Err(e) => panic!("unexpected: {e}"),
+    Ok(_) => panic!("a starting service served"),
+  }
+  // A version the serving node does not speak is refused as unavailable
+  // (as a node of an older build refuses version 2): the dialer asks
+  // again in the oldest version, and is served.
+  let future = SvcOpen {
+    version: 99,
+    ..open("echo")
+  };
+  let mut t = phone
+    .net
+    .open_svc(desktop.addr(), &future)
+    .await
+    .expect("served in the oldest version");
+  t.write_all(b"hi").await.unwrap();
+  let mut back = [0u8; 2];
+  t.read_exact(&mut back).await.unwrap();
+  assert_eq!(&back, b"hi");
+  drop(t);
 
   // A stranger is not let in at all.
   assert!(matches!(
