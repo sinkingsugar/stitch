@@ -21,6 +21,10 @@ use stitch_store::{BlobStore, Index, RecordRoot, Role};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[cfg(not(any(target_os = "ios", target_os = "visionos")))]
+#[path = "support/relay.rs"]
+mod relay_support;
+
 /// Answers model requests in order.
 async fn model(responses: Vec<String>) -> String {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -312,8 +316,20 @@ async fn shown_host(c: &mut Client, thread: &str) -> String {
   stitch_node::apps::version_host(&apps[0].version.parse().unwrap())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_phones_app_reaches_a_granted_service_on_the_mac() {
+/// Two nodes, the phone and the Mac, and an app shown on the phone that
+/// declares a service on the Mac's loopback (not granted yet).
+struct Setup {
+  _dir: tempfile::TempDir,
+  phone_node: stitch_node::NodeHandle,
+  mac_node: stitch_node::NodeHandle,
+  p: Client,
+  thread: String,
+  host: String,
+  svc_port: u16,
+  served: tokio::task::JoinHandle<()>,
+}
+
+async fn setup() -> Setup {
   let dir = tempfile::tempdir().unwrap();
   let d = std::fs::canonicalize(dir.path()).unwrap();
   // The service, on the Mac's loopback.
@@ -366,6 +382,58 @@ async fn a_phones_app_reaches_a_granted_service_on_the_mac() {
     panic!()
   };
   let host = shown_host(&mut p, &thread).await;
+  Setup {
+    _dir: dir,
+    phone_node,
+    mac_node,
+    p,
+    thread,
+    host,
+    svc_port,
+    served,
+  }
+}
+
+/// The user sees the app's services, then grants exactly that.
+#[cfg(not(any(target_os = "ios", target_os = "visionos")))]
+async fn grant(p: &mut Client, thread: &str) -> String {
+  let Reply::Lines(shown) = p
+    .request(&Request::AppServices {
+      app: "Gateway".into(),
+      thread: Some(thread.to_owned()),
+      deny: false,
+      grant: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let shown = shown.join("\n");
+  let hash = shown.rsplit("--grant ").next().unwrap().trim().to_owned();
+  p.request(&Request::AppServices {
+    app: "Gateway".into(),
+    thread: Some(thread.to_owned()),
+    deny: false,
+    grant: Some(hash),
+  })
+  .await
+  .unwrap();
+  shown
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_app_reaches_a_granted_service_on_the_mac() {
+  let Setup {
+    _dir,
+    phone_node,
+    mac_node,
+    mut p,
+    thread,
+    host,
+    svc_port,
+    served,
+  } = setup().await;
 
   // Not granted: the tunnel's own refusal, saying how to grant it.
   let r = phone_node
@@ -564,6 +632,134 @@ async fn a_phones_app_reaches_a_granted_service_on_the_mac() {
   assert_eq!(r.get("X-Stitch-Service-Error"), Some("consent"));
   assert_eq!(json_of(&r)["consent"], "denied");
 
+  drop(p);
+  mac_node.stop().await.unwrap();
+  phone_node.stop().await.unwrap();
+}
+
+/// Through a web gateway (design §2.24, "Apps through a web gateway"): a
+/// remote browser's app page asks `/_svc/` over the sealed relay socket
+/// (`app_fetch`), and the phone's node carries it through the same tunnel,
+/// with the same grant, the same error kinds and the same answers.
+#[cfg(not(any(target_os = "ios", target_os = "visionos")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_page_reaches_a_granted_service_through_the_relay() {
+  use relay_support::*;
+  let Setup {
+    _dir,
+    phone_node,
+    mac_node,
+    mut p,
+    thread,
+    host,
+    served,
+    ..
+  } = setup().await;
+  let manifest = {
+    let (a, b) = host.split_once('.').unwrap();
+    format!("blake3:{a}{b}")
+  };
+  let relay = relay(forward()).await;
+  let (mut b, _, _) = signed_in(&phone_node, &relay, false).await;
+  let mut n = 0u64;
+  let mut ask = async |b: &mut Browser, method: &str, path: &str, headers: Value, body: &[u8]| {
+    n += 1;
+    let req = n;
+    b.send(
+      json!({"app_fetch": {"req": req, "app": manifest, "method": method, "path": path,
+      "headers": headers, "body": B64.encode(body)}}),
+    )
+    .await;
+    let a = b.find(|v| v["app_fetched"]["req"] == req).await["app_fetched"].clone();
+    assert_eq!(a["ok"], true, "{a}");
+    let header = |name: &str| {
+      a["headers"].as_array().unwrap().iter().find_map(|h| {
+        h[0]
+          .as_str()
+          .unwrap()
+          .eq_ignore_ascii_case(name)
+          .then(|| h[1].as_str().unwrap().to_owned())
+      })
+    };
+    let kind = header(stitch_node::apps::services::ERROR_HEADER);
+    let body = B64.decode(a["body"].as_str().unwrap()).unwrap();
+    (
+      a["status"].as_u64().unwrap(),
+      kind,
+      body,
+      header("x-service"),
+    )
+  };
+
+  // Not granted: the tunnel's own refusal, its shape as on the phone.
+  let (status, kind, body, _) = ask(&mut b, "GET", "/_svc/gw/api/status", json!([]), b"").await;
+  assert_eq!((status, kind.as_deref()), (403, Some("consent")));
+  let refused: Value = serde_json::from_slice(&body).unwrap();
+  assert_eq!(refused["consent"], "ask", "{refused}");
+  assert!(
+    refused["allow"].as_str().unwrap().starts_with(&format!(
+      "stitch app allow-service \"Gateway\" --thread {thread} --grant "
+    )),
+    "{refused}"
+  );
+  grant(&mut p, &thread).await;
+  // Once the grant reached the Mac, through: the service's own answer.
+  let mut ok = None;
+  for _ in 0..200 {
+    let got = ask(
+      &mut b,
+      "POST",
+      "/_svc/gw/api/edit?x=1",
+      json!([
+        ["content-type", "multipart/form-data; boundary=XyZ"],
+        ["cookie", "a=b"]
+      ]),
+      b"0123456789",
+    )
+    .await;
+    if got.0 == 200 {
+      ok = Some(got);
+      break;
+    }
+    assert_eq!(got.1.as_deref(), Some("consent"), "{}", got.0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  let (_, kind, body, x) = ok.expect("the grant reached the Mac");
+  assert!(kind.is_none());
+  assert_eq!(x.as_deref(), Some("yes"));
+  let got: Value = serde_json::from_slice(&body).unwrap();
+  assert_eq!(got["line"], "POST /api/edit?x=1 HTTP/1.1");
+  assert_eq!(got["body"], 10);
+  let headers = got["headers"].to_string().to_ascii_lowercase();
+  assert!(
+    headers.contains("multipart/form-data; boundary=xyz"),
+    "{headers}"
+  );
+  assert!(!headers.contains("cookie"), "{headers}");
+  // The service's own error, unmarked; the tunnel's, marked.
+  let (status, kind, _, _) = ask(&mut b, "GET", "/_svc/gw/api/fail", json!([]), b"").await;
+  assert_eq!((status, kind), (500, None));
+  for (path, want) in [
+    ("/_svc/gw/admin", "path"),
+    ("/_svc/gw/api/%2e%2e/admin", "path"),
+    ("/_svc/other/api/x", "undeclared"),
+  ] {
+    let (_, kind, _, _) = ask(&mut b, "GET", path, json!([]), b"").await;
+    assert_eq!(kind.as_deref(), Some(want), "{path}");
+  }
+  served.abort();
+  let _ = served.await;
+  let mut down = false;
+  for _ in 0..50 {
+    let (status, kind, _, _) = ask(&mut b, "GET", "/_svc/gw/api/status", json!([]), b"").await;
+    if kind.as_deref() == Some("down") {
+      assert_eq!(status, 503);
+      down = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  assert!(down, "down");
   drop(p);
   mac_node.stop().await.unwrap();
   phone_node.stop().await.unwrap();

@@ -362,14 +362,14 @@ export class RelayTransport {
   /** A frame from the node: the relay's own answers here, the rest to the client. */
   private dispatch(text: string) {
     let o: Record<string, unknown> | null = null;
-    if (text.startsWith('{"blob')) {
+    if (text.startsWith('{"blob') || text.startsWith('{"app_fetched"')) {
       try {
         o = JSON.parse(text) as Record<string, unknown>;
       } catch {
         o = null;
       }
     }
-    const answer = (o?.blob ?? o?.blob_stored) as Record<string, unknown> | undefined;
+    const answer = (o?.blob ?? o?.blob_stored ?? o?.app_fetched) as Record<string, unknown> | undefined;
     if (answer && typeof answer.req === "number") {
       const p = this.pending.get(answer.req);
       this.pending.delete(answer.req);
@@ -425,6 +425,25 @@ export class RelayTransport {
     if (bytes.length > MAX_RELAY_FILE) throw new Error(`${name ?? "file"}: more than 14 MB through the gateway`);
     const a = await this.ask((req) => ({ blob_put: { req, name, data: b64(bytes) } }));
     return { hash: String(a.hash), type: String(a.type ?? "application/octet-stream"), bytes: Number(a.bytes ?? bytes.length) };
+  }
+
+  /** A request of an app's page (design §2.24, "Apps through a web gateway"), for
+   * one app version (its manifest's hash): the node answers it as the app's
+   * origin would, or refuses it (read-only, outside the app). */
+  async appFetch(
+    manifest: string,
+    r: { method: string; path: string; headers: [string, string][]; body: Uint8Array | null },
+  ): Promise<{ status: number; headers: [string, string][]; body: Uint8Array }> {
+    if (r.body && r.body.length > MAX_RELAY_FILE) throw new Error("at most 14 MB through the gateway");
+    const a = await this.ask((req) => ({
+      app_fetch: { req, app: manifest, method: r.method, path: r.path, headers: r.headers, ...(r.body ? { body: b64(r.body) } : {}) },
+    }));
+    const body = unb64(String(a.body ?? ""));
+    if (body.length > MAX_RELAY_FILE) throw new Error("an answer too large for the relay");
+    const headers = Array.isArray(a.headers)
+      ? (a.headers as unknown[]).filter((h): h is [string, string] => Array.isArray(h) && typeof h[0] === "string" && typeof h[1] === "string")
+      : [];
+    return { status: Number(a.status), headers, body };
   }
 
   /** Signs out: the node revokes the session and cuts the connection. */

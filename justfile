@@ -239,7 +239,12 @@ client:
     # The built-in dashboard (design §2.10): the home view on `stitch.live`.
     bun build src/dashboard/main.tsx --minify --target browser --format iife --outdir dist/dashboard --entry-naming 'app.[ext]'
     cp src/dashboard/index.html dist/dashboard/index.html
-    ls dist dist/dashboard
+    # The app shim (design §2.24, "Apps through a web gateway"): not served by
+    # the node; a web gateway serves it on its app origins, at `/.stitch/`.
+    bun build src/appshim/shim.ts --minify --target browser --format iife --outdir dist/appshim --entry-naming 'shim.[ext]'
+    bun build src/appshim/sw.ts --minify --target browser --format iife --outdir dist/appshim --entry-naming 'sw.[ext]'
+    cp src/appshim/shim.html dist/appshim/shim.html
+    ls dist dist/dashboard dist/appshim
 
 # Fail when rebuilding the client gives other files than the committed dist/.
 client-check: client

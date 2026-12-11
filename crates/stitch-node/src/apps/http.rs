@@ -480,7 +480,7 @@ async fn remote_request(
         body: Vec::new(),
       },
       Client::Browser { gzip },
-      true,
+      serve::Via::Remote,
     )
     .await;
     return to_http(r);
@@ -592,7 +592,7 @@ async fn remote_request(
       body,
     },
     Client::Browser { gzip },
-    true,
+    serve::Via::Remote,
   )
   .await;
   to_http(r)

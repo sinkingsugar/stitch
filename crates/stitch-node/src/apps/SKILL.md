@@ -247,12 +247,13 @@ try {
   img.src = gw.url(`/api/image?id=${job.id}`);
 } catch (e) {
   // The tunnel failed, not the service: e.kind is 'consent' (show e.allow), 'unreachable'
-  // (the node is offline), 'down' (nothing listens on the port), 'timeout', 'path', 'undeclared'.
+  // (the node is offline), 'down' (nothing listens on the port), 'timeout', 'path', 'undeclared';
+  // through a web gateway also 'size' (over 14 MB) and 'read-only' (a read-only session).
 }
 ```
 
 - The service's own errors come back as ordinary responses (`r.ok` false); only the tunnel's reject (a plain `fetch` sees them as answers with the header `X-Stitch-Service-Error`).
-- Plain HTTP only: requests and answers are carried whole (64 MiB each), so poll for progress instead of streaming; no WebSocket. Each request is cheap (the nodes keep their connection), so polling every second is fine.
+- Plain HTTP only: requests and answers are carried whole (64 MiB each; 14 MB in a browser signed in through a web gateway), so poll for progress instead of streaming; no WebSocket. Each request is cheap (the nodes keep their connection), so polling every second is fine.
 - The page's cookies never reach the service and the service's never reach the page; its CORS does not matter (same origin).
 - Stitch does not start or stop the service: run it as a service of its own on that node (a systemd user unit), or a small always-on gateway that starts and stops the heavy one.
 

@@ -10,6 +10,7 @@ import { peek } from "./sidebar/Sidebar";
 import { GatewayLogin } from "./GatewayLogin";
 import type { RelayTransport, RelaySession } from "./relay";
 import { revokeBlobUrls, useRelayBlobs } from "./transcript/blob";
+import { useRelayApps } from "./transcript/GatewayApp";
 
 import { loadSession, remoteSession, setGatewaySignOut, where } from "./remote";
 
@@ -39,10 +40,12 @@ function gateway(notice?: string) {
   const signedIn = (t: RelayTransport, _node: string, session: RelaySession) => {
     remoteSession.value = { remote: true, ...session };
     useRelayBlobs(t);
+    useRelayApps((app, r) => t.appFetch(app, r));
     setGatewaySignOut(() => t.logout());
     t.onPhase = (p) => {
       if (p.kind !== "ended") return;
       useRelayBlobs(null);
+      useRelayApps(null);
       revokeBlobUrls();
       setGatewaySignOut(null);
       try { localStorage.clear(); } catch { /* none */ }

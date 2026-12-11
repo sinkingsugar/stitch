@@ -910,10 +910,10 @@ mod engine {
         )));
       }
     };
-    let (s, id) = (s.clone(), info.id.clone());
+    let (s, id, gateway) = (s.clone(), info.id.clone(), link.gateway.clone());
     let guard = current.guard();
     tokio::spawn(async move {
-      super::super::ws::relay_session(&s, Sealed::new(ws, seal, open), guard, id).await;
+      super::super::ws::relay_session(&s, Sealed::new(ws, seal, open), guard, id, gateway).await;
     });
     Ok(info)
   }

@@ -214,6 +214,8 @@ struct In {
   blob_put: Option<BlobPut>,
   /// A relay session's: sign this browser out, now.
   logout: Option<bool>,
+  /// A relay session's: a request of an app's page (`relay_app`).
+  app_fetch: Option<super::relay_app::AppFetch>,
 }
 
 #[derive(Deserialize)]
@@ -430,6 +432,12 @@ const REMOTE_QUEUE_BYTES: usize = 64 << 20;
 const RELAY_BLOBS: usize = 3;
 /// How long a socket that ends is given to send what it queued.
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// A relay session's app requests served at once (`relay_app`), and its
+/// apps' long polls (`/_stitch/events`, up to 25 s each) in a lane apart,
+/// so open apps waiting for changes never hold back their files.
+const RELAY_APP_FETCHES: usize = 6;
+const RELAY_APP_POLLS: usize = 4;
+
 /// A relay blob read waits while this much is queued on its socket.
 const BLOB_WATERMARK: usize = 16 << 20;
 
@@ -769,24 +777,45 @@ async fn deltas(
 /// A browser's session through a web gateway (`apps::relay`), once its
 /// handshake passed: `ws` is the relay's connection, sealed (text in and
 /// out), `id` its session in `RemoteAuth`.
-pub(crate) async fn relay_session<T>(s: &Arc<Shared>, ws: T, guard: RemoteGuard, id: String)
-where
+pub(crate) async fn relay_session<T>(
+  s: &Arc<Shared>,
+  ws: T,
+  guard: RemoteGuard,
+  id: String,
+  gateway: String,
+) where
   T: futures_util::Stream<Item = Result<Message, WsError>>
     + futures_util::Sink<Message, Error = WsError>
     + Unpin
     + Send
     + 'static,
 {
-  session(s, ws, Some(guard), Some(id.clone())).await;
+  session(
+    s,
+    ws,
+    Some(guard),
+    Some(Relay {
+      id: id.clone(),
+      gateway,
+    }),
+  )
+  .await;
   // A relay's session lives with its connection: nothing can take it up
   // again (no cookie, the keys gone), so it goes from the list.
   s.apps.remote.revoke(Some(&id));
 }
 
+/// A relay session's: its ID, and the gateway it came through (whose page
+/// alone may frame its apps, `relay_app`).
+struct Relay {
+  id: String,
+  gateway: String,
+}
+
 /// Serves one connection: the direct WebSocket (`upgrade`) or a relay's
-/// sealed one (`relay_session`, `relay` its session's ID), alike: what
-/// either carries is text frames of this protocol.
-async fn session<T>(s: &Arc<Shared>, ws: T, mut remote: Option<RemoteGuard>, relay: Option<String>)
+/// sealed one (`relay_session`), alike: what either carries is text frames
+/// of this protocol.
+async fn session<T>(s: &Arc<Shared>, ws: T, mut remote: Option<RemoteGuard>, relay: Option<Relay>)
 where
   T: futures_util::Stream<Item = Result<Message, WsError>>
     + futures_util::Sink<Message, Error = WsError>
@@ -852,6 +881,9 @@ where
   let mut running = tokio::task::JoinSet::new();
   // A relay session's blob transfers at once.
   let blob_gate = Arc::new(tokio::sync::Semaphore::new(RELAY_BLOBS));
+  // Its apps' requests at once, and their long polls apart (`relay_app`).
+  let app_gate = Arc::new(tokio::sync::Semaphore::new(RELAY_APP_FETCHES));
+  let poll_gate = Arc::new(tokio::sync::Semaphore::new(RELAY_APP_POLLS));
   // The threads, jobs or approvals changed: the client lists again.
   let watching: Arc<std::sync::atomic::AtomicBool> = Arc::default();
   let changes = tokio::spawn(push_changes_unless(
@@ -923,12 +955,87 @@ where
         continue;
       }
     };
-    if let (Some(true), Some(session)) = (m.logout, relay.as_ref()) {
+    if let (Some(true), Some(r)) = (m.logout, relay.as_ref()) {
       // Signed out from the page: revoked here (its listing goes), and
       // the connection cut at once.
-      s.apps.remote.revoke(Some(session));
+      s.apps.remote.revoke(Some(&r.id));
       cut = true;
       break;
+    }
+    if let (Some(f), Some(r)) = (m.app_fetch, relay.as_ref()) {
+      if !greeted {
+        say(None, "the first message is `Hello`".into());
+        break;
+      }
+      use std::sync::atomic::Ordering::SeqCst;
+      let poll = super::relay_app::is_poll(&f);
+      // Checked here, before anything waits: refusals answer at once.
+      let c = match super::relay_app::check(f, read_only) {
+        Ok(c) => c,
+        Err(frame) => {
+          let _ = out.send(text(&json!({"app_fetched": frame})));
+          continue;
+        }
+      };
+      let busy = |why: String| json!({"app_fetched": {"req": c.req, "ok": false, "error": why}});
+      if acting.fetch_add(1, SeqCst) >= ACTIONS {
+        acting.fetch_sub(1, SeqCst);
+        let _ = out.send(text(&busy(format!(
+          "busy: {ACTIONS} actions running on this connection"
+        ))));
+        continue;
+      }
+      let gate = if poll { &poll_gate } else { &app_gate };
+      // A large body is held already: refused when busy, never queued; a
+      // small request waits for its turn.
+      let permit = if c.request.body.len() > super::relay_app::WAITS_UP_TO {
+        match gate.clone().try_acquire_owned() {
+          Ok(p) => Some(p),
+          Err(_) => {
+            acting.fetch_sub(1, SeqCst);
+            let _ = out.send(text(&busy(format!(
+              "busy: {RELAY_APP_FETCHES} app requests running on this connection"
+            ))));
+            continue;
+          }
+        }
+      } else {
+        None
+      };
+      let (s, out, count, gate) = (s.clone(), out.clone(), acting.clone(), gate.clone());
+      let (gateway, token) = (r.gateway.clone(), redact.clone());
+      let ended = remote.clone();
+      running.spawn(async move {
+        let over = async {
+          match ended {
+            Some(mut g) => g.ended().await,
+            None => std::future::pending().await,
+          }
+        };
+        // Its turn, then (backpressure, as a blob read) the socket drained
+        // below the mark, unless the session ends meanwhile.
+        let ready = async {
+          let p = match permit {
+            Some(p) => Some(p),
+            None => gate.acquire_owned().await.ok(),
+          };
+          out.drained_below(BLOB_WATERMARK).await;
+          p
+        };
+        let _permit = tokio::select! {
+          biased;
+          () = over => {
+            count.fetch_sub(1, SeqCst);
+            return;
+          }
+          p = ready => p,
+        };
+        let token = token.as_deref().map_or("", String::as_str);
+        let frame = super::relay_app::fetch(&s, c, &gateway, token).await;
+        let _ = out.send(text(&json!({"app_fetched": frame})));
+        count.fetch_sub(1, SeqCst);
+      });
+      continue;
     }
     if relay.is_some() && (m.blob_get.is_some() || m.blob_put.is_some()) {
       if !greeted {
@@ -1255,7 +1362,7 @@ where
         m.id,
         if relay.is_some() {
           "nothing to do: `request`, `follow`, `unfollow`, `watch`, `calls`, `blob_get`, \
-           `blob_put` or `logout`"
+           `blob_put`, `app_fetch` or `logout`"
             .into()
         } else {
           "nothing to do: `request`, `follow`, `unfollow`, `watch` or `calls`".into()
@@ -1290,7 +1397,7 @@ where
 }
 
 /// A `blob_get`'s hash: `blake3:<hex>`, or the hex alone.
-fn blob_hash(text: &str) -> Option<stitch_records::BlobHash> {
+pub(crate) fn blob_hash(text: &str) -> Option<stitch_records::BlobHash> {
   if text.len() > 71 {
     return None;
   }
@@ -1302,7 +1409,7 @@ fn blob_hash(text: &str) -> Option<stitch_records::BlobHash> {
 
 /// The node's apps token (`apps.token`): the running server's, else the
 /// file's; empty when there is none.
-fn apps_token(s: &Arc<Shared>) -> String {
+pub(crate) fn apps_token(s: &Arc<Shared>) -> String {
   if let Some(d) = s.apps.desktop.get() {
     return d.secret().to_owned();
   }
@@ -1312,7 +1419,7 @@ fn apps_token(s: &Arc<Shared>) -> String {
 }
 
 /// Whether `bytes` hold the token (as written, or upper-cased).
-fn contains_token(bytes: &[u8], token: &str) -> bool {
+pub(crate) fn contains_token(bytes: &[u8], token: &str) -> bool {
   if token.len() < 16 {
     return false;
   }

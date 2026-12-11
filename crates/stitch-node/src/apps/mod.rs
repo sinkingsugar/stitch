@@ -60,6 +60,8 @@ pub mod http;
 mod libs;
 pub mod live;
 pub mod relay;
+#[cfg(not(mobile))]
+pub(crate) mod relay_app;
 pub mod remote;
 pub mod serve;
 pub mod services;

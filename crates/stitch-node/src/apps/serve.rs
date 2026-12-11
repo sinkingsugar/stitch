@@ -115,16 +115,33 @@ struct Opened {
 }
 
 pub(crate) async fn serve(s: &Arc<Shared>, req: Request, client: Client) -> Response {
-  serve_with(s, req, client, false).await
+  serve_with(s, req, client, Via::Local).await
 }
 
-/// `serve`, for the remote web client (`remote`: its page may frame no
-/// `.localhost` app, which the remote browser cannot reach).
+/// Whom a page goes to, beyond the transport: what may frame it, and what
+/// it may frame, differ (its CSP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// A phone serves this machine alone (no remote host, no relay).
+#[cfg_attr(mobile, allow(dead_code))]
+pub(crate) enum Via<'a> {
+  /// This machine: the phone's scheme, a browser on the loopback.
+  Local,
+  /// The remote host's browser (design §2.24, "Remote browser login"): its
+  /// page may frame no `.localhost` app, which that browser cannot reach,
+  /// and nothing may frame it.
+  Remote,
+  /// An app's page through a web gateway (`relay_app`): served on the
+  /// gateway's app origin, framed by the gateway's page alone (this host,
+  /// as `relay::check_gateway` let it in).
+  Gateway(&'a str),
+}
+
+/// `serve`, for a browser that is not on this machine (`via`).
 pub(crate) async fn serve_with(
   s: &Arc<Shared>,
   req: Request,
   client: Client,
-  remote: bool,
+  via: Via<'_>,
 ) -> Response {
   let (path, query) = match req.path.split_once('?') {
     Some((p, q)) => (p.to_owned(), q.to_owned()),
@@ -154,7 +171,7 @@ pub(crate) async fn serve_with(
     &opened.m,
     client,
     opened.pinned.as_ref().is_some_and(super::live::is_client),
-    remote,
+    via,
   );
   // An app service (`services`): proxied, on the path as sent.
   if path.starts_with("/_svc/") {
@@ -210,10 +227,18 @@ async fn open(s: &Arc<Shared>, host: &str) -> Result<Opened, Response> {
 }
 
 /// What an app's pages may reach: without networking, only this origin
-/// (and what it makes: `data:`, `blob:`), WebAssembly included.
-fn csp(m: &Manifest, client: Client, web_client: bool, remote: bool) -> Option<String> {
+/// (and what it makes: `data:`, `blob:`), WebAssembly included. Through a
+/// gateway, what may frame them too, networking or not.
+fn csp(m: &Manifest, client: Client, web_client: bool, via: Via) -> Option<String> {
+  // Served remotely, no page may frame it (clickjacking); through a
+  // gateway, its shim (the same origin) in the gateway's page alone.
+  let ancestors = match via {
+    Via::Local => String::new(),
+    Via::Remote => "frame-ancestors 'none'".into(),
+    Via::Gateway(g) => format!("frame-ancestors 'self' https://{g}"),
+  };
   if m.networking {
-    return None;
+    return (!ancestors.is_empty()).then_some(ancestors);
   }
   let own = match client {
     Client::App => format!("'self' {SCHEME}:"),
@@ -222,16 +247,15 @@ fn csp(m: &Manifest, client: Client, web_client: bool, remote: bool) -> Option<S
   // The web client shows apps inline, in sandboxed iframes on their own
   // origins (design §2.24): `.localhost` names, nothing else; served
   // remotely, none (the remote browser reaches no `.localhost`).
-  let frames = if web_client && !remote {
+  let frames = if web_client && via == Via::Local {
     format!("{own} http://*.localhost:* data: blob:")
   } else {
     format!("{own} data: blob:")
   };
-  // Served remotely, no page may frame it (clickjacking).
-  let ancestors = if remote {
-    "; frame-ancestors 'none'"
+  let ancestors = if ancestors.is_empty() {
+    ancestors
   } else {
-    ""
+    format!("; {ancestors}")
   };
   Some(format!(
     "default-src {own} data: blob:; script-src {own} 'unsafe-inline' 'unsafe-eval' \

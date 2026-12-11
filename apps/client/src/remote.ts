@@ -4,6 +4,7 @@
 // offers signing out, and goes back to the login page as soon as its session
 // is revoked or ends.
 import { computed, signal } from "@preact/signals";
+import { checkTemplate } from "./appshim/protocol";
 
 export type RemoteSession = {
   remote: true;
@@ -17,6 +18,11 @@ export type RemoteSession = {
  * page a web gateway serves (`relay.ts`: signed in through its QR code). */
 export type Where = "unknown" | "local" | "remote" | "gateway";
 export const where = signal<Where>("unknown");
+
+/** A gateway's app origins (`/_stitch/session`'s `apps`: `https://*.<host>`), where
+ * it serves the app shim (design §2.24, "Apps through a web gateway"); null when it
+ * offers none (apps then show a notice). */
+export const gatewayApps = signal<string | null>(null);
 
 /** This page's remote session; null on the local client (or before it is known). */
 export const remoteSession = signal<RemoteSession | null>(null);
@@ -49,8 +55,11 @@ export async function loadSession(): Promise<void> {
   } catch {
     return;
   }
-  const o = j as { remote?: unknown; id?: unknown; gateway?: unknown } | null;
-  if (o && o.gateway === true) where.value = "gateway";
+  const o = j as { remote?: unknown; id?: unknown; gateway?: unknown; apps?: unknown } | null;
+  if (o && o.gateway === true) {
+    gatewayApps.value = checkTemplate(o.apps);
+    where.value = "gateway";
+  }
   else if (o && o.remote === true && typeof o.id === "string") {
     remoteSession.value = o as unknown as RemoteSession;
     where.value = "remote";

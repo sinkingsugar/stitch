@@ -18,7 +18,7 @@
 #![cfg(not(any(target_os = "ios", target_os = "visionos")))]
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -30,34 +30,13 @@ use stitch_node::apps::relay::{WebRelayLink, check_gateway, is_global};
 use stitch_node::client::Client;
 use stitch_node::config::{AppsSettings, Config};
 use stitch_store::{Index, RecordRoot, Role};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
-const GATEWAY: &str = "relay.example.com";
+#[path = "support/relay.rs"]
+mod relay_support;
+use relay_support::*;
+
 const TOKEN: &str = "0123456789abcdef0123456789abcdef01234567";
-const B64U: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
-
-type Ws = WebSocketStream<TcpStream>;
-
-fn hex(b: &[u8]) -> String {
-  b.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(s: &str) -> Vec<u8> {
-  (0..s.len())
-    .step_by(2)
-    .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-    .collect()
-}
-
-fn random16() -> [u8; 16] {
-  let mut b = [0u8; 16];
-  ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).unwrap();
-  b
-}
 
 fn free_port() -> u16 {
   std::net::TcpListener::bind("127.0.0.1:0")
@@ -89,7 +68,7 @@ async fn start(dir: &Path) -> (stitch_node::NodeHandle, Client) {
   {
     use stitch_records::{Author, Draft, NodeName, kinds};
     let me: NodeName = "desk".parse().unwrap();
-    root
+    let notes = root
       .publish(
         &me,
         Draft::new(kinds::THREAD, Author::user(me.clone()))
@@ -97,6 +76,8 @@ async fn start(dir: &Path) -> (stitch_node::NodeHandle, Client) {
           .body(format!("# notes {TOKEN}\n")),
       )
       .unwrap();
+    // Its ID, for an app that keeps its state (`notes_thread`).
+    std::fs::write(d.join("notes.id"), notes.id.to_string()).unwrap();
   }
   Index::open(&data.join("index.sqlite"))
     .unwrap()
@@ -123,244 +104,6 @@ async fn sessions(c: &mut Client) -> Vec<Value> {
   .as_array()
   .unwrap()
   .clone()
-}
-
-// ---------------------------------------------------------------------------
-// The relay: one room, two sides, frames forwarded (through `tamper`, which
-// may change or drop them).
-
-type Tamper = Arc<dyn Fn(Dir, Message) -> Option<Message> + Send + Sync>;
-
-struct Relay {
-  port: u16,
-  room: String,
-  node_ticket: String,
-  browser_ticket: String,
-}
-
-#[allow(clippy::result_large_err)]
-async fn relay(tamper: Tamper) -> Relay {
-  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let port = listener.local_addr().unwrap().port();
-  let (room, node_ticket, browser_ticket) = (hex(&random16()), hex(&random16()), hex(&random16()));
-  let (to_node, node_rx) = mpsc::unbounded_channel::<Message>();
-  let (to_browser, browser_rx) = mpsc::unbounded_channel::<Message>();
-  let rxs = Arc::new(Mutex::new((Some(node_rx), Some(browser_rx))));
-  let (r, nt, bt) = (room.clone(), node_ticket.clone(), browser_ticket.clone());
-  tokio::spawn(async move {
-    loop {
-      let Ok((tcp, _)) = listener.accept().await else {
-        return;
-      };
-      let path = Arc::new(Mutex::new(String::new()));
-      let seen = path.clone();
-      let cb =
-        move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
-              resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
-          *seen.lock().unwrap() = req.uri().to_string();
-          Ok(resp)
-        };
-      let Ok(ws) = tokio_tungstenite::accept_hdr_async(tcp, cb).await else {
-        continue;
-      };
-      let uri = path.lock().unwrap().clone();
-      let role = if uri == format!("/api/ws/{r}?role=node&ticket={nt}") {
-        Dir::NodeToBrowser
-      } else if uri == format!("/api/ws/{r}?role=browser&ticket={bt}") {
-        Dir::BrowserToNode
-      } else {
-        continue;
-      };
-      let (mine, other) = match role {
-        Dir::NodeToBrowser => (rxs.lock().unwrap().0.take(), to_browser.clone()),
-        Dir::BrowserToNode => (rxs.lock().unwrap().1.take(), to_node.clone()),
-      };
-      let Some(mut mine) = mine else { continue };
-      let tamper = tamper.clone();
-      let (mut sink, mut stream) = ws.split();
-      tokio::spawn(async move {
-        while let Some(m) = mine.recv().await {
-          let close = matches!(m, Message::Close(_));
-          if sink.send(m).await.is_err() || close {
-            break;
-          }
-        }
-        let _ = sink.close().await;
-      });
-      tokio::spawn(async move {
-        while let Some(Ok(m)) = stream.next().await {
-          if matches!(m, Message::Close(_)) {
-            break;
-          }
-          if let Some(m) = tamper(role, m) {
-            let _ = other.send(m);
-          }
-        }
-        let _ = other.send(Message::Close(None));
-      });
-    }
-  });
-  Relay {
-    port,
-    room,
-    node_ticket,
-    browser_ticket,
-  }
-}
-
-fn forward() -> Tamper {
-  Arc::new(|_, m| Some(m))
-}
-
-async fn join(relay: &Relay, role: &str, ticket: &str) -> Ws {
-  let url = format!(
-    "ws://127.0.0.1:{}/api/ws/{}?role={role}&ticket={ticket}",
-    relay.port, relay.room
-  );
-  let tcp = TcpStream::connect(("127.0.0.1", relay.port)).await.unwrap();
-  tokio_tungstenite::client_async(url, tcp).await.unwrap().0
-}
-
-// ---------------------------------------------------------------------------
-// The browser: what the web client does.
-
-struct Browser {
-  ws: Ws,
-  seal: Sealer,
-  open: Opener,
-}
-
-/// What the browser keeps from its QR code.
-struct Code {
-  key: crypto::Ephemeral,
-  psk: [u8; 16],
-  link: WebRelayLink,
-}
-
-fn code(relay: &Relay) -> Code {
-  let key = crypto::ephemeral().unwrap();
-  let psk = random16();
-  let link = WebRelayLink {
-    gateway: GATEWAY.into(),
-    room: relay.room.clone(),
-    ticket: relay.node_ticket.clone(),
-    psk: B64U.encode(psk),
-    browser_pk: B64U.encode(key.public),
-  };
-  Code { key, psk, link }
-}
-
-async fn browser_side(mut ws: Ws, code: Code) -> Result<(Browser, Value), String> {
-  let hello = loop {
-    match tokio::time::timeout(Duration::from_secs(15), ws.next()).await {
-      Ok(Some(Ok(Message::Text(t)))) => break serde_json::from_str::<Value>(t.as_str()).unwrap(),
-      Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
-      other => return Err(format!("no hello: {other:?}")),
-    }
-  };
-  assert_eq!(hello["v"], 1, "{hello}");
-  let pk_n = B64U.decode(hello["pk"].as_str().unwrap()).unwrap();
-  assert_eq!(pk_n.len(), 65);
-  let pk_b = code.key.public;
-  let shared = crypto::agree(code.key, &pk_n).unwrap();
-  let keys = crypto::derive(&shared, &code.psk, GATEWAY, &code.link.room, &pk_b, &pk_n);
-  let mut open = Opener::new(&keys.n2b, Dir::NodeToBrowser, &code.link.room);
-  let mut seal = Sealer::new(&keys.b2n, Dir::BrowserToNode, &code.link.room);
-  let ready = match tokio::time::timeout(Duration::from_secs(15), ws.next()).await {
-    Ok(Some(Ok(Message::Binary(b)))) => match open.open(&b) {
-      Ok(p) => serde_json::from_slice::<Value>(&p).unwrap(),
-      Err(e) => {
-        // As the web client: a frame that does not open ends it.
-        let _ = ws.close(None).await;
-        return Err(format!("the ready frame: {e}"));
-      }
-    },
-    other => return Err(format!("no ready frame: {other:?}")),
-  };
-  if ready["ready"] != true {
-    return Err(format!("not ready: {ready}"));
-  }
-  let ack = seal.seal(br#"{"ack":true}"#).unwrap();
-  ws.send(Message::binary(ack)).await.unwrap();
-  Ok((Browser { ws, seal, open }, ready))
-}
-
-impl Browser {
-  async fn send(&mut self, v: Value) {
-    let f = self.seal.seal(v.to_string().as_bytes()).unwrap();
-    self.ws.send(Message::binary(f)).await.unwrap();
-  }
-
-  async fn raw(&mut self, m: Message) {
-    let _ = self.ws.send(m).await;
-  }
-
-  /// The next frame, opened; "closed" when the relay closed.
-  async fn next(&mut self) -> Value {
-    loop {
-      match tokio::time::timeout(Duration::from_secs(20), self.ws.next())
-        .await
-        .expect("a frame in time")
-      {
-        Some(Ok(Message::Binary(b))) => {
-          let p = self.open.open(&b).expect("a frame of the node's");
-          let t = String::from_utf8(p).unwrap();
-          return serde_json::from_str(&t).unwrap();
-        }
-        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return json!("closed"),
-        Some(Ok(Message::Text(t))) => panic!("plaintext after the handshake: {t}"),
-        Some(Ok(_)) => {}
-      }
-    }
-  }
-
-  /// The frame `pick` finds, skipping pushes; the raw text kept too.
-  async fn find(&mut self, pick: impl Fn(&Value) -> bool) -> Value {
-    loop {
-      let v = self.next().await;
-      if v == json!("closed") || pick(&v) {
-        return v;
-      }
-    }
-  }
-
-  async fn reply(&mut self, id: u64) -> Value {
-    self.find(|v| v["id"] == id).await
-  }
-
-  async fn request(&mut self, id: u64, request: Value) -> Value {
-    self.send(json!({"id": id, "request": request})).await;
-    self.reply(id).await
-  }
-
-  async fn closed_within(&mut self, d: Duration) -> bool {
-    tokio::time::timeout(d, async { while self.next().await != json!("closed") {} })
-      .await
-      .is_ok()
-  }
-}
-
-/// A browser let in through `relay` by `node`.
-async fn signed_in(
-  node: &stitch_node::NodeHandle,
-  relay: &Relay,
-  read_only: bool,
-) -> (Browser, Value, Value) {
-  let code = code(relay);
-  let url = code.link.url();
-  let bws = join(relay, "browser", &relay.browser_ticket).await;
-  let browser = tokio::spawn(browser_side(bws, code));
-  let nws = join(relay, "node", &relay.node_ticket).await;
-  let info = node
-    .web_relay_over(nws, &url, 3600, Some("laptop".into()), read_only)
-    .await
-    .unwrap();
-  let (mut b, ready) = browser.await.unwrap().unwrap();
-  let hello = b
-    .request(1, json!({"Hello": {"version": stitch_node::VERSION}}))
-    .await;
-  assert!(hello["reply"]["Hello"].is_object(), "{hello}");
-  (b, ready, serde_json::to_value(info).unwrap())
 }
 
 // ---------------------------------------------------------------------------
@@ -862,4 +605,210 @@ async fn an_unfinished_handshake_leaves_no_session() {
   );
   silent.abort();
   Arc::try_unwrap(node).ok().unwrap().stop().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Apps through the relay (design §2.24, "Apps through a web gateway").
+
+/// One request of an app's page through the relay, and its answer.
+async fn app_fetch(
+  b: &mut Browser,
+  req: u64,
+  app: &str,
+  method: &str,
+  path: &str,
+  body: Option<&[u8]>,
+) -> Value {
+  let mut f = json!({"req": req, "app": app, "method": method, "path": path});
+  if let Some(body) = body {
+    f["body"] = json!(B64.encode(body));
+  }
+  b.send(json!({"app_fetch": f})).await;
+  b.find(|v| v["app_fetched"]["req"] == req).await["app_fetched"].clone()
+}
+
+fn header_of(a: &Value, name: &str) -> Option<String> {
+  a["headers"].as_array()?.iter().find_map(|h| {
+    (h[0].as_str()?.eq_ignore_ascii_case(name)).then(|| h[1].as_str().unwrap_or("").to_owned())
+  })
+}
+
+fn body_of(a: &Value) -> Vec<u8> {
+  B64.decode(a["body"].as_str().unwrap_or("")).unwrap()
+}
+
+/// A node with two apps shown: one keeping the notes thread's state (its
+/// files: a page, a script, and a file holding the node's token), one with
+/// networking.
+async fn with_apps(dir: &Path) -> (stitch_node::NodeHandle, String, String) {
+  let (node, _c) = start(dir).await;
+  let d = std::fs::canonicalize(dir).unwrap();
+  let thread: stitch_records::RecordId = std::fs::read_to_string(d.join("notes.id"))
+    .unwrap()
+    .parse()
+    .unwrap();
+  let blobs = stitch_store::BlobStore::open(&d.join("data/blobs")).unwrap();
+  let app = d.join("probe");
+  std::fs::create_dir_all(app.join("js")).unwrap();
+  std::fs::write(
+    app.join("index.html"),
+    "<!doctype html><html><head></head><body>Probe</body></html>",
+  )
+  .unwrap();
+  std::fs::write(app.join("js/app.js"), "console.log('probe');").unwrap();
+  std::fs::write(app.join("config.txt"), format!("token = {TOKEN}\n")).unwrap();
+  let probe = stitch_node::apps::snapshot(&blobs, &app, "Probe", false, Some(&thread)).unwrap();
+  let net = d.join("net");
+  std::fs::create_dir_all(&net).unwrap();
+  std::fs::write(net.join("index.html"), "<p>net</p>").unwrap();
+  let net = stitch_node::apps::snapshot(&blobs, &net, "Net", true, None).unwrap();
+  (node, probe.manifest.to_string(), net.manifest.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_apps_pages_reach_their_app_through_the_relay() {
+  let dir = tempfile::tempdir().unwrap();
+  let (node, probe, net) = with_apps(dir.path()).await;
+  let relay = relay(forward()).await;
+  let (mut b, _, _) = signed_in(&node, &relay, false).await;
+
+  // Its entry page, with the bridge, framed by the gateway's page alone.
+  let a = app_fetch(&mut b, 1, &probe, "GET", "/", None).await;
+  assert_eq!(a["ok"], true, "{a}");
+  assert_eq!(a["status"], 200, "{a}");
+  let page = String::from_utf8(body_of(&a)).unwrap();
+  assert!(
+    page.contains("/_stitch/bridge.js") && page.contains("Probe"),
+    "{page}"
+  );
+  let csp = header_of(&a, "Content-Security-Policy").unwrap();
+  assert!(csp.contains("connect-src 'self' data: blob:"), "{csp}");
+  assert!(
+    csp.contains(&format!("frame-ancestors 'self' https://{GATEWAY}")),
+    "{csp}"
+  );
+  assert!(!csp.contains("localhost"), "{csp}");
+  let a = app_fetch(&mut b, 2, &probe, "GET", "/js/app.js", None).await;
+  assert_eq!(a["status"], 200);
+  assert_eq!(body_of(&a), b"console.log('probe');");
+  // With networking: no limit on what it reaches, the framing still.
+  let a = app_fetch(&mut b, 3, &net, "GET", "/", None).await;
+  assert_eq!(a["status"], 200);
+  assert_eq!(
+    header_of(&a, "Content-Security-Policy").unwrap(),
+    format!("frame-ancestors 'self' https://{GATEWAY}")
+  );
+  // The shared libraries, gzipped as the binary holds them.
+  let a = app_fetch(&mut b, 4, &probe, "GET", "/_lib/chart.min.js", None).await;
+  assert_eq!(a["status"], 200);
+  assert_eq!(header_of(&a, "Content-Encoding").as_deref(), Some("gzip"));
+
+  // Confined to the app's tree; a file that holds the token never leaves.
+  for (req, path, status) in [
+    (10, "/config.txt", 403),
+    (11, "/js/../config.txt", 404),
+    (12, "/js/%2e%2e/config.txt", 404),
+    (13, "/nothing.js", 404),
+    (14, "/_stitch/session", 404),
+    (15, "/_stitch/ws", 404),
+    (16, "/_stitch/blob/abc", 404),
+    (17, "/_stitch/live/loose-ends?check", 404),
+  ] {
+    let method = if req == 17 { "POST" } else { "GET" };
+    b.send(json!({"app_fetch": {"req": req, "app": probe, "method": method, "path": path}}))
+      .await;
+    let frame = b.find(|v| v["app_fetched"]["req"] == req).await;
+    let said = frame.to_string();
+    assert!(!said.contains(TOKEN), "{path}: the token left: {said}");
+    assert!(
+      !said.contains(&B64.encode(format!("token = {TOKEN}"))),
+      "{path}"
+    );
+    assert_eq!(frame["app_fetched"]["status"], status, "{path}: {said}");
+  }
+  // Only a version, and only a manifest: no pin, no other blob.
+  let a = app_fetch(
+    &mut b,
+    20,
+    &format!("p{}", "0".repeat(16)),
+    "GET",
+    "/",
+    None,
+  )
+  .await;
+  assert_eq!(a["ok"], false, "{a}");
+  let a = app_fetch(
+    &mut b,
+    21,
+    &format!("blake3:{}", "0".repeat(64)),
+    "GET",
+    "/",
+    None,
+  )
+  .await;
+  assert_eq!(a["status"], 404, "{a}");
+
+  // Its state, written and read back.
+  let a = app_fetch(
+    &mut b,
+    30,
+    &probe,
+    "POST",
+    "/_stitch/state",
+    Some(br#"{"set":{"k":1}}"#),
+  )
+  .await;
+  assert_eq!(a["status"], 200, "{a}");
+  let a = app_fetch(&mut b, 31, &probe, "GET", "/_stitch/state", None).await;
+  let st: Value = serde_json::from_slice(&body_of(&a)).unwrap();
+  assert_eq!(st["state"]["k"], "1", "{st}");
+  // (Bodies over 14 MB: `relay_app`'s tests; a frame that large is more
+  // than this test's relay forwards.)
+  let generation = st["generation"].as_u64().unwrap();
+
+  // Long polls wait in a lane of their own: more of them than it takes
+  // never hold back the app's files.
+  let poll = format!("/_stitch/events?generation={generation}&live=0");
+  for req in 100..106 {
+    b.send(json!({"app_fetch": {"req": req, "app": probe, "path": poll}}))
+      .await;
+  }
+  b.send(json!({"app_fetch": {"req": 200, "app": probe, "path": "/js/app.js"}}))
+    .await;
+  let first = b.find(|v| v.get("app_fetched").is_some()).await;
+  assert_eq!(first["app_fetched"]["req"], 200, "{first}");
+  node.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_only_session_views_apps_and_changes_nothing() {
+  let dir = tempfile::tempdir().unwrap();
+  let (node, probe, _) = with_apps(dir.path()).await;
+  let relay = relay(forward()).await;
+  let (mut b, _, _) = signed_in(&node, &relay, true).await;
+  let a = app_fetch(&mut b, 1, &probe, "GET", "/", None).await;
+  assert_eq!(a["status"], 200, "{a}");
+  let a = app_fetch(&mut b, 2, &probe, "GET", "/_stitch/state", None).await;
+  assert_eq!(a["status"], 200, "{a}");
+  for (req, method, path) in [
+    (3, "POST", "/_stitch/state"),
+    (4, "POST", "/_stitch/report"),
+    (5, "POST", "/_stitch/error"),
+    (6, "POST", "/_stitch/threads"),
+    (7, "PUT", "/_stitch/files/a.json"),
+    (8, "GET", "/_svc/gw/api/status"),
+  ] {
+    let a = app_fetch(&mut b, req, &probe, method, path, Some(b"{}")).await;
+    assert_eq!(a["status"], 403, "{method} {path}: {a}");
+    assert_eq!(
+      String::from_utf8(body_of(&a)).unwrap(),
+      stitch_node::apps::remote::READ_ONLY
+    );
+  }
+  let a = app_fetch(&mut b, 9, &probe, "GET", "/_svc/gw/api/status", None).await;
+  assert_eq!(
+    header_of(&a, "X-Stitch-Service-Error").as_deref(),
+    Some("read-only")
+  );
+  node.stop().await.unwrap();
 }

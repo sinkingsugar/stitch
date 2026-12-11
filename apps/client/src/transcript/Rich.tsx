@@ -5,7 +5,9 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { signal } from "@preact/signals";
 import type { FileRef, ImageRef, TranscriptEntry } from "../payload";
 import { blobUrl, downloadFile, fileUrl, sizeText, viaRelay } from "./blob";
-import { isLocalAppUrl, remoteSession, where } from "../remote";
+import { gatewayApps, isLocalAppUrl, remoteSession, where } from "../remote";
+import { appOrigin } from "../appshim/protocol";
+import { GatewayAppFrame } from "./GatewayApp";
 
 type Tool = Extract<TranscriptEntry, { kind: "tool" }>;
 
@@ -119,6 +121,10 @@ export function AppFrame({ manifest, name }: { manifest: string; name: string | 
     if (!p) urls.set(manifest, (p = opener(manifest).catch(() => null)));
     void p.then(setUrl);
   }, [manifest, away]);
+  // Through a web gateway that serves app origins: the app on one of its
+  // own, over the relay (design §2.24, "Apps through a web gateway").
+  const gatewayOrigin = away === "gateway" ? appOrigin(gatewayApps.value, manifest, location.host) : null;
+  if (gatewayOrigin) return <GatewayAppFrame manifest={manifest} name={name} origin={gatewayOrigin} />;
   // A remote browser reaches none of this machine's `.localhost` apps.
   if (away === "remote" || away === "gateway" || (url && isLocalAppUrl(url) && remoteSession.value))
     return (
