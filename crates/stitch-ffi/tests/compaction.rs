@@ -334,3 +334,77 @@ fn a_chat_reads_its_transcripts_tail_as_it_moves() {
   assert_eq!(again.entries.len(), whole.len());
   wait(stitch.stop()).unwrap();
 }
+
+/// The list gives each thread's context size, as its latest step measured
+/// it, beside its model's window where known: the family's, the
+/// configured window, past it as said (the app shows it over).
+#[test]
+fn the_list_says_each_threads_context_beside_its_window() {
+  let dir = tempfile::tempdir().unwrap();
+  let data = dir.path().join("data");
+  let base = serve(vec![answer("Hi."), answer("Again.")]);
+  let mut config = Config {
+    discovery: Some("local".into()),
+    sync_interval_secs: Some(0),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
+    default_model: Some("anthropic/claude-opus-5-5".into()),
+    threads: Some(ThreadSettings {
+      titles: Some(false),
+      ..Default::default()
+    }),
+    ..Config::default()
+  };
+  config.providers.insert(
+    "anthropic".into(),
+    ProviderConfig {
+      kind: "anthropic".into(),
+      base_url: Some(base),
+      ..ProviderConfig::default()
+    },
+  );
+  config.save(&data).unwrap();
+  keys::set(&data, "anthropic", "sk-test", Store::File).unwrap();
+  let stitch = Stitch::open(data.display().to_string(), "phone".into()).unwrap();
+
+  let heard = Arc::new(Heard::default());
+  let out = wait(stitch.chat(
+    None,
+    None,
+    None,
+    "hello there, ".repeat(200),
+    Vec::new(),
+    None,
+    false,
+    Vec::new(),
+    heard,
+  ))
+  .unwrap();
+  let threads = wait(stitch.clone().threads()).unwrap();
+  let row = threads.iter().find(|t| t.id == out.thread).expect("listed");
+  // Stitch's own measure of the conversation (its long message in), not
+  // the 80 tokens the provider reported; Claude's window, of a family known.
+  let tokens = row.context_tokens.expect("a step measured it");
+  assert!(tokens > 200, "{tokens}");
+  assert_eq!(row.context_window, Some(1_000_000));
+
+  // A window configured smaller than the conversation: past it.
+  config
+    .providers
+    .get_mut("anthropic")
+    .unwrap()
+    .context_window = Some(200);
+  config.save(&data).unwrap();
+  let threads = wait(stitch.clone().threads()).unwrap();
+  let row = threads.iter().find(|t| t.id == out.thread).unwrap();
+  assert_eq!(row.context_tokens, Some(tokens));
+  assert_eq!(row.context_window, Some(200));
+
+  // The thread open reads the same from its transcript.
+  let open = wait(stitch.clone().thread_context(out.thread.clone()))
+    .unwrap()
+    .expect("measured");
+  assert_eq!((open.tokens, open.window), (tokens, Some(200)));
+}

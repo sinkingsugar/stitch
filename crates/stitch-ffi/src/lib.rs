@@ -89,6 +89,24 @@ pub struct ThreadInfo {
   /// Signed by your own key (the importing node's share key).
   #[uniffi(default = false)]
   pub imported_own: bool,
+  /// Its conversation's size now, in tokens: an estimate, as its latest
+  /// step measured it (`Usage::context_tokens`, from the index); `None`
+  /// before a step measured it.
+  #[uniffi(default = None)]
+  pub context_tokens: Option<u64>,
+  /// Its model's window where it is known (configured, else of a family
+  /// the node knows: `stitch_node::known_window`); `None` otherwise, or
+  /// when `context_tokens` is. Past it, the thread is over its window.
+  #[uniffi(default = None)]
+  pub context_window: Option<u64>,
+}
+
+/// A thread's context size (`Stitch::thread_context`): its conversation
+/// now, in tokens (an estimate), and its model's window where known.
+#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+pub struct ContextInfo {
+  pub tokens: u64,
+  pub window: Option<u64>,
 }
 
 /// A room's participant (design §2.27): its `@handle`, how it is shown,
@@ -214,6 +232,10 @@ struct RowFacts {
   lineage: Vec<RecordId>,
   room_mode: Option<String>,
   participants: Vec<ParticipantInfo>,
+  /// Its context size as its latest step measured it, and the model it
+  /// runs on (read only when there is a size to put beside its window).
+  context: Option<u64>,
+  model: Option<String>,
 }
 
 impl RowFacts {
@@ -232,7 +254,18 @@ impl RowFacts {
       } else {
         Vec::new()
       },
+      context: None,
+      model: None,
     }
+    .with_context(index, &r.id)
+  }
+
+  fn with_context(mut self, index: &Index, id: &RecordId) -> RowFacts {
+    self.context = index.context_tokens(id).ok().flatten();
+    if self.context.is_some() {
+      self.model = stitch_node::meta::thread_model(index, id);
+    }
+    self
   }
 }
 
@@ -2418,6 +2451,32 @@ impl Stitch {
       .unwrap_or(thread)
   }
 
+  /// A thread's own context size (`stitch_node::fork::context_tokens`):
+  /// its conversation now, as its latest step measured it, else measured
+  /// from its history (a thread from before steps measured it: an earlier
+  /// thread of a compacted conversation, opened as it was), beside its
+  /// model's window where known. Reads its transcript: for the thread
+  /// open, not the list (`ThreadInfo::context_tokens`, from the index).
+  pub async fn thread_context(self: Arc<Self>, thread: String) -> Result<Option<ContextInfo>> {
+    self
+      .blocking(move |s| {
+        s.reading(&thread, |ctx, id| {
+          let events = stitch_node::chat::thread_events(ctx, id).map_err(StitchError::of)?;
+          let Some(tokens) = stitch_node::fork::context_tokens(ctx, id, &events) else {
+            return Ok(None);
+          };
+          let model = stitch_node::meta::thread_model(&ctx.index.lock().expect("index lock"), id);
+          let window = model.as_deref().and_then(|m| {
+            Config::load(&s.data)
+              .ok()
+              .and_then(|c| stitch_node::known_window(&c, m))
+          });
+          Ok(Some(ContextInfo { tokens, window }))
+        })
+      })
+      .await?
+  }
+
   /// The node a thread was set to run on (`run_on`), when it is one;
   /// `None`: it runs where it is typed into.
   pub async fn runs_on(self: Arc<Self>, thread: String) -> Result<Option<String>> {
@@ -4028,6 +4087,8 @@ impl Stitch {
       (threads, home, places)
     };
     let listed = place::listed(threads, home.as_ref(), &Place::Global, true, &places);
+    // For the models' windows (`known_window`): read once per list.
+    let config = Config::load(&self.data).ok();
     Ok(
       listed
         .into_iter()
@@ -4038,7 +4099,14 @@ impl Stitch {
             RowFacts::read(&index, &r, room)
           };
           let origin = facts.origin;
+          let context_window = facts.context.and(facts.model.as_deref()).and_then(|m| {
+            config
+              .as_ref()
+              .and_then(|c| stitch_node::known_window(c, m))
+          });
           ThreadInfo {
+            context_tokens: facts.context,
+            context_window,
             imported_from: origin.as_ref().map(|o| o.from.clone()),
             imported_source: origin.as_ref().map(|o| o.source.clone()),
             imported_signed: origin.as_ref().is_some_and(|o| o.signed),
