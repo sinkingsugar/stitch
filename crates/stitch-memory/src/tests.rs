@@ -768,3 +768,153 @@ fn cortex_centered_rejects_cone_mean_chaff() {
     "cone-mean chaff must be rejected by centered distance: {hits:?}"
   );
 }
+
+#[test]
+fn archived_images_survive_sleep_decay_and_respect_forget_and_memory_off() {
+  const DAY: i64 = 86_400;
+  let mut f = Fold::new();
+  let topic = vector(91);
+  let img_place = "home:t1#m1:a0";
+  let txt_place = "home:t1#m2";
+  let img_h = handle(img_place);
+  let txt_h = handle(txt_place);
+
+  f.apply(&At::new("a1", 0, 0), &observe(img_place, &topic));
+  f.apply(&At::new("a2", 0, 1), &observe(txt_place, &vector(92)));
+
+  // Decay both episodes out of working memory across 40 daily sleeps.
+  for day in 1..=40 {
+    f.apply(&At::new(format!("s{day:02}"), 0, day * DAY), &Fact::Sleep);
+  }
+  assert!(
+    f.resolve(img_h).is_none() && f.resolve(txt_h).is_none(),
+    "both episodes should decay from working memory after 40 sleeps"
+  );
+
+  // Permanent image archive still finds the sleep-forgotten image.
+  assert!(f.image_eligible(img_h, None));
+  assert!(!f.image_eligible(txt_h, None));
+  assert_eq!(f.place_of(img_h), Some(img_place));
+  let cue = near(&topic, 93, 0.15);
+  let found = f.search_images(
+    &cue,
+    IMAGE_SEARCH_RAW_DISTANCE,
+    IMAGE_CENTERED_DISTANCE,
+    5,
+    &|h| f.image_eligible(h, None),
+  );
+  assert_eq!(found.first().map(|(h, _)| *h), Some(img_h));
+
+  // Checkpoint v4 preserves archived image vectors bit-for-bit.
+  let restored = Fold::from_bytes(&f.to_bytes()).expect("v4 round-trip");
+  assert_eq!(f.to_bytes(), restored.to_bytes());
+  let found_restored = restored.search_images(
+    &cue,
+    IMAGE_SEARCH_RAW_DISTANCE,
+    IMAGE_CENTERED_DISTANCE,
+    5,
+    &|h| restored.image_eligible(h, None),
+  );
+  assert_eq!(found_restored.first().map(|(h, _)| *h), Some(img_h));
+
+  // Thread memory off hides the image; turning it back on restores it.
+  f.apply(
+    &At::new("z1", 0, 41 * DAY),
+    &Fact::Remember {
+      thread: "t1".into(),
+      on: false,
+      recall: false,
+    },
+  );
+  assert!(!f.image_eligible(img_h, None));
+  f.apply(
+    &At::new("z2", 0, 42 * DAY),
+    &Fact::Remember {
+      thread: "t1".into(),
+      on: true,
+      recall: false,
+    },
+  );
+  assert!(f.image_eligible(img_h, None));
+
+  // Explicit Fact::Forget permanently removes the image from search_images.
+  f.apply(
+    &At::new("z3", 0, 43 * DAY),
+    &Fact::Forget {
+      handles: vec![img_h],
+    },
+  );
+  assert!(!f.image_eligible(img_h, None));
+  assert!(
+    f.search_images(
+      &cue,
+      IMAGE_SEARCH_RAW_DISTANCE,
+      IMAGE_CENTERED_DISTANCE,
+      5,
+      &|h| f.image_eligible(h, None),
+    )
+    .is_empty()
+  );
+}
+
+#[test]
+fn recall_uses_image_thresholds_for_living_images() {
+  // Build a query vector and a candidate vector whose raw cosine is ~0.72
+  // (within IMAGE_SEARCH_RAW_DISTANCE = 0.34) and whose centered cosine is
+  // ~0.36 (passes IMAGE_CENTERED_DISTANCE = 0.70, fails text's
+  // DELIBERATE_CENTERED_DISTANCE = 0.56).
+  let c = center();
+  let mut dc = c.doc_center.clone();
+  let mut qc = c.query_center.clone();
+  // Two unit directions orthogonal to both centers and to each other.
+  let ortho = |seed: u64, against: &[&[f32]]| -> Vec<f32> {
+    let mut v = vector(seed);
+    for a in against {
+      let an2: f32 = a.iter().map(|x| x * x).sum();
+      let proj: f32 = v.iter().zip(*a).map(|(x, y)| x * y).sum::<f32>() / an2;
+      for (x, y) in v.iter_mut().zip(*a) {
+        *x -= proj * y;
+      }
+    }
+    stitch_llama::normalize(&mut v);
+    v
+  };
+  let u1 = ortho(501, &[&dc, &qc]);
+  let u2 = ortho(502, &[&dc, &qc, &u1]);
+
+  // Query = qc + r * u1 (unit normalized)
+  let r_q = (1.0 - qc.iter().map(|x| x * x).sum::<f32>()).sqrt();
+  let mut q = qc.clone();
+  for (x, y) in q.iter_mut().zip(&u1) {
+    *x += r_q * y;
+  }
+  stitch_llama::normalize(&mut q);
+
+  // Stored = dc + r * (0.36 * u1 + sqrt(1 - 0.36^2) * u2) (unit normalized)
+  let r_d = (1.0 - dc.iter().map(|x| x * x).sum::<f32>()).sqrt();
+  let sin = (1.0 - 0.36f32 * 0.36).sqrt();
+  let mut stored = dc.clone();
+  for ((x, y1), y2) in stored.iter_mut().zip(&u1).zip(&u2) {
+    *x += r_d * (0.36 * y1 + sin * y2);
+  }
+  stitch_llama::normalize(&mut stored);
+  // Keep borrow checkers happy if unused.
+  let _ = (&mut dc, &mut qc);
+
+  let mut f = Fold::new();
+  let img_p = "home:t1#m1:a0";
+  let txt_p = "home:t2#m1";
+  f.apply(&at("a1", 0), &observe(img_p, &stored));
+  f.apply(&at("a2", 0), &observe(txt_p, &stored));
+
+  let hits = f.recall(&q, &|_| true);
+  let hs: Vec<u64> = hits.iter().map(|h| h.handle).collect();
+  assert!(
+    hs.contains(&handle(img_p)),
+    "living image in [0.30, 0.44) ccos band must be recalled: {hits:?}"
+  );
+  assert!(
+    !hs.contains(&handle(txt_p)),
+    "text in [0.30, 0.44) ccos band must still be rejected: {hits:?}"
+  );
+}

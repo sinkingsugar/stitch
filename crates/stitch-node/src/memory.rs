@@ -829,6 +829,30 @@ impl Memory {
         stats,
       });
     }
+    self.resolve_place(state, h, place, stats)
+  }
+
+  /// Resolves an archived image handle by its originally observed place even
+  /// after sleep decay (returns `None` if explicitly forgotten or thread off).
+  fn resolve_archived_image(&self, state: &NodeState, h: u64) -> Option<Recollection> {
+    let (place, stats) = {
+      let s = self.state.lock().expect("memory lock");
+      let fold = s.fold();
+      if !fold.image_eligible(h, None) {
+        return None;
+      }
+      (fold.place_of(h)?.to_owned(), fold.stats(h))
+    };
+    self.resolve_place(state, h, place, stats)
+  }
+
+  fn resolve_place(
+    &self,
+    state: &NodeState,
+    h: u64,
+    place: String,
+    stats: Option<stitch_memory::Stats>,
+  ) -> Option<Recollection> {
     let (head, msg) = place.split_once('#')?;
     let thread: RecordId = stitch_memory::thread_of(&place)?.parse().ok()?;
     let (msg, image) = match msg.split_once(':') {
@@ -857,22 +881,31 @@ impl Memory {
       Some(a) => {
         let i: usize = a.strip_prefix('a')?.parse().ok()?;
         match m.parts.get(i)? {
-          Part::Attachment { att } => format!(
-            "[an image{}]",
-            att
-              .name
-              .as_deref()
-              .map(|n| format!(" `{n}`"))
-              .unwrap_or_default()
-          ),
+          Part::Attachment { att } => {
+            let label = format!(
+              "[an image{}]",
+              att
+                .name
+                .as_deref()
+                .map(|n| format!(" `{n}`"))
+                .unwrap_or_default()
+            );
+            let caption = message_text(&m.parts);
+            if caption.trim().is_empty() {
+              label
+            } else {
+              format!("{label} {caption}")
+            }
+          }
           _ => return None,
         }
       }
       None => message_text(&m.parts),
     };
-    // A question's information lives in its answer: pair them, unless the
-    // answer itself was explicitly forgotten.
-    let answer = (m.role == Role::User && image.is_none())
+    // A question's information lives in its answer (including a user's photo
+    // message and the model's analysis of it): pair them, unless the answer
+    // itself was explicitly forgotten.
+    let answer = (m.role == Role::User)
       .then(|| {
         let (n, _) = msgs[at + 1..].iter().find(|(_, answer)| *answer)?;
         let (ans_handle, erased) = {
@@ -1507,10 +1540,10 @@ impl Memory {
   }
 
   /// Search for the user (design §2.9): every thread's messages by their
-  /// words (BM25), and, where memory runs, those it holds by meaning
-  /// (EmbeddingGemma 2); the two rankings fused by reciprocal rank. Threads
-  /// out of memory are found by their words only. `keep` limits the
-  /// threads (a place's).
+  /// words (BM25), and, where memory runs, those it holds by meaning and
+  /// images by visual similarity (EmbeddingGemma 2); the rankings fused by
+  /// reciprocal rank. Threads out of memory are found by their words only.
+  /// `keep` limits the threads (a place's).
   pub async fn search(
     &self,
     state: &NodeState,
@@ -1525,24 +1558,39 @@ impl Memory {
       SEARCH_DEPTH,
     );
     let mut meaning: Vec<(RecordId, String)> = Vec::new();
+    let mut images: Vec<(RecordId, String, Option<usize>)> = Vec::new();
     if let Some(cue) = self.embed(query, true).await {
-      let near = {
+      let (near_text, near_images) = {
         let s = self.state.lock().expect("memory lock");
-        s.fold()
+        let fold = s.fold();
+        let near_text = fold
           .cortex_centered(
             &cue,
             true,
             SEARCH_MAX_DISTANCE,
             stitch_memory::SEARCH_CENTERED_DISTANCE,
             SEARCH_DEPTH * 2,
-            &|h| s.fold().eligible(h, None),
+            &|h| !fold.is_image(h) && fold.eligible(h, None),
           )
           .into_iter()
-          .filter_map(|(h, _)| s.fold().resolve(h).map(str::to_owned))
-          .collect::<Vec<_>>()
+          .filter_map(|(h, _)| fold.resolve(h).map(str::to_owned))
+          .collect::<Vec<_>>();
+        let near_images = fold
+          .search_images(
+            &cue,
+            stitch_memory::IMAGE_SEARCH_RAW_DISTANCE,
+            stitch_memory::IMAGE_CENTERED_DISTANCE,
+            SEARCH_DEPTH * 2,
+            &|h| fold.image_eligible(h, None),
+          )
+          .into_iter()
+          .filter_map(|(h, _)| fold.place_of(h).map(str::to_owned))
+          .collect::<Vec<_>>();
+        (near_text, near_images)
       };
-      let archive = self.archive.lock().expect("archive lock");
-      for place in near {
+      let mut archive = self.archive.lock().expect("archive lock");
+      archive.refresh(state);
+      for place in near_text {
         let (Some(thread), Some(msg)) = (
           stitch_memory::thread_of(&place).and_then(|t| t.parse::<RecordId>().ok()),
           place
@@ -1551,11 +1599,9 @@ impl Memory {
         ) else {
           continue;
         };
-        let is_image = place.split_once('#').is_some_and(|(_, m)| m.contains(':'));
-        let ok = is_image
-          || archive
-            .doc(&thread, &msg)
-            .is_some_and(|d| stitch_memory::substantial(&d.text));
+        let ok = archive
+          .doc(&thread, &msg)
+          .is_some_and(|d| stitch_memory::substantial(&d.text));
         if ok && keep(&thread) && !meaning.iter().any(|(t, m)| *t == thread && *m == msg) {
           meaning.push((thread, msg));
           if meaning.len() >= SEARCH_DEPTH {
@@ -1563,22 +1609,59 @@ impl Memory {
           }
         }
       }
+      for place in near_images {
+        let Some(thread) =
+          stitch_memory::thread_of(&place).and_then(|t| t.parse::<RecordId>().ok())
+        else {
+          continue;
+        };
+        let Some((_, raw_msg)) = place.split_once('#') else {
+          continue;
+        };
+        let (msg, part_idx) = match raw_msg.split_once(':') {
+          Some((m, a)) => (
+            m.to_owned(),
+            a.strip_prefix('a').and_then(|n| n.parse().ok()),
+          ),
+          None => (raw_msg.to_owned(), None),
+        };
+        if keep(&thread)
+          && archive.doc(&thread, &msg).is_some()
+          && !images.iter().any(|(t, m, _)| *t == thread && *m == msg)
+        {
+          images.push((thread, msg, part_idx));
+          if images.len() >= SEARCH_DEPTH {
+            break;
+          }
+        }
+      }
     }
     // Reciprocal rank fusion (k = 60): (thread, message) to its score and
-    // whether words and meaning found it.
-    type Fused = HashMap<(RecordId, String), (f32, bool, bool)>;
+    // which arms (words, text meaning, image visual similarity) found it.
+    type Fused = HashMap<(RecordId, String), (f32, bool, bool, Option<Option<usize>>)>;
     let mut fused: Fused = HashMap::new();
     for (rank, (_, d)) in words.iter().enumerate() {
       let e = fused
         .entry((d.thread.clone(), d.msg.clone()))
-        .or_insert((0.0, false, false));
+        .or_insert((0.0, false, false, None));
       e.0 += 1.0 / (60.0 + rank as f32 + 1.0);
       e.1 = true;
     }
     for (rank, key) in meaning.iter().enumerate() {
-      let e = fused.entry(key.clone()).or_insert((0.0, false, false));
+      let e = fused
+        .entry(key.clone())
+        .or_insert((0.0, false, false, None));
       e.0 += 1.0 / (60.0 + rank as f32 + 1.0);
       e.2 = true;
+    }
+    for (rank, (thread, msg, part_idx)) in images.iter().enumerate() {
+      let e = fused
+        .entry((thread.clone(), msg.clone()))
+        .or_insert((0.0, false, false, None));
+      e.0 += 1.0 / (60.0 + rank as f32 + 1.0);
+      if e.3.is_none() {
+        e.3 = Some(*part_idx);
+      }
     }
     let mut ranked: Vec<_> = fused.into_iter().collect();
     ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
@@ -1586,19 +1669,41 @@ impl Memory {
     archive.refresh(state);
     let hits: Vec<(SearchHit, bool)> = ranked
       .into_iter()
-      .filter_map(|((thread, msg), (_, by_words, by_meaning))| {
+      .filter_map(|((thread, msg), (_, by_words, by_meaning, by_image))| {
         let d = archive.doc(&thread, &msg)?;
+        let snippet = if !d.text.trim().is_empty() {
+          snippet(&d.text, query)
+        } else {
+          let name = by_image
+            .flatten()
+            .and_then(|idx| {
+              d.images
+                .iter()
+                .find(|(i, _)| *i == idx)
+                .and_then(|(_, n)| n.as_deref())
+            })
+            .or_else(|| d.images.first().and_then(|(_, n)| n.as_deref()));
+          match name {
+            Some(n) => format!("[image: {n}]"),
+            None => "[image]".into(),
+          }
+        };
         let hit = SearchHit {
           thread: thread.to_string(),
           title: d.title.clone(),
           msg,
           at: d.at.to_string(),
           sender: d.sender.clone(),
-          snippet: snippet(&d.text, query),
-          found_by: match (by_words, by_meaning) {
-            (true, true) => "both",
-            (true, false) => "words",
-            _ => "meaning",
+          snippet,
+          found_by: match (by_words, by_meaning, by_image.is_some()) {
+            (true, true, true) => "words, meaning, image",
+            (true, true, false) => "both",
+            (true, false, true) => "words, image",
+            (false, true, true) => "meaning, image",
+            (true, false, false) => "words",
+            (false, true, false) => "meaning",
+            (false, false, true) => "image",
+            (false, false, false) => "meaning",
           }
           .into(),
         };
@@ -1671,7 +1776,7 @@ impl Memory {
          is still searchable.)\n",
       );
     } else if let Some(cue) = self.embed(query, true).await {
-      let hits = {
+      let (hits, img_hits) = {
         let s = self.state.lock().expect("memory lock");
         let t = thread.as_str();
         let hits = s.fold().recall(&cue, &|h| {
@@ -1683,23 +1788,52 @@ impl Memory {
                 .and_then(stitch_memory::thread_of)
                 .is_some_and(in_scope))
         });
+        let img_hits = s.fold().search_images(
+          &cue,
+          stitch_memory::IMAGE_SEARCH_RAW_DISTANCE,
+          stitch_memory::IMAGE_CENTERED_DISTANCE,
+          ARCHIVE_TOP * 2,
+          &|h| {
+            s.fold().image_eligible(h, Some(t))
+              && (scope.is_none()
+                || s
+                  .fold()
+                  .place_of(h)
+                  .and_then(stitch_memory::thread_of)
+                  .is_some_and(in_scope))
+          },
+        );
         if for_user {
-          user_first(hits, |h| {
+          let hits = user_first(hits, |h| {
             s.fold()
               .resolve(h.handle)
               .and_then(stitch_memory::thread_of)
               .is_some_and(|t| agents.contains(t))
-          })
+          });
+          let img_hits = user_first(img_hits, |(h, _)| {
+            s.fold()
+              .place_of(*h)
+              .and_then(stitch_memory::thread_of)
+              .is_some_and(|t| agents.contains(t))
+          });
+          (hits, img_hits)
         } else {
-          hits
+          (hits, img_hits)
         }
       };
       let mut lines = String::new();
       let mut shown = Vec::new();
+      let mut shown_msgs: BTreeSet<(String, String)> = BTreeSet::new();
       for h in hits {
         if let Some(r) = self.resolve(state, h.handle)
           && substantial_recollection(&r)
         {
+          if let (Some(t), Some(m)) = (
+            stitch_memory::thread_of(&r.place),
+            stitch_memory::msg_of(&r.place),
+          ) {
+            shown_msgs.insert((t.to_owned(), m.split(':').next().unwrap_or(m).to_owned()));
+          }
           lines.push_str(&r.line(&r.paired()));
           shown.push(h.handle);
         }
@@ -1710,6 +1844,31 @@ impl Memory {
            conversation, times seen, memory strength, whether it helped before):\n",
         );
         out.push_str(&lines);
+      }
+      let mut img_lines = String::new();
+      let mut img_count = 0usize;
+      for (h, _) in img_hits {
+        if img_count >= ARCHIVE_TOP || shown.contains(&h) {
+          continue;
+        }
+        if let Some(r) = self.resolve_archived_image(state, h) {
+          let key = (
+            stitch_memory::thread_of(&r.place).unwrap_or("").to_owned(),
+            stitch_memory::msg_of(&r.place)
+              .map(|m| m.split(':').next().unwrap_or(m))
+              .unwrap_or("")
+              .to_owned(),
+          );
+          if !shown_msgs.insert(key) {
+            continue;
+          }
+          img_lines.push_str(&r.line(&r.paired()));
+          img_count += 1;
+        }
+      }
+      if !img_lines.is_empty() {
+        out.push_str("\nArchive (images matched by visual similarity):\n");
+        out.push_str(&img_lines);
       }
       self.with_session(thread, |s| {
         for h in shown {
@@ -2058,7 +2217,7 @@ impl Memory {
         a.refresh(state);
         a.agent_threads()
       };
-      let (hits, cortex) = {
+      let (hits, cortex, img_hits) = {
         let s = self.state.lock().expect("memory lock");
         let fold = s.fold();
         let raw_hits = fold.recall(&cue, &|h| fold.eligible(h, None));
@@ -2086,7 +2245,27 @@ impl Memory {
             })
             .collect::<Vec<_>>()
         });
-        (hits, cortex)
+        let img_limit = limit.unwrap_or(ARCHIVE_TOP);
+        let raw_imgs = fold.search_images(
+          &cue,
+          stitch_memory::IMAGE_SEARCH_RAW_DISTANCE,
+          stitch_memory::IMAGE_CENTERED_DISTANCE,
+          img_limit * 2,
+          &|h| fold.image_eligible(h, None),
+        );
+        let img_hits: Vec<(u64, f32, Option<f32>)> = user_first(raw_imgs, |(h, _)| {
+          fold
+            .place_of(*h)
+            .and_then(stitch_memory::thread_of)
+            .is_some_and(|t| agents.contains(t))
+        })
+        .into_iter()
+        .map(|(h, cos)| {
+          let ccos = fold.query_centered_distance(&cue, h).map(|d| 1.0 - d);
+          (h, cos, ccos)
+        })
+        .collect();
+        (hits, cortex, img_hits)
       };
       let mut ep_lines = Vec::new();
       let mut ep_count = 0usize;
@@ -2098,6 +2277,7 @@ impl Memory {
           ccos,
           Some(h.associative),
           true,
+          false,
           &mut ep_lines,
         ) {
           ep_count += 1;
@@ -2120,7 +2300,7 @@ impl Memory {
           if cx_count >= max_n {
             break;
           }
-          if self.format_inspect_hit(state, h, cos, ccos, None, true, &mut cx_lines) {
+          if self.format_inspect_hit(state, h, cos, ccos, None, true, false, &mut cx_lines) {
             cx_count += 1;
           }
         }
@@ -2130,6 +2310,24 @@ impl Memory {
           out.push(format!("Cortex (top {cx_count}):"));
           out.extend(cx_lines);
         }
+      }
+      let max_imgs = limit.unwrap_or(ARCHIVE_TOP);
+      let mut img_lines = Vec::new();
+      let mut img_count = 0usize;
+      for (h, cos, ccos) in img_hits {
+        if img_count >= max_imgs {
+          break;
+        }
+        if self.format_inspect_hit(state, h, cos, ccos, None, false, true, &mut img_lines) {
+          img_count += 1;
+        }
+      }
+      if img_count > 0 {
+        if !out.is_empty() {
+          out.push(String::new());
+        }
+        out.push(format!("Images ({img_count}):"));
+        out.extend(img_lines);
       }
     } else {
       out.push("(failed to encode query — showing archive only)".into());
@@ -2186,9 +2384,10 @@ impl Memory {
     ccos: Option<f32>,
     associative: Option<bool>,
     require_substantial: bool,
+    archived_image: bool,
     out: &mut Vec<String>,
   ) -> bool {
-    let (orig_place, resolved_to, shown) = {
+    let (orig_place, resolved_to, shown, forgotten) = {
       let s = self.state.lock().expect("memory lock");
       let fold = s.fold();
       let e = fold.entry(h);
@@ -2196,15 +2395,20 @@ impl Memory {
         e.map(|e| e.place.clone()).unwrap_or_else(|| hex(h)),
         e.and_then(|e| e.resolved),
         fold.shown(h),
+        e.is_some_and(|e| e.forgotten),
       )
     };
-    let Some(r) = self.resolve(state, h) else {
+    let Some(r) = (if archived_image {
+      self.resolve_archived_image(state, h)
+    } else {
+      self.resolve(state, h)
+    }) else {
       return false;
     };
     if require_substantial && !substantial_recollection(&r) {
       return false;
     }
-    let place = if resolved_to.is_some() {
+    let place = if !archived_image && resolved_to.is_some() {
       format!("{} -> {}", short_place(&orig_place), short_place(&r.place))
     } else {
       short_place(&r.place)
@@ -2223,6 +2427,7 @@ impl Memory {
         shown,
         if s.used { "  helped" } else { "" }
       ),
+      None if forgotten => "  archived".into(),
       None => format!("  merged  shown={}x", shown),
     };
     let title = if r.title.is_empty() {
@@ -2855,6 +3060,9 @@ struct Doc {
   at: Timestamp,
   sender: String,
   text: String,
+  /// Image attachments on this message (`(part_index, optional_filename)`), so
+  /// photo-only messages stay searchable by visual similarity and format cleanly.
+  images: Vec<(usize, Option<String>)>,
   terms: HashMap<String, u32>,
   len: usize,
   /// Its thread is agent-to-agent (`agents_only`).
@@ -2893,7 +3101,18 @@ impl Archive {
         })
         .filter_map(|m| {
           let text = stitch_memory::without_markers(&message_text(&m.parts));
-          if text.trim().is_empty() {
+          let images: Vec<(usize, Option<String>)> = m
+            .parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| match p {
+              Part::Attachment { att } if att.media_type.starts_with("image/") => {
+                Some((i, att.name.clone()))
+              }
+              _ => None,
+            })
+            .collect();
+          if text.trim().is_empty() && images.is_empty() {
             return None;
           }
           let words = stitch_memory::terms(&text);
@@ -2912,6 +3131,7 @@ impl Archive {
               _ => m.model.clone().unwrap_or_else(|| "assistant".into()),
             },
             text,
+            images,
             len: words.len(),
             terms,
             agent,
@@ -2973,7 +3193,7 @@ impl Archive {
       .threads
       .values()
       .flat_map(|(_, _, d)| d)
-      .filter(|d| keep(d))
+      .filter(|d| d.len > 0 && keep(d))
       .collect();
     if docs.is_empty() {
       return Vec::new();
@@ -3114,7 +3334,8 @@ pub struct SearchHit {
   pub sender: String,
   /// Around what matched.
   pub snippet: String,
-  /// What found it: `words`, `meaning`, or `both`.
+  /// What found it: `words`, `meaning`, `both`, `image`, or a combination
+  /// (`words, image`, `meaning, image`, `words, meaning, image`).
   pub found_by: String,
 }
 
@@ -3663,5 +3884,171 @@ mod tests {
       "[memories recalled (2): 95ca6154 \"Vimar Linea shopping list\", 7d8a6ce1 \"Sicily trip\"]\n"
     );
     assert_eq!(recalled_summary("", &[]), "[memories recalled]\n");
+  }
+
+  #[test]
+  fn archive_indexes_photo_only_messages_and_resolves_archived_images_with_caption_and_answer() {
+    use std::collections::BTreeMap;
+
+    use stitch_net::{BlobPolicy, Peers, Policy};
+    use stitch_records::{Attachment, Author, Draft, kinds};
+    use stitch_store::{BlobStore, Index, RecordRoot, Role as RepoRole};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let home = RecordRoot::init(&d.join("home"), "home".parse().unwrap(), RepoRole::Home).unwrap();
+    let mut index = Index::open(&d.join("index.sqlite")).unwrap();
+    index.refresh(&home).unwrap();
+    let mut roots = BTreeMap::new();
+    roots.insert(home.repo().clone(), home.clone());
+    let state = NodeState::new(
+      "test".parse().unwrap(),
+      roots,
+      index,
+      BlobStore::open(&d.join("blobs")).unwrap(),
+      Peers::default(),
+      None,
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    );
+
+    let thread: RecordId = "2026-11-08T150219Z-test-abcd".parse().unwrap();
+    let now = Timestamp::now();
+    let fake_hash: stitch_records::BlobHash = format!("blake3:{}", "0".repeat(64)).parse().unwrap();
+    let events = vec![
+      Event::Msg(Msg {
+        id: "m1".into(),
+        at: now,
+        role: Role::User,
+        from: None,
+        model: None,
+        parts: vec![
+          Part::Text {
+            text: "How can I help this yellowing tree?".into(),
+          },
+          Part::Attachment {
+            att: Attachment {
+              hash: fake_hash,
+              media_type: "image/jpeg".into(),
+              name: Some("lemon.jpg".into()),
+              bytes: 1234,
+            },
+          },
+        ],
+        native: None,
+      }),
+      Event::Msg(Msg {
+        id: "m2".into(),
+        at: now,
+        role: Role::Assistant,
+        from: None,
+        model: Some("test/model".into()),
+        parts: vec![Part::Text {
+          text: "The leaves show iron chlorosis; protect it from frost and repot in spring.".into(),
+        }],
+        native: None,
+      }),
+      Event::Msg(Msg {
+        id: "m3".into(),
+        at: now,
+        role: Role::User,
+        from: None,
+        model: None,
+        parts: vec![Part::Attachment {
+          att: Attachment {
+            hash: fake_hash,
+            media_type: "image/jpeg".into(),
+            name: Some("terrace_pot.jpg".into()),
+            bytes: 4321,
+          },
+        }],
+        native: None,
+      }),
+    ];
+    let rec = Draft::new(kinds::THREAD, Author::node(state.node.clone()))
+      .unwrap()
+      .field("title", "Yellowing citrus tree")
+      .unwrap()
+      .into_record(thread.clone(), now);
+    home.publish_record(&rec).unwrap();
+    home
+      .append_step_from(&state.node, &thread, None, None, events)
+      .unwrap();
+    state.index.lock().unwrap().refresh(&home).unwrap();
+
+    // Archive indexes the photo-only m3 message without skewing BM25 word search.
+    let memory = Memory::new(d, &MemorySettings::default());
+    {
+      let mut archive = memory.archive.lock().unwrap();
+      archive.refresh(&state);
+      let d3 = archive
+        .doc(&thread, "m3")
+        .expect("photo-only message m3 must be indexed in Archive");
+      assert!(d3.text.is_empty());
+      assert_eq!(d3.len, 0);
+      assert_eq!(d3.images, vec![(0, Some("terrace_pot.jpg".into()))]);
+      // BM25 word search skips empty-text photo-only messages cleanly.
+      let hits = archive.scored(&state, "chlorosis", &|_| true, 10);
+      assert_eq!(hits.len(), 1);
+      assert_eq!(hits[0].1.msg, "m2");
+    }
+
+    // Observe both images and decay them out of working memory via sleep.
+    let p1 = format!("home:{thread}#m1:a1");
+    let p3 = format!("home:{thread}#m3:a0");
+    let (h1, h3) = (stitch_memory::handle(&p1), stitch_memory::handle(&p3));
+    let emb = |seed: usize| -> Vec<i8> {
+      (0..stitch_memory::center().dim)
+        .map(|i| if i == seed { 100 } else { 0 })
+        .collect()
+    };
+    memory
+      .write(
+        &state,
+        &home,
+        vec![
+          Fact::Observe {
+            place: p1.clone(),
+            embedding: emb(11),
+            demand: 0.0,
+            own: true,
+            supersedes: false,
+          },
+          Fact::Observe {
+            place: p3.clone(),
+            embedding: emb(12),
+            demand: 0.0,
+            own: true,
+            supersedes: false,
+          },
+        ],
+      )
+      .unwrap();
+
+    // Captioned image resolves with both caption and paired assistant answer.
+    let r1 = memory
+      .resolve_archived_image(&state, h1)
+      .expect("captioned image resolves");
+    assert!(
+      r1.text.contains("[an image `lemon.jpg`]") && r1.text.contains("yellowing tree"),
+      "unexpected image text: {}",
+      r1.text
+    );
+    let (_, _, ans_text) = r1
+      .answer
+      .as_ref()
+      .expect("user photo message should pair its assistant reply");
+    assert!(ans_text.contains("iron chlorosis"));
+
+    // Photo-only image resolves cleanly to `[an image ...]`.
+    let r3 = memory
+      .resolve_archived_image(&state, h3)
+      .expect("photo-only image resolves");
+    assert_eq!(r3.text, "[an image `terrace_pot.jpg`]");
+
+    // Explicitly forgetting h3 hides it from resolve_archived_image.
+    memory.forget_memories(&state, &[hex(h3)]).unwrap();
+    assert!(memory.resolve_archived_image(&state, h3).is_none());
   }
 }

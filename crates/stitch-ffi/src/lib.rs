@@ -297,7 +297,8 @@ pub struct SearchHitInfo {
   pub sender: String,
   /// Around what matched.
   pub snippet: String,
-  /// What found it: `words`, `meaning`, or `both`.
+  /// What found it: `words`, `meaning`, `both`, `image`, or a combination
+  /// (`words, image`, `meaning, image`, `words, meaning, image`).
   pub found_by: String,
 }
 

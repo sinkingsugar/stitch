@@ -9,7 +9,7 @@ use engram::IdentityStore;
 use crate::{At, Entry, Fact, Fold, Kind, Mem, center, configure};
 
 const MAGIC: &[u8; 4] = b"SFLD";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 
 #[derive(Default)]
 struct W(Vec<u8>);
@@ -175,6 +175,7 @@ impl Fold {
     w.bytes(&self.mem.snapshot(center().tag_u64));
     vectors(&mut w, &self.vectors);
     vectors(&mut w, &self.parked);
+    vectors(&mut w, &self.image_vectors);
     w.len(self.merged.len());
     for (h, m) in sorted(&self.merged) {
       w.u64(h);
@@ -245,6 +246,7 @@ impl Fold {
     configure(&mut mem);
     let vectors = read_vectors(&mut r)?;
     let parked = read_vectors(&mut r)?;
+    let image_vectors = read_vectors(&mut r)?;
     let n = r.len()?;
     let merged = (0..n)
       .map(|_| Some((r.u64()?, r.handles()?)))
@@ -305,6 +307,7 @@ impl Fold {
       mem,
       vectors,
       parked,
+      image_vectors,
       merged,
       by_thread,
       log,

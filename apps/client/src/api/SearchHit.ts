@@ -17,6 +17,7 @@ sender: string,
  */
 snippet: string, 
 /**
- * What found it: `words`, `meaning`, or `both`.
+ * What found it: `words`, `meaning`, `both`, `image`, or a combination
+ * (`words, image`, `meaning, image`, `words, meaning, image`).
  */
 found_by: string, };

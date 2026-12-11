@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use stitch_memory::{
-  AMBIENT_CENTERED_DISTANCE, At, Encoder, Fact, Fold, ModelFiles, PROPOSER_TOP, ambient_ceiling,
-  handle, pack,
+  AMBIENT_CENTERED_DISTANCE, At, Encoder, Fact, Fold, IMAGE_CENTERED_DISTANCE,
+  IMAGE_SEARCH_RAW_DISTANCE, ModelFiles, PROPOSER_TOP, ambient_ceiling, handle, pack,
 };
 
 fn observe(place: &str, v: &[f32]) -> Fact {
@@ -128,11 +128,44 @@ fn what_was_said_comes_back_to_a_question() {
     .write_to(&mut red, image::ImageFormat::Png)
     .unwrap();
     let v = enc.image(red.get_ref()).unwrap();
-    fold.apply(&At::new("r100", 0, 0), &observe("home:t#m9:0", &v));
+    fold.apply(&At::new("r100", 0, 0), &observe("home:t#m9:a0", &v));
     let cue = enc.query("a plain red square").unwrap();
     let hits = fold.recall(&cue, &|_| true);
     eprintln!("red square: {hits:?}");
-    assert_eq!(hits.first().map(|h| h.handle), Some(handle("home:t#m9:0")));
+    assert_eq!(hits.first().map(|h| h.handle), Some(handle("home:t#m9:a0")));
+
+    // After sleep decay removes the image from working memory, search_images
+    // still finds it for a matching query and rejects an unrelated query.
+    for day in 1..=40 {
+      fold.apply(
+        &At::new(format!("s{day:02}"), 0, day * 86_400),
+        &Fact::Sleep,
+      );
+    }
+    assert!(fold.resolve(handle("home:t#m9:a0")).is_none());
+    let archived = fold.search_images(
+      &cue,
+      IMAGE_SEARCH_RAW_DISTANCE,
+      IMAGE_CENTERED_DISTANCE,
+      5,
+      &|h| fold.image_eligible(h, None),
+    );
+    assert_eq!(
+      archived.first().map(|(h, _)| *h),
+      Some(handle("home:t#m9:a0")),
+      "archived image must survive sleep decay: {archived:?}"
+    );
+    let unrelated = fold.search_images(
+      &chaff_cue,
+      IMAGE_SEARCH_RAW_DISTANCE,
+      IMAGE_CENTERED_DISTANCE,
+      5,
+      &|h| fold.image_eligible(h, None),
+    );
+    assert!(
+      unrelated.is_empty(),
+      "unrelated query must not match archived image: {unrelated:?}"
+    );
   }
 }
 

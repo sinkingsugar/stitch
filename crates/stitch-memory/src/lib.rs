@@ -82,6 +82,14 @@ pub const DELIBERATE_FLOOR_DISTANCE: f32 = 0.340;
 /// mean noise.
 pub const DELIBERATE_CENTERED_DISTANCE: f32 = 0.56;
 pub const SEARCH_CENTERED_DISTANCE: f32 = 0.60;
+/// Cross-modal (`query` text → `image`) distance thresholds (EmbeddingGemma 2
+/// with its vision projector): image embeddings sit in a slightly shifted cone
+/// from text documents, so true photo matches score ~0.66–0.75 raw cosine and
+/// ~0.31–0.53 centered cosine (vs ≤ 0.64 raw and ≤ 0.27 centered on unrelated
+/// queries). Pairing both gates keeps visual search precise without losing real
+/// photos.
+pub const IMAGE_SEARCH_RAW_DISTANCE: f32 = 0.34;
+pub const IMAGE_CENTERED_DISTANCE: f32 = 0.70;
 /// Cosine distances, stored message → stored content, for unasked recall,
 /// adapted to the cue's novelty: an established topic is strict
 /// (0.55 → 0.310), the middle is fusion's (0.60 → 0.322), new territory
@@ -225,6 +233,11 @@ pub fn thread_of(place: &str) -> Option<&str> {
 /// `None` for a gist.
 pub fn msg_of(place: &str) -> Option<&str> {
   place.split_once('#').map(|(_, m)| m)
+}
+
+/// Whether `place` names an image attachment (`...#m12:a0`).
+pub fn is_image_place(place: &str) -> bool {
+  msg_of(place).is_some_and(|m| m.contains(':'))
 }
 
 /// A gist's place, by its handle.
@@ -404,7 +417,7 @@ fn configure(mem: &mut Mem) {
 /// under another is discarded.
 pub fn tuning_tag() -> u64 {
   let t = format!(
-    "fold-3|{K}|{DUP_JACCARD}|{LINK_JACCARD}|{RECALL_ANCHOR}|{RECALL_FLOOR}|{SURFACE_THRESHOLD}|\
+    "fold-4|{K}|{DUP_JACCARD}|{LINK_JACCARD}|{RECALL_ANCHOR}|{RECALL_FLOOR}|{SURFACE_THRESHOLD}|\
      {SAME_THREAD_DUP_OVERLAP}|{PENALIZE_FACTOR}|{PENALIZE_INJECTIONS}|{PENALIZE_USED_INJECTIONS}|\
      {PENALIZE_WINDOW_SECS}|{STRENGTH_DECAY}|{USED_STRENGTH_DECAY}|{GIST_INIT_STRENGTH}|\
      {SLEEP_MIN_INTERVAL_SECS}|{:016x}|{}",
@@ -497,6 +510,10 @@ pub struct Fold {
   /// The embeddings of remembered memories whose current place is in a
   /// thread out of memory.
   parked: HashMap<u64, Vec<i8>>,
+  /// Permanent visual-search index: every observed image attachment's int8
+  /// embedding, retained across sleep decay (just as text stays searchable in
+  /// the keyword archive) and dropped only on explicit `Fact::Forget`.
+  image_vectors: HashMap<u64, Vec<i8>>,
   /// What merged into a memory, forgotten with it: the Strengthens into
   /// its episode, a gist's kept members.
   merged: HashMap<u64, Vec<u64>>,
@@ -536,6 +553,7 @@ impl Fold {
       mem: new_mem(),
       vectors: HashMap::new(),
       parked: HashMap::new(),
+      image_vectors: HashMap::new(),
       merged: HashMap::new(),
       by_thread: HashMap::new(),
       log: HashMap::new(),
@@ -715,6 +733,9 @@ impl Fold {
           },
         );
         self.remember(h, embedding.clone());
+        if is_image_place(place) {
+          self.image_vectors.insert(h, embedding.clone());
+        }
         if a.kind == Kind::Strengthen
           && let Some(t) = a.target
           && self.log.contains_key(&t)
@@ -852,11 +873,14 @@ impl Fold {
       Fact::Forget { handles } => {
         for &h in handles {
           self.erased.insert(h);
+          self.image_vectors.remove(&h);
           if let Some(r) = self.log.get(&h).and_then(|e| e.resolved) {
             self.erased.insert(r);
+            self.image_vectors.remove(&r);
           }
           let gone = self.forget(h);
           for g in gone {
+            self.image_vectors.remove(&g);
             self.mem.remove_episode(g);
           }
           self.mem.remove_episode(h);
@@ -1078,9 +1102,41 @@ impl Fold {
     self.vector(h).map(|v| 1.0 - cosine_i8(cue, v))
   }
 
-  /// A remembered memory's stored embedding (in the cortex or aside).
+  /// Whether `h` names an image attachment (`...#mN:aK`).
+  pub fn is_image(&self, h: u64) -> bool {
+    self.log.get(&h).is_some_and(|e| is_image_place(&e.place))
+  }
+
+  /// The place originally observed for `h`, even after sleep decay (unlike
+  /// `resolve`, which returns `None` once forgotten).
+  pub fn place_of(&self, h: u64) -> Option<&str> {
+    self.log.get(&h).map(|e| e.place.as_str())
+  }
+
+  /// Whether an archived image `h` is eligible for visual search or recall
+  /// from `thread`: not explicitly forgotten (`Fact::Forget`), not from
+  /// `thread`, and its thread is not out of memory.
+  pub fn image_eligible(&self, h: u64, thread: Option<&str>) -> bool {
+    if self.erased.contains(&h) {
+      return false;
+    }
+    self.log.get(&h).is_some_and(|e| {
+      is_image_place(&e.place)
+        && match thread_of(&e.place) {
+          Some(t) => Some(t) != thread && !self.off.contains(t),
+          None => false,
+        }
+    })
+  }
+
+  /// A remembered memory's stored embedding (in the cortex, aside, or the
+  /// permanent image archive).
   fn vector(&self, h: u64) -> Option<&Vec<i8>> {
-    self.vectors.get(&h).or_else(|| self.parked.get(&h))
+    self
+      .vectors
+      .get(&h)
+      .or_else(|| self.parked.get(&h))
+      .or_else(|| self.image_vectors.get(&h))
   }
 
   /// Centered cosine distance between `cue` (centered by `cue_center`) and
@@ -1179,6 +1235,43 @@ impl Fold {
       .collect()
   }
 
+  /// Searches the permanent image archive (`image_vectors`) for a `QUERY_PREFIX`
+  /// cue, gating on both raw and centered distance (`query_center` vs
+  /// `doc_center`) and ranking by centered cosine (highest first). Returns
+  /// `(handle, raw_cosine)`.
+  pub fn search_images(
+    &self,
+    query: &[f32],
+    max_raw_distance: f32,
+    max_centered_distance: f32,
+    top: usize,
+    keep: &dyn Fn(u64) -> bool,
+  ) -> Vec<(u64, f32)> {
+    let qc = &center().query_center;
+    let mut out: Vec<(u64, f32, f32)> = self
+      .image_vectors
+      .iter()
+      .filter(|(h, _)| keep(**h))
+      .filter_map(|(h, v)| {
+        let raw_cos = cosine_i8(query, v);
+        if 1.0 - raw_cos > max_raw_distance {
+          return None;
+        }
+        let cdist = Self::centered_pair(query, qc, v)?;
+        if cdist > max_centered_distance {
+          return None;
+        }
+        Some((*h, raw_cos, cdist))
+      })
+      .collect();
+    out.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
+    out.truncate(top);
+    out
+      .into_iter()
+      .map(|(h, raw_cos, _)| (h, raw_cos))
+      .collect()
+  }
+
   /// A deliberate recall of `query` (a raw, int8 round-tripped query
   /// embedding): the graph's associations at full demand, fused with the
   /// closest stored content; a memory survives only when it, or one it is
@@ -1206,7 +1299,19 @@ impl Fold {
       FUSION_MAX_DISTANCE,
       DELIBERATE_CENTERED_DISTANCE,
       FUSION_TOP,
-      keep,
+      &|h| !self.is_image(h) && keep(h),
+    ) {
+      if !handles.iter().any(|(x, _)| *x == h) {
+        handles.push((h, false));
+      }
+    }
+    for (h, _) in self.cortex_centered(
+      query,
+      true,
+      IMAGE_SEARCH_RAW_DISTANCE,
+      IMAGE_CENTERED_DISTANCE,
+      FUSION_TOP,
+      &|h| self.is_image(h) && keep(h),
     ) {
       if !handles.iter().any(|(x, _)| *x == h) {
         handles.push((h, false));
@@ -1214,16 +1319,26 @@ impl Fold {
     }
     // The relevance floor: associative leaps ride on a relevant seed, any
     // remembered memory (one aside too), verified under both raw and centered
-    // query → doc distance.
+    // query → doc distance (with calibrated cross-modal gates for images).
     let qc = &center().query_center;
     let near: BTreeSet<u64> = self
       .vectors
       .iter()
       .chain(&self.parked)
       .filter(|(h, v)| {
-        self.log.get(h).is_some_and(|e| !e.forgotten)
-          && 1.0 - cosine_i8(query, v) <= DELIBERATE_FLOOR_DISTANCE
-          && Self::centered_pair(query, qc, v).is_some_and(|d| d <= DELIBERATE_CENTERED_DISTANCE)
+        let Some(e) = self.log.get(h) else {
+          return false;
+        };
+        if e.forgotten {
+          return false;
+        }
+        let (max_raw, max_centered) = if is_image_place(&e.place) {
+          (IMAGE_SEARCH_RAW_DISTANCE, IMAGE_CENTERED_DISTANCE)
+        } else {
+          (DELIBERATE_FLOOR_DISTANCE, DELIBERATE_CENTERED_DISTANCE)
+        };
+        1.0 - cosine_i8(query, v) <= max_raw
+          && Self::centered_pair(query, qc, v).is_some_and(|d| d <= max_centered)
       })
       .map(|(h, _)| *h)
       .collect();
