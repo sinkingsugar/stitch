@@ -4891,8 +4891,81 @@ async fn a_new_chats_pick_is_kept_though_its_first_turn_never_ends() {
   node.wait().await.unwrap();
 }
 
+/// A thread with no model chosen keeps the one it last ran on (issue
+/// 2026-12-11T144251Z-gamer-5qkn: a thread ran hundreds of turns on the
+/// node's default, the default changed, and its next turn ran on the new
+/// one): across a restart, for a message nobody typed (a detached turn)
+/// and for a chat that names no model, while a new thread takes the new
+/// default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_keeps_the_model_it_last_ran_on_when_the_default_changes() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (api, sent) = keyed(vec![
+    ("PLAIN", vec![answer("Hi."); 4]),
+    ("NEW", vec![answer("New."); 3]),
+  ])
+  .await;
+  let data = d.join("node");
+  config(&data, "mbp", free_port(), &api);
+  let set_default = |m: &str| {
+    let mut cfg = Config::load(&data).unwrap();
+    cfg.default_model = Some(m.into());
+    cfg.save(&data).unwrap();
+  };
+  set_default("anthropic/claude-first");
+  let home = RecordRoot::init(&d.join("home"), "home".parse().unwrap(), Role::Home).unwrap();
+  Index::open(&data.join("index.sqlite"))
+    .unwrap()
+    .refresh(&home)
+    .unwrap();
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let thread = chat_thread(&mut c, "PLAIN: hello").await;
+  assert_eq!(of(&sent, "PLAIN")[0]["model"], "claude-first");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+
+  // The node's default changes, and it starts again.
+  set_default("anthropic/claude-second");
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let effective = c
+    .request(&Request::EffectiveModel {
+      thread: Some(thread.clone()),
+      model: None,
+      place: None,
+      cwd: None,
+      node: None,
+    })
+    .await
+    .unwrap();
+  let Reply::Lines(lines) = effective else {
+    panic!("{effective:?}")
+  };
+  assert_eq!(lines, ["anthropic/claude-first"]);
+  let other = chat_thread(&mut c, "NEW: another").await;
+  assert_eq!(of(&sent, "NEW")[0]["model"], "claude-second");
+  // A message from another thread: a turn nobody typed.
+  c.request(&send_from(&thread, "PLAIN: news", &other, false))
+    .await
+    .unwrap();
+  until("the message's turn", || of(&sent, "PLAIN").len() >= 2).await;
+  assert_eq!(of(&sent, "PLAIN")[1]["model"], "claude-first");
+  // The reply wakes the sender, on the model it ran on.
+  until("the report's turn", || of(&sent, "NEW").len() >= 2).await;
+  assert_eq!(of(&sent, "NEW")[1]["model"], "claude-second");
+  c.chat(&global_chat(Some(thread.clone()), "PLAIN: again"), |_| None)
+    .await
+    .unwrap();
+  assert_eq!(of(&sent, "PLAIN")[2]["model"], "claude-first");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 /// Clients display the exact same resolution that a turn uses, without
-/// converting a displayed default into a permanent explicit thread pick.
+/// converting a displayed default into a permanent explicit thread pick
+/// (a thread that ran keeps the model it last ran on, though).
 #[tokio::test(flavor = "multi_thread")]
 async fn effective_models_follow_roles_but_preserve_deliberate_picks() {
   let dir = tempfile::tempdir().unwrap();
@@ -4924,8 +4997,16 @@ async fn effective_models_follow_roles_but_preserve_deliberate_picks() {
   };
   assert_eq!(
     lines,
+    ["anthropic/claude-opus-5"],
+    "a thread keeps the model it last ran on"
+  );
+  let Reply::Lines(lines) = c.request(&effective(None, None)).await.unwrap() else {
+    panic!()
+  };
+  assert_eq!(
+    lines,
     ["anthropic/claude-sonnet-5-5"],
-    "an implicit turn never pins the default"
+    "a new chat's default"
   );
   // Even picking today's default concretely is an intentional fixed pick.
   let mut picked = global_chat(Some(thread.clone()), "PLAIN concrete");

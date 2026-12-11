@@ -582,7 +582,7 @@ pub(crate) async fn press_here(
   // A press is the user's own action: its thread's taint does not hold it
   // (docs/events.md, "Taint"); a set offered in a held turn was refused.
   selection.user = Some(crate::profile::UserTurn::default());
-  let model = crate::meta::thread_model(&s.state().index.lock().expect("index lock"), thread);
+  let model = crate::modelset::thread_own(s, thread).await;
   let model = crate::modelset::named(s, Some(&place), model.as_deref()).await;
   // The tools a detached turn of the thread would have: its tool set and
   // profiles, its mode, the sandbox, approvals asked as records.

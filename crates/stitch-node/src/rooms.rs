@@ -2568,7 +2568,7 @@ async fn turn_here(
     _newer.push(s.detached.locks.of(&now).lock_owned().await);
     thread = now;
   }
-  let own = crate::meta::thread_model(&s.state().index.lock().expect("index lock"), &thread);
+  let own = crate::modelset::thread_own(s, &thread).await;
   let place = s.thread_place(&thread).ok().map(|(_, p)| p);
   let full = crate::modelset::named(s, place.as_ref(), own.as_deref()).await;
   if crate::fork::needs_compacting(s, &thread, &full).await {

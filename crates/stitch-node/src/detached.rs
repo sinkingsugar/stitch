@@ -3246,9 +3246,10 @@ pub(crate) fn turn_with(
     registered.moved_to(&thread);
     // Past its share of its model's window: it goes on in a new thread
     // (`fork::compact`), from a summary and its last messages.
-    let own = picked
-      .clone()
-      .or_else(|| crate::meta::thread_model(&s.state().index.lock().expect("index lock"), &thread));
+    let own = match picked.clone() {
+      Some(m) => Some(m),
+      None => crate::modelset::thread_own(&s, &thread).await,
+    };
     let place = s.thread_place(&thread).ok().map(|(_, p)| p);
     let model = crate::modelset::named(&s, place.as_ref(), own.as_deref()).await;
     // An app's thread compacts only while its grant stands and its
@@ -3458,8 +3459,9 @@ pub(crate) fn turn_with(
       };
       let no_tools = record.field_bool("tools") == Some(false);
       // The thread's own (design §2.7, "A thread's model"): what its
-      // client last picked, else what it was spawned on.
-      let model = crate::meta::thread_model(&s.state().index.lock().expect("index lock"), &thread);
+      // client last picked, else what it was spawned on, else what it last
+      // ran on.
+      let model = crate::modelset::thread_own(&s, &thread).await;
       let cwd = record.field_str("cwd").map(str::to_owned);
       // The model the client picked, when this node runs it (and the
       // thread's from now); else the thread's, said to whoever follows the
@@ -3504,7 +3506,14 @@ pub(crate) fn turn_with(
         (Ok(()), Some(r)) => Ok(r),
         (Ok(()), None) => {
           let model = crate::modelset::named(&s, Some(&place), model.as_deref()).await;
-          s.config.resolve_authenticated(&s.data, Some(&model)).await
+          let resolved = s.config.resolve_authenticated(&s.data, Some(&model)).await;
+          // The model it runs on is the thread's, unless one was chosen.
+          if let Ok((_, provider, m)) = &resolved
+            && let Err(e) = crate::meta::keep_ran_on(&s, &root, &thread, &format!("{provider}/{m}"))
+          {
+            eprintln!("thread {thread}: its model not kept: {e}");
+          }
+          resolved
         }
       };
       let state = s.state();
@@ -3888,7 +3897,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
           parent.as_ref(),
         )
       };
-      let model = crate::meta::thread_model(&s.state().index.lock().expect("index lock"), &t.id);
+      let model = crate::modelset::thread_own(&s, &t.id).await;
       let cwd = t
         .fields
         .get("cwd")
@@ -3896,6 +3905,11 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
         .map(str::to_owned);
       let model = crate::modelset::named(&s, Some(&place), model.as_deref()).await;
       let resolved = s.config.resolve_authenticated(&s.data, Some(&model)).await;
+      if let Ok((_, provider, m)) = &resolved
+        && let Err(e) = crate::meta::keep_ran_on(&s, &root, &t.id, &format!("{provider}/{m}"))
+      {
+        eprintln!("thread {}: its model not kept: {e}", t.id);
+      }
       // What it may outgrow midway (`goes_on_compacted`).
       let outgrows = model;
       // What is left: it spent some before the node stopped.

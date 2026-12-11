@@ -876,7 +876,8 @@ async fn compact_as(
     .is_some();
   // Its model as it stands: the one its client last picked, else the
   // one it was spawned on.
-  let model = crate::meta::thread_model(&s.state().index.lock().expect("index lock"), thread);
+  // (else the one it last ran on: the continuation keeps it).
+  let model = crate::modelset::thread_own(s, thread).await;
   let carry = |mut draft: Draft| -> Result<Draft> {
     draft = draft.field("compacted", true)?;
     draft = draft.field("compacted_model", compacted_model)?;

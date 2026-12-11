@@ -1532,6 +1532,24 @@ impl Index {
     Ok(at.map(from_ms))
   }
 
+  /// The model of a thread's latest usage entry (as the entry names it:
+  /// `provider/model`, or the model alone) in its
+  /// sealed segments: the model it last ran on; `None` before its first.
+  /// What tools spent under a name that is no model's ("threads waited
+  /// for") is left out.
+  pub fn last_usage_model(&self, thread: &RecordId) -> Result<Option<String>> {
+    let model = self
+      .conn
+      .query_row(
+        "SELECT model FROM usage WHERE thread = ?1 AND model != '' AND instr(model, ' ') = 0
+         ORDER BY at DESC, segment DESC, seq DESC LIMIT 1",
+        [thread.as_str()],
+        |r| r.get(0),
+      )
+      .optional()?;
+    Ok(model)
+  }
+
   /// A cheap mark of what the index holds of `kinds` and of transcripts:
   /// the count and latest row of those records, and of segments. It
   /// changes when one is added or removed (apps' live data, design §2.10).

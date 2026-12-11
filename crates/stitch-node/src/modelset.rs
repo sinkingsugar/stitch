@@ -492,16 +492,44 @@ pub(crate) async fn named(s: &Shared, place: Option<&Place>, model: Option<&str>
   }
 }
 
+/// The model a turn of `thread` runs on here when none is picked for it
+/// (design §2.7, "A thread's model"): the one chosen for it, else the one
+/// it last ran on, when this node runs that model's provider (a thread
+/// that ran on a provider this node lacks runs on its default here, said
+/// in the log); `None`: the default.
+pub(crate) async fn thread_own(s: &Shared, thread: &stitch_records::RecordId) -> Option<String> {
+  let (chosen, last) = {
+    let index = s.state().index.lock().expect("index lock");
+    match crate::meta::chosen_model(&index, thread) {
+      Some(m) => (Some(m), None),
+      None => (None, crate::meta::last_ran_model(&index, thread)),
+    }
+  };
+  if chosen.is_some() {
+    return chosen;
+  }
+  let last = last?;
+  if runnable(s, &last).await {
+    Some(last)
+  } else {
+    eprintln!("thread {thread}: it last ran on {last}, which this node does not run: its default");
+    None
+  }
+}
+
 /// Shared resolution for a chat and its clients. Only deliberate choices
-/// are stored on a thread; merely displaying a default must never pin it.
+/// are stored on a thread; merely displaying a default must never pin it,
+/// but a thread that ran keeps the model it last ran on (`thread_own`).
 pub(crate) async fn chat_model(
   s: &Shared,
   thread: Option<&stitch_records::RecordId>,
   place: &Place,
   model: Option<&str>,
 ) -> String {
-  let inherited =
-    thread.and_then(|t| crate::meta::thread_model(&s.state().index.lock().expect("index lock"), t));
+  let inherited = match thread {
+    Some(t) if model.is_none() => thread_own(s, t).await,
+    _ => None,
+  };
   named(s, Some(place), model.or(inherited.as_deref())).await
 }
 

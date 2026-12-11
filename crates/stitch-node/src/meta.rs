@@ -120,11 +120,72 @@ pub fn guest_on(index: &stitch_store::Index, thread: &RecordId) -> bool {
 }
 
 /// The model a thread runs on (design §2.7, "A thread's model",
-/// `provider/model`): the latest `set` of `model` the user's turns wrote
-/// (a turn typed into it on a model its client picked), else its record's
-/// `model` (a spawned thread's); `None`: whatever node runs it uses its
-/// default.
+/// `provider/model`): the one chosen for it (`chosen_model`), else the
+/// one it last ran on (`last_ran_model`); `None`: a thread that never ran
+/// nor had one chosen, which runs on the default of the node that runs it.
 pub fn thread_model(index: &stitch_store::Index, thread: &RecordId) -> Option<String> {
+  chosen_model(index, thread).or_else(|| last_ran_model(index, thread))
+}
+
+/// The model a thread last ran on: its latest usage entry's (its
+/// transcript's, synced), else, before its first turn, the model of the
+/// thread it continues (a fork's, a compaction's). So a thread with no
+/// model chosen keeps the one it ran on when the node's default changes,
+/// or another node with another default continues it (issue
+/// 2026-12-11T144251Z-gamer-5qkn).
+pub fn last_ran_model(index: &stitch_store::Index, thread: &RecordId) -> Option<String> {
+  let mut at = thread.clone();
+  // A chain of forks or compactions not yet run; bounded against a cycle.
+  for _ in 0..16 {
+    if let Some(m) = index
+      .last_usage_model(&at)
+      .ok()
+      .flatten()
+      .and_then(|m| qualified(&m))
+    {
+      return Some(m);
+    }
+    let next = index
+      .edges_from(&at)
+      .ok()?
+      .into_iter()
+      .find(|e| e.rel == "continues")?
+      .dst
+      .id;
+    if let Some(m) = chosen_model(index, &next) {
+      return Some(m);
+    }
+    at = next;
+  }
+  None
+}
+
+/// A usage entry's model as `provider/model`: the providers but
+/// Antigravity's write the model as the provider answered, with no
+/// provider, so a thread from before its model was kept (2026-12-11)
+/// has its provider told from the model's name; `None` when it cannot be.
+fn qualified(model: &str) -> Option<String> {
+  if model.contains('/') {
+    return Some(model.to_owned());
+  }
+  let provider = [
+    ("claude-", "anthropic"),
+    ("gpt-", "openai"),
+    ("grok-", "grok"),
+    ("gemini-", "gemini"),
+    ("deepseek-", "deepseek"),
+    ("kimi-", "kimi"),
+  ]
+  .iter()
+  .find(|(prefix, _)| model.starts_with(prefix))?
+  .1;
+  Some(format!("{provider}/{model}"))
+}
+
+/// The model chosen for a thread: the latest `set` of `model` the user's
+/// turns wrote (a turn typed into it on a model its client picked), else
+/// its record's `model` (a spawned thread's, a compaction's).
+pub fn chosen_model(index: &stitch_store::Index, thread: &RecordId) -> Option<String> {
   if let Some(v) = index.current_user_value(thread, "model").ok().flatten()
     && let Some(m) = v.value.as_str().filter(|m| !m.is_empty())
   {
@@ -157,7 +218,9 @@ pub(crate) fn keep_model_in(
   thread: &RecordId,
   model: &str,
 ) -> Result<()> {
-  let current = thread_model(&s.state().index.lock().expect("index lock"), thread);
+  // Against the model chosen, not the one it last ran on: a pick of that
+  // model is a choice all the same, kept when the default changes.
+  let current = chosen_model(&s.state().index.lock().expect("index lock"), thread);
   if current.as_deref() == Some(model) {
     return Ok(());
   }
@@ -169,6 +232,29 @@ pub(crate) fn keep_model_in(
     model.into(),
     Author::user(s.state().node.clone()),
   )
+}
+
+/// Keeps `model` (`provider/model`), the one a turn with none picked runs
+/// on, as the thread's when none was chosen for it: the thread keeps the
+/// model it ran on when the default changes or another node continues it
+/// (issue 2026-12-11T144251Z-gamer-5qkn). Not when it last ran on another
+/// one (this node runs the turn on its default, not having that one's
+/// provider): that one stays the thread's.
+pub(crate) fn keep_ran_on(
+  s: &Shared,
+  root: &RecordRoot,
+  thread: &RecordId,
+  model: &str,
+) -> Result<()> {
+  {
+    let index = s.state().index.lock().expect("index lock");
+    if chosen_model(&index, thread).is_some()
+      || last_ran_model(&index, thread).is_some_and(|m| m != model)
+    {
+      return Ok(());
+    }
+  }
+  keep_model_in(s, root, thread, model)
 }
 
 /// The node the user had a thread run on (design §2.7, "Continue on
@@ -558,8 +644,80 @@ pub(crate) fn quote(s: &Shared, thread: &RecordId) -> Result<std::path::PathBuf>
 
 #[cfg(test)]
 mod tests {
-  use stitch_records::{Author, Draft, NodeName, Ref};
+  use stitch_records::{Author, Draft, Event, NodeName, Ref, Usage};
   use stitch_store::{Index, RecordRoot, Role};
+
+  /// A thread from before a thread kept the model it ran on (issue
+  /// 2026-12-11T144251Z-gamer-5qkn), with no model chosen: its model is
+  /// the one its last usage entry names (its provider told from the name
+  /// when the entry has none, a tool's spending left out), and a fork not
+  /// yet run has the one of the thread it continues.
+  #[test]
+  fn an_old_thread_has_the_model_it_last_ran_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let node: NodeName = "gamer".parse().unwrap();
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let new_thread = || {
+      Draft::new("thread", Author::user(node.clone()))
+        .unwrap()
+        .body("# A chat\n")
+    };
+    let usage = |model: &str, at: jiff::Timestamp| {
+      Event::Usage(Usage {
+        at,
+        model: model.into(),
+        input_tokens: 10,
+        output_tokens: 10,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        usd: None,
+      })
+    };
+    let t0 = jiff::Timestamp::now();
+    let later = |s: i64| t0 + jiff::SignedDuration::from_secs(s);
+    let gemini = root.publish(&node, new_thread()).unwrap().id;
+    root
+      .publish_segment(
+        &node,
+        &gemini,
+        None,
+        None,
+        vec![
+          usage("claude-opus-5-5", later(1)),
+          usage("antigravity/gemini-4-neon", later(2)),
+          usage("threads waited for", later(3)),
+        ],
+      )
+      .unwrap();
+    let claude = root.publish(&node, new_thread()).unwrap().id;
+    root
+      .publish_segment(
+        &node,
+        &claude,
+        None,
+        None,
+        vec![usage("claude-opus-5-5", later(1))],
+      )
+      .unwrap();
+    let fork = root
+      .publish(
+        &node,
+        new_thread()
+          .reference("continues", Ref::to(gemini.clone()))
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    let never = root.publish(&node, new_thread()).unwrap().id;
+    index.refresh(&root).unwrap();
+    let model = |t| super::thread_model(&index, t);
+    assert_eq!(model(&gemini).as_deref(), Some("antigravity/gemini-4-neon"));
+    assert_eq!(model(&claude).as_deref(), Some("anthropic/claude-opus-5-5"));
+    assert_eq!(model(&fork).as_deref(), Some("antigravity/gemini-4-neon"));
+    assert_eq!(model(&never), None);
+    assert_eq!(super::chosen_model(&index, &gemini), None);
+  }
 
   /// Only the user switches a thread's mode: a `set` an agent's run or a
   /// node wrote is ignored, whatever it supersedes.

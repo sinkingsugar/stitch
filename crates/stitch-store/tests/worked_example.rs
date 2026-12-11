@@ -186,6 +186,11 @@ fn the_worked_example() {
     .unwrap();
   assert_eq!(mbp.status(&task.id), TaskStatus::Waiting);
   assert_eq!(mbp.index.task_usage(&task.id).unwrap().0, 0.41);
+  assert_eq!(
+    mbp.index.last_usage_model(&run.id).unwrap().as_deref(),
+    Some("claude-opus-5-5")
+  );
+  assert_eq!(mbp.index.last_usage_model(&task.id).unwrap(), None);
 
   // The phone sees the question in its attention view and answers.
   sync(&mut mbp, &mut phone);

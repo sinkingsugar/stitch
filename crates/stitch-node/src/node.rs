@@ -4968,6 +4968,10 @@ async fn chat_steered(
     if let Err(e) = crate::meta::keep_model_in(s, &root, this, kept) {
       eprintln!("thread {this}: its model not kept: {e}");
     }
+  } else if let Err(e) = crate::meta::keep_ran_on(s, &root, this, &full_model) {
+    // None picked: the model it runs on is the thread's, unless one was
+    // chosen for it.
+    eprintln!("thread {this}: its model not kept: {e}");
   }
   // A new thread's memory, as `/memory` chose before it started, wins
   // over its place's.
