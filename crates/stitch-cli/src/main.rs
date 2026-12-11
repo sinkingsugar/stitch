@@ -3663,8 +3663,22 @@ fn run(cli: Cli) -> Result<()> {
         .find(|r| r.config().role == Role::Home)
         .map(|r| r.repo().clone());
       let node = node_name(&cli)?;
+      let settings = config(&cli).ok();
       for (r, at, p) in place::listed(index.listed_threads()?, home.as_ref(), &here, *all, &places)
       {
+        // Its conversation's size as its latest step measured it (an
+        // estimate, from the index: no transcript is read).
+        let context = index
+          .context_tokens(&r.id)?
+          .map(|t| {
+            let window = stitch_node::meta::thread_model(&index, &r.id).and_then(|m| {
+              settings
+                .as_ref()
+                .and_then(|c| stitch_node::known_window(c, &m))
+            });
+            format!("  · {}", stitch_node::context_said(t, window))
+          })
+          .unwrap_or_default();
         let when = at
           .to_zoned(jiff::tz::TimeZone::system())
           .strftime("%Y-%m-%d %H:%M");
@@ -3677,7 +3691,7 @@ fn run(cli: Cli) -> Result<()> {
           format!("  · {}", p.label(node.as_str(), &places))
         };
         println!(
-          "{}  {when}  {state}{}{place}",
+          "{}  {when}  {state}{}{place}{context}",
           r.id,
           index.lineage_title(&r.id).unwrap_or_default()
         );
@@ -5002,6 +5016,17 @@ fn run(cli: Cli) -> Result<()> {
       };
       for (who, text) in transcript(&ctx, &id)? {
         println!("— {who}\n{}\n", text.trim_end());
+      }
+      let events = stitch_node::chat::thread_events(&ctx, &id).unwrap_or_default();
+      if let Some(t) = stitch_node::fork::context_tokens(&ctx, &id, &events) {
+        let model = stitch_node::meta::thread_model(&index.lock().expect("index lock"), &id);
+        let window = model.as_deref().and_then(|m| {
+          config(&cli)
+            .ok()
+            .and_then(|c| stitch_node::known_window(&c, m))
+        });
+        let on = model.map(|m| format!(", on {m}")).unwrap_or_default();
+        println!("[context: {}{on}]", stitch_node::context_said(t, window));
       }
     }
     Command::LooseEnds { auto, rules, .. } if auto.is_some() || rules.is_some() => {

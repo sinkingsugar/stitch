@@ -3920,6 +3920,8 @@ impl Run<'_> {
           cache_read_tokens: Some(response.usage.cache_read_tokens),
           cache_write_tokens: Some(response.usage.cache_write_tokens),
           usd,
+          // Set when the step is written, its tools' results with it.
+          context_tokens: None,
         }));
         // A new thread exists once the model answered, before its calls run:
         // a call may start a thread that reports to it.
@@ -4056,6 +4058,7 @@ impl Run<'_> {
             cache_read_tokens: Some(spent.usage.cache_read_tokens),
             cache_write_tokens: Some(spent.usage.cache_write_tokens),
             usd: spent.usd,
+            context_tokens: None,
           }));
         }
         if !cut {
@@ -4221,6 +4224,18 @@ impl Run<'_> {
       let suspended = self.steer.as_ref().is_some_and(Steer::suspended);
       if cut {
         events.push(interrupted(suspended));
+      }
+      // The conversation's size after this step, its results in: what the
+      // next step sends, which lists show (`Index::context_tokens`).
+      if let Some(u) = events.iter_mut().find_map(|e| match e {
+        Event::Usage(u) if u.model == response.model => Some(u),
+        _ => None,
+      }) {
+        u.context_tokens = Some(
+          crate::fork::conversation_tokens(&messages)
+            + crate::fork::content_tokens(&results)
+            + crate::fork::content_tokens(&image_content),
+        );
       }
       last_segment = self.write_step(std::mem::take(&mut events))?;
       if cut {

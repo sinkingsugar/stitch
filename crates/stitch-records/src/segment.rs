@@ -194,6 +194,11 @@ pub struct Usage {
   pub cache_write_tokens: Option<u64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub usd: Option<f64>,
+  /// The size of the thread's conversation after this step, as Stitch
+  /// holds it, in tokens (an estimate): what its next step sends. On a
+  /// step's own entry, not on those of the models its tools asked.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub context_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

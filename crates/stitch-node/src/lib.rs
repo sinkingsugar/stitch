@@ -95,6 +95,7 @@ pub use node::{
   media_type, media_type_of, node_pid, restart_due, restarting_marker, running,
   set_installed_check, set_supervision, socket_path, start, start_locked,
 };
+pub use window::{context_said, known_in as known_window};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -146,7 +147,9 @@ const API_SHAPE: &str = "50348d89bcc3b69b";
 // (2026-11-13, design §2.27): an older build reads it as `Other` and
 // leaves it out, so STORE_FORMAT stays. `Part::RoomTurn` (2026-11-13,
 // design §2.27): likewise read as `Other`, so it stays again.
-const STORE_SHAPE: &str = "2633cd005a60fb11";
+// `Usage::context_tokens` (2026-12-11): an optional field an older build
+// ignores, so it stays again.
+const STORE_SHAPE: &str = "a9115cb257400c0d";
 
 #[cfg(test)]
 mod store_format {

@@ -339,3 +339,99 @@ async fn a_summary_refused_as_too_long_is_made_in_parts() {
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
+
+/// The model calls one tool.
+fn call(id: &str, name: &str, input: Value) -> String {
+  sse(vec![
+    (
+      "message_start",
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 80}}}),
+    ),
+    (
+      "content_block_start",
+      json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+    ),
+    (
+      "content_block_delta",
+      json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+    ),
+    (
+      "content_block_stop",
+      json!({"type": "content_block_stop", "index": 0}),
+    ),
+    (
+      "message_delta",
+      json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}),
+    ),
+    ("message_stop", json!({"type": "message_stop"})),
+  ])
+}
+
+/// A thread's context size is Stitch's own measure of its conversation,
+/// written with each step (`Usage::context_tokens`, indexed for lists),
+/// never the provider's count (80 here, as Antigravity's session reported
+/// 114k of a 1.1M-token thread); `read_thread` says it beside the model's
+/// window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_threads_context_is_its_conversation_as_stitch_holds_it() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let first_id = Arc::new(Mutex::new(String::new()));
+  let id = first_id.clone();
+  let (base, sent) = serve(Box::new(move |body| {
+    let said = body["messages"].to_string();
+    if said.contains("READ-IT") && !said.contains("tool_result") {
+      let thread = id.lock().unwrap().clone();
+      return call(
+        "toolu_1",
+        "read_thread",
+        json!({"thread": thread, "limit": 1}),
+      );
+    }
+    answer("Done.")
+  }))
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base, 1_000_000);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  // 180 kB of words: some 60k tokens, reported as 80.
+  let first = chat_done(&mut c, None, &long_text("FIRST-WORDS", 30_000)).await;
+  *first_id.lock().unwrap() = first.clone();
+  let root = RecordRoot::open(&home).unwrap();
+  let mut index = Index::open_in_memory().unwrap();
+  index.refresh(&root).unwrap();
+  let measured = index
+    .context_tokens(&first.parse().unwrap())
+    .unwrap()
+    .expect("measured with the step");
+  assert!(
+    (59_000..62_000).contains(&measured),
+    "about 60k: {measured}"
+  );
+
+  let other = chat_done(&mut c, None, "READ-IT").await;
+  let result = sent
+    .lock()
+    .unwrap()
+    .iter()
+    .map(|b| b["messages"].to_string())
+    .find(|m| m.contains("READ-IT") && m.contains("tool_result"))
+    .expect("read_thread's result sent back");
+  assert!(
+    result.contains("context ~60k / 1M tokens"),
+    "{}",
+    &result[..result.len().min(2000)]
+  );
+  // The reading thread's own step measured its conversation too.
+  index.refresh(&root).unwrap();
+  let own = index
+    .context_tokens(&other.parse().unwrap())
+    .unwrap()
+    .unwrap();
+  assert!(own < 59_000 && own > 10, "{own}");
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}

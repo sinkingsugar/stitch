@@ -619,6 +619,10 @@ pub(crate) fn threads(
       "last_step": stamp(r.last_step),
       "model_calls": r.steps,
       "cost": r.usd,
+      // Its conversation's size now, in tokens (an estimate), and its
+      // model's window where known.
+      "context_tokens": r.context,
+      "context_window": r.window,
       "last_words": last_words,
       // The call its turn runs here now, its step not written till it
       // returns: what runs, its input whole, since when.

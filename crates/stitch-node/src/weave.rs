@@ -3641,12 +3641,16 @@ pub(crate) struct Row {
   pub(crate) usd: Option<f64>,
   /// The last thing its model said, whole.
   pub(crate) last_words: Option<String>,
+  /// The size of its conversation now, in tokens (an estimate:
+  /// `detached::steps_of`), and its model's window where known.
+  pub(crate) context: Option<u64>,
+  pub(crate) window: Option<u64>,
 }
 
 /// What reading a thread's transcript gives a `Row` (its model calls,
 /// their cost, its last words), kept by its last step: a page left open
 /// reads each transcript once per step, not once per look.
-pub(crate) type Read = (usize, Option<f64>, Option<String>);
+pub(crate) type Read = (usize, Option<f64>, Option<String>, Option<u64>);
 pub(crate) type RowCache =
   std::sync::Mutex<std::collections::HashMap<RecordId, (Option<Timestamp>, Read)>>;
 
@@ -3684,8 +3688,8 @@ pub(crate) fn warm_rows(s: &Arc<Shared>, ids: &[RecordId], cache: &RowCache, pla
         loop {
           let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
           let Some((id, at)) = todo.get(i) else { break };
-          let (steps, usd) = crate::detached::steps_of(s, id).unwrap_or((0, None));
-          let read = (steps, usd, last_words(s, id));
+          let (steps, usd, context) = crate::detached::steps_of(s, id).unwrap_or((0, None, None));
+          let read = (steps, usd, last_words(s, id), context);
           cache
             .lock()
             .expect("rows lock")
@@ -3769,6 +3773,8 @@ pub(crate) fn row_in(
     steps: 0,
     usd: None,
     last_words: None,
+    context: None,
+    window: None,
   };
   let Some(record) = record else {
     // Not here yet (starting on another node, or never started there): what
@@ -3834,8 +3840,8 @@ pub(crate) fn row_in(
       .map(|(_, r)| r.clone())
   });
   let read = cached.unwrap_or_else(|| {
-    let (steps, usd) = crate::detached::steps_of(s, id).unwrap_or((0, None));
-    let read = (steps, usd, last_words(s, id));
+    let (steps, usd, context) = crate::detached::steps_of(s, id).unwrap_or((0, None, None));
+    let read = (steps, usd, last_words(s, id), context);
     if let Some(c) = cache {
       c.lock()
         .expect("rows lock")
@@ -3843,7 +3849,11 @@ pub(crate) fn row_in(
     }
     read
   });
-  (row.steps, row.usd, row.last_words) = read;
+  (row.steps, row.usd, row.last_words, row.context) = read;
+  if row.context.is_some() {
+    let model = crate::meta::thread_model(&s.state().index.lock().expect("index lock"), id);
+    row.window = model.and_then(|m| crate::window::known(s, &m));
+  }
   row
 }
 
@@ -3868,7 +3878,8 @@ pub(crate) fn threads_text(
       skipped += 1;
       continue;
     }
-    let r = row(s, id, None);
+    // The pages' cache: a transcript read once per step, not per look.
+    let r = row(s, id, Some(&s.apps.live.rows));
     if !r.known {
       let you = if id == me { " (you)" } else { "" };
       rows.push(format!("{id}{you}: {state}"));
@@ -3894,6 +3905,12 @@ pub(crate) fn threads_text(
       r.steps,
       r.usd.map(|d| format!(", ${d:.2}")).unwrap_or_default(),
     );
+    if let Some(t) = r.context {
+      line.push_str(&format!(
+        "; context {}",
+        crate::window::context_said(t, r.window)
+      ));
+    }
     if let Some(said) = &r.last_words {
       line.push_str(&format!("\n  last said: {}", first_lines(said, 3)));
     }

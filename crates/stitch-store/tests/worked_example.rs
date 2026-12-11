@@ -165,6 +165,7 @@ fn the_worked_example() {
         cache_read_tokens: Some(40_102),
         cache_write_tokens: None,
         usd: Some(0.41),
+        context_tokens: None,
       })],
     )
     .unwrap();

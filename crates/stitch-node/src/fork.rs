@@ -521,6 +521,7 @@ async fn ask_summary(
     cache_read_tokens: Some(response.usage.cache_read_tokens),
     cache_write_tokens: Some(response.usage.cache_write_tokens),
     usd,
+    context_tokens: None,
   });
   // An app's thread: the summary is its family's spend too (design
   // §2.22), at its price, or at the thread model's when unknown.
@@ -759,11 +760,40 @@ const IMAGE_TOKENS: u64 = 1_600;
 /// conversation as Stitch holds it, whatever a provider that keeps its
 /// own session reported (`prompt_tokens`).
 pub(crate) fn conversation_tokens(messages: &[Message]) -> u64 {
+  messages.iter().map(|m| content_tokens(&m.content)).sum()
+}
+
+/// The size of a thread's conversation now, in tokens (an estimate): as its
+/// latest step measured it (`Usage::context_tokens`, in `events`, its own
+/// since its compaction), else measured from its history (a thread from
+/// before steps measured it, or with none yet: just compacted, forked).
+/// Never the provider's count, which a provider keeping a session of its
+/// own gives wrong (issue 2026-12-11T142121Z-gamer-7y8d).
+pub fn context_tokens(
+  ctx: &ChatContext<'_>,
+  thread: &RecordId,
+  events: &[stitch_records::Event],
+) -> Option<u64> {
+  events
+    .iter()
+    .rev()
+    .find_map(|e| match e {
+      stitch_records::Event::Usage(u) => u.context_tokens,
+      _ => None,
+    })
+    .or_else(|| {
+      crate::chat::history(ctx, thread)
+        .ok()
+        .map(|h| conversation_tokens(&h.messages))
+    })
+}
+
+/// `conversation_tokens` of one message's content.
+pub(crate) fn content_tokens(content: &[Content]) -> u64 {
   let text = |n: usize| (n as u64).div_ceil(TEXT_BYTES_PER_TOKEN);
   let tool = |n: usize| (n as u64).div_ceil(TOOL_BYTES_PER_TOKEN);
-  messages
+  content
     .iter()
-    .flat_map(|m| &m.content)
     .map(|c| match c {
       Content::Text(t) => text(t.len()),
       Content::ToolCall { id, name, input } => {

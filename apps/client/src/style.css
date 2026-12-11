@@ -42,6 +42,7 @@ aside { position: relative; width: var(--side-w, 320px); flex: none; background:
 .rt { display: flex; flex-direction: column; min-width: 0; }
 .title { font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; line-height: 1.3; }
 .meta { color: var(--ink2); font-size: 12px; }
+.meta .over, .hc-meta .over { color: var(--coral); font-weight: 600; }
 .rt > .meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .words { color: var(--ink2); font-size: 13px; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; margin-top: 2px; }
 .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; margin-top: 7px; background: var(--grey); }

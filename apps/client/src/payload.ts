@@ -46,6 +46,10 @@ export interface ThreadRow {
   last_step: string | null;
   model_calls: number;
   cost: number | null;
+  /** Its conversation's size now, in tokens (an estimate: what its next step
+   * sends), and its model's window where the node knows it. */
+  context_tokens?: number | null;
+  context_window?: number | null;
   last_words: string | null;
   in_flight: { name: string; headline: string; summary: string; since: string | null } | null;
   /** A room (design §2.27, `apps::live`): absent on other threads. */

@@ -1,4 +1,5 @@
 import { readOnly } from "./remote";
+import { contextSaid, overWindow } from "./context";
 import { RunsOn } from "./runs/RunsOn";
 import { CLIENT_VERSION } from "./version";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
@@ -389,7 +390,7 @@ function ThreadView() {
         {Nav.fromMap.value && <button class="backmap" title="Back to the map (Esc)" onClick={Nav.back}>← Map</button>}
         <div class="htitle"><h1>{t.title}</h1><HeaderLinks t={t} /></div>
         <div class="hctl">
-          <span class="meta">{t.place} · {t.node} · {t.state}{t.cost != null ? ` · $${t.cost.toFixed(2)}` : ""}</span>
+          <span class="meta">{t.place} · {t.node} · {t.state}{t.cost != null ? ` · $${t.cost.toFixed(2)}` : ""}{contextSaid(t) && <> · <span class={overWindow(t) ? "over" : undefined} title="Its conversation's size now (an estimate) / its model's context window">{contextSaid(t)}</span></>}</span>
           <RunsOn t={t} />
           <button title={`Open live remote screen on ${t.node}`} onClick={() => openScreen({ node: t.node, thread: t.id })}>Screen</button>
           {(t.state === "working" || S.turn.value || S.turnStatus.value?.running || S.room.value?.running) && <button class="danger" title={S.room.value ? "Stop the room's round: every participant speaking now" : undefined} onClick={() => void S.cancel()}>{S.room.value ? "Stop round" : "Cancel"}</button>}

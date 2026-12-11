@@ -81,42 +81,98 @@ pub(crate) async fn of(s: &Shared, model: &str) -> u64 {
   told.unwrap_or_else(|| guess(name))
 }
 
+/// `model`'s window where it is known without asking anyone: set in
+/// `config.toml`, else told by its provider earlier, else of a family
+/// `guess` knows; `None` for the rest (no guess shown as a fact).
+pub(crate) fn known(s: &Shared, model: &str) -> Option<u64> {
+  if let Some(w) = configured(s, model) {
+    return Some(w);
+  }
+  let told = s
+    .windows
+    .0
+    .lock()
+    .expect("windows lock")
+    .get(model)
+    .and_then(|(_, w)| *w);
+  told.or_else(|| known_in(&s.config, model))
+}
+
+/// `known` from the configuration alone (a command with no node).
+pub fn known_in(config: &crate::config::Config, model: &str) -> Option<u64> {
+  let (provider, name) = model.split_once('/').unwrap_or(("", model));
+  config
+    .providers
+    .get(provider)
+    .and_then(|p| p.context_window)
+    .or_else(|| family(name))
+}
+
+/// A thread's context as lists say it: `~1.1M / 1M tokens`, past the
+/// window `~1.1M / 1M tokens (over)`, its window unknown `~312k tokens`.
+pub fn context_said(tokens: u64, window: Option<u64>) -> String {
+  match window {
+    Some(w) if tokens > w => format!("~{} / {} tokens (over)", short(tokens), short(w)),
+    Some(w) => format!("~{} / {} tokens", short(tokens), short(w)),
+    None => format!("~{} tokens", short(tokens)),
+  }
+}
+
+/// A count of tokens, short: 950, 1.5k, 312k, 1.1M.
+fn short(n: u64) -> String {
+  let one = |x: f64, unit: &str| {
+    let s = format!("{x:.1}");
+    format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
+  };
+  match n {
+    0..1_000 => n.to_string(),
+    1_000..10_000 => one(n as f64 / 1e3, "k"),
+    10_000..999_500 => format!("{}k", (n as f64 / 1e3).round() as u64),
+    _ => one(n as f64 / 1e6, "M"),
+  }
+}
+
 /// A window by model name, for providers that do not say (OpenAI's API
 /// lists no windows): the documented windows of each family, October
 /// 2026, and a conservative 128k for the rest.
 pub(crate) fn guess(name: &str) -> u64 {
+  family(name).unwrap_or(128_000)
+}
+
+/// `guess`'s window for a family it knows; `None` for the rest.
+fn family(name: &str) -> Option<u64> {
   let name = name.to_ascii_lowercase();
   let is = |prefixes: &[&str]| prefixes.iter().any(|p| name.starts_with(p));
   if let Some(claude) = name.strip_prefix("claude-") {
-    claude_window(claude)
+    Some(claude_window(claude))
   } else if is(&["gpt-5.4-mini", "gpt-5.4-nano"]) {
-    400_000
+    Some(400_000)
   } else if is(&[
     "gpt-6", "gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-5.7", "gpt-5.8", "gpt-5.9",
   ]) {
-    1_050_000
+    Some(1_050_000)
   } else if is(&["gpt-5"]) {
-    400_000
+    Some(400_000)
   } else if is(&["gpt-4.1"]) {
-    1_047_576
+    Some(1_047_576)
   } else if is(&["o3", "o4"]) {
-    200_000
+    Some(200_000)
   } else if is(&["grok-4.3", "grok-4.20"]) {
-    1_000_000
+    Some(1_000_000)
   } else if is(&["grok-4.5", "grok-4.6", "grok-4.7"]) {
-    500_000
+    Some(500_000)
   } else if is(&["grok"]) {
-    256_000
+    Some(256_000)
   } else if is(&["gemini"]) {
-    1_000_000
+    Some(1_000_000)
   } else if is(&["kimi-k3"]) {
-    1_048_576
+    Some(1_048_576)
   } else if is(&["kimi-k2", "kimi-for-coding"]) {
-    262_144
+    Some(262_144)
   } else if is(&["deepseek-flash", "deepseek-v4"]) {
-    1_000_000
+    Some(1_000_000)
   } else {
-    128_000
+    None
   }
 }
 
@@ -138,6 +194,35 @@ fn claude_window(name: &str) -> u64 {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_context_is_said_beside_its_window() {
+    assert_eq!(
+      context_said(1_114_196, Some(1_000_000)),
+      "~1.1M / 1M tokens (over)"
+    );
+    assert_eq!(context_said(84_000, Some(200_000)), "~84k / 200k tokens");
+    assert_eq!(context_said(1_500, None), "~1.5k tokens");
+    assert_eq!(context_said(950, Some(1_048_576)), "~950 / 1M tokens");
+    assert_eq!(short(999_600), "1M");
+    assert_eq!(short(262_144), "262k");
+  }
+
+  #[test]
+  fn only_known_windows_are_said() {
+    let mut c = crate::config::Config::default();
+    c.providers.insert(
+      "local".into(),
+      crate::config::ProviderConfig {
+        context_window: Some(32_768),
+        ..Default::default()
+      },
+    );
+    assert_eq!(known_in(&c, "local/qwen3"), Some(32_768));
+    assert_eq!(known_in(&c, "anthropic/claude-opus-5-5"), Some(1_000_000));
+    assert_eq!(known_in(&c, "ollama/llama-7b"), None);
+    assert_eq!(guess("llama-7b"), 128_000);
+  }
 
   #[test]
   fn current_claude_models_take_a_million_tokens() {

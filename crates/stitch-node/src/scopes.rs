@@ -343,6 +343,8 @@ pub(crate) struct Facts {
   pub(crate) started: Option<Timestamp>,
   pub(crate) last_step: Option<Timestamp>,
   pub(crate) last_words: Option<String>,
+  /// Its conversation's size as lists say it (`window::context_said`).
+  pub(crate) context: Option<String>,
   /// Why its memory is off: its own switch, or its place's settings.
   pub(crate) memory_off: Option<&'static str>,
   pub(crate) read_only: bool,
@@ -377,7 +379,7 @@ pub(crate) fn memory_off(s: &Shared, thread: &RecordId) -> Option<&'static str> 
 }
 
 pub(crate) fn facts(s: &Arc<Shared>, thread: &RecordId) -> Facts {
-  let row = crate::weave::row(s, thread, None);
+  let row = crate::weave::row(s, thread, Some(&s.apps.live.rows));
   let (model, digest, goal) = {
     let index = s.state().index.lock().expect("index lock");
     let record = index.record(thread).ok().flatten();
@@ -406,6 +408,9 @@ pub(crate) fn facts(s: &Arc<Shared>, thread: &RecordId) -> Facts {
     started: row.started,
     last_step: row.last_step,
     last_words: row.last_words,
+    context: row
+      .context
+      .map(|t| crate::window::context_said(t, row.window)),
     memory_off: memory_off(s, thread),
     read_only: s.read_only(thread),
     digest,
@@ -464,6 +469,9 @@ fn full_block(f: &Facts, how: &How) -> String {
   }
   meta.push(format!("state {}", clip(&f.state, 160)));
   meta.push(usd(f.usd));
+  if let Some(c) = &f.context {
+    meta.push(format!("context {c}"));
+  }
   if let Some(t) = f.started {
     meta.push(format!("started {}", when(t)));
   }
@@ -1212,6 +1220,9 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<String> {
   });
   meta.push(format!("state {}", f.state));
   meta.push(usd(f.usd));
+  if let Some(c) = &f.context {
+    meta.push(format!("context {c}"));
+  }
   if let Some(t) = f.started {
     meta.push(format!("started {}", when(t)));
   }

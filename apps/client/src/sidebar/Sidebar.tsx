@@ -8,6 +8,7 @@ import { useEffect, useState } from "preact/hooks";
 import { group, openByDefault, type Section } from "./groups";
 import { asksTitle, rowCounts } from "../digest/logic";
 import { ago } from "../home/util";
+import { contextSaid, overWindow } from "../context";
 import { cardTop, resetSideWidth, setSideWidth, sideWidth, toggleSide } from "./width";
 import { mapShown } from "../nav";
 import type { ThreadItem } from "../model";
@@ -64,6 +65,7 @@ function Card() {
       {!d && t.last_words && <div class="hc-head">{t.last_words}</div>}
       <div class="hc-meta">
         {t.place} · {t.node} · {t.state}{t.cost != null ? ` · ${money(t.cost)}` : ""}
+        {contextSaid(t) && <><br /><span class={overWindow(t) ? "over" : undefined}>context {contextSaid(t)}</span></>}
         <br />started {ago(t.started)} · last step {ago(t.last_step)}
       </div>
     </div>

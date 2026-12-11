@@ -4169,8 +4169,12 @@ pub(crate) fn tools_for_room(
 }
 
 /// A thread's model calls so far (its usage events), with what they cost
-/// when known.
-pub(crate) fn steps_of(s: &Arc<Shared>, thread: &RecordId) -> Option<(usize, Option<f64>)> {
+/// when known, and the size of its conversation now in tokens
+/// (`fork::context_tokens`).
+pub(crate) fn steps_of(
+  s: &Arc<Shared>,
+  thread: &RecordId,
+) -> Option<(usize, Option<f64>, Option<u64>)> {
   let (root, _) = s.thread_place(thread).ok()?;
   let state = s.state();
   let ctx = ChatContext {
@@ -4181,7 +4185,8 @@ pub(crate) fn steps_of(s: &Arc<Shared>, thread: &RecordId) -> Option<(usize, Opt
   };
   let mut steps = 0;
   let mut usd: Option<f64> = None;
-  for e in chat::thread_events(&ctx, thread).ok()? {
+  let events = chat::thread_events(&ctx, thread).ok()?;
+  for e in &events {
     if let stitch_records::Event::Usage(u) = e {
       steps += 1;
       if let Some(d) = u.usd {
@@ -4189,7 +4194,8 @@ pub(crate) fn steps_of(s: &Arc<Shared>, thread: &RecordId) -> Option<(usize, Opt
       }
     }
   }
-  Some((steps, usd))
+  let context = crate::fork::context_tokens(&ctx, thread, &events);
+  Some((steps, usd, context))
 }
 
 /// The compaction chain `thread` is in, oldest first (itself alone when
