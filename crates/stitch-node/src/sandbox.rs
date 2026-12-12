@@ -93,6 +93,9 @@ pub fn sandbox(
     // Xcode's DerivedData, simulators and caches; every tool's caches.
     writable.extend(in_home("Library/Developer"));
     writable.extend(in_home("Library/Caches"));
+    // The `shortcuts` CLI's temporary files: `shortcuts sign` stages the
+    // workflow there, not in $TMPDIR (issue 2026-11-04T083317Z-gamer-52qq).
+    writable.extend(in_home(SHORTCUTS_TEMPORARY));
   }
   // What the record commands write; not the configuration, keys or
   // sign-ins (no command turns yolo on, or replaces a key).
@@ -115,6 +118,10 @@ pub fn sandbox(
     ..Sandbox::default()
   }
 }
+
+/// The Shortcuts command line's own temporary data vault, under the home.
+const SHORTCUTS_TEMPORARY: &str =
+  "Library/Group Containers/group.com.apple.shortcuts.storage.ShortcutsCommandLine/Temporary";
 
 /// Temporary directories: macOS's per-user one with its siblings (the
 /// caches compilers keep beside it, `…/C`), `/tmp` and `/var/tmp`.
@@ -351,11 +358,27 @@ mod tests {
       crate::place::expand_home("~/extra"),
       crate::place::expand_home("~/.cargo"),
       crate::place::expand_home("~/Library/Caches"),
+      crate::place::expand_home(
+        "~/Library/Group Containers/group.com.apple.shortcuts.storage.ShortcutsCommandLine/Temporary",
+      ),
     ] {
       assert!(!s.writable.contains(&p), "{}", p.display());
     }
     assert!(s.writable.contains(&std::env::temp_dir()));
     assert!(s.writable.contains(&PathBuf::from("/tmp")));
+  }
+
+  /// `shortcuts sign` stages the workflow in the CLI's own temporary vault
+  /// (issue 2026-11-04T083317Z-gamer-52qq).
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn the_shortcuts_temporary_vault_is_writable() {
+    let root = tempfile::tempdir().unwrap();
+    let main = root.path().canonicalize().unwrap().join("proj");
+    std::fs::create_dir_all(main.join(".git")).unwrap();
+    let s = sandbox(Some(&main), &main, Path::new("/data"), &[], &[], false);
+    let p = crate::place::expand_home(&format!("~/{SHORTCUTS_TEMPORARY}"));
+    assert!(s.writable.contains(&p), "{:?}", s.writable);
   }
 
   /// `just` runs its shebang recipes from `$XDG_RUNTIME_DIR/just` (issue

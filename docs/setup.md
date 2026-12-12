@@ -709,7 +709,8 @@ commands don't ask. They write only in:
 - temporary directories;
 - `~/.cargo`, `~/.rustup`, the cargo target directory (`CARGO_TARGET_DIR` or
   `build.target-dir`), `~/.cache`, `~/.npm`, `~/go` and, on macOS,
-  `~/Library/Developer` and `~/Library/Caches`;
+  `~/Library/Developer`, `~/Library/Caches` and the Shortcuts CLI's temporary
+  directory (`shortcuts sign` stages its workflow there, not in `$TMPDIR`);
 - the records in the node's data directory (the `stitch` record commands
   write them), not its configuration, keys or sign-ins;
 - `[shell] writable`.
