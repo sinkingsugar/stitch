@@ -29,6 +29,7 @@ import { chipsOf } from "./scopes";
 import { ScreenModal } from "./screen/ScreenModal";
 import { desktopHandoffOf, openScreen } from "./screen/state";
 import { alwaysTitle, grantOf } from "./approval";
+import { Decline } from "./Decline";
 import * as O from "./transcript/outbox";
 import { attention, questions } from "./home/state";
 import { loadRunners, runners, unreached } from "./runs/state";
@@ -255,7 +256,7 @@ function Approval({ t }: { t: ThreadItem }) {
         )}
         <button class={handoff ? "" : "primary"} onClick={() => void S.answer(q.id, true)}>{handoff ? "Done" : "Allow"}</button>
         {grant.length > 0 && <button title={alwaysTitle(grant)} onClick={() => void S.answer(q.id, true, true)}>Always</button>}
-        <button class="danger" onClick={() => void S.answer(q.id, false)}>Decline</button>
+        <Decline key={q.id} id={q.id} />
       </div>
     </div>
   );

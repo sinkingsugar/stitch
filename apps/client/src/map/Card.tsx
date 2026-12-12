@@ -8,6 +8,7 @@ import { attachTarget } from "./ScopeTray";
 import { openNewRoom } from "../room/state";
 import { desktopHandoffOf, openScreen } from "../screen/state";
 import { alwaysTitle, grantOf } from "../approval";
+import { Decline } from "../Decline";
 import { questions } from "../home/state";
 import { scopeOfThread, toggleScope, type StagedScope } from "../scopes";
 import { ago, depthOf, flatten, fmtTime, money, placeName, resolve, selOfThread, stateLabel, subCount, threadOf, kindOf, type Effort, type MThread, type Place, type Sel } from "./model";
@@ -119,7 +120,7 @@ function ThreadCard({ t, s }: { t: MThread; s: Sel }) {
               )}
               <button class={handoff ? "" : "primary"} onClick={() => void S.answer(q.id, true)}>{handoff ? "Done" : "Allow"}</button>
               {grant.length > 0 && <button title={alwaysTitle(grant)} onClick={() => void S.answer(q.id, true, true)}>Always</button>}
-              <button class="danger" onClick={() => void S.answer(q.id, false)}>Decline</button>
+              <Decline key={q.id} id={q.id} />
             </div>
           </div>
         );

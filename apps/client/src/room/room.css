@@ -93,5 +93,4 @@ button.pullin:hover { color: var(--mint); }
 /* A participant's question, in the room (design §2.27). */
 .approval.rask .speaker { margin-bottom: 6px; }
 .approval.rask .btns { align-items: center; flex-wrap: wrap; }
-.approval.rask .rwhy { flex: 1 1 140px; min-width: 120px; max-width: 280px; font: inherit; font-size: 12.5px; color: var(--ink); background: var(--panel2); border: 1px solid var(--edge); border-radius: 8px; padding: 5px 8px; }
 .note.rnote.asked { color: var(--ink2); }

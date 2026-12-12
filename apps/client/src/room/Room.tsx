@@ -8,6 +8,7 @@ import * as S from "../store";
 import * as A from "../actions/state";
 import { attention, questions } from "../home/state";
 import { alwaysTitle, grantOf } from "../approval";
+import { Decline } from "../Decline";
 import { loadRunners, runners, unreached } from "../runs/state";
 import { StagedScopes, ScopePicker } from "../transcript/ScopePicker";
 import { toggleScope, type StagedScope } from "../scopes";
@@ -105,7 +106,6 @@ export function currentAsks(): RoomAsk[] {
 /** A participant's question, in the room: who asks (as its replies' header
  * says it), what, and Allow / Always / Decline (with a reason). */
 function AskCard({ a }: { a: RoomAsk }) {
-  const [why, setWhy] = useState("");
   const p = a.participant;
   const grant = grantOf(a.question);
   return (
@@ -122,8 +122,7 @@ function AskCard({ a }: { a: RoomAsk }) {
       <div class="btns">
         <button class="primary" onClick={() => void S.answer(a.question.id, true)}>Allow</button>
         {grant.length > 0 && <button title={alwaysTitle(grant)} onClick={() => void S.answer(a.question.id, true, true)}>Always</button>}
-        <input class="rwhy" placeholder="Why not (optional)" aria-label={`Why ${p.name} may not`} value={why} onInput={(e) => setWhy(e.currentTarget.value)} />
-        <button class="danger" onClick={() => void S.answer(a.question.id, false, false, why.trim() || null)}>Decline</button>
+        <Decline key={a.question.id} id={a.question.id} label={`Why ${p.name} may not`} />
       </div>
     </div>
   );
