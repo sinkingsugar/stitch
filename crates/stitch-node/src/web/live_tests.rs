@@ -113,9 +113,19 @@ pub(super) async fn serve() -> String {
         let head = String::from_utf8_lossy(&buf[..n]);
         let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
         // The request as it came, for what the browser tells sites.
+        if path == "/hang" {
+          // A subresource that is never answered: its page never loads.
+          tokio::time::sleep(Duration::from_secs(300)).await;
+          return;
+        }
         let echoed = format!("<title>Headers</title><main><pre>{head}</pre></main>");
         let found = match path.as_str() {
           "/headers" => Some(("text/html", echoed.into_bytes())),
+          "/challenge" => Some((
+            "text/html",
+            b"<title>Just a moment...</title><main id=m>Checking your browser</main><img src=\"/hang\"><script>let n = 0; setInterval(() => { document.getElementById('m').textContent = 'Checking your browser ' + (++n); }, 200)</script>"
+              .to_vec(),
+          )),
           "/blocked" => Some((
             "text/html",
             b"<title>Just a moment...</title><main>Checking your browser</main>".to_vec(),
@@ -127,7 +137,7 @@ pub(super) async fn serve() -> String {
           Some((kind, body)) => {
             let status = match path.as_str() {
               "/missing" => "404 Not Found",
-              "/blocked" => "403 Forbidden",
+              "/blocked" | "/challenge" => "403 Forbidden",
               _ => "200 OK",
             };
             let mut r = format!(
@@ -447,6 +457,81 @@ async fn a_page_that_reloads_for_ever_is_closed_after_the_call() {
     "pages left reloading: {left:?} (browse_web: {}; web_eval: {})",
     read.output,
     eval.output
+  );
+  drop(browser);
+  tokio::time::timeout(Duration::from_secs(10), web.shutdown())
+    .await
+    .unwrap();
+}
+
+/// A bot challenge whose load event never fires (its scripts and frames
+/// keep the page busy) is still read, with the note, not failed as
+/// "Request timed out" (issue 2026-11-27T182429Z-gamer-chwh).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_challenge_page_that_never_finishes_loading_is_read_as_blocked() {
+  let dir = tempfile::tempdir().unwrap();
+  let web = Web::new(
+    dir.path(),
+    BrowserSettings::default(),
+    SearchSettings::default(),
+  );
+  let Ok(browser) = web.chrome.browser().await else {
+    eprintln!("no Chrome or Chromium here: skipped");
+    return;
+  };
+  let opens = tokio::time::timeout(Duration::from_secs(10), browser.new_page("about:blank")).await;
+  match opens {
+    Ok(Ok(p)) => {
+      let _ = p.close().await;
+    }
+    _ => {
+      eprintln!("the browser opens no page here (a sandbox?): skipped");
+      return;
+    }
+  }
+  let base = serve().await;
+  let url = format!("{base}/challenge");
+  let started = std::time::Instant::now();
+  let read = web
+    .call("browse_web", &json!({"url": url, "timeout_secs": 8}), None)
+    .await;
+  assert!(read.ok, "browse_web: {}", read.output);
+  assert!(
+    started.elapsed() < Duration::from_secs(13),
+    "{:?}",
+    started.elapsed()
+  );
+  assert!(
+    read.output.contains("HTTP 403")
+      && read
+        .output
+        .contains("[Blocked: this is Cloudflare's challenge, not the page."),
+    "{}",
+    read.output
+  );
+  let started = std::time::Instant::now();
+  let eval = web
+    .call(
+      "web_eval",
+      &json!({"url": url, "code": "return document.title;", "timeout_secs": 8}),
+      None,
+    )
+    .await;
+  assert!(eval.ok, "web_eval: {}", eval.output);
+  assert!(
+    started.elapsed() < Duration::from_secs(13),
+    "{:?}",
+    started.elapsed()
+  );
+  assert!(
+    eval.output.contains("HTTP 403") && eval.output.contains("Just a moment"),
+    "{}",
+    eval.output
+  );
+  assert!(
+    started.elapsed() < Duration::from_secs(40),
+    "{:?}",
+    started.elapsed()
   );
   drop(browser);
   tokio::time::timeout(Duration::from_secs(10), web.shutdown())

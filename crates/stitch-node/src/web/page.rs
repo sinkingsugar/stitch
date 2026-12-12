@@ -120,7 +120,16 @@ pub(super) async fn navigate(
   // The main document's response says what the URL is. A file's ends the
   // wait at once: some builds would otherwise sit on it until the timeout.
   let mut main: Option<(String, i64, String)> = None;
-  let goto = tokio::time::timeout(timeout, page.goto(url));
+  // The wait for the load leaves room for the settle and the read inside
+  // the tool's time, and ends before the browser's own request timeout
+  // (`chrome.rs`), so that ours decides.
+  let reserve = Duration::from_millis(read::SETTLE_CAP_MS) + Duration::from_secs(2);
+  let wait = timeout
+    .saturating_sub(reserve)
+    .max(Duration::from_secs(3))
+    .min(timeout)
+    .min(Duration::from_secs(55));
+  let goto = tokio::time::timeout(wait, page.goto(url));
   tokio::pin!(goto);
   let navigated = loop {
     tokio::select! {
@@ -146,12 +155,23 @@ pub(super) async fn navigate(
       ));
     }
   }
+  // A page that never finishes loading (a bot challenge keeps its scripts
+  // and frames busy for ever) ends the wait by the tool's timeout, or by
+  // the browser's own request timeout when that comes first: either way
+  // the main document did arrive, and what it shows is read as it is.
+  let unfinished = match &navigated {
+    Err(_) => true,
+    Ok(Err(e)) => e.to_string().to_ascii_lowercase().contains("timed out"),
+    Ok(Ok(_)) => false,
+  };
+  let received = main.is_some();
   match (navigated, &main) {
     (_, Some((final_url, _, mime))) if !page_like(mime) => {
       return Ok(Loaded::File {
         url: final_url.clone(),
       });
     }
+    _ if unfinished && received => {}
     (Err(_), _) => {
       return Err(format!(
         "the page did not load within {}s",
@@ -188,16 +208,21 @@ pub(super) async fn load(
   wait_for: Option<&str>,
   timeout: Duration,
 ) -> Result<Loaded, String> {
+  let started = tokio::time::Instant::now();
   let mut opened = match navigate(browser, url, timeout).await? {
     Loaded::Page(o) => o,
     file => return Ok(file),
   };
   let page = opened.page.clone();
   let mut reloaded = false;
+  // What the load left of the time, for the wait.
+  let left = timeout
+    .saturating_sub(started.elapsed())
+    .max(Duration::from_secs(1));
   match wait_for {
     Some(selector) => {
       let found =
-        eval_across_reloads(&page, &mut reloaded, &read::wait_for(selector, timeout)).await?;
+        eval_across_reloads(&page, &mut reloaded, &read::wait_for(selector, left)).await?;
       if found != Value::Bool(true) {
         // Read what is there; the caller says the selector never showed.
         return Err(format!("`{selector}` did not appear on {}", opened.url));
