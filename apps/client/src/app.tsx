@@ -1,4 +1,5 @@
 import { readOnly } from "./remote";
+import { PinnedAppOverlay } from "./transcript/GatewayApp";
 import { contextSaid, overWindow } from "./context";
 import { RunsOn } from "./runs/RunsOn";
 import { CLIENT_VERSION } from "./version";
@@ -471,6 +472,7 @@ export function App() {
         {!S.homeView.value && !showNew.value && <SpawnPanel />}
       </div>
       <Lightbox />
+      <PinnedAppOverlay />
       <ActionDialogs />
       <NewRoomDialog />
       <ScreenModal />

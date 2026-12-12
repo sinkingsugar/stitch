@@ -18,6 +18,8 @@ import { readTarget, readThrough, unreadOf } from "./readstate";
 import { attachmentArg, type Staged } from "./transcript/blob";
 import { chipsOf, scopeTargets, type StagedScope } from "./scopes";
 import { setAppOpener, setAppPins } from "./transcript/Rich";
+import { pinnedApp } from "./transcript/GatewayApp";
+import { where } from "./remote";
 import * as Nav from "./nav";
 import type { Route } from "./route";
 
@@ -325,6 +327,19 @@ export async function unpinApp(app: string) {
 }
 /** Opens a pinned app in a tab of its own, at the node's address with its token. */
 export async function openApp(a: AppInfo) {
+  // Away from the node's machine no address is handed out (design §2.24):
+  // through a gateway the app opens over the page, from its app origin (or a
+  // notice where it offers none); a remote browser says so. No tab: one would
+  // open and close at once.
+  const away = where.peek();
+  if (away === "gateway") {
+    pinnedApp.value = { manifest: a.version, name: a.name };
+    return;
+  }
+  if (away === "remote") {
+    error.value = `${a.name}: apps are available on the local client or mobile app`;
+    return;
+  }
   // A tab opened before the await, so a popup blocker lets it through.
   const w = window.open("", "_blank");
   let url = a.url;
