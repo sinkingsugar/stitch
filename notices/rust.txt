@@ -7,7 +7,7 @@ LICENSE file at the root of the repository. Other bundled components are
 listed in notices/README.md.
 
 Licenses used:
-  MIT License (617)
+  MIT License (620)
   ISC License (29)
   Apache License 2.0 (25)
   Unicode License v3 (20)
@@ -9611,9 +9611,13 @@ Used by:
   netlink-proto 0.12.2 <https://github.com/rust-netlink/netlink-proto>
   netlink-sys 0.8.8 <https://github.com/rust-netlink/netlink-sys>
   netlink-sys 0.9.0 <https://github.com/rust-netlink/netlink-sys>
+  objc2-av-foundation 0.3.2 <https://github.com/madsmtm/objc2>
   objc2-core-foundation 0.3.2 <https://github.com/madsmtm/objc2>
+  objc2-core-graphics 0.3.2 <https://github.com/madsmtm/objc2>
+  objc2-core-media 0.3.2 <https://github.com/madsmtm/objc2>
   objc2-encode 4.1.0 <https://github.com/madsmtm/objc2>
   objc2-foundation 0.3.2 <https://github.com/madsmtm/objc2>
+  objc2-image-io 0.3.2 <https://github.com/madsmtm/objc2>
   objc2-security 0.3.2 <https://github.com/madsmtm/objc2>
   objc2-system-configuration 0.3.2 <https://github.com/madsmtm/objc2>
   objc2 0.6.5 <https://github.com/madsmtm/objc2>
@@ -10085,7 +10089,6 @@ Used by:
   serde_ignored 0.1.14 <https://github.com/dtolnay/serde-ignored>
   serde_json 1.0.157 <https://github.com/serde-rs/json>
   serde_repr 0.1.21 <https://github.com/dtolnay/serde-repr>
-  syn 1.0.109 <https://github.com/dtolnay/syn>
   syn 2.0.119 <https://github.com/dtolnay/syn>
   syn 3.0.9 <https://github.com/dtolnay/syn>
   thiserror-impl 1.0.69 <https://github.com/dtolnay/thiserror>

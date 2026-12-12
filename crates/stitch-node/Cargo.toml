@@ -112,6 +112,19 @@ tokio-rustls = { version = "0.26.6", default-features = false }
 rustls-pki-types = "1.15.1"
 webpki-roots = "1.0.12"
 
+# `read_video` on Apple platforms (video::apple): AVFoundation reads the
+# video (metadata, frames, its sound as PCM), ImageIO writes the JPEGs, so
+# the phone and a Mac need no ffmpeg.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = "0.6.5"
+block2 = "0.6.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL", "NSValue"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGImage"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMBase", "CMBlockBuffer", "CMSampleBuffer", "CMTime", "CMTimeRange"] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "AVAsset", "AVAssetImageGenerator", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVMediaFormat", "AVTime"] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-graphics", "CGImageDestination"] }
+
 [target.'cfg(any(target_os = "ios", target_os = "visionos"))'.dependencies]
 security-framework = "3.7.0"
 # Projects cloned on the phone (design §2.16); desktops have checkouts.

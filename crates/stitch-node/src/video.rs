@@ -1,11 +1,16 @@
 //! Watching a video for a model that hears and sees but takes no video
 //! (design §2.3, "Video by a tool"): `read_video` returns a span of it as
-//! frames, each told its time, and that span's sound, made with ffmpeg on
-//! this node. A video attachment is told to the model with its `vid:` ID,
-//! length and size (`describe`), so the model knows what it can ask for.
+//! frames, each told its time, and that span's sound. A video attachment is
+//! told to the model with its `vid:` ID, length and size (`describe`), so
+//! the model knows what it can ask for.
+//!
+//! The reading is a backend's, behind one interface (`backend::open`, then
+//! the source's `frames` and `sound`): AVFoundation on Apple platforms
+//! (`apple.rs`: the app and a Mac need nothing installed), ffmpeg elsewhere
+//! (`ffmpeg.rs`). The span, the frames' times, their labels and the tool's
+//! answer are shared.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::sync::Mutex;
 
 use serde::Deserialize;
@@ -14,6 +19,15 @@ use stitch_providers::ToolDef;
 use stitch_store::BlobStore;
 
 use crate::tools::{ToolImage, ToolOutcome};
+
+#[cfg(target_vendor = "apple")]
+mod apple;
+#[cfg(target_vendor = "apple")]
+use apple as backend;
+#[cfg(not(target_vendor = "apple"))]
+mod ffmpeg;
+#[cfg(not(target_vendor = "apple"))]
+use ffmpeg as backend;
 
 pub(crate) const TOOL: &str = stitch_providers::READ_VIDEO;
 /// Most frames one call returns.
@@ -26,6 +40,8 @@ const FRAME_SIDE: u32 = 640;
 /// The longest span one call reads: its sound, 16 kHz mono 16-bit WAV, is
 /// then 19 MB, under what a request carries inline.
 const MAX_SPAN: f64 = 600.0;
+/// The sound's sample rate (mono, 16-bit).
+const SOUND_RATE: u32 = 16_000;
 
 /// Whether a model is offered `read_video`: those that hear (whose sound
 /// track it can return), which take no video themselves.
@@ -70,7 +86,7 @@ struct Read {
   fps: Option<f64>,
 }
 
-/// What ffprobe says of a video.
+/// What the backend says of a video.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Probe {
   pub seconds: f64,
@@ -91,62 +107,9 @@ impl Probe {
   }
 }
 
-/// An ffmpeg program (`ffmpeg`, `ffprobe`) on this node: on the PATH, or
-/// where a package manager puts it (a service's PATH may lack those).
-fn program(name: &str) -> Option<PathBuf> {
-  let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-    .map(|p| std::env::split_paths(&p).collect())
-    .unwrap_or_default();
-  for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-    dirs.push(d.into());
-  }
-  dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
-}
-
-const NO_FFMPEG: &str = "read_video needs ffmpeg (ffmpeg and ffprobe) on this node, and it is not \
-  installed (nor on the PATH): install it (apt install ffmpeg, brew install ffmpeg, …) to \
-  watch videos here.";
-
-/// ffprobe's account of the video at `path`.
+/// The backend's account of the video at `path`.
 pub(crate) fn probe(path: &Path) -> Result<Probe, String> {
-  let ffprobe = program("ffprobe").ok_or(NO_FFMPEG)?;
-  let out = Command::new(ffprobe)
-    .args([
-      "-v",
-      "error",
-      "-print_format",
-      "json",
-      "-show_format",
-      "-show_streams",
-    ])
-    .arg(path)
-    .output()
-    .map_err(|e| format!("ffprobe: {e}"))?;
-  if !out.status.success() {
-    return Err(format!(
-      "not a video ffmpeg reads: {}",
-      String::from_utf8_lossy(&out.stderr).trim()
-    ));
-  }
-  let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe: {e}"))?;
-  let streams = v["streams"].as_array().cloned().unwrap_or_default();
-  let video = streams
-    .iter()
-    .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
-    .ok_or("no video stream in it")?;
-  let num = |v: &Value| {
-    v.as_f64()
-      .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-  };
-  let seconds = num(&v["format"]["duration"])
-    .or_else(|| num(&video["duration"]))
-    .unwrap_or(0.0);
-  Ok(Probe {
-    seconds,
-    width: video["width"].as_u64().unwrap_or(0) as u32,
-    height: video["height"].as_u64().unwrap_or(0) as u32,
-    sound: streams.iter().any(|s| s["codec_type"] == "audio"),
-  })
+  backend::open(path).map(|s| s.probe)
 }
 
 /// A stored video's line for the model, by its blob (probed once per
@@ -159,8 +122,7 @@ pub(crate) fn describe(blobs: &BlobStore, hash: &stitch_records::BlobHash) -> St
   }
   let d = match probe(&blobs.path(hash)) {
     Ok(p) => p.describe(),
-    Err(e) if e == NO_FFMPEG => "ffmpeg is not installed on this node to watch it".into(),
-    Err(e) => e,
+    Err(e) => backend::unavailable(e),
   };
   let mut seen = SEEN.lock().expect("probes");
   if seen.len() > 256 {
@@ -246,6 +208,28 @@ fn plan(seconds: f64, req: &Read) -> Result<(f64, f64, f64, Vec<f64>), String> {
   Ok((start, end, fps, times))
 }
 
+/// PCM samples (16-bit little-endian, interleaved) as a WAV file.
+#[cfg(any(target_vendor = "apple", test))]
+fn wav(pcm: &[u8], rate: u32, channels: u16) -> Vec<u8> {
+  let len = pcm.len() as u32;
+  let block = channels * 2;
+  let mut out = Vec::with_capacity(44 + pcm.len());
+  out.extend_from_slice(b"RIFF");
+  out.extend_from_slice(&(36 + len).to_le_bytes());
+  out.extend_from_slice(b"WAVEfmt ");
+  out.extend_from_slice(&16u32.to_le_bytes());
+  out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+  out.extend_from_slice(&channels.to_le_bytes());
+  out.extend_from_slice(&rate.to_le_bytes());
+  out.extend_from_slice(&(rate * block as u32).to_le_bytes());
+  out.extend_from_slice(&block.to_le_bytes());
+  out.extend_from_slice(&16u16.to_le_bytes());
+  out.extend_from_slice(b"data");
+  out.extend_from_slice(&len.to_le_bytes());
+  out.extend_from_slice(pcm);
+  out
+}
+
 fn cut(
   path: &Path,
   name: &str,
@@ -253,48 +237,15 @@ fn cut(
   blobs: &BlobStore,
   scratch: &Path,
 ) -> Result<ToolOutcome, String> {
-  let ffmpeg = program("ffmpeg").ok_or(NO_FFMPEG)?;
-  let probe = probe(path)?;
+  let source = backend::open(path)?;
+  let probe = source.probe.clone();
   let (start, end, fps, times) = plan(probe.seconds, req)?;
   let span = end - start;
   let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-  let run = |args: &[String]| -> Result<(), String> {
-    let out = Command::new(&ffmpeg)
-      .args(["-v", "error", "-nostdin", "-y"])
-      .args(args)
-      .output()
-      .map_err(|e| format!("ffmpeg: {e}"))?;
-    match out.status.success() {
-      true => Ok(()),
-      false => Err(format!(
-        "ffmpeg failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-      )),
-    }
-  };
-  let input = path.to_string_lossy().into_owned();
-  let (ss, t) = (format!("{start:.3}"), format!("{span:.3}"));
-  run(&[
-    "-ss".into(),
-    ss.clone(),
-    "-t".into(),
-    t.clone(),
-    "-i".into(),
-    input.clone(),
-    "-an".into(),
-    "-vf".into(),
-    format!("fps={fps:.6},scale={FRAME_SIDE}:{FRAME_SIDE}:force_original_aspect_ratio=decrease"),
-    "-frames:v".into(),
-    times.len().to_string(),
-    "-q:v".into(),
-    "4".into(),
-    dir.path().join("f%04d.jpg").to_string_lossy().into_owned(),
-  ])?;
+  let frames = source.frames(start, span, fps, &times, dir.path())?;
   let mut images = Vec::new();
-  for (i, at) in times.iter().enumerate() {
-    let f = dir.path().join(format!("f{:04}.jpg", i + 1));
-    let Ok(bytes) = std::fs::read(&f) else { break };
-    let saved = crate::web::files::save(scratch, &bytes, "jpg")?;
+  for (i, (at, bytes)) in frames.iter().enumerate() {
+    let saved = crate::web::files::save(scratch, bytes, "jpg")?;
     let label = match i {
       0 => format!("From read_video, {name} {start:.1}–{end:.1} s:\n[frame at {at:.1} s]"),
       _ => format!("[frame at {at:.1} s]"),
@@ -306,29 +257,12 @@ fn cut(
     });
   }
   if images.is_empty() {
-    return Err(format!(
-      "ffmpeg made no frames of {name} {start:.1}–{end:.1} s"
-    ));
+    return Err(format!("no frames made of {name} {start:.1}–{end:.1} s"));
   }
   let mut attachments = Vec::new();
   let sound = if probe.sound {
     let wav = dir.path().join("sound.wav");
-    run(&[
-      "-ss".into(),
-      ss,
-      "-t".into(),
-      t,
-      "-i".into(),
-      input,
-      "-vn".into(),
-      "-ac".into(),
-      "1".into(),
-      "-ar".into(),
-      "16000".into(),
-      "-c:a".into(),
-      "pcm_s16le".into(),
-      wav.to_string_lossy().into_owned(),
-    ])?;
+    source.sound(start, span, &wav)?;
     let (hash, bytes) = blobs.put_file(&wav).map_err(|e| e.to_string())?;
     let clip = name.trim_matches('`').replace(':', "-");
     attachments.push(stitch_records::Attachment {
@@ -389,42 +323,49 @@ mod tests {
     assert!(plan(6.0, &req(Some(3.0), Some(2.0), None)).is_err());
   }
 
-  /// A real clip made with ffmpeg, where it is installed.
+  #[test]
+  fn pcm_wrapped_as_wav() {
+    let pcm: Vec<u8> = (0..32_000u32).map(|i| i as u8).collect();
+    let w = wav(&pcm, SOUND_RATE, 1);
+    assert_eq!(w.len(), 44 + pcm.len());
+    assert_eq!(&w[..4], b"RIFF");
+    assert_eq!(u32::from_le_bytes(w[4..8].try_into().unwrap()), 36 + 32_000);
+    assert_eq!(&w[8..16], b"WAVEfmt ");
+    // PCM, mono, 16 kHz, 32000 bytes a second, 2-byte frames, 16 bits.
+    assert_eq!(u16::from_le_bytes([w[20], w[21]]), 1);
+    assert_eq!(u16::from_le_bytes([w[22], w[23]]), 1);
+    assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 16_000);
+    assert_eq!(u32::from_le_bytes(w[28..32].try_into().unwrap()), 32_000);
+    assert_eq!(u16::from_le_bytes([w[32], w[33]]), 2);
+    assert_eq!(u16::from_le_bytes([w[34], w[35]]), 16);
+    assert_eq!(&w[36..40], b"data");
+    assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 32_000);
+    assert_eq!(&w[44..], &pcm[..]);
+  }
+
+  /// A real clip (checked in: 4 s, 1280×720 H.264, a 440 Hz tone as
+  /// 44.1 kHz stereo AAC) through this platform's backend: AVFoundation on
+  /// Apple platforms, ffmpeg elsewhere where it is installed.
   #[tokio::test]
   async fn frames_and_sound_of_a_clip() {
-    let Some(ffmpeg) = program("ffmpeg") else {
+    #[cfg(not(target_vendor = "apple"))]
+    if ffmpeg::program("ffmpeg").is_none() || ffmpeg::program("ffprobe").is_none() {
       return;
-    };
+    }
     let dir = tempfile::tempdir().unwrap();
     let clip = dir.path().join("clip.mp4");
-    let ok = Command::new(ffmpeg)
-      .args([
-        "-v",
-        "error",
-        "-y",
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=1280x720:rate=25:duration=4",
-      ])
-      .args([
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:duration=4",
-        "-shortest",
-      ])
-      .arg(&clip)
-      .status()
-      .unwrap()
-      .success();
-    assert!(ok);
+    std::fs::copy(
+      Path::new(env!("CARGO_MANIFEST_DIR")).join("src/video/clip.mp4"),
+      &clip,
+    )
+    .unwrap();
     let p = probe(&clip).unwrap();
     assert_eq!((p.width, p.height, p.sound), (1280, 720, true));
     assert!((p.seconds - 4.0).abs() < 0.2, "{p:?}");
     let blobs = BlobStore::open(&dir.path().join("blobs")).unwrap();
     let (hash, _) = blobs.put_file(&clip).unwrap();
-    assert!(describe(&blobs, &hash).starts_with("4.0 s, 1280×720, with sound"));
+    let line = describe(&blobs, &hash);
+    assert!(line.starts_with("4.0 s, 1280×720, with sound"), "{line}");
     let out = read(
       &json!({"attachment": short_id(&hash), "start": 1, "end": 3, "fps": 2}),
       &blobs,
@@ -444,11 +385,35 @@ mod tests {
     );
     assert_eq!(out.images[3].label.as_deref(), Some("[frame at 2.5 s]"));
     let frame = std::fs::read(&out.images[0].path).unwrap();
+    assert_eq!(&frame[..2], [0xFF, 0xD8], "a JPEG");
     assert_eq!(crate::images::dimensions(&frame), Some((640, 360)));
+    // Frames of different times differ (the test pattern's counter moves).
+    assert_ne!(frame, std::fs::read(&out.images[3].path).unwrap());
     let wav = &out.attachments[0];
     assert_eq!(wav.media_type, "audio/wav");
     // 2 s of 16 kHz mono 16-bit, and its header.
     assert!((64_000..66_000).contains(&wav.bytes), "{}", wav.bytes);
+    let bytes = std::fs::read(blobs.path(&wav.hash)).unwrap();
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(
+      u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+      16_000
+    );
+    assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 1);
+    // The tone is there: loud, and crossing zero about 880 times a second.
+    let samples: Vec<i16> = bytes[44..]
+      .as_chunks::<2>()
+      .0
+      .iter()
+      .map(|c| i16::from_le_bytes(*c))
+      .collect();
+    let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
+    assert!(peak > 3000, "peak {peak}");
+    let crossings = samples
+      .windows(2)
+      .filter(|w| (w[0] < 0) != (w[1] < 0))
+      .count();
+    assert!((1600..1920).contains(&crossings), "{crossings} in 2 s");
     // By its path too.
     let out = read(
       &json!({"attachment": "clip.mp4"}),
@@ -461,5 +426,26 @@ mod tests {
     assert!(out.ok, "{}", out.output);
     assert_eq!(out.images.len(), 8);
     assert!(out.output.contains("`clip.mp4`"), "{}", out.output);
+    // What is no video is said so.
+    std::fs::write(dir.path().join("notes.webm"), b"not a video at all").unwrap();
+    let out = read(
+      &json!({"attachment": "notes.webm"}),
+      &blobs,
+      &dir.path().join("scratch"),
+      dir.path(),
+      &Default::default(),
+    )
+    .await;
+    assert!(!out.ok);
+    assert!(out.output.contains("not a video"), "{}", out.output);
+    let out = read(
+      &json!({"attachment": "missing.mp4"}),
+      &blobs,
+      &dir.path().join("scratch"),
+      dir.path(),
+      &Default::default(),
+    )
+    .await;
+    assert!(!out.ok);
   }
 }
