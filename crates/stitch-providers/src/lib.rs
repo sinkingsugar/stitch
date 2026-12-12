@@ -24,7 +24,7 @@ pub use error::{Error, Exhausted};
 pub use gemini::Gemini;
 pub use http::{attribute, attribution, with_attribution};
 pub use openai::{DEEPSEEK_URL, OPENROUTER_URL, OpenAiCompat};
-pub use responses::{Responses, reads_audio};
+pub use responses::{READ_VIDEO, Responses, reads_audio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

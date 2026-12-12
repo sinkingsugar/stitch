@@ -40,7 +40,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     ],
   ),
   ("web", &["browse_web", "web_eval", "search_web"]),
-  ("viewer", &["view_file", "zoom_image"]),
+  ("viewer", &["view_file", "zoom_image", "read_video"]),
   ("files", &["write_file", "edit_file", "commit_push"]),
   (
     "weave",

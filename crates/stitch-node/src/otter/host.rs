@@ -1241,6 +1241,7 @@ mod tests {
         if n == "desktop_capture" {
           o.images.push(crate::tools::ToolImage {
             path: format!("/tmp/shot-{k}.png").into(),
+            label: None,
             media_type: "image/png".into(),
           });
         }

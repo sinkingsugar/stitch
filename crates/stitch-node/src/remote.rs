@@ -443,7 +443,11 @@ async fn call_on(
       for (media_type, bytes) in images {
         let ext = media_type.rsplit('/').next().unwrap_or("bin").to_owned();
         match crate::mcp::save(&scratch, &bytes, &ext) {
-          Ok(path) => out.images.push(ToolImage { path, media_type }),
+          Ok(path) => out.images.push(ToolImage {
+            path,
+            media_type,
+            label: None,
+          }),
           Err(e) => out
             .output
             .push_str(&format!("\n[an image could not be kept: {e}]")),

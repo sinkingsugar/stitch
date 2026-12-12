@@ -1693,6 +1693,7 @@ pub(crate) fn outcome(result: &Value, scratch: &Path) -> ToolOutcome {
             parts.push(format!("[image {mime}, shown after the results]"));
             images.push(ToolImage {
               path,
+              label: None,
               media_type: mime.to_owned(),
             });
           }

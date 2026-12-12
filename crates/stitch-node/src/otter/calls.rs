@@ -434,6 +434,7 @@ mod tests {
   fn image(n: usize) -> ToolImage {
     ToolImage {
       path: format!("/x{n}.png").into(),
+      label: None,
       media_type: "image/png".into(),
     }
   }

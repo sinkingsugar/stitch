@@ -685,6 +685,88 @@ async fn a_large_recording_is_uploaded_once_and_sent_by_its_file_id() {
 }
 
 #[tokio::test]
+async fn a_subscription_uploads_through_chatgpt_files_and_flac_goes_by_file_id() {
+  use stitch_providers::Responses;
+  let done = sse(&[(
+    "response.completed",
+    json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Strings."}]}]}}),
+  )]);
+  let (base, seen) = serve(vec![
+    // No length: the server writes its address in.
+    format!(
+      "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{}",
+      json!({"file_id": "file_abc", "upload_url": "{BASE}/blob/abc?sig=s", "upload_headers": {"x-ms-version": "2020-04-08"}})
+    ),
+    status(201, json!({}), ""),
+    ok(json!({"status": "retry"})),
+    ok(json!({"status": "success", "download_url": "https://x"})),
+    done.clone(),
+    done,
+  ])
+  .await;
+  let dir = std::env::temp_dir().join(format!("stitch-chatgpt-upload-{}", std::process::id()));
+  std::fs::create_dir_all(&dir).unwrap();
+  let path = dir.join("song.flac");
+  let flac = b"fLaC\0\0\0\x22tiny".to_vec();
+  std::fs::write(&path, &flac).unwrap();
+  let mut p = Responses::codex("test-token".into(), "test-account".into());
+  p.base_url = format!("{base}/backend-api/codex");
+  let r = Request::new(
+    "gpt-6.3-astra",
+    vec![Message::user(vec![Content::File {
+      media_type: "audio/flac".into(),
+      name: Some("song.flac".into()),
+      path: path.clone(),
+      bytes: flac.len() as u64,
+    }])],
+  );
+  assert_eq!(p.stream(&r, &mut |_| {}).await.unwrap().text(), "Strings.");
+  // The next step uses the upload again.
+  p.stream(&r, &mut |_| {}).await.unwrap();
+  assert_eq!(
+    paths(&seen),
+    [
+      "POST /backend-api/files",
+      "PUT /blob/abc?sig=s",
+      "POST /backend-api/files/file_abc/uploaded",
+      "POST /backend-api/files/file_abc/uploaded",
+      "POST /backend-api/codex/responses",
+      "POST /backend-api/codex/responses",
+    ]
+  );
+  let seen = seen.lock().unwrap();
+  assert_eq!(
+    seen[0].body,
+    json!({"file_name": "song.flac", "file_size": flac.len(), "use_case": "codex"})
+  );
+  assert_eq!(
+    seen[0].header("chatgpt-account-id").as_deref(),
+    Some("test-account")
+  );
+  // The blob store gets the bytes and its own headers, no credentials.
+  assert_eq!(seen[1].raw, flac);
+  assert_eq!(
+    seen[1].header("x-ms-blob-type").as_deref(),
+    Some("BlockBlob")
+  );
+  assert_eq!(
+    seen[1].header("x-ms-version").as_deref(),
+    Some("2020-04-08")
+  );
+  assert!(seen[1].header("authorization").is_none());
+  assert_eq!(seen[2].body, json!({}));
+  for s in &seen[4..] {
+    let content = &s.body["input"][0]["content"];
+    assert_eq!(content[0]["text"], "[Audio `song.flac` (audio/flac):]");
+    assert_eq!(
+      content[1],
+      json!({"type": "input_audio", "file_id": "file_abc"})
+    );
+  }
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn responses_truncation_and_failure_are_not_success() {
   use stitch_providers::Responses;
   for response in [

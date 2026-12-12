@@ -332,6 +332,32 @@ pub(crate) async fn post_bytes_json(
   .await
 }
 
+/// A PUT of raw `body` to a storage URL another service handed out (a
+/// signed blob URL): only `headers` go with it, none of the provider's
+/// credentials nor the attribution. Fails on any status but success.
+pub(crate) async fn put_bytes(
+  provider: &'static str,
+  url: &str,
+  headers: HeaderMap,
+  body: Vec<u8>,
+  timeout: Duration,
+) -> Result<()> {
+  let r = client()
+    .put(url)
+    .headers(headers)
+    .body(body)
+    .timeout(timeout)
+    .send()
+    .await?;
+  let status = r.status().as_u16();
+  let headers = r.headers().clone();
+  let text = r.text().await.unwrap_or_default();
+  if !(200..300).contains(&status) {
+    return Err(failure(provider, status, &headers, &text));
+  }
+  Ok(())
+}
+
 async fn json_reply(provider: &'static str, request: reqwest::RequestBuilder) -> Result<Value> {
   json_reply_within(provider, request, Duration::from_secs(15)).await
 }

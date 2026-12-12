@@ -60,6 +60,7 @@ pub const NOT_ACTIONS: &[&str] = &[
 const READ_ONLY: &[&str] = &[
   "view_file",
   "zoom_image",
+  "read_video",
   "browse_web",
   "search_web",
   "recall",

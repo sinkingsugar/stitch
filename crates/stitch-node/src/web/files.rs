@@ -201,6 +201,7 @@ pub(crate) fn read(f: &Fetched, dir: &Path, pages: (usize, usize)) -> Reading {
       text: format!("{saved}\n\nThe image follows."),
       images: vec![ToolImage {
         path: f.path.clone(),
+        label: None,
         media_type: match ext.as_str() {
           "png" => "image/png",
           "gif" => "image/gif",
@@ -339,6 +340,7 @@ fn render(
       {
         images.push(ToolImage {
           path,
+          label: None,
           media_type: "image/png".into(),
         });
         pages.push(n);

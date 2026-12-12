@@ -74,6 +74,8 @@ impl Responses {
   /// each audio file `hearing` planned for sent as its parts say.
   fn body_with(&self, r: &Request, messages: &[Message], audio: &Heard) -> Value {
     let mut input = Vec::new();
+    // A host's client-side video tool offered: a video's note points to it.
+    let watches = r.tools.iter().any(|t| t.name == READ_VIDEO);
     for (mi, m) in messages.iter().enumerate() {
       if m.role == Role::Assistant
         && let Some(items) = native_for(m, KIND, &r.model).and_then(Value::as_array)
@@ -90,6 +92,24 @@ impl Responses {
       for (ci, original) in m.content.iter().enumerate() {
         if let Some(heard) = audio.get(&(mi, ci)) {
           parts.extend(heard.iter().cloned());
+          continue;
+        }
+        if let Content::File {
+          media_type,
+          name,
+          bytes,
+          ..
+        } = original
+          && watches
+          && media_type.starts_with("video/")
+        {
+          let text = format!(
+            "[Attached video `{}` ({media_type}, {bytes} bytes): not sent as video, which this \
+             model does not take; watch it with {READ_VIDEO} by its `vid:` ID, for frames and \
+             sound of the span you choose.]",
+            name.as_deref().unwrap_or("attachment")
+          );
+          parts.push(json!({"type": "input_text", "text": text}));
           continue;
         }
         for c in &crate::portable(std::slice::from_ref(original)) {
@@ -215,10 +235,28 @@ impl Responses {
     state.finish(&r.model)
   }
 
-  /// Whether this endpoint has OpenAI's Files API (the public API with a
-  /// key; the Codex backend and xAI do not).
-  fn uploads(&self) -> bool {
-    self.account_id.is_none() && !self.grok && !self.base_url.contains("x.ai")
+  /// How this endpoint takes a file: OpenAI's Files API (the public API
+  /// with a key), ChatGPT's own uploads (the Codex backend, a
+  /// subscription), or not at all (xAI).
+  fn uploads(&self) -> Uploads {
+    if self.grok || self.base_url.contains("x.ai") {
+      Uploads::None
+    } else if self.account_id.is_some() {
+      Uploads::ChatGpt
+    } else {
+      Uploads::Files
+    }
+  }
+
+  /// The audio types this endpoint takes uploaded but not inline: FLAC and
+  /// AAC on the Codex backend (its uploads list them; checked live
+  /// 2026-12-12), none elsewhere (the public API refuses them inline and
+  /// was not checked by file).
+  fn upload_only_types(&self) -> &'static [&'static str] {
+    match self.uploads() {
+      Uploads::ChatGpt => &["audio/flac", "audio/aac"],
+      _ => &[],
+    }
   }
 
   /// What each audio file of `messages` becomes, for a model that hears
@@ -256,28 +294,33 @@ impl Responses {
         }
       }
     }
-    let latest = files
-      .iter()
-      .filter(|f| AUDIO_TYPES.contains(&f.2.as_str()))
-      .map(|f| f.0)
-      .max();
+    let upload_only = self.upload_only_types();
+    let takes = |t: &str| AUDIO_TYPES.contains(&t) || upload_only.contains(&t);
+    let uploads = !matches!(self.uploads(), Uploads::None);
+    let latest = files.iter().filter(|f| takes(&f.2)).map(|f| f.0).max();
     let mut total = 0u64;
     for (mi, ci, t, name, path, bytes) in files {
       let what = format!("[Attached `{name}` ({t}, {bytes} bytes)");
-      let hear = if !AUDIO_TYPES.contains(&t.as_str()) {
+      let upload = bytes > self.audio_inline_max || upload_only.contains(&t.as_str());
+      let hear = if !takes(&t) {
+        let also = match upload_only.is_empty() {
+          true => "",
+          false => ", FLAC and AAC",
+        };
         Hear::Note(format!(
-          "{what}: this model hears WAV, MP3, M4A, WebM and OGG audio, not {t}; \
+          "{what}: this model hears WAV, MP3, M4A, WebM{also} and OGG audio, not {t}; \
            convert it to one of those to have it heard.]"
         ))
       } else if Some(mi) != latest {
         Hear::Note(format!(
           "{what}, earlier: not sent again, since a request carries only the latest \
-           message's recordings (64 MiB of audio at most); attach it again to hear it again.]"
+           message's recordings (64 MiB of audio at most); attach it again (or read it \
+           again with the tool that gave it) to hear it again.]"
         ))
-      } else if bytes > AUDIO_UPLOAD_MAX || (bytes > self.audio_inline_max && !self.uploads()) {
-        let most = match self.uploads() {
-          true => "100 MiB",
-          false => "36 MiB on this endpoint",
+      } else if bytes > AUDIO_REQUEST_MAX || (upload && !uploads) {
+        let most = match uploads {
+          true => "64 MiB of audio a request",
+          false => "36 MiB on this endpoint, which takes no uploads",
         };
         Hear::Note(format!(
           "{what}: too large to send to this model ({most} at most); \
@@ -291,7 +334,7 @@ impl Responses {
       } else {
         total += bytes;
         let named = format!("[Audio `{name}` ({t}):]");
-        match bytes > self.audio_inline_max {
+        match upload {
           true => Hear::Upload {
             media_type: t,
             name: name.to_owned(),
@@ -350,13 +393,15 @@ impl Responses {
     Ok(heard)
   }
 
-  /// A file in OpenAI's Files API (`purpose: user_data`) for the blob at
-  /// `path`: the one this process uploaded before (a blob's path names its
-  /// content), else uploaded now, to expire after `UPLOAD_EXPIRES`.
+  /// The file ID of the blob at `path` uploaded to this endpoint: the one
+  /// this process uploaded before (a blob's path names its content), else
+  /// uploaded now, through the Files API or ChatGPT's uploads.
   async fn upload(&self, media_type: &str, name: &str, path: &Path, bytes: u64) -> Result<String> {
     let key = {
       let mut h = Sha256::new();
-      for part in [self.base_url.as_bytes(), self.api_key.as_bytes()] {
+      // The account's, not its token's: a subscription's token rotates.
+      let who = self.account_id.as_deref().unwrap_or(&self.api_key);
+      for part in [self.base_url.as_bytes(), who.as_bytes()] {
         h.update(part);
         h.update([0]);
       }
@@ -371,6 +416,91 @@ impl Responses {
     }
     let data =
       std::fs::read(path).map_err(|e| Error::protocol(KIND, format!("{}: {e}", path.display())))?;
+    let id = match self.uploads() {
+      Uploads::ChatGpt => self.chatgpt_upload(name, data).await?,
+      _ => self.files_upload(media_type, name, data, &key).await?,
+    };
+    uploaded()
+      .lock()
+      .expect("uploads")
+      .insert(key, (id.clone(), Instant::now()));
+    Ok(id)
+  }
+
+  /// Where ChatGPT's uploads are: beside the Codex backend
+  /// (`…/backend-api/codex` → `…/backend-api/files`).
+  fn chatgpt_files(&self) -> String {
+    let base = self.base_url.trim_end_matches('/');
+    format!("{}/files", base.strip_suffix("/codex").unwrap_or(base))
+  }
+
+  /// A file uploaded the way the Codex client does on a subscription
+  /// (openai/codex `codex-api/src/files.rs`): created (`use_case: codex`),
+  /// its bytes PUT to the storage URL the reply gives, then marked
+  /// uploaded, which may answer `retry` while the file is processed.
+  async fn chatgpt_upload(&self, name: &str, data: Vec<u8>) -> Result<String> {
+    if data.len() as u64 > CHATGPT_UPLOAD_MAX {
+      return Err(Error::protocol(KIND, "a file over 512 MiB to upload"));
+    }
+    let files = self.chatgpt_files();
+    let created = crate::http::post_json_within(
+      KIND,
+      &files,
+      self.headers(None)?,
+      &json!({"file_name": name, "file_size": data.len(), "use_case": "codex"}),
+      Duration::from_secs(60),
+    )
+    .await?;
+    let (Some(id), Some(url)) = (created["file_id"].as_str(), created["upload_url"].as_str())
+    else {
+      return Err(Error::protocol(KIND, "an upload reply without a file ID"));
+    };
+    let mut put = HeaderMap::new();
+    put.insert("x-ms-blob-type", HeaderValue::from_static("BlockBlob"));
+    for (k, v) in created["upload_headers"].as_object().into_iter().flatten() {
+      if let (Ok(k), Some(Ok(v))) = (
+        reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+        v.as_str().map(HeaderValue::from_str),
+      ) {
+        put.insert(k, v);
+      }
+    }
+    crate::http::put_bytes(KIND, url, put, data, Duration::from_secs(600)).await?;
+    let done = format!("{files}/{id}/uploaded");
+    let started = Instant::now();
+    loop {
+      let reply = crate::http::post_json_within(
+        KIND,
+        &done,
+        self.headers(None)?,
+        &json!({}),
+        Duration::from_secs(60),
+      )
+      .await?;
+      match reply["status"].as_str() {
+        Some("success") => return Ok(id.to_owned()),
+        Some("retry") if started.elapsed() < Duration::from_secs(60) => {
+          tokio::time::sleep(Duration::from_millis(500)).await
+        }
+        _ => {
+          let why = reply["error_message"]
+            .as_str()
+            .unwrap_or("the upload was not accepted");
+          return Err(Error::protocol(KIND, format!("upload of `{name}`: {why}")));
+        }
+      }
+    }
+  }
+
+  /// A file in OpenAI's Files API (`purpose: user_data`), to expire after
+  /// `UPLOAD_EXPIRES`.
+  async fn files_upload(
+    &self,
+    media_type: &str,
+    name: &str,
+    data: Vec<u8>,
+    key: &str,
+  ) -> Result<String> {
     let boundary = format!("stitch-{}", &key.replace(['/', '+', '='], "")[..16]);
     let mut body = Vec::with_capacity(data.len() + 1024);
     let field = |body: &mut Vec<u8>, name: &str, value: &str| {
@@ -410,16 +540,26 @@ impl Responses {
       Duration::from_secs(600),
     )
     .await?;
-    let id = reply["id"]
-      .as_str()
-      .ok_or_else(|| Error::protocol(KIND, "an upload reply without a file ID"))?
-      .to_owned();
-    uploaded()
-      .lock()
-      .expect("uploads")
-      .insert(key, (id.clone(), Instant::now()));
-    Ok(id)
+    Ok(
+      reply["id"]
+        .as_str()
+        .ok_or_else(|| Error::protocol(KIND, "an upload reply without a file ID"))?
+        .to_owned(),
+    )
   }
+}
+
+/// The name of the host's tool that watches a video for a model that takes
+/// none (frames and sound; Stitch's node offers it to a model that hears).
+pub const READ_VIDEO: &str = "read_video";
+
+/// How an endpoint takes files (`Responses::uploads`).
+enum Uploads {
+  None,
+  /// OpenAI's Files API (`POST {base}/files`, multipart).
+  Files,
+  /// ChatGPT's uploads, for the Codex backend (`Responses::chatgpt_upload`).
+  ChatGpt,
 }
 
 /// The models that hear audio (`input_audio`, on the Responses API only),
@@ -453,8 +593,9 @@ const AUDIO_TYPES: &[&str] = &[
 /// Audio up to this size goes inline: the API takes a data URL of 50 MiB,
 /// base64 and prefix included.
 pub const AUDIO_INLINE_MAX: u64 = 36 << 20;
-/// The Files API's limit for a file.
-const AUDIO_UPLOAD_MAX: u64 = 100 << 20;
+/// ChatGPT's limit for an upload (the Files API's is 100 MiB); a request's
+/// audio stops below both (`AUDIO_REQUEST_MAX`).
+const CHATGPT_UPLOAD_MAX: u64 = 512 << 20;
 /// The audio one request carries, by the files' sizes. The API's limit is
 /// 64 MiB of *decoded* audio, which a compressed file may pass under this;
 /// the API then refuses it (`audio_too_large`).
@@ -724,8 +865,8 @@ mod tests {
     std::fs::create_dir_all(&dir).unwrap();
     let mp3 = b"ID3\x04\0\0\0\0\0\0song";
     let old = audio_file(&dir, "old.mp3", mp3, "audio/mpeg");
-    // Labelled MP3 by its name, FLAC by its bytes: a note.
-    let flac = audio_file(&dir, "track.mp3", b"fLaC\0\0\0\x22", "audio/mpeg");
+    // Labelled MP3 by its name, AIFF by its bytes: a note.
+    let aiff = audio_file(&dir, "track.mp3", b"FORM\0\0\0\0AIFF", "audio/mpeg");
     let new = audio_file(
       &dir,
       "new.m4a",
@@ -734,7 +875,7 @@ mod tests {
     );
     let messages = vec![
       Message::user(vec![old, Content::Text("first".into())]),
-      Message::user(vec![Content::Text("listen".into()), new, flac]),
+      Message::user(vec![Content::Text("listen".into()), new, aiff]),
     ];
     let p = Responses::codex("token".into(), "account".into());
     let mut r = Request::new("gpt-6.3-astra", messages.clone());
@@ -751,12 +892,30 @@ mod tests {
       second[3]["text"]
         .as_str()
         .unwrap()
-        .contains("not audio/flac")
+        .contains("not audio/aiff")
     );
     assert_eq!(second.as_array().unwrap().len(), 4);
 
-    // Too large for inline where there is no Files API: a note.
-    let mut small = p.clone();
+    // FLAC: uploaded on the Codex backend, which takes it by file; a note
+    // on the public API, which refuses it inline.
+    let flac = vec![Message::user(vec![audio_file(
+      &dir,
+      "song.flac",
+      b"fLaC\0\0\0\x22",
+      "audio/flac",
+    )])];
+    assert!(matches!(
+      p.hearing(&r.model, &flac).get(&(0, 0)),
+      Some(Hear::Upload { media_type, .. }) if media_type == "audio/flac"
+    ));
+    let api = Responses::new("https://api.openai.com/v1", "key".into());
+    assert!(matches!(
+      api.hearing(&r.model, &flac).get(&(0, 0)),
+      Some(Hear::Note(n)) if n.contains("not audio/flac")
+    ));
+
+    // Too large for inline where there are no uploads: a note.
+    let mut small = Responses::new("https://api.x.ai/v1", "key".into());
     small.audio_inline_max = 4;
     let heard = small
       .heard(small.hearing(&r.model, &messages))
@@ -771,6 +930,31 @@ mod tests {
     let b = p.body(&r);
     assert!(texts(&b["input"][1]["content"])[1].contains("cannot read it"));
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn a_video_points_to_read_video_where_it_is_offered() {
+    let video = Content::File {
+      media_type: "video/mp4".into(),
+      name: Some("clip.mp4".into()),
+      path: "/nonexistent/clip.mp4".into(),
+      bytes: 10,
+    };
+    let p = Responses::codex("token".into(), "account".into());
+    let mut r = Request::new("gpt-6.3-astra", vec![Message::user(vec![video])]);
+    let b = p.body(&r);
+    assert!(texts(&b["input"][0]["content"])[0].contains("cannot read it"));
+    r.tools.push(crate::ToolDef {
+      name: READ_VIDEO.into(),
+      description: String::new(),
+      input_schema: json!({"type": "object"}),
+    });
+    let b = p.body(&r);
+    let note = &texts(&b["input"][0]["content"])[0];
+    assert!(
+      note.contains("`clip.mp4`") && note.contains("read_video"),
+      "{note}"
+    );
   }
 
   #[test]

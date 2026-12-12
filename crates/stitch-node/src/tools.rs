@@ -107,6 +107,9 @@ pub(crate) fn also_spent_cell() -> Option<AlsoSpentCell> {
 pub struct ToolImage {
   pub path: PathBuf,
   pub media_type: String,
+  /// What the model is told before it, instead of where it is (a video
+  /// frame's time: `[frame at 3.5 s]`).
+  pub label: Option<String>,
 }
 
 impl ToolOutcome {
@@ -530,6 +533,26 @@ impl NodeTools {
           )),
         }
       }
+      crate::video::TOOL => {
+        // A path is read as view_file reads it (a fixer's protected paths
+        // refused); a `vid:` ID names a stored attachment.
+        let unreadable = if self.shell.rules.fixer {
+          crate::fixer::unreadable(&self.shell.env)
+        } else {
+          Vec::new()
+        };
+        let path = input.get("attachment").cloned().unwrap_or_default();
+        match crate::viewer::unreadable(&json!({ "path": path }), &self.shell.cwd, &unreadable) {
+          Some(why) => Box::pin(async move { ToolOutcome::err(why) }),
+          None => Box::pin(crate::video::read(
+            input,
+            &self.blobs,
+            &self.scratch,
+            &self.shell.cwd,
+            &self.edits.aliases,
+          )),
+        }
+      }
       "write_file" | "edit_file" => Box::pin(self.edits.call(thread, name, input)),
       "commit_push" => {
         let (shared, repo) = (self.shared.upgrade(), self.edits.clone_of.clone());
@@ -936,6 +959,9 @@ impl NodeTools {
     }
     if self.on("viewer") {
       out.extend(crate::viewer::definitions());
+      if crate::video::offered(&self.model) {
+        out.push(crate::video::definition());
+      }
     }
     if self.on("files") {
       out.extend(crate::edits::definitions());

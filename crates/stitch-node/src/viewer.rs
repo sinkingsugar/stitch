@@ -489,6 +489,7 @@ pub(crate) async fn zoom(input: &Value, blobs: &BlobStore, scratch: &Path) -> To
       ),
       images: vec![ToolImage {
         path,
+        label: None,
         media_type: media.into(),
       }],
       spent: None,

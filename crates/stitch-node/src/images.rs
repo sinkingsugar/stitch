@@ -242,13 +242,18 @@ pub fn short_id(hash: &stitch_records::BlobHash) -> String {
   format!("img:{}", &hash.hex()[..12])
 }
 
-/// The stored image a short ID (or a full hash) names.
+/// The stored image a short ID (or a full hash) names; a video's
+/// (`vid:…`, `crate::video::short_id`) too.
 pub fn resolve(blobs: &stitch_store::BlobStore, id: &str) -> Option<stitch_records::BlobHash> {
   let id = id.trim();
   if let Ok(full) = id.parse::<stitch_records::BlobHash>() {
     return blobs.contains(&full).then_some(full);
   }
-  let hex = id.strip_prefix("img:").unwrap_or(id).to_ascii_lowercase();
+  let hex = id
+    .strip_prefix("img:")
+    .or_else(|| id.strip_prefix("vid:"))
+    .unwrap_or(id)
+    .to_ascii_lowercase();
   if hex.len() < 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
     return None;
   }

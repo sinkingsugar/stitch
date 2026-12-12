@@ -84,6 +84,7 @@ mod ssh;
 mod toasts;
 pub mod tools;
 pub mod toolset;
+mod video;
 mod viewer;
 mod weave;
 pub mod web;

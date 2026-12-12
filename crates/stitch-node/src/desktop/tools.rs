@@ -612,7 +612,11 @@ async fn save_image(ctx: &CallCtx<'_>, frame: super::CapturedFrame, note: String
     Err(e) => return ToolOutcome::err(format!("failed to save desktop capture: {e}")),
   };
   let mut out = ToolOutcome::ok(note);
-  out.images.push(ToolImage { path, media_type });
+  out.images.push(ToolImage {
+    path,
+    media_type,
+    label: None,
+  });
   out
 }
 

@@ -1898,6 +1898,7 @@ impl Engine {
     }
     out.images.push(ToolImage {
       path,
+      label: None,
       media_type: "image/png".into(),
     });
     Ok(out)

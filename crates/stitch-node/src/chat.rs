@@ -996,6 +996,21 @@ fn image_content(
 /// for `zoom_image`, and how it was scaled to be sent.
 fn attachment_content(blobs: &BlobStore, a: &Attachment) -> Result<Vec<Content>> {
   let media_type = stored_type(blobs, a);
+  // A video with its short ID, length and size, for `read_video`.
+  if media_type.starts_with("video/") && a.bytes <= MAX_MEDIA {
+    return Ok(vec![
+      Content::Text(format!(
+        "[video {}{}: {}]",
+        crate::video::short_id(&a.hash),
+        a.name
+          .as_deref()
+          .map(|n| format!(" `{n}`"))
+          .unwrap_or_default(),
+        crate::video::describe(blobs, &a.hash)
+      )),
+      content_for(blobs, a)?,
+    ]);
+  }
   if !is_image(media_type) {
     return Ok(vec![content_for(blobs, a)?]);
   }
@@ -4111,7 +4126,7 @@ impl Run<'_> {
           if let Some(n) = &note {
             outcome.output.push_str(&format!("\n[{n}]"));
           }
-          stored.push((shown, att, note.is_some()));
+          stored.push((image.label, shown, att, note.is_some()));
         }
         on_event(ChatEvent::ToolResult {
           name: name.clone(),
@@ -4163,15 +4178,18 @@ impl Run<'_> {
           output: outcome.output,
           is_error: !outcome.ok,
         });
-        for (shown, att, scaled) in stored {
+        for (label, shown, att, scaled) in stored {
           let scaled = if scaled {
             " (scaled: see its result)"
           } else {
             ""
           };
-          tool_images.push(Part::Text {
-            text: format!("From {name} (call {id}), {shown}{scaled}:"),
-          });
+          // A labelled image (a video's frame) is told by its label.
+          let text = match label {
+            Some(label) => format!("{label}{scaled}"),
+            None => format!("From {name} (call {id}), {shown}{scaled}:"),
+          };
+          tool_images.push(Part::Text { text });
           tool_images.push(Part::Attachment { att });
         }
         for att in outcome.attachments {

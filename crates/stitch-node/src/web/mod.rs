@@ -395,6 +395,7 @@ impl Web {
           if let Some(png) = png {
             images.push(ToolImage {
               path: files::save(&self.downloads(), &png, "png")?,
+              label: None,
               media_type: "image/png".into(),
             });
           }
