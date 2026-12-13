@@ -94,9 +94,11 @@ pub struct ThreadInfo {
   /// before a step measured it.
   #[uniffi(default = None)]
   pub context_tokens: Option<u64>,
-  /// Its model's window where it is known (configured, else of a family
-  /// the node knows: `stitch_node::known_window`); `None` otherwise, or
-  /// when `context_tokens` is. Past it, the thread is over its window.
+  /// Its model's window where it is known: as the node running it wrote it
+  /// with its latest step (`Usage::context_window`, what that node
+  /// compacts at), else configured or of a family this node knows
+  /// (`stitch_node::known_window`); `None` otherwise, or when
+  /// `context_tokens` is. Past it, the thread is over its window.
   #[uniffi(default = None)]
   pub context_window: Option<u64>,
 }
@@ -236,6 +238,8 @@ struct RowFacts {
   /// runs on (read only when there is a size to put beside its window).
   context: Option<u64>,
   model: Option<String>,
+  /// The window its latest step wrote (`Usage::context_window`).
+  window: Option<u64>,
 }
 
 impl RowFacts {
@@ -256,6 +260,7 @@ impl RowFacts {
       },
       context: None,
       model: None,
+      window: None,
     }
     .with_context(index, &r.id)
   }
@@ -264,6 +269,7 @@ impl RowFacts {
     self.context = index.context_tokens(id).ok().flatten();
     if self.context.is_some() {
       self.model = stitch_node::meta::thread_model(index, id);
+      self.window = index.context_window(id).ok().flatten();
     }
     self
   }
@@ -2466,10 +2472,12 @@ impl Stitch {
             return Ok(None);
           };
           let model = stitch_node::meta::thread_model(&ctx.index.lock().expect("index lock"), id);
-          let window = model.as_deref().and_then(|m| {
-            Config::load(&s.data)
-              .ok()
-              .and_then(|c| stitch_node::known_window(&c, m))
+          let window = stitch_node::fork::context_window(&events).or_else(|| {
+            model.as_deref().and_then(|m| {
+              Config::load(&s.data)
+                .ok()
+                .and_then(|c| stitch_node::known_window(&c, m))
+            })
           });
           Ok(Some(ContextInfo { tokens, window }))
         })
@@ -4099,10 +4107,14 @@ impl Stitch {
             RowFacts::read(&index, &r, room)
           };
           let origin = facts.origin;
-          let context_window = facts.context.and(facts.model.as_deref()).and_then(|m| {
-            config
-              .as_ref()
-              .and_then(|c| stitch_node::known_window(c, m))
+          let context_window = facts.context.and_then(|_| {
+            facts.window.or_else(|| {
+              facts.model.as_deref().and_then(|m| {
+                config
+                  .as_ref()
+                  .and_then(|c| stitch_node::known_window(c, m))
+              })
+            })
           });
           ThreadInfo {
             context_tokens: facts.context,

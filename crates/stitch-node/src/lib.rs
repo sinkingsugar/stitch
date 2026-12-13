@@ -149,8 +149,9 @@ const API_SHAPE: &str = "50348d89bcc3b69b";
 // leaves it out, so STORE_FORMAT stays. `Part::RoomTurn` (2026-11-13,
 // design §2.27): likewise read as `Other`, so it stays again.
 // `Usage::context_tokens` (2026-12-11): an optional field an older build
-// ignores, so it stays again.
-const STORE_SHAPE: &str = "a9115cb257400c0d";
+// ignores, so it stays again. `Usage::context_window` (2026-12-13):
+// likewise.
+const STORE_SHAPE: &str = "3a540ecf79157d35";
 
 #[cfg(test)]
 mod store_format {

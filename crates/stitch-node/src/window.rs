@@ -133,8 +133,9 @@ fn short(n: u64) -> String {
 }
 
 /// A window by model name, for providers that do not say (OpenAI's API
-/// lists no windows): the documented windows of each family, October
-/// 2026, and a conservative 128k for the rest.
+/// lists no windows): the most input each family's documentation allows
+/// (December 2026: OpenAI's max input tokens, not its window, which counts
+/// the output too), and a conservative 128k for the rest.
 pub(crate) fn guess(name: &str) -> u64 {
   family(name).unwrap_or(128_000)
 }
@@ -146,13 +147,15 @@ fn family(name: &str) -> Option<u64> {
   if let Some(claude) = name.strip_prefix("claude-") {
     Some(claude_window(claude))
   } else if is(&["gpt-5.4-mini", "gpt-5.4-nano"]) {
-    Some(400_000)
+    // OpenAI's windows count the output too: a prompt takes what is left
+    // of it after the 128k of output (400k: 272k; 1.05M: 922k).
+    Some(272_000)
   } else if is(&[
     "gpt-6", "gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-5.7", "gpt-5.8", "gpt-5.9",
   ]) {
-    Some(1_050_000)
+    Some(922_000)
   } else if is(&["gpt-5"]) {
-    Some(400_000)
+    Some(272_000)
   } else if is(&["gpt-4.1"]) {
     Some(1_047_576)
   } else if is(&["o3", "o4"]) {
@@ -251,12 +254,13 @@ mod tests {
   #[test]
   fn other_families_by_their_documented_windows() {
     for (m, w) in [
-      ("gpt-6-sol", 1_050_000),
-      ("gpt-5.6-terra", 1_050_000),
-      ("gpt-5.4", 1_050_000),
-      ("gpt-5.4-mini", 400_000),
-      ("gpt-5.2", 400_000),
-      ("gpt-5-mini", 400_000),
+      ("gpt-6.3-astra", 922_000),
+      ("gpt-6-sol", 922_000),
+      ("gpt-5.6-terra", 922_000),
+      ("gpt-5.4", 922_000),
+      ("gpt-5.4-mini", 272_000),
+      ("gpt-5.2", 272_000),
+      ("gpt-5-mini", 272_000),
       ("o3-pro", 200_000),
       ("grok-4.7", 500_000),
       ("grok-4.20-0309-reasoning", 1_000_000),

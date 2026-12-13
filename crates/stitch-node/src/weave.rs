@@ -3851,8 +3851,16 @@ pub(crate) fn row_in(
   });
   (row.steps, row.usd, row.last_words, row.context) = read;
   if row.context.is_some() {
-    let model = crate::meta::thread_model(&s.state().index.lock().expect("index lock"), id);
-    row.window = model.and_then(|m| crate::window::known(s, &m));
+    // As the node running it wrote it with its latest step (what it
+    // compacts at), else as this node knows the model's.
+    let (model, written) = {
+      let index = s.state().index.lock().expect("index lock");
+      (
+        crate::meta::thread_model(&index, id),
+        index.context_window(id).ok().flatten(),
+      )
+    };
+    row.window = written.or_else(|| model.and_then(|m| crate::window::known(s, &m)));
   }
   row
 }

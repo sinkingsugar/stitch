@@ -5219,6 +5219,7 @@ async fn chat_steered(
       spoken,
       scope: scope.clone(),
       room_turn: None,
+      window: crate::window::known(s, &full_model),
     };
     let mut on_event = |e: ChatEvent| {
       // Followed from other nodes too (a phone that has it run here).
@@ -5248,6 +5249,7 @@ async fn chat_steered(
           input.limits,
           &tools,
           Some(steer.clone()),
+          crate::window::known(s, &full_model),
           &mut on_event,
         )
         .await
@@ -5300,7 +5302,12 @@ async fn chat_steered(
                 &ctx,
                 &root,
                 &o.thread,
-                &input_of(&provider, &model, &context),
+                &input_of(
+                  &provider,
+                  &model,
+                  &context,
+                  crate::window::known(s, &full_model),
+                ),
                 &tools,
                 tx,
               )
@@ -5430,13 +5437,21 @@ struct Turn {
   provider: stitch_providers::Provider,
   model: String,
   context: String,
+  /// The model's window as this node knows it (`ChatInput::window`).
+  window: Option<u64>,
 }
 
-fn input_of(provider: &stitch_providers::Provider, model: &str, context: &str) -> Turn {
+fn input_of(
+  provider: &stitch_providers::Provider,
+  model: &str,
+  context: &str,
+  window: Option<u64>,
+) -> Turn {
   Turn {
     provider: provider.clone(),
     model: model.to_owned(),
     context: context.to_owned(),
+    window,
   }
 }
 
@@ -5480,6 +5495,7 @@ async fn follow_up(
     spoken: false,
     scope: None,
     room_turn: None,
+    window: turn.window,
   };
   let mut on_event = |e: ChatEvent| {
     let _ = match e {

@@ -522,6 +522,7 @@ async fn ask_summary(
     cache_write_tokens: Some(response.usage.cache_write_tokens),
     usd,
     context_tokens: None,
+    context_window: None,
   });
   // An app's thread: the summary is its family's spend too (design
   // §2.22), at its price, or at the thread model's when unknown.
@@ -786,6 +787,17 @@ pub fn context_tokens(
         .ok()
         .map(|h| conversation_tokens(&h.messages))
     })
+}
+
+/// The window the node running a thread measures its model against, as
+/// its latest step that said wrote it (`Usage::context_window`); `None`
+/// before one did. Shown before any guess by name, so every client says
+/// the window that node compacts at.
+pub fn context_window(events: &[stitch_records::Event]) -> Option<u64> {
+  events.iter().rev().find_map(|e| match e {
+    stitch_records::Event::Usage(u) => u.context_window,
+    _ => None,
+  })
 }
 
 /// `conversation_tokens` of one message's content.

@@ -2010,6 +2010,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
     .await?;
   // What it may outgrow midway (`goes_on_compacted`).
   let outgrows = format!("{provider_name}/{model}");
+  let window = crate::window::known(s, &outgrows);
   let (tx, rx) = oneshot::channel::<RecordId>();
   let s2 = s.clone();
   let (serial, registered, listed) = registration(s, &id);
@@ -2113,6 +2114,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       spoken: false,
       scope: spec.scope.clone(),
       room_turn: None,
+      window,
     };
     let mut tx = Some(tx);
     let mut thread: Option<RecordId> = None;
@@ -3607,6 +3609,7 @@ pub(crate) fn turn_with(
               spoken,
               scope,
               room_turn: room_turn.clone(),
+              window: crate::window::known(&s, &full_model),
             };
             let key = thread.to_string();
             let head = chat::line_head(&ctx, &thread).ok().flatten();
@@ -3952,6 +3955,8 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
           let selection = s.selection(&place, start.as_deref(), Some(&t.id));
           let context = s.context(&place, start.as_deref(), &selection, Some(&t.id));
           let no_tools = t.fields.get("tools").and_then(Value::as_bool) == Some(false);
+          let full_model = format!("{provider_name}/{model}");
+          let window = crate::window::known(&s, &full_model);
           let tools = tools_for(
             &s,
             &root,
@@ -3961,7 +3966,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
             start.as_deref(),
             no_tools,
             &selection,
-            &format!("{provider_name}/{model}"),
+            &full_model,
             false,
           );
           let state = s.state();
@@ -4013,6 +4018,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
               // not kept anywhere to give again.
               scope: None,
               room_turn: None,
+              window,
             };
             let key = t.id.to_string();
             let result = chat::send(&ctx, input, &*tools, &mut |e| s.live.event(&key, &e)).await;
@@ -4029,6 +4035,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
             limits,
             &*tools,
             Some(steer),
+            window,
             &mut quiet,
           );
           match resumed.await {

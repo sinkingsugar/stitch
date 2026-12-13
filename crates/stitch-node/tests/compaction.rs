@@ -410,6 +410,12 @@ async fn a_threads_context_is_its_conversation_as_stitch_holds_it() {
     (59_000..62_000).contains(&measured),
     "about 60k: {measured}"
   );
+  // The window this node measures it against goes with the step
+  // (`Usage::context_window`), so every client says the same.
+  assert_eq!(
+    index.context_window(&first.parse().unwrap()).unwrap(),
+    Some(1_000_000)
+  );
 
   let other = chat_done(&mut c, None, "READ-IT").await;
   let result = sent

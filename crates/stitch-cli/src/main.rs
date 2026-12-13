@@ -3671,10 +3671,14 @@ fn run(cli: Cli) -> Result<()> {
         let context = index
           .context_tokens(&r.id)?
           .map(|t| {
-            let window = stitch_node::meta::thread_model(&index, &r.id).and_then(|m| {
-              settings
-                .as_ref()
-                .and_then(|c| stitch_node::known_window(c, &m))
+            // As the node running it wrote it, else known by its model.
+            let written = index.context_window(&r.id).ok().flatten();
+            let window = written.or_else(|| {
+              stitch_node::meta::thread_model(&index, &r.id).and_then(|m| {
+                settings
+                  .as_ref()
+                  .and_then(|c| stitch_node::known_window(c, &m))
+              })
             });
             format!("  · {}", stitch_node::context_said(t, window))
           })
@@ -5020,10 +5024,12 @@ fn run(cli: Cli) -> Result<()> {
       let events = stitch_node::chat::thread_events(&ctx, &id).unwrap_or_default();
       if let Some(t) = stitch_node::fork::context_tokens(&ctx, &id, &events) {
         let model = stitch_node::meta::thread_model(&index.lock().expect("index lock"), &id);
-        let window = model.as_deref().and_then(|m| {
-          config(&cli)
-            .ok()
-            .and_then(|c| stitch_node::known_window(&c, m))
+        let window = stitch_node::fork::context_window(&events).or_else(|| {
+          model.as_deref().and_then(|m| {
+            config(&cli)
+              .ok()
+              .and_then(|c| stitch_node::known_window(&c, m))
+          })
         });
         let on = model.map(|m| format!(", on {m}")).unwrap_or_default();
         println!("[context: {}{on}]", stitch_node::context_said(t, window));

@@ -580,6 +580,10 @@ pub struct ChatInput {
   /// design §2.27): its note goes after the text (and the scope's
   /// briefing), written as the part, so it is replayed the same.
   pub room_turn: Option<Part>,
+  /// The model's window as this node knows it (`window::known`), written
+  /// on each step's usage so every client shows the window this node
+  /// measures the thread against.
+  pub window: Option<u64>,
 }
 
 /// What a new detached thread records about itself.
@@ -3121,6 +3125,7 @@ pub async fn send(
     forked: history.forked,
     steer: input.steer.clone(),
     replay: None,
+    window: input.window,
   };
   run.steps(messages, events, on_event).await
 }
@@ -3136,6 +3141,7 @@ pub async fn resume(
   limits: Limits,
   tools: &dyn ToolRunner,
   steer: Option<Steer>,
+  window: Option<u64>,
   on_event: &mut (dyn FnMut(ChatEvent) + Send),
 ) -> Result<Option<ChatOutcome>> {
   let history = history(ctx, thread)?;
@@ -3178,6 +3184,7 @@ pub async fn resume(
     forked: history.forked,
     steer,
     replay,
+    window,
   };
   run
     .steps(history.messages, Vec::new(), on_event)
@@ -3207,6 +3214,9 @@ struct Run<'a> {
   steer: Option<Steer>,
   /// A step to replay first instead of asking the model (`resume`).
   replay: Option<Replay>,
+  /// The model's window, written on each step's usage
+  /// (`Usage::context_window`).
+  window: Option<u64>,
 }
 
 /// A step written only once its calls ran, kept meanwhile for this node
@@ -3938,6 +3948,7 @@ impl Run<'_> {
           usd,
           // Set when the step is written, its tools' results with it.
           context_tokens: None,
+          context_window: None,
         }));
         // A new thread exists once the model answered, before its calls run:
         // a call may start a thread that reports to it.
@@ -4075,6 +4086,7 @@ impl Run<'_> {
             cache_write_tokens: Some(spent.usage.cache_write_tokens),
             usd: spent.usd,
             context_tokens: None,
+            context_window: None,
           }));
         }
         if !cut {
@@ -4255,6 +4267,7 @@ impl Run<'_> {
             + crate::fork::content_tokens(&results)
             + crate::fork::content_tokens(&image_content),
         );
+        u.context_window = self.window;
       }
       last_segment = self.write_step(std::mem::take(&mut events))?;
       if cut {
@@ -6072,6 +6085,7 @@ mod tests {
       spoken: false,
       scope: None,
       room_turn: None,
+      window: None,
     };
     let stopped = || {
       if let Stop::Crash = stop {
@@ -6097,6 +6111,7 @@ mod tests {
         Limits::default(),
         &tools,
         None,
+        None,
         &mut quiet,
       );
       tokio::select! {
@@ -6119,6 +6134,7 @@ mod tests {
         "claude-opus-5-5",
         Limits::default(),
         &tools,
+        None,
         None,
         &mut quiet,
       ),

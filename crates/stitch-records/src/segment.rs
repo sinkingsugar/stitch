@@ -199,6 +199,12 @@ pub struct Usage {
   /// step's own entry, not on those of the models its tools asked.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub context_tokens: Option<u64>,
+  /// The window the node that ran this step measures the model against
+  /// (configured, told by its provider, or of a known family), beside
+  /// `context_tokens`: every client shows it as that node does, rather
+  /// than guessing by name.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub context_window: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

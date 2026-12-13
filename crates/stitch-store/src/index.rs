@@ -49,7 +49,7 @@ CREATE INDEX segments_thread ON segments(thread);
 CREATE TABLE usage(
     segment TEXT NOT NULL, seq INTEGER NOT NULL, thread TEXT NOT NULL, at INTEGER NOT NULL,
     model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, usd REAL,
-    context_tokens INTEGER,
+    context_tokens INTEGER, context_window INTEGER,
     PRIMARY KEY(segment, seq));
 CREATE INDEX usage_thread ON usage(thread);
 -- What the tool calls of a sealed segment touched (artefacts.rs), once per
@@ -372,22 +372,25 @@ impl Index {
     index
       .conn
       .execute_batch("CREATE INDEX IF NOT EXISTS edges_rel ON edges(rel, dst_sub);")?;
-    // Likewise `usage.context_tokens` (2026-12-11): the steps indexed
-    // before have none, as they had none to give; an older build names
-    // its columns and leaves it empty.
-    let has_context: bool = index.conn.query_row(
-      "SELECT COUNT(*) FROM pragma_table_info('usage') WHERE name = 'context_tokens'",
-      [],
-      |r| r.get::<_, i64>(0).map(|n| n > 0),
-    )?;
-    if !has_context
-      && let Err(e) = index
-        .conn
-        .execute_batch("ALTER TABLE usage ADD COLUMN context_tokens INTEGER;")
-      // Another process sharing the file added it meanwhile.
-      && !e.to_string().contains("duplicate column")
-    {
-      return Err(e.into());
+    // Likewise `usage.context_tokens` (2026-12-11) and
+    // `usage.context_window` (2026-12-13): the steps indexed before have
+    // none, as they had none to give; an older build names its columns
+    // and leaves them empty.
+    for column in ["context_tokens", "context_window"] {
+      let has: bool = index.conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('usage') WHERE name = ?1",
+        [column],
+        |r| r.get::<_, i64>(0).map(|n| n > 0),
+      )?;
+      if !has
+        && let Err(e) = index
+          .conn
+          .execute_batch(&format!("ALTER TABLE usage ADD COLUMN {column} INTEGER;"))
+        // Another process sharing the file added it meanwhile.
+        && !e.to_string().contains("duplicate column")
+      {
+        return Err(e.into());
+      }
     }
     Ok(index)
   }
@@ -1584,6 +1587,23 @@ impl Index {
     Ok(found.map(|t| t as u64))
   }
 
+  /// The window the node running a thread measured its model against, as
+  /// its latest step that said wrote it (`Usage::context_window`); `None`
+  /// before one did (steps of older builds, a provider of no known
+  /// window).
+  pub fn context_window(&self, thread: &RecordId) -> Result<Option<u64>> {
+    let found = self
+      .conn
+      .query_row(
+        "SELECT context_window FROM usage WHERE thread = ?1 AND context_window IS NOT NULL
+         ORDER BY at DESC, segment DESC, seq DESC LIMIT 1",
+        [thread.as_str()],
+        |r| r.get::<_, i64>(0),
+      )
+      .optional()?;
+    Ok(found.map(|t| t as u64))
+  }
+
   /// A cheap mark of what the index holds of `kinds` and of transcripts:
   /// the count and latest row of those records, and of segments. It
   /// changes when one is added or removed (apps' live data, design §2.10).
@@ -1820,8 +1840,8 @@ fn insert_segment(tx: &Transaction<'_>, repo: &str, path: &str, s: &Segment) -> 
         ],
     )?;
   let mut st = tx.prepare_cached(
-    "INSERT OR IGNORE INTO usage(segment, seq, thread, at, model, input_tokens, output_tokens, usd, context_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    "INSERT OR IGNORE INTO usage(segment, seq, thread, at, model, input_tokens, output_tokens, usd, context_tokens, context_window)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
   )?;
   for (seq, u) in s.usage().enumerate() {
     st.execute(params![
@@ -1833,7 +1853,8 @@ fn insert_segment(tx: &Transaction<'_>, repo: &str, path: &str, s: &Segment) -> 
       u.input_tokens as i64,
       u.output_tokens as i64,
       u.usd,
-      u.context_tokens.map(|t| t as i64)
+      u.context_tokens.map(|t| t as i64),
+      u.context_window.map(|t| t as i64)
     ])?;
   }
   let mut art = tx.prepare_cached(
@@ -1897,8 +1918,8 @@ fn remove_path(tx: &Transaction<'_>, repo: &str, path: &str) -> Result<()> {
 mod context_column {
   use super::*;
 
-  /// An index of the same schema from before `usage.context_tokens` gets
-  /// the column when opened, without a rebuild, and opens again after.
+  /// An index of the same schema from before `usage.context_tokens` (and
+  /// `usage.context_window`) gets the columns when opened, without a rebuild, and opens again after.
   #[test]
   fn an_older_index_gets_the_column() {
     let dir = tempfile::tempdir().unwrap();
@@ -1928,14 +1949,16 @@ mod context_column {
     assert_eq!(kept, "kept", "not rebuilt");
     let t: RecordId = "2026-12-11T170026Z-mbp-xujx".parse().unwrap();
     assert_eq!(index.context_tokens(&t).unwrap(), None);
+    assert_eq!(index.context_window(&t).unwrap(), None);
     index
       .conn
       .execute(
-        "INSERT INTO usage VALUES ('s', 1, ?1, 2, 'm', 1, 1, NULL, 1234)",
+        "INSERT INTO usage VALUES ('s', 1, ?1, 2, 'm', 1, 1, NULL, 1234, 872000)",
         [t.as_str()],
       )
       .unwrap();
     assert_eq!(index.context_tokens(&t).unwrap(), Some(1234));
+    assert_eq!(index.context_window(&t).unwrap(), Some(872_000));
     drop(index);
     Index::open(&path).unwrap();
   }

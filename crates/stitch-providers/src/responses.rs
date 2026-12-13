@@ -166,9 +166,15 @@ impl Responses {
   }
 
   /// The tokens `model` takes in at most, where the model list says
-  /// (Codex, xAI; OpenAI's API does not).
+  /// (Codex, xAI; OpenAI's API does not). Signed in with ChatGPT, the
+  /// ceiling Codex allows (`max_context_window`), not its default.
   pub async fn context_window(&self, model: &str) -> Result<Option<u64>> {
-    Ok(crate::window_in_list(&self.model_list().await?, model))
+    let list = self.model_list().await?;
+    Ok(if self.account_id.is_some() {
+      crate::max_window_in_list(&list, model)
+    } else {
+      crate::window_in_list(&list, model)
+    })
   }
 
   /// `GET {base}/models`. The Codex backend leaves out the models whose

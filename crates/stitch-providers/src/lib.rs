@@ -616,19 +616,7 @@ pub(crate) fn model_ids(list: &Value) -> Vec<String> {
 /// and OpenRouter's `context_length`, llama.cpp's `meta.n_ctx` (what it
 /// serves, not `n_ctx_train`). Found by `id`, `slug` or an alias.
 pub(crate) fn window_in_list(list: &Value, model: &str) -> Option<u64> {
-  let items = list
-    .get("data")
-    .or_else(|| list.get("models"))
-    .and_then(Value::as_array)?;
-  let entry = items.iter().find(|m| {
-    ["id", "slug"]
-      .iter()
-      .any(|k| m.get(*k).and_then(Value::as_str) == Some(model))
-      || m
-        .get("aliases")
-        .and_then(Value::as_array)
-        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(model)))
-  })?;
+  let entry = list_entry(list, model)?;
   [
     "/context_window",
     "/max_context_window",
@@ -638,6 +626,33 @@ pub(crate) fn window_in_list(list: &Value, model: &str) -> Option<u64> {
   ]
   .iter()
   .find_map(|p| positive(entry.pointer(p)))
+}
+
+/// The most a Codex model list lets `model` take: its `max_context_window`
+/// (the ceiling Codex's `model_context_window` may raise it to), else its
+/// default `context_window`. Signed in with ChatGPT, no long-context
+/// multiplier applies past 272k input tokens, so Stitch takes the ceiling,
+/// not Codex's default (design §2.8).
+pub(crate) fn max_window_in_list(list: &Value, model: &str) -> Option<u64> {
+  let entry = list_entry(list, model)?;
+  positive(entry.get("max_context_window")).or_else(|| window_in_list(list, model))
+}
+
+/// `model`'s entry in a model list, by `id`, `slug` or an alias.
+fn list_entry<'a>(list: &'a Value, model: &str) -> Option<&'a Value> {
+  let items = list
+    .get("data")
+    .or_else(|| list.get("models"))
+    .and_then(Value::as_array)?;
+  items.iter().find(|m| {
+    ["id", "slug"]
+      .iter()
+      .any(|k| m.get(*k).and_then(Value::as_str) == Some(model))
+      || m
+        .get("aliases")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(model)))
+  })
 }
 
 /// A token count that says something: a positive number.
@@ -735,6 +750,12 @@ mod model_list_tests {
     ]});
     assert_eq!(window_in_list(&codex, "gpt-6-sol"), Some(272_000));
     assert_eq!(window_in_list(&codex, "gpt-5.5"), Some(272_000));
+    // Signed in with ChatGPT: the ceiling, not Codex's default.
+    assert_eq!(max_window_in_list(&codex, "gpt-6-sol"), Some(872_000));
+    assert_eq!(max_window_in_list(&codex, "gpt-5.5"), Some(272_000));
+    let default_only = serde_json::json!({"models": [{"slug": "m", "context_window": 500000}]});
+    assert_eq!(max_window_in_list(&default_only, "m"), Some(500_000));
+    assert_eq!(max_window_in_list(&codex, "gpt-9"), None);
     let xai = serde_json::json!({"data": [
       {"id": "grok-4.7", "aliases": ["grok-latest"], "context_length": 500000}
     ]});

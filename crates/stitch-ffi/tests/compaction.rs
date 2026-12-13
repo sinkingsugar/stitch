@@ -336,8 +336,8 @@ fn a_chat_reads_its_transcripts_tail_as_it_moves() {
 }
 
 /// The list gives each thread's context size, as its latest step measured
-/// it, beside its model's window where known: the family's, the
-/// configured window, past it as said (the app shows it over).
+/// it, beside its model's window: the one that step was measured against,
+/// before any guess of this device's.
 #[test]
 fn the_list_says_each_threads_context_beside_its_window() {
   let dir = tempfile::tempdir().unwrap();
@@ -390,7 +390,10 @@ fn the_list_says_each_threads_context_beside_its_window() {
   assert!(tokens > 200, "{tokens}");
   assert_eq!(row.context_window, Some(1_000_000));
 
-  // A window configured smaller than the conversation: past it.
+  // The window the node running it measured it against goes with its
+  // step (`Usage::context_window`): said before this device's own guess,
+  // whatever its configuration says (a phone listing a thread another
+  // node runs).
   config
     .providers
     .get_mut("anthropic")
@@ -400,11 +403,11 @@ fn the_list_says_each_threads_context_beside_its_window() {
   let threads = wait(stitch.clone().threads()).unwrap();
   let row = threads.iter().find(|t| t.id == out.thread).unwrap();
   assert_eq!(row.context_tokens, Some(tokens));
-  assert_eq!(row.context_window, Some(200));
+  assert_eq!(row.context_window, Some(1_000_000));
 
   // The thread open reads the same from its transcript.
   let open = wait(stitch.clone().thread_context(out.thread.clone()))
     .unwrap()
     .expect("measured");
-  assert_eq!((open.tokens, open.window), (tokens, Some(200)));
+  assert_eq!((open.tokens, open.window), (tokens, Some(1_000_000)));
 }

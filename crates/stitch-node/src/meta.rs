@@ -673,6 +673,7 @@ mod tests {
         cache_write_tokens: None,
         usd: None,
         context_tokens: None,
+        context_window: None,
       })
     };
     let t0 = jiff::Timestamp::now();

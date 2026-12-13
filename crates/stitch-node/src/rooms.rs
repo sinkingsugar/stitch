@@ -2673,6 +2673,7 @@ async fn turn_here(
       spoken: d.spoken,
       scope: d.scope.clone(),
       room_turn: Some(part.clone()),
+      window: crate::window::known(s, &format!("{provider_name}/{model}")),
     };
     let key = thread.to_string();
     let ctx = ctx_of(s, &root);
