@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::{FRAME_SIDE, Probe};
+use super::Probe;
 
 /// An ffmpeg program (`ffmpeg`, `ffprobe`) on this node: on the PATH, or
 /// where a package manager puts it (a service's PATH may lack those).
@@ -106,17 +106,19 @@ pub(super) fn open(path: &Path) -> Result<Source, String> {
 }
 
 impl Source {
-  /// The frames at `times` (`fps` apart from `start`), JPEG, each with
-  /// its time; fewer when ffmpeg makes fewer (the last ones).
+  /// The frames at `times` (`fps` apart from `start`), JPEG of `size`
+  /// (width, height), each with its time; fewer when ffmpeg makes fewer
+  /// (the last ones).
   pub(super) fn frames(
     &self,
     start: f64,
     span: f64,
     fps: f64,
     times: &[f64],
+    size: (u32, u32),
     dir: &Path,
   ) -> Result<Vec<(f64, Vec<u8>)>, String> {
-    frames(&self.path, start, span, fps, times, dir)
+    frames(&self.path, start, span, fps, times, size, dir)
   }
 
   /// The span's sound, 16 kHz mono 16-bit, as a WAV file at `wav`.
@@ -131,6 +133,7 @@ fn frames(
   span: f64,
   fps: f64,
   times: &[f64],
+  (width, height): (u32, u32),
   dir: &Path,
 ) -> Result<Vec<(f64, Vec<u8>)>, String> {
   run(&[
@@ -142,7 +145,7 @@ fn frames(
     path.to_string_lossy().into_owned(),
     "-an".into(),
     "-vf".into(),
-    format!("fps={fps:.6},scale={FRAME_SIDE}:{FRAME_SIDE}:force_original_aspect_ratio=decrease"),
+    format!("fps={fps:.6},scale={width}:{height}"),
     "-frames:v".into(),
     times.len().to_string(),
     "-q:v".into(),

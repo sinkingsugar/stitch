@@ -193,7 +193,7 @@ impl Responses {
     crate::http::get_json(KIND, &url, self.headers(None)?).await
   }
 
-  fn headers(&self, cache_key: Option<&str>) -> Result<HeaderMap> {
+  pub(crate) fn headers(&self, cache_key: Option<&str>) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     let mut insert = |k: &'static str, v: &str| -> Result<()> {
       headers.insert(
@@ -402,7 +402,13 @@ impl Responses {
   /// The file ID of the blob at `path` uploaded to this endpoint: the one
   /// this process uploaded before (a blob's path names its content), else
   /// uploaded now, through the Files API or ChatGPT's uploads.
-  async fn upload(&self, media_type: &str, name: &str, path: &Path, bytes: u64) -> Result<String> {
+  pub(crate) async fn upload(
+    &self,
+    media_type: &str,
+    name: &str,
+    path: &Path,
+    bytes: u64,
+  ) -> Result<String> {
     let key = {
       let mut h = Sha256::new();
       // The account's, not its token's: a subscription's token rotates.

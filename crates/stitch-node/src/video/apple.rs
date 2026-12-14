@@ -29,7 +29,7 @@ use objc2_core_media::{CMTime, CMTimeRange, kCMTimeZero};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString, NSURL, NSValue};
 use objc2_image_io::{CGImageDestination, kCGImageDestinationLossyCompressionQuality};
 
-use super::{FRAME_SIDE, Probe, SOUND_RATE};
+use super::{Probe, SOUND_RATE};
 
 /// How long AVFoundation may take to answer one request (a track list, a
 /// frame) before the call gives up.
@@ -230,7 +230,7 @@ fn jpeg(image: &CGImage) -> Result<Vec<u8>, String> {
 }
 
 impl Source {
-  /// The frames at `times` exactly, scaled to fit `FRAME_SIDE`, JPEG, each
+  /// The frames at `times` exactly, scaled to fit `size` (width, height), JPEG, each
   /// with its time; those AVFoundation could not make left out.
   pub(super) fn frames(
     &self,
@@ -238,13 +238,14 @@ impl Source {
     _span: f64,
     _fps: f64,
     times: &[f64],
+    (width, height): (u32, u32),
     _dir: &Path,
   ) -> Result<Vec<(f64, Vec<u8>)>, String> {
     autoreleasepool(|_| {
       let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&self.asset) };
       unsafe {
         generator.setAppliesPreferredTrackTransform(true);
-        generator.setMaximumSize(CGSize::new(FRAME_SIDE as f64, FRAME_SIDE as f64));
+        generator.setMaximumSize(CGSize::new(width as f64, height as f64));
         generator.setRequestedTimeToleranceBefore(kCMTimeZero);
         generator.setRequestedTimeToleranceAfter(kCMTimeZero);
       }

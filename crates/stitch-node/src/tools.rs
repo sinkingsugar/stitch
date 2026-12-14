@@ -544,13 +544,15 @@ impl NodeTools {
         let path = input.get("attachment").cloned().unwrap_or_default();
         match crate::viewer::unreadable(&json!({ "path": path }), &self.shell.cwd, &unreadable) {
           Some(why) => Box::pin(async move { ToolOutcome::err(why) }),
-          None => Box::pin(crate::video::read(
-            input,
-            &self.blobs,
-            &self.scratch,
-            &self.shell.cwd,
-            &self.edits.aliases,
-          )),
+          None => {
+            let (shared, model, input) = (self.shared.clone(), self.model.clone(), input.clone());
+            let (blobs, scratch) = (self.blobs.clone(), self.scratch.clone());
+            let (cwd, aliases) = (self.shell.cwd.clone(), self.edits.aliases.clone());
+            Box::pin(async move {
+              let connector = crate::video::connector(shared.upgrade(), &model).await;
+              crate::video::read(&input, &blobs, &scratch, &cwd, &aliases, connector).await
+            })
+          }
         }
       }
       "write_file" | "edit_file" => Box::pin(self.edits.call(thread, name, input)),

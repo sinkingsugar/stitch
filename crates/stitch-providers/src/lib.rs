@@ -18,6 +18,7 @@ pub mod oauth;
 mod openai;
 mod responses;
 pub mod sse;
+mod video_connector;
 
 pub use anthropic::{Anthropic, MOONSHOT_URL, is_moonshot};
 pub use error::{Error, Exhausted};
@@ -25,6 +26,7 @@ pub use gemini::Gemini;
 pub use http::{attribute, attribution, with_attribution};
 pub use openai::{DEEPSEEK_URL, OPENROUTER_URL, OpenAiCompat};
 pub use responses::{READ_VIDEO, Responses, reads_audio};
+pub use video_connector::{VideoAsk, VideoSeen};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

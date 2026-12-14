@@ -767,6 +767,98 @@ async fn a_subscription_uploads_through_chatgpt_files_and_flac_goes_by_file_id()
 }
 
 #[tokio::test]
+async fn a_video_is_watched_through_chatgpts_connector_page_by_page() {
+  use base64::Engine;
+  use stitch_providers::{Responses, VideoAsk};
+  let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+  let page = |cursor: Value, frames: &[(&str, &[u8])], audio: Option<&[u8]>| {
+    let mut content = vec![json!({"type": "text", "text": json!({
+      "duration_seconds": 8.0, "width": 640, "height": 360, "has_audio": true,
+      "next_cursor": cursor}).to_string()})];
+    for (at, data) in frames {
+      content.push(json!({"type": "text", "text": format!("Frame at {at} seconds.")}));
+      content.push(json!({"type": "image", "mimeType": "image/png", "data": b64(data)}));
+    }
+    if let Some(a) = audio {
+      content.push(json!({"type": "text", "text": "Audio samples [0, 192000) at 24000 Hz."}));
+      content.push(json!({"type": "audio", "mimeType": "audio/wav", "data": b64(a)}));
+    }
+    ok(json!({"jsonrpc": "2.0", "id": 1, "result": {"content": content, "isError": false}}))
+  };
+  let (base, seen) = serve(vec![
+    ok(json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+      {"name": "sites_list_sites", "_meta": {"connector_id": "connector_sites"}},
+      {"name": "video understanding_video_view", "_meta": {"connector_id": "connector_openai_video_tool"}},
+    ]}})),
+    format!(
+      "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{}",
+      json!({"file_id": "file_vid", "upload_url": "{BASE}/blob/vid?sig=s"})
+    ),
+    status(201, json!({}), ""),
+    ok(json!({"status": "success", "download_url": "https://x"})),
+    page(json!("c.12.192000"), &[("0.000000000", b"f0"), ("0.666666667", b"f1")], Some(b"RIFFwav")),
+    page(Value::Null, &[("1.333333333", b"f2")], None),
+  ])
+  .await;
+  let dir = std::env::temp_dir().join(format!("stitch-video-connector-{}", std::process::id()));
+  std::fs::create_dir_all(&dir).unwrap();
+  let path = dir.join("clip.mp4");
+  std::fs::write(&path, b"\0\0\0\x18ftypmp42 video").unwrap();
+  let mut p = Responses::codex("test-token".into(), "test-account".into());
+  p.base_url = format!("{base}/backend-api/codex");
+  let tool = p.video_connector().await.unwrap();
+  assert_eq!(tool, "video understanding_video_view");
+  // Listed once an hour: asked again, no request.
+  assert_eq!(p.video_connector().await.as_deref(), Some(tool.as_str()));
+  let ask = VideoAsk {
+    start: 0.0,
+    end: Some(2.0),
+    fps: 1.5,
+    resolution: 225,
+    frames: true,
+    audio: true,
+  };
+  let seen_video = p
+    .view_video(&tool, &path, "clip.mp4", "video/mp4", 22, &ask)
+    .await
+    .unwrap();
+  let times: Vec<f64> = seen_video.frames.iter().map(|f| f.0).collect();
+  assert_eq!(times.len(), 3);
+  assert!((times[2] - 1.3333).abs() < 1e-3);
+  assert_eq!(seen_video.frames[0].2, b"f0");
+  assert_eq!(seen_video.audio, vec![b"RIFFwav".to_vec()]);
+  assert_eq!(seen_video.about["width"], 640);
+  assert!(!seen_video.cut_short);
+  assert_eq!(
+    paths(&seen),
+    [
+      "POST /backend-api/wham/apps",
+      "POST /backend-api/files",
+      "PUT /blob/vid?sig=s",
+      "POST /backend-api/files/file_vid/uploaded",
+      "POST /backend-api/wham/apps",
+      "POST /backend-api/wham/apps",
+    ]
+  );
+  let seen = seen.lock().unwrap();
+  assert_eq!(seen[0].body["method"], "tools/list");
+  assert_eq!(
+    seen[0].header("chatgpt-account-id").as_deref(),
+    Some("test-account")
+  );
+  assert_eq!(
+    seen[4].body["params"],
+    json!({"name": "video understanding_video_view", "arguments": {
+      "source_ref": "sediment://file_vid", "start": 0.0, "end": 2.0, "fps": 1.5,
+      "resolution": 225, "modalities": ["frames", "audio"]}})
+  );
+  // The next page: the same arguments and its cursor.
+  assert_eq!(seen[5].body["params"]["arguments"]["cursor"], "c.12.192000");
+  assert_eq!(seen[5].body["params"]["arguments"]["fps"], 1.5);
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn responses_truncation_and_failure_are_not_success() {
   use stitch_providers::Responses;
   for response in [
