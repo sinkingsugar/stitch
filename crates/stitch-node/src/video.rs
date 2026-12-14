@@ -434,6 +434,24 @@ struct Made<'a> {
   note: String,
 }
 
+/// Decimals for frame labels: enough that consecutive labels differ (0.1 s
+/// up to ~5 fps, 0.01 s up to ~50, else 0.001 s), and more when the
+/// connector's own frame times are closer than the step suggests.
+fn label_decimals(fps: f64, times: impl Iterator<Item = f64>) -> usize {
+  let times: Vec<f64> = times.collect();
+  let gap = times
+    .windows(2)
+    .map(|w| (w[1] - w[0]).abs())
+    .filter(|g| *g > 1e-9)
+    .fold(f64::INFINITY, f64::min);
+  let step = if fps > 0.0 { (1.0 / fps).min(gap) } else { gap };
+  match step {
+    s if s >= 0.19 => 1,
+    s if s >= 0.019 => 2,
+    _ => 3,
+  }
+}
+
 fn answer(
   m: Made,
   req: &Read,
@@ -450,12 +468,13 @@ fn answer(
   } = *m.plan;
   let name = m.name;
   let mut images = Vec::new();
+  let d = label_decimals(fps, m.frames.iter().map(|f| f.0));
   for (i, (at, bytes, media_type)) in m.frames.iter().enumerate() {
     let ext = media_type.rsplit('/').next().unwrap_or("jpg");
     let saved = crate::web::files::save(scratch, bytes, if ext == "jpeg" { "jpg" } else { ext })?;
     let label = match i {
-      0 => format!("From read_video, {name} {start:.1}–{end:.1} s:\n[frame at {at:.1} s]"),
-      _ => format!("[frame at {at:.1} s]"),
+      0 => format!("From read_video, {name} {start:.d$}–{end:.d$} s:\n[frame at {at:.d$} s]"),
+      _ => format!("[frame at {at:.d$} s]"),
     };
     images.push(ToolImage {
       path: saved,
@@ -810,6 +829,23 @@ mod tests {
     assert_eq!(&w[36..40], b"data");
     assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 32_000);
     assert_eq!(&w[44..], &pcm[..]);
+  }
+
+  #[test]
+  fn labels_are_unique_at_high_fps() {
+    let at = |fps: f64, n: usize| (0..n).map(move |i| 0.3 + i as f64 / fps);
+    assert_eq!(label_decimals(2.0, at(2.0, 4)), 1);
+    assert_eq!(label_decimals(5.0, at(5.0, 4)), 1);
+    assert_eq!(label_decimals(24.0, at(24.0, 6)), 2);
+    assert_eq!(label_decimals(30.0, at(30.0, 4)), 2);
+    assert_eq!(label_decimals(120.0, at(120.0, 4)), 3);
+    // The connector's own times, closer than the fps says.
+    assert_eq!(label_decimals(10.0, [0.30, 0.305, 0.31].into_iter()), 3);
+    for fps in [24.0, 30.0, 60.0, 120.0] {
+      let d = label_decimals(fps, at(fps, 8));
+      let l: std::collections::HashSet<String> = at(fps, 8).map(|t| format!("{t:.d$}")).collect();
+      assert_eq!(l.len(), 8, "{fps}");
+    }
   }
 
   /// A real clip (checked in: 4 s, 1280×720 H.264, a 440 Hz tone as
