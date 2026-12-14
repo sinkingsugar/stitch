@@ -189,6 +189,7 @@ const NO_SCRIPT = /Receiving end does not exist|Could not establish connection/;
 const BETWEEN = /Cannot access contents of the page|Frame with ID \d+ (was removed|is showing error page)|No frame with id/i;
 
 async function toPage(tabId, msg, frameId = 0) {
+  crashedCheck(tabId);
   const ask = () => chrome.tabs.sendMessage(tabId, msg, { frameId });
   try {
     return await ask();
@@ -348,8 +349,34 @@ async function attach(tabId) {
   attached.set(tabId, Date.now());
   // Dialogs and downloads are told as Page events.
   await chrome.debugger.sendCommand({ tabId }, "Page.enable", {}).catch(() => {});
+  // Inspector.targetCrashed is told to an attached client.
+  await chrome.debugger.sendCommand({ tabId }, "Inspector.enable", {}).catch(() => {});
   // A tab behind others behaves as focused (B0: fresh frames, input lands).
   await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+}
+
+// Tabs whose renderer died (issue 2xm2): tab -> { at, url, last }. Reads and
+// commands fail fast until the tab loads a page again.
+const crashed = new Map();
+const lastSent = new Map(); // tab -> the last CDP method sent
+const CRASH_GRACE_MS = 1500; // the crash page's own load is not a recovery
+
+function crashedCheck(tab) {
+  const c = crashed.get(tab);
+  if (!c) return;
+  throw new Error(`tab ${tab}'s page crashed (Chrome's renderer died${c.last ? ` after ${c.last}` : ""}): it shows Chrome's crash page; ` +
+    "reload it (browser_navigate or ask the user) before reading or acting");
+}
+
+async function markCrashed(tab, reason) {
+  if (crashed.has(tab)) return;
+  const url = (await chrome.tabs.get(tab).catch(() => null))?.url;
+  if (crashed.has(tab)) return;
+  const last = lastSent.get(tab);
+  crashed.set(tab, { at: Date.now(), url, last });
+  console.warn(`stitch: tab ${tab} crashed (${reason}) at ${url} after ${last}`);
+  await detach(tab);
+  event("crashed", { tab, url, reason, last });
 }
 
 async function detach(tabId) {
@@ -377,6 +404,7 @@ async function debuggerCall(tab, method, params) {
 // A screenshot that does not come in SHOT_TIMEOUT_MS: the tab is let go
 // (dropping the command Chrome still waits on) and the reason given.
 async function command(tab, method, params) {
+  lastSent.set(tab, method);
   const sent = chrome.debugger.sendCommand({ tabId: tab }, method, params);
   if (method !== "Page.captureScreenshot") return await sent;
   let timer;
@@ -395,6 +423,8 @@ async function command(tab, method, params) {
 }
 
 async function debuggerTry(tab, method, params) {
+  if (/^Page\.(navigate|reload)$/.test(method)) crashed.delete(tab);
+  else crashedCheck(tab);
   for (let tries = 0; ; tries++) {
     try {
       await attach(tab);
@@ -554,6 +584,7 @@ chrome.downloads.onCreated.addListener(async item => {
 chrome.debugger.onEvent.addListener((src, method, params) => {
   if (method === "Page.downloadWillBegin" && state.tabs[src.tabId]) begun.push({ tab: src.tabId, url: params.url, at: Date.now() });
   if (src.tabId == null || !state.tabs[src.tabId]) return;
+  if (method === "Inspector.targetCrashed") markCrashed(src.tabId, method);
   if (method === "Page.javascriptDialogOpening" || method === "Page.frameNavigated" && !params.frame?.parentId
     || method === "Page.downloadWillBegin" || method === "Page.fileChooserOpened") {
     event("cdp", { tab: src.tabId, method, params });
@@ -1062,6 +1093,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
     }
   }
   if (change.url) refused.delete(tabId);
+  const c = crashed.get(tabId);
+  if (c && Date.now() - c.at > CRASH_GRACE_MS && (change.status === "loading" || change.url && change.url !== c.url)) crashed.delete(tabId);
   if (change.url && state.tabs[tabId]) event("url", { tab: tabId, url: change.url });
 });
 

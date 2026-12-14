@@ -439,6 +439,55 @@ const cases = {
       w.close();
     }
   },
+  // Issue 2xm2: a crashed renderer left reads and commands to time out.
+  async "a crashed tab is detached, reported, fails fast and recovers on reload"() {
+    let onEvent, onUpdated;
+    const w = load({
+      slowMs: 0,
+      patch: c => {
+        onEvent = c.debugger.onEvent;
+        onUpdated = c.tabs.onUpdated;
+      },
+    });
+    try {
+      let r = await w.call("cdp", { tab: 7, method: "Input.dispatchMouseEvent", params: {} });
+      if (!r.ok) throw new Error(`failed: ${r.error}`);
+      await onEvent.ls[0]({ tabId: 7 }, "Inspector.targetCrashed", {});
+      await new Promise(ok => setTimeout(ok, 20));
+      if (w.log.at(-1) !== "detach") throw new Error(`not detached: ${w.log}`);
+      const ev = w.sent.find(m => m.t === "event" && m.kind === "crashed");
+      if (!ev || ev.tab !== 7 || ev.last !== "Input.dispatchMouseEvent") throw new Error(`no crashed event: ${JSON.stringify(ev)}`);
+      const t0 = Date.now();
+      r = await w.call("cdp", { tab: 7, method: "Input.dispatchMouseEvent", params: {} });
+      if (r.ok || !/page crashed/.test(r.error) || Date.now() - t0 > 500) throw new Error(`not failed fast: ${JSON.stringify(r)}`);
+      r = await w.call("page", { tab: 7, msg: { t: "info" } });
+      if (r.ok || !/page crashed/.test(r.error)) throw new Error(`page read not refused: ${JSON.stringify(r)}`);
+      await new Promise(ok => setTimeout(ok, 1600));
+      await onUpdated.ls[0](7, { status: "loading" }, { id: 7, url: "https://example.com/" });
+      r = await w.call("cdp", { tab: 7, method: "Input.dispatchMouseEvent", params: {} });
+      if (!r.ok) throw new Error(`no recovery: ${r.error}`);
+    } finally {
+      w.close();
+    }
+  },
+
+  // A target_closed detach on a live tab (another extension's frame) is not a crash.
+  async "a target_closed detach of a live tab is not a crash"() {
+    let onDetach;
+    const w = load({ slowMs: 0, patch: c => (onDetach = c.debugger.onDetach) });
+    try {
+      let r = await w.call("cdp", { tab: 7, method: "Input.dispatchMouseEvent", params: {} });
+      if (!r.ok) throw new Error(`failed: ${r.error}`);
+      await onDetach.ls[0]({ tabId: 7 }, "target_closed");
+      await new Promise(ok => setTimeout(ok, 20));
+      if (w.sent.some(m => m.t === "event" && m.kind === "crashed")) throw new Error("reported as crashed");
+      r = await w.call("cdp", { tab: 7, method: "Input.dispatchMouseEvent", params: {} });
+      if (!r.ok) throw new Error(`not usable after: ${r.error}`);
+    } finally {
+      w.close();
+    }
+  },
+
   // Issue dcez: two concurrent hello() calls (startup connect and a popup
   // enable) each found no id and made one, so a profile registered twice.
   async "concurrent hellos with no stored id share one profile id"() {

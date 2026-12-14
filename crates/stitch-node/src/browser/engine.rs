@@ -621,6 +621,24 @@ impl Engine {
             tab.dialog = ev.get("params").cloned();
           }
         }
+        "crashed" => {
+          let last = s(ev, "last");
+          eprintln!(
+            "stitch: tab {t} crashed ({}) at {} after {last}",
+            s(ev, "reason"),
+            s(ev, "url")
+          );
+          if let Some(tab) = tabs.get_mut(&t) {
+            tab.change(format!(
+              "the page crashed (Chrome's renderer died{}): reload it before reading or acting",
+              if last.is_empty() {
+                String::new()
+              } else {
+                format!(" after {last}")
+              }
+            ));
+          }
+        }
         _ => {}
       }
     }
