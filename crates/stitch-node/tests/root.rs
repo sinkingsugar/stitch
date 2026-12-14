@@ -5,6 +5,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request};
 use stitch_node::chat::{CUT_OFF, SUSPENDED, Unfinished};
@@ -2254,7 +2258,7 @@ async fn a_newer_client_restarts_the_node_once_it_is_idle() {
   ));
 
   // Idle from the start: it says so, and stops at once.
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let Reply::Hello {
     busy, restarting, ..
   } = hello_as(&data, "99.0.0/local-999").await

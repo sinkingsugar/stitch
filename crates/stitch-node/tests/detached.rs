@@ -6,6 +6,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
@@ -980,7 +984,7 @@ async fn a_restarted_node_resumes_and_finds_its_question() {
     .unwrap()
     .publish(&node_name, answer)
     .unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   let report = until("the report", || {
     records(&home, "report")
@@ -1039,7 +1043,7 @@ async fn a_thread_resumed_after_a_restart_replays_its_waiting_call() {
   node.wait().await.unwrap();
 
   // Back, it waits on the same question; the user answers it then.
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   tokio::time::sleep(Duration::from_secs(2)).await;
   assert_eq!(
@@ -1104,7 +1108,11 @@ async fn a_command_the_node_stops_in_twice_is_not_run_a_third_time() {
   };
   let mut thread = None;
   for n in 1..=2 {
-    let node = stitch_node::start(&data).await.unwrap();
+    let node = if n == 1 {
+      stitch_node::start(&data).await.unwrap()
+    } else {
+      restart(&data).await
+    };
     let mut c = Client::connect(&data).await.unwrap();
     if thread.is_none() {
       let Reply::Detached(t) = c
@@ -1138,7 +1146,7 @@ async fn a_command_the_node_stops_in_twice_is_not_run_a_third_time() {
     node.wait().await.unwrap();
   }
   let t = thread.unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   let report = until("the report", || {
     records(&home, "report")
@@ -1322,7 +1330,7 @@ async fn an_answer_from_a_node_whose_clock_is_behind_is_taken_up() {
     .unwrap()
     .publish_record(&answer)
     .unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   let report = until("the report", || {
     records(&home, "report")

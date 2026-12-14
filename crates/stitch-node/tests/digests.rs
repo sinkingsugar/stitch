@@ -9,6 +9,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
@@ -726,7 +730,7 @@ async fn the_sweep_digests_the_newest_first_short_threads_once_and_not_again_unt
   // trigger's, not the sweep's.)
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   c.chat(&chat(Some(&a), "more on alpha", &work), |_| None)
     .await

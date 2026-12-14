@@ -8,6 +8,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
@@ -1255,7 +1259,7 @@ async fn a_thread_is_told_once_after_a_restart_what_its_shells_ran_was_cut() {
   // The node stops with both commands running, and starts again.
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   until("the thread told of what was cut", || {
     requests_of(&sent, "CUT-SHELLS").len() >= 4
   })
@@ -1271,7 +1275,7 @@ async fn a_thread_is_told_once_after_a_restart_what_its_shells_ran_was_cut() {
   let mut c = Client::connect(&data).await.unwrap();
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   tokio::time::sleep(Duration::from_secs(3)).await;
   assert_eq!(requests_of(&sent, "CUT-SHELLS").len(), 4);
   let mut c = Client::connect(&data).await.unwrap();

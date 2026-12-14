@@ -7,6 +7,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
@@ -793,7 +797,7 @@ async fn wake_ups_survive_a_restart() {
     tokio::time::sleep(left.unsigned_abs() + Duration::from_secs(1)).await;
   }
 
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   until("the three wake-ups' turns", || {
     (sent.lock().unwrap().len() >= 9).then_some(())

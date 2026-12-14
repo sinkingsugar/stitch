@@ -9,6 +9,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
@@ -757,7 +761,7 @@ async fn the_filing_limit_outlives_a_restart() {
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   let refused = issue(&mut c, input(10)).await.unwrap_err();
   assert!(refused.contains("this node filed 10 issues"), "{refused}");

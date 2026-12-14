@@ -10,6 +10,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
@@ -499,7 +503,7 @@ async fn memories_cross_threads_and_survive_a_restart() {
   // A restarted node folds the same memory from the records.
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   assert!(facts(&mut c, n).await >= n);
   c.request(&Request::Stop).await.unwrap();
@@ -1134,7 +1138,7 @@ async fn inspect_penalize_and_forget_across_node_restart() {
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   let Reply::Lines(restarted) = c
     .request(&Request::MemoryRecall {
