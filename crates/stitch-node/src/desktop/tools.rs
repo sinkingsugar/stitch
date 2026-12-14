@@ -663,10 +663,9 @@ async fn handoff(
 
   let ask = async {
     if let Some(approver) = &ctx.asker.approver {
-      let d = approver(req).await;
-      Some(d.allow)
+      Some(approver(req).await)
     } else {
-      std::future::pending::<Option<bool>>().await
+      std::future::pending::<Option<crate::tools::Decision>>().await
     }
   };
 
@@ -703,7 +702,7 @@ async fn handoff(
       }
     }
     ans = ask => {
-      if ans == Some(true) {
+      if ans.as_ref().is_some_and(|d| d.allow) {
         started.finish(true, None, "handed back".into());
         ToolOutcome::ok(format!(
           "The user marked the desktop handoff on `{}` ({}) as done. Capture a fresh screenshot with desktop_capture before acting.",
@@ -711,10 +710,23 @@ async fn handoff(
         ))
       } else {
         started.finish(false, None, "handoff declined".into());
-        ToolOutcome::err(format!(
-          "The user declined the desktop handoff on `{}`.",
-          started.target.id
-        ))
+        // The system declines too (a question that could not be recorded,
+        // one withdrawn): its reason, not the user's name.
+        let why = ans.and_then(|d| d.reason).filter(|r| !r.is_empty());
+        ToolOutcome::err(match why {
+          Some(r) if r.starts_with("the approval could not be recorded") || r.starts_with("withdrawn") => format!(
+            "The desktop handoff on `{}` was not shown to the user: {r}.",
+            started.target.id
+          ),
+          Some(r) => format!(
+            "The user declined the desktop handoff on `{}`: {r}",
+            started.target.id
+          ),
+          None => format!(
+            "The user declined the desktop handoff on `{}`.",
+            started.target.id
+          ),
+        })
       }
     }
     _ = timeout => {

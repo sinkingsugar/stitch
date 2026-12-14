@@ -751,7 +751,7 @@ pub(crate) fn attention(s: &Arc<Shared>) -> Value {
 /// Typed desktop handoff metadata from a question record's frontmatter.
 /// Never inferred from display text (`command` or `title`).
 fn desktop_handoff_of(fields: &Value) -> Option<Value> {
-  if fields.get("kind").and_then(Value::as_str) != Some("desktop_handoff") {
+  if fields.get("question_kind").and_then(Value::as_str) != Some("desktop_handoff") {
     return None;
   }
   let node = fields.get("handoff_node").and_then(Value::as_str)?;
@@ -1417,7 +1417,7 @@ mod tests {
 
     let typed = json!({
       "approval": true,
-      "kind": "desktop_handoff",
+      "question_kind": "desktop_handoff",
       "handoff_node": "desktop",
       "handoff_id": "dh-1",
       "handoff_target": "window:0x1",

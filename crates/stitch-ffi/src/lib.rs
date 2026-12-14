@@ -4371,7 +4371,7 @@ impl Stitch {
           }),
         kind: r
           .fields
-          .get("kind")
+          .get("question_kind")
           .and_then(|k| k.as_str())
           .map(str::to_owned),
         handoff_node: r

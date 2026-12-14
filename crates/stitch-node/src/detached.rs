@@ -1176,7 +1176,7 @@ impl Drop for Prompted {
 /// reuse an earlier handoff's question record, and an ordinary approval must
 /// never match a desktop handoff question.
 fn question_matches_request(fields: &Value, req: &ApprovalRequest) -> bool {
-  let q_kind = fields.get("kind").and_then(Value::as_str);
+  let q_kind = fields.get("question_kind").and_then(Value::as_str);
   match &req.desktop_handoff {
     Some(dh) => {
       q_kind == Some("desktop_handoff")
@@ -1285,7 +1285,7 @@ async fn ask_and_wait_inner(
       }
       if let Some(dh) = &req.desktop_handoff {
         draft = draft
-          .field("kind", "desktop_handoff")?
+          .field("question_kind", "desktop_handoff")?
           .field("handoff_node", dh.node.as_str())?
           .field("handoff_id", dh.handoff.as_str())?
           .field("handoff_target", dh.target.as_str())?;
@@ -4383,6 +4383,79 @@ mod tests {
     node.stop().await.unwrap();
   }
 
+  /// Issue 2026-12-12T200101Z-beast-8cpa: a desktop handoff's question was
+  /// written with a `kind` field, which a record reserves, so recording it
+  /// failed and `ask` declined at once ("the approval could not be
+  /// recorded"), which the tool reported as the user declining. The
+  /// question is recorded, typed, and waits for the user.
+  #[tokio::test]
+  async fn a_desktop_handoff_question_is_recorded_and_waits_for_the_user() {
+    use crate::tools::DesktopHandoffAsk;
+    use stitch_records::{Author, Draft};
+    let dir = tempfile::tempdir().unwrap();
+    let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+    crate::config::Config {
+      node: Some("mbp".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let root = RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home).unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    let thread = root
+      .publish(
+        &me,
+        Draft::new(kinds::THREAD, Author::user(me.clone()))
+          .unwrap()
+          .field("title", "Handoff")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    s.state().index.lock().unwrap().refresh(&root).unwrap();
+    let mut req = ApprovalRequest::new(thread.clone(), "desktop".into(), "Your turn".into());
+    req.user_only = true;
+    req.desktop_handoff = Some(DesktopHandoffAsk {
+      node: "mbp".into(),
+      handoff: "dh-1".into(),
+      target: "display:default".into(),
+    });
+    let task = {
+      let (s, root) = (s.clone(), root.clone());
+      tokio::spawn(async move { ask(&s, &root, req, None, None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+      !task.is_finished(),
+      "declined without the user: {:?}",
+      task.await.map(|d| d.reason)
+    );
+    let open = open_questions(&s, &root, &thread).unwrap();
+    assert_eq!(open.len(), 1, "one open question");
+    assert_eq!(
+      open[0].fields.get("question_kind").and_then(Value::as_str),
+      Some("desktop_handoff")
+    );
+    assert_eq!(
+      open[0].fields.get("handoff_id").and_then(Value::as_str),
+      Some("dh-1")
+    );
+    task.abort();
+    node.stop().await.unwrap();
+  }
+
   /// A turn that ends done with a wake-up of its own to come is not its
   /// thread's last word: its report is kept, waking nobody; the turn its
   /// wake-up fired (that firing in flight, its schedule not ended yet) and
@@ -4577,7 +4650,7 @@ mod chat_steps_tests {
     let thread: RecordId = "2026-12-02T140000Z-desktop-test".parse().unwrap();
     let old_handoff_fields = json!({
       "approval": true,
-      "kind": "desktop_handoff",
+      "question_kind": "desktop_handoff",
       "handoff_node": "desktop",
       "handoff_id": "dh-1",
       "handoff_target": "window:0x1",
