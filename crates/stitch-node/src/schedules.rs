@@ -1194,8 +1194,13 @@ pub(crate) async fn run_check(
     .and_then(|c| c.check_secs)
     .unwrap_or(120);
   let read_only = sch.read_only;
+  // An embedded node's checks are pure Otter (`crate::embedded`).
+  let rule = s.embedded.is_some().then(crate::embedded::check_rule);
   tokio::task::spawn_blocking(move || {
-    let req = crate::otter::language::Request::parse(&input, &dir)?;
+    let mut req = crate::otter::language::Request::parse(&input, &dir)?;
+    if rule.is_some() {
+      req.shards = rule;
+    }
     let cancel = otter_core::CancelToken::new();
     crate::otter::language::check_value(&req, &dir, read_only, Duration::from_secs(secs), &cancel)
   })

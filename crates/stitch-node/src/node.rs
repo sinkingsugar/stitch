@@ -426,8 +426,10 @@ impl NodeHandle {
     let shared = self.shared.clone();
     async move {
       // Connections kept from before may be dead: dialed afresh.
-      shared.net.forget_connections();
-      shared.net.endpoint().network_change().await
+      if let Some(net) = shared.net() {
+        net.forget_connections();
+        net.endpoint().network_change().await
+      }
     }
   }
 
@@ -447,7 +449,14 @@ type McpGrants = std::collections::BTreeMap<String, Vec<String>>;
 pub(crate) struct Shared {
   pub(crate) data: PathBuf,
   pub(crate) config: Config,
-  pub(crate) net: Net,
+  /// The peer-to-peer link (`Shared::net`): `None` on an embedded node
+  /// (`crate::embedded`), which has no endpoint and no peers.
+  net: Option<Net>,
+  /// Its records, index and peers (the link's, on a node that has one).
+  node_state: Arc<NodeState>,
+  /// What an embedded node was started with (`crate::embedded`): its
+  /// provider, its host's tools and prompt. `None` on every other node.
+  pub(crate) embedded: Option<Arc<crate::embedded::Embedding>>,
   pub(crate) shutdown: watch::Sender<bool>,
   pub(crate) shells: Arc<Shells>,
   pub(crate) detached: crate::detached::Detachments,
@@ -579,7 +588,20 @@ impl Shared {
   }
 
   pub(crate) fn state(&self) -> &Arc<NodeState> {
-    self.net.state()
+    &self.node_state
+  }
+
+  /// The peer-to-peer link; `None` on an embedded node, which reaches no
+  /// peer (`crate::embedded`).
+  pub(crate) fn net(&self) -> Option<&Net> {
+    self.net.as_ref()
+  }
+
+  /// `net`, or the error an embedded node answers what needs a peer with.
+  pub(crate) fn need_net(&self) -> Result<&Net> {
+    self
+      .net()
+      .ok_or_else(|| Error::Config(crate::embedded::NO_NETWORK.into()))
   }
 
   /// A receiver that changes when the node stops.
@@ -1149,7 +1171,9 @@ impl Shared {
       // view the app lent (the default local shell); on a desktop, in
       // headless Chrome (`host: "linux"`), not for a fixer nor an app's
       // thread. Offered once its plugin is installed.
-      guest: if stitch_shell::CAN_SPAWN && (fixer || app.is_some() || thread.is_none()) {
+      guest: if self.embedded.is_some()
+        || stitch_shell::CAN_SPAWN && (fixer || app.is_some() || thread.is_none())
+      {
         None
       } else {
         crate::guest::for_node(&self.data, &self.config)
@@ -1231,6 +1255,7 @@ impl Shared {
       asks_more_steps: false,
       guard,
       ceiling,
+      host: self.embedded.as_ref().map(|e| e.tools.clone()),
     }
   }
 
@@ -1932,6 +1957,11 @@ impl Shared {
 
   /// The system prompt for a new thread, with its context.
   pub(crate) fn system_prompt(&self, detached: bool, context: &str) -> String {
+    // An embedded node's threads have its host's prompt alone: nothing of
+    // Stitch's, the machine's or the user's (`crate::embedded`).
+    if let Some(e) = &self.embedded {
+      return e.system.clone();
+    }
     let state = self.state();
     let mut out = crate::prompt::root(
       state.home().as_ref(),
@@ -1957,6 +1987,11 @@ impl Shared {
     selection: &Selection,
     thread: Option<&RecordId>,
   ) -> String {
+    // An embedded node's threads read no instructions nor skills: its
+    // host's prompt says all (`crate::embedded`).
+    if self.embedded.is_some() {
+      return String::new();
+    }
     let home = self.state().home();
     let top = self.place_dir(place);
     // A skill's lazy tools are named in its line (design §2.17).
@@ -2960,7 +2995,7 @@ fn raise_open_files() {
 pub async fn start(data: &Path) -> Result<NodeHandle> {
   std::fs::create_dir_all(data).map_err(Error::io(data.display()))?;
   let lock = lock_settled(data, LOCK_SETTLE).await?;
-  start_inner(data, lock).await
+  start_inner(data, NodeLock(lock), None).await
 }
 
 /// How long `start` lets a busy lock come free before it says another
@@ -3009,13 +3044,34 @@ pub fn lock_wait(data: &Path, timeout: Option<Duration>) -> Result<NodeLock> {
 
 /// `start`, with the lock already taken (`lock_wait`).
 pub async fn start_locked(data: &Path, lock: NodeLock) -> Result<NodeHandle> {
-  start_inner(data, lock.0).await
+  start_inner(data, lock, None).await
 }
 
-async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
-  let _ = crate::selfimprove::NODE_STARTED.set(std::time::Instant::now());
-  raise_open_files();
-  let socket = if cfg!(mobile) {
+/// Starts an embedded node (`crate::embedded::start`, which set up `data`).
+pub(crate) async fn start_embedded(
+  data: &Path,
+  embedding: Arc<crate::embedded::Embedding>,
+) -> Result<NodeHandle> {
+  let lock = lock_settled(data, LOCK_SETTLE).await?;
+  start_inner(data, NodeLock(lock), Some(embedding)).await
+}
+
+/// Starts a node: the user's own (`embedded` none), with all it runs, or
+/// an embedded one (`crate::embedded`), with only its threads and the
+/// services its options name: no socket, endpoint, peers, apps' server,
+/// signal handler nor process-wide setting.
+async fn start_inner(
+  data: &Path,
+  NodeLock(lock): NodeLock,
+  embedded: Option<Arc<crate::embedded::Embedding>>,
+) -> Result<NodeHandle> {
+  let personal = embedded.is_none();
+  let embedded_services = embedded.as_ref().map(|e| e.services);
+  if personal {
+    let _ = crate::selfimprove::NODE_STARTED.set(std::time::Instant::now());
+    raise_open_files();
+  }
+  let socket = if cfg!(mobile) || !personal {
     None
   } else {
     Some(socket_path(data)?)
@@ -3086,18 +3142,26 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
       _ => BlobPolicy::All,
     },
   };
+  // An embedded node has no peers, and keeps no list of them.
+  let peers = if personal {
+    Peers::load(&peers_path)?
+  } else {
+    Peers::default()
+  };
   let mut state = NodeState::new(
     node,
     roots,
     index,
     BlobStore::open(&data.join("blobs"))?,
-    Peers::load(&peers_path)?,
-    Some(peers_path),
+    peers,
+    personal.then_some(peers_path),
     policy,
   )
-  .with_projects(data.join("projects"))
-  // Peer identity v2 only once a fleet is pinned there (design §2.6).
-  .with_identity(&data.join("identity"))?;
+  .with_projects(data.join("projects"));
+  if personal {
+    // Peer identity v2 only once a fleet is pinned there (design §2.6).
+    state = state.with_identity(&data.join("identity"))?;
+  }
   // A peer's sync that brought records: answers, cancellations,
   // assignments and memory for this node.
   let (synced, mut arrived) = mpsc::unbounded_channel::<()>();
@@ -3138,25 +3202,32 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
       let _ = changed.send(c.clone());
     });
   state.hold_projects()?;
-  let discovery = match config.discovery.as_deref() {
-    Some("local") => Discovery::Local,
-    _ => Discovery::N0,
+  let state = Arc::new(state);
+  // An embedded node has no key, no endpoint and no link: it binds nothing.
+  let (net, endpoint_id) = if personal {
+    let discovery = match config.discovery.as_deref() {
+      Some("local") => Discovery::Local,
+      _ => Discovery::N0,
+    };
+    let key = load_or_create_key(&data.join("node.key"))?;
+    let endpoint = bind(key, discovery, config.port).await?;
+    let endpoint_id = endpoint.id().to_string();
+    let own_endpoint = endpoint.id();
+    let net = Net::spawn(endpoint, state.clone());
+    // Peer identity v2: a pinned node says where to dial it (its route,
+    // signed by its bundle), once per new endpoint.
+    {
+      let st = net.state().clone();
+      tokio::task::spawn_blocking(move || {
+        if let Err(e) = st.ensure_route(own_endpoint) {
+          eprintln!("identity: publishing this node's route: {e}");
+        }
+      });
+    }
+    (Some(net), endpoint_id)
+  } else {
+    (None, String::new())
   };
-  let key = load_or_create_key(&data.join("node.key"))?;
-  let endpoint = bind(key, discovery, config.port).await?;
-  let endpoint_id = endpoint.id().to_string();
-  let own_endpoint = endpoint.id();
-  let net = Net::spawn(endpoint, Arc::new(state));
-  // Peer identity v2: a pinned node says where to dial it (its route,
-  // signed by its bundle), once per new endpoint.
-  {
-    let st = net.state().clone();
-    tokio::task::spawn_blocking(move || {
-      if let Err(e) = st.ensure_route(own_endpoint) {
-        eprintln!("identity: publishing this node's route: {e}");
-      }
-    });
-  }
 
   let listener = match &socket {
     Some(socket) => {
@@ -3174,9 +3245,10 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
   };
   let (shutdown, mut stopped) = watch::channel(false);
   // SIGTERM (`stitch node stop` when the socket cannot be used, launchd,
-  // systemd) stops the node as cleanly as a Stop request.
+  // systemd) stops the node as cleanly as a Stop request. An embedded
+  // node leaves the process's signals to its application.
   #[cfg(unix)]
-  {
+  if personal {
     let stop = shutdown.clone();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
       .map_err(Error::io("SIGTERM handler"))?;
@@ -3230,13 +3302,15 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     .unwrap_or_default();
   let vault = Arc::new(crate::secrets::Vault::default());
   {
-    let index = net.state().index.lock().expect("index lock");
+    let index = state.index.lock().expect("index lock");
     vault.reload(data, &config, Some(&index));
   }
   let shared = Arc::new(Shared {
     data: data.to_owned(),
     config,
     net,
+    node_state: state,
+    embedded,
     shutdown: shutdown.clone(),
     shells: Arc::new(Shells::default()),
     detached: Default::default(),
@@ -3285,9 +3359,9 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
   });
   let _ = shared.detached.since.set(jiff::Timestamp::now());
   // Apps in a browser on this machine; a node that cannot have its port
-  // runs on without.
+  // runs on without. None on an embedded node.
   #[cfg(not(mobile))]
-  {
+  if personal {
     let port = shared
       .config
       .apps
@@ -3307,17 +3381,19 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
       Err(e) => eprintln!("{e}"),
     }
   }
-  // A dashboard pinned from an older built-in moves to this one's.
-  match crate::apps::live::upgrade_dashboard(&shared) {
-    Ok(true) => crate::apps::sync_home(&shared),
-    Ok(false) => {}
-    Err(e) => eprintln!("apps: the dashboard not moved to this version: {e}"),
-  }
-  // The web client (design §2.24) is pinned, or moved to this build's.
-  match crate::apps::live::ensure_client(&shared) {
-    Ok(true) => crate::apps::sync_home(&shared),
-    Ok(false) => {}
-    Err(e) => eprintln!("apps: the web client not pinned: {e}"),
+  if personal {
+    // A dashboard pinned from an older built-in moves to this one's.
+    match crate::apps::live::upgrade_dashboard(&shared) {
+      Ok(true) => crate::apps::sync_home(&shared),
+      Ok(false) => {}
+      Err(e) => eprintln!("apps: the dashboard not moved to this version: {e}"),
+    }
+    // The web client (design §2.24) is pinned, or moved to this build's.
+    match crate::apps::live::ensure_client(&shared) {
+      Ok(true) => crate::apps::sync_home(&shared),
+      Ok(false) => {}
+      Err(e) => eprintln!("apps: the web client not pinned: {e}"),
+    }
   }
   // A background job tells its thread when it ends; a person's typing is
   // woven into a running loop only.
@@ -3366,7 +3442,9 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     }));
   // App services (design §2.10): a peer's tunnel to a service of an app,
   // checked against the grant here, connected on this node's loopback.
-  crate::apps::lifecycle::resume(&shared);
+  if personal {
+    crate::apps::lifecycle::resume(&shared);
+  }
   let weak_svc = Arc::downgrade(&shared);
   shared.state().set_svc_handler(Box::new(move |_peer, open| {
     let s = weak_svc.clone();
@@ -3401,7 +3479,7 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
   // App containers an earlier run of this node left (conmon keeps them
   // past a crash): removed, this node's only (design §2.23).
   #[cfg(target_os = "linux")]
-  {
+  if personal {
     let s = shared.clone();
     tokio::spawn(async move {
       let n = crate::apps::containers::storage::clean_at_start(&s).await;
@@ -3453,95 +3531,102 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     let s = shared.clone();
     tokio::spawn(async move { crate::delete::honour(&s).await });
   }
-  // The schedules pinned here fire as they come due (design §2.3).
-  tokio::spawn(crate::schedules::run(shared.clone(), shutdown.subscribe()));
-  // Loose ends: the free gate hourly, a model only on what it lets
-  // through (design §2.10).
-  tokio::spawn(crate::loose::run(shared.clone(), shutdown.subscribe()));
-  // Digests' backfill: what has none or a stale one, a few minutes after
-  // the start and hourly (design §2.25).
-  tokio::spawn(crate::digests::run(shared.clone(), shutdown.subscribe()));
-  // Secrets: keys stored before listed, what arrived while stopped opened,
-  // what nodes paired since lack sealed for them (design §2.19).
-  {
-    let s = shared.clone();
-    tokio::spawn(async move { crate::secrets::after_sync(&s).await });
+  // The schedules pinned here fire as they come due (design §2.3); on an
+  // embedded node, when its options name them.
+  if embedded_services.is_none_or(|e| e.schedules) {
+    tokio::spawn(crate::schedules::run(shared.clone(), shutdown.subscribe()));
   }
-  // Replies the rooms here were owed when the node stopped (design
-  // §2.27): settled, or kept for the syncs to come.
-  {
-    let s = shared.clone();
-    tokio::spawn(async move { crate::rooms::sweep(&s).await });
-  }
-  // What this node shares, published: its shared servers start for it;
-  // published again as their tools change or a failed one is retried.
-  tokio::spawn(crate::remote::follow(shared.clone(), shutdown.subscribe()));
-  {
-    let s = shared.clone();
-    let mut stop = shutdown.subscribe();
-    tokio::spawn(async move {
-      loop {
-        tokio::select! {
-          got = arrived.recv() => {
-            if got.is_none() {
-              break;
+  // What a node of the user's fleet runs besides: none of it on an
+  // embedded node, which has no peers, no apps and no user to tell.
+  if personal {
+    // Loose ends: the free gate hourly, a model only on what it lets
+    // through (design §2.10).
+    tokio::spawn(crate::loose::run(shared.clone(), shutdown.subscribe()));
+    // Digests' backfill: what has none or a stale one, a few minutes after
+    // the start and hourly (design §2.25).
+    tokio::spawn(crate::digests::run(shared.clone(), shutdown.subscribe()));
+    // Secrets: keys stored before listed, what arrived while stopped opened,
+    // what nodes paired since lack sealed for them (design §2.19).
+    {
+      let s = shared.clone();
+      tokio::spawn(async move { crate::secrets::after_sync(&s).await });
+    }
+    // Replies the rooms here were owed when the node stopped (design
+    // §2.27): settled, or kept for the syncs to come.
+    {
+      let s = shared.clone();
+      tokio::spawn(async move { crate::rooms::sweep(&s).await });
+    }
+    // What this node shares, published: its shared servers start for it;
+    // published again as their tools change or a failed one is retried.
+    tokio::spawn(crate::remote::follow(shared.clone(), shutdown.subscribe()));
+    {
+      let s = shared.clone();
+      let mut stop = shutdown.subscribe();
+      tokio::spawn(async move {
+        loop {
+          tokio::select! {
+            got = arrived.recv() => {
+              if got.is_none() {
+                break;
+              }
+              // One pass for a burst of sessions.
+              while arrived.try_recv().is_ok() {}
+              crate::weave::after_sync(&s).await;
             }
-            // One pass for a burst of sessions.
-            while arrived.try_recv().is_ok() {}
-            crate::weave::after_sync(&s).await;
+            _ = stop.changed() => break,
           }
-          _ = stop.changed() => break,
         }
-      }
-    });
-  }
+      });
+    }
 
-  // Zero-touch migration to Peer identity v2, when trusted configuration
-  // names a seed (design §2.6): nothing otherwise.
-  tokio::spawn(crate::fleet_migrate::run(
-    shared.clone(),
-    told,
-    shutdown.subscribe(),
-  ));
-  // Every change pushed to the peers within seconds (design §2.6); what
-  // another process indexed found by polling.
-  tokio::spawn(push_changes(shared.clone(), changes, shutdown.subscribe()));
-  {
-    let s = shared.clone();
-    let mut stop = shutdown.subscribe();
-    tokio::spawn(async move {
-      let mut tick = tokio::time::interval(POLL_CHANGES);
-      loop {
-        tokio::select! {
-          _ = tick.tick() => {
-            let st = s.state().clone();
-            let _ = tokio::task::spawn_blocking(move || {
-              st.index.lock().expect("index lock").poll_changes()
-            })
-            .await;
+    // Zero-touch migration to Peer identity v2, when trusted configuration
+    // names a seed (design §2.6): nothing otherwise.
+    tokio::spawn(crate::fleet_migrate::run(
+      shared.clone(),
+      told,
+      shutdown.subscribe(),
+    ));
+    // Every change pushed to the peers within seconds (design §2.6); what
+    // another process indexed found by polling.
+    tokio::spawn(push_changes(shared.clone(), changes, shutdown.subscribe()));
+    {
+      let s = shared.clone();
+      let mut stop = shutdown.subscribe();
+      tokio::spawn(async move {
+        let mut tick = tokio::time::interval(POLL_CHANGES);
+        loop {
+          tokio::select! {
+            _ = tick.tick() => {
+              let st = s.state().clone();
+              let _ = tokio::task::spawn_blocking(move || {
+                st.index.lock().expect("index lock").poll_changes()
+              })
+              .await;
+            }
+            _ = stop.changed() => break,
           }
-          _ = stop.changed() => break,
         }
-      }
-    });
-  }
+      });
+    }
 
-  let interval = shared.config.sync_interval_secs.unwrap_or(300);
-  if interval > 0 {
-    let s = shared.clone();
-    let mut stop = shutdown.subscribe();
-    tokio::spawn(async move {
-      let mut tick = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(10),
-        Duration::from_secs(interval),
-      );
-      loop {
-        tokio::select! {
-          _ = tick.tick() => { sync_all(&s, None).await; }
-          _ = stop.changed() => break,
+    let interval = shared.config.sync_interval_secs.unwrap_or(300);
+    if interval > 0 {
+      let s = shared.clone();
+      let mut stop = shutdown.subscribe();
+      tokio::spawn(async move {
+        let mut tick = tokio::time::interval_at(
+          tokio::time::Instant::now() + Duration::from_secs(10),
+          Duration::from_secs(interval),
+        );
+        loop {
+          tokio::select! {
+            _ = tick.tick() => { sync_all(&s, None).await; }
+            _ = stop.changed() => break,
+          }
         }
-      }
-    });
+      });
+    }
   }
 
   let sock = socket.clone();
@@ -3591,8 +3676,10 @@ async fn start_inner(data: &Path, lock: std::fs::File) -> Result<NodeHandle> {
     // No more questions from other nodes, and those being answered lose
     // their asker (what they run is dropped), before the servers stop,
     // which then start for nothing (`Mcp::stop_all`).
-    shared.net.forget_connections();
-    shared.net.endpoint().close().await;
+    if let Some(net) = shared.net() {
+      net.forget_connections();
+      net.endpoint().close().await;
+    }
     shared.web.shutdown().await;
     shared.mcp.stop_all().await;
     // What runs in threads' shells is cut: each is told at the next start.
@@ -3784,7 +3871,8 @@ async fn sync_peers(
   };
   futures_util::future::join_all(peers.iter().map(|peer| async move {
     let addr = peer.addr().map_err(|e| e.to_string())?;
-    match tokio::time::timeout(SYNC_LIMIT, s.net.sync_peer(&addr, repos, how)).await {
+    let net = s.net().ok_or(crate::embedded::NO_NETWORK)?;
+    match tokio::time::timeout(SYNC_LIMIT, net.sync_peer(&addr, repos, how)).await {
       Err(_) => Err(format!("still syncing after {}s", SYNC_LIMIT.as_secs())),
       Ok(Err(stitch_net::AskError::Unreachable(e))) => Err(e),
       Ok(Err(stitch_net::AskError::Failed(e))) => Err(e.to_string()),
@@ -4334,16 +4422,16 @@ pub(crate) async fn fetch_blobs(s: &Shared, hashes: &[BlobHash]) -> usize {
     .iter()
     .filter_map(|p| p.addr().ok())
     .collect();
-  if peers.is_empty() {
+  let Some(net) = s.net().filter(|_| !peers.is_empty()) else {
     return 0;
-  }
+  };
   let (mut got, mut next) = (0, hashes.iter());
   let mut running = FuturesUnordered::new();
   loop {
     while running.len() < BLOB_FETCHES
       && let Some(h) = next.next()
     {
-      running.push(s.net.fetch_blob_any(&peers, h, BLOB_FIND));
+      running.push(net.fetch_blob_any(&peers, h, BLOB_FIND));
     }
     match running.next().await {
       Some(Ok(true)) => got += 1,
@@ -4365,11 +4453,11 @@ pub(crate) async fn fetch_blob_capped(s: &Shared, hash: &BlobHash, max_bytes: u6
     .iter()
     .filter_map(|p| p.addr().ok())
     .collect();
-  if peers.is_empty() {
+  let Some(net) = s.net().filter(|_| !peers.is_empty()) else {
     return false;
-  }
+  };
   matches!(
-    s.net
+    net
       .fetch_blob_any_max(&peers, hash, BLOB_FIND, max_bytes)
       .await,
     Ok(true)
@@ -5899,13 +5987,12 @@ pub(crate) async fn peer_place(
   let Ok(Ok(Some(peer))) = tokio::task::spawn_blocking(move || state.find_peer(&name)).await else {
     return Ok(None);
   };
-  let Ok(addr) = peer.addr() else {
+  let (Ok(addr), Some(net)) = (peer.addr(), s.net()) else {
     return Ok(None);
   };
   let question = postcard::to_stdvec(&Question::Place(path.to_owned()))
     .map_err(|e| Error::Protocol(e.to_string()))?;
-  let Ok(Ok(asked)) =
-    tokio::time::timeout(Duration::from_secs(15), s.net.ask(addr, question)).await
+  let Ok(Ok(asked)) = tokio::time::timeout(Duration::from_secs(15), net.ask(addr, question)).await
   else {
     return Ok(None);
   };
@@ -5928,9 +6015,12 @@ async fn peer_models(s: &Arc<Shared>, node: &str) -> Result<Reply> {
   let question =
     postcard::to_stdvec(&Question::Models).map_err(|e| Error::Protocol(e.to_string()))?;
   // The peer asks each of its providers, for 15 seconds at most.
-  let asked = tokio::time::timeout(Duration::from_secs(30), s.net.ask(peer.addr()?, question))
-    .await
-    .map_err(|_| Error::Config(format!("{node} did not answer in time")))??;
+  let asked = tokio::time::timeout(
+    Duration::from_secs(30),
+    s.need_net()?.ask(peer.addr()?, question),
+  )
+  .await
+  .map_err(|_| Error::Config(format!("{node} did not answer in time")))??;
   postcard::from_bytes(&asked).map_err(|e| Error::Protocol(format!("{node}'s answer: {e}")))
 }
 
@@ -6081,6 +6171,14 @@ where
       .await;
       return Ok(());
     }
+    if s.embedded.as_ref().is_some_and(|e| !e.services.schedules) {
+      let _ = crate::events::refuse(
+        &mut w,
+        "this embedded node runs no schedules nor subscriptions (`Services::schedules`)",
+      )
+      .await;
+      return Ok(());
+    }
     return crate::events::serve(s, r, w).await;
   }
   let (tx, mut rx) = mpsc::unbounded_channel::<Reply>();
@@ -6196,7 +6294,8 @@ where
       },
       _ = stopping.wait_for(|stopped| *stopped) => break,
     };
-    let refused = crate::fixer::refuses(s, &who, &req);
+    let refused =
+      crate::fixer::refuses(s, &who, &req).or_else(|| crate::embedded::refuses(s, &req));
     // What ends the connection (and the node) now.
     if refused.is_none() {
       match &req {
@@ -7004,7 +7103,7 @@ where
           let wanted = node.unwrap_or_default();
           match screen_peer_addr(s, &wanted).await {
             Err(e) => Err(e),
-            Ok(addr) => match s.net.open_screen(addr).await {
+            Ok(addr) => match s.need_net()?.open_screen(addr).await {
               Err(e) => Err(Error::Config(format!("cannot reach {wanted} for screen: {e}"))),
               Ok(mut stream) => {
                 let res = async {
@@ -7137,7 +7236,7 @@ where
           let wanted = node.unwrap_or_default();
           match screen_peer_addr(s, &wanted).await {
             Err(e) => Err(e),
-            Ok(addr) => match s.net.open_screen(addr).await {
+            Ok(addr) => match s.need_net()?.open_screen(addr).await {
               Err(e) => Err(Error::Config(format!("cannot reach {wanted} for screen: {e}"))),
               Ok(mut stream) => {
                 if let Err(e) = stream
@@ -7483,7 +7582,7 @@ where
             "no home workspace here: a node that joins would be trusted by this node only, and get nothing to sync".into(),
           ))
         } else {
-          let ticket = s.net.invite(Duration::from_secs(ttl_secs), None);
+          let ticket = s.need_net()?.invite(Duration::from_secs(ttl_secs), None);
           Ok(Reply::Ticket(ticket.to_string()))
         }
       }
@@ -7498,7 +7597,7 @@ where
           Err(Error::Config("no home workspace here".into()))
         } else {
           let ticket = s
-            .net
+            .need_net()?
             .invite2(Duration::from_secs(ttl_secs), existing, None)?;
           Ok(Reply::Ticket(ticket.to_string()))
         }
@@ -7699,7 +7798,7 @@ where
         };
         Ok(Reply::Status {
           node: state.node.to_string(),
-          endpoint: s.net.endpoint().id().to_string(),
+          endpoint: s.net().map(|n| n.endpoint().id().to_string()).unwrap_or_default(),
           repos: state.roots().iter().map(|r| r.repo().to_string()).collect(),
           peers: peers.into_iter().map(|p| p.name).collect(),
           build: crate::build().to_owned(),

@@ -418,7 +418,10 @@ async fn call_on(
   let Ok(bytes) = postcard::to_stdvec(&question) else {
     return ToolOutcome::err("the call could not be encoded");
   };
-  let asked = match s.net.ask_within(addr, bytes, CONNECT).await {
+  let Some(net) = s.net() else {
+    return unreachable(crate::embedded::NO_NETWORK);
+  };
+  let asked = match net.ask_within(addr, bytes, CONNECT).await {
     Ok(a) => a,
     Err(stitch_net::AskError::Unreachable(why)) => return unreachable(&why),
     Err(stitch_net::AskError::Failed(e)) => {

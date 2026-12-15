@@ -617,7 +617,10 @@ async fn tunnel(
   let addr = peer
     .addr()
     .map_err(|e| (502, "unreachable", format!("node {node}: {e}")))?;
-  match s.net.open_svc(addr, open).await {
+  let Some(net) = s.net() else {
+    return Err((502, "unreachable", crate::embedded::NO_NETWORK.to_owned()));
+  };
+  match net.open_svc(addr, open).await {
     Ok(t) => Ok(Box::new(t)),
     Err(SvcError::Unreachable(why)) => Err((
       502,

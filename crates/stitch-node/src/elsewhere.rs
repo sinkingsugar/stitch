@@ -80,10 +80,11 @@ async fn ask_how(
     .flatten()
     .ok_or(Unasked::Unreachable)?;
   let addr = peer.addr().map_err(|_| Unasked::Unreachable)?;
+  let net = s.net().ok_or(Unasked::Unreachable)?;
   let question = postcard::to_stdvec(q).map_err(|e| Unasked::Failed(e.to_string()))?;
   let asked = match again {
-    None => s.net.ask_within(addr, question, CONNECT).await,
-    Some(reply) => s.net.ask_again_within(addr, question, CONNECT, reply).await,
+    None => net.ask_within(addr, question, CONNECT).await,
+    Some(reply) => net.ask_again_within(addr, question, CONNECT, reply).await,
   }
   .map_err(|e| match e {
     stitch_net::AskError::Unreachable(_) => Unasked::Unreachable,

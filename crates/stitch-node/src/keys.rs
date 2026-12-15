@@ -85,6 +85,9 @@ fn keychain_get(data: &Path, provider: &str) -> Option<String> {
 /// secret's `<scope>/<name>`): the file, then the keychain, never the
 /// environment (secrets, design §2.19).
 pub(crate) fn stored(data: &Path, entry: &str) -> Option<String> {
+  if crate::embedded::sealed(data) {
+    return None;
+  }
   read_file(data)
     .remove(entry)
     .or_else(|| keychain_get(data, entry))
@@ -109,6 +112,11 @@ pub(crate) fn file_entries(data: &Path) -> Vec<String> {
 
 /// The key for a provider, from wherever it is.
 pub fn get(data: &Path, provider: &str, kind: &str) -> Option<String> {
+  // An embedded node reads no key: not the environment's, the keychain's
+  // nor a file's (`crate::embedded`).
+  if crate::embedded::sealed(data) {
+    return None;
+  }
   if let Some(k) = read_file(data).remove(provider) {
     return Some(k);
   }

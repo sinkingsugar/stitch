@@ -113,7 +113,7 @@ pub struct ToolImage {
 }
 
 impl ToolOutcome {
-  pub(crate) fn ok(output: impl Into<String>) -> Self {
+  pub fn ok(output: impl Into<String>) -> Self {
     ToolOutcome {
       ok: true,
       output: output.into(),
@@ -125,7 +125,7 @@ impl ToolOutcome {
     }
   }
 
-  pub(crate) fn err(output: impl Into<String>) -> Self {
+  pub fn err(output: impl Into<String>) -> Self {
     ToolOutcome {
       ok: false,
       output: output.into(),
@@ -261,6 +261,10 @@ pub(crate) struct NodeTools {
   /// schedule's that started the turn, and its thread's taint, read at
   /// each call. Every call passes it first, `Tool.Call`s included.
   pub ceiling: crate::profile::Ceiling,
+  /// An embedded node's host's tools (`crate::embedded`): when set, the
+  /// loop gets these and none of the node's own; every call still passes
+  /// the ceiling first, and `admit` and `metered` reach the host too.
+  pub host: Option<std::sync::Arc<dyn ToolRunner>>,
 }
 
 impl NodeTools {
@@ -1097,10 +1101,16 @@ impl NodeTools {
 
 impl ToolRunner for NodeTools {
   fn prepare(&self) -> BoxFuture<'_, ()> {
+    if let Some(h) = &self.host {
+      return h.prepare();
+    }
     Box::pin(self.mcp.prepare())
   }
 
   fn definitions(&self) -> Vec<ToolDef> {
+    if let Some(h) = &self.host {
+      return h.definitions();
+    }
     let mut out = self.offered();
     // A group's tools lazy behind its skill are called with `Tool.Call`.
     out.retain(|d| self.lazy_behind(&d.name).is_none());
@@ -1114,6 +1124,18 @@ impl ToolRunner for NodeTools {
     name: &'a str,
     input: &'a Value,
   ) -> BoxFuture<'a, ToolOutcome> {
+    if let Some(h) = &self.host {
+      // The host's tools, and only those: one it does not list is refused
+      // here, before it is asked.
+      if !h.definitions().iter().any(|d| d.name == name) {
+        let why = format!("no tool {name} here");
+        return Box::pin(async move { ToolOutcome::err(why) });
+      }
+      if let Some(why) = self.ceiling.refuses(name) {
+        return Box::pin(async move { ToolOutcome::err(why) });
+      }
+      return h.call(thread, call, name, input);
+    }
     let offered = match crate::toolset::group_of(name) {
       Some(g) => self.on(g),
       None if name == "read_skill" => self.reads_skills(),
@@ -1139,6 +1161,9 @@ impl ToolRunner for NodeTools {
     name: &'a str,
     input: &'a Value,
   ) -> BoxFuture<'a, ()> {
+    if let Some(h) = &self.host {
+      return h.interrupt(thread, name, input);
+    }
     // A script's calls were dropped with it: commands they entered in
     // shells are being stopped, as for an interrupted shell_run.
     let name = if name == "otter_run" {
@@ -1150,16 +1175,25 @@ impl ToolRunner for NodeTools {
   }
 
   fn redact(&self, text: String) -> String {
-    match self.shared.upgrade() {
+    let text = match self.shared.upgrade() {
       Some(s) => s.vault.redact(&text),
+      None => text,
+    };
+    match &self.host {
+      Some(h) => h.redact(text),
       None => text,
     }
   }
 
-  fn admit<'a>(&'a self, _thread: &'a RecordId) -> BoxFuture<'a, Option<String>> {
+  fn admit<'a>(&'a self, thread: &'a RecordId) -> BoxFuture<'a, Option<String>> {
     Box::pin(async move {
-      match &self.guard {
-        Some(g) => g.admit().await,
+      if let Some(g) = &self.guard
+        && let Some(why) = g.admit().await
+      {
+        return Some(why);
+      }
+      match &self.host {
+        Some(h) => h.admit(thread).await,
         None => None,
       }
     })
@@ -1167,7 +1201,7 @@ impl ToolRunner for NodeTools {
 
   fn metered(
     &self,
-    _thread: &RecordId,
+    thread: &RecordId,
     model: &str,
     usage: &stitch_providers::Usage,
     usd: Option<f64>,
@@ -1175,9 +1209,15 @@ impl ToolRunner for NodeTools {
     if let Some(g) = &self.guard {
       g.metered(model, usage, usd);
     }
+    if let Some(h) = &self.host {
+      h.metered(thread, model, usage, usd);
+    }
   }
 
   fn more_steps<'a>(&'a self, thread: &'a RecordId, taken: u64, more: u64) -> BoxFuture<'a, bool> {
+    if let Some(h) = &self.host {
+      return h.more_steps(thread, taken, more);
+    }
     Box::pin(async move {
       let Some(approver) = self
         .shell

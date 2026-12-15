@@ -463,7 +463,11 @@ fn stop_serving(state: &stitch_net::NodeState) {
 /// One pass: what to do next, and what to say (once while it is the same).
 async fn pass(s: &Arc<Shared>) -> (Next, Option<String>) {
   let state = s.state().clone();
-  let me = s.net.endpoint().id();
+  // An embedded node has no peers to migrate with (`crate::embedded`).
+  let Some(net) = s.net() else {
+    return (Next::Idle, None);
+  };
+  let me = net.endpoint().id();
   let configured = match configured_seed(&s.data) {
     Ok(c) => c,
     Err(e) => {
@@ -479,7 +483,7 @@ async fn pass(s: &Arc<Shared>) -> (Next, Option<String>) {
       };
     }
     stop_serving(&state);
-    return handle_join_outcome(s, Some(&seed), s.net.migrate(&seed, None).await).await;
+    return handle_join_outcome(s, Some(&seed), net.migrate(&seed, None).await).await;
   }
   if is_seed_marked(&s.data) {
     return match be_seed(s).await {
@@ -488,7 +492,7 @@ async fn pass(s: &Arc<Shared>) -> (Next, Option<String>) {
     };
   }
   stop_serving(&state);
-  handle_join_outcome(s, None, s.net.discover_migration().await).await
+  handle_join_outcome(s, None, net.discover_migration().await).await
 }
 
 async fn handle_join_outcome(
@@ -525,7 +529,11 @@ async fn handle_join_outcome(
 /// pinned, then `stitch/migrate/2` served while it is an admin.
 async fn be_seed(s: &Arc<Shared>) -> stitch_net::Result<()> {
   let state = s.state().clone();
-  let endpoint = s.net.endpoint().id();
+  let endpoint = s
+    .net()
+    .ok_or_else(|| stitch_net::Error::Config(crate::embedded::NO_NETWORK.into()))?
+    .endpoint()
+    .id();
   tokio::task::spawn_blocking(move || -> stitch_net::Result<()> {
     let dir = state
       .identity_dir()

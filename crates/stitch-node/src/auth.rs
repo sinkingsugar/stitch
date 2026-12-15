@@ -157,6 +157,10 @@ where
   F: FnOnce(Service, Credentials) -> Fut,
   Fut: Future<Output = stitch_providers::Result<Credentials>>,
 {
+  // An embedded node signs in nowhere (`crate::embedded`).
+  if crate::embedded::sealed(data) {
+    return Ok(None);
+  }
   let _guard = lock(data, service).await?;
   let Some((mut c, store)) = load(data, service)? else {
     return Ok(None);
@@ -254,6 +258,9 @@ pub async fn status(data: &Path, service: Service) -> Result<String> {
 }
 /// Whether a subscription session is stored, without refreshing it.
 pub async fn signed_in(data: &Path, service: Service) -> Result<bool> {
+  if crate::embedded::sealed(data) {
+    return Ok(false);
+  }
   let _guard = lock(data, service).await?;
   Ok(load(data, service)?.is_some())
 }

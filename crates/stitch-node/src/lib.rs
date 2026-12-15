@@ -30,6 +30,7 @@ mod detached;
 mod digests;
 mod edits;
 mod elsewhere;
+pub mod embedded;
 mod error;
 pub mod events;
 pub mod failed;

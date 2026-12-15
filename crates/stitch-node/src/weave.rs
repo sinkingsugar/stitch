@@ -1884,8 +1884,11 @@ async fn catch_up_within(s: &Arc<Shared>, thread: &RecordId, always: bool, patie
     let syncs = peers.iter().filter_map(|p| p.addr().ok()).map(|addr| {
       let (s, repo) = (s.clone(), repo.clone());
       async move {
+        let Some(net) = s.net() else {
+          return false;
+        };
         matches!(
-          tokio::time::timeout(Duration::from_secs(5), s.net.sync_with(addr, &repo)).await,
+          tokio::time::timeout(Duration::from_secs(5), net.sync_with(addr, &repo)).await,
           Ok(Ok(_))
         )
       }
@@ -2017,9 +2020,14 @@ fn catching_up(
   let s2 = s.clone();
   let repo = root.repo().clone();
   let sync = async move {
+    let Some(net) = s2.net() else {
+      return Ok(Err(stitch_net::AskError::Unreachable(
+        crate::embedded::NO_NETWORK.into(),
+      )));
+    };
     tokio::time::timeout(
       CATCH_UP_BACKGROUND,
-      s2.net.sync_within(addr, &repo, CATCH_UP_CONNECT),
+      net.sync_within(addr, &repo, CATCH_UP_CONNECT),
     )
     .await
   };
@@ -2522,11 +2530,11 @@ pub(crate) async fn reach(s: &Arc<Shared>, node: &str, repo: &stitch_records::Re
     .unwrap_or_default()
     .into_iter()
     .find(|p| p.name == node);
-  let Some(addr) = peer.and_then(|p| p.addr().ok()) else {
+  let (Some(addr), Some(net)) = (peer.and_then(|p| p.addr().ok()), s.net()) else {
     return false;
   };
   matches!(
-    tokio::time::timeout(Duration::from_secs(5), s.net.sync_with(addr, repo)).await,
+    tokio::time::timeout(Duration::from_secs(5), net.sync_with(addr, repo)).await,
     Ok(Ok(_))
   )
 }

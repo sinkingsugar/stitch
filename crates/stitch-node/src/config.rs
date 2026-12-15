@@ -840,6 +840,10 @@ impl Config {
     model: Option<&str>,
   ) -> Result<(Provider, String, String)> {
     use stitch_providers::oauth::Service;
+    // An embedded node's provider was given, credentials and all.
+    if crate::embedded::sealed(data) {
+      return self.resolve(data, model);
+    }
     let (mut provider, name, model) = self.resolve(data, model)?;
     let cfg = self.provider_config(&name).expect("resolved provider");
     let service = subscription_service(&name, &cfg);
@@ -921,6 +925,11 @@ impl Config {
     let full = model
       .or(self.default_model.as_deref())
       .unwrap_or(DEFAULT_MODEL);
+    // An embedded node asks the provider it was given, and no other
+    // (`crate::embedded`).
+    if let Some(e) = crate::embedded::supplied(data) {
+      return e.resolve(full);
+    }
     // Antigravity's bridge belongs to the data directory, and needs no key.
     if let Some((name, model)) = full.split_once('/')
       && let Some(cfg) = self.provider_config(name)
