@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
-use stitch_node::config::{Config, ProviderConfig, SelfImproveSettings, ThreadSettings};
+use stitch_node::config::{
+  Config, DigestSettings, ProviderConfig, SelfImproveSettings, ThreadSettings,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -471,6 +473,11 @@ async fn a_protected_landing_is_the_users_alone() {
   let mut c = Config::load(&w.data).unwrap();
   c.threads = Some(ThreadSettings {
     titles: Some(false),
+    ..Default::default()
+  });
+  // No digest requests to the mock model, as for titles.
+  c.digests = Some(DigestSettings {
+    enabled: Some(false),
     ..Default::default()
   });
   c.self_improve = Some(SelfImproveSettings {
@@ -1020,6 +1027,14 @@ async fn a_fix_in_both_repositories_lands_the_core_first() {
   let mut c = Config::load(&w.data).unwrap();
   c.threads = Some(ThreadSettings {
     titles: Some(false),
+    ..Default::default()
+  });
+  // No digests: the first fixer's, made 3 seconds after its turn ends,
+  // would be one more request to the mock model, taking a response meant
+  // for the second fixer whenever part 2 takes longer than that (a slow
+  // or loaded machine: issue 2026-12-15T004440Z-beast-69uy).
+  c.digests = Some(DigestSettings {
+    enabled: Some(false),
     ..Default::default()
   });
   // The core at `place`; the app as the synced settings' `places` say

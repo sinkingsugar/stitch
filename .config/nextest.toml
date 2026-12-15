@@ -1,0 +1,6 @@
+# cargo-nextest's configuration (CI's Linux test run).
+
+[profile.default]
+# A failed test's output again at the end of the run: what a reader of
+# the log's tail (`stitch issue ci`) sees, not only where it failed.
+failure-output = "immediate-final"
