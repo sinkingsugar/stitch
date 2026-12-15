@@ -196,6 +196,7 @@ async function toPage(tabId, msg, frameId = 0) {
   } catch (e) {
     if (!NO_SCRIPT.test(String(e?.message || e))) throw e;
   }
+  await deadCheck(tabId);
   try {
     await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["content.js"] });
     return await ask();
@@ -368,6 +369,23 @@ function crashedCheck(tab) {
     "reload it (browser_navigate or ask the user) before reading or acting");
 }
 
+// A renderer that died while no debugger was attached tells no
+// Inspector.targetCrashed. Chrome then says the tab's status is "unloaded"
+// (as for a discarded tab): its page has no script to answer, the
+// injection is refused with "Cannot access contents of the page" (the main
+// frame holds no document) and CDP commands to it (Page.enable, which
+// attaching sends) never answer (issue br8g). Found here before a read
+// injects or a command attaches.
+async function deadCheck(tabId) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (tab?.status !== "unloaded") return;
+  if (tab.discarded) {
+    throw new Error(`Chrome discarded tab ${tabId}'s page (to save memory): reload it (browser_navigate) before reading or acting`);
+  }
+  await markCrashed(tabId, "unloaded");
+  crashedCheck(tabId);
+}
+
 async function markCrashed(tab, reason) {
   if (crashed.has(tab)) return;
   const url = (await chrome.tabs.get(tab).catch(() => null))?.url;
@@ -423,8 +441,19 @@ async function command(tab, method, params) {
 }
 
 async function debuggerTry(tab, method, params) {
-  if (/^Page\.(navigate|reload)$/.test(method)) crashed.delete(tab);
+  const load = /^Page\.(navigate|reload)$/.test(method);
+  if (load) crashed.delete(tab);
   else crashedCheck(tab);
+  // A dead renderer answers no command, so attaching to it would hang
+  // (issue br8g): a load goes through chrome.tabs, anything else fails.
+  if (!attached.has(tab)) {
+    if (!load) await deadCheck(tab);
+    else if ((await chrome.tabs.get(tab).catch(() => null))?.status === "unloaded") {
+      if (method === "Page.reload") await chrome.tabs.reload(tab);
+      else await chrome.tabs.update(tab, { url: params.url });
+      return {};
+    }
+  }
   for (let tries = 0; ; tries++) {
     try {
       await attach(tab);

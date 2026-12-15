@@ -471,6 +471,72 @@ const cases = {
     }
   },
 
+  // Issue br8g: the renderer died while no debugger was attached, so no
+  // Inspector.targetCrashed came. Chrome (checked in Chromium 159) then
+  // says the tab's status is "unloaded", has no script to answer, refuses
+  // the injection with "Cannot access contents of the page" (the main
+  // frame has no committed document), and never answers Page.enable, so
+  // attaching for a CDP reload hung: chrome.tabs.reload brings it back.
+  async "a renderer that died unwatched is found crashed at once, and a reload brings it back"() {
+    let dead = true;
+    const reloads = [];
+    const w = load({
+      slowMs: 0,
+      patch: c => {
+        c.tabs.get = async id => ({ id, url: "https://example.com/appointment?x=1", windowId: 1, active: true, status: dead ? "unloaded" : "complete", discarded: false });
+        c.tabs.reload = async id => {
+          reloads.push(id);
+          dead = false;
+        };
+        c.tabs.sendMessage = async () => {
+          if (dead) throw new Error("Could not establish connection. Receiving end does not exist.");
+          return { ok: true, result: { doc: "d2" } };
+        };
+        c.scripting.executeScript = async () => {
+          if (dead) throw new Error("Cannot access contents of the page. Extension manifest must request permission to access the respective host.");
+          return [];
+        };
+        const send = c.debugger.sendCommand;
+        c.debugger.sendCommand = (t, method, params) => {
+          if (dead && method !== "Inspector.enable") return new Promise(() => {}); // a dead renderer never answers
+          return send(t, method, params);
+        };
+      },
+    });
+    try {
+      let t0 = Date.now();
+      let r = await w.call("page", { tab: 7, msg: { t: "info" } });
+      if (r.ok || !/page crashed/.test(r.error) || Date.now() - t0 > 1000) throw new Error(`page read not failed fast as crashed (${Date.now() - t0} ms): ${JSON.stringify(r)}`);
+      const ev = w.sent.find(m => m.t === "event" && m.kind === "crashed");
+      if (!ev || ev.tab !== 7) throw new Error(`no crashed event: ${JSON.stringify(ev)}`);
+      t0 = Date.now();
+      r = await Promise.race([w.call("cdp", { tab: 7, method: "Page.reload", params: {} }), new Promise(ok => setTimeout(() => ok({ hung: true }), 1000))]);
+      if (!r.ok) throw new Error(`reload failed or hung: ${JSON.stringify(r)}`);
+      if (reloads.join() !== "7") throw new Error(`not reloaded through chrome.tabs: ${reloads}`);
+      r = await w.call("page", { tab: 7, msg: { t: "info" } });
+      if (!r.ok) throw new Error(`no recovery: ${r.error}`);
+    } finally {
+      w.close();
+    }
+  },
+
+  // The same for a command before any read: no attach to a dead renderer.
+  async "a command to a renderer that died unwatched fails fast as crashed"() {
+    const w = load({
+      slowMs: 0,
+      patch: c => {
+        c.tabs.get = async id => ({ id, url: "https://example.com/", windowId: 1, active: true, status: "unloaded", discarded: false });
+        c.debugger.sendCommand = () => new Promise(() => {});
+      },
+    });
+    try {
+      const r = await Promise.race([w.call("cdp", { tab: 7, method: "Input.dispatchMouseEvent", params: {} }), new Promise(ok => setTimeout(() => ok({ hung: true }), 1000))]);
+      if (r.ok || !/page crashed/.test(r.error || "")) throw new Error(`not failed fast as crashed: ${JSON.stringify(r)}`);
+    } finally {
+      w.close();
+    }
+  },
+
   // A target_closed detach on a live tab (another extension's frame) is not a crash.
   async "a target_closed detach of a live tab is not a crash"() {
     let onDetach;
