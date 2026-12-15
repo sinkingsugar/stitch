@@ -360,7 +360,7 @@ pub(crate) async fn tool(
         if let Some(m) = i.model.as_deref()
           && !crate::modelset::ALIASES.contains(&m)
         {
-          reserved_asked(&s, &thread, m)?;
+          reserved_asked(&s, &thread, m, i.node.as_deref()).await?;
         }
         let toolset = crate::toolset::parse_all(&i.toolset)?;
         if let Some(g) = crate::toolset::enables_guarded(&toolset) {
@@ -1185,12 +1185,26 @@ fn lineage_goals(s: &Shared, thread: &RecordId) -> Vec<(RecordId, Option<String>
 }
 
 /// Refuses an agent's spawn on a model the user's model settings reserve
-/// (design §2.7) unless the user named it in a message they
-/// wrote in `thread` or a thread above it.
-fn reserved_asked(s: &Shared, thread: &RecordId, model: &str) -> Result<()> {
-  if !crate::modelset::reserved(&crate::modelset::settings(s), model) {
+/// (design §2.7) unless the user asked for it in a message they
+/// wrote in `thread` or a thread above it: named it, and where `node` runs
+/// a model of its name on another route, unreserved (an Antigravity plan's
+/// beside an API key's), named its route too (`modelset::asks_for`).
+async fn reserved_asked(
+  s: &Arc<Shared>,
+  thread: &RecordId,
+  model: &str,
+  node: Option<&str>,
+) -> Result<()> {
+  let settings = crate::modelset::settings(s);
+  if !crate::modelset::reserved(&settings, model) {
     return Ok(());
   }
+  // A node that cannot list its models leaves the name alone to say it.
+  let others = match crate::node::models_of(s, node).await {
+    Ok((models, _, _)) => crate::modelset::other_routes(&settings, &models, model),
+    Err(_) => Vec::new(),
+  };
+  let unmetered = crate::modelset::unmetered(s);
   let asked = lineage_goals(s, thread).iter().any(|(t, _)| {
     let Ok((root, _)) = s.thread_place(t) else {
       return false;
@@ -1207,15 +1221,27 @@ fn reserved_asked(s: &Shared, thread: &RecordId, model: &str) -> Result<()> {
     texts.extend(chat::unwritten_user_texts(t));
     texts
       .iter()
-      .any(|text| crate::modelset::mentions(text, model))
+      .any(|text| crate::modelset::asks_for(text, model, &others, &unmetered))
   });
   if asked {
     return Ok(());
   }
+  let instead = if others.is_empty() {
+    String::new()
+  } else {
+    format!(
+      " The same model runs unreserved on {}: spawn on that route.",
+      others
+        .iter()
+        .map(|p| format!("`{p}/`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+    )
+  };
   Err(Error::Config(format!(
     "refused: {model} is reserved: spawned only when the user asks for it by name, and no \
-     message of theirs here does. Pick another model (`models` ranks them), or leave it out \
-     for the default."
+     message of theirs here does.{instead} Pick another model (`models` ranks them), or leave \
+     it out for the default."
   )))
 }
 

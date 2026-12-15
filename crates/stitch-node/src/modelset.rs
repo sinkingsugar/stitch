@@ -127,6 +127,70 @@ pub fn mentions(text: &str, model: &str) -> bool {
     .any(|w| words.contains(&w))
 }
 
+/// Other words a user names a provider by (`agy`: Antigravity's CLI).
+const PROVIDER_ALIASES: &[(&str, &str)] = &[("antigravity", "agy")];
+
+/// Whether `text` names the provider `p`: `p/`, its name as a word when
+/// that name is not also a word of models' names (`gemini`, `grok`: those
+/// say nothing of the route), an alias of it, or `api` when it is a
+/// metered one (not in `unmetered`: an API key's, not a plan's).
+fn names_provider(text: &str, words: &[&str], p: &str, unmetered: &[String]) -> bool {
+  let api = !unmetered.iter().any(|u| u.eq_ignore_ascii_case(p)) && words.contains(&"api");
+  let p = p.to_lowercase();
+  api
+    || text.contains(&format!("{p}/"))
+    || (!GENERIC.contains(&p.as_str()) && words.contains(&p.as_str()))
+    || PROVIDER_ALIASES
+      .iter()
+      .any(|(of, alias)| *of == p && words.contains(alias))
+}
+
+/// Whether `text` asks for `model` itself (a reserved one), told apart from
+/// the same model on other routes (`unmetered`: the plans' providers):
+/// `others` are the providers that run a
+/// model of the same name, unreserved (`antigravity` beside `gemini` for
+/// `gemini-4-neon`). Its whole ID always asks for it; otherwise it must be
+/// `mentions`ed, and where others run it too, its own provider named
+/// (`gemini/`, `api`), not only another's: a bare "neon" or "antigravity
+/// neon" leaves the API key's route reserved.
+pub fn asks_for(text: &str, model: &str, others: &[String], unmetered: &[String]) -> bool {
+  let lower = text.to_lowercase();
+  if lower.contains(&model.to_lowercase()) {
+    return true;
+  }
+  if !mentions(text, model) {
+    return false;
+  }
+  if others.is_empty() {
+    return true;
+  }
+  let words: Vec<&str> = lower
+    .split(|c: char| !c.is_alphanumeric())
+    .filter(|w| !w.is_empty())
+    .collect();
+  names_provider(&lower, &words, provider_of(model), unmetered)
+}
+
+/// The providers in `models` that run a model of `model`'s name besides
+/// its own, unreserved by `settings`.
+pub fn other_routes(
+  settings: &BTreeMap<String, ModelSettings>,
+  models: &[String],
+  model: &str,
+) -> Vec<String> {
+  let leaf = |m: &str| m.rsplit('/').next().unwrap_or(m).to_lowercase();
+  let name = leaf(model);
+  let own = provider_of(model);
+  let mut out: Vec<String> = models
+    .iter()
+    .filter(|m| provider_of(m) != own && leaf(m) == name && !reserved(settings, m))
+    .map(|m| provider_of(m).to_owned())
+    .collect();
+  out.sort();
+  out.dedup();
+  out
+}
+
 /// Models a provider lists beyond which `render` shows only those in use.
 const LONG_CATALOG: usize = 100;
 
@@ -832,6 +896,68 @@ mod tests {
     ));
     assert!(!mentions("use gemini pro", "gemini/gemini-4-argon"));
     assert!(!mentions("gpt 6 please", "openai/gpt-6-astra"));
+  }
+
+  #[test]
+  fn a_reserved_route_is_asked_for_by_its_provider_too() {
+    let api = "gemini/gemini-4-neon";
+    let models: Vec<String> = [
+      "gemini/gemini-4-neon",
+      "antigravity/gemini-4-neon",
+      "gemini/gemini-4-argon",
+      "antigravity/gemini-pro-orchestrator-argon",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut settings = BTreeMap::new();
+    settings.insert(
+      api.to_owned(),
+      ModelSettings {
+        reserved: Some(true),
+        ..Default::default()
+      },
+    );
+    let others = other_routes(&settings, &models, api);
+    assert_eq!(others, vec!["antigravity".to_owned()]);
+    let plans = vec!["antigravity".to_owned()];
+    // Its ID, its provider, or the API key ask for it.
+    assert!(asks_for(
+      "spawn on gemini/gemini-4-neon",
+      api,
+      &others,
+      &plans
+    ));
+    assert!(asks_for(
+      "use neon through the API key",
+      api,
+      &others,
+      &plans
+    ));
+    assert!(asks_for("neon via gemini/", api, &others, &plans));
+    // A bare name, or another route's, does not.
+    assert!(!asks_for("spawn it on neon", api, &others, &plans));
+    assert!(!asks_for("use gemini neon", api, &others, &plans));
+    assert!(!asks_for("antigravity neon please", api, &others, &plans));
+    assert!(!asks_for("neon on agy", api, &others, &plans));
+    // Nor does the API key ask for the plan's route, were it reserved.
+    assert!(!asks_for(
+      "neon with the api key",
+      "antigravity/gemini-4-neon",
+      &["gemini".to_owned()],
+      &plans
+    ));
+    // With no other route, the name alone asks, as before.
+    assert!(other_routes(&settings, &models, "gemini/gemini-4-argon").is_empty());
+    assert!(asks_for("try argon", "gemini/gemini-4-argon", &[], &plans));
+    // A reserved other route is no alternative.
+    settings.insert(
+      "antigravity/*".to_owned(),
+      ModelSettings {
+        reserved: Some(true),
+        ..Default::default()
+      },
+    );
+    assert!(other_routes(&settings, &models, api).is_empty());
   }
 
   #[test]
