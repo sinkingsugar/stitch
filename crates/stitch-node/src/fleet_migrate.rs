@@ -805,7 +805,8 @@ mod tests {
     drop(sock);
     std::fs::write(
       data.join("config.toml"),
-      format!("node = \"seed\"\ndiscovery = \"local\"\nport = {port}\n"),
+      // [apps] port 0: a test node never takes the fixed port 7177.
+      format!("node = \"seed\"\ndiscovery = \"local\"\nport = {port}\n\n[apps]\nport = 0\n"),
     )
     .unwrap();
     let home = RecordRoot::init(&d.join("seed-home"), "home".parse().unwrap(), Role::Home).unwrap();

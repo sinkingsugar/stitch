@@ -126,6 +126,11 @@ fn setup_on(
 ) {
   let mut c = Config {
     port,
+    // Apps not served: a test node never takes the fixed port 7177.
+    apps: Some(stitch_node::config::AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     node: Some("mbp".into()),
     discovery: Some("local".into()),
     sync_interval_secs: Some(0),

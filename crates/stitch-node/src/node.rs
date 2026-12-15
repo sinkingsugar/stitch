@@ -7872,6 +7872,11 @@ mod browser_skill_tests {
       node: Some("mbp".into()),
       discovery: Some("local".into()),
       sync_interval_secs: Some(0),
+      // A test node never takes the fixed port 7177.
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
       ..Default::default()
     }
     .save(&data)

@@ -143,6 +143,8 @@ fn the_tools_drive_a_real_chrome_through_the_extension() {
   let config = run.data.join("config.toml");
   let mut c = std::fs::read_to_string(&config).unwrap();
   c.push_str("\n[browser]\nsites = [\"127.0.0.1\"]\nresume_after_secs = 1\n");
+  // Apps not served: a test node never takes the fixed port 7177.
+  c.push_str("\n[apps]\nport = 0\n");
   std::fs::write(&config, c).unwrap();
   let profile = tmp.path().join("profile");
   let (ok, out) = run.stitch(&[

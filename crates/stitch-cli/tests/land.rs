@@ -471,6 +471,12 @@ async fn a_protected_landing_is_the_users_alone() {
   let setup = w.stitch(&["setup", "--name", "mbp", "--local"]);
   assert!(setup.contains("node mbp"), "{setup}");
   let mut c = Config::load(&w.data).unwrap();
+  // Apps not served: a test node never takes the fixed port 7177, which
+  // a node running on the machine (the user's, a service) holds.
+  c.apps = Some(stitch_node::config::AppsSettings {
+    port: Some(0),
+    ..Default::default()
+  });
   c.threads = Some(ThreadSettings {
     titles: Some(false),
     ..Default::default()
@@ -1025,6 +1031,12 @@ async fn a_fix_in_both_repositories_lands_the_core_first() {
   let setup = w.stitch(&["setup", "--name", "mbp", "--local"]);
   assert!(setup.contains("node mbp"), "{setup}");
   let mut c = Config::load(&w.data).unwrap();
+  // Apps not served: a test node never takes the fixed port 7177, which
+  // a node running on the machine (the user's, a service) holds.
+  c.apps = Some(stitch_node::config::AppsSettings {
+    port: Some(0),
+    ..Default::default()
+  });
   c.threads = Some(ThreadSettings {
     titles: Some(false),
     ..Default::default()

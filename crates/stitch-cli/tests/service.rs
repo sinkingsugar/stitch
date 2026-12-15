@@ -119,6 +119,14 @@ fn a_node_under_systemd_restarts_through_it() {
   };
   let setup = unit.stitch(&["setup", "--name", "unittest", "--local"]);
   assert!(setup.contains("node unittest"), "{setup}");
+  // Apps not served: a test node never takes the fixed port 7177, which
+  // a node running on the machine (the user's, a service) holds.
+  let mut config = stitch_node::config::Config::load(&unit.data).unwrap();
+  config.apps = Some(stitch_node::config::AppsSettings {
+    port: Some(0),
+    ..Default::default()
+  });
+  config.save(&unit.data).unwrap();
   let log = unit.data.join("node.log");
   let started = Command::new("systemd-run")
     .args(["--user", "--unit", &unit.name])

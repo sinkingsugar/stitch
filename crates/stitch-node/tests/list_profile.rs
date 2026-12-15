@@ -73,6 +73,11 @@ async fn list_refresh_reads() {
   std::fs::copy(src.join("index.sqlite"), data.join("index.sqlite")).unwrap();
   let mut c = Config {
     node: Some("gamer".into()),
+    // Apps not served: a test node never takes the fixed port 7177.
+    apps: Some(stitch_node::config::AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
     discovery: Some("local".into()),
     sync_interval_secs: Some(0),
     ..Config::default()
