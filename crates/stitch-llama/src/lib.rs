@@ -3,6 +3,8 @@
 //! space for text and images, mean-pooled, L2-normalized), and for any
 //! embedding GGUF llama.cpp reads.
 //!
+//! A [`Generator`] runs a causal chat model the same way (`generate`).
+//!
 //! An [`Embedder`] owns a model and its context; it is `Send` but not
 //! `Sync`: one embedding at a time, behind a lock where shared. llama.cpp's
 //! log goes nowhere unless `STITCH_LLAMA_LOG` is set.
@@ -24,6 +26,9 @@ use std::sync::Once;
 pub mod sys {
   include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
+
+mod generate;
+pub use generate::{Ended, GenerateOptions, Generated, Generator};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

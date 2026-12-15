@@ -8061,6 +8061,7 @@ dependencies = [
  "similar",
  "stitch-antigravity",
  "stitch-client",
+ "stitch-llama",
  "stitch-memory",
  "stitch-net",
  "stitch-providers",

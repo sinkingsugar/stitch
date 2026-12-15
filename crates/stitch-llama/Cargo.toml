@@ -1,6 +1,6 @@
 [package]
 name = "stitch-llama"
-description = "llama.cpp in-process for Stitch: embeddings of text and images (EmbeddingGemma 2), on macOS, Linux and iOS"
+description = "llama.cpp in-process for Stitch: embeddings of text and images (EmbeddingGemma 2), and text generation, on macOS, Linux and iOS"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

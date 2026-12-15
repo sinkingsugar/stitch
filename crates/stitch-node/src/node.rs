@@ -3269,7 +3269,12 @@ async fn start_inner(
     data,
     &config.memory.clone().unwrap_or_default(),
   ));
-  let approval = approval_mode(config.shell.as_ref().and_then(|s| s.approval.clone()));
+  // An embedded node has no shell: no sandbox probed for one.
+  let approval = if personal {
+    approval_mode(config.shell.as_ref().and_then(|s| s.approval.clone()))
+  } else {
+    "off".to_owned()
+  };
   let grants = config
     .shell
     .as_ref()

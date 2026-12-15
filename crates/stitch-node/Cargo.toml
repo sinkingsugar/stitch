@@ -139,6 +139,8 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 stitch-ssh = { path = "../stitch-ssh", features = ["testing"] }
 # An outside program's client of the events protocol (docs/events.md).
 stitch-client = { path = "../stitch-client" }
+# The embedded stdio example's local model (`examples/embedded_stdio.rs`).
+stitch-llama = { path = "../stitch-llama" }
 
 [[test]]
 name = "mcp"
