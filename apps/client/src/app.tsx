@@ -419,9 +419,9 @@ function ThreadView() {
       {t.room && <RoomAsks />}
       <OfflineOwner />
       {S.error.value && <div class="err" onClick={() => (S.error.value = null)}>{S.error.value}</div>}
-      <Composer thread={t.id} room={t.room ? S.room.value?.participants ?? t.participants ?? [] : null}
+      <Composer key={t.id} thread={t.id} room={t.room ? S.room.value?.participants ?? t.participants ?? [] : null}
         placeholder={t.room ? (t.state === "working" ? "Message the room (taken after the current speaker)…" : "Message the room…") : t.state === "working" ? "Interject into the running turn…" : "Message…"}
-        onSend={(x, im, sc) => void S.send(x, im, false, sc)} />
+        onSend={(x, im, sc) => void S.send(x, im, false, sc, t.id)} />
     </main>
   );
 }

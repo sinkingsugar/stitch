@@ -13,6 +13,15 @@ import type { RoomParticipant } from "../payload";
 import { addressed, insertMention, mentionAt, mentionMatches, shortModel, speakerColor } from "../room/logic";
 import { mention } from "../room/state";
 
+/** Each thread's unsent draft (text, staged files, scopes), kept while another
+ * thread is open: a composer's state belongs to its thread and never carries
+ * to another (a draft typed or still uploading in one was sent to the next). */
+type Draft = { text: string; staged: Staged[]; scopes: StagedScope[] };
+const drafts = new Map<string, Draft>();
+/** The mounted composer of a thread, where a finished upload lands. */
+const landing = new Map<string, (s: Staged) => void>();
+const draftKey = (thread: string | null) => thread ?? "\u0000new";
+
 /** In a room (design §2.27): who the message goes to, in place of the model chip. */
 function RoomTarget({ text, room }: { text: string; room: RoomParticipant[] }) {
   const to = addressed(text, room);
@@ -25,16 +34,30 @@ function RoomTarget({ text, room }: { text: string; room: RoomParticipant[] }) {
 }
 
 export function RichComposer({ onSend, placeholder, thread, room }: { onSend: (t: string, files: Staged[], scopes: StagedScope[]) => void; placeholder: string; thread: string | null; room?: RoomParticipant[] | null }) {
-  const [text, setText] = useState("");
+  const key = draftKey(thread);
+  const [text, setText] = useState(() => drafts.get(key)?.text ?? "");
   /** The `@` being typed in a room, and the highlighted match. */
   const [at, setAt] = useState<{ start: number; query: string; i: number } | null>(null);
-  const [staged, setStaged] = useState<Staged[]>([]);
-  const [scopes, setScopes] = useState<StagedScope[]>([]);
+  const [staged, setStaged] = useState<Staged[]>(() => drafts.get(key)?.staged ?? []);
+  const [scopes, setScopes] = useState<StagedScope[]>(() => drafts.get(key)?.scopes ?? []);
   const [busy, setBusy] = useState(0);
   const [err, setErr] = useState<string | null>(null);
   const [over, setOver] = useState(false);
   const pick = useRef<HTMLInputElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
+  // Keyed by thread by the caller: on leaving, the draft is kept for its thread.
+  const now = useRef<Draft>({ text, staged, scopes });
+  now.current = { text, staged, scopes };
+  useEffect(() => {
+    drafts.delete(key);
+    landing.set(key, (s) => setStaged((l) => [...l, s]));
+    return () => {
+      landing.delete(key);
+      const d = now.current;
+      if (d.text || d.staged.length || d.scopes.length) drafts.set(key, d);
+      else drafts.delete(key);
+    };
+  }, [key]);
   // A quote from a message's action arrives as a draft to append.
   useEffect(() => {
     const d = draft.value;
@@ -97,7 +120,10 @@ export function RichComposer({ onSend, placeholder, thread, room }: { onSend: (t
     for (const f of files) {
       try {
         const s = await upload(f, f.name || null);
-        setStaged((l) => [...l, s]);
+        // Into the draft of the thread it was picked in, whether or not it is open.
+        const land = landing.get(key);
+        if (land) land(s);
+        else drafts.set(key, { ...(drafts.get(key) ?? { text: "", staged: [], scopes: [] }), staged: [...(drafts.get(key)?.staged ?? []), s] });
         setErr(null);
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e));
