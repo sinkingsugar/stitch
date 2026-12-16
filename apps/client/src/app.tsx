@@ -429,7 +429,8 @@ function ThreadView() {
 /** The thread's node is offline: say so, and propose another node. */
 function OfflineOwner() {
   const o = S.offlineOwner.value;
-  if (!o) return null;
+  // Shown only in the thread the held message was typed in.
+  if (!o || o.thread !== S.currentId.value) return null;
   const others = runners.value.filter((r) => r.runs === true && r.name !== o.node);
   const here = attention.value?.node;
   return (

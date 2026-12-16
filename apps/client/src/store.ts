@@ -720,16 +720,22 @@ export const resolveOffline = async (node: string | null | "drop") => {
   offlineOwner.value = null;
   if (node === "drop") return;
   await runOn(o.thread, node);
-  await send(o.text, o.files, true, o.scopes);
+  await send(o.text, o.files, true, o.scopes, o.thread);
 };
 
-export const send = (text: string, files: Staged[] = [], checked = false, scopes: StagedScope[] = []): Promise<void> =>
+/** Sends a message to a thread: the open one, or `thread` when the message
+ * was submitted there earlier (held back, released after the user moved on):
+ * the target is fixed when the user submits, never read at the send. */
+export const send = (text: string, files: Staged[] = [], checked = false, scopes: StagedScope[] = [], thread?: string): Promise<void> =>
   guarded(async () => {
-    const t = current.value;
+    const cur = current.value;
+    const away = !!thread && cur?.id !== thread;
+    const t = away ? threads.value.find((x) => x.id === thread) ?? extra.value[thread!] ?? null : cur;
     if (!t) return;
     // Typed into an earlier part of a compacted conversation: it goes to the
-    // newest (the node sends it there too), which opens.
-    if (selected.value !== t.id) await select(t.id);
+    // newest (the node sends it there too), which opens. A message for a
+    // thread that is not open stays out of the open one.
+    if (!away && selected.value !== t.id) await select(t.id);
     // Unpinned and owned by another node: that is where it continues, only if
     // the node is online. Offline, warn and propose another node.
     const here0 = attention.value?.node;
@@ -742,7 +748,8 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
       }
     }
     const mine = optimistic(text, files, scopes);
-    entries.value = [...entries.value, mine];
+    if (away) outboxes.set(t.id, [...(outboxes.get(t.id) ?? []), mine]);
+    else entries.value = [...entries.value, mine];
     const set = (to: O.Outgoing, why?: string) => {
       if (selected.value === t.id) entries.value = O.mark(entries.value, mine.at, to, why);
       else if (outboxes.has(t.id)) outboxes.set(t.id, O.locals(O.mark(outboxes.get(t.id)!, mine.at, to, why)));
