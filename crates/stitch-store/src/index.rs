@@ -16,6 +16,7 @@ use stitch_records::{
 
 use crate::artefacts;
 use crate::changes::{Change, ChangeFeed};
+use crate::error::IoContext;
 use crate::sync::{Fingerprint, Item, ItemSet};
 use crate::{Error, ItemPath, RecordRoot, Result};
 
@@ -156,6 +157,24 @@ pub struct RefreshReport {
   pub quarantined: Vec<(String, String)>,
   /// Files gone from the root since the last refresh.
   pub removed: usize,
+}
+
+/// The files of a root as `Index::scan` found them on disk, sorted by path.
+#[derive(Clone, Debug, Default)]
+pub struct Scanned {
+  /// Root-relative, sorted; not yet checked against the layout.
+  paths: Vec<String>,
+}
+
+impl Scanned {
+  /// How many files were found (some may not fit the layout).
+  pub fn len(&self) -> usize {
+    self.paths.len()
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.paths.is_empty()
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,47 +494,173 @@ impl Index {
   /// `refresh`, for files a sync with `origin` brought: the change it
   /// reports says where they came from.
   pub fn refresh_from(&mut self, root: &RecordRoot, origin: Option<&str>) -> Result<RefreshReport> {
+    let scanned = Index::scan(root)?;
+    self.refresh_scanned(root, &scanned, origin)
+  }
+
+  /// What a root holds on disk, for `refresh_scanned`: the slow part of
+  /// a refresh (the walk of every directory), which needs no index, so a
+  /// caller sharing the index (behind a lock) does it without holding it.
+  /// A directory gone meanwhile (a thread purged) is skipped.
+  pub fn scan(root: &RecordRoot) -> Result<Scanned> {
+    let mut paths = Vec::new();
+    for top in ["records", "threads"] {
+      let dir = root.dir().join(top);
+      let Ok(entries) = std::fs::read_dir(&dir) else {
+        continue;
+      };
+      for sub in entries {
+        let sub = sub.at(&dir)?;
+        if !sub.file_type().at(&sub.path())?.is_dir() {
+          continue;
+        }
+        let sub_name = sub.file_name();
+        let Some(sub_name) = sub_name.to_str() else {
+          continue;
+        };
+        let files = match std::fs::read_dir(sub.path()) {
+          Ok(f) => f,
+          Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+          Err(e) => return Err(e).at(&sub.path()),
+        };
+        for file in files {
+          let file = file.at(&sub.path())?;
+          let name = file.file_name();
+          let Some(name) = name.to_str() else { continue };
+          // Parsed (`ItemPath::parse`) only when not indexed yet: a known
+          // path was when it was indexed.
+          paths.push(format!("{top}/{sub_name}/{name}"));
+        }
+      }
+    }
+    // Sorted by path, as `RecordRoot::scan` is (files are indexed in that
+    // order); the paths are made once, not again for each comparison.
+    paths.sort_unstable();
+    Ok(Scanned { paths })
+  }
+
+  /// `refresh_from`, with what a `scan` of the root found: files it lists
+  /// that are not indexed are, and indexed files it does not list are
+  /// dropped. The scan may be older than what the index has (another
+  /// refresh ran in between): a file it lists that is gone by now is
+  /// skipped, and one it does not list is dropped only if it is gone from
+  /// disk; the next refresh catches up.
+  pub fn refresh_scanned(
+    &mut self,
+    root: &RecordRoot,
+    scanned: &Scanned,
+    origin: Option<&str>,
+  ) -> Result<RefreshReport> {
     let repo = root.repo().to_string();
-    let mut report = RefreshReport::default();
     let known: HashSet<String> = {
       let mut st = self
         .conn
-        .prepare("SELECT path FROM files WHERE repo = ?1")?;
+        .prepare_cached("SELECT path FROM files WHERE repo = ?1")?;
       st.query_map([&repo], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?
     };
-    let on_disk = root.scan()?;
-    let present: HashSet<String> = on_disk.iter().map(ToString::to_string).collect();
-    // Nothing new, nothing gone, the root where it was: no write, so
-    // other connections' `data_version` (what a TUI watches) stays.
-    let dir = root.dir().display().to_string();
-    if present == known {
-      let stored: Option<String> = self
-        .conn
-        .query_row("SELECT dir FROM roots WHERE repo = ?1", [&repo], |r| {
-          r.get(0)
-        })
-        .optional()?;
-      if stored.as_deref() == Some(dir.as_str()) {
-        return Ok(report);
+    // Known paths were parsed when indexed; only the others are, and
+    // those that do not fit the layout are left out.
+    let mut listed = 0;
+    let mut new = Vec::new();
+    for p in &scanned.paths {
+      if known.contains(p) {
+        listed += 1;
+      } else if let Some(item) = ItemPath::parse(p) {
+        new.push((p.clone(), item));
       }
     }
+    // Paths are unique on disk: every known one listed when as many are.
+    let gone: Vec<String> = if listed == known.len() {
+      Vec::new()
+    } else {
+      let present: HashSet<&str> = scanned.paths.iter().map(String::as_str).collect();
+      known
+        .iter()
+        .filter(|p| !present.contains(p.as_str()) && !root.dir().join(p.as_str()).exists())
+        .cloned()
+        .collect()
+    };
+    let dir = root.dir().display().to_string();
+    if new.is_empty() && gone.is_empty() {
+      // Nothing new, nothing gone, the root where it was: no write, so
+      // other connections' `data_version` (what a TUI watches) stays.
+      let stored: Option<String> = self
+        .conn
+        .prepare_cached("SELECT dir FROM roots WHERE repo = ?1")?
+        .query_row([&repo], |r| r.get(0))
+        .optional()?;
+      if stored.as_deref() == Some(dir.as_str()) {
+        return Ok(RefreshReport::default());
+      }
+    }
+    self.index_files(root, &dir, new.iter(), &gone, origin)
+  }
+
+  /// Seals every open turn of `root` (`RecordRoot::seal_all_segments`) and indexes the
+  /// segments sealed, without a scan of the root: one holding the index
+  /// (behind its lock) while it does so keeps a reader that takes the
+  /// indexed segments and the open one together from seeing neither.
+  /// Returns how many were sealed.
+  pub fn seal_open(&mut self, root: &RecordRoot) -> Result<usize> {
+    let sealed: Vec<(String, ItemPath)> = root
+      .seal_all_segments()?
+      .into_iter()
+      .map(|(thread, segment)| {
+        let item = ItemPath::Segment { thread, segment };
+        (item.to_string(), item)
+      })
+      .collect();
+    if sealed.is_empty() {
+      return Ok(0);
+    }
+    let repo = root.repo().to_string();
+    let mut new = Vec::new();
+    {
+      let mut st = self
+        .conn
+        .prepare_cached("SELECT 1 FROM files WHERE repo = ?1 AND path = ?2")?;
+      for s in &sealed {
+        if !st.exists(params![repo, s.0])? {
+          new.push(s);
+        }
+      }
+    }
+    let dir = root.dir().display().to_string();
+    self.index_files(root, &dir, new.into_iter(), &[], None)?;
+    Ok(sealed.len())
+  }
+
+  /// Indexes `new` files of `root` (read, parsed, hashed) and drops
+  /// `gone` ones, in one transaction; the change feed is told.
+  fn index_files<'a>(
+    &mut self,
+    root: &RecordRoot,
+    dir: &str,
+    new: impl Iterator<Item = &'a (String, ItemPath)>,
+    gone: &[String],
+    origin: Option<&str>,
+  ) -> Result<RefreshReport> {
+    let repo = root.repo().to_string();
+    let mut report = RefreshReport::default();
     let tx = self.conn.transaction()?;
     tx.execute(
       "INSERT INTO roots(repo, dir) VALUES (?1, ?2) ON CONFLICT(repo) DO UPDATE SET dir = ?2",
       params![repo, dir],
     )?;
-    for gone in known.difference(&present) {
+    for gone in gone {
       remove_path(&tx, &repo, gone)?;
       report.removed += 1;
     }
     let mut added = Vec::new();
-    for item in &on_disk {
-      let path = item.to_string();
-      if known.contains(&path) {
-        continue;
-      }
-      let bytes = root.read(item)?;
+    for (path, item) in new {
+      let path = path.clone();
+      let bytes = match root.read(item) {
+        Ok(b) => b,
+        // Gone since the scan (a thread purged): the next refresh drops it.
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => continue,
+        Err(e) => return Err(e),
+      };
       let parsed = std::str::from_utf8(&bytes)
         .map_err(|_| "not UTF-8".to_owned())
         .and_then(|text| match item {
@@ -2140,5 +2285,119 @@ mod plans {
     let p = plan(&index, SOURCES);
     assert!(p.lines().next().unwrap().contains("edges_dst"), "{p}");
     assert!(!p.contains("records_kind"), "{p}");
+  }
+}
+
+#[cfg(test)]
+mod scanned {
+  use super::*;
+  use crate::Role;
+  use stitch_records::{Author, Draft, NodeName};
+
+  fn publish(root: &RecordRoot, text: &str) -> ItemPath {
+    let node: NodeName = "beast".parse().unwrap();
+    let r = root
+      .publish(
+        &node,
+        Draft::new("note", Author::user(node.clone()))
+          .unwrap()
+          .body(text),
+      )
+      .unwrap();
+    ItemPath::Record(r.id)
+  }
+
+  fn paths(index: &Index, root: &RecordRoot) -> Vec<String> {
+    let mut v: Vec<String> = index
+      .items(root.repo())
+      .unwrap()
+      .items()
+      .iter()
+      .map(|i| i.key.clone())
+      .collect();
+    v.sort();
+    v
+  }
+
+  /// A refresh from a scan done beforehand indexes what a refresh does;
+  /// a scan older than the index (a file gone since, one indexed since)
+  /// neither fails nor drops what is there.
+  #[test]
+  fn a_refresh_from_an_earlier_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+      RecordRoot::init(&dir.path().join("r"), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let mut whole = Index::open_in_memory().unwrap();
+    let a = publish(&root, "a");
+    let b = publish(&root, "b");
+    // Not of the layout: left out.
+    std::fs::write(root.dir().join(a.to_string()).with_extension("txt"), "x").unwrap();
+
+    let scanned = Index::scan(&root).unwrap();
+    assert_eq!(scanned.len(), 3);
+    let r = index.refresh_scanned(&root, &scanned, None).unwrap();
+    assert_eq!(r.records, 2);
+    whole.refresh(&root).unwrap();
+    assert_eq!(paths(&index, &root), paths(&whole, &root));
+    assert_eq!(root.scan().unwrap().len(), 2);
+    // Nothing new.
+    let r = index.refresh_scanned(&root, &scanned, None).unwrap();
+    assert_eq!((r.records, r.removed), (0, 0));
+
+    // Added and removed, as a refresh finds them.
+    let c = publish(&root, "c");
+    std::fs::remove_file(root.path_of(&a)).unwrap();
+    let r = index
+      .refresh_scanned(&root, &Index::scan(&root).unwrap(), None)
+      .unwrap();
+    assert_eq!((r.records, r.removed), (1, 1));
+    whole.refresh(&root).unwrap();
+    assert_eq!(paths(&index, &root), paths(&whole, &root));
+
+    // A file deleted between the scan and the refresh is skipped; one
+    // indexed after the scan (by another refresh) stays.
+    let d = publish(&root, "d");
+    let scanned = Index::scan(&root).unwrap();
+    std::fs::remove_file(root.path_of(&d)).unwrap();
+    let e = publish(&root, "e");
+    index.refresh(&root).unwrap();
+    let r = index.refresh_scanned(&root, &scanned, None).unwrap();
+    assert_eq!((r.records, r.removed), (0, 0));
+    let mut want = vec![b.to_string(), c.to_string(), e.to_string()];
+    want.sort();
+    assert_eq!(paths(&index, &root), want);
+    // A file that vanished after the scan and was never indexed: skipped.
+    let f = publish(&root, "f");
+    let scanned = Index::scan(&root).unwrap();
+    std::fs::remove_file(root.path_of(&f)).unwrap();
+    let r = index.refresh_scanned(&root, &scanned, None).unwrap();
+    assert_eq!((r.records, r.removed), (0, 0));
+    assert_eq!(paths(&index, &root), want);
+    // And a refresh after catches up as before.
+    index.refresh(&root).unwrap();
+    whole.refresh(&root).unwrap();
+    assert_eq!(paths(&index, &root), paths(&whole, &root));
+  }
+
+  /// Open turns are sealed and the sealed segments indexed, with no scan.
+  #[test]
+  fn open_turns_sealed_and_indexed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+      RecordRoot::init(&dir.path().join("r"), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let node: NodeName = "beast".parse().unwrap();
+    let thread = RecordId::random(Timestamp::now(), &node);
+    assert_eq!(index.seal_open(&root).unwrap(), 0);
+    let seg = root.append_step(&node, &thread, None, Vec::new()).unwrap();
+    assert_eq!(index.seal_open(&root).unwrap(), 1);
+    assert!(root.open_segment(&thread).unwrap().is_none());
+    let segments = index.thread_segments(&thread).unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].0, seg);
+    // What a refresh then finds is the same.
+    let r = index.refresh(&root).unwrap();
+    assert_eq!((r.segments, r.removed), (0, 0));
   }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, presets};
@@ -48,6 +48,9 @@ const TRUSTED_FOR: Duration = Duration::from_secs(5);
 
 /// The trusted peers kept: when read, `peers.toml`'s time then, the peers.
 type Trusted = (Instant, Option<std::time::SystemTime>, Vec<Peer>);
+
+/// A repository's last refresh for sync: when it began, whether it sealed.
+type LastRefresh = Option<(Instant, bool)>;
 
 /// Tests: a pause point (reached, then go).
 #[cfg(test)]
@@ -107,6 +110,12 @@ pub struct NodeState {
   /// Where the record stores of projects live (`hold_projects`).
   projects_dir: Option<PathBuf>,
   pub index: Mutex<Index>,
+  /// Each repository's refresh for sync (`refresh_root`): one at a time,
+  /// and when the last began and whether it sealed.
+  refreshes: Mutex<BTreeMap<RepoId, Arc<Mutex<LastRefresh>>>>,
+  /// Tests: called by `refresh_root` just before it walks the root.
+  #[cfg(test)]
+  pub(crate) scan_hook: Mutex<Option<fn(&NodeState)>>,
   pub blobs: BlobStore,
   /// The local allowlist, and where it is saved.
   pub peers: Mutex<Peers>,
@@ -167,6 +176,9 @@ impl NodeState {
       roots: RwLock::new(roots),
       projects_dir: None,
       index: Mutex::new(index),
+      refreshes: Mutex::default(),
+      #[cfg(test)]
+      scan_hook: Mutex::new(None),
       blobs,
       peers: Mutex::new(peers),
       peers_path,
@@ -350,6 +362,63 @@ impl NodeState {
   /// A repository held here.
   pub fn root(&self, repo: &RepoId) -> Option<RecordRoot> {
     self.roots.read().expect("roots lock").get(repo).cloned()
+  }
+
+  /// Brings the index up to date with `root` for a sync, its open turns
+  /// sealed first when `seal`; files that came from `origin`, when given.
+  ///
+  /// The walk of the root's directories is done without the index's lock,
+  /// which is taken only to seal (the turns sealed are indexed before it is
+  /// let go, so a reader of a thread never sees neither its open segment
+  /// nor the sealed one) and to apply what the walk found. Sealing comes
+  /// before the walk, so the walk finds every step written before the call.
+  ///
+  /// Refreshes of one repository run one at a time, and one asked while
+  /// another ran is not done again when one that began after it was asked
+  /// (and sealed, if this one seals) has finished meanwhile: what that one
+  /// found is all this one would. One with an `origin` always runs, for the
+  /// change feed to hear where the files came from.
+  pub fn refresh_root(
+    &self,
+    root: &RecordRoot,
+    seal: bool,
+    origin: Option<&str>,
+  ) -> Result<stitch_store::RefreshReport> {
+    let asked = Instant::now();
+    let gate = self
+      .refreshes
+      .lock()
+      .expect("refreshes lock")
+      .entry(root.repo().clone())
+      .or_default()
+      .clone();
+    let mut last = gate.lock().expect("refresh lock");
+    if origin.is_none()
+      && let Some((began, sealed)) = *last
+      && began > asked
+      && (sealed || !seal)
+    {
+      return Ok(Default::default());
+    }
+    let began = Instant::now();
+    if seal {
+      self.index.lock().expect("index lock").seal_open(root)?;
+    }
+    #[cfg(test)]
+    {
+      let hook = *self.scan_hook.lock().expect("hook lock");
+      if let Some(hook) = hook {
+        hook(self);
+      }
+    }
+    let scanned = Index::scan(root)?;
+    let report = self
+      .index
+      .lock()
+      .expect("index lock")
+      .refresh_scanned(root, &scanned, origin)?;
+    *last = Some((began, seal));
+    Ok(report)
   }
 
   /// Every repository held here.
@@ -763,4 +832,107 @@ pub(crate) async fn bind_with(
       .map_err(Error::net)?;
   }
   builder.bind().await.map_err(Error::net)
+}
+
+#[cfg(test)]
+mod refresh_tests {
+  use super::*;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use stitch_records::{Author, Draft};
+
+  fn state(dir: &std::path::Path) -> (NodeState, RecordRoot) {
+    let root = RecordRoot::init(&dir.join("home"), "home".parse().unwrap(), Role::Home).unwrap();
+    let state = NodeState::new(
+      "beast".parse().unwrap(),
+      BTreeMap::from([(root.repo().clone(), root.clone())]),
+      Index::open_in_memory().unwrap(),
+      BlobStore::open(&dir.join("blobs")).unwrap(),
+      Peers::default(),
+      None,
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    );
+    (state, root)
+  }
+
+  fn publish(root: &RecordRoot, text: &str) {
+    let node: NodeName = "beast".parse().unwrap();
+    root
+      .publish(
+        &node,
+        Draft::new("note", Author::user(node.clone()))
+          .unwrap()
+          .body(text),
+      )
+      .unwrap();
+  }
+
+  static SCANS: AtomicUsize = AtomicUsize::new(0);
+  static LOCK_FREE: AtomicBool = AtomicBool::new(true);
+  static HOLD: Mutex<()> = Mutex::new(());
+
+  /// The root is walked without the index's lock; refreshes asked while
+  /// one runs are done once more, not once each; turns are sealed first.
+  #[test]
+  fn refreshes_walk_without_the_index_lock_and_coalesce() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, root) = state(dir.path());
+    let state = Arc::new(state);
+    publish(&root, "a");
+    *state.scan_hook.lock().unwrap() = Some(|s: &NodeState| {
+      SCANS.fetch_add(1, Ordering::SeqCst);
+      if s.index.try_lock().is_err() {
+        LOCK_FREE.store(false, Ordering::SeqCst);
+      }
+      drop(HOLD.lock().unwrap());
+    });
+    let held = HOLD.lock().unwrap();
+    let first = {
+      let (st, r) = (state.clone(), root.clone());
+      std::thread::spawn(move || st.refresh_root(&r, false, None).unwrap())
+    };
+    while SCANS.load(Ordering::SeqCst) == 0 {
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    // The walk is paused: the index answers meanwhile.
+    assert!(state.index.try_lock().is_ok());
+    publish(&root, "b");
+    let more: Vec<_> = (0..3)
+      .map(|_| {
+        let (st, r) = (state.clone(), root.clone());
+        std::thread::spawn(move || st.refresh_root(&r, false, None).unwrap())
+      })
+      .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    drop(held);
+    first.join().unwrap();
+    for t in more {
+      t.join().unwrap();
+    }
+    assert!(LOCK_FREE.load(Ordering::SeqCst));
+    // The first, then one for the three asked while it ran.
+    assert_eq!(SCANS.load(Ordering::SeqCst), 2);
+    assert_eq!(
+      state
+        .index
+        .lock()
+        .unwrap()
+        .items(root.repo())
+        .unwrap()
+        .len(),
+      2
+    );
+    *state.scan_hook.lock().unwrap() = None;
+
+    // An open turn is sealed and indexed before the walk.
+    let node: NodeName = "beast".parse().unwrap();
+    let thread = stitch_records::RecordId::random(jiff::Timestamp::now(), &node);
+    root.append_step(&node, &thread, None, Vec::new()).unwrap();
+    state.refresh_root(&root, true, None).unwrap();
+    assert!(root.open_segment(&thread).unwrap().is_none());
+    let index = state.index.lock().unwrap();
+    assert_eq!(index.thread_segments(&thread).unwrap().len(), 1);
+    assert_eq!(index.items(root.repo()).unwrap().len(), 3);
+  }
 }

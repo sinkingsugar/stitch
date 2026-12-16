@@ -150,8 +150,9 @@ const API_SHAPE: &str = "50348d89bcc3b69b";
 // design §2.27): likewise read as `Other`, so it stays again.
 // `Usage::context_tokens` (2026-12-11): an optional field an older build
 // ignores, so it stays again. `Usage::context_window` (2026-12-13):
-// likewise.
-const STORE_SHAPE: &str = "3a540ecf79157d35";
+// likewise. `RecordRoot::seal_all_segments` (2026-12-16): says what
+// `seal_all` sealed; nothing written changes, so it stays again.
+const STORE_SHAPE: &str = "fe0f9ea52287e2f4";
 
 #[cfg(test)]
 mod store_format {

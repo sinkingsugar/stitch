@@ -214,11 +214,16 @@ impl RecordRoot {
   /// Seals every open segment of the root (before it syncs, and when the
   /// node starts). Returns how many.
   pub fn seal_all(&self) -> Result<usize> {
+    Ok(self.seal_all_segments()?.len())
+  }
+
+  /// `seal_all`, telling what it sealed: each thread with its segment.
+  pub fn seal_all_segments(&self) -> Result<Vec<(RecordId, RecordId)>> {
     let top = self.dir().join(JOURNAL_DIR);
     let Ok(entries) = fs::read_dir(&top) else {
-      return Ok(0);
+      return Ok(Vec::new());
     };
-    let mut n = 0;
+    let mut sealed = Vec::new();
     for e in entries {
       let e = e.at(&top)?;
       let Some(thread) = e
@@ -228,11 +233,11 @@ impl RecordRoot {
       else {
         continue;
       };
-      if self.seal(&thread)?.is_some() {
-        n += 1;
+      if let Some(segment) = self.seal(&thread)? {
+        sealed.push((thread, segment));
       }
     }
-    Ok(n)
+    Ok(sealed)
   }
 }
 

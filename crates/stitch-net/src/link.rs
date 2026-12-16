@@ -1019,18 +1019,15 @@ struct Offer {
 }
 
 /// Each repository's whole fingerprint here (its open turns sealed first
-/// when `seal`).
+/// when `seal`). The index's lock is not held while a root is walked
+/// (`NodeState::refresh_root`).
 fn fingerprints(state: &NodeState, repos: &[RepoId], seal: bool) -> Result<Vec<Fingerprint>> {
-  let mut index = state.index.lock().expect("index lock");
   let mut out = Vec::with_capacity(repos.len());
   for repo in repos {
     match state.root(repo) {
       Some(root) => {
-        if seal {
-          root.seal_all()?;
-        }
-        index.refresh(&root)?;
-        out.push(index.fingerprint(repo)?);
+        state.refresh_root(&root, seal, None)?;
+        out.push(state.index.lock().expect("index lock").fingerprint(repo)?);
       }
       None => out.push(Fingerprint::default()),
     }
@@ -1457,9 +1454,7 @@ async fn exchange(
   let origin = origin.map(str::to_owned);
   let received_any = !report.received.is_empty();
   let wanted = tokio::task::spawn_blocking(move || -> Result<_> {
-    let mut index = st.index.lock().expect("index lock");
-    index.refresh_from(&r, origin.as_deref())?;
-    drop(index);
+    st.refresh_root(&r, false, origin.as_deref())?;
     if received_any && r.config().role == Role::Home {
       // `peer` and `revoke` records may have come: trust is read afresh,
       // and a node revoked loses its connections.
@@ -1502,14 +1497,11 @@ async fn refreshed_items(state: &Arc<NodeState>, root: &RecordRoot, seal: bool) 
   let st = state.clone();
   let r = root.clone();
   tokio::task::spawn_blocking(move || -> Result<ItemSet> {
-    let mut index = st.index.lock().expect("index lock");
-    // Turns running here are sealed first, under the index's lock, so what
-    // syncs has every step written so far.
-    if seal {
-      r.seal_all()?;
-    }
-    index.refresh(&r)?;
-    Ok(index.items(r.repo())?)
+    // Turns running here are sealed first (under the index's lock, and
+    // indexed before it is let go), then the root is walked: what syncs
+    // has every step written so far.
+    st.refresh_root(&r, seal, None)?;
+    Ok(st.index.lock().expect("index lock").items(r.repo())?)
   })
   .await
   .map_err(Error::net)?
