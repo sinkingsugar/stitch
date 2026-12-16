@@ -1104,7 +1104,11 @@ pub(crate) fn definition() -> stitch_providers::ToolDef {
     name: "read_thread".into(),
     description: "Read another thread: its place, node, model, mode, state and cost ([memory: \
       off] when memory does not cover it), its digest, what it touched (files, commits, URLs), \
-      and a window of its messages, each labelled `[<thread>#<msg>]`. Read-only: it wakes \
+      and a window of its messages, each labelled `[<thread>#<msg>]`, with every attachment \
+      listed under its message (short ID, name, type, size, and its local path when its file \
+      is on this node). `media` returns attachments themselves (images, audio, video, PDFs) \
+      after the result, so you see or hear them: at most 8 a call and 64 MB of audio, video \
+      and PDFs (images are scaled to send); what was left out is said. Read-only: it wakes \
       nothing. For threads a scope or a digest names; `send` asks a live one instead."
       .into(),
     input_schema: json!({
@@ -1114,7 +1118,8 @@ pub(crate) fn definition() -> stitch_providers::ToolDef {
         "around": {"type": "string", "description": "A message ID (`m12`) to center the window on."},
         "from": {"type": "integer", "description": "The first message to show (1 is the first)."},
         "limit": {"type": "integer", "description": "How many messages (default 20, at most 80)."},
-        "include_tools": {"type": "boolean", "description": "Show tool calls with their inputs and outputs (cut short); default false: one line per message's calls."}
+        "include_tools": {"type": "boolean", "description": "Show tool calls with their inputs and outputs (cut short); default false: one line per message's calls."},
+        "media": {"type": "array", "items": {"type": "string"}, "description": "Messages whose attachments to return as content (`m12`, any message of the thread), or `[\"window\"]` for every message shown. Images the thread's tools returned are its `tool output` messages."}
       },
       "required": ["thread"]
     }),
@@ -1133,6 +1138,17 @@ struct ReadInput {
   limit: Option<usize>,
   #[serde(default)]
   include_tools: bool,
+  #[serde(default)]
+  media: Option<MediaPick>,
+}
+
+/// `media`: message IDs (`m12`, or anchors), `["window"]`; `true` is
+/// taken for the window too.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MediaPick {
+  All(bool),
+  Ids(Vec<String>),
 }
 
 const READ_DEFAULT: usize = 20;
@@ -1140,6 +1156,75 @@ const READ_MAX: usize = 80;
 /// A message's text at most, in characters (its head and tail).
 const READ_MSG: usize = 4_000;
 const READ_TOOL: usize = 600;
+/// Attachments `media` returns in one call, at most.
+pub(crate) const MEDIA_MAX: usize = 8;
+/// Bytes of audio, video and PDFs `media` returns in one call, at most
+/// (images are scaled to what providers take, and count only toward
+/// `MEDIA_MAX`). The first one goes whatever its size, up to the chat's
+/// own limit, so one large file can still be asked for alone.
+pub(crate) const MEDIA_BYTES: u64 = 64 << 20;
+
+/// What `read_thread` gives: its text (not yet redacted), and the
+/// attachments `media` asked for, sent after it as content.
+pub(crate) struct ThreadRead {
+  pub(crate) text: String,
+  pub(crate) media: Vec<stitch_records::Attachment>,
+}
+
+fn size_said(bytes: u64) -> String {
+  match bytes {
+    b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+    b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+    b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / 1024.0),
+    b => format!("{b} bytes"),
+  }
+}
+
+/// An attachment's kind, as the chat's labels say it, and its short ID
+/// (`img:…`, `vid:…`; other files by their hash's start, which
+/// `zoom_image` and the chat's IDs resolve too).
+fn attachment_kind(media_type: &str, hash: &stitch_records::BlobHash) -> (&'static str, String) {
+  if media_type.starts_with("image/") {
+    ("image", crate::images::short_id(hash))
+  } else if media_type.starts_with("video/") {
+    ("video", crate::video::short_id(hash))
+  } else if media_type.starts_with("audio/") {
+    ("audio", hash.hex()[..12].to_owned())
+  } else {
+    ("file", hash.hex()[..12].to_owned())
+  }
+}
+
+/// An attachment said in one line: kind, short ID, name, type, size, and
+/// where its file is on this node, or that it is not here.
+fn attachment_line(blobs: &stitch_store::BlobStore, a: &stitch_records::Attachment) -> String {
+  let local = blobs.contains(&a.hash);
+  let t = if local {
+    chat::stored_type(blobs, a)
+  } else {
+    a.media_type.as_str()
+  };
+  let (kind, id) = attachment_kind(t, &a.hash);
+  let name = a
+    .name
+    .as_deref()
+    .map(|n| format!(" `{n}`"))
+    .unwrap_or_default();
+  let at = if local {
+    format!("file {}", blobs.path(&a.hash).display())
+  } else {
+    "not on this node (synced from another, its file not fetched here)".to_owned()
+  };
+  format!("[{kind} {id}{name}, {t}, {}; {at}]", size_said(a.bytes))
+}
+
+/// Whether `media` sends an attachment of this type as content.
+fn sendable(media_type: &str) -> bool {
+  ["image/", "audio/", "video/"]
+    .iter()
+    .any(|p| media_type.starts_with(p))
+    || media_type == "application/pdf"
+}
 
 /// A message and what ran under it.
 struct Entry<'a> {
@@ -1158,8 +1243,9 @@ fn head_tail(text: &str, max: usize) -> String {
   format!("{head}\n[… {} characters cut …]\n{tail}", n - max)
 }
 
-/// `read_thread`: the text the tool gives (not yet redacted).
-pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<String> {
+/// `read_thread`: the text the tool gives (not yet redacted), and the
+/// attachments `media` asked for.
+pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<ThreadRead> {
   let i: ReadInput = serde_json::from_value(input).map_err(|e| Error::Config(e.to_string()))?;
   let (id, anchor) = match i.thread.trim().split_once('#') {
     Some((t, m)) => (t.to_owned(), Some(m.to_owned())),
@@ -1334,7 +1420,10 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<String> {
   }
   if total == 0 {
     out.push_str("\nNo messages yet.\n");
-    return Ok(out);
+    return Ok(ThreadRead {
+      text: out,
+      media: Vec::new(),
+    });
   }
   out.push_str(&format!(
     "\nMessages {}–{end} of {total}{}:\n",
@@ -1351,10 +1440,14 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<String> {
       .at
       .map(|t| format!(" ({})", when(t)))
       .unwrap_or_default();
-    let text = if e.msg.typed.trim().is_empty() {
+    // Its attachments are listed below it, whatever its text holds: the
+    // plain text's `[type name]` lines are not taken with them.
+    let text = if !e.msg.typed.trim().is_empty() {
+      &e.msg.typed
+    } else if e.msg.attachments.is_empty() {
       &e.msg.text
     } else {
-      &e.msg.typed
+      &e.msg.said
     };
     let scopes = if e.msg.scopes.is_empty() {
       String::new()
@@ -1372,6 +1465,9 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<String> {
       role_of(&e.msg.who),
       head_tail(text, READ_MSG)
     ));
+    for a in &e.msg.attachments {
+      out.push_str(&format!("  {}\n", attachment_line(&state.blobs, a)));
+    }
     if e.calls.is_empty() {
       continue;
     }
@@ -1413,7 +1509,137 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<String> {
   if !hints.is_empty() {
     out.push_str(&format!("({})\n", hints.join("; ")));
   }
-  Ok(out)
+  let media = match i.media {
+    None | Some(MediaPick::All(false)) => {
+      let n: usize = entries[start..end]
+        .iter()
+        .map(|e| e.msg.attachments.len())
+        .sum();
+      if n > 0 {
+        out.push_str(&format!(
+          "({n} attachment{} in this window: `media` with their messages' IDs, or \
+           [\"window\"], returns them as content)\n",
+          if n == 1 { "" } else { "s" }
+        ));
+      }
+      Vec::new()
+    }
+    Some(pick) => {
+      let picked: Vec<&Entry<'_>> = match pick {
+        MediaPick::All(_) => entries[start..end].iter().collect(),
+        MediaPick::Ids(ids) if ids.iter().any(|m| m.trim() == "window") => {
+          entries[start..end].iter().collect()
+        }
+        MediaPick::Ids(ids) => {
+          let mut picked = Vec::new();
+          for m in &ids {
+            let m = m.trim();
+            let m = m.rsplit_once('#').map_or(m, |(_, m)| m);
+            match entries.iter().find(|e| e.msg.id.as_deref() == Some(m)) {
+              Some(e) => picked.push(e),
+              None => out.push_str(&format!("(media: thread {thread} has no message {m})\n")),
+            }
+          }
+          picked
+        }
+      };
+      pick_media(&state.blobs, &thread, &picked, &mut out)
+    }
+  };
+  Ok(ThreadRead { text: out, media })
+}
+
+/// The attachments of the messages `media` picked, within `MEDIA_MAX`
+/// and `MEDIA_BYTES`, said in `out`: what is sent after the result, and
+/// what was left out and how to ask for it.
+fn pick_media(
+  blobs: &stitch_store::BlobStore,
+  thread: &RecordId,
+  picked: &[&Entry<'_>],
+  out: &mut String,
+) -> Vec<stitch_records::Attachment> {
+  let mut sent = Vec::new();
+  let mut said = Vec::new();
+  let mut left = Vec::new();
+  let mut bytes = 0u64;
+  for e in picked {
+    let m = e.msg.id.as_deref().unwrap_or("?");
+    for a in &e.msg.attachments {
+      let (kind, id) = attachment_kind(&a.media_type, &a.hash);
+      let name = a
+        .name
+        .as_deref()
+        .map(|n| format!(" `{n}`"))
+        .unwrap_or_default();
+      let what = format!("[{thread}#{m}] {kind} {id}{name}");
+      if !blobs.contains(&a.hash) {
+        left.push(format!(
+          "{what}: not on this node (its file was not fetched here)"
+        ));
+        continue;
+      }
+      let t = chat::stored_type(blobs, a);
+      if !sendable(t) {
+        left.push(format!(
+          "{what}: {t} is not sent as media (its file is listed with its message)"
+        ));
+        continue;
+      }
+      let costs = !t.starts_with("image/");
+      if costs && a.bytes > chat::MAX_MEDIA {
+        left.push(format!(
+          "{what}: {}, over what models take",
+          size_said(a.bytes)
+        ));
+        continue;
+      }
+      if sent.len() >= MEDIA_MAX {
+        left.push(format!(
+          "{what}: over {MEDIA_MAX} attachments a call (ask again with media: [\"{m}\"])"
+        ));
+        continue;
+      }
+      if costs && bytes > 0 && bytes + a.bytes > MEDIA_BYTES {
+        left.push(format!(
+          "{what}: {}, over this call's {} of audio, video and PDFs (ask for it alone: \
+           media: [\"{m}\"])",
+          size_said(a.bytes),
+          size_said(MEDIA_BYTES)
+        ));
+        continue;
+      }
+      if costs {
+        bytes += a.bytes;
+      }
+      said.push(format!("{what} ({t}, {})", size_said(a.bytes)));
+      sent.push(a.clone());
+    }
+  }
+  if said.is_empty() && left.is_empty() {
+    out.push_str("(media: no attachments on the messages asked for)\n");
+    return sent;
+  }
+  if !said.is_empty() {
+    out.push_str(&format!(
+      "\nMedia sent after this result, in this order:\n{}\n",
+      said
+        .iter()
+        .map(|l| format!("- {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+    ));
+  }
+  if !left.is_empty() {
+    out.push_str(&format!(
+      "\nMedia left out:\n{}\n",
+      left
+        .iter()
+        .map(|l| format!("- {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+    ));
+  }
+  sent
 }
 
 #[cfg(test)]
@@ -1473,5 +1699,62 @@ mod tests {
     let c = head_tail(&t, 400);
     assert!(c.starts_with("start") && c.ends_with("end"));
     assert!(c.contains("characters cut"));
+  }
+
+  /// `media` is bounded: `MEDIA_MAX` attachments a call, `MEDIA_BYTES` of
+  /// audio, video and PDFs (the first one whatever its size), what is
+  /// left out said with how to ask for it; a type it does not send is
+  /// left out too.
+  #[test]
+  fn media_is_bounded_and_says_what_it_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = stitch_store::BlobStore::open(dir.path()).unwrap();
+    let att = |i: usize, media_type: &str, bytes: u64| stitch_records::Attachment {
+      hash: blobs.put_bytes(format!("blob {i}").as_bytes()).unwrap(),
+      media_type: media_type.into(),
+      name: Some(format!("f{i}")),
+      bytes,
+    };
+    let thread: RecordId = "2026-11-13T100000Z-gamer-aaaa".parse().unwrap();
+    // m1: a 100 MB video (goes, being first), then a 1 MB audio (over the
+    // budget now), a text file (not media).
+    let m1 = Shown {
+      id: Some("m1".into()),
+      attachments: vec![
+        att(0, "video/mp4", 100 << 20),
+        att(1, "audio/mpeg", 1 << 20),
+        att(2, "text/plain", 10),
+      ],
+      ..Default::default()
+    };
+    // m2: ten images, of which seven fit the count.
+    let m2 = Shown {
+      id: Some("m2".into()),
+      attachments: (10..20).map(|i| att(i, "image/png", 5 << 20)).collect(),
+      ..Default::default()
+    };
+    let entries = [
+      Entry {
+        msg: &m1,
+        calls: Vec::new(),
+      },
+      Entry {
+        msg: &m2,
+        calls: Vec::new(),
+      },
+    ];
+    let picked: Vec<&Entry<'_>> = entries.iter().collect();
+    let mut out = String::new();
+    let sent = pick_media(&blobs, &thread, &picked, &mut out);
+    assert_eq!(sent.len(), MEDIA_MAX, "{out}");
+    assert_eq!(sent[0].name.as_deref(), Some("f0"));
+    assert!(sent[1..].iter().all(|a| a.media_type == "image/png"));
+    assert!(
+      out.contains("`f1`: 1.0 MB, over this call's 64.0 MB") && out.contains("media: [\"m1\"]"),
+      "{out}"
+    );
+    assert!(out.contains("`f2`: text/plain is not sent"), "{out}");
+    assert_eq!(out.matches("over 8 attachments a call").count(), 3, "{out}");
+    assert!(out.contains("media: [\"m2\"]"), "{out}");
   }
 }

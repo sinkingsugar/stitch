@@ -26,7 +26,7 @@ const MAX_INLINE_TEXT: u64 = 512 * 1024;
 /// Audio and video attachments up to this size are given to providers
 /// that read them (Gemini, which uploads the large ones to its Files API,
 /// whose limit this is); a larger one is named only.
-const MAX_MEDIA: u64 = 2 << 30;
+pub(crate) const MAX_MEDIA: u64 = 2 << 30;
 /// Model calls per message, at most, unless the loop's limits say
 /// otherwise (a detached thread's, design §2.3).
 pub const MAX_STEPS: u64 = 50;
@@ -964,7 +964,7 @@ fn is_image(media_type: &str) -> bool {
 /// An attachment's media type as its bytes say, for an image or a file
 /// of no known type (a `Photo.jpg` may be PNG; records stored before
 /// types were read from the bytes keep the name's), else as stored.
-fn stored_type<'a>(blobs: &BlobStore, a: &'a Attachment) -> &'a str {
+pub(crate) fn stored_type<'a>(blobs: &BlobStore, a: &'a Attachment) -> &'a str {
   let t = a.media_type.as_str();
   if !(t.starts_with("image/") || t == "application/octet-stream") {
     return t;

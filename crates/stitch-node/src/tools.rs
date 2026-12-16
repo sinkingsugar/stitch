@@ -721,8 +721,15 @@ impl NodeTools {
             .await
             .unwrap_or_else(|e| Err(crate::Error::Config(e.to_string())));
           // What another thread's tools printed may hold secrets.
+          // `media`'s attachments go after the result as the model's
+          // content, as a tool's images do (the loop sends them with
+          // `attachment_content`, each provider's fallback included).
           match r {
-            Ok(text) => ToolOutcome::ok(s.vault.redact(&text)),
+            Ok(read) => {
+              let mut o = ToolOutcome::ok(s.vault.redact(&read.text));
+              o.attachments = read.media;
+              o
+            }
             Err(e) => ToolOutcome::err(s.vault.redact(&e.to_string())),
           }
         })

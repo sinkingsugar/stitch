@@ -17,8 +17,8 @@ use stitch_node::client::Client;
 use stitch_node::config::{AppsSettings, Config, ProviderConfig};
 use stitch_node::keys::{self, Store};
 use stitch_records::{
-  Author, Draft, Event, Msg, NodeName, Part, RecordId, Ref, Role as Who, ScopeKind, ToolCall,
-  ToolResult, kinds,
+  Attachment, Author, Draft, Event, Msg, NodeName, Part, RecordId, Ref, Role as Who, ScopeKind,
+  ToolCall, ToolResult, kinds,
 };
 use stitch_store::{Index, RecordRoot, Role};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -907,6 +907,161 @@ async fn read_thread_reads_around_an_anchor_in_a_read_only_thread() {
     found[1].contains(&format!("[{reader}#m1] user")),
     "{}",
     found[1]
+  );
+  assert!(matches!(
+    c.request(&Request::Stop).await.unwrap(),
+    Reply::Ok
+  ));
+  node_handle.wait().await.unwrap();
+}
+
+fn png() -> Vec<u8> {
+  let img =
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([200, 0, 0])));
+  let mut out = std::io::Cursor::new(Vec::new());
+  img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+  out.into_inner()
+}
+
+/// `read_thread` lists a message's attachments under it though it has
+/// text (each with its short ID and where its file is, or that it is not
+/// on this node), and `media` sends them to the reading model as content.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_thread_lists_attachments_and_sends_them_as_media() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (data, home) = (d.join("data"), d.join("home"));
+  std::fs::create_dir_all(&home).unwrap();
+  let root = home_root(&home);
+  let node: NodeName = "mbp".parse().unwrap();
+  let blobs = stitch_store::BlobStore::open(&data.join("blobs")).unwrap();
+  let image = png();
+  let photo = Attachment {
+    hash: blobs.put_bytes(&image).unwrap(),
+    media_type: "image/png".into(),
+    name: Some("photo.png".into()),
+    bytes: image.len() as u64,
+  };
+  let elsewhere = Attachment {
+    hash: format!("blake3:{}", "ab".repeat(32)).parse().unwrap(),
+    media_type: "video/mp4".into(),
+    name: Some("clip.mp4".into()),
+    bytes: 3 << 20,
+  };
+  let hex = photo.hash.hex();
+  let mut events = exchange("hello", "hi");
+  events.push(Event::Msg(Msg {
+    id: "m3".into(),
+    at: at("10:01:00"),
+    role: Who::User,
+    from: None,
+    model: None,
+    parts: vec![
+      Part::Text {
+        text: "Here is the photo and the clip.".into(),
+      },
+      Part::Attachment { att: photo.clone() },
+      Part::Attachment {
+        att: elsewhere.clone(),
+      },
+    ],
+    native: None,
+  }));
+  events.push(msg("m4", Who::Assistant, "10:01:05", "A red square."));
+  let target_thread = thread(&root, &node, "Photos", None, None, events);
+  let (base, sent) = serve(vec![
+    tool_call(
+      "r1",
+      "read_thread",
+      json!({"thread": target_thread.to_string(), "media": ["m3"]}),
+    ),
+    answer("Seen."),
+  ])
+  .await;
+  setup(&data, &home, &base);
+  let node_handle = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let reply = c
+    .request(&Request::Detach {
+      goal: "Look at the photos thread".into(),
+      model: None,
+      repo: None,
+      cwd: None,
+      parent: None,
+      budget_usd: None,
+      budget_tokens: None,
+      budget_minutes: None,
+      max_steps: None,
+      global: true,
+      node: None,
+      context: None,
+      no_tools: false,
+      tools: Vec::new(),
+      skills: Vec::new(),
+      keep: false,
+      memory: false,
+      read_only: true,
+      scopes: Vec::new(),
+    })
+    .await
+    .unwrap();
+  assert!(matches!(reply, Reply::Detached(_)), "{reply:?}");
+  for _ in 0..400 {
+    if sent.lock().unwrap().len() >= 2 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  let body = sent.lock().unwrap()[1].clone();
+  let result = tool_results(&body).remove(0);
+  assert!(
+    result.contains(&format!("[{target_thread}#m3] user")),
+    "{result}"
+  );
+  assert!(
+    result.contains("Here is the photo and the clip."),
+    "{result}"
+  );
+  // Listed, with text: the image's short ID and its file here.
+  assert!(
+    result.contains(&format!(
+      "[image img:{} `photo.png`, image/png, {} bytes; file {}]",
+      &hex[..12],
+      image.len(),
+      blobs.path(&photo.hash).display()
+    )),
+    "{result}"
+  );
+  assert!(
+    result.contains(&format!(
+      "[video vid:{} `clip.mp4`, video/mp4, 3.0 MB; not on this node",
+      "ab".repeat(6)
+    )),
+    "{result}"
+  );
+  assert!(result.contains("Media sent after this result"), "{result}");
+  assert!(
+    result.contains(&format!("[{target_thread}#m3] image img:{}", &hex[..12])),
+    "{result}"
+  );
+  assert!(
+    result.contains("Media left out:") && result.contains("`clip.mp4`: not on this node"),
+    "{result}"
+  );
+  // The image itself follows the result, as a tool's images do.
+  let images = body["messages"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+    .filter(|b| b["type"] == "image")
+    .count();
+  assert_eq!(images, 1, "{body}");
+  assert!(
+    body
+      .to_string()
+      .contains(&format!("[image img:{}", &hex[..12])),
+    "{body}"
   );
   assert!(matches!(
     c.request(&Request::Stop).await.unwrap(),
