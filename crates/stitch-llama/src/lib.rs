@@ -174,22 +174,41 @@ impl Embedder {
         return Err(Error::Load(format!("a context for {}", model.display())));
       }
       if let Some(p) = projector {
-        let proj = cstring(p)?;
-        let mut vp = sys::mtmd_context_params_default();
-        vp.use_gpu = opts.gpu;
-        vp.print_timings = false;
-        vp.n_threads = threads;
-        vp.warmup = false;
-        // Bounds the vision graph whatever image reaches the projector
-        // (`embed_image` scales down first; this is the backstop).
-        vp.image_max_tokens = IMAGE_MAX_TOKENS;
-        out.vision = sys::mtmd_init_from_file(proj.as_ptr(), m, vp);
-        if out.vision.is_null() {
-          return Err(Error::Load(p.display().to_string()));
-        }
+        out.load_vision(p, opts.gpu)?;
       }
       Ok(out)
     }
+  }
+
+  /// Loads the vision projector into an embedder loaded without one (a
+  /// no-op when it has one): text needs only the model, so an encoder
+  /// that may never see an image loads the projector (about 550 MB) on
+  /// its first image. Text encodes the same with it or without.
+  pub fn load_vision(&mut self, projector: &Path, gpu: bool) -> Result<()> {
+    if !self.vision.is_null() {
+      return Ok(());
+    }
+    let proj = cstring(projector)?;
+    unsafe {
+      let mut vp = sys::mtmd_context_params_default();
+      vp.use_gpu = gpu;
+      vp.print_timings = false;
+      vp.n_threads = threads();
+      vp.warmup = false;
+      // Bounds the vision graph whatever image reaches the projector
+      // (`embed_image` scales down first; this is the backstop).
+      vp.image_max_tokens = IMAGE_MAX_TOKENS;
+      self.vision = sys::mtmd_init_from_file(proj.as_ptr(), self.model, vp);
+    }
+    if self.vision.is_null() {
+      return Err(Error::Load(projector.display().to_string()));
+    }
+    Ok(())
+  }
+
+  /// Whether the vision projector is loaded.
+  pub fn has_vision(&self) -> bool {
+    !self.vision.is_null()
   }
 
   /// The embedding's width (768 for EmbeddingGemma 2).

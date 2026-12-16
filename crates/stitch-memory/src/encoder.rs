@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use stitch_llama::{Embedder, Options};
 
@@ -42,18 +42,21 @@ pub struct Encoder {
   gpu: bool,
   context: u32,
   inner: Mutex<Option<Embedder>>,
-  /// Unloaded and refusing (an app in the background, where the GPU is
-  /// not allowed).
-  suspended: AtomicBool,
+  /// Suspended (bit 0: an app in the background, where the GPU is not
+  /// allowed) and the epoch (the rest: one more at each `suspend`), in one
+  /// word so a `release` meant for one suspension never frees after a
+  /// resume. Read and written without `inner`'s lock.
+  state: AtomicU64,
 }
 
 /// What a suspended encoder answers.
 const SUSPENDED: stitch_llama::Error = stitch_llama::Error::Process("the encoder is suspended");
 
 impl Encoder {
-  /// `images`: load the vision projector too (about 550 MB more memory).
-  /// `context`: the longest input, in tokens (longer is cut); the compute
-  /// buffers grow with it (about 1.5 GB at 8192, 280 MB at 2048).
+  /// `images`: embed images too, the vision projector (about 550 MB more
+  /// memory) loaded on the first image only. `context`: the longest input,
+  /// in tokens (longer is cut); the compute buffers grow with it (about
+  /// 1.5 GB at 8192, 280 MB at 2048).
   pub fn new(files: ModelFiles, images: bool, gpu: bool, context: u32) -> Encoder {
     Encoder {
       files,
@@ -61,24 +64,55 @@ impl Encoder {
       gpu,
       context,
       inner: Mutex::new(None),
-      suspended: AtomicBool::new(false),
+      state: AtomicU64::new(0),
     }
   }
 
-  /// Suspends the encoder (unloaded, every call refused until resumed) or
-  /// resumes it (loaded again on the next use). An iOS app in the
-  /// background may not use the GPU, and llama.cpp's Metal backend fails
-  /// for good once refused.
-  pub fn suspend(&self, on: bool) {
-    let mut guard = self.inner.lock().expect("encoder lock");
-    self.suspended.store(on, Ordering::SeqCst);
-    if on {
-      *guard = None;
+  /// Suspends the encoder (every call refused until resumed) or resumes
+  /// it, at once and without waiting for a call under way: an iOS app in
+  /// the background may not use the GPU, and llama.cpp's Metal backend
+  /// fails for good once refused. The model stays loaded: `release` with
+  /// the epoch returned frees it, unless resumed since, so an app back in
+  /// front within moments does not load it again.
+  pub fn suspend(&self, on: bool) -> u64 {
+    let mut s = self.state.load(Ordering::SeqCst);
+    loop {
+      let epoch = (s >> 1) + 1;
+      match self.state.compare_exchange_weak(
+        s,
+        (epoch << 1) | u64::from(on),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+      ) {
+        Ok(_) => return epoch,
+        Err(now) => s = now,
+      }
     }
   }
 
   pub fn suspended(&self) -> bool {
-    self.suspended.load(Ordering::SeqCst)
+    self.state.load(Ordering::SeqCst) & 1 == 1
+  }
+
+  /// Frees the model while the encoder is suspended (by the suspension of
+  /// `epoch`, when given: not if resumed or suspended again since);
+  /// whether it was loaded and freed. Waits for a call under way.
+  pub fn release(&self, epoch: Option<u64>) -> bool {
+    let mut guard = self.inner.lock().expect("encoder lock");
+    let s = self.state.load(Ordering::SeqCst);
+    if s & 1 == 0 || epoch.is_some_and(|e| s >> 1 != e) {
+      return false;
+    }
+    guard.take().is_some()
+  }
+
+  /// Whether the model is loaded, and its vision projector.
+  pub fn loaded(&self) -> (bool, bool) {
+    let guard = self.inner.lock().expect("encoder lock");
+    (
+      guard.is_some(),
+      guard.as_ref().is_some_and(Embedder::has_vision),
+    )
   }
 
   /// Whether images can be embedded.
@@ -86,8 +120,11 @@ impl Encoder {
     self.images && self.files.projector.is_some()
   }
 
+  /// Runs `f` on the embedder, loaded first when it is not (with the
+  /// vision projector when `vision`; text needs the model alone).
   fn with<T>(
     &self,
+    vision: bool,
     f: impl FnOnce(&mut Embedder) -> stitch_llama::Result<T>,
   ) -> stitch_llama::Result<T> {
     let mut guard = self.inner.lock().expect("encoder lock");
@@ -95,17 +132,26 @@ impl Encoder {
       return Err(SUSPENDED);
     }
     if guard.is_none() {
-      let projector = self.files.projector.as_deref().filter(|_| self.images);
       *guard = Some(Embedder::load(
         &self.files.model,
-        projector,
+        None,
         &Options {
           gpu: self.gpu,
           context: self.context,
         },
       )?);
     }
-    let out = f(guard.as_mut().expect("loaded"));
+    let embedder = guard.as_mut().expect("loaded");
+    if vision {
+      let projector = self
+        .files
+        .projector
+        .as_deref()
+        .filter(|_| self.images)
+        .ok_or(stitch_llama::Error::NoVision)?;
+      embedder.load_vision(projector, self.gpu)?;
+    }
+    let out = f(embedder);
     // A failed computation can leave the backend failing for good (Metal's,
     // after a command buffer the OS refused): loaded again on the next use.
     if matches!(
@@ -126,14 +172,14 @@ impl Encoder {
   /// Stored content (a message), int8 round-tripped.
   pub fn document(&self, text: &str) -> stitch_llama::Result<Vec<f32>> {
     self
-      .with(|e| e.embed(&format!("{DOC_PREFIX}{text}")))
+      .with(false, |e| e.embed(&format!("{DOC_PREFIX}{text}")))
       .map(Self::round_trip)
   }
 
   /// A recall cue, int8 round-tripped.
   pub fn query(&self, text: &str) -> stitch_llama::Result<Vec<f32>> {
     self
-      .with(|e| e.embed(&format!("{QUERY_PREFIX}{text}")))
+      .with(false, |e| e.embed(&format!("{QUERY_PREFIX}{text}")))
       .map(Self::round_trip)
   }
 
@@ -143,7 +189,7 @@ impl Encoder {
       return Err(stitch_llama::Error::NoVision);
     }
     self
-      .with(|e| e.embed_image(bytes, None))
+      .with(true, |e| e.embed_image(bytes, None))
       .map(Self::round_trip)
   }
 

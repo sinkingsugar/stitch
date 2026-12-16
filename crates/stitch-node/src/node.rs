@@ -377,12 +377,44 @@ impl NodeHandle {
     self.shutdown.clone()
   }
 
-  /// The app went to the background (`false`) or came back: memory's
-  /// encoder is unloaded meanwhile (iOS lets no app in the background use
-  /// the GPU), and a sleep due waits for the foreground (memory's hourly
-  /// tick, which fires again as the app resumes).
-  pub fn set_foreground(&self, on: bool) {
-    self.shared.memory.suspend(!on);
+  /// The app went to the background (`false`) or came back, its `seq`-th
+  /// change (see `Memory::foreground`: a stale one does nothing): memory's
+  /// encoder refuses at once while in the background (iOS lets no app
+  /// there use the GPU), and a sleep due waits for the foreground
+  /// (memory's hourly tick, which fires again as the app resumes). Its
+  /// model is freed after `RELEASE_AFTER` in the background, unless the
+  /// app came back first. Whether the change was applied. Run on the
+  /// node's runtime.
+  pub fn foreground(
+    &self,
+    on: bool,
+    seq: Option<u64>,
+  ) -> impl std::future::Future<Output = bool> + Send + 'static {
+    let memory = self.shared.memory.clone();
+    async move {
+      let Some(epoch) = memory.foreground(on, seq) else {
+        return false;
+      };
+      if !on && let Some(epoch) = epoch {
+        tokio::spawn(async move {
+          tokio::time::sleep(crate::memory::RELEASE_AFTER).await;
+          let _ = tokio::task::spawn_blocking(move || memory.release(Some(epoch))).await;
+        });
+      }
+      true
+    }
+  }
+
+  /// Frees memory's encoder now, when it is suspended (the app's time in
+  /// the background running out before `RELEASE_AFTER`); whether it was
+  /// loaded. Run on the node's runtime.
+  pub fn release_memory(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
+    let memory = self.shared.memory.clone();
+    async move {
+      tokio::task::spawn_blocking(move || memory.release(None))
+        .await
+        .unwrap_or(false)
+    }
   }
 
   /// Tells iroh the network may have changed: the app back in front after

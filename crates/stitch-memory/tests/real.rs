@@ -195,3 +195,85 @@ fn a_phones_encoder_suspends_and_agrees() {
   let cos: f32 = after.iter().zip(&wide).map(|(a, b)| a * b).sum();
   assert!(cos > 0.999, "phone and desktop differ: {cos}");
 }
+
+/// An app's quick trip to the background: suspended at once (refusing),
+/// the model kept; the release meant for that suspension does nothing once
+/// the app is back, and the model is not loaded again. A release for the
+/// suspension still current frees it.
+#[test]
+fn a_release_after_a_quick_resume_keeps_the_model() {
+  let Some(model) = std::env::var_os("STITCH_EMBED_MODEL").map(PathBuf::from) else {
+    eprintln!("STITCH_EMBED_MODEL not set: skipped");
+    return;
+  };
+  let enc = Encoder::new(
+    ModelFiles {
+      model,
+      projector: None,
+    },
+    false,
+    true,
+    2048,
+  );
+  let before = enc.document(SAID[0]).unwrap();
+  assert_eq!(enc.loaded(), (true, false));
+  let away = enc.suspend(true);
+  assert!(enc.document(SAID[0]).is_err(), "refused at once");
+  assert_eq!(enc.loaded(), (true, false), "kept while suspended");
+  enc.suspend(false);
+  assert!(!enc.release(Some(away)), "back first: nothing freed");
+  assert_eq!(enc.loaded(), (true, false));
+  assert_eq!(enc.document(SAID[0]).unwrap(), before);
+  // Away and back, then away again: the first release is stale.
+  let first = enc.suspend(true);
+  enc.suspend(false);
+  let second = enc.suspend(true);
+  assert!(!enc.release(Some(first)));
+  assert_eq!(enc.loaded(), (true, false));
+  assert!(enc.release(Some(second)), "still away: freed");
+  assert_eq!(enc.loaded(), (false, false));
+  assert!(!enc.release(None), "nothing left to free");
+  enc.suspend(false);
+  assert_eq!(
+    enc.document(SAID[0]).unwrap(),
+    before,
+    "loaded again, the same"
+  );
+}
+
+/// An encoder that embeds images loads the projector on its first image
+/// only, and encodes text the same before and after.
+#[test]
+fn the_projector_loads_on_the_first_image() {
+  let (Some(model), Some(projector)) = (
+    std::env::var_os("STITCH_EMBED_MODEL").map(PathBuf::from),
+    std::env::var_os("STITCH_EMBED_PROJECTOR").map(PathBuf::from),
+  ) else {
+    eprintln!("STITCH_EMBED_MODEL or STITCH_EMBED_PROJECTOR not set: skipped");
+    return;
+  };
+  let files = ModelFiles {
+    model,
+    projector: Some(projector),
+  };
+  let enc = Encoder::new(files.clone(), true, true, 2048);
+  let text_only = Encoder::new(files, false, true, 2048);
+  assert!(enc.sees());
+  let text = enc.document(SAID[1]).unwrap();
+  let cue = enc.query("how often does the pump mist").unwrap();
+  assert_eq!(enc.loaded(), (true, false), "text: no projector");
+  assert_eq!(text, text_only.document(SAID[1]).unwrap());
+  let png = {
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([220, 20, 20]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+      .write_to(&mut out, image::ImageFormat::Png)
+      .unwrap();
+    out.into_inner()
+  };
+  assert!(text_only.image(&png).is_err());
+  enc.image(&png).unwrap();
+  assert_eq!(enc.loaded(), (true, true), "the first image loads it");
+  assert_eq!(enc.document(SAID[1]).unwrap(), text);
+  assert_eq!(enc.query("how often does the pump mist").unwrap(), cue);
+}

@@ -265,7 +265,14 @@ pub(crate) struct Memory {
   state: Mutex<State>,
   sessions: Mutex<HashMap<String, Session>>,
   archive: Mutex<Archive>,
+  /// The order of the app's last foreground change applied (`foreground`).
+  foreground_seq: Mutex<u64>,
 }
+
+/// How long the encoder of an app in the background keeps its model
+/// before it is freed: an app back in front sooner (a glance at another
+/// app) does not load it again. The app keeps itself running that long.
+pub const RELEASE_AFTER: Duration = Duration::from_secs(15);
 
 fn tag() -> String {
   format!("{:016x}", stitch_memory::center().tag_u64)
@@ -551,6 +558,7 @@ impl Memory {
       }),
       sessions: Mutex::new(HashMap::new()),
       archive: Mutex::new(Archive::default()),
+      foreground_seq: Mutex::new(0),
     }
   }
 
@@ -562,10 +570,31 @@ impl Memory {
   /// Suspends the encoder while an app is in the background (unloaded,
   /// nothing encoded: what goes unobserved is caught up on the thread's
   /// next exchange), or resumes it.
-  pub fn suspend(&self, on: bool) {
-    if let Some(e) = &self.encoder {
-      e.suspend(on);
+  /// The encoder's epoch, to `release` with.
+  pub fn suspend(&self, on: bool) -> Option<u64> {
+    self.encoder.as_ref().map(|e| e.suspend(on))
+  }
+
+  /// The app came to the front (`on`) or went to the background, its
+  /// `seq`-th change (one that comes after a later one is stale: `None`,
+  /// nothing done; no `seq`: applied whatever came before): the encoder
+  /// suspended or resumed (never waiting for it), and its epoch.
+  pub fn foreground(&self, on: bool, seq: Option<u64>) -> Option<Option<u64>> {
+    let mut last = self.foreground_seq.lock().expect("foreground lock");
+    if let Some(n) = seq {
+      if n <= *last {
+        return None;
+      }
+      *last = n;
     }
+    Some(self.suspend(!on))
+  }
+
+  /// Frees the encoder's model while it is suspended (since `epoch`, when
+  /// given); whether it was freed. Waits for an encoding under way: run
+  /// it on a blocking thread.
+  pub fn release(&self, epoch: Option<u64>) -> bool {
+    self.encoder.as_ref().is_some_and(|e| e.release(epoch))
   }
 
   /// The encoder is suspended: a sleep waits, since its gist could not be

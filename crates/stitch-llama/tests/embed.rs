@@ -120,6 +120,46 @@ fn images_share_the_text_space() {
   assert!(cosine(&v, &red) > 0.9, "{}", cosine(&v, &red));
 }
 
+/// The projector loaded later (`load_vision`, on the first image) changes
+/// nothing: text encodes the same without it, with it loaded at once and
+/// with it loaded later, and images the same either way.
+#[test]
+fn the_projector_loaded_later_encodes_the_same() {
+  let (Some(m), Some(p)) = (model(), projector()) else {
+    eprintln!("STITCH_EMBED_MODEL or STITCH_EMBED_PROJECTOR not set: skipped");
+    return;
+  };
+  let opts = Options {
+    context: 2048,
+    ..Options::default()
+  };
+  let text = format!("{DOC}The aeroponic misting pump runs fifteen seconds every fifteen minutes.");
+  let mut eager = Embedder::load(&m, Some(&p), &opts).unwrap();
+  let mut lazy = Embedder::load(&m, None, &opts).unwrap();
+  assert!(eager.has_vision());
+  assert!(!lazy.has_vision());
+  let before = lazy.embed(&text).unwrap();
+  assert_eq!(
+    before,
+    eager.embed(&text).unwrap(),
+    "text, with the projector or without"
+  );
+  lazy.load_vision(&p, true).unwrap();
+  assert!(lazy.has_vision() && lazy.sees());
+  lazy.load_vision(&p, true).unwrap();
+  let red = square([220, 20, 20]);
+  assert_eq!(
+    lazy.embed_image(&red, None).unwrap(),
+    eager.embed_image(&red, None).unwrap(),
+    "an image, the projector loaded later or at once"
+  );
+  assert_eq!(
+    lazy.embed(&text).unwrap(),
+    before,
+    "text, after the projector loaded"
+  );
+}
+
 fn encode(img: image::RgbImage) -> Vec<u8> {
   let mut out = std::io::Cursor::new(Vec::new());
   image::DynamicImage::ImageRgb8(img)

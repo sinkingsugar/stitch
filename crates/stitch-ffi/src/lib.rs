@@ -3984,27 +3984,35 @@ impl Stitch {
   }
 
   /// The app is in front (`true`) or in the background: memory's encoder
-  /// is unloaded while in the background, where iOS refuses the GPU.
+  /// refuses while in the background, where iOS refuses the GPU, and its
+  /// model is freed after `RELEASE_AFTER` there (15 s; not when the app
+  /// came back first, so a glance at another app costs no reload).
   /// Back in front, iroh is told the network may have changed (its relay
   /// connection and paths may have died while the app was suspended), a
-  /// second at most, so a sync after this finds them renewed.
+  /// second at most, so a sync after this finds them renewed. All of it
+  /// on the node's runtime: never on the caller's thread (the app's main
+  /// one), whatever an encoding under way holds.
   pub async fn set_foreground(&self, on: bool) {
-    let change = match self.node.lock().await.as_ref() {
-      Some(n) => {
-        n.set_foreground(on);
-        on.then(|| n.network_change())
-      }
-      None => None,
+    self.foreground(on, None).await;
+  }
+
+  /// `set_foreground`, as the app's `seq`-th change (counted from 1): one
+  /// that arrives after a later one is stale and does nothing, so calls
+  /// made from tasks that run out of order (quick trips to another app)
+  /// leave the state of the last. Whether it was applied.
+  pub async fn set_foreground_in_order(&self, on: bool, seq: u64) -> bool {
+    self.foreground(on, Some(seq)).await
+  }
+
+  /// Frees memory's model now, when the encoder is suspended (the app's
+  /// background time running out before it was freed); whether it was
+  /// loaded. On the node's runtime.
+  pub async fn release_memory(&self) -> bool {
+    let release = match self.node.lock().await.as_ref() {
+      Some(n) => n.release_memory(),
+      None => return false,
     };
-    if let Some(change) = change {
-      let _ = self
-        .rt
-        .spawn(async move {
-          // Made on the node's runtime: its timer, not the caller's.
-          tokio::time::timeout(std::time::Duration::from_secs(1), change).await
-        })
-        .await;
-    }
+    self.rt.spawn(release).await.unwrap_or(false)
   }
 
   /// Stops the node (the app is going away).
@@ -4018,6 +4026,29 @@ impl Stitch {
         .map_err(StitchError::of)?;
     }
     Ok(())
+  }
+}
+
+impl Stitch {
+  /// `set_foreground`'s work (`seq`: see `set_foreground_in_order`), on
+  /// the node's runtime; whether it was applied.
+  async fn foreground(&self, on: bool, seq: Option<u64>) -> bool {
+    let (apply, change) = match self.node.lock().await.as_ref() {
+      Some(n) => (n.foreground(on, seq), on.then(|| n.network_change())),
+      None => return false,
+    };
+    self
+      .rt
+      .spawn(async move {
+        let applied = apply.await;
+        if applied && let Some(change) = change {
+          // Made on the node's runtime: its timer, not the caller's.
+          let _ = tokio::time::timeout(std::time::Duration::from_secs(1), change).await;
+        }
+        applied
+      })
+      .await
+      .unwrap_or(false)
   }
 }
 

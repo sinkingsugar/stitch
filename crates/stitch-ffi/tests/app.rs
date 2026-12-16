@@ -140,6 +140,17 @@ fn the_app_turns_memory_on_and_off_with_its_node_running() {
   assert!(m.installed && !m.images && m.running);
   wait(stitch.set_foreground(false));
   wait(stitch.set_foreground(true));
+  // Changes in order; one arriving after a later one does nothing.
+  assert!(wait(stitch.set_foreground_in_order(false, 1)));
+  assert!(wait(stitch.set_foreground_in_order(true, 3)));
+  assert!(!wait(stitch.set_foreground_in_order(false, 2)), "stale");
+  assert!(
+    !wait(stitch.set_foreground_in_order(true, 3)),
+    "the same again"
+  );
+  assert!(wait(stitch.set_foreground_in_order(false, 4)));
+  assert!(!wait(stitch.release_memory()), "nothing loaded to free");
+  assert!(wait(stitch.set_foreground_in_order(true, 5)));
   assert_eq!(wait(stitch.status()).unwrap().node, "phone");
 
   wait(stitch.remove_memory(false)).unwrap();
