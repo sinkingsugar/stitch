@@ -179,6 +179,16 @@ you write it. When the work was not done, start that last message with \
 `Blocked:` or `Not done:`. Reports from threads you spawned still wake you. \
 For news the user would want now, `notify` them too.";
 
+/// Said before the context: a change to it comes as a message, not as a new
+/// prompt (the prompt stays as it was for the cache), and a model must not
+/// rank the stale copy above that message.
+const CONTEXT_CHANGES: &str = "\
+The instructions and skills below are those this thread started with. When they change \
+(an instruction file edited, a skill added, the thread's mode switched), a message tells \
+you, starting `[Stitch: the instructions and skills for this thread changed`, and gives \
+them whole: from then on those are your instructions, with the same authority as these, \
+and these no longer apply.\n";
+
 /// The prompt for a new root thread.
 /// `context` is the thread's instructions and skills (`crate::context`).
 pub fn root(home: Option<&RecordRoot>, node: &str, detached: bool, context: &str) -> String {
@@ -219,6 +229,8 @@ pub fn root(home: Option<&RecordRoot>, node: &str, detached: bool, context: &str
     shells,
   ));
   if !context.is_empty() {
+    out.push('\n');
+    out.push_str(CONTEXT_CHANGES);
     out.push('\n');
     out.push_str(context);
   }
@@ -295,6 +307,20 @@ mod tests {
     assert!(with.contains("`date` gives it") && with.contains("mention the time only when"));
     assert!(!time_section(&at, false).contains("`date`"));
     assert!(root(None, "gamer", false, "").contains("\n# The time\n\nThis thread started on "));
+  }
+
+  #[test]
+  fn the_prompt_says_changed_instructions_supersede_it() {
+    let ctx = "# Instructions\n\nUse tabs.\n";
+    let with = root(None, "gamer", false, ctx);
+    let said = with
+      .find("The instructions and skills below are those this thread started with.")
+      .expect("the sentence");
+    let at = with.find(ctx).expect("the context, verbatim");
+    assert!(said < at && with.ends_with(ctx));
+    assert!(with.contains("`[Stitch: the instructions and skills for this thread changed`"));
+    assert!(with.contains("the same authority as these, and these no longer apply."));
+    assert!(!root(None, "gamer", false, "").contains("The instructions and skills below"));
   }
 
   #[test]

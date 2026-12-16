@@ -1230,7 +1230,7 @@ fn context_note(context: &str) -> String {
     "[Stitch: the instructions and skills this thread started with no longer apply.]".into()
   } else {
     format!(
-      "[Stitch: the instructions and skills for this thread changed; these replace the earlier ones.]\n\n{context}"
+      "[Stitch: the instructions and skills for this thread changed; these replace the earlier ones, those in your system prompt included, with the same authority.]\n\n{context}"
     )
   }
 }
@@ -5421,6 +5421,16 @@ pub fn call_summary(name: &str, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn changed_context_note_replaces_the_system_prompts() {
+    let note = context_note("# Instructions\n\nNew rule.\n");
+    assert!(note.starts_with("[Stitch: the instructions and skills for this thread changed"));
+    assert!(note.contains(
+      "these replace the earlier ones, those in your system prompt included, with the same authority.]\n\n# Instructions"
+    ));
+    assert!(context_note(" ").contains("no longer apply"));
+  }
 
   fn ts(s: &str) -> Timestamp {
     s.parse().unwrap()
