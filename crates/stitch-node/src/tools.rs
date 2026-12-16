@@ -599,6 +599,13 @@ impl NodeTools {
         call.to_owned(),
         name.to_owned(),
         input.clone(),
+        // A read-only room participant's spawn asks the user (design §2.27).
+        self
+          .shell
+          .rules
+          .room_ask
+          .clone()
+          .zip(self.shell.approver.clone()),
       )),
       "schedule" | "wake_at" => {
         let (shared, thread, input) = (self.shared.upgrade(), thread.clone(), input.clone());

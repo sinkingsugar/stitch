@@ -84,7 +84,8 @@ pub(crate) struct Spawn {
   /// and other threads left. Remembered, it recalls anyway.
   pub recall: bool,
   /// Read-only: what the rules do not allow is refused, never asked. A
-  /// read-only thread's spawns are read-only too, whatever they ask.
+  /// read-only thread's spawns are read-only too, whatever they ask, unless
+  /// the user, asked in a room, let one be writable (`spawn_with`).
   pub read_only: bool,
   /// A fixer of Stitch (`selfimprove`): admitted on the node that runs it
   /// (its daily cap, one at a time), under its lock, before it starts.
@@ -134,7 +135,7 @@ pub(crate) fn definitions(peers: &[String], me: &str, model: &str) -> Vec<ToolDe
           "recall": {"type": "boolean", "description": "Let it search memory (`recall`): the user's earlier conversations and what remembered threads left (default true). false for work that must not lean on the past (a fresh, independent look) or that only runs given steps."},
           "remember": {"type": "boolean", "description": "Keep this thread's conversation in memory, for you and for later threads. Its report reaches the parent either way; this adds the path: approaches that failed, why a choice was made, gotchas found. True for investigation, debugging and design work whose lessons a later thread would otherwise rediscover; false (the default) for mechanical runs (builds, polling, scripted steps), quick lookups, and work handling secrets. A place whose settings say `memory = false` keeps it out all the same (the result says so)."},
           "guest": {"type": "boolean", "description": "Give it this thread's Linux sandbox (the shell tools' `linux` host, on a computer), which the user turned on for this thread: a thread without it cannot give it (default false)."},
-          "read_only": {"type": "boolean", "description": "Read-only (default false): commands and calls the rules do not allow are refused at once instead of waiting for the user's approval. Use it for looking and reporting (surveys, inventories, reviews), so the thread never blocks on the user. Its shells write only temporary directories; in that sandbox anything runs but what acts beyond it (pushing, uploads, agents, git but its reading subcommands), and unsandboxed only the built-in read-only commands run. A read-only thread's own spawns are read-only; only the user can switch a thread's mode."},
+          "read_only": {"type": "boolean", "description": "Read-only (default false): commands and calls the rules do not allow are refused at once instead of waiting for the user's approval. Use it for looking and reporting (surveys, inventories, reviews), so the thread never blocks on the user. Its shells write only temporary directories; in that sandbox anything runs but what acts beyond it (pushing, uploads, agents, git but its reading subcommands), and unsandboxed only the built-in read-only commands run. A read-only thread's own spawns are read-only (in a room, the user is asked whether one may be writable); only the user can switch a thread's mode."},
           "scopes": {"type": "array", "items": {"type": "string"}, "description": "Threads or efforts to brief it on with its goal: `effort:<id>` (a conversation and every thread spawned under it), `thread:<id>` or a thread's ID. It gets their digests, state and artefacts, and reads further with read_thread."}
         },
         "required": ["goal"]
@@ -340,13 +341,16 @@ pub(crate) fn outcome(r: Result<String>) -> ToolOutcome {
   }
 }
 
-/// A tool of this module, called by tool call `call` of `thread`.
+/// A tool of this module, called by tool call `call` of `thread`. `room`:
+/// the thread is a read-only room participant in its room's turn, with the
+/// user there to ask (design §2.27).
 pub(crate) async fn tool(
   shared: Weak<Shared>,
   thread: RecordId,
   call: String,
   name: String,
   input: Value,
+  room: Option<(crate::rules::RoomAsk, crate::tools::Approver)>,
 ) -> ToolOutcome {
   let Some(s) = shared.upgrade() else {
     return ToolOutcome::err("the node is stopping");
@@ -417,14 +421,6 @@ pub(crate) async fn tool(
           .node
           .clone()
           .unwrap_or_else(|| s.state().node.to_string());
-        // Said, so the agent knows it before the child's report does.
-        let mode = if s.read_only(&thread) {
-          ", read-only (inherited from this thread: only the user can switch it)"
-        } else if spec.read_only {
-          ", read-only"
-        } else {
-          ""
-        };
         // Its own goal handed straight back down is refused (2026-10-19:
         // a spawned thread spawned its goal again, and that one again).
         if spec.tools {
@@ -446,7 +442,50 @@ pub(crate) async fn tool(
           )));
         }
         let capped = capped_said(spec.budget, remaining(&s, &thread));
-        let same_place = spec.tools && !spec.read_only && !s.read_only(&thread);
+        // A read-only room participant's spawn with tools asks the user,
+        // who is in the room, rather than hand its mode on unasked
+        // (design §2.27; issue 2026-12-15T205753Z-gamer-cje5): allowed (or
+        // the participant made writable this turn), the thread is
+        // writable; declined, read-only as anywhere else.
+        let inherited = s.read_only(&thread) && !spec.read_only;
+        let mut writable = false;
+        let mut kept = None;
+        if inherited
+          && spec.tools
+          && let Some((ask, approver)) = &room
+        {
+          if ask.lifted() {
+            writable = true;
+          } else {
+            let first = spec.goal.trim().lines().next().unwrap_or_default();
+            let what = format!(
+              "spawn a writable thread: {}",
+              crate::scopes::clip(first, 100)
+            );
+            let d = approver(crate::tools::ApprovalRequest::room(
+              thread.clone(),
+              "spawn",
+              ask,
+              &what,
+            ))
+            .await;
+            writable = ask.decided(&d, "a writable thread").is_ok();
+            if !writable {
+              kept = Some(d.reason.filter(|r| !r.trim().is_empty()));
+            }
+          }
+        }
+        // Said, so the agent knows it before the child's report does.
+        let mode = match (inherited && !writable, &kept) {
+          (true, Some(Some(why))) => format!(", read-only (the user kept it read-only: {why})"),
+          (true, Some(None)) => ", read-only (the user kept it read-only)".to_owned(),
+          (true, None) => {
+            ", read-only (inherited from this thread: only the user can switch it)".to_owned()
+          }
+          _ if spec.read_only => ", read-only".to_owned(),
+          _ => String::new(),
+        };
+        let same_place = spec.tools && !spec.read_only && (writable || !s.read_only(&thread));
         let remember = spec.remember;
         let here = node == s.state().node.as_str();
         let Spawned {
@@ -455,7 +494,7 @@ pub(crate) async fn tool(
           busy,
           kept_out,
           unreached,
-        } = spawn_with(&s, Some(&thread), Some(&call), spec, &scopes, guest).await?;
+        } = spawn_with(&s, Some(&thread), Some(&call), spec, &scopes, guest, writable).await?;
         let busy = busy_said(&busy);
         let own = if same_place && here {
           own_place_said(&s, &thread, &id)
@@ -765,12 +804,14 @@ pub(crate) async fn spawn_scoped(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
 ) -> Result<Spawned> {
-  spawn_with(s, parent, call, spec, scopes, false).await
+  spawn_with(s, parent, call, spec, scopes, false, false).await
 }
 
 /// `spawn_scoped`, given the spawner's Linux sandbox (`guest`: written as
 /// the new thread's `guest = true`; checked by the caller). Apart from
-/// `Spawn`, which the protected self-improvement code builds.
+/// `Spawn`, which the protected self-improvement code builds. `writable`:
+/// the user let a read-only spawner's thread be writable (a room's
+/// question, design §2.27); otherwise it inherits the spawner's read-only.
 pub(crate) async fn spawn_with(
   s: &Arc<Shared>,
   parent: Option<&RecordId>,
@@ -778,6 +819,7 @@ pub(crate) async fn spawn_with(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
   guest: bool,
+  writable: bool,
 ) -> Result<Spawned> {
   if spec.goal.trim().is_empty() {
     return Err(Error::Config("goal must say what to do".into()));
@@ -880,8 +922,8 @@ pub(crate) async fn spawn_with(
     Some(p) if !spec.own_budget => tighter(spec.budget, remaining(s, p)),
     _ => spec.budget,
   };
-  // Never looser than whoever spawns it.
-  let read_only = spec.read_only || parent.is_some_and(|p| s.read_only(p));
+  // Never looser than whoever spawns it, unless the user said so.
+  let read_only = spec.read_only || (!writable && parent.is_some_and(|p| s.read_only(p)));
   // Writable threads already at work there, said (not refused): two
   // writers in one checkout trip over each other (2026-10-17).
   let busy = if read_only {

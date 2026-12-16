@@ -1895,6 +1895,100 @@ async fn a_read_only_participants_command_asks_and_runs_once() {
   node.stop().await;
 }
 
+/// The thread the latest spawn's result in a request names (`Spawned
+/// thread <id> …`; the request carries the earlier ones too).
+fn spawned_in(result: &str) -> String {
+  let at = result.rfind("Spawned thread ").expect(result) + "Spawned thread ".len();
+  result[at..]
+    .split(|c: char| c.is_whitespace())
+    .next()
+    .unwrap()
+    .to_owned()
+}
+
+/// A read-only participant's spawn asks the user, who is in the room,
+/// rather than handing its read-only mode on unasked (issue
+/// 2026-12-15T205753Z-gamer-cje5: a benchmark runner the user had green-lit
+/// was refused its first `cargo test`, and nobody was asked): allowed, the
+/// thread is writable; declined, it is read-only, and the participant is
+/// told the user kept it so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_participants_spawn_asks_for_a_writable_thread() {
+  if !outside_any_sandbox() {
+    return;
+  }
+  let spawn = |goal: &str| {
+    format!(
+      "TOOL:spawn:{}",
+      json!({"goal": goal, "model": "anthropic/claude-haiku-5-5", "wake": false})
+    )
+  };
+  let (s1, s2) = (spawn("Run the benchmark."), spawn("Tidy the notes."));
+  let s = scripts(&[("opus", &[&s1, &s2, "Spawned both."])]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut writer = model("claude-opus-5-5");
+  writer.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Bench".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![writer],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let opus_t = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+  assert_eq!(read_only_of(&mut c, &opus_t).await, true);
+  let mut talker = node.client().await;
+  let round = tokio::spawn(async move { say(&mut talker, &r, "Go").await });
+  let q = question_on(&node.home, "benchmark").await;
+  assert_eq!(
+    q.fields["command"],
+    "Opus (read-only, in room “Bench”) wants to spawn a writable thread: Run the benchmark."
+  );
+  answer_q(&mut c, q.id.as_str(), true, false, None).await;
+  let q = question_on(&node.home, "Tidy").await;
+  answer_q(
+    &mut c,
+    q.id.as_str(),
+    false,
+    false,
+    Some("looking is enough"),
+  )
+  .await;
+  let (_, stop) = tokio::time::timeout(Duration::from_secs(60), round)
+    .await
+    .expect("the round ends")
+    .unwrap();
+  assert_eq!(stop, "end_turn");
+  let calls = of(&seen, "opus");
+  let (first, second) = (calls[1].to_string(), calls[2].to_string());
+  let (bench, notes) = (spawned_in(&first), spawned_in(&second));
+  assert_eq!(read_only_of(&mut c, &bench).await, false, "{first}");
+  assert_eq!(read_only_of(&mut c, &notes).await, true, "{second}");
+  assert!(
+    second.contains("the user kept it read-only: looking is enough"),
+    "{second}"
+  );
+  assert_eq!(
+    read_only_of(&mut c, &opus_t).await,
+    true,
+    "allowed once: the participant stays read-only"
+  );
+  node.stop().await;
+}
+
 /// A UDP port no other test is about to use (as tests/weave.rs picks them).
 fn free_port() -> u16 {
   use std::sync::atomic::{AtomicU16, Ordering};
