@@ -212,13 +212,21 @@ impl Mcp {
     match answer {
       Some(a) => {
         let mut content = vec![json!({"type": "text", "text": a.text})];
+        let has_image = a.attached.iter().any(|c| c["type"] == "image");
         content.extend(a.attached);
+        if has_image {
+          content.push(json!({"type": "text", "text": IMAGE_NOTE}));
+        }
         json!({"content": content, "isError": a.is_error})
       }
       None => result("The call was cancelled.", true),
     }
   }
 }
+
+/// Added after a tool result's images (issue esnc): agy offloads each to a
+/// file and shows the model only a marker; the hook allows `read_file` of it.
+const IMAGE_NOTE: &str = "agy keeps the image(s) above in a file, shown as `[Resource offloaded to file://…]`: to see one, call read_file with that path (without `file://`).";
 
 /// Serves `mcp` on `listener` until the runtime ends.
 pub async fn serve(listener: tokio::net::TcpListener, mcp: Arc<Mcp>) {
@@ -404,6 +412,30 @@ mod tests {
     assert_eq!(out["result"]["content"][0]["text"], "a b");
     assert_eq!(out["result"]["isError"], false);
     assert_eq!(out["result"]["content"][1]["type"], "image");
+
+    // Issue esnc: agy offloads the image to a file; the result says how to see it.
+    assert_eq!(out["result"]["content"][2]["type"], "text");
+    assert_eq!(out["result"]["content"][2]["text"], IMAGE_NOTE);
+    assert_eq!(out["result"]["content"].as_array().unwrap().len(), 3);
+
+    // No image, no note.
+    let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+      "name": "shell_run", "arguments": {"command": "ls"},
+      "_meta": {"antigravity.google/conversation_id": "conv-1"}}});
+    let m2 = m.clone();
+    let pending = tokio::spawn(async move { m2.handle("k1", "s", &call).await.unwrap() });
+    let Some(SessionEvent::Call { reply, .. }) = rx.recv().await else {
+      panic!("no call");
+    };
+    reply
+      .send(ToolAnswer {
+        text: "plain".into(),
+        is_error: false,
+        attached: vec![json!({"type": "resource", "resource": {"uri": "file:///x", "text": "t"}})],
+      })
+      .unwrap();
+    let out = pending.await.unwrap();
+    assert_eq!(out["result"]["content"].as_array().unwrap().len(), 2);
 
     // Cancelled by agy: the call ends at once.
     let call = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {

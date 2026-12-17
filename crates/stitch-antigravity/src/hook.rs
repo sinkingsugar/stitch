@@ -14,6 +14,7 @@
 //! `read_file` also passes for the media agy offloads from tool results
 //! (images the model could not otherwise see):
 //! `$HOME/.gemini/antigravity-cli/brain/<conversation>/.system_generated/steps/<n>/media_*`.
+//! The MCP server adds a note after a result's images saying so (issue esnc).
 //!
 //! The hook is a hidden `stitch` subcommand (`stitch antigravity-hook`):
 //! agy runs it with the call as JSON on its input, and reads the
