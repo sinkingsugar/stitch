@@ -14,6 +14,9 @@ const kept = new Map<string, string>();
 };
 const S = await import("../src/store");
 
+// Unique IDs: the store module is shared by the whole suite, and a message left in a thread's outbox would show in another file's "a".
+const A = "send-target-a";
+const B = "send-target-b";
 const row = (id: string): ThreadItem => ({
   id, title: "T " + id, goal: "", node: "n", started_on: "n", place: "p", parent: null, parent_title: null, detached: false,
   read_only: false, app: null, state: "idle", outcome: null, said: "idle", question: null, started: "2026-11-13T10:00:00Z",
@@ -26,7 +29,7 @@ test("a message held back and released after switching threads goes to its own t
     call: async (r: Request) => { sent.push(r); return { Lines: ["sent"] }; },
     stream: async (r: Request) => { sent.push(r); },
     follow: () => () => {},
-    listThreads: async () => ({ threads: [row("a"), row("b")], places: [] }),
+    listThreads: async () => ({ threads: [row(A), row(B)], places: [] }),
     thread: async () => null,
     transcript: async () => ({ entries: [], forked_from: null }),
     live: async () => ({ node: "n" }),
@@ -38,15 +41,23 @@ test("a message held back and released after switching threads goes to its own t
     onState: () => {},
     onThreadsChanged: () => {},
   } as unknown as Api;
-  S.selected.value = null;
-  S.init(api);
-  await S.refresh();
-  await S.select("a");
-  S.offlineOwner.value = { thread: "a", node: "n", text: "for a", files: [], scopes: [] };
-  await S.select("b");
-  await S.resolveOffline(null);
-  const sends = sent.filter((r) => typeof r === "object" && "Send" in r) as Extract<Request, { Send: unknown }>[];
-  expect(sends.map((s) => s.Send.thread)).toEqual(["a"]);
-  // Not shown in b's transcript.
-  expect(O.locals(S.entries.value).map((e) => e.text)).toEqual([]);
+  try {
+    S.selected.value = null;
+    S.init(api);
+    await S.refresh();
+    await S.select(A);
+    S.offlineOwner.value = { thread: A, node: "n", text: "for a", files: [], scopes: [] };
+    await S.select(B);
+    await S.resolveOffline(null);
+    const sends = sent.filter((r) => typeof r === "object" && "Send" in r) as Extract<Request, { Send: unknown }>[];
+    expect(sends.map((s) => s.Send.thread)).toEqual([A]);
+    // Not shown in b's transcript.
+    expect(O.locals(S.entries.value).map((e) => e.text)).toEqual([]);
+  } finally {
+    // Leave no state behind: drain A's outbox (opening it takes it), then close.
+    S.offlineOwner.value = null;
+    await S.select(A);
+    S.selected.value = null;
+    S.entries.value = [];
+  }
 });
