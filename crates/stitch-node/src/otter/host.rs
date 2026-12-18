@@ -1147,7 +1147,7 @@ mod tests {
             .to_string(),
         );
         o.spent = Some(crate::tools::Spent {
-          model: "gemini/gemini-decision-1".into(),
+          model: "gemini/gemini-decision-2".into(),
           usage: Default::default(),
           usd: Some(0.0001),
         });

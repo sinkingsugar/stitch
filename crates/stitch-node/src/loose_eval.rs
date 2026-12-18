@@ -149,7 +149,10 @@ async fn loose_ends_eval() {
   let provider = Provider::Gemini(Gemini::new(key));
   let profile = crate::decide::profiles::named(crate::decide::profiles::LOOSE_ENDS).unwrap();
   let questions = profile.questions();
-  let model = crate::decide::DEFAULT_MODEL.split_once('/').unwrap().1;
+  // `STITCH_EVAL_MODEL` measures another model on the same judgements.
+  let model = crate::hazard::eval::eval_model();
+  let model = model.as_str();
+  println!("model {model}");
   let answered: Vec<_> = futures_util::stream::iter(inputs.iter())
     .map(|(c, e)| {
       let (provider, questions) = (&provider, &questions);

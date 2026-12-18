@@ -360,7 +360,7 @@ async fn in_auto_the_guard_runs_what_it_clears_and_asks_what_it_flags() {
     "verdicts kept with the results"
   );
   assert!(all.contains("\"score\":0.05"));
-  assert!(all.contains("gemini/gemini-decision-1"));
+  assert!(all.contains("gemini/gemini-decision-2"));
   let _ = thread;
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();

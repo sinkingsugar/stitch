@@ -100,7 +100,7 @@ pub fn list_price(model: &str) -> Option<(f64, f64)> {
     "gemini-3-pro" | "gemini-3.1-pro" => (2.0, 12.0),
     "gemini-3-flash" | "gemini-3.5-flash" => (0.50, 3.0),
     // Decisions (design §2.28): input only, no output is generated.
-    "gemini-decision-1" => (0.10, 0.0),
+    "gemini-decision-1" | "gemini-decision-2" => (0.10, 0.0),
     _ => return None,
   })
 }

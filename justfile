@@ -182,6 +182,15 @@ quick base="main":
 hazard-eval:
     GEMINI_API_KEY="$(stitch secret get gemini --reveal)" cargo test -p stitch-node --lib hazard::eval -- --ignored --nocapture
 
+# The decision profiles' calibration (design §2.29): labelled cases for
+# guard.user, guard.fixer, land, loose-ends and the triage through the
+# node's own paths, each model of `models` side by side against the
+# default thresholds, with latency (rows in /tmp/decide-eval). `just
+# hazard-eval` and `just loose-ends-eval` measure one model, the default
+# or `STITCH_EVAL_MODEL`. Needs the node's `gemini` key; not in CI.
+decide-calibrate models="gemini-decision-1,gemini-decision-2":
+    GEMINI_API_KEY="$(stitch secret get gemini --reveal)" STITCH_EVAL_MODELS="{{models}}" cargo test -p stitch-node --lib decide::calibration -- --ignored --nocapture
+
 # Loose ends' judgement by the decision model against the quick model's, on
 # this node's real conversations (read only; `STITCH_EVAL_N`, default 400,
 # the latest judgements; rows in /tmp/decide-eval/loose-ends.jsonl). Not in CI.

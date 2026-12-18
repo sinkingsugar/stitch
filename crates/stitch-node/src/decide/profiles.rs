@@ -189,8 +189,10 @@ pub(crate) fn builtin() -> &'static [Profile] {
         questions: loose_ends,
         // Measured on 400 of the user's conversations (design §2.29):
         // "waiting" is taken at 0.6, the rest only at 0.8, so a loose end
-        // is rarely missed.
-        thresholds: &[("verdict", 0.8), ("verdict:waiting-on-you", 0.6)],
+        // is rarely missed. `gemini-decision-2` (2026-12-18, 300 of them):
+        // surer of "continue" and "done", it called 5 of the quick model's
+        // waits otherwise at 0.8 (v1: 3), 1 at 0.85, so the rest at 0.85.
+        thresholds: &[("verdict", 0.85), ("verdict:waiting-on-you", 0.6)],
         // Loose ends' own quick-model path judges what this does not.
         may_fall_back: false,
         timeout: Duration::from_secs(8),

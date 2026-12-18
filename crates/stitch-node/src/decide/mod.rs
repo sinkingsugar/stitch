@@ -2,7 +2,7 @@
 //! [`ask`], for every closed-set judgement the harness makes. A use names a
 //! profile (`profiles`: its questions, thresholds and fallback policy) and
 //! gives a text input; the decision model (`Provider::decide`, Gemini's
-//! `gemini-decision-1`) answers each question with a calibrated
+//! `gemini-decision-2`) answers each question with a calibrated
 //! probability in one short call.
 //!
 //! - **Typed answers:** yes/no (the probability of yes), a choice (the
@@ -28,6 +28,8 @@
 //!   (`guard.fixer`, `land`, which ask the user instead, §2.28) nor loose
 //!   ends (their own quick-model path).
 
+#[cfg(test)]
+mod calibration;
 pub(crate) mod fallback;
 pub(crate) mod profiles;
 pub(crate) mod tool;
@@ -1475,7 +1477,7 @@ pub(crate) mod tests {
       self.calls.lock().unwrap().push(input.to_owned());
       let r = answer_all(&self.rule, input, questions);
       Box::pin(async move {
-        r.map(|a| (a, spent("gemini/gemini-decision-1", 0.00001)))
+        r.map(|a| (a, spent("gemini/gemini-decision-2", 0.00001)))
           .map_err(Failed::from)
       })
     }

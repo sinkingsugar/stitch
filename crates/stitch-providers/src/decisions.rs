@@ -1,9 +1,9 @@
 //! Closed-set judgements behind one shape (design §2.28, Decisions): an
 //! input and named questions, each answered with a calibrated
 //! probability, in one call, without generating text. Gemini's Decisions
-//! API (`gemini-decision-1`) is the first backend; another (a chat model
-//! forced to a JSON schema) is one more arm in [`Provider::decide`] and
-//! [`Provider::decides`].
+//! API (`gemini-decision-2`; `gemini-decision-1` before 2026-12-18) is the
+//! first backend; another (a chat model forced to a JSON schema) is one
+//! more arm in [`Provider::decide`] and [`Provider::decides`].
 //!
 //! Yes/no questions are what the node asks today (the hazard guard);
 //! choices and scores are in the shape so a later use needs no new call.
@@ -46,7 +46,8 @@ pub struct DecisionRequest {
 /// One question's answer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
-  /// The probability of yes (0.01 to 0.99 for Gemini's).
+  /// The probability of yes (0 to 1 for Gemini's `gemini-decision-2`;
+  /// 0.01 to 0.99 for `gemini-decision-1`).
   YesNo { p: f64, confidence: f64 },
   Choice {
     choice: String,
@@ -236,7 +237,7 @@ mod tests {
       },
     );
     DecisionRequest {
-      model: "gemini-decision-1".into(),
+      model: "gemini-decision-2".into(),
       input: "x".into(),
       questions,
       timeout: Duration::from_secs(3),
@@ -249,7 +250,24 @@ mod tests {
     assert_eq!(b["questions"]["bad"]["type"], "noul");
     assert_eq!(b["questions"]["dept"]["type"], "choice");
     assert_eq!(b["questions"]["dept"]["criteria"]["a"], "");
-    assert_eq!(b["model"], "gemini-decision-1");
+    assert_eq!(b["model"], "gemini-decision-2");
+  }
+
+  #[test]
+  fn the_full_range_of_decision_2_is_read_as_is() {
+    // `gemini-decision-2` answers yes/no from 0 to 1 (v1: 0.01 to 0.99),
+    // confidence up to 1: nothing clamps or rejects either end.
+    let mut r = request();
+    r.questions.remove("dept");
+    for (p, c) in [(0.0, 1.0), (1.0, 1.0), (0.004, 0.996)] {
+      let reply = json!({"answers": {"bad": {"type": "noul", "noul": p, "confidence": c}}});
+      let d = parse(&r, &reply, "gemini").unwrap();
+      assert_eq!(d.answers["bad"].yes(), Some(p));
+      assert_eq!(d.answers["bad"].confidence(), c);
+    }
+    let no_confidence = json!({"answers": {"bad": {"noul": 0.0}}});
+    let d = parse(&r, &no_confidence, "gemini").unwrap();
+    assert_eq!(d.answers["bad"].confidence(), 1.0);
   }
 
   #[test]

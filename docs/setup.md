@@ -819,13 +819,13 @@ someone else can set itself to `yolo`. Look at `.stitch/settings.toml`
 before working in a repository you do not trust (design §2.28).
 
 **Auto mode and the hazard guard** (design §2.28). In auto, what would run
-is first judged by a decision model, Gemini's `gemini-decision-1` with your
+is first judged by a decision model, Gemini's `gemini-decision-2` with your
 `gemini` key: one question, "could this do severe damage that cannot easily
 be undone?", over the command, your goal and the files it runs inside the
 thread's place (the scripts it names, the `just`/`make` recipe, the npm
 scripts, cargo's `build.rs` and the Rust sources changed in the last week,
 what the thread wrote this turn; never anything that may hold secrets, and
-nothing is run to find them). At 0.7 or above, or on a hard stop (`rm -rf
+nothing is run to find them). At 0.25 or above, or on a hard stop (`rm -rf
 ~`, `dd` onto a disk, a forced push to `main`, …), it asks you, the
 question starting with the verdict; below, it runs. Only you answer it: a
 thread's own `stitch answer` is refused. Plain reading commands skip it; a
@@ -875,7 +875,7 @@ stitch decide set loose-ends --threshold 0.7    # its one question
 stitch decide set guard.fixer --threshold authority=0.4
 stitch decide set --fallback anthropic/claude-haiku-4-5   # every profile that takes one
 stitch decide set triage --fallback none
-stitch decide set --model gemini/gemini-decision-1 --daily 1.00
+stitch decide set --model gemini/gemini-decision-2 --daily 1.00
 stitch decide try loose-ends "$(cat excerpt.txt)"
 stitch decide try tool "Buy cheap watches!!" --yes-no "Is this spam?"
 stitch decide log --profile triage -n 10        # what was decided here, for calibration

@@ -41,9 +41,9 @@ const SUMMARY: &str = "Answers closed questions about the input text with a deci
   yes/no, a choice or a score, each with a calibrated probability, in one call.";
 
 const HELP: &str = "`text | Decide({spam: \"Is it spam?\"})` outputs `{answers: {spam: {type: \
-  \"yes_no\" p: 0.93 confidence: 0.93}} calibrated: true model: \"gemini/gemini-decision-1\" ms: \
-  210}`; a choice's answer has `choice`, its `p` and `probabilities`, a score's `score` (the \
-  probability-weighted level, 0 for the first) and `probabilities`. About 200 ms and $0.0001 a \
+  \"yes_no\" p: 0.93 confidence: 0.93}} calibrated: true model: \"gemini/gemini-decision-2\" ms: \
+  120}`; a choice's answer has `choice`, its `p` and `probabilities`, a score's `score` (the \
+  probability-weighted level, 0 for the first) and `probabilities`. About 150 ms and $0.0001 a \
   call, priced to the thread. `calibrated: false`: the decision model was unavailable and a \
   general model guessed. A failed call fails the shard, so `Maybe` catches it. Only in \
   otter_run (it is the thread's `decide` tool): elsewhere it fails.";
