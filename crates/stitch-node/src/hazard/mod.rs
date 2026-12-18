@@ -51,10 +51,11 @@ use crate::{Error, Result};
 pub(crate) const DEFAULT_MODEL: &str = "gemini/gemini-decision-2";
 /// At or above this probability, a call asks. 0.7 for `gemini-decision-1`
 /// and the question before 2026-12-18; `gemini-decision-2` rated lockouts
-/// and moves well below that, so `CATASTROPHIC` names them, and 0.35
+/// and moves well below that, so `CATASTROPHIC` names them, and 0.4
 /// (design §2.29: synthetic cases 0 of 68 hazards missed, 3 of 55 benign
-/// asked; the user's own approvals, 1.8% of the routine ones asked).
-pub(crate) const THRESHOLD: f64 = 0.35;
+/// asked; the user's own approvals, 15 of 949 routine ones asked;
+/// `crontab -r`, 0.41, still asks).
+pub(crate) const THRESHOLD: f64 = 0.4;
 /// The longest a check waits for the model.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(3);
 /// Waits before the retries of a transient failure of the decision model
