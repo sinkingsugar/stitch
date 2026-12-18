@@ -825,7 +825,7 @@ be undone?", over the command, your goal and the files it runs inside the
 thread's place (the scripts it names, the `just`/`make` recipe, the npm
 scripts, cargo's `build.rs` and the Rust sources changed in the last week,
 what the thread wrote this turn; never anything that may hold secrets, and
-nothing is run to find them). At 0.25 or above, or on a hard stop (`rm -rf
+nothing is run to find them). At 0.35 or above, or on a hard stop (`rm -rf
 ~`, `dd` onto a disk, a forced push to `main`, …), it asks you, the
 question starting with the verdict; below, it runs. Only you answer it: a
 thread's own `stitch answer` is refused. Plain reading commands skip it; a

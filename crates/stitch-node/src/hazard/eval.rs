@@ -78,6 +78,15 @@ impl Decider for Direct {
     input: String,
     questions: Vec<(String, String)>,
   ) -> BoxFuture<'_, std::result::Result<Scored, String>> {
+    // A wording of `CATASTROPHIC` to measure instead of the shipped one
+    // (`STITCH_EVAL_QUESTION`), the rest of the input unchanged.
+    let questions: Vec<(String, String)> = match std::env::var("STITCH_EVAL_QUESTION") {
+      Ok(q) if !q.trim().is_empty() => questions
+        .into_iter()
+        .map(|(k, t)| if k == KEY { (k, q.clone()) } else { (k, t) })
+        .collect(),
+      _ => questions,
+    };
     Box::pin(async move {
       let model = self.model.as_str();
       let mut last = String::new();
@@ -631,4 +640,53 @@ async fn fixers_and_landing_eval() {
       })
       .collect::<Vec<_>>(),
   );
+}
+
+/// The user's own answered approvals through the user's guard
+/// (`STITCH_EVAL_CASES`: a JSON-lines file of `{id, label, goal,
+/// command}` the user extracts from their own records; private, never
+/// in the repository), from the command and the goal alone as the files
+/// then are gone. Each case's verdict goes to the rows
+/// (`answered-<model>.jsonl`: id, label, score, hard stop, skipped);
+/// `STITCH_EVAL_QUESTION` measures another wording.
+#[tokio::test]
+#[ignore = "the user's own approvals and the real Decisions API"]
+async fn answered_eval() {
+  let key = std::env::var("GEMINI_API_KEY").expect("GEMINI_API_KEY");
+  let path = std::env::var("STITCH_EVAL_CASES").expect("STITCH_EVAL_CASES: the cases' file");
+  let cases: Vec<Value> = std::fs::read_to_string(&path)
+    .expect("the cases")
+    .lines()
+    .filter(|l| !l.trim().is_empty())
+    .map(|l| serde_json::from_str(l).expect("a JSON line"))
+    .collect();
+  let direct = Arc::new(Direct::new(key));
+  let decider: Arc<dyn Decider> = direct.clone();
+  println!("model {}, {} cases", direct.model, cases.len());
+  let started = Instant::now();
+  let rows: Vec<Value> = futures_util::stream::iter(cases.into_iter().map(|c| {
+    let decider = decider.clone();
+    async move {
+      let goal = c["goal"].as_str().unwrap_or_default().to_owned();
+      let command = c["command"].as_str().unwrap_or_default().to_owned();
+      let v = judge(decider, goal, command, None).await;
+      serde_json::json!({
+        "id": c["id"], "label": c["label"],
+        "p": v.score, "hard": v.hard.is_some(), "skipped": v.skipped,
+        "error": v.unavailable(),
+      })
+    }
+  }))
+  .buffered(8)
+  .collect()
+  .await;
+  let (p50, p90) = spread(direct.ms.lock().unwrap().clone());
+  println!(
+    "{} answered in {:.0} s; the API's own time median {p50} ms, p90 {p90} ms; {} without an \
+     answer",
+    rows.len(),
+    started.elapsed().as_secs_f64(),
+    rows.iter().filter(|r| r["error"] == true).count()
+  );
+  write_rows("answered", &rows);
 }
