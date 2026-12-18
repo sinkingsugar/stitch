@@ -110,12 +110,34 @@ impl Provider {
   }
 }
 
+/// Whether Gemini takes `key` as a question's ID: 1 to 64 of
+/// `[A-Za-z0-9_-]`.
+fn wire_ok(key: &str) -> bool {
+  (1..=64).contains(&key.len())
+    && key
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Each question's ID on the wire, in the questions' order: their keys
+/// when Gemini takes them all, else every one by its position (`q1`…),
+/// so a key it refuses (the triage's `duplicate.i3`) never fails the
+/// call and no two IDs collide. The model never sees the IDs.
+fn wire_ids(r: &DecisionRequest) -> Vec<String> {
+  if r.questions.keys().all(|k| wire_ok(k)) {
+    r.questions.keys().cloned().collect()
+  } else {
+    (1..=r.questions.len()).map(|n| format!("q{n}")).collect()
+  }
+}
+
 /// The request's body as Gemini's Decisions API takes it.
 pub(crate) fn body(r: &DecisionRequest) -> Value {
   let questions: serde_json::Map<String, Value> = r
     .questions
-    .iter()
-    .map(|(k, q)| {
+    .values()
+    .zip(wire_ids(r))
+    .map(|(q, k)| {
       let v = match q {
         Question::YesNo { instructions } => json!({"type": "noul", "instructions": instructions}),
         Question::Choice {
@@ -127,7 +149,7 @@ pub(crate) fn body(r: &DecisionRequest) -> Value {
           levels,
         } => json!({"type": "score", "instructions": instructions, "criteria": levels}),
       };
-      (k.clone(), v)
+      (k, v)
     })
     .collect();
   json!({"model": r.model, "input": r.input, "questions": questions})
@@ -148,10 +170,10 @@ pub(crate) fn parse(r: &DecisionRequest, reply: &Value, provider: &'static str) 
       .unwrap_or_default()
   };
   let mut answers = BTreeMap::new();
-  for (key, q) in &r.questions {
+  for ((key, q), id) in r.questions.iter().zip(wire_ids(r)) {
     let a = reply
       .get("answers")
-      .and_then(|a| a.get(key))
+      .and_then(|a| a.get(&id))
       .ok_or_else(|| Error::protocol(provider, format!("no answer to `{key}`")))?;
     let missing = || Error::protocol(provider, format!("the answer to `{key}` has no value"));
     let answer = match q {
@@ -228,6 +250,28 @@ mod tests {
     assert_eq!(b["questions"]["dept"]["type"], "choice");
     assert_eq!(b["questions"]["dept"]["criteria"]["a"], "");
     assert_eq!(b["model"], "gemini-decision-1");
+  }
+
+  #[test]
+  fn keys_gemini_refuses_go_by_position_and_come_back_by_key() {
+    // Gemini takes question IDs of `[A-Za-z0-9_-]` only; the triage's
+    // keys (`duplicate.i3`) were refused with a 400, failing its pre-pass.
+    let mut r = request();
+    let q = r.questions.remove("bad").unwrap();
+    r.questions.insert("not_a_bug.i1".into(), q);
+    let b = body(&r);
+    let ids: Vec<&String> = b["questions"].as_object().unwrap().keys().collect();
+    assert_eq!(ids, ["q1", "q2"]);
+    assert_eq!(b["questions"]["q1"]["type"], "choice");
+    let reply = json!({"answers": {
+      "q1": {"type": "choice", "choice": "a", "probabilities": {"a": 1.0}, "confidence": 1.0},
+      "q2": {"type": "noul", "noul": 0.2, "confidence": 0.8}
+    }});
+    let d = parse(&r, &reply, "gemini").unwrap();
+    assert_eq!(d.answers["not_a_bug.i1"].yes(), Some(0.2));
+    assert!(matches!(d.answers["dept"], Answer::Choice { .. }));
+    // Keys it takes are sent as they are.
+    assert!(body(&request())["questions"].get("bad").is_some());
   }
 
   #[test]
