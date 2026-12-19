@@ -101,6 +101,9 @@ pub struct Config {
   /// `generate_image` (design §2.8, Images).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub images: Option<ImagesSettings>,
+  /// Local chat models (design §2.36).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub local: Option<LocalSettings>,
   /// Folder sync's limits (design §2.16).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub folders: Option<FolderSettings>,
@@ -254,6 +257,19 @@ impl Eq for DigestSettings {}
 pub struct ImagesSettings {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub model: Option<String>,
+}
+
+/// `[local]`: local chat models (design §2.36).
+///
+/// ```toml
+/// [local]
+/// idle_secs = 300   # how long an idle engine stays; 0: it ends with the turn
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSettings {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub idle_secs: Option<u64>,
 }
 
 /// `[apps]`: where this node serves apps to a browser on this machine.
@@ -826,6 +842,11 @@ impl Config {
         kind: ANTIGRAVITY.into(),
         ..ProviderConfig::default()
       }),
+      // GGUF chat models run by this node (design §2.36).
+      None if name == crate::local::KIND => Some(ProviderConfig {
+        kind: crate::local::KIND.into(),
+        ..ProviderConfig::default()
+      }),
       None => None,
     }
   }
@@ -901,6 +922,13 @@ impl Config {
     let Some(cfg) = self.provider_config(provider) else {
       return "none";
     };
+    if cfg.kind == crate::local::KIND {
+      return if stitch_local::Manifest::names(data).is_empty() {
+        "none"
+      } else {
+        "this node (no charge)"
+      };
+    }
     if cfg.kind == ANTIGRAVITY {
       return if antigravity_signed_in(data) {
         "subscription"
@@ -929,6 +957,17 @@ impl Config {
     // (`crate::embedded`).
     if let Some(e) = crate::embedded::supplied(data) {
       return e.resolve(full);
+    }
+    // Local models are this data directory's manifests (design §2.36).
+    if let Some((name, model)) = full.split_once('/')
+      && let Some(cfg) = self.provider_config(name)
+      && cfg.kind == crate::local::KIND
+    {
+      return Ok((
+        crate::local::provider(data, cfg.effort),
+        name.to_owned(),
+        model.to_owned(),
+      ));
     }
     // Antigravity's bridge belongs to the data directory, and needs no key.
     if let Some((name, model)) = full.split_once('/')

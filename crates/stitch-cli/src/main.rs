@@ -575,6 +575,9 @@ enum Command {
   /// printed; only Stitch's own tools (served over MCP) pass.
   #[command(name = "antigravity-hook", hide = true)]
   AntigravityHook,
+  /// What the node runs inside it (not for typing).
+  #[command(subcommand, hide = true)]
+  Internal(InternalCommand),
   /// Memory: what was said and seen, recalled across conversations.
   #[command(subcommand)]
   Memory(MemoryCommand),
@@ -2234,6 +2237,61 @@ enum ModelCommand {
   },
   /// Remove the settings of a pattern.
   Rm { pattern: String },
+  /// Local chat models this node runs (design §2.36): GGUF files and
+  /// their manifests (`<data>/local/<name>.toml`), as `local/<name>`.
+  #[command(subcommand)]
+  Local(LocalCommand),
+}
+
+#[derive(Subcommand, Clone)]
+enum LocalCommand {
+  /// Adds a model: a GGUF file here (its first shard), or an https URL
+  /// downloaded into `<data>/local/files/`.
+  Add {
+    /// Its name: `local/<name>`.
+    name: String,
+    /// The GGUF file or URL.
+    source: String,
+    /// Its vision projector (a file or URL), for images.
+    #[arg(long)]
+    mmproj: Option<String>,
+    /// The context window guaranteed (default 16384, at most the model's).
+    #[arg(long)]
+    context: Option<u32>,
+    /// `auto` (fitted to free memory), `all`, or a count.
+    #[arg(long)]
+    gpu_layers: Option<String>,
+    /// Declared capabilities: tools, images, reasoning (comma-separated).
+    #[arg(long, value_delimiter = ',')]
+    capabilities: Vec<String>,
+    /// Replace a manifest of that name.
+    #[arg(long)]
+    force: bool,
+  },
+  /// This node's local models, from their manifests and headers (nothing
+  /// is loaded).
+  Ls,
+  /// A model's manifest and what its file's header says.
+  Show { name: String },
+  /// Removes a model's manifest; `--files` also deletes the files this
+  /// node downloaded for it (never a file it was pointed at).
+  Rm {
+    name: String,
+    #[arg(long)]
+    files: bool,
+  },
+  /// Ends the local engine now (the node's next request starts it again).
+  Unload,
+  /// Lifts a model's quarantine (its engine crashed twice).
+  Retry { name: String },
+}
+
+#[derive(Subcommand)]
+enum InternalCommand {
+  /// The local models' engine (design §2.36): the engine protocol on
+  /// standard input and output.
+  #[command(name = "local-worker")]
+  LocalWorker,
 }
 
 #[derive(Subcommand)]
@@ -2463,6 +2521,193 @@ fn data_dir(cli: &Cli) -> Result<PathBuf> {
   }
   let home = std::env::var_os("HOME").ok_or("set --data or HOME")?;
   Ok(Path::new(&home).join(".stitch"))
+}
+
+/// `stitch model local …` (design §2.36): manifests are this node's files,
+/// read and written here; ending the engine and lifting a quarantine ask
+/// the node.
+fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
+  use stitch_local::{Manifest, Platform};
+  let data = data_dir(cli)?;
+  let gb = |n: u64| format!("{:.1} GB", n as f64 / 1e9);
+  let size = |p: &Path| {
+    stitch_local::gguf::shards(p)
+      .map(|s| {
+        s.iter()
+          .filter_map(|f| std::fs::metadata(f).ok())
+          .map(|m| m.len())
+          .sum::<u64>()
+      })
+      .unwrap_or(0)
+  };
+  let ask_node = |input: serde_json::Value| -> Result<()> {
+    let req = Request::ModelSettings {
+      input: input.to_string(),
+    };
+    runtime()?.block_on(async {
+      if let Reply::Lines(lines) = client(cli).await?.request(&req).await? {
+        for l in lines {
+          println!("{l}");
+        }
+      }
+      Ok::<_, Box<dyn Error>>(())
+    })
+  };
+  match cmd {
+    LocalCommand::Add {
+      name,
+      source,
+      mmproj,
+      context,
+      gpu_layers,
+      capabilities,
+      force,
+    } => {
+      if !stitch_local::manifest::valid_name(&name) {
+        return Err(format!("`{name}`: letters, digits, `-`, `_` and `.` (at most 64)").into());
+      }
+      if !force && Manifest::read(&data, &name).is_ok() {
+        return Err(format!("local/{name} exists: --force replaces it").into());
+      }
+      let mut downloaded = Vec::new();
+      let mut fetch = |src: &str| -> Result<PathBuf> {
+        if src.starts_with("https://") || src.starts_with("http://") {
+          eprintln!("downloading {src}");
+          let mut last = 0u64;
+          let path =
+            runtime()?.block_on(stitch_node::local::download(&data, src, |got, total| {
+              if got - last >= 256 << 20 || got == total {
+                last = got;
+                eprint!(
+                  "\r  {} of {}   ",
+                  gb(got),
+                  if total > 0 { gb(total) } else { "?".into() }
+                );
+              }
+            }))?;
+          eprintln!();
+          downloaded.push(path.clone());
+          Ok(path)
+        } else {
+          let p = std::fs::canonicalize(src).map_err(|e| format!("{src}: {e}"))?;
+          Ok(p)
+        }
+      };
+      let model = fetch(&source)?;
+      let mmproj = mmproj.as_deref().map(&mut fetch).transpose()?;
+      let gpu_layers = match gpu_layers.as_deref() {
+        None => None,
+        Some(n) => Some(match n.parse::<i64>() {
+          Ok(n) => toml::Value::Integer(n),
+          Err(_) => toml::Value::String(n.to_owned()),
+        }),
+      };
+      let m = Manifest {
+        engine: stitch_local::engines::LLAMA.into(),
+        format: "gguf".into(),
+        model,
+        mmproj,
+        context,
+        gpu_layers,
+        capabilities,
+        downloaded,
+        ..Manifest::default()
+      };
+      // The files checked (GGUF, every shard, a projector that is one).
+      m.spec(&name, Platform::HERE)?;
+      let header = m.header()?;
+      let path = m.write(&data, &name)?;
+      println!(
+        "local/{name}: {} ({}), a {}-token window{}; {}",
+        header.architecture.as_deref().unwrap_or("?"),
+        gb(size(&m.model)),
+        m.context_window(Some(&header)),
+        if m.sees() { ", images" } else { "" },
+        path.display()
+      );
+      println!("Nothing is loaded until a thread uses it (`--model local/{name}`).");
+    }
+    LocalCommand::Ls => {
+      let names = Manifest::names(&data);
+      if names.is_empty() {
+        println!("No local models (`stitch model local add <name> <file.gguf>`).");
+      }
+      for n in names {
+        match Manifest::read(&data, &n) {
+          Ok(m) => {
+            let header = m.header();
+            match header {
+              Ok(h) => println!(
+                "local/{n}  {}  {}  {}-token window{}",
+                h.architecture.as_deref().unwrap_or("?"),
+                gb(size(&m.model)),
+                m.context_window(Some(&h)),
+                if m.sees() { "  images" } else { "" }
+              ),
+              Err(e) => println!("local/{n}  (unreadable: {e})"),
+            }
+          }
+          Err(e) => println!("local/{n}  (its manifest: {e})"),
+        }
+      }
+    }
+    LocalCommand::Show { name } => {
+      let m = Manifest::read(&data, &name)?;
+      println!("{}", toml::to_string(&m)?);
+      let h = m.header()?;
+      println!(
+        "header: {} {}, GGUF v{}, {} tensors, trained context {}, chat template {}",
+        h.architecture.as_deref().unwrap_or("?"),
+        h.name.as_deref().unwrap_or(""),
+        h.version,
+        h.tensors,
+        h.context_length.map_or("?".into(), |c| c.to_string()),
+        h.chat_template.map_or(
+          "none (the manifest's or a generic one)".into(),
+          |n| format!("{n} bytes")
+        ),
+      );
+      println!(
+        "window: {} tokens; size {}",
+        m.context_window(Some(&h)),
+        gb(size(&m.model))
+      );
+    }
+    LocalCommand::Rm { name, files } => {
+      let m = Manifest::read(&data, &name)?;
+      if files {
+        let own = std::fs::canonicalize(stitch_node::local::files_dir(&data)).ok();
+        let others: Vec<PathBuf> = Manifest::names(&data)
+          .into_iter()
+          .filter(|n| *n != name)
+          .filter_map(|n| Manifest::read(&data, &n).ok())
+          .flat_map(|o| std::iter::once(o.model).chain(o.mmproj))
+          .collect();
+        for f in &m.downloaded {
+          let inside = own
+            .as_ref()
+            .zip(std::fs::canonicalize(f).ok())
+            .is_some_and(|(dir, f)| f.starts_with(dir));
+          if !inside {
+            eprintln!("kept {}: not a file this node downloaded", f.display());
+          } else if others.contains(f) {
+            eprintln!("kept {}: another local model uses it", f.display());
+          } else {
+            std::fs::remove_file(f)?;
+            println!("deleted {}", f.display());
+          }
+        }
+      }
+      let path = stitch_local::manifest::dir(&data).join(format!("{name}.toml"));
+      std::fs::remove_file(&path)?;
+      println!("local/{name} removed");
+    }
+    LocalCommand::Unload => ask_node(serde_json::json!({"action": "local-unload"}))?,
+    LocalCommand::Retry { name } => {
+      ask_node(serde_json::json!({"action": "local-retry", "model": name}))?
+    }
+  }
+  Ok(())
 }
 
 fn config(cli: &Cli) -> Result<Config> {
@@ -3607,6 +3852,7 @@ fn run(cli: Cli) -> Result<()> {
               Reply::Waiting(true) => {
                 eprintln!("{}", paint("[a turn already runs on this thread: this waits for it to end]"))
               }
+              Reply::ModelStatus(what) if !quiet => eprintln!("{}", paint(&format!("[{what}]"))),
               Reply::Afterthought(t) => {
                 println!("\n");
                 eprintln!("{}", paint("[memory: an afterthought]"));
@@ -5613,6 +5859,7 @@ fn run(cli: Cli) -> Result<()> {
         }
       }
     }
+    Command::Model(ModelCommand::Local(cmd)) => local_models(&cli, cmd.clone())?,
     Command::Model(cmd) => {
       let input = match cmd {
         ModelCommand::Ls { node } => serde_json::json!({"action": "ls", "node": node}),
@@ -5632,6 +5879,7 @@ fn run(cli: Cli) -> Result<()> {
           "price": price, "note": note,
         }),
         ModelCommand::Rm { pattern } => serde_json::json!({"action": "rm", "pattern": pattern}),
+        ModelCommand::Local(_) => unreachable!("handled above"),
       };
       let req = Request::ModelSettings {
         input: input.to_string(),
@@ -6174,6 +6422,9 @@ fn run(cli: Cli) -> Result<()> {
     }
     Command::AntigravityHook => {
       stitch_node::antigravity::hook();
+    }
+    Command::Internal(InternalCommand::LocalWorker) => {
+      std::process::exit(stitch_local::worker::worker_main());
     }
     Command::BrowserHost { args: _ } => {
       let data = data_dir(&cli)?;

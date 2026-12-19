@@ -3676,6 +3676,8 @@ impl App {
         )));
       }
       Reply::Fetched(n) => self.status = format!("fetched {n} attachment(s) from peers"),
+      // A local model queued, loading, reading the prompt: transient.
+      Reply::ModelStatus(what) => self.status = what.clone(),
       Reply::Waiting(waiting) => {
         if let Some(p) = &mut self.pending {
           p.waiting = *waiting;

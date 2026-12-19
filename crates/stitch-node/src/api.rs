@@ -1650,6 +1650,10 @@ pub enum Reply {
   ScreenNotice(String),
   /// The attached screen stream ended.
   ScreenEnded(String),
+  /// Transient, never stored: what the model's provider is doing before
+  /// it answers (a local model queued, loading, reading the prompt;
+  /// design §2.36). A client shows it until the next text or status.
+  ModelStatus(String),
 }
 
 /// A secret as `Reply::Secrets` lists it: never its value.

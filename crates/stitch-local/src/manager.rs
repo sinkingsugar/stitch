@@ -291,6 +291,9 @@ pub struct Manager {
   state: tokio::sync::Mutex<State>,
   store: Store,
   draining: Arc<Draining>,
+  /// A load whose request was dropped before it ended: the connection's
+  /// state is unknown, so it is ended before anything else uses it.
+  retire: Arc<AtomicBool>,
   idle: Mutex<Duration>,
   admitted: AtomicBool,
   activity: AtomicU64,
@@ -316,6 +319,7 @@ impl Manager {
       state: tokio::sync::Mutex::new(State::default()),
       store: Store::open(dir.join("state.json")),
       draining: Arc::new(Draining::default()),
+      retire: Arc::new(AtomicBool::new(false)),
       idle: Mutex::new(idle),
       admitted: AtomicBool::new(true),
       activity: AtomicU64::new(0),
@@ -385,6 +389,13 @@ impl Manager {
     }
   }
 
+  /// A turn ended: with an idle time of 0, the engine ends now.
+  pub async fn release_if_idle_zero(self: &Arc<Self>) {
+    if self.idle().is_zero() {
+      self.release_if_idle().await;
+    }
+  }
+
   /// The app's foreground (iOS, visionOS): leaving it closes admission at
   /// once, stops a request under way and ends the engine; coming back
   /// admits again (nothing loads until a request needs it).
@@ -442,15 +453,13 @@ impl Manager {
       })
       .await;
     self.activity.fetch_add(1, Ordering::SeqCst);
+    // However it ends, dropped included, the idle timer starts again.
+    let _idle = IdleOnDrop(self.clone());
     if !self.admitted.load(Ordering::SeqCst) {
       return Err(LocalError::Suspended);
     }
     let mut st = self.state.lock().await;
-    let result = self.run(&mut st, spec, request, blobs, may_load, on).await;
-    drop(st);
-    self.activity.fetch_add(1, Ordering::SeqCst);
-    self.schedule_idle();
-    result
+    self.run(&mut st, spec, request, blobs, may_load, on).await
   }
 
   async fn run(
@@ -462,13 +471,22 @@ impl Manager {
     may_load: bool,
     on: &mut (dyn FnMut(Update) + Send),
   ) -> Result<Answer, LocalError> {
-    // A request dropped before: wait for its end (or end the engine).
-    let draining = self
+    // A load dropped before it ended: end that engine.
+    if self.retire.swap(false, Ordering::SeqCst) {
+      self.end_conn(st);
+    }
+    // A request dropped before: wait for its end (or end the engine). It
+    // stays marked until its end is seen, so a request dropped while
+    // waiting leaves it for the next; the engine answers in order, so the
+    // latest dropped request's end follows every earlier one's.
+    let draining = *self
       .draining
       .0
       .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .take();
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if draining.is_some() && st.conn.is_none() {
+      self.clear_drain(draining);
+    }
     if let Some(id) = draining
       && let Some(conn) = st.conn.as_mut()
     {
@@ -488,6 +506,7 @@ impl Manager {
       if !ended {
         self.end_conn(st);
       }
+      self.clear_drain(Some(id));
     }
 
     if st.conn.is_none() {
@@ -522,7 +541,12 @@ impl Manager {
     let id = st.next_id;
     let conn = st.conn.as_mut().expect("connected");
     let refs: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
-    if !conn.send(&In::Chat { id, request }, &refs) {
+    let chat = In::Chat {
+      id,
+      key: spec.key.clone(),
+      request,
+    };
+    if !conn.send(&chat, &refs) {
       let why = self.crashed(st, spec);
       return Err(LocalError::Crashed(why));
     }
@@ -547,6 +571,24 @@ impl Manager {
   ) -> Result<(), LocalError> {
     on(Update::Status(format!("loading {}", spec.name)));
     self.store.pending(&spec.key);
+    // Nothing is loaded from here until `Loaded`: a request for the model
+    // that was loaded must not reach this one.
+    st.loaded = None;
+    let mut guard = RetireOnDrop {
+      retire: self.retire.clone(),
+      armed: true,
+    };
+    let result = self.load_inner(st, spec, on).await;
+    guard.armed = false;
+    result
+  }
+
+  async fn load_inner(
+    &self,
+    st: &mut State,
+    spec: &Spec,
+    on: &mut (dyn FnMut(Update) + Send),
+  ) -> Result<(), LocalError> {
     let conn = st.conn.as_mut().expect("connected");
     let sent = conn.send(
       &In::Load {
@@ -734,6 +776,18 @@ impl Manager {
     why.unwrap_or_else(|| "it ended".into())
   }
 
+  /// Forgets the drain of `id` (not a later one's).
+  fn clear_drain(&self, id: Option<u64>) {
+    let mut d = self
+      .draining
+      .0
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *d == id {
+      *d = None;
+    }
+  }
+
   fn end_conn(&self, st: &mut State) {
     st.loaded = None;
     if let Some(mut c) = st.conn.take() {
@@ -759,6 +813,33 @@ impl Drop for CancelOnDrop {
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.id);
+    }
+  }
+}
+
+/// Starts the idle timer when a request ends, however it ends.
+struct IdleOnDrop(Arc<Manager>);
+
+impl Drop for IdleOnDrop {
+  fn drop(&mut self) {
+    self.0.activity.fetch_add(1, Ordering::SeqCst);
+    if tokio::runtime::Handle::try_current().is_ok() {
+      self.0.schedule_idle();
+    }
+  }
+}
+
+/// Marks the connection for ending when a load's request is dropped
+/// before the load ended.
+struct RetireOnDrop {
+  retire: Arc<AtomicBool>,
+  armed: bool,
+}
+
+impl Drop for RetireOnDrop {
+  fn drop(&mut self) {
+    if self.armed {
+      self.retire.store(true, Ordering::SeqCst);
     }
   }
 }

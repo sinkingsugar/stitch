@@ -331,3 +331,132 @@ async fn the_same_engine_runs_in_process() {
   .await
   .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_dropped_midway_never_answers_for_the_model_before() {
+  let dir = tempfile::tempdir().unwrap();
+  let m = manager(dir.path(), Duration::from_secs(60));
+  let a = spec("a", serde_json::json!({"reply": "from A"}));
+  let b = spec("b", serde_json::json!({"reply": "from B", "load_ms": 1500}));
+  let r = m
+    .chat(
+      &a,
+      ask("hello"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    )
+    .await
+    .unwrap();
+  assert_eq!(r.message.content, "from A (0 images)");
+  // Switching to B, dropped after its load was sent, before it ended.
+  let dropped = tokio::time::timeout(
+    Duration::from_millis(300),
+    m.chat(
+      &b,
+      ask("hello"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    ),
+  )
+  .await;
+  assert!(dropped.is_err());
+  assert!(
+    !m.is_loaded(&a.key).await,
+    "A is no longer loaded once B's load was sent"
+  );
+  // A again: answered by A, from a fresh engine (the one loading B ended).
+  let r = m
+    .chat(
+      &a,
+      ask("hello"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    )
+    .await
+    .unwrap();
+  assert_eq!(r.message.content, "from A (0 images)");
+  assert_eq!(spawned(dir.path()), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_dropped_one_after_another_leave_the_engine_answering() {
+  let dir = tempfile::tempdir().unwrap();
+  let m = manager(dir.path(), Duration::from_secs(60));
+  let s = spec(
+    "d",
+    serde_json::json!({"reply": "one two three four five six seven"}),
+  );
+  m.chat(
+    &s,
+    ask("hello"),
+    vec![],
+    Priority::Interactive,
+    true,
+    &mut |_| {},
+  )
+  .await
+  .unwrap();
+  // Two dropped in a row: the second while the first's end is awaited.
+  for _ in 0..2 {
+    let r = tokio::time::timeout(
+      Duration::from_millis(250),
+      m.chat(
+        &s,
+        ask("slow please"),
+        vec![],
+        Priority::Interactive,
+        true,
+        &mut |_| {},
+      ),
+    )
+    .await;
+    assert!(r.is_err());
+  }
+  let r = m
+    .chat(
+      &s,
+      ask("hello"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    )
+    .await
+    .unwrap();
+  assert_eq!(
+    r.message.content,
+    "one two three four five six seven (0 images)"
+  );
+  assert_eq!(spawned(dir.path()), 1, "the same engine");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_dropped_with_none_after_still_ends_the_engine_when_idle() {
+  let dir = tempfile::tempdir().unwrap();
+  let m = manager(dir.path(), Duration::from_millis(500));
+  let s = spec(
+    "e",
+    serde_json::json!({"reply": "one two three four five six seven"}),
+  );
+  let r = tokio::time::timeout(
+    Duration::from_millis(700),
+    m.chat(
+      &s,
+      ask("slow please"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    ),
+  )
+  .await;
+  assert!(r.is_err());
+  tokio::time::sleep(Duration::from_millis(1500)).await;
+  assert!(!m.is_loaded(&s.key).await, "ended when idle");
+}

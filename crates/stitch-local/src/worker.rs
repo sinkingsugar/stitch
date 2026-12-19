@@ -106,6 +106,7 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send + 'sta
   };
 
   let mut engine: Option<Box<dyn ChatEngine>> = None;
+  let mut loaded_key: Option<String> = None;
   while let Ok((msg, blobs)) = rx.recv() {
     match msg {
       In::Load {
@@ -114,6 +115,7 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send + 'sta
         params,
       } => {
         engine = None;
+        loaded_key = None;
         send(
           &out,
           &Out::Status {
@@ -141,6 +143,7 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send + 'sta
           Ok(e) => {
             let info = e.info();
             engine = Some(e);
+            loaded_key = Some(key.clone());
             send(
               &out,
               &Out::Loaded {
@@ -164,7 +167,19 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send + 'sta
           }
         }
       }
-      In::Chat { id, request } => {
+      In::Chat { id, key, request } => {
+        if loaded_key.as_deref() != Some(key.as_str()) {
+          cancels.forget(id);
+          send(
+            &out,
+            &Out::Error {
+              id: Some(id),
+              kind: ErrorKind::Engine,
+              message: format!("`{key}` is not the model loaded"),
+            },
+          );
+          continue;
+        }
         let Some(e) = engine.as_mut() else {
           send(
             &out,
@@ -234,6 +249,7 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send + 'sta
       In::Cancel { .. } => {}
       In::Unload => {
         engine = None;
+        loaded_key = None;
         send(&out, &Out::Unloaded);
       }
       In::Shutdown => break,

@@ -48,9 +48,13 @@ pub enum In {
     engine: String,
     params: Value,
   },
-  /// One chat request on the loaded model; its images are the frame's
-  /// attachments, by index.
-  Chat { id: u64, request: ChatRequest },
+  /// One chat request on the loaded model, `key`'s (refused when another
+  /// is loaded); its images are the frame's attachments, by index.
+  Chat {
+    id: u64,
+    key: String,
+    request: ChatRequest,
+  },
   /// Stop request `id` (nothing if it already ended).
   Cancel { id: u64 },
   /// Free the model.
@@ -349,6 +353,7 @@ mod tests {
     let mut buf = Vec::new();
     let msg = In::Chat {
       id: 7,
+      key: "m:1".into(),
       request: ChatRequest {
         messages: vec![Message {
           role: "user".into(),

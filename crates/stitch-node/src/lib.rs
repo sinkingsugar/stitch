@@ -48,6 +48,7 @@ mod issues;
 mod jobs;
 pub mod keys;
 mod live;
+pub mod local;
 pub mod logstamp;
 mod loose;
 pub mod mcp;

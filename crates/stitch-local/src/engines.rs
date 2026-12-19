@@ -171,6 +171,9 @@ impl Fake {
     if params.get("fail").is_some() {
       return Err("the fake engine was told to fail its load".into());
     }
+    if let Some(ms) = params.get("load_ms").and_then(Value::as_u64) {
+      std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     Ok(Fake {
       reply: params
         .get("reply")

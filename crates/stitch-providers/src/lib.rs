@@ -155,6 +155,10 @@ pub enum Event {
     id: String,
     partial: String,
   },
+  /// Transient, never stored: what the provider is doing before it
+  /// answers (a local model queued, loading, reading the prompt; design
+  /// §2.36). A client may show it, and drops it with the next one.
+  Status(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -461,7 +465,7 @@ impl Provider {
 /// What an adapter sends for a file it cannot read (audio or video
 /// anywhere but Gemini, and audio to a Responses model that hears): a
 /// note naming it, so the model knows it is there.
-pub(crate) fn unreadable(c: &Content) -> String {
+pub fn unreadable(c: &Content) -> String {
   match c {
     Content::Document {
       media_type,
@@ -491,7 +495,7 @@ pub(crate) fn unreadable(c: &Content) -> String {
 /// (`lift_images`). Each image goes as the type its bytes say
 /// (`media::image_type`), whatever it was labelled; one of a type these
 /// adapters do not take (HEIC) as a note saying so.
-pub(crate) fn portable(content: &[Content]) -> Vec<Content> {
+pub fn portable(content: &[Content]) -> Vec<Content> {
   content
     .iter()
     .map(|c| match c {
@@ -664,7 +668,7 @@ pub(crate) fn positive(v: Option<&Value>) -> Option<u64> {
 
 /// The native content to send for a message, if it was produced by this
 /// provider and model.
-pub(crate) fn native_for<'a>(m: &'a Message, kind: &str, model: &str) -> Option<&'a Value> {
+pub fn native_for<'a>(m: &'a Message, kind: &str, model: &str) -> Option<&'a Value> {
   m.native
     .as_ref()
     .filter(|n| n.provider == kind && n.model == model)

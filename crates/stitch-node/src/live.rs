@@ -61,7 +61,11 @@ impl LiveEvent {
       },
       ChatEvent::Note(n) => LiveEvent::Note(n.clone()),
       ChatEvent::Retry(r) => LiveEvent::Retry(r.clone()),
-      ChatEvent::Thread(_) | ChatEvent::Woven(_) | ChatEvent::App { .. } => return None,
+      // Transient: for the client that runs the turn (followers on other
+      // nodes may be of a version without it).
+      ChatEvent::Thread(_) | ChatEvent::Woven(_) | ChatEvent::App { .. } | ChatEvent::Status(_) => {
+        return None;
+      }
     })
   }
 }

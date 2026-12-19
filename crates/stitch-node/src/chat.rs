@@ -851,6 +851,9 @@ pub enum ChatEvent {
   /// The model call was cut off by the network and is sent again: what
   /// it streamed so far is dropped (it was never written).
   Retry(String),
+  /// Transient, never stored: what the provider is doing before it
+  /// answers (a local model queued, loading, reading the prompt).
+  Status(String),
 }
 
 #[derive(Clone, Debug)]
@@ -3677,7 +3680,25 @@ impl Run<'_> {
     on_event: &mut (dyn FnMut(ChatEvent) + Send),
   ) -> Result<ChatOutcome> {
     let (ctx, thread) = (self.ctx, self.thread.clone());
-    let outcome = self.run_steps(messages, events, on_event).await;
+    // A local model (design §2.36) serves a turn of a conversation before
+    // one of a detached thread, and only a turn may load it.
+    let detached = match &self.new_record {
+      Some(r) => r.field_bool("detached") == Some(true),
+      None => ctx
+        .root
+        .read_record(&thread)
+        .is_ok_and(|r| r.field_bool("detached") == Some(true)),
+    };
+    let local = self.provider.kind() == crate::local::KIND;
+    let priority = if detached {
+      stitch_local::Priority::Background
+    } else {
+      stitch_local::Priority::Interactive
+    };
+    let outcome = crate::local::in_turn(priority, self.run_steps(messages, events, on_event)).await;
+    if local {
+      crate::local::turn_ended().await;
+    }
     let sealed = seal(ctx, &thread);
     match (outcome, sealed) {
       (Err(e), _) => Err(e),
@@ -3805,6 +3826,7 @@ impl Run<'_> {
             let mut on_provider = |e: stitch_providers::Event| match e {
               stitch_providers::Event::Text(t) => on_event(ChatEvent::Text(t)),
               stitch_providers::Event::Thinking(t) => on_event(ChatEvent::Thinking(t)),
+              stitch_providers::Event::Status(s) => on_event(ChatEvent::Status(s)),
               _ => {}
             };
             tokio::select! {

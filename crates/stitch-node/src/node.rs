@@ -395,6 +395,11 @@ impl NodeHandle {
       let Some(epoch) = memory.foreground(on, seq) else {
         return false;
       };
+      // A local chat model (design §2.36): leaving the foreground closes
+      // its admission at once, stops a generation and ends its engine
+      // (in the app's process: no work may reach Metal in the
+      // background); coming back admits again, loading nothing.
+      crate::local::set_foreground(on).await;
       if !on && let Some(epoch) = epoch {
         tokio::spawn(async move {
           tokio::time::sleep(crate::memory::RELEASE_AFTER).await;
@@ -411,6 +416,7 @@ impl NodeHandle {
   pub fn release_memory(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
     let memory = self.shared.memory.clone();
     async move {
+      crate::local::release().await;
       tokio::task::spawn_blocking(move || memory.release(None))
         .await
         .unwrap_or(false)
@@ -5361,6 +5367,7 @@ async fn chat_steered(
         ChatEvent::ToolResult { ok, output, .. } => tx.send(Reply::ToolResult { ok, output }),
         ChatEvent::App { manifest, name } => tx.send(crate::apps::shown(s, &manifest, name)),
         ChatEvent::Retry(why) => tx.send(Reply::Retry(why)),
+        ChatEvent::Status(what) => tx.send(Reply::ModelStatus(what)),
       };
     };
     let sent = match (resuming, &thread) {
@@ -5777,6 +5784,7 @@ async fn models(s: &Arc<Shared>) -> Reply {
     "deepseek",
     "openrouter",
     crate::config::ANTIGRAVITY,
+    crate::local::KIND,
   ] {
     if !names.iter().any(|x| x == n) {
       names.push(n.into());

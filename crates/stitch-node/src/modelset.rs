@@ -204,13 +204,15 @@ fn num(x: f64) -> String {
 /// of their models by name is not theirs, so `render` shows none.
 pub(crate) fn unmetered(s: &Shared) -> Vec<String> {
   let mut names: Vec<String> = s.config.providers.keys().cloned().collect();
-  if !names.iter().any(|n| n == crate::config::ANTIGRAVITY) {
-    names.push(crate::config::ANTIGRAVITY.into());
+  for builtin in [crate::config::ANTIGRAVITY, crate::local::KIND] {
+    if !names.iter().any(|n| n == builtin) {
+      names.push(builtin.into());
+    }
   }
   names.retain(|n| {
     s.config
       .provider_config(n)
-      .is_some_and(|c| c.kind == crate::config::ANTIGRAVITY)
+      .is_some_and(|c| c.kind == crate::config::ANTIGRAVITY || c.kind == crate::local::KIND)
   });
   names
 }
@@ -677,6 +679,24 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
   };
   let index = || s.state().index.lock().expect("index lock");
   match input.action.as_str() {
+    // Local models (design §2.36): end the engine now; lift a quarantine.
+    "local-unload" => {
+      crate::local::manager(&s.data).unload().await;
+      Ok(vec![
+        "The local engine is ended (nothing is loaded).".into(),
+      ])
+    }
+    "local-retry" => {
+      let name = input
+        .model
+        .clone()
+        .ok_or_else(|| Error::Config("which local model".into()))?;
+      Ok(vec![if crate::local::manager(&s.data).retry(&name) {
+        format!("local/{name}: its quarantine is lifted; the next request loads it.")
+      } else {
+        format!("local/{name} was not quarantined.")
+      }])
+    }
     "ls" => {
       let (models, problems, default) = crate::node::models_of(s, input.node.as_deref()).await?;
       let quick = shown(&quick_said(s, None).await);
