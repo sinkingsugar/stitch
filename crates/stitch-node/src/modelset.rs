@@ -760,7 +760,18 @@ pub(crate) async fn pool(s: &Shared, place: Option<&Place>, role: &str) -> Vec<S
       out.push(m);
     }
   }
-  if out.is_empty() { one().await } else { out }
+  if !out.is_empty() {
+    return out;
+  }
+  // None of them runs here: this node's own default (its `config.toml`'s,
+  // else the built-in one of a provider it is signed in to, which a held
+  // list is checked for too), never the list's first again, which was
+  // just found not to run; and the quick model beside it.
+  let default = node_default(s).await.0;
+  vec![match role {
+    "quick" => quick_fallback(s, &default, false).await.0,
+    _ => default,
+  }]
 }
 
 /// Whether a model list this node holds of `model`'s provider lacks it.

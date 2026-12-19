@@ -5239,6 +5239,41 @@ async fn a_pool_skips_the_models_this_node_does_not_run() {
   node.wait().await.unwrap();
 }
 
+/// A pool none of whose models this node runs (its provider's list, held
+/// here, has none of them) gives way to the node's own default, not to
+/// the list's first model again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_with_nothing_this_node_runs_gives_way_to_its_own_default() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (node, mut c, sent) = alone(
+    &d,
+    vec![
+      ("PLAIN", vec![answer("Hi.")]),
+      (
+        "MODELS",
+        vec![r#"{"data": [{"id": "claude-opus-5-5"}, {"id": "claude-sonnet-5-5"}]}"#.to_owned()],
+      ),
+    ],
+  )
+  .await;
+  let gone = ["anthropic/claude-gone-1", "anthropic/claude-gone-2"];
+  model_settings(&mut c, json!({"action": "default", "models": gone})).await;
+  // The provider's list is held once asked for.
+  let listed = model_settings(&mut c, json!({"action": "ls"})).await;
+  assert!(listed.contains("anthropic/claude-opus-5-5"), "{listed}");
+  let pool = model_settings(&mut c, json!({"action": "pool"})).await;
+  assert_eq!(pool.lines().count(), 1, "{pool}");
+  assert!(!gone.contains(&pool.as_str()), "{pool}");
+  c.chat(&global_chat(None, "PLAIN: hello"), |_| None)
+    .await
+    .unwrap();
+  let ran = of(&sent, "PLAIN")[0]["model"].as_str().unwrap().to_owned();
+  assert_eq!(format!("anthropic/{ran}"), pool);
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 /// A client rerolls the bag of the node its chat will run on (`node` of
 /// `pool` and `reroll`, asked there), and a new chat started for that node
 /// draws from that bag and says so, as one typed there does.
