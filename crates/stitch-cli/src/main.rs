@@ -2229,6 +2229,13 @@ enum ModelCommand {
     #[arg(long, conflicts_with = "model")]
     unset: bool,
   },
+  /// How spawned threads' models were chosen (inherited, quick, default,
+  /// named) and what they did: threads, steps, output tokens, cost.
+  Stats {
+    /// How far back to look.
+    #[arg(long, default_value_t = 30)]
+    days: u32,
+  },
   /// Set what is given for models matching a pattern (`*` matches
   /// anything): `stitch model set 'anthropic/claude-fable-*' --reserved`.
   Set {
@@ -5882,6 +5889,7 @@ fn run(cli: Cli) -> Result<()> {
         ModelCommand::Utility { model, unset } => {
           serde_json::json!({"action": "utility", "model": model, "unset": unset})
         }
+        ModelCommand::Stats { days } => serde_json::json!({"action": "stats", "days": days}),
         ModelCommand::Set {
           pattern,
           reserved,

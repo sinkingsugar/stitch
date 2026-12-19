@@ -104,6 +104,19 @@ pub struct IndexedRecord {
   pub fields: Json,
 }
 
+/// What a thread did, from its usage entries (`Index::thread_work`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Work {
+  /// Usage entries: model steps.
+  pub steps: u64,
+  pub output_tokens: u64,
+  /// `None` when no entry has a cost.
+  pub usd: Option<f64>,
+  /// Milliseconds since the epoch of the first and the last entry.
+  pub first_at: i64,
+  pub last_at: i64,
+}
+
 /// What a thread did to one artefact (`Index::artefacts`): `kind` and `verb`
 /// as `artefacts::Kind::as_str` and `Verb::as_str` say them; the messages
 /// are local IDs (`m12`) of that thread.
@@ -1716,6 +1729,27 @@ impl Index {
     Ok(model)
   }
 
+  /// What a thread did, from its usage entries (its sealed segments);
+  /// `None` before its first.
+  pub fn thread_work(&self, thread: &RecordId) -> Result<Option<Work>> {
+    let work = self.conn.query_row(
+      "SELECT COUNT(*), COALESCE(SUM(output_tokens), 0), SUM(usd), MIN(at), MAX(at)
+       FROM usage WHERE thread = ?1",
+      [thread.as_str()],
+      |r| {
+        let steps: i64 = r.get(0)?;
+        Ok((steps > 0).then(|| Work {
+          steps: steps as u64,
+          output_tokens: r.get::<_, i64>(1).unwrap_or(0).max(0) as u64,
+          usd: r.get(2).unwrap_or(None),
+          first_at: r.get(3).unwrap_or(0),
+          last_at: r.get(4).unwrap_or(0),
+        }))
+      },
+    )?;
+    Ok(work)
+  }
+
   /// The size of a thread's conversation after its latest step that
   /// measured it (`Usage::context_tokens`, in its sealed segments);
   /// `None` before its first.
@@ -2106,6 +2140,43 @@ mod context_column {
     assert_eq!(index.context_window(&t).unwrap(), Some(872_000));
     drop(index);
     Index::open(&path).unwrap();
+  }
+}
+
+#[cfg(test)]
+mod work {
+  use super::*;
+
+  #[test]
+  fn a_threads_work_sums_its_usage() {
+    let index = Index::open_in_memory().unwrap();
+    let t: RecordId = "2026-12-11T170026Z-mbp-xujx".parse().unwrap();
+    assert_eq!(index.thread_work(&t).unwrap(), None);
+    for (seq, at, out, usd) in [
+      (0, 1000, 10, "NULL"),
+      (1, 5000, 20, "0.5"),
+      (2, 3000, 30, "0.25"),
+    ] {
+      index
+        .conn
+        .execute(
+          &format!(
+            "INSERT INTO usage(segment, seq, thread, at, model, input_tokens, output_tokens, usd)
+             VALUES ('s', {seq}, ?1, {at}, 'm', 1, {out}, {usd})"
+          ),
+          [t.as_str()],
+        )
+        .unwrap();
+    }
+    let w = index.thread_work(&t).unwrap().unwrap();
+    assert_eq!((w.steps, w.output_tokens), (3, 60));
+    assert_eq!(w.usd, Some(0.75));
+    assert_eq!((w.first_at, w.last_at), (1000, 5000));
+    index
+      .conn
+      .execute("UPDATE usage SET usd = NULL", [])
+      .unwrap();
+    assert_eq!(index.thread_work(&t).unwrap().unwrap().usd, None);
   }
 }
 

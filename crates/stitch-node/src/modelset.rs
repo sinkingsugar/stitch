@@ -751,6 +751,9 @@ pub struct Input {
   /// `ls`: the models of this node instead.
   #[serde(default)]
   pub node: Option<String>,
+  /// `stats`: how far back to look (default 30).
+  #[serde(default)]
+  pub days: Option<u32>,
 }
 
 /// Acts on the user's models; what to print.
@@ -922,10 +925,207 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
         }]),
       }
     }
+    "stats" => {
+      let days = input.days.unwrap_or(30);
+      if days == 0 {
+        return Err(Error::Config("days must be at least 1".into()));
+      }
+      let rows = stat_rows(&index(), days)?;
+      Ok(stats_lines(&rows, days))
+    }
     other => Err(Error::Config(format!(
-      "no action `{other}`: ls, set, rm, default, quick or utility"
+      "no action `{other}`: ls, stats, set, rm, default, quick or utility"
     ))),
   }
+}
+
+/// A spawned thread, for `stats`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StatRow {
+  pub selection: String,
+  pub model: String,
+  pub parent_model: String,
+  /// `None`: it never ran.
+  pub work: Option<stitch_store::Work>,
+}
+
+/// The threads other threads spawned in the last `days` days.
+fn stat_rows(index: &Index, days: u32) -> Result<Vec<StatRow>> {
+  let since = jiff::Timestamp::now()
+    .checked_sub(jiff::SignedDuration::from_hours(24 * i64::from(days)))
+    .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+  let mut rows = Vec::new();
+  for r in index.records(Some(stitch_records::kinds::THREAD))? {
+    if r.created < since {
+      continue;
+    }
+    let Some(parent) = index
+      .edges_from(&r.id)?
+      .into_iter()
+      .find(|e| e.rel == "spawned-by")
+    else {
+      continue;
+    };
+    rows.push(StatRow {
+      selection: r
+        .fields
+        .get("selection")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("(unrecorded)")
+        .to_owned(),
+      model: crate::meta::thread_model(index, &r.id).unwrap_or_else(|| "(none)".into()),
+      parent_model: crate::meta::thread_model(index, &parent.dst.id)
+        .unwrap_or_else(|| "(none)".into()),
+      work: index.thread_work(&r.id)?,
+    });
+  }
+  Ok(rows)
+}
+
+/// Output tokens as `1.2M`, `340k` or `512`.
+fn tokens_said(n: u64) -> String {
+  if n >= 1_000_000 {
+    format!("{:.1}M", n as f64 / 1e6)
+  } else if n >= 1000 {
+    format!("{}k", (n as f64 / 1e3).round() as u64)
+  } else {
+    n.to_string()
+  }
+}
+
+/// An elapsed time as `45s`, `2m` or `1h 05m`.
+fn elapsed_said(ms: i64) -> String {
+  let secs = (ms.max(0) / 1000) as u64;
+  if secs < 60 {
+    format!("{secs}s")
+  } else if secs < 3600 {
+    format!("{}m", secs / 60)
+  } else {
+    format!("{}h {:02}m", secs / 3600, secs % 3600 / 60)
+  }
+}
+
+#[derive(Default)]
+struct Tally {
+  threads: usize,
+  ran: usize,
+  steps: u64,
+  out: u64,
+  usd: Option<f64>,
+  elapsed: Vec<i64>,
+}
+
+impl Tally {
+  fn add(&mut self, row: &StatRow) {
+    self.threads += 1;
+    if let Some(w) = &row.work {
+      self.ran += 1;
+      self.steps += w.steps;
+      self.out += w.output_tokens;
+      if let Some(u) = w.usd {
+        *self.usd.get_or_insert(0.0) += u;
+      }
+      self.elapsed.push(w.last_at - w.first_at);
+    }
+  }
+
+  fn avg_steps(&self) -> String {
+    match self.ran {
+      0 => "no steps".into(),
+      n => format!(
+        "avg {} steps",
+        (self.steps as f64 / n as f64).round() as u64
+      ),
+    }
+  }
+
+  fn cost(&self) -> String {
+    self.usd.map_or(String::new(), |u| format!("  ${u:.2}"))
+  }
+
+  fn median(&self) -> Option<i64> {
+    let mut e = self.elapsed.clone();
+    e.sort_unstable();
+    match e.len() {
+      0 => None,
+      n if n % 2 == 1 => Some(e[n / 2]),
+      n => Some((e[n / 2 - 1] + e[n / 2]) / 2),
+    }
+  }
+}
+
+/// Most lines of the by-model section.
+const STATS_LINES: usize = 30;
+
+/// `stats`' lines for the spawned threads `rows`.
+pub(crate) fn stats_lines(rows: &[StatRow], days: u32) -> Vec<String> {
+  if rows.is_empty() {
+    return vec![format!("no spawned threads in the last {days} days")];
+  }
+  let mut total = Tally::default();
+  let mut by_selection: BTreeMap<&str, Tally> = BTreeMap::new();
+  let mut by_model: BTreeMap<(&str, &str, &str), Tally> = BTreeMap::new();
+  for r in rows {
+    total.add(r);
+    by_selection.entry(&r.selection).or_default().add(r);
+    by_model
+      .entry((&r.selection, &r.model, &r.parent_model))
+      .or_default()
+      .add(r);
+  }
+  let mut out = vec![format!(
+    "spawned threads, last {days} days: {} ({} ran)",
+    total.threads, total.ran
+  )];
+  let mut sel: Vec<_> = by_selection.into_iter().collect();
+  sel.sort_by(|a, b| b.1.threads.cmp(&a.1.threads).then(a.0.cmp(b.0)));
+  let width = sel.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+  let count = sel.iter().map(|(_, t)| t.threads.to_string().len()).max();
+  let count = count.unwrap_or(0);
+  out.push("by selection:".into());
+  for (k, t) in &sel {
+    let pct = if total.out == 0 {
+      0
+    } else {
+      (t.out as f64 * 100.0 / total.out as f64).round() as u64
+    };
+    out.push(format!(
+      "  {k:<width$}  {:>count$}  {}  {} out ({pct}%){}",
+      t.threads,
+      t.avg_steps(),
+      tokens_said(t.out),
+      t.cost()
+    ));
+  }
+  let mut models: Vec<_> = by_model.into_iter().collect();
+  models.sort_by(|a, b| b.1.threads.cmp(&a.1.threads).then(a.0.cmp(&b.0)));
+  let w0 = models.iter().map(|(k, _)| k.0.len()).max().unwrap_or(0);
+  let w1 = models.iter().map(|(k, _)| k.1.len()).max().unwrap_or(0);
+  let w2 = models.iter().map(|(k, _)| k.2.len() + 7).max().unwrap_or(0);
+  let count = models
+    .iter()
+    .map(|(_, t)| t.threads.to_string().len())
+    .max()
+    .unwrap_or(0);
+  out.push("by selection and model (parent's model):".into());
+  for ((sel, model, parent), t) in models.iter().take(STATS_LINES) {
+    let from = format!("(from {parent})");
+    let median = t
+      .median()
+      .map_or(String::new(), |m| format!("  median {}", elapsed_said(m)));
+    out.push(format!(
+      "  {sel:<w0$}  {model:<w1$}  {from:<w2$}  {:>count$}  {}  {} out{}{median}",
+      t.threads,
+      t.avg_steps(),
+      tokens_said(t.out),
+      t.cost()
+    ));
+  }
+  if models.len() > STATS_LINES {
+    out.push(format!("… {} more", models.len() - STATS_LINES));
+  }
+  out
 }
 
 /// Settings as a line.
@@ -1000,6 +1200,96 @@ fn publish_choice(s: &Shared, role: &str, model: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn row(
+    sel: &str,
+    model: &str,
+    parent: &str,
+    work: Option<(u64, u64, Option<f64>, i64)>,
+  ) -> StatRow {
+    StatRow {
+      selection: sel.into(),
+      model: model.into(),
+      parent_model: parent.into(),
+      work: work.map(|(steps, out, usd, ms)| stitch_store::Work {
+        steps,
+        output_tokens: out,
+        usd,
+        first_at: 1000,
+        last_at: 1000 + ms,
+      }),
+    }
+  }
+
+  #[test]
+  fn tokens_and_times_are_said_short() {
+    assert_eq!(tokens_said(512), "512");
+    assert_eq!(tokens_said(999), "999");
+    assert_eq!(tokens_said(340_000), "340k");
+    assert_eq!(tokens_said(1_200_000), "1.2M");
+    assert_eq!(elapsed_said(45_000), "45s");
+    assert_eq!(elapsed_said(120_000), "2m");
+    assert_eq!(elapsed_said(3_900_000), "1h 05m");
+    assert_eq!(elapsed_said(-5), "0s");
+  }
+
+  #[test]
+  fn no_spawned_thread_is_one_line() {
+    assert_eq!(
+      stats_lines(&[], 7),
+      vec!["no spawned threads in the last 7 days"]
+    );
+  }
+
+  #[test]
+  fn stats_group_sort_and_share() {
+    let rows = [
+      row("quick", "s", "o", Some((4, 100_000, Some(1.0), 60_000))),
+      row("quick", "s", "o", Some((6, 100_000, Some(0.5), 180_000))),
+      row("quick", "s", "o", None),
+      row(
+        "inherit",
+        "o",
+        "o",
+        Some((70, 800_000, Some(8.0), 3_900_000)),
+      ),
+      row("explicit", "h", "o", Some((2, 0, None, 1000))),
+    ];
+    let l = stats_lines(&rows, 30);
+    assert_eq!(l[0], "spawned threads, last 30 days: 5 (4 ran)");
+    assert_eq!(l[1], "by selection:");
+    assert_eq!(l[2], "  quick     3  avg 5 steps  200k out (20%)  $1.50");
+    assert_eq!(l[3], "  explicit  1  avg 2 steps  0 out (0%)");
+    assert_eq!(l[4], "  inherit   1  avg 70 steps  800k out (80%)  $8.00");
+    assert_eq!(l.len(), 9, "{l:#?}");
+  }
+
+  #[test]
+  fn stats_by_model_show_the_parent_and_the_median() {
+    let rows = [
+      row("quick", "s", "o", Some((4, 100, None, 60_000))),
+      row("quick", "s", "o", Some((6, 100, None, 180_000))),
+      row("quick", "s", "x", None),
+    ];
+    let l = stats_lines(&rows, 30);
+    assert_eq!(l[3], "by selection and model (parent's model):");
+    assert_eq!(
+      l[4],
+      "  quick  s  (from o)  2  avg 5 steps  200 out  median 2m"
+    );
+    assert_eq!(l[5], "  quick  s  (from x)  1  no steps  0 out");
+  }
+
+  #[test]
+  fn the_model_section_is_capped() {
+    let rows: Vec<_> = (0..35)
+      .map(|i| row("quick", &format!("m{i:02}"), "o", None))
+      .collect();
+    let l = stats_lines(&rows, 30);
+    // header, 2 for selection, section title, 30 lines, the rest
+    assert_eq!(l.len(), 1 + 2 + 1 + 30 + 1);
+    assert_eq!(l.last().unwrap(), "… 5 more");
+  }
 
   #[test]
   fn a_model_is_named_by_its_own_words() {

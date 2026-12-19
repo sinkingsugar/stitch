@@ -1395,7 +1395,7 @@ fn fixer_guarded_command(words: &[String], named: bool) -> bool {
       // A subscription spends while nobody watches (docs/events.md);
       // lifting a thread's taint is the user's alone.
       "event" => matches!(sub(1), "subscribe" | "unsubscribe" | "untaint"),
-      "model" => !matches!(sub(1), "ls" | ""),
+      "model" => !matches!(sub(1), "ls" | "stats" | ""),
       // The Linux guest (design §2.32): installing, switching, resetting
       // and removing it are the user's; its status reads.
       "guest" => !matches!(sub(1), "status" | ""),

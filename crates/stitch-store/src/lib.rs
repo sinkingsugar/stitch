@@ -16,7 +16,7 @@ pub use changes::{Change, ChangeFeed};
 pub use error::Error;
 pub use index::{
   AssignmentStatus, AttentionItem, DIGEST_KIND, DigestRow, Edge, FindingStatus, Index,
-  IndexedRecord, RefreshReport, Scanned, SetValue, TaskStatus, Touch,
+  IndexedRecord, RefreshReport, Scanned, SetValue, TaskStatus, Touch, Work,
 };
 pub use root::{Inserted, ItemPath, RecordRoot, RepoConfig, Role};
 

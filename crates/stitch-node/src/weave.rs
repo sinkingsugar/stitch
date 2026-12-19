@@ -123,7 +123,7 @@ pub(crate) fn definitions(peers: &[String], me: &str, model: &str) -> Vec<ToolDe
           "goal": {"type": "string", "description": "What to do or answer, and how to tell it is done."},
           "node": {"type": "string", "description": "The machine to run it; this one when omitted."},
           "place": {"type": "string", "description": "Where it works on that machine: a checkout or folder there (`~/devel/otter`). Its sandbox (where it may write), instructions (AGENTS.md) and skills are that place's. When omitted: this thread's place, which may not cover the repository the goal is about; the result says the place it got."},
-          "model": {"type": "string", "description": "`quick` for work that is well specified and whose result can be checked, however large (implementing an agreed design, a mechanical change, tests to run, a lookup, a summary): the user's quick model. Omitted (or `default`): the user's default model, for work that needs design, investigation or judgement. Or a `provider/model` that node runs (`models` lists them; one it cannot run is refused with the list); one the user reserved only when they asked for it by name."},
+          "model": {"type": "string", "description": "`quick` for work that is well specified and whose result can be checked, however large (implementing an agreed design, a mechanical change, tests to run, a lookup, a summary): the user's quick model. Omitted, for work that needs design, investigation or judgement: the model this thread runs on (the result says when it could not be: a reserved model, a node that does not run it). `default`: the user's default model, to hand up what a quick thread could not settle. Or a `provider/model` that node runs (`models` lists them; one it cannot run is refused with the list); one the user reserved only when they asked for it by name."},
           "tools": {"type": "boolean", "description": "Let it use that node's tools (shells, web, files); default true. false: it only answers."},
           "context": {"type": "string", "description": "The conversation it starts from: `none` (default: the goal alone), `this` (this conversation so far), or a thread's ID (that thread's conversation)."},
           "budget_usd": {"type": "number", "description": "Stop it after spending this much (it never gets more than this thread has left)."},
@@ -358,14 +358,30 @@ pub(crate) async fn tool(
   match name.as_str() {
     "spawn" => {
       let r = async {
-        let i: SpawnInput =
+        let mut i: SpawnInput =
           serde_json::from_value(input).map_err(|e| Error::Config(e.to_string()))?;
-        // `default` and `quick` are the user's own choices: never refused.
-        if let Some(m) = i.model.as_deref()
-          && !crate::modelset::ALIASES.contains(&m)
-        {
-          reserved_asked(&s, &thread, m, i.node.as_deref()).await?;
-        }
+        // How its model is chosen (design §2.7, "Spawn resolution"), kept
+        // on the thread apart from the model. `default` and `quick` are
+        // the user's own choices: never refused.
+        let mut not_inherited = String::new();
+        let selection = match i.model.as_deref() {
+          Some(m) if crate::modelset::ALIASES.contains(&m) => m.to_owned(),
+          Some(m) => {
+            reserved_asked(&s, &thread, m, i.node.as_deref()).await?;
+            "explicit".to_owned()
+          }
+          // None named: this thread's own model, where it may run.
+          None => match inherited_model(&s, &thread, i.node.as_deref()).await {
+            Ok(m) => {
+              i.model = Some(m);
+              "inherit".to_owned()
+            }
+            Err(why) => {
+              not_inherited = format!(" Its model is the default there, not this thread's: {why}.");
+              "default".to_owned()
+            }
+          },
+        };
         let toolset = crate::toolset::parse_all(&i.toolset)?;
         if let Some(g) = crate::toolset::enables_guarded(&toolset) {
           return Err(Error::Config(format!(
@@ -494,8 +510,18 @@ pub(crate) async fn tool(
           busy,
           kept_out,
           unreached,
-        } = spawn_with(&s, Some(&thread), Some(&call), spec, &scopes, guest, writable).await?;
-        let busy = busy_said(&busy);
+        } = spawn_with(
+          &s,
+          Some(&thread),
+          Some(&call),
+          spec,
+          &scopes,
+          guest,
+          writable,
+          Some(&selection),
+        )
+        .await?;
+        let busy = format!("{not_inherited}{}", busy_said(&busy));
         let own = if same_place && here {
           own_place_said(&s, &thread, &id)
         } else {
@@ -804,7 +830,7 @@ pub(crate) async fn spawn_scoped(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
 ) -> Result<Spawned> {
-  spawn_with(s, parent, call, spec, scopes, false, false).await
+  spawn_with(s, parent, call, spec, scopes, false, false, None).await
 }
 
 /// `spawn_scoped`, given the spawner's Linux sandbox (`guest`: written as
@@ -812,6 +838,9 @@ pub(crate) async fn spawn_scoped(
 /// `Spawn`, which the protected self-improvement code builds. `writable`:
 /// the user let a read-only spawner's thread be writable (a room's
 /// question, design §2.27); otherwise it inherits the spawner's read-only.
+/// `selection`: how an agent's spawn chose the model (`inherit`, `default`,
+/// `quick`, `explicit`), kept on the thread; none for the user's own.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_with(
   s: &Arc<Shared>,
   parent: Option<&RecordId>,
@@ -820,6 +849,7 @@ pub(crate) async fn spawn_with(
   scopes: &[crate::api::ScopeTarget],
   guest: bool,
   writable: bool,
+  selection: Option<&str>,
 ) -> Result<Spawned> {
   if spec.goal.trim().is_empty() {
     return Err(Error::Config("goal must say what to do".into()));
@@ -851,9 +881,11 @@ pub(crate) async fn spawn_with(
     None
   };
   // An alias is resolved where the thread starts, for its place there.
+  // An inherited model was checked as it was taken (`inherited_model`).
   if let Some(m) = spec.model.as_deref()
     && !crate::modelset::ALIASES.contains(&m)
     && unreached.is_none()
+    && selection != Some("inherit")
   {
     crate::node::check_model(s, &node, m).await?;
   }
@@ -1007,6 +1039,7 @@ pub(crate) async fn spawn_with(
       attachments: Vec::new(),
       scope,
       profile: None,
+      selection: selection.map(str::to_owned),
     };
     kept_out = crate::detached::place_keeps_out(s, &detached);
     if waits_for_step {
@@ -1075,6 +1108,9 @@ pub(crate) async fn spawn_with(
       } else {
         draft = draft.field("model", m.as_str())?;
       }
+    }
+    if let Some(sel) = selection {
+      draft = draft.field("selection", sel)?;
     }
     if let Some(b) = budget.to_toml() {
       draft = draft.field("budget", b)?;
@@ -1224,6 +1260,48 @@ fn lineage_goals(s: &Shared, thread: &RecordId) -> Vec<(RecordId, Option<String>
     out.push((t, goal));
   }
   out
+}
+
+/// The model a spawn naming none inherits: `thread`'s own, as it runs
+/// here (design §2.7, "Spawn resolution"), so a job's threads stay on one
+/// model. `Err` says why not, and the spawn takes the default where it
+/// starts: a reserved model the user did not ask for by name (a chat the
+/// user put on one does not put every thread under it there), or another
+/// node that is not reached or does not run it.
+async fn inherited_model(
+  s: &Arc<Shared>,
+  thread: &RecordId,
+  node: Option<&str>,
+) -> std::result::Result<String, String> {
+  let (_, place) = s.thread_place(thread).map_err(|e| e.to_string())?;
+  let own = crate::modelset::chat_model(s, Some(thread), &place, None).await;
+  let (_, provider, model) = s
+    .config
+    .resolve_authenticated(&s.data, Some(&own))
+    .await
+    .map_err(|e| e.to_string())?;
+  let model = format!("{provider}/{model}");
+  if reserved_asked(s, thread, &model, node).await.is_err() {
+    return Err(format!(
+      "{model} is reserved (spawned only when the user asks for it by name)"
+    ));
+  }
+  let me = s.state().node.to_string();
+  if let Some(n) = node.filter(|n| *n != me) {
+    known(s, n).map_err(|e| e.to_string())?;
+    if matches!(
+      crate::elsewhere::reach(s, n).await,
+      crate::elsewhere::Reach::Unreached
+    ) {
+      return Err(format!(
+        "{n} is not reached, so whether it runs {model} is not known"
+      ));
+    }
+    if crate::node::check_model(s, n, &model).await.is_err() {
+      return Err(format!("{n} does not run {model}"));
+    }
+  }
+  Ok(model)
 }
 
 /// Refuses an agent's spawn on a model the user's model settings reserve
@@ -2833,6 +2911,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
       .field_str("model_as")
       .or_else(|| record.field_str("model"))
       .map(str::to_owned),
+    selection: record.field_str("selection").map(str::to_owned),
     repo: None,
     cwd,
     parent: to,

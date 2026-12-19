@@ -37,32 +37,40 @@ async fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
   let log = seen.clone();
   tokio::spawn(async move {
     for response in responses {
-      let (mut sock, _) = listener.accept().await.unwrap();
-      let mut buf = Vec::new();
-      let mut chunk = [0u8; 65536];
-      loop {
-        let n = sock.read(&mut chunk).await.unwrap();
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-          let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-          let len: usize = head
-            .lines()
-            .find_map(|l| {
-              l.strip_prefix("content-length:")
-                .map(|v| v.trim().parse().unwrap())
-            })
-            .unwrap_or(0);
-          while buf.len() < end + 4 + len {
-            let n = sock.read(&mut chunk).await.unwrap();
-            buf.extend_from_slice(&chunk[..n]);
+      // A request with no body (the provider's model list, asked for when
+      // a spawn's model is checked) is hung up on, and takes no response.
+      let mut sock = 'request: loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 65536];
+        loop {
+          let n = sock.read(&mut chunk).await.unwrap();
+          if n == 0 {
+            continue 'request;
           }
-          log
-            .lock()
-            .unwrap()
-            .push(serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap());
-          break;
+          buf.extend_from_slice(&chunk[..n]);
+          if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let len: usize = head
+              .lines()
+              .find_map(|l| {
+                l.strip_prefix("content-length:")
+                  .map(|v| v.trim().parse().unwrap())
+              })
+              .unwrap_or(0);
+            while buf.len() < end + 4 + len {
+              let n = sock.read(&mut chunk).await.unwrap();
+              buf.extend_from_slice(&chunk[..n]);
+            }
+            let Ok(body) = serde_json::from_slice(&buf[end + 4..end + 4 + len]) else {
+              continue 'request;
+            };
+            log.lock().unwrap().push(body);
+            break 'request sock;
+          }
         }
-      }
+      };
+      let mut chunk = [0u8; 65536];
       // A slow model: answers after a while (unless the loop is stopped).
       let response = if let Some(r) = response.strip_prefix("SLOW ") {
         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -790,6 +798,14 @@ async fn a_spawn_to_a_node_not_reached_says_so_with_who_could_run_it() {
     .collect();
   assert_eq!(assigned.len(), 1, "{assigned:?}");
   assert_eq!(assigned[0].fields["node"], json!("mac"));
+  // Whether the Mac runs the spawner's model is not known: not inherited,
+  // the default there, and both the result and the assignment say so.
+  assert!(
+    said.contains("Its model is the default there, not this thread's: mac is not reached"),
+    "{said}"
+  );
+  assert_eq!(assigned[0].fields["selection"], json!("default"));
+  assert_eq!(assigned[0].fields.get("model"), None);
   p.request(&Request::Stop).await.unwrap();
   phone_node.wait().await.unwrap();
 }
@@ -4749,6 +4765,132 @@ async fn the_users_default_and_quick_models_are_used_by_every_thread() {
   node.wait().await.unwrap();
 }
 
+/// A spawn naming no model runs on its spawner's own (design §2.7, "Spawn
+/// resolution"), `default` hands it to the user's default, and each
+/// thread's record says how its model was chosen; a reserved model the
+/// user did not name is not inherited: the default, and the result says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawn_naming_no_model_inherits_its_spawners() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (node, mut c, sent) = alone(
+    &d,
+    vec![
+      (
+        "GO",
+        vec![
+          tool_call(
+            "s1",
+            "spawn",
+            json!({"goal": "SAME: design the thing", "tools": false}),
+          ),
+          tool_call(
+            "s2",
+            "spawn",
+            json!({"goal": "UP: settle it", "model": "default", "tools": false}),
+          ),
+          tool_call(
+            "s3",
+            "spawn",
+            json!({"goal": "NAMED: check it", "model": "anthropic/claude-haiku-5-5", "tools": false}),
+          ),
+          answer("Spawned."),
+        ],
+      ),
+      (
+        "HELD",
+        vec![
+          tool_call(
+            "s4",
+            "spawn",
+            json!({"goal": "BELOW: look into it", "tools": false}),
+          ),
+          answer("Spawned."),
+        ],
+      ),
+      ("SAME", vec![answer("Designed.")]),
+      ("UP", vec![answer("Settled.")]),
+      ("NAMED", vec![answer("Checked.")]),
+      ("BELOW", vec![answer("Looked.")]),
+    ],
+  )
+  .await;
+  model_settings(
+    &mut c,
+    json!({"action": "default", "model": "anthropic/claude-opus-5"}),
+  )
+  .await;
+  let on = |text: &str, model: &str| {
+    let mut req = global_chat(None, text);
+    if let Request::Chat { model: m, .. } = &mut req {
+      *m = Some(model.into());
+    }
+    req
+  };
+  c.chat(&on("GO: split it up", "anthropic/claude-sonnet-9"), |_| {
+    None
+  })
+  .await
+  .unwrap();
+  until("the three children to run", || {
+    ["SAME", "UP", "NAMED"]
+      .iter()
+      .all(|k| !of(&sent, k).is_empty())
+  })
+  .await;
+  assert_eq!(of(&sent, "SAME")[0]["model"], "claude-sonnet-9");
+  assert_eq!(of(&sent, "UP")[0]["model"], "claude-opus-5");
+  assert_eq!(of(&sent, "NAMED")[0]["model"], "claude-haiku-5-5");
+
+  // A chat the user put on a reserved model, without a word of its name
+  // in what they wrote: what it spawns naming none takes the default.
+  model_settings(
+    &mut c,
+    json!({"action": "set", "pattern": "anthropic/claude-kept-*", "reserved": true}),
+  )
+  .await;
+  let mut results = Vec::new();
+  c.chat(&on("HELD: carry on", "anthropic/claude-kept-1"), |r| {
+    if let Reply::ToolResult { output, .. } = r {
+      results.push(output.clone());
+    }
+    None
+  })
+  .await
+  .unwrap();
+  assert!(
+    results[0].contains("Its model is the default there, not this thread's")
+      && results[0].contains("anthropic/claude-kept-1 is reserved"),
+    "{results:?}"
+  );
+  until("the child below to run", || !of(&sent, "BELOW").is_empty()).await;
+  assert_eq!(of(&sent, "HELD")[0]["model"], "claude-kept-1");
+  assert_eq!(of(&sent, "BELOW")[0]["model"], "claude-opus-5");
+
+  let index = Index::open(&d.join("node").join("index.sqlite")).unwrap();
+  let selection = |key: &str| {
+    index
+      .records(Some("thread"))
+      .unwrap()
+      .into_iter()
+      .find(|r| {
+        r.fields["goal"]
+          .as_str()
+          .is_some_and(|g| g.starts_with(key))
+      })
+      .unwrap_or_else(|| panic!("no thread {key}"))
+      .fields["selection"]
+      .clone()
+  };
+  assert_eq!(selection("SAME"), "inherit");
+  assert_eq!(selection("UP"), "default");
+  assert_eq!(selection("NAMED"), "explicit");
+  assert_eq!(selection("BELOW"), "default");
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 /// A node's own `default_model` and `quick_model` (its `config.toml`) win
 /// on it over the synced ones, and `stitch model` says so.
 #[tokio::test(flavor = "multi_thread")]
@@ -5415,4 +5557,22 @@ async fn a_new_chat_of_a_project_on_a_node_without_its_checkout_fails_saying_so(
   p.request(&Request::Stop).await.unwrap();
   phone_node.wait().await.unwrap();
   mac_node.stop().await.unwrap();
+}
+
+/// `stitch model stats` reads: nothing spawned says so, and a window of no
+/// days is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn model_stats_of_a_node_with_no_spawned_threads() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (_node, mut c, _sent) = alone(&d, vec![("PLAIN", vec![answer("Hi.")])]).await;
+  let said = model_settings(&mut c, json!({"action": "stats"})).await;
+  assert_eq!(said, "no spawned threads in the last 30 days");
+  let err = c
+    .request(&Request::ModelSettings {
+      input: json!({"action": "stats", "days": 0}).to_string(),
+    })
+    .await
+    .unwrap_err();
+  assert!(err.to_string().contains("days must be at least 1"), "{err}");
 }

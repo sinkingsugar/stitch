@@ -23,9 +23,10 @@ goes on or stops, and what it may create or change.
 Work that is well specified and whose result can be checked (implementing an agreed \
 design, a mechanical change over many files, running tests and reporting, a lookup, a \
 summary) is spawned with `model: \"quick\"`, however large. Work that needs design, \
-investigation or independent judgement leaves the model out. When quick work exposes an \
-unresolved design decision, or fails twice, it goes to the default model (`model: \
-\"default\"`) or back to whoever asked, not to another quick thread.
+investigation or independent judgement leaves the model out: it then runs on your own \
+model. When quick work exposes an unresolved design decision, or fails twice, it goes to \
+the user's default model (`model: \"default\"`: from a quick thread, leaving the model out \
+only hands it to another one) or back to whoever asked, not to another quick thread.
 - A spawned thread can recall memory but is not remembered. Spawn with `remember: true` \
 for investigation, debugging and design work whose lessons (what failed, why a choice \
 was made, gotchas) a later thread would otherwise rediscover; not for mechanical runs, \
