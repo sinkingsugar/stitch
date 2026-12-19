@@ -1,0 +1,684 @@
+{
+ "about": "The memory encoder's compatibility corpus (stitch-memory examples/encoder_compat.rs). Fixed: changing it needs `just encoder-compat record`. Texts are written for this purpose; images are drawn from `draw` specs; long inputs repeat the documents to the given character counts.",
+ "texts": [
+  {
+   "id": "q00",
+   "kind": "query",
+   "text": "What causes the northern lights?"
+  },
+  {
+   "id": "d00",
+   "kind": "doc",
+   "text": "The northern lights are caused by charged particles from the sun hitting the upper atmosphere."
+  },
+  {
+   "id": "q01",
+   "kind": "query",
+   "text": "How long should I boil pasta?"
+  },
+  {
+   "id": "d01",
+   "kind": "doc",
+   "text": "Boil the pasta in plenty of salted water for nine to eleven minutes, then drain it."
+  },
+  {
+   "id": "q02",
+   "kind": "query",
+   "text": "Come si prepara il risotto alla milanese?"
+  },
+  {
+   "id": "d02",
+   "kind": "doc",
+   "text": "Il risotto alla milanese si prepara tostando il riso nel burro, sfumando con vino bianco e aggiungendo brodo e zafferano."
+  },
+  {
+   "id": "q03",
+   "kind": "query",
+   "text": "Quando parte il treno per Bologna?"
+  },
+  {
+   "id": "d03",
+   "kind": "doc",
+   "text": "Il treno regionale per Bologna Centrale parte da Firenze alle 7:42 e arriva alle 9:05."
+  },
+  {
+   "id": "q04",
+   "kind": "query",
+   "text": "東京で一番高い建物は何ですか？"
+  },
+  {
+   "id": "d04",
+   "kind": "doc",
+   "text": "東京スカイツリーは高さ634メートルで、日本で最も高い建造物です。"
+  },
+  {
+   "id": "q05",
+   "kind": "query",
+   "text": "京都の紅葉の見頃はいつ？"
+  },
+  {
+   "id": "d05",
+   "kind": "doc",
+   "text": "京都の紅葉は例年11月中旬から12月上旬にかけて見頃を迎えます。"
+  },
+  {
+   "id": "q06",
+   "kind": "query",
+   "text": "How do I undo the last git commit but keep my changes?"
+  },
+  {
+   "id": "d06",
+   "kind": "doc",
+   "text": "Run `git reset --soft HEAD~1`: the commit is removed and its changes stay staged."
+  },
+  {
+   "id": "q07",
+   "kind": "query",
+   "text": "rust borrow checker error cannot borrow as mutable"
+  },
+  {
+   "id": "d07",
+   "kind": "doc",
+   "text": "error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immutable. Move the immutable borrow so it ends before the push."
+  },
+  {
+   "id": "q08",
+   "kind": "query",
+   "text": "Why does my CUDA build fail on nvcc?"
+  },
+  {
+   "id": "d08",
+   "kind": "doc",
+   "text": "nvcc fatal: Unsupported gpu architecture 'compute_89': the installed CUDA toolkit is too old for the RTX 4090; install 11.8 or later."
+  },
+  {
+   "id": "q09",
+   "kind": "query",
+   "text": "memory leak in a long-running Rust server"
+  },
+  {
+   "id": "d09",
+   "kind": "doc",
+   "text": "The process kept growing because every request cloned the whole cache into an Arc that was never dropped; replacing it with a shared reference fixed the leak."
+  },
+  {
+   "id": "q10",
+   "kind": "query",
+   "text": "Che tempo farà domani a Milano?"
+  },
+  {
+   "id": "d10",
+   "kind": "doc",
+   "text": "Domani a Milano cielo coperto con piogge deboli al mattino, temperature tra 6 e 11 gradi."
+  },
+  {
+   "id": "q11",
+   "kind": "query",
+   "text": "Quanto costa il biglietto della metropolitana?"
+  },
+  {
+   "id": "d11",
+   "kind": "doc",
+   "text": "Il biglietto ordinario della metropolitana di Milano costa 2,20 euro ed è valido 90 minuti."
+  },
+  {
+   "id": "q12",
+   "kind": "query",
+   "text": "日本語の敬語の使い方を教えて"
+  },
+  {
+   "id": "d12",
+   "kind": "doc",
+   "text": "敬語には尊敬語、謙譲語、丁寧語の三種類があり、相手や場面によって使い分けます。"
+  },
+  {
+   "id": "q13",
+   "kind": "query",
+   "text": "新幹線の予約方法"
+  },
+  {
+   "id": "d13",
+   "kind": "doc",
+   "text": "新幹線のきっぷはスマートEXやえきねっとでオンライン予約でき、駅の券売機でも購入できます。"
+  },
+  {
+   "id": "q14",
+   "kind": "query",
+   "text": "best way to learn piano as an adult"
+  },
+  {
+   "id": "d14",
+   "kind": "doc",
+   "text": "Adults learning piano progress fastest with short daily practice, a teacher for technique, and pieces they actually enjoy."
+  },
+  {
+   "id": "q15",
+   "kind": "query",
+   "text": "How does a CRDT merge concurrent edits?"
+  },
+  {
+   "id": "d15",
+   "kind": "doc",
+   "text": "A CRDT merges concurrent edits deterministically: every replica applies the same commutative operations, so all converge to the same state without coordination."
+  },
+  {
+   "id": "q16",
+   "kind": "query",
+   "text": "symptoms of dehydration in children"
+  },
+  {
+   "id": "d16",
+   "kind": "doc",
+   "text": "Signs of dehydration in children include a dry mouth, no tears when crying, fewer wet diapers and unusual sleepiness."
+  },
+  {
+   "id": "q17",
+   "kind": "query",
+   "text": "Come rinnovare la carta d'identità elettronica?"
+  },
+  {
+   "id": "d17",
+   "kind": "doc",
+   "text": "Per rinnovare la carta d'identità elettronica si prenota un appuntamento in Comune, portando una fototessera e la vecchia carta."
+  },
+  {
+   "id": "q18",
+   "kind": "query",
+   "text": "猫が食べてはいけないもの"
+  },
+  {
+   "id": "d18",
+   "kind": "doc",
+   "text": "猫にはタマネギ、ニンニク、チョコレート、ブドウを与えてはいけません。中毒を起こすことがあります。"
+  },
+  {
+   "id": "q19",
+   "kind": "query",
+   "text": "what is the capital of Australia"
+  },
+  {
+   "id": "d19",
+   "kind": "doc",
+   "text": "Canberra is the capital city of Australia, chosen as a compromise between Sydney and Melbourne."
+  },
+  {
+   "id": "q20",
+   "kind": "query",
+   "text": "SELECT rows where the date is in the last week"
+  },
+  {
+   "id": "d20",
+   "kind": "doc",
+   "text": "SELECT * FROM events WHERE created_at >= now() - interval '7 days' ORDER BY created_at DESC;"
+  },
+  {
+   "id": "q21",
+   "kind": "query",
+   "text": "python read a csv file into a dataframe"
+  },
+  {
+   "id": "d21",
+   "kind": "doc",
+   "text": "import pandas as pd\ndf = pd.read_csv('data.csv')\nprint(df.head())"
+  },
+  {
+   "id": "q22",
+   "kind": "query",
+   "text": "Ricetta della pasta alla norma"
+  },
+  {
+   "id": "d22",
+   "kind": "doc",
+   "text": "La pasta alla norma è un piatto siciliano con melanzane fritte, salsa di pomodoro, basilico e ricotta salata."
+  },
+  {
+   "id": "q23",
+   "kind": "query",
+   "text": "富士山に登るのに最適な時期"
+  },
+  {
+   "id": "d23",
+   "kind": "doc",
+   "text": "富士山の登山シーズンは7月上旬から9月上旬までで、山小屋もこの期間に営業しています。"
+  },
+  {
+   "id": "q24",
+   "kind": "query",
+   "text": "how to fix a flat bicycle tire"
+  },
+  {
+   "id": "d24",
+   "kind": "doc",
+   "text": "To fix a flat, remove the wheel, lever out the tube, find the hole, patch it or replace the tube, then reinflate."
+  },
+  {
+   "id": "q25",
+   "kind": "query",
+   "text": "The meeting was moved to Thursday"
+  },
+  {
+   "id": "d25",
+   "kind": "doc",
+   "text": "Heads up: we pushed the sync to Thursday 3pm because half the team is out on Wednesday."
+  },
+  {
+   "id": "q26",
+   "kind": "query",
+   "text": "Il bambino ha la febbre alta, cosa fare?"
+  },
+  {
+   "id": "d26",
+   "kind": "doc",
+   "text": "Con febbre alta nel bambino si può dare paracetamolo secondo il peso, farlo bere spesso e chiamare il pediatra se supera i 39 gradi o dura più di tre giorni."
+  },
+  {
+   "id": "q27",
+   "kind": "query",
+   "text": "電車が遅れているときの連絡メール"
+  },
+  {
+   "id": "d27",
+   "kind": "doc",
+   "text": "お疲れ様です。電車の遅延のため、到着が15分ほど遅れます。申し訳ありません。"
+  },
+  {
+   "id": "q28",
+   "kind": "query",
+   "text": "kubernetes pod stuck in CrashLoopBackOff"
+  },
+  {
+   "id": "d28",
+   "kind": "doc",
+   "text": "CrashLoopBackOff means the container keeps exiting; check `kubectl logs --previous` for the crash and the liveness probe settings."
+  },
+  {
+   "id": "q29",
+   "kind": "query",
+   "text": "Swift async await actor isolation error"
+  },
+  {
+   "id": "d29",
+   "kind": "doc",
+   "text": "Main actor-isolated property 'title' can not be mutated from a nonisolated context; mark the function @MainActor or hop with await MainActor.run."
+  },
+  {
+   "id": "q30",
+   "kind": "query",
+   "text": "rust function to scale a vector to unit length"
+  },
+  {
+   "id": "d30",
+   "kind": "doc",
+   "text": "pub fn normalize(v: &mut [f32]) {\n  let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();\n  if n > 0.0 { v.iter_mut().for_each(|x| *x /= n); }\n}"
+  },
+  {
+   "id": "q31",
+   "kind": "query",
+   "text": "typescript debounce helper"
+  },
+  {
+   "id": "d31",
+   "kind": "doc",
+   "text": "export function debounce<T extends (...a: any[]) => void>(f: T, ms: number) {\n  let t: ReturnType<typeof setTimeout> | undefined;\n  return (...a: Parameters<T>) => { clearTimeout(t); t = setTimeout(() => f(...a), ms); };\n}"
+  },
+  {
+   "id": "q32",
+   "kind": "query",
+   "text": "swift view with a list of items"
+  },
+  {
+   "id": "d32",
+   "kind": "doc",
+   "text": "struct ItemsView: View {\n  let items: [String]\n  var body: some View { List(items, id: \\.self) { Text($0) } }\n}"
+  },
+  {
+   "id": "q33",
+   "kind": "query",
+   "text": "C++ RAII file handle"
+  },
+  {
+   "id": "d33",
+   "kind": "doc",
+   "text": "class File {\n  FILE* f;\npublic:\n  explicit File(const char* p) : f(std::fopen(p, \"rb\")) {}\n  ~File() { if (f) std::fclose(f); }\n};"
+  },
+  {
+   "id": "q34",
+   "kind": "query",
+   "text": "bash loop over files and count lines"
+  },
+  {
+   "id": "d34",
+   "kind": "doc",
+   "text": "for f in *.rs; do\n  printf '%s %s\\n' \"$(wc -l < \"$f\")\" \"$f\"\ndone | sort -n"
+  },
+  {
+   "id": "q35",
+   "kind": "query",
+   "text": "python retry with exponential backoff"
+  },
+  {
+   "id": "d35",
+   "kind": "doc",
+   "text": "def retry(f, tries=5):\n    for i in range(tries):\n        try:\n            return f()\n        except Exception:\n            time.sleep(2 ** i)\n    raise RuntimeError('gave up')"
+  },
+  {
+   "id": "q36",
+   "kind": "query",
+   "text": "git rebase onto main and force push safely"
+  },
+  {
+   "id": "d36",
+   "kind": "doc",
+   "text": "git fetch origin && git rebase origin/main && git push --force-with-lease"
+  },
+  {
+   "id": "q37",
+   "kind": "query",
+   "text": "dockerfile for a small rust binary"
+  },
+  {
+   "id": "d37",
+   "kind": "doc",
+   "text": "FROM rust:1 AS build\nWORKDIR /src\nCOPY . .\nRUN cargo build --release\nFROM debian:stable-slim\nCOPY --from=build /src/target/release/app /usr/local/bin/app\nCMD [\"app\"]"
+  },
+  {
+   "id": "q38",
+   "kind": "query",
+   "text": "json schema for a user with name and email"
+  },
+  {
+   "id": "d38",
+   "kind": "doc",
+   "text": "{\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}, \"email\": {\"type\": \"string\", \"format\": \"email\"}}, \"required\": [\"name\", \"email\"]}"
+  },
+  {
+   "id": "q39",
+   "kind": "query",
+   "text": "regex to match an ISO date"
+  },
+  {
+   "id": "d39",
+   "kind": "doc",
+   "text": "let re = Regex::new(r\"^\\d{4}-\\d{2}-\\d{2}$\").unwrap();"
+  },
+  {
+   "id": "q40",
+   "kind": "query",
+   "text": "What is the boiling point of water at altitude?"
+  },
+  {
+   "id": "d40",
+   "kind": "doc",
+   "text": "At higher altitude the air pressure is lower, so water boils below 100 °C: about 90 °C at 3,000 metres."
+  },
+  {
+   "id": "q41",
+   "kind": "query",
+   "text": "Dove posso parcheggiare vicino alla stazione?"
+  },
+  {
+   "id": "d41",
+   "kind": "doc",
+   "text": "Vicino alla stazione c'è un parcheggio multipiano aperto 24 ore, a pagamento, con circa trecento posti."
+  },
+  {
+   "id": "q42",
+   "kind": "query",
+   "text": "子供の予防接種のスケジュール"
+  },
+  {
+   "id": "d42",
+   "kind": "doc",
+   "text": "予防接種は生後2か月から始まり、母子手帳でスケジュールを確認できます。"
+  },
+  {
+   "id": "q43",
+   "kind": "query",
+   "text": "how to make sourdough starter"
+  },
+  {
+   "id": "d43",
+   "kind": "doc",
+   "text": "Mix equal weights of flour and water, keep it warm, discard half and feed it daily; it is ready when it doubles within hours."
+  },
+  {
+   "id": "q44",
+   "kind": "query",
+   "text": "La lavatrice perde acqua dal basso"
+  },
+  {
+   "id": "d44",
+   "kind": "doc",
+   "text": "Se la lavatrice perde acqua dal basso, controlla il filtro della pompa, la guarnizione dell'oblò e il tubo di scarico."
+  },
+  {
+   "id": "q45",
+   "kind": "query",
+   "text": "東京から大阪まで新幹線で何時間？"
+  },
+  {
+   "id": "d45",
+   "kind": "doc",
+   "text": "東京から新大阪までは、のぞみでおよそ2時間30分です。"
+  },
+  {
+   "id": "q46",
+   "kind": "query",
+   "text": "tips for a long flight with small kids"
+  },
+  {
+   "id": "d46",
+   "kind": "doc",
+   "text": "On a long flight with small children, bring snacks, a tablet with downloaded shows, a change of clothes and book seats near the bulkhead."
+  },
+  {
+   "id": "q47",
+   "kind": "query",
+   "text": "The deploy is blocked on code review"
+  },
+  {
+   "id": "d47",
+   "kind": "doc",
+   "text": "Can someone review PR 412? The release is waiting on it and CI is already green."
+  },
+  {
+   "id": "q48",
+   "kind": "query",
+   "text": "Il volo è stato cancellato, rimborso?"
+  },
+  {
+   "id": "d48",
+   "kind": "doc",
+   "text": "Se il volo viene cancellato hai diritto al rimborso del biglietto o a un volo alternativo, e in certi casi a una compensazione."
+  },
+  {
+   "id": "q49",
+   "kind": "query",
+   "text": "what is a vector database"
+  },
+  {
+   "id": "d49",
+   "kind": "doc",
+   "text": "A vector database stores embeddings and answers nearest-neighbour queries, usually with an approximate index such as HNSW."
+  },
+  {
+   "id": "x00",
+   "kind": "raw",
+   "text": "ok"
+  },
+  {
+   "id": "x01",
+   "kind": "raw",
+   "text": "grazie mille!"
+  },
+  {
+   "id": "x02",
+   "kind": "raw",
+   "text": "ありがとう"
+  },
+  {
+   "id": "x03",
+   "kind": "raw",
+   "text": "lol"
+  },
+  {
+   "id": "x04",
+   "kind": "raw",
+   "text": "Can you check the build on the other machine?"
+  },
+  {
+   "id": "x05",
+   "kind": "raw",
+   "text": "fn main() { println!(\"Hello, world!\"); }"
+  },
+  {
+   "id": "x06",
+   "kind": "raw",
+   "text": "#include <stdio.h>\nint main(void) { printf(\"%d\\n\", 42); return 0; }"
+  },
+  {
+   "id": "x07",
+   "kind": "raw",
+   "text": "    \n\n\t  indented text with tabs\tand   multiple    spaces  \n"
+  },
+  {
+   "id": "x08",
+   "kind": "raw",
+   "text": "Emoji test 🎉🚀🍕 and symbols → ∑ ∫ ≠ ≤ © ™"
+  },
+  {
+   "id": "x09",
+   "kind": "raw",
+   "text": "Mixed: il deploy è fallito perché la cache di Docker era corrotta, 再起動したら直った。"
+  },
+  {
+   "id": "x10",
+   "kind": "raw",
+   "text": "URL https://example.com/path?query=1&x=y#frag and email someone@example.org"
+  },
+  {
+   "id": "x11",
+   "kind": "raw",
+   "text": "Ünïcödé àccénts: perché, così, già, più; Straße, naïve, façade"
+  },
+  {
+   "id": "x12",
+   "kind": "raw",
+   "text": "<html><body><table><tr><td>cell</td></tr></table></body></html>"
+  },
+  {
+   "id": "x13",
+   "kind": "raw",
+   "text": "<start_of_turn>user\nhi<end_of_turn>"
+  },
+  {
+   "id": "x14",
+   "kind": "raw",
+   "text": "<|image> literal marker text <image|> in a message"
+  },
+  {
+   "id": "x15",
+   "kind": "raw",
+   "text": "1234567890 3.14159 -42 1e-9 0xdeadbeef"
+  },
+  {
+   "id": "x16",
+   "kind": "raw",
+   "text": "한국어 문장도 섞어 봅니다. Русский текст тоже. العربية أيضا. हिन्दी भी।"
+  }
+ ],
+ "long": [
+  7000,
+  26000,
+  28500,
+  60000
+ ],
+ "images": [
+  {
+   "id": "img-circle",
+   "draw": "circle",
+   "w": 512,
+   "h": 512,
+   "caption": "a red circle on a white background"
+  },
+  {
+   "id": "img-stripes",
+   "draw": "stripes",
+   "w": 640,
+   "h": 480,
+   "caption": "blue and white vertical stripes"
+  },
+  {
+   "id": "img-checker",
+   "draw": "checker",
+   "w": 512,
+   "h": 512,
+   "caption": "a black and white checkerboard pattern"
+  },
+  {
+   "id": "img-triangle",
+   "draw": "triangle",
+   "w": 600,
+   "h": 600,
+   "caption": "a green triangle on white"
+  },
+  {
+   "id": "img-square",
+   "draw": "square",
+   "w": 500,
+   "h": 500,
+   "caption": "a yellow square on a black background"
+  },
+  {
+   "id": "img-gradient",
+   "draw": "gradient",
+   "w": 800,
+   "h": 400,
+   "caption": "a smooth orange to purple gradient"
+  },
+  {
+   "id": "img-target",
+   "draw": "target",
+   "w": 600,
+   "h": 600,
+   "caption": "a red and white target with concentric rings"
+  },
+  {
+   "id": "img-dots",
+   "draw": "dots",
+   "w": 700,
+   "h": 500,
+   "caption": "colorful polka dots"
+  },
+  {
+   "id": "img-tiny",
+   "draw": "gradient",
+   "w": 8,
+   "h": 8
+  },
+  {
+   "id": "img-pixel",
+   "draw": "square",
+   "w": 1,
+   "h": 1
+  },
+  {
+   "id": "img-banner",
+   "draw": "stripes",
+   "w": 2000,
+   "h": 100
+  },
+  {
+   "id": "img-tall",
+   "draw": "gradient",
+   "w": 200,
+   "h": 2000
+  },
+  {
+   "id": "img-phone",
+   "draw": "phone",
+   "w": 1206,
+   "h": 2622
+  }
+ ]
+}

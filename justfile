@@ -117,6 +117,15 @@ notices *parts:
 notices-check *parts:
     tools/notices.sh --check {{parts}}
 
+# Run on every llama.cpp bump (design §2.9, "the encoder's vectors must
+# not move"): `check` (the default; `check --cpu` for the CPU backend,
+# `check --vectors <file>` for another engine), `export <dir>`, and
+# `record` (a deliberate change of encoder only; needs a GPU build).
+# Needs the model (`stitch memory install`).
+# The memory encoder's vectors from this build against the recorded reference
+encoder-compat *args="check":
+    cargo run --release --locked -p stitch-memory --example encoder_compat -- {{args}}
+
 # Clippy on iOS (device and simulator), and a check on visionOS
 # What the app links (all but the CLI), built for iOS and visionOS
 check-apple:
