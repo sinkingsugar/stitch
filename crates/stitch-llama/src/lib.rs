@@ -280,13 +280,6 @@ impl Embedder {
       return Err(Error::NoVision);
     }
     unsafe {
-      let marker = std::ffi::CStr::from_ptr(sys::mtmd_default_marker())
-        .to_string_lossy()
-        .into_owned();
-      let prompt = match caption {
-        Some(c) => format!("{marker} {c}"),
-        None => marker,
-      };
       let raw = match fit_image(image) {
         Some(rgb) => sys::mtmd_bitmap_init(rgb.width(), rgb.height(), rgb.as_raw().as_ptr()),
         // What `image` cannot read, llama.cpp's own decoder may
@@ -301,6 +294,35 @@ impl Embedder {
           )
           .bitmap
         }
+      };
+      self.embed_bitmap(raw, caption)
+    }
+  }
+
+  /// A clip's embedding (mono PCM f32 at 16 kHz), through the projector's
+  /// audio encoder when it has one (spike: grading the candle port).
+  pub fn embed_audio(&mut self, samples: &[f32], caption: Option<&str>) -> Result<Vec<f32>> {
+    if self.vision.is_null() || !unsafe { sys::mtmd_support_audio(self.vision) } {
+      return Err(Error::NoVision);
+    }
+    unsafe {
+      let raw = sys::mtmd_bitmap_init_from_audio(samples.len(), samples.as_ptr());
+      self.embed_bitmap(raw, caption)
+    }
+  }
+
+  unsafe fn embed_bitmap(
+    &mut self,
+    raw: *mut sys::mtmd_bitmap,
+    caption: Option<&str>,
+  ) -> Result<Vec<f32>> {
+    unsafe {
+      let marker = std::ffi::CStr::from_ptr(sys::mtmd_default_marker())
+        .to_string_lossy()
+        .into_owned();
+      let prompt = match caption {
+        Some(c) => format!("{marker} {c}"),
+        None => marker,
       };
       if raw.is_null() {
         return Err(Error::Image);

@@ -379,8 +379,8 @@ impl Engine {
   }
 }
 
-fn llama_audio(_e: &mut stitch_llama::Embedder, _s: &[f32]) -> Result<Vec<f32>, String> {
-  Err("stitch-llama embeds no audio".into())
+fn llama_audio(e: &mut stitch_llama::Embedder, s: &[f32]) -> Result<Vec<f32>, String> {
+  e.embed_audio(s, None).map_err(|e| e.to_string())
 }
 
 fn candle_device(engine: &str) -> candle_core::Device {
@@ -409,7 +409,7 @@ fn embed(dir: &Path, engine: &str, set: &str, out: &Path) {
       context: context() as u32,
       gpu: engine == "llama-gpu",
     };
-    let proj = (set == "image").then_some(p.as_path());
+    let proj = (set == "image" || set == "audio").then_some(p.as_path());
     Engine::Llama(stitch_llama::Embedder::load(&m, proj, &o).unwrap())
   } else {
     let o = stitch_candle::Options {
@@ -474,8 +474,13 @@ fn embed(dir: &Path, engine: &str, set: &str, out: &Path) {
       .collect(),
     // Text queries for cross-modal retrieval (data in captions.json).
     "captions" => {
-      let caps: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("captions.json")).unwrap()).unwrap();
+      let caps: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+          dir.join(std::env::var("GRADE_CAPTIONS").unwrap_or_else(|_| "captions.json".into())),
+        )
+        .unwrap(),
+      )
+      .unwrap();
       caps
         .as_object()
         .unwrap()

@@ -1,0 +1,16 @@
+{
+  "audio/speech-en-weather.f32": "rain tomorrow morning, clearing in the afternoon",
+  "audio/speech-en-build.f32": "the build failed, the linker ran out of memory",
+  "audio/speech-en-dinner.f32": "pizza for dinner with the kids",
+  "audio/speech-en-train.f32": "airport train from platform four",
+  "audio/speech-en-meeting.f32": "meeting moved to Thursday",
+  "audio/speech-it-pasta.f32": "pasta alla norma con melanzane",
+  "audio/speech-it-treno.f32": "il treno per Milano è in ritardo",
+  "audio/speech-it-medico.f32": "portare la bambina dal pediatra per la febbre",
+  "audio/speech-ja-tokyo.f32": "明日東京で会議",
+  "audio/speech-ja-weather.f32": "暑いので水を飲んで",
+  "audio/speech-ja-cat.f32": "猫が窓のそばで寝ている",
+  "audio/sound-tone440.f32": "a pure sine tone beep",
+  "audio/sound-noise.f32": "white noise static hiss",
+  "audio/sound-chime.f32": "a notification chime sound"
+}
