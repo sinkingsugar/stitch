@@ -117,6 +117,24 @@ struct se_engine {
 
 namespace {
 
+// Unified memory: each GPU's fit margin grows by how much its own free
+// figure exceeds what the OS says is free. The fit's margins are indexed by
+// the model's devices (the GPUs, in order), not by every backend (the
+// CPU's among them).
+void unified_margins(size_t margin, size_t avail, const int * types, const size_t * frees, size_t n, size_t * out,
+                     size_t n_out) {
+    size_t gpu = 0;
+    for (size_t i = 0; i < n && gpu < n_out; ++i) {
+        if (types[i] != GGML_BACKEND_DEVICE_TYPE_GPU && types[i] != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (frees[i] > avail) {
+            out[gpu] = margin + (frees[i] - avail);
+        }
+        gpu++;
+    }
+}
+
 // Stitch's load parameters (Rust: stitch_llama::engine::Params) as
 // llama-server's.
 void params_from(const common_json & j, se_engine & e) {
@@ -194,18 +212,17 @@ void params_from(const common_json & j, se_engine & e) {
     // says is free, so the margin grows by the difference.
     if (j.contains("unified_budget_mib") && !j.at("unified_budget_mib").is_null()) {
         const size_t avail = (size_t) j.at("unified_budget_mib").get<int64_t>() * 1024 * 1024;
-        for (size_t i = 0; i < ggml_backend_dev_count() && i < p.fit_params_target.size(); ++i) {
+        std::vector<int> types;
+        std::vector<size_t> frees;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
-                ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                continue;
-            }
             size_t free = 0, total = 0;
             ggml_backend_dev_memory(dev, &free, &total);
-            if (free > avail) {
-                p.fit_params_target[i] = margin + (free - avail);
-            }
+            types.push_back((int) ggml_backend_dev_type(dev));
+            frees.push_back(free);
         }
+        unified_margins(margin, avail, types.data(), frees.data(), types.size(), p.fit_params_target.data(),
+                        p.fit_params_target.size());
     }
     // The fit wants the overrides padded to their maximum (arg.cpp does it).
     while (p.tensor_buft_overrides.size() < llama_max_tensor_buft_overrides()) {
@@ -614,6 +631,11 @@ void se_engine_free(se_engine * e) {
         delete e;
     } catch (...) {
     }
+}
+
+void se_test_unified_margins(size_t margin, size_t avail, const int * types, const size_t * frees, size_t n,
+                             size_t * out, size_t n_out) {
+    unified_margins(margin, avail, types, frees, n, out, n_out);
 }
 
 int se_test_parse_sse(const char * text, size_t len, int throw_at_chunk, char ** error) {

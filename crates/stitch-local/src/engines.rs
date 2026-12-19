@@ -164,6 +164,38 @@ impl ChatEngine for Llama {
 struct Fake {
   reply: String,
   n_ctx: u32,
+  tag: Option<String>,
+}
+
+/// Fake engines alive and the most alive at once, by their `tag` param
+/// (tests of the in-process engine: one model in memory at a time).
+fn fake_counts() -> &'static std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>> {
+  static C: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
+  > = std::sync::OnceLock::new();
+  C.get_or_init(Default::default)
+}
+
+/// The most fake engines of `tag` that were alive at once in this process.
+pub fn fake_most_alive(tag: &str) -> usize {
+  fake_counts()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .get(tag)
+    .map_or(0, |c| c.1)
+}
+
+impl Drop for Fake {
+  fn drop(&mut self) {
+    if let Some(t) = &self.tag {
+      let mut c = fake_counts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if let Some(e) = c.get_mut(t) {
+        e.0 -= 1;
+      }
+    }
+  }
 }
 
 impl Fake {
@@ -171,10 +203,22 @@ impl Fake {
     if params.get("fail").is_some() {
       return Err("the fake engine was told to fail its load".into());
     }
+    // Counted from the start of its load (a model takes its memory while
+    // it loads).
+    let tag = params.get("tag").and_then(Value::as_str).map(str::to_owned);
+    if let Some(t) = &tag {
+      let mut c = fake_counts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let e = c.entry(t.clone()).or_default();
+      e.0 += 1;
+      e.1 = e.1.max(e.0);
+    }
     if let Some(ms) = params.get("load_ms").and_then(Value::as_u64) {
       std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     Ok(Fake {
+      tag,
       reply: params
         .get("reply")
         .and_then(Value::as_str)

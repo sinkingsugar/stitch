@@ -257,8 +257,8 @@ fn main() {
     .clang_arg(format!("-I{}", src.join("ggml/include").display()))
     .clang_arg(format!("-I{}", src.join("tools/mtmd").display()))
     .allowlist_function("llama_.*|mtmd_.*|ggml_log_.*|se_.*")
-    .allowlist_type("llama_.*|mtmd_.*|ggml_log_.*|se_.*")
-    .allowlist_var("LLAMA_.*|MTMD_.*|SE_.*")
+    .allowlist_type("llama_.*|mtmd_.*|ggml_log_.*|se_.*|ggml_backend_dev_type")
+    .allowlist_var("LLAMA_.*|MTMD_.*|SE_.*|GGML_BACKEND_DEVICE_TYPE_.*")
     .prepend_enum_name(false)
     .layout_tests(false)
     .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));

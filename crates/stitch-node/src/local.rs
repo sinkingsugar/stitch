@@ -161,6 +161,16 @@ pub fn files_dir(data: &Path) -> PathBuf {
   stitch_local::manifest::dir(data).join("files")
 }
 
+/// Where `url`'s file goes: `<data>/local/files/<hash of the URL>/<name>`,
+/// so two models' files of one name (`mmproj-F16.gguf`) never meet, and a
+/// partial download resumes only from its own URL.
+pub fn download_path(data: &Path, url: &str, name: &str) -> PathBuf {
+  use sha2::Digest;
+  let h = sha2::Sha256::digest(url.as_bytes());
+  let hex: String = h[..8].iter().map(|b| format!("{b:02x}")).collect();
+  files_dir(data).join(hex).join(name)
+}
+
 /// Downloads `url` (`https` only) into `<data>/local/files/`, resuming a
 /// partial file, checking its SHA-256 where the host gives it (Hugging
 /// Face's `x-linked-etag` for large files), and renaming it whole only at
@@ -185,9 +195,9 @@ pub async fn download(
     })
     .ok_or_else(|| cfg(format!("{url}: its file name is not a `.gguf` name")))?
     .to_owned();
-  let dir = files_dir(data);
+  let path = download_path(data, url, &name);
+  let dir = path.parent().expect("a directory").to_owned();
   std::fs::create_dir_all(&dir).map_err(crate::Error::io(dir.display()))?;
-  let path = dir.join(&name);
   if path.is_file() {
     return Ok(path);
   }
@@ -237,19 +247,24 @@ pub async fn download(
     )));
   }
   if let Some(want) = sha {
-    let mut h = sha2::Sha256::new();
-    let mut f = std::fs::File::open(&partial).map_err(crate::Error::io(partial.display()))?;
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-      let n = f
-        .read(&mut buf)
-        .map_err(crate::Error::io(partial.display()))?;
-      if n == 0 {
-        break;
+    // Gigabytes hashed off the async runtime's threads.
+    let file = partial.clone();
+    let got = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+      let mut h = sha2::Sha256::new();
+      let mut f = std::fs::File::open(&file)?;
+      let mut buf = vec![0u8; 1 << 20];
+      loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+          break;
+        }
+        h.update(&buf[..n]);
       }
-      h.update(&buf[..n]);
-    }
-    let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+      Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    })
+    .await
+    .map_err(|e| cfg(e.to_string()))?
+    .map_err(crate::Error::io(partial.display()))?;
     if got != want {
       let _ = std::fs::remove_file(&partial);
       return Err(cfg(format!(
@@ -586,6 +601,32 @@ fn response(r: &Request, a: stitch_local::Answer) -> Response {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn downloads_of_one_name_from_two_urls_never_meet() {
+    let data = Path::new("/d");
+    let a = download_path(
+      data,
+      "https://hf.co/a/resolve/main/mmproj-F16.gguf",
+      "mmproj-F16.gguf",
+    );
+    let b = download_path(
+      data,
+      "https://hf.co/b/resolve/main/mmproj-F16.gguf",
+      "mmproj-F16.gguf",
+    );
+    assert_ne!(a, b);
+    assert!(a.starts_with(files_dir(data)) && b.starts_with(files_dir(data)));
+    assert_eq!(a.file_name(), b.file_name());
+    assert_eq!(
+      a,
+      download_path(
+        data,
+        "https://hf.co/a/resolve/main/mmproj-F16.gguf",
+        "mmproj-F16.gguf"
+      )
+    );
+  }
   use stitch_providers::{Message, ToolDef};
 
   fn req() -> Request {

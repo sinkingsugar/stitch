@@ -69,6 +69,10 @@ void se_string_free(char * s);
 
 /* For tests: parses SSE text as a chat's stream is read (throwing at
  * piece `throw_at_chunk` when >= 0). 0 a whole answer, -1 not. */
+/* For tests: the unified-memory margins, per GPU (see engine.cpp). */
+void se_test_unified_margins(size_t margin, size_t avail, const int * types, const size_t * frees, size_t n,
+                             size_t * out, size_t n_out);
+
 int se_test_parse_sse(const char * text, size_t len, int throw_at_chunk, char ** error);
 
 #ifdef __cplusplus

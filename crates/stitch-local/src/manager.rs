@@ -506,7 +506,7 @@ impl Manager {
   ) -> Result<Answer, LocalError> {
     // A load dropped before it ended: end that engine.
     if self.retire.swap(false, Ordering::SeqCst) {
-      self.end_conn(st);
+      self.end_conn(st).await;
     }
     // A request dropped before: wait for its end (or end the engine). It
     // stays marked until its end is seen, so a request dropped while
@@ -537,7 +537,7 @@ impl Manager {
       .await
       .unwrap_or(false);
       if !ended {
-        self.end_conn(st);
+        self.end_conn(st).await;
       }
       self.clear_drain(Some(id));
     }
@@ -584,7 +584,7 @@ impl Manager {
       request,
     };
     if !conn.send(&chat, &refs) {
-      let why = self.crashed(st, spec);
+      let why = self.crashed(st, spec).await;
       return Err(LocalError::Crashed(why));
     }
     // Dropped before its end: the cancel goes out, and the next request
@@ -636,7 +636,7 @@ impl Manager {
       &[],
     );
     if !sent {
-      let why = self.crashed(st, spec);
+      let why = self.crashed(st, spec).await;
       return Err(LocalError::Crashed(why));
     }
     let mut last = -1.0f32;
@@ -701,7 +701,7 @@ impl Manager {
         }
         Some(Ok(_)) => {}
         Some(Err(_)) | None => {
-          let why = self.crashed(st, spec);
+          let why = self.crashed(st, spec).await;
           return Err(LocalError::Crashed(why));
         }
       }
@@ -723,7 +723,7 @@ impl Manager {
           Ok(ev) => ev,
           Err(_) => {
             // It did not hear the cancel: end it.
-            self.end_conn(st);
+            self.end_conn(st).await;
             return Err(LocalError::Request("stopped (the engine was ended)".into()));
           }
         }
@@ -816,7 +816,7 @@ impl Manager {
         }
         Some(Ok(_)) => {}
         Some(Err(_)) | None => {
-          let why = self.crashed(st, spec);
+          let why = self.crashed(st, spec).await;
           return Err(LocalError::Crashed(why));
         }
       }
@@ -825,21 +825,30 @@ impl Manager {
 
   /// The engine died: count it against the load, forget the connection,
   /// and say how it ended.
-  fn crashed(&self, st: &mut State, spec: &Spec) -> String {
+  async fn crashed(&self, st: &mut State, spec: &Spec) -> String {
     self.store.crashed(&spec.key);
     st.loaded = None;
-    let mut conn = st.conn.take();
-    let mut why = None;
-    if let Some(c) = conn.as_mut() {
+    let Some(c) = st.conn.take() else {
+      return "it ended".into();
+    };
+    // Its exit, waited for off the runtime's threads (a thread's engine is
+    // joined: its memory is free before anything loads again).
+    tokio::task::spawn_blocking(move || {
+      let mut c = c;
       for _ in 0..50 {
-        why = c.exit_status();
-        if why.is_some() {
+        if let Some(why) = c.exit_status() {
+          return why;
+        }
+        if !c.is_process() {
           break;
         }
         std::thread::sleep(Duration::from_millis(10));
       }
-    }
-    why.unwrap_or_else(|| "it ended".into())
+      c.close(Duration::from_secs(2));
+      "it ended".to_owned()
+    })
+    .await
+    .unwrap_or_else(|_| "it ended".into())
   }
 
   /// Forgets the drain of `id` (not a later one's).
@@ -856,10 +865,18 @@ impl Manager {
 
   /// Kills the connection (a cancel it did not hear, a load abandoned):
   /// ended by the manager, not a crash of the load.
-  fn end_conn(&self, st: &mut State) {
+  async fn end_conn(&self, st: &mut State) {
     st.loaded = None;
     if let Some(mut c) = st.conn.take() {
-      c.kill();
+      // A process is killed; a thread's engine (iOS, visionOS) cannot be:
+      // its input closes (what it runs stops at the next token) and it is
+      // joined, so its model is freed before another loads. Off the
+      // runtime's threads, under the state's lock.
+      let _ = tokio::task::spawn_blocking(move || {
+        c.kill();
+        c.close(Duration::from_secs(2));
+      })
+      .await;
     }
     self.store.settled();
   }

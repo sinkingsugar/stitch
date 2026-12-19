@@ -680,3 +680,52 @@ async fn leaving_the_foreground_during_a_load_stops_before_any_chat() {
   assert!(matches!(r, Err(LocalError::Suspended)), "{r:?}");
   assert_eq!(spawned(late_dir.path()), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_in_process_engine_is_gone_before_another_loads() {
+  // On iOS and visionOS the engine is a thread: it cannot be killed, so a
+  // retired one must have ended (joined) before a new one loads, or two
+  // models are in the app's memory at once.
+  fake_engine();
+  let dir = tempfile::tempdir().unwrap();
+  let m = Manager::new(
+    Arc::new(Conn::in_process),
+    dir.path(),
+    Duration::from_secs(60),
+  );
+  let s = spec(
+    "r",
+    serde_json::json!({"reply": "ok", "load_ms": 800, "tag": "retired-thread"}),
+  );
+  // Dropped mid-load: that engine is retired.
+  let r = tokio::time::timeout(
+    Duration::from_millis(200),
+    m.chat(
+      &s,
+      ask("hello"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    ),
+  )
+  .await;
+  assert!(r.is_err());
+  let a = m
+    .chat(
+      &s,
+      ask("hello"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    )
+    .await
+    .unwrap();
+  assert_eq!(a.message.content, "ok (0 images)");
+  assert_eq!(
+    stitch_local::engines::fake_most_alive("retired-thread"),
+    1,
+    "never two at once"
+  );
+}

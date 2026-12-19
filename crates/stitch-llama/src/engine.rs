@@ -451,6 +451,33 @@ mod tests {
   );
 
   #[test]
+  fn unified_margins_are_indexed_by_gpu_not_by_backend() {
+    // The backends as ggml lists them on a Mac: the CPU, then Metal.
+    let types = [
+      sys::GGML_BACKEND_DEVICE_TYPE_CPU as i32,
+      sys::GGML_BACKEND_DEVICE_TYPE_GPU as i32,
+    ];
+    let frees = [64usize << 30, 40 << 30];
+    let mut out = [1usize << 30; 4];
+    // SAFETY: arrays of the lengths given.
+    unsafe {
+      sys::se_test_unified_margins(
+        1 << 30,
+        30 << 30,
+        types.as_ptr(),
+        frees.as_ptr(),
+        2,
+        out.as_mut_ptr(),
+        4,
+      )
+    };
+    // The GPU is the fit's device 0: its margin grows by 10 GiB; the
+    // CPU's free memory moves nothing.
+    assert_eq!(out[0], 11 << 30);
+    assert_eq!(&out[1..], &[1 << 30; 3]);
+  }
+
+  #[test]
   fn only_a_whole_stream_is_an_answer() {
     assert_eq!(parse(WHOLE, -1), Ok(()));
     // Cut before its end marker.

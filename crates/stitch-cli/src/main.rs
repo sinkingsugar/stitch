@@ -2691,6 +2691,10 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
             eprintln!("kept {}: another local model uses it", f.display());
           } else {
             std::fs::remove_file(f)?;
+            // Its URL's directory, once empty.
+            if let Some(dir) = f.parent() {
+              let _ = std::fs::remove_dir(dir);
+            }
             println!("deleted {}", f.display());
           }
         }

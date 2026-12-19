@@ -54,21 +54,26 @@ struct Bounded<R> {
 }
 
 impl<R: Read> Bounded<R> {
+  /// Counts `n` more bytes against the header's bound, before reading
+  /// them (checked: a crafted length must not wrap the count).
+  fn take(&mut self, n: u64) -> Result<(), GgufError> {
+    self.read = self
+      .read
+      .checked_add(n)
+      .filter(|r| *r <= MAX_HEADER)
+      .ok_or(GgufError::Bounds("header size"))?;
+    Ok(())
+  }
+
   fn bytes(&mut self, n: u64) -> Result<Vec<u8>, GgufError> {
-    self.read += n;
-    if self.read > MAX_HEADER {
-      return Err(GgufError::Bounds("header size"));
-    }
+    self.take(n)?;
     let mut v = vec![0u8; n as usize];
     self.r.read_exact(&mut v)?;
     Ok(v)
   }
 
   fn skip(&mut self, n: u64) -> Result<(), GgufError> {
-    self.read += n;
-    if self.read > MAX_HEADER {
-      return Err(GgufError::Bounds("header size"));
-    }
+    self.take(n)?;
     let copied = std::io::copy(&mut (&mut self.r).take(n), &mut std::io::sink())?;
     if copied != n {
       return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
@@ -137,7 +142,10 @@ fn value<R: Read>(b: &mut Bounded<R>, t: u32) -> Result<Value, GgufError> {
         return Err(GgufError::Bounds("array length"));
       }
       if let Some(size) = scalar_size(et) {
-        b.skip(n * size)?;
+        b.skip(
+          n.checked_mul(size)
+            .ok_or(GgufError::Bounds("array length"))?,
+        )?;
       } else if et == 8 {
         for _ in 0..n {
           let len = b.u64()?;
@@ -366,6 +374,31 @@ mod tests {
     assert!(matches!(
       read_from(&h[..]),
       Err(GgufError::Bounds("array length"))
+    ));
+    // A length that would wrap the byte count (u64::MAX - 3 after the 24
+    // read so far): refused, not a panic.
+    let h = header(
+      &[],
+      |out| {
+        out.extend_from_slice(&3u64.to_le_bytes());
+        out.extend_from_slice(b"key");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(MAX_STRING - 1).to_le_bytes());
+      },
+      1,
+    );
+    assert!(read_from(&h[..]).is_err());
+    let mut b = Bounded {
+      r: &b""[..],
+      read: 40,
+    };
+    assert!(matches!(
+      b.bytes(u64::MAX - 3),
+      Err(GgufError::Bounds("header size"))
+    ));
+    assert!(matches!(
+      b.skip(u64::MAX),
+      Err(GgufError::Bounds("header size"))
     ));
     // Cut short.
     let h = header(&[("general.architecture", "x")], |_| {}, 0);
