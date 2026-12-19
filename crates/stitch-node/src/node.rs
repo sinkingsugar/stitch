@@ -6005,7 +6005,17 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
       action,
       role,
       place,
-    }) => crate::elsewhere::answer_model_role(s, &action, &role, place.as_deref()).await,
+    }) => {
+      // Boxed: the model settings' future is deep, and this one is checked
+      // for `Send` through every arm.
+      Box::pin(crate::elsewhere::answer_model_role(
+        s,
+        &action,
+        &role,
+        place.as_deref(),
+      ))
+      .await
+    }
     Err(e) => Reply::Error(format!("a question this node does not know: {e}")),
   };
   postcard::to_stdvec(&reply).unwrap_or_default()
