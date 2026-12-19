@@ -755,7 +755,7 @@ pub fn unknown_key_warnings(text: &str) -> Vec<String> {
 
 /// Top-level keys that serialize to nothing when unset (so are not in the
 /// default's table).
-const TOP_LEVEL_HINTS: &[&str] = &["default_model", "quick_model"];
+const TOP_LEVEL_HINTS: &[&str] = &["default_model", "quick_model", "utility_model"];
 
 impl Config {
   /// The configuration in `data`, its `[shards]` converted to `[otter]`

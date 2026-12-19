@@ -3805,10 +3805,10 @@ async fn a_forks_transcript_shows_what_it_inherits() {
   node.wait().await.unwrap();
 }
 
-/// Titles and summaries default to quick, but explicit auxiliary model
-/// settings take priority (including role aliases).
+/// Titles default to the utility model and summaries to quick, but
+/// explicit auxiliary model settings take priority (including role aliases).
 #[tokio::test(flavor = "multi_thread")]
-async fn auxiliary_models_prefer_quick_and_respect_overrides() {
+async fn auxiliary_models_prefer_their_roles_and_respect_overrides() {
   for explicit in [false, true] {
     let dir = tempfile::tempdir().unwrap();
     let d = std::fs::canonicalize(dir.path()).unwrap();
@@ -3838,6 +3838,7 @@ async fn auxiliary_models_prefer_quick_and_respect_overrides() {
     for (role, model) in [
       ("default", "anthropic/claude-opus-5"),
       ("quick", "anthropic/claude-haiku-5-5"),
+      ("utility", "anthropic/claude-sonnet-4-6"),
     ] {
       c.request(&Request::ModelSettings {
         input: json!({"action": role, "model": model}).to_string(),
@@ -3868,7 +3869,7 @@ async fn auxiliary_models_prefer_quick_and_respect_overrides() {
       if explicit {
         "claude-opus-5"
       } else {
-        "claude-haiku-5-5"
+        "claude-sonnet-4-6"
       }
     );
     assert_eq!(
