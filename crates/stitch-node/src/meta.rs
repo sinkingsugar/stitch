@@ -257,6 +257,33 @@ pub(crate) fn keep_ran_on(
   keep_model_in(s, root, thread, model)
 }
 
+/// A new chat says how its model was chosen and which it was (a `set` of
+/// `selection`: `how`, the role that drew it or `explicit`, and `model`),
+/// for `stitch model stats` (design §2.7, "Pools"): a drawn chat reads
+/// apart from a picked one, on the model it started on whatever it is
+/// switched to later. Said in the log when it cannot be written.
+pub(crate) fn keep_selection(
+  s: &Shared,
+  root: &RecordRoot,
+  thread: &RecordId,
+  how: &str,
+  model: &str,
+) {
+  let mut chosen = toml::Table::new();
+  chosen.insert("how".into(), how.into());
+  chosen.insert("model".into(), model.into());
+  if let Err(e) = set_in(
+    s,
+    root,
+    thread,
+    "selection",
+    toml::Value::Table(chosen),
+    Author::user(s.state().node.clone()),
+  ) {
+    eprintln!("thread {thread}: its selection not kept: {e}");
+  }
+}
+
 /// The node the user had a thread run on (design §2.7, "Continue on
 /// another node"; a `set` of `runs-on`), when it is set to one; `None`: it
 /// runs where it is typed into.

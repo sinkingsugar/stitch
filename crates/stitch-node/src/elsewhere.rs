@@ -749,6 +749,55 @@ pub(crate) async fn effective_model(
   }
 }
 
+/// A role's pool on peer `node`, or its bag there moved on
+/// (`Question::ModelRole`): what that node answers. A node from before
+/// the question has no pools.
+pub(crate) async fn model_role(
+  s: &Arc<Shared>,
+  node: &str,
+  action: &str,
+  role: &str,
+  place: Option<&str>,
+) -> Result<Vec<String>> {
+  let q = Question::ModelRole {
+    action: action.to_owned(),
+    role: role.to_owned(),
+    place: place.map(str::to_owned),
+  };
+  match ask_how(s, node, &q, Some(QUICK_REPLY)).await {
+    Ok(Reply::Lines(lines)) => Ok(lines),
+    Ok(Reply::Error(e)) => Err(Error::Config(e)),
+    Ok(other) => Err(Error::Protocol(format!("unexpected reply: {other:?}"))),
+    Err(Unasked::Unknown) => Err(Error::Config(format!(
+      "{node} runs a build from before model pools"
+    ))),
+    Err(Unasked::Unreachable) => Err(Error::Config(format!("{node} is not reached"))),
+    Err(Unasked::Failed(e)) => Err(Error::Config(e)),
+  }
+}
+
+/// Answers a peer's `Question::ModelRole`: only `pool` and `reroll`, never
+/// the settings a user's own node changes.
+pub(crate) async fn answer_model_role(
+  s: &Arc<Shared>,
+  action: &str,
+  role: &str,
+  place: Option<&str>,
+) -> Reply {
+  if !matches!(action, "pool" | "reroll") {
+    return Reply::Error(format!("no action `{action}` for a peer: pool or reroll"));
+  }
+  let input = serde_json::json!({"action": action, "role": role, "place": place});
+  let asked = match serde_json::from_value(input) {
+    Ok(i) => crate::modelset::request(s, i).await,
+    Err(e) => Err(Error::Config(e.to_string())),
+  };
+  match asked {
+    Ok(lines) => Reply::Lines(lines),
+    Err(e) => Reply::Error(e.to_string()),
+  }
+}
+
 /// Answers a peer's `Question::EffectiveModel`: resolves the effective chat
 /// model on this node (its `config.toml`, provider auth, place settings, and
 /// thread choice when the thread is synced here).

@@ -1756,11 +1756,13 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
           Action::Mode(m) => ask_mode(&tx, &store, &exe, Some(m)),
           Action::Reroll(place) => {
             let (tx, data, exe) = (tx.clone(), store.data.clone(), exe.clone());
+            // The bag of the node the chat will run on.
+            let node = app.runs_on.clone();
             tokio::spawn(async move {
               // The place as `EffectiveModel` and the chat are given it:
               // the one named, else this directory's.
               let cwd = std::env::current_dir().ok().map(|d| d.display().to_string());
-              let input = serde_json::json!({"action": "reroll", "role": "default", "place": place, "cwd": cwd});
+              let input = serde_json::json!({"action": "reroll", "role": "default", "place": place, "cwd": cwd, "node": node});
               let request = Request::ModelSettings { input: input.to_string() };
               let event = match Client::connect_or_start(&data, &exe).await {
                 Ok(mut c) => match c.request(&request).await {

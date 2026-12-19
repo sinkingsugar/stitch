@@ -750,13 +750,28 @@ pub(crate) async fn pool(s: &Shared, place: Option<&Place>, role: &str) -> Vec<S
   if listed.len() < 2 {
     return one().await;
   }
+  // Those this node runs: signed in to the provider, and not missing
+  // from a model list of it this node already holds (none is fetched for
+  // this, and no list is no reason to skip: a new chat must not wait on
+  // one, nor an outage empty the pool).
   let mut out: Vec<String> = Vec::new();
   for m in listed {
-    if !out.contains(&m) && runnable(s, &m).await {
+    if !out.contains(&m) && runnable(s, &m).await && !known_unlisted(s, &m) {
       out.push(m);
     }
   }
   if out.is_empty() { one().await } else { out }
+}
+
+/// Whether a model list this node holds of `model`'s provider lacks it.
+fn known_unlisted(s: &Shared, model: &str) -> bool {
+  let (provider, name) = model.split_once('/').unwrap_or((model, ""));
+  match s.models.try_lock() {
+    Ok(cached) => cached
+      .get(provider)
+      .is_some_and(|(_, ids)| !ids.is_empty() && !ids.iter().any(|i| i == name)),
+    Err(_) => false,
+  }
 }
 
 /// The model the next new thread of `lane` draws for `role` in `place`,
@@ -934,12 +949,23 @@ pub struct Input {
   pub cwd: Option<String>,
   #[serde(default)]
   pub unset: bool,
-  /// `ls`: the models of this node instead.
+  /// `ls`: the models of this node instead. `pool`, `reroll`: the node
+  /// whose pool or bag it is (default: this one).
   #[serde(default)]
   pub node: Option<String>,
   /// `stats`: how far back to look (default 30).
   #[serde(default)]
   pub days: Option<u32>,
+}
+
+/// The other node a `pool` or `reroll` is for (`node`: the one the chat
+/// will run on, as `Request::EffectiveModel` names it), asked there; none:
+/// this one.
+fn role_peer<'a>(s: &Shared, input: &'a Input) -> Option<&'a str> {
+  input
+    .node
+    .as_deref()
+    .filter(|n| !n.is_empty() && *n != "here" && *n != s.state().node.as_str())
 }
 
 /// The place a `pool` or `reroll` is for: the one named, else the
@@ -1183,6 +1209,9 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       if !ALIASES.contains(&role) {
         return Err(Error::Config(format!("no role `{role}`: default or quick")));
       }
+      if let Some(peer) = role_peer(s, &input) {
+        return crate::elsewhere::model_role(s, peer, "pool", role, input.place.as_deref()).await;
+      }
       let place = role_place(s, &input)?;
       Ok(pool(s, place.as_ref(), role).await)
     }
@@ -1192,6 +1221,9 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       let role = input.role.as_deref().unwrap_or("default");
       if !ALIASES.contains(&role) {
         return Err(Error::Config(format!("no role `{role}`: default or quick")));
+      }
+      if let Some(peer) = role_peer(s, &input) {
+        return crate::elsewhere::model_role(s, peer, "reroll", role, input.place.as_deref()).await;
       }
       let place = role_place(s, &input)?;
       Ok(vec![reroll(s, place.as_ref(), role).await])

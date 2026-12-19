@@ -224,27 +224,28 @@ export async function effectiveModel(
   if (typeof r !== "object" || !("Lines" in r)) throw new Error("unexpected reply");
   return r.Lines[0] ?? "";
 }
-const poolKey = (place: string | null) => place ?? "";
+const poolKey = (place: string | null, node: string | null) => `${node ?? ""}\n${place ?? ""}`;
 const pools = new Map<string, Promise<string[]>>();
-const modelSettings = async (action: "pool" | "reroll", place: string | null): Promise<string[]> => {
-  const r = await S.rpc({ ModelSettings: { input: JSON.stringify({ action, role: "default", place }) } });
+const modelSettings = async (action: "pool" | "reroll", place: string | null, node: string | null): Promise<string[]> => {
+  const r = await S.rpc({ ModelSettings: { input: JSON.stringify({ action, role: "default", place, node }) } });
   if (typeof r !== "object" || !("Lines" in r)) throw new Error("unexpected reply");
   return r.Lines;
 };
-/** The models of the local node's `default` pool for a new chat in `place` (one: no pool). Asked once per place. */
-export function modelPool(place: string | null = null): Promise<string[]> {
-  let p = pools.get(poolKey(place));
+/** The models of the `default` pool of `node` (null: this one) for a new chat in `place` (one: no pool). Asked once per place and node. */
+export function modelPool(place: string | null = null, node: string | null = null): Promise<string[]> {
+  const key = poolKey(place, node);
+  let p = pools.get(key);
   if (!p) {
-    p = modelSettings("pool", place);
-    pools.set(poolKey(place), p);
-    p.catch(() => pools.delete(poolKey(place)));
+    p = modelSettings("pool", place, node);
+    pools.set(key, p);
+    p.catch(() => pools.delete(key));
   }
   return p;
 }
 export const clearModelPools = () => pools.clear();
-/** Moves the local node's bag on to another model without running it; the model shown now. */
-export async function rerollModel(place: string | null = null): Promise<string> {
-  return (await modelSettings("reroll", place))[0] ?? "";
+/** Moves the bag of `node` (null: this one) on to another model without running it; the model shown now. */
+export async function rerollModel(place: string | null = null, node: string | null = null): Promise<string> {
+  return (await modelSettings("reroll", place, node))[0] ?? "";
 }
 /** `default` and `quick` resolve on whichever node runs the turn. */
 export const isModelAlias = (model: string | null | undefined) => model === "default" || model === "quick";

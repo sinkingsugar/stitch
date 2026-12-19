@@ -204,12 +204,12 @@ describe("default model pool reroll", () => {
     expect(await A.modelPool(null)).toEqual(pool);
     expect(await A.modelPool("home")).toEqual(pool);
     expect(calls).toEqual([
-      '{"action":"pool","role":"default","place":null}',
-      '{"action":"pool","role":"default","place":"home"}',
+      '{"action":"pool","role":"default","place":null,"node":null}',
+      '{"action":"pool","role":"default","place":"home","node":null}',
     ]);
     expect(await A.rerollModel("home")).toBe("b/two");
     expect(await A.rerollModel("home")).toBe("a/one");
-    expect(calls.at(-1)).toBe('{"action":"reroll","role":"default","place":"home"}');
+    expect(calls.at(-1)).toBe('{"action":"reroll","role":"default","place":"home","node":null}');
   });
 
   test("a failed pool request is not cached", async () => {

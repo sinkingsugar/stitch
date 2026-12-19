@@ -5116,24 +5116,9 @@ async fn chat_steered(
     // chosen for it.
     eprintln!("thread {this}: its model not kept: {e}");
   }
-  // A new chat says how its model was chosen and which it was (`selection`:
-  // `how`, the role that drew it or `explicit`, and `model`), for `stitch
-  // model stats`: a drawn chat reads apart from a picked one, on the model
-  // it started on whatever it is switched to later.
+  // A new chat says how its model was chosen (`meta::keep_selection`).
   if thread.is_none() {
-    let mut chosen = toml::Table::new();
-    chosen.insert("how".into(), role.unwrap_or("explicit").into());
-    chosen.insert("model".into(), full_model.as_str().into());
-    if let Err(e) = crate::meta::set_in(
-      s,
-      &root,
-      this,
-      "selection",
-      toml::Value::Table(chosen),
-      stitch_records::Author::user(s.state().node.clone()),
-    ) {
-      eprintln!("thread {this}: its selection not kept: {e}");
-    }
+    crate::meta::keep_selection(s, &root, this, role.unwrap_or("explicit"), &full_model);
   }
   // A new thread's memory, as `/memory` chose before it started, wins
   // over its place's.
@@ -5964,6 +5949,15 @@ pub(crate) enum Question {
     place: Option<String>,
     model: Option<String>,
   },
+  /// A role's pool on this node, or its user's bag moved on (`action`:
+  /// `pool` or `reroll`, as `stitch model`'s request takes them; design
+  /// §2.7, "Pools"): a client rerolls the bag of the node its chat will
+  /// run on. `Reply::Lines`.
+  ModelRole {
+    action: String,
+    role: String,
+    place: Option<String>,
+  },
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -6007,6 +6001,11 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
       )
       .await
     }
+    Ok(Question::ModelRole {
+      action,
+      role,
+      place,
+    }) => crate::elsewhere::answer_model_role(s, &action, &role, place.as_deref()).await,
     Err(e) => Reply::Error(format!("a question this node does not know: {e}")),
   };
   postcard::to_stdvec(&reply).unwrap_or_default()

@@ -3242,7 +3242,7 @@ impl App {
           );
         }
         "reroll" => {
-          if self.thread.is_some() || self.model.is_some() || self.runs_on.is_some() {
+          if self.thread.is_some() || self.model.is_some() {
             self.status = "reroll: only for a new chat with no model picked".into();
             return Action::None;
           }
@@ -3415,7 +3415,7 @@ impl App {
 
   /// The model a reroll drew (the one the next new chat shows), or why not.
   pub fn on_reroll(&mut self, drawn: String) {
-    if self.thread.is_some() || self.model.is_some() || self.runs_on.is_some() {
+    if self.thread.is_some() || self.model.is_some() {
       return;
     }
     if drawn == self.default_model {

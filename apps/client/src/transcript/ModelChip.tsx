@@ -25,8 +25,8 @@ export function ModelChip({ thread }: { thread: string | null }) {
   const [err, setErr] = useState("");
   const [pool, setPool] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  // Only a new chat on this node with no pick draws from the pool.
-  const rerollable = thread === null && pick === null && remote === null;
+  // Only a new chat with no pick draws from the pool (that of the node it will run on).
+  const rerollable = thread === null && pick === null;
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const lastGroup = useRef<string | null>(null);
@@ -46,18 +46,18 @@ export function ModelChip({ thread }: { thread: string | null }) {
     setPool([]);
     if (!rerollable) return;
     let live = true;
-    A.modelPool(place).then((x) => { if (live) setPool(x); }, () => {});
+    A.modelPool(place, remote).then((x) => { if (live) setPool(x); }, () => {});
     return () => { live = false; };
-  }, [rerollable, place]);
+  }, [rerollable, place, remote]);
   const poolN = rerollable ? pool.length : 0;
   const reroll = () => {
     setBusy(true);
-    const asked = place;
-    A.rerollModel(place).then((s) => { if (s && stillHere.current && nowPlace.current === asked) setEff(s); }, () => {}).finally(() => setBusy(false));
+    const asked = `${remote ?? ""}\n${place ?? ""}`;
+    A.rerollModel(place, remote).then((s) => { if (s && stillHere.current && nowPlace.current === asked) setEff(s); }, () => {}).finally(() => setBusy(false));
   };
   const stillHere = useRef(true);
-  const nowPlace = useRef(place);
-  useEffect(() => { stillHere.current = rerollable; nowPlace.current = place; }, [rerollable, place]);
+  const nowPlace = useRef(`${remote ?? ""}\n${place ?? ""}`);
+  useEffect(() => { stillHere.current = rerollable; nowPlace.current = `${remote ?? ""}\n${place ?? ""}`; }, [rerollable, place, remote]);
   useEffect(() => {
     if (!open) return;
     const hit = A.cachedModels(targetNode);

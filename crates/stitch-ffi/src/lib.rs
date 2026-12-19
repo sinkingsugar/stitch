@@ -2791,6 +2791,30 @@ impl Stitch {
     }
   }
 
+  /// The models a new chat with no model picked draws from, in turn, on
+  /// `node` (this node when `None`) for `place`: its default role's pool.
+  /// One model: nothing to draw, no reroll to offer.
+  #[uniffi::method(default(place = None, node = None))]
+  pub async fn model_pool(
+    &self,
+    place: Option<String>,
+    node: Option<String>,
+  ) -> Result<Vec<String>> {
+    self.model_role("pool", place, node).await
+  }
+
+  /// Moves `node`'s rotation on from the model a new chat is shown
+  /// (`effective_model_on`) without running it; the model shown now.
+  #[uniffi::method(default(place = None, node = None))]
+  pub async fn model_reroll(&self, place: Option<String>, node: Option<String>) -> Result<String> {
+    self
+      .model_role("reroll", place, node)
+      .await?
+      .into_iter()
+      .next()
+      .ok_or_else(|| StitchError::of("no model"))
+  }
+
   /// The models the providers with a key offer: this node's (`node`
   /// `None`, or its own name), else the peer `node`'s, asked over the
   /// network, its default with them (design §2.7, "A thread's model": the
@@ -4663,6 +4687,27 @@ impl Stitch {
       .await
       .map_err(StitchError::of)?
       .map_err(StitchError::of)
+  }
+
+  /// `stitch model`'s `pool` or `reroll` for the default role (design
+  /// §2.7, "Pools"), on `node`.
+  async fn model_role(
+    &self,
+    action: &str,
+    place: Option<String>,
+    node: Option<String>,
+  ) -> Result<Vec<String>> {
+    let input =
+      serde_json::json!({"action": action, "role": "default", "place": place, "node": node});
+    match self
+      .request(Request::ModelSettings {
+        input: input.to_string(),
+      })
+      .await?
+    {
+      Reply::Lines(lines) => Ok(lines),
+      other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    }
   }
 
   async fn request(&self, req: Request) -> Result<Reply> {

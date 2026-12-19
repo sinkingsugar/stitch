@@ -3484,6 +3484,16 @@ pub(crate) fn turn_with(
           {
             Ok(r) => {
               let full = format!("{}/{}", r.1, r.2);
+              // A chat with no model yet (started for this node from
+              // another): how this one was chosen, for the stats.
+              if model.is_none() && (from == "user" || from.starts_with("user@")) {
+                let how = if crate::modelset::ALIASES.contains(&m) {
+                  m
+                } else {
+                  "explicit"
+                };
+                crate::meta::keep_selection(&s, &root, &thread, how, &full);
+              }
               if let Err(e) = crate::meta::keep_model(&s, &thread, &full) {
                 eprintln!("thread {thread}: its model not kept: {e}");
               }
@@ -3510,6 +3520,7 @@ pub(crate) fn turn_with(
         (Ok(()), None) => {
           // A thread with no model of its own yet (a new chat started for
           // this node from another) draws as a chat typed here does.
+          let drew = model.is_none();
           let model = match model.as_deref() {
             None => {
               crate::modelset::draw(
@@ -3522,6 +3533,10 @@ pub(crate) fn turn_with(
             }
             m => crate::modelset::named(&s, Some(&place), m).await,
           };
+          // As a chat typed here says it (`selection`), for the stats.
+          if drew && (from == "user" || from.starts_with("user@")) {
+            crate::meta::keep_selection(&s, &root, &thread, "default", &model);
+          }
           let resolved = s.config.resolve_authenticated(&s.data, Some(&model)).await;
           // The model it runs on is the thread's, unless one was chosen.
           if let Ok((_, provider, m)) = &resolved

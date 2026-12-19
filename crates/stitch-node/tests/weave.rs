@@ -5196,6 +5196,154 @@ async fn a_role_with_several_models_is_drawn_in_turn() {
   node.wait().await.unwrap();
 }
 
+/// A pool holds only what this node runs: a model of a provider it is not
+/// signed in to is skipped here (and drawn where it runs).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_skips_the_models_this_node_does_not_run() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let chats = ["ONE", "TWO", "THREE", "FOUR"];
+  let scripts = chats.iter().map(|k| (*k, vec![answer("Hi.")])).collect();
+  let (node, mut c, sent) = alone(&d, scripts).await;
+  model_settings(
+    &mut c,
+    json!({"action": "default", "models": [
+      "anthropic/claude-opus-5",
+      "openai/gpt-not-here",
+      "anthropic/claude-sonnet-9",
+    ]}),
+  )
+  .await;
+  let said = model_settings(&mut c, json!({"action": "pool"})).await;
+  assert_eq!(said, "anthropic/claude-opus-5\nanthropic/claude-sonnet-9");
+  for k in chats {
+    c.chat(&global_chat(None, &format!("{k}: hello")), |_| None)
+      .await
+      .unwrap();
+  }
+  let mut ran: Vec<String> = chats
+    .iter()
+    .map(|k| of(&sent, k)[0]["model"].as_str().unwrap().to_owned())
+    .collect();
+  ran.sort();
+  assert_eq!(
+    ran,
+    [
+      "claude-opus-5",
+      "claude-opus-5",
+      "claude-sonnet-9",
+      "claude-sonnet-9"
+    ]
+  );
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// A client rerolls the bag of the node its chat will run on (`node` of
+/// `pool` and `reroll`, asked there), and a new chat started for that node
+/// draws from that bag and says so, as one typed there does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_for_another_node_draws_from_that_nodes_bag() {
+  const ON_MAC: &str = "[Stitch: the instructions and skills";
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (phone_node, mac_node, mut p, phone_sent, mac_sent) = keyed_pair(
+    &d,
+    Vec::new(),
+    // Its first message there: the Mac's instructions, then the user's.
+    vec![(ON_MAC, vec![answer("Hello from the Mac.")])],
+    false,
+  )
+  .await;
+  let pool = [
+    "anthropic/claude-opus-5",
+    "anthropic/claude-sonnet-9",
+    "anthropic/claude-haiku-5-5",
+  ];
+  model_settings(&mut p, json!({"action": "default", "models": pool})).await;
+  let on_mac = |action: &str| json!({"action": action, "node": "mac"});
+  // The choice reaches the Mac by sync.
+  let mut there = String::new();
+  for _ in 0..100 {
+    p.request(&Request::Sync { peer: None }).await.unwrap();
+    there = model_settings(&mut p, on_mac("pool")).await;
+    if there.lines().count() == 3 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  assert_eq!(there.lines().collect::<Vec<_>>(), pool);
+  let shown_on_mac = Request::EffectiveModel {
+    thread: None,
+    place: Some("global".into()),
+    cwd: None,
+    model: None,
+    node: Some("mac".into()),
+  };
+  let shown = |r: Reply| match r {
+    Reply::Lines(l) => l[0].clone(),
+    other => panic!("{other:?}"),
+  };
+  let before = shown(p.request(&shown_on_mac).await.unwrap());
+  let here = shown(
+    p.request(&Request::EffectiveModel {
+      thread: None,
+      place: Some("global".into()),
+      cwd: None,
+      model: None,
+      node: None,
+    })
+    .await
+    .unwrap(),
+  );
+  let mut reroll = on_mac("reroll");
+  reroll["place"] = json!("global");
+  let after = model_settings(&mut p, reroll).await;
+  assert_ne!(after, before);
+  assert_eq!(shown(p.request(&shown_on_mac).await.unwrap()), after);
+  // The phone's own bag is where it was.
+  assert_eq!(
+    shown(
+      p.request(&Request::EffectiveModel {
+        thread: None,
+        place: Some("global".into()),
+        cwd: None,
+        model: None,
+        node: None,
+      })
+      .await
+      .unwrap()
+    ),
+    here
+  );
+  // A new chat for the Mac runs on what was shown, and says it drew it.
+  let mut req = global_chat(None, "FAR: hello");
+  if let Request::Chat { node, .. } = &mut req {
+    *node = Some("mac".into());
+  }
+  let Reply::ChatDone { thread, .. } = p.chat(&req, |_| None).await.unwrap() else {
+    panic!()
+  };
+  until("the Mac to answer", || !of(&mac_sent, ON_MAC).is_empty()).await;
+  assert!(of(&phone_sent, "FAR").is_empty());
+  let ran = of(&mac_sent, ON_MAC)[0]["model"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+  assert_eq!(format!("anthropic/{ran}"), after);
+  let index = Index::open(&d.join("mac").join("index.sqlite")).unwrap();
+  let said = index
+    .current_user_value(&thread.parse().unwrap(), "selection")
+    .unwrap()
+    .expect("its selection")
+    .value;
+  assert_eq!(said["how"], "default");
+  assert_eq!(said["model"], json!(after));
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
 /// For another node, a spawn naming no model inherits only what that
 /// node's list confirms it runs: one that lists the model runs it; one
 /// that does not, or whose list cannot be had, runs its default, and the
