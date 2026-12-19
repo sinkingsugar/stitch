@@ -160,7 +160,12 @@ impl ChatEngine for Llama {
 /// A scripted engine, for tests of the worker, its manager and the
 /// provider (enabled by `STITCH_LOCAL_FAKE_ENGINE`). It answers `reply`,
 /// calls `tool` when the last message says "tool", aborts the process
-/// when it says "crash", and streams slowly when it says "slow".
+/// when it says "crash", streams slowly when it says "slow", and reads
+/// its prompt for 3 s without heeding a cancel when it says "stubborn"
+/// (a long prefill). Its params: `pid_file` (its process's ID written
+/// there at load), `abort_at_exit` (the process aborts at `exit()` while
+/// an engine is alive, as ggml's Metal device does from its static
+/// destructor).
 struct Fake {
   reply: String,
   n_ctx: u32,
@@ -185,8 +190,21 @@ pub fn fake_most_alive(tag: &str) -> usize {
     .map_or(0, |c| c.1)
 }
 
+/// Fake engines alive in this process.
+static FAKE_ALIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Registered by `abort_at_exit`: what ggml's Metal device does when the
+/// process exits with its buffers still in use.
+extern "C" fn fake_abort_if_alive() {
+  if FAKE_ALIVE.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+    eprintln!("fake engine: alive at exit, aborting");
+    std::process::abort();
+  }
+}
+
 impl Drop for Fake {
   fn drop(&mut self) {
+    FAKE_ALIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     if let Some(t) = &self.tag {
       let mut c = fake_counts()
         .lock()
@@ -217,6 +235,18 @@ impl Fake {
     if let Some(ms) = params.get("load_ms").and_then(Value::as_u64) {
       std::thread::sleep(std::time::Duration::from_millis(ms));
     }
+    if let Some(p) = params.get("pid_file").and_then(Value::as_str) {
+      let _ = std::fs::write(p, std::process::id().to_string());
+    }
+    if params.get("abort_at_exit").is_some() {
+      static ONCE: std::sync::Once = std::sync::Once::new();
+      // SAFETY: registers a plain function with no preconditions.
+      #[allow(unsafe_code)]
+      ONCE.call_once(|| unsafe {
+        libc::atexit(fake_abort_if_alive);
+      });
+    }
+    FAKE_ALIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Ok(Fake {
       tag,
       reply: params
@@ -261,6 +291,12 @@ impl ChatEngine for Fake {
       .unwrap_or_default();
     if last.contains("crash") {
       std::process::abort();
+    }
+    if last.contains("stubborn") {
+      for i in 0..30 {
+        on_event(EngineEvent::Prefill(i as f32 / 30.0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+      }
     }
     on_event(EngineEvent::Prefill(1.0));
     if last.contains("tool") {

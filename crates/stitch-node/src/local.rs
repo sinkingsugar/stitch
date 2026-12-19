@@ -358,6 +358,9 @@ impl External for Local {
         chat.sampling = s.clone();
       }
       let turn = turn();
+      if turn.is_none() {
+        bound_background(&mut chat);
+      }
       let manager = manager(&self.data);
       let answer = manager
         .chat(
@@ -386,6 +389,24 @@ impl External for Local {
       Ok(response(request, answer))
     })
   }
+}
+
+/// The most a background call (a title, a digest, a gist: outside a
+/// turn) generates on a local model, which reads at tens of tokens a
+/// second where a hosted one reads at hundreds.
+pub const BACKGROUND_MAX_TOKENS: u32 = 1024;
+
+/// A background call on a local model: no thinking, and a tight
+/// `max_tokens`. (It also gives way to an interactive request, and never
+/// loads a model: the manager's.)
+fn bound_background(chat: &mut ChatRequest) {
+  chat.thinking = Some(false);
+  chat.reasoning_effort = Some("none".into());
+  chat.max_tokens = Some(
+    chat
+      .max_tokens
+      .map_or(BACKGROUND_MAX_TOKENS, |m| m.min(BACKGROUND_MAX_TOKENS)),
+  );
 }
 
 /// The history as the engine takes it: the same semantic conversion as
@@ -695,6 +716,24 @@ mod tests {
     assert!(
       matches!(&c.messages[1].content[1], lp::Part::Text { text } if text.contains("cannot see"))
     );
+  }
+
+  #[test]
+  fn background_calls_are_bounded_and_do_not_think() {
+    // A digest asks 2,500 tokens; on a local model it gets the bound.
+    let mut r = req();
+    r.max_tokens = 2_500;
+    let (mut c, _) = chat_request(&r, true);
+    c.reasoning_effort = Some("high".into());
+    bound_background(&mut c);
+    assert_eq!(c.max_tokens, Some(BACKGROUND_MAX_TOKENS));
+    assert_eq!(c.thinking, Some(false));
+    assert_eq!(c.reasoning_effort.as_deref(), Some("none"));
+    // A title's 64 stay 64.
+    r.max_tokens = 64;
+    let (mut c, _) = chat_request(&r, true);
+    bound_background(&mut c);
+    assert_eq!(c.max_tokens, Some(64));
   }
 
   fn answer(calls: Vec<lp::Call>, finish: &str) -> stitch_local::Answer {

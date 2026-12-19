@@ -64,6 +64,8 @@ pub enum LocalError {
   Quarantined(String),
   #[error("local model `{0}` is not loaded, and background work does not load it")]
   NotLoaded(String),
+  #[error("local model `{0}` was needed by a conversation: this background work gave way to it")]
+  Preempted(String),
   #[error("local model `{name}` did not load: {why}")]
   Load { name: String, why: String },
   #[error("the local engine stopped ({0}); the next request starts it again")]
@@ -79,14 +81,23 @@ pub enum LocalError {
 /// Starts an engine connection.
 pub type Spawner = Arc<dyn Fn() -> std::io::Result<Conn> + Send + Sync>;
 
-/// Crash counts by load, kept in a file so a crash of the whole process
-/// (in process on a phone, or the node itself) counts too.
+/// Crash counts by load, kept in a file so they outlive the node.
+///
+/// A worker process's crash is counted when the node sees it die (its
+/// exit status, while the node lives), never from a marker: the node's
+/// own death (killed, out of memory, a panic, power lost) while a worker
+/// loads or answers its first request is no crash of that load. Only the
+/// engine in the app's process (iOS, visionOS), whose abort ends the app,
+/// leaves a marker across launches.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Book {
   #[serde(default)]
   crashes: BTreeMap<String, u32>,
-  /// A load under way and not yet proven (no answer since).
-  #[serde(default)]
+  /// An in-process load under way and not yet proven (no answer since):
+  /// a launch that finds it counts a crash. (Named anew: the marker that
+  /// builds before wrote for worker processes too, `pending`, is
+  /// ignored.)
+  #[serde(default, rename = "in_process_pending")]
   pending: Option<String>,
 }
 
@@ -186,27 +197,36 @@ impl Store {
 }
 
 /// The fair queue: one holder at a time, the lowest (priority, arrival)
-/// next.
-/// The queue's state: whether one holds it, who waits (priority,
-/// arrival), and the last arrival number.
-type QueueState = (bool, BTreeSet<(Priority, u64)>, u64);
+/// next. A holder that yields (a background call) is asked to give way
+/// when an interactive request waits.
+#[derive(Default)]
+struct QueueState {
+  /// Held, and whether its holder yields to an interactive request.
+  held: Option<bool>,
+  /// Who waits: (priority, arrival).
+  waiting: BTreeSet<(Priority, u64)>,
+  /// The last arrival number.
+  last: u64,
+  /// An interactive request waits behind a holder that yields.
+  preempt: bool,
+}
 
 #[derive(Default)]
 struct Queue {
   state: Mutex<QueueState>,
   notify: Notify,
+  /// Told when `preempt` is set.
+  preempting: Notify,
 }
 
 struct Ticket<'a>(&'a Queue);
 
 impl Drop for Ticket<'_> {
   fn drop(&mut self) {
-    self
-      .0
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .0 = false;
+    let mut s = self.0.lock();
+    s.held = None;
+    s.preempt = false;
+    drop(s);
     self.0.notify.notify_waiters();
   }
 }
@@ -215,12 +235,8 @@ struct Waiting<'a>(&'a Queue, (Priority, u64));
 
 impl Drop for Waiting<'_> {
   fn drop(&mut self) {
-    let mut s = self
-      .0
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if s.1.remove(&self.1) {
+    let mut s = self.0.lock();
+    if s.waiting.remove(&self.1) {
       drop(s);
       self.0.notify.notify_waiters();
     }
@@ -228,17 +244,22 @@ impl Drop for Waiting<'_> {
 }
 
 impl Queue {
+  fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+    self
+      .state
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
   /// Waits for its turn; `ahead` is told how many are before it when it
-  /// has to wait.
-  async fn acquire(&self, p: Priority, mut ahead: impl FnMut(usize)) -> Ticket<'_> {
+  /// has to wait. `yields`: its holder gives way to an interactive
+  /// request (it watches [`Queue::preempted`]).
+  async fn acquire(&self, p: Priority, yields: bool, mut ahead: impl FnMut(usize)) -> Ticket<'_> {
     let me = {
-      let mut s = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-      s.2 += 1;
-      let me = (p, s.2);
-      s.1.insert(me);
+      let mut s = self.lock();
+      s.last += 1;
+      let me = (p, s.last);
+      s.waiting.insert(me);
       me
     };
     let waiting = Waiting(self, me);
@@ -248,17 +269,19 @@ impl Queue {
       tokio::pin!(notified);
       notified.as_mut().enable();
       {
-        let mut s = self
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !s.0 && s.1.first() == Some(&me) {
-          s.0 = true;
-          s.1.remove(&me);
+        let mut s = self.lock();
+        if s.held.is_none() && s.waiting.first() == Some(&me) {
+          s.held = Some(yields);
+          s.preempt = false;
+          s.waiting.remove(&me);
           std::mem::forget(waiting);
           return Ticket(self);
         }
-        let n = s.1.iter().take_while(|k| **k < me).count() + usize::from(s.0);
+        if p == Priority::Interactive && s.held == Some(true) && !s.preempt {
+          s.preempt = true;
+          self.preempting.notify_waiters();
+        }
+        let n = s.waiting.iter().take_while(|k| **k < me).count() + usize::from(s.held.is_some());
         if told != Some(n) {
           told = Some(n);
           ahead(n);
@@ -268,12 +291,14 @@ impl Queue {
     }
   }
 
+  /// Whether the holder is asked to give way.
+  fn preempted(&self) -> bool {
+    self.lock().preempt
+  }
+
   fn busy(&self) -> bool {
-    let s = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    s.0 || !s.1.is_empty()
+    let s = self.lock();
+    s.held.is_some() || !s.waiting.is_empty()
   }
 }
 
@@ -451,7 +476,9 @@ impl Manager {
 
   /// Runs one request on `spec`'s model: queued by `priority`, loading
   /// it first if another (or none) is loaded and `may_load`. Dropping the
-  /// future cancels it.
+  /// future cancels it. A request that may not load (background work:
+  /// titles, digests) gives way to an interactive one: it is cancelled
+  /// and ends with [`LocalError::Preempted`].
   pub async fn chat(
     self: &Arc<Self>,
     spec: &Spec,
@@ -467,9 +494,10 @@ impl Manager {
     if self.store.quarantined(&spec.key) {
       return Err(LocalError::Quarantined(spec.name.clone()));
     }
+    let yields = !may_load;
     let _ticket = self
       .queue
-      .acquire(priority, |n| {
+      .acquire(priority, yields, |n| {
         if n > 0 {
           on(Update::Status(format!(
             "queued for the local model ({n} ahead)"
@@ -595,7 +623,7 @@ impl Manager {
       draining: self.draining.clone(),
       armed: true,
     };
-    let result = self.answer(st, spec, id, on).await;
+    let result = self.answer(st, spec, id, !may_load, on).await;
     guard.armed = false;
     result
   }
@@ -607,7 +635,11 @@ impl Manager {
     on: &mut (dyn FnMut(Update) + Send),
   ) -> Result<(), LocalError> {
     on(Update::Status(format!("loading {}", spec.name)));
-    self.store.pending(&spec.key);
+    // The marker across launches only for an engine whose abort ends this
+    // process; a worker's crash is seen as it happens (`crashed`).
+    if !st.conn.as_ref().is_some_and(Conn::is_process) {
+      self.store.pending(&spec.key);
+    }
     // Nothing is loaded from here until `Loaded`: a request for the model
     // that was loaded must not reach this one.
     st.loaded = None;
@@ -713,9 +745,12 @@ impl Manager {
     st: &mut State,
     spec: &Spec,
     id: u64,
+    yields: bool,
     on: &mut (dyn FnMut(Update) + Send),
   ) -> Result<Answer, LocalError> {
     let mut cancelled_at: Option<tokio::time::Instant> = None;
+    // Background work that gave way to an interactive request.
+    let mut preempted = false;
     loop {
       let conn = st.conn.as_mut().expect("connected");
       let ev = if let Some(t) = cancelled_at {
@@ -724,6 +759,9 @@ impl Manager {
           Err(_) => {
             // It did not hear the cancel: end it.
             self.end_conn(st).await;
+            if preempted {
+              return Err(LocalError::Preempted(spec.name.clone()));
+            }
             return Err(LocalError::Request("stopped (the engine was ended)".into()));
           }
         }
@@ -733,7 +771,15 @@ impl Manager {
         let interrupted = self.interrupt.notified();
         tokio::pin!(interrupted);
         interrupted.as_mut().enable();
-        if !self.admitted.load(Ordering::SeqCst) {
+        // The same for an interactive request coming while background
+        // work holds the engine.
+        let preempting = self.queue.preempting.notified();
+        tokio::pin!(preempting);
+        preempting.as_mut().enable();
+        if yields && self.queue.preempted() {
+          preempted = true;
+        }
+        if preempted || !self.admitted.load(Ordering::SeqCst) {
           conn.send(&In::Cancel { id }, &[]);
           cancelled_at = Some(tokio::time::Instant::now());
           continue;
@@ -745,6 +791,7 @@ impl Manager {
             cancelled_at = Some(tokio::time::Instant::now());
             continue;
           }
+          () = preempting, if yields => continue,
         }
       };
       match ev {
@@ -796,6 +843,9 @@ impl Manager {
           if cancelled_at.is_some() && !self.admitted.load(Ordering::SeqCst) {
             return Err(LocalError::Suspended);
           }
+          if preempted {
+            return Err(LocalError::Preempted(spec.name.clone()));
+          }
           return Err(LocalError::Request("stopped".into()));
         }
         Some(Ok((
@@ -823,32 +873,38 @@ impl Manager {
     }
   }
 
-  /// The engine died: count it against the load, forget the connection,
-  /// and say how it ended.
+  /// The engine died: count it against the load (unless its process was
+  /// stopped from outside, or exited cleanly), forget the connection, and
+  /// say how it ended.
   async fn crashed(&self, st: &mut State, spec: &Spec) -> String {
-    self.store.crashed(&spec.key);
     st.loaded = None;
-    let Some(c) = st.conn.take() else {
-      return "it ended".into();
+    let (why, crash) = match st.conn.take() {
+      None => ("it ended".to_owned(), true),
+      // Its exit, waited for off the runtime's threads (a thread's engine
+      // is joined: its memory is free before anything loads again).
+      Some(c) => tokio::task::spawn_blocking(move || {
+        let mut c = c;
+        for _ in 0..50 {
+          if let Some(e) = c.exit() {
+            return (e.why, e.crash);
+          }
+          if !c.is_process() {
+            break;
+          }
+          std::thread::sleep(Duration::from_millis(10));
+        }
+        c.close(Duration::from_secs(2));
+        ("it ended".to_owned(), true)
+      })
+      .await
+      .unwrap_or_else(|_| ("it ended".into(), true)),
     };
-    // Its exit, waited for off the runtime's threads (a thread's engine is
-    // joined: its memory is free before anything loads again).
-    tokio::task::spawn_blocking(move || {
-      let mut c = c;
-      for _ in 0..50 {
-        if let Some(why) = c.exit_status() {
-          return why;
-        }
-        if !c.is_process() {
-          break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-      }
-      c.close(Duration::from_secs(2));
-      "it ended".to_owned()
-    })
-    .await
-    .unwrap_or_else(|_| "it ended".into())
+    if crash {
+      self.store.crashed(&spec.key);
+    } else {
+      self.store.settled();
+    }
+    why
   }
 
   /// Forgets the drain of `id` (not a later one's).

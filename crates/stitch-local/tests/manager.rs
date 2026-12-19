@@ -729,3 +729,226 @@ async fn a_retired_in_process_engine_is_gone_before_another_loads() {
     "never two at once"
   );
 }
+
+/// The node dies (killed, out of memory, a panic, power lost) during the
+/// first request after a load: its future and manager go without any
+/// close, as a SIGKILL of the node leaves them.
+async fn die_mid_first_request(m: Arc<Manager>, s: &Spec) {
+  let r = tokio::time::timeout(
+    Duration::from_millis(400),
+    m.chat(
+      s,
+      ask("slow please"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    ),
+  )
+  .await;
+  assert!(r.is_err(), "still answering");
+  drop(m);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_dying_during_a_workers_first_request_is_no_crash() {
+  let dir = tempfile::tempdir().unwrap();
+  let s = spec(
+    "n",
+    serde_json::json!({"reply": "one two three four five six seven"}),
+  );
+  for _ in 0..3 {
+    let m = manager(dir.path(), Duration::from_secs(60));
+    assert!(!m.quarantined(&s.key), "quarantined by the node's deaths");
+    die_mid_first_request(m, &s).await;
+  }
+  let m = manager(dir.path(), Duration::from_secs(60));
+  assert_eq!(crashes(dir.path()), serde_json::json!({}));
+  let a = m
+    .chat(
+      &s,
+      ask("hello"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    )
+    .await
+    .unwrap();
+  assert_eq!(
+    a.message.content,
+    "one two three four five six seven (0 images)"
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_dying_during_an_in_process_first_request_still_counts() {
+  fake_engine();
+  let dir = tempfile::tempdir().unwrap();
+  let s = spec(
+    "p",
+    serde_json::json!({"reply": "one two three four five six seven"}),
+  );
+  let open = || {
+    Manager::new(
+      Arc::new(Conn::in_process),
+      dir.path(),
+      Duration::from_secs(60),
+    )
+  };
+  // In process, an engine's abort is the app's end: a launch that finds
+  // the marker counts it; twice is a quarantine.
+  die_mid_first_request(open(), &s).await;
+  let m = open();
+  assert_eq!(crashes(dir.path())[&s.key], 1);
+  assert!(!m.quarantined(&s.key));
+  die_mid_first_request(m, &s).await;
+  assert!(open().quarantined(&s.key));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_stopped_from_outside_is_no_crash_and_an_abort_is() {
+  let dir = tempfile::tempdir().unwrap();
+  let m = manager(dir.path(), Duration::from_secs(60));
+  let pid_file = dir.path().join("pid");
+  // 30 words, 6 s of answer.
+  let words = (0..30)
+    .map(|i| format!("w{i}"))
+    .collect::<Vec<_>>()
+    .join(" ");
+  let s = spec(
+    "t",
+    serde_json::json!({
+      "reply": words,
+      "pid_file": pid_file.to_str().unwrap(),
+    }),
+  );
+  // SIGTERM (a service manager stopping the node's whole group) during
+  // the first request, twice: errors, not counted, no quarantine. (Not
+  // SIGINT here: a test run from a script may inherit it ignored.)
+  for sig in ["TERM", "TERM"] {
+    let _ = std::fs::remove_file(&pid_file);
+    let pid_file = pid_file.clone();
+    let killer = tokio::spawn(async move {
+      loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+          tokio::time::sleep(Duration::from_millis(300)).await;
+          std::process::Command::new("kill")
+            .args([format!("-{sig}"), pid])
+            .status()
+            .unwrap();
+          return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+      }
+    });
+    let e = m
+      .chat(
+        &s,
+        ask("slow please"),
+        vec![],
+        Priority::Interactive,
+        true,
+        &mut |_| {},
+      )
+      .await;
+    killer.await.unwrap();
+    let Err(LocalError::Crashed(why)) = e else {
+      panic!("{e:?}")
+    };
+    assert!(why.contains("signal"), "{why}");
+    assert_eq!(crashes(dir.path()), serde_json::json!({}), "{why}");
+  }
+  assert!(!m.quarantined(&s.key));
+  // An abort still counts.
+  let e = m
+    .chat(
+      &s,
+      ask("crash"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    )
+    .await;
+  assert!(matches!(e, Err(LocalError::Crashed(_))), "{e:?}");
+  assert_eq!(crashes(dir.path())[&s.key], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_work_gives_way_to_an_interactive_request() {
+  let dir = tempfile::tempdir().unwrap();
+  let m = manager(dir.path(), Duration::from_secs(60));
+  let words = (0..30)
+    .map(|i| format!("w{i}"))
+    .collect::<Vec<_>>()
+    .join(" ");
+  let s = spec("g", serde_json::json!({ "reply": words }));
+  // Loaded by a turn.
+  m.chat(
+    &s,
+    ask("hello"),
+    vec![],
+    Priority::Interactive,
+    true,
+    &mut |_| {},
+  )
+  .await
+  .unwrap();
+  // A digest on the loaded model, 6 s of generation.
+  let background = {
+    let (m, s) = (m.clone(), s.clone());
+    tokio::spawn(async move {
+      let started = std::time::Instant::now();
+      let r = m
+        .chat(
+          &s,
+          ask("slow please"),
+          vec![],
+          Priority::Background,
+          false,
+          &mut |_| {},
+        )
+        .await;
+      (r, started.elapsed())
+    })
+  };
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  let asked = std::time::Instant::now();
+  let a = m
+    .chat(
+      &s,
+      ask("hello"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    )
+    .await
+    .unwrap();
+  assert!(a.message.content.starts_with("w0 w1"), "{a:?}");
+  assert!(
+    asked.elapsed() < Duration::from_secs(2),
+    "the turn waited {:?} behind background work",
+    asked.elapsed()
+  );
+  let (r, took) = background.await.unwrap();
+  assert!(matches!(r, Err(LocalError::Preempted(_))), "{r:?}");
+  assert!(took < Duration::from_secs(3), "{took:?}");
+  // A clean stop: nothing counted, the engine kept.
+  assert_eq!(crashes(dir.path()), serde_json::json!({}));
+  assert_eq!(spawned(dir.path()), 1);
+  // Background work alone still runs to its end.
+  let r = m
+    .chat(
+      &s,
+      ask("hello"),
+      vec![],
+      Priority::Background,
+      false,
+      &mut |_| {},
+    )
+    .await
+    .unwrap();
+  assert!(r.message.content.starts_with("w0 w1"));
+}

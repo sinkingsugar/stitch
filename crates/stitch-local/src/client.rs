@@ -169,9 +169,17 @@ impl Conn {
 
   /// The process's exit, if it ended (`None`: still running, or a thread).
   pub fn exit_status(&mut self) -> Option<String> {
+    self.exit().map(|e| e.why)
+  }
+
+  /// The process's end, described and judged, if it ended.
+  pub fn exit(&mut self) -> Option<Exit> {
     let child = self.child.as_mut()?;
     match child.try_wait() {
-      Ok(Some(s)) => Some(describe(s)),
+      Ok(Some(s)) => Some(Exit {
+        why: describe(s),
+        crash: is_crash(s),
+      }),
       _ => None,
     }
   }
@@ -226,6 +234,32 @@ impl Drop for Conn {
       let _ = child.wait();
     }
   }
+}
+
+/// How a worker process ended, as its node saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exit {
+  pub why: String,
+  /// Whether it counts against its load (design §2.36, the quarantine):
+  /// an abort, a crash, a kill (the kernel's for memory) or a failed
+  /// exit. A clean exit is not; nor is a stop asked from outside the node
+  /// (SIGTERM, SIGINT, SIGHUP, SIGQUIT: a service manager stopping the
+  /// node's whole group, Ctrl-C in the node's terminal).
+  pub crash: bool,
+}
+
+fn is_crash(s: std::process::ExitStatus) -> bool {
+  #[cfg(unix)]
+  {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(sig) = s.signal() {
+      return !matches!(
+        sig,
+        libc::SIGTERM | libc::SIGINT | libc::SIGHUP | libc::SIGQUIT
+      );
+    }
+  }
+  !s.success()
 }
 
 fn describe(s: std::process::ExitStatus) -> String {
