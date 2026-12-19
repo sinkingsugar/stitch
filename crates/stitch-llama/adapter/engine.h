@@ -67,6 +67,10 @@ void se_engine_free(se_engine * engine);
 
 void se_string_free(char * s);
 
+/* For tests: parses SSE text as a chat's stream is read (throwing at
+ * piece `throw_at_chunk` when >= 0). 0 a whole answer, -1 not. */
+int se_test_parse_sse(const char * text, size_t len, int throw_at_chunk, char ** error);
+
 #ifdef __cplusplus
 }
 #endif

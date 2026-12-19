@@ -95,6 +95,8 @@ impl Conn {
       .open(log)?;
     let mut child = Command::new(program)
       .args(args)
+      // llama.cpp's own log (placement, buffers) goes to the worker's log.
+      .env("STITCH_LLAMA_LOG", "1")
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
       .stderr(Stdio::from(err))

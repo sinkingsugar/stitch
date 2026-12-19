@@ -411,3 +411,68 @@ impl Engine {
     }
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The adapter's SSE reading, on its own: Ok, or why the answer is not
+  /// whole.
+  fn parse(text: &str, throw_at: i32) -> Result<(), String> {
+    let mut err: *mut c_char = std::ptr::null_mut();
+    // SAFETY: a byte slice and an out-pointer, valid for the call.
+    let rc = unsafe {
+      sys::se_test_parse_sse(
+        text.as_ptr() as *const c_char,
+        text.len(),
+        throw_at,
+        &mut err,
+      )
+    };
+    if rc == 0 {
+      Ok(())
+    } else {
+      Err(take_error(err))
+    }
+  }
+
+  const WHOLE: &str = concat!(
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",",
+    "\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n",
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n",
+    "data: [DONE]\n\n",
+  );
+
+  #[test]
+  fn only_a_whole_stream_is_an_answer() {
+    assert_eq!(parse(WHOLE, -1), Ok(()));
+    // Cut before its end marker.
+    let cut = WHOLE.replace("data: [DONE]\n\n", "");
+    assert!(parse(&cut, -1).unwrap_err().contains("end marker"));
+    // Cut in the middle of a chunk.
+    let mid = &WHOLE[..WHOLE.len() - 20];
+    assert!(parse(mid, -1).is_err());
+    let half = format!("{WHOLE}data: {{\"choices\"");
+    assert!(parse(&half, -1).unwrap_err().contains("middle of a chunk"));
+    // No finish reason.
+    let nofinish = WHOLE.replace("\"finish_reason\":\"tool_calls\",", "");
+    assert!(parse(&nofinish, -1).unwrap_err().contains("finish reason"));
+    // An error from the server.
+    let error = format!("data: {{\"error\":{{\"message\":\"out of memory\"}}}}\n\n{WHOLE}");
+    assert_eq!(parse(&error, -1), Err("out of memory".into()));
+    // Not JSON.
+    assert!(
+      parse("data: {nope\n\ndata: [DONE]\n\n", -1)
+        .unwrap_err()
+        .contains("malformed")
+    );
+    // A tool call out of order.
+    let order =
+      "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":5}]}}]}\n\n";
+    assert!(parse(order, -1).unwrap_err().contains("out of order"));
+    // A reading that throws is an error, not a crash.
+    assert_eq!(parse(WHOLE, 3), Err("a feed that throws".into()));
+  }
+}

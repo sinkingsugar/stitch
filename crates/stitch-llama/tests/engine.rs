@@ -200,3 +200,33 @@ fn an_image_is_seen() {
     "{message:?}"
   );
 }
+
+#[test]
+fn thinking_turns_on_and_off() {
+  let _one = ONE.lock().unwrap();
+  let Some(m) = model() else {
+    eprintln!("STITCH_CHAT_MODEL not set: skipped");
+    return;
+  };
+  let mut e = Engine::load(&params(m), |_, _| {}).unwrap();
+  let caps = e.info().unwrap().template_caps;
+  let ask = |thinking: bool| {
+    format!(
+      r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"What is 17 times 3? Answer with the number."}}]}}],
+        "max_tokens":600,"thinking":{thinking},"sampling":{{"temperature":0}}}}"#
+    )
+  };
+  let Outcome::Done { message: off, .. } = e.chat(&ask(false), &[], |_| {}, || false).unwrap()
+  else {
+    panic!("stopped")
+  };
+  assert!(off.reasoning.is_empty(), "{off:?}");
+  assert!(off.content.contains("51"), "{off:?}");
+  let Outcome::Done { message: on, .. } = e.chat(&ask(true), &[], |_| {}, || false).unwrap() else {
+    panic!("stopped")
+  };
+  assert!(on.content.contains("51"), "{on:?}");
+  if caps["supports_thinking"].as_bool() == Some(true) || caps.get("supports_reasoning").is_some() {
+    assert!(!on.reasoning.is_empty(), "{caps} {on:?}");
+  }
+}

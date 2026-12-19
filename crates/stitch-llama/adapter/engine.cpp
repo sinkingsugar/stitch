@@ -298,7 +298,9 @@ std::string body_from(const common_json & r, const uint8_t * const * blobs, cons
         body["reasoning_effort"] = r.at("reasoning_effort");
     }
     if (r.contains("thinking") && !r.at("thinking").is_null()) {
-        body["chat_template_kwargs"] = common_json{{"enable_thinking", r.at("thinking").get<bool>() ? "true" : "false"}};
+        // A JSON boolean: the server reads the kwarg's JSON text, and a
+        // string ("true") is refused as one.
+        body["chat_template_kwargs"] = common_json{{"enable_thinking", r.at("thinking").get<bool>()}};
     }
     if (r.contains("sampling")) {
         const auto & s = r.at("sampling");
@@ -404,6 +406,24 @@ struct stream_state {
         }
     }
 
+    // Why a stream that ended is not a whole answer: an error, data left
+    // unterminated, no finish reason, no [DONE]. Empty when it is.
+    std::string check(const std::string & pending) const {
+        if (!error.empty()) {
+            return error;
+        }
+        if (pending.find_first_not_of(" \r\n") != std::string::npos) {
+            return "the engine's answer ended in the middle of a chunk (cut off)";
+        }
+        if (finish.empty()) {
+            return "the engine's answer ended without a finish reason (cut off)";
+        }
+        if (!done) {
+            return "the engine's answer ended without its end marker (cut off)";
+        }
+        return "";
+    }
+
     // SSE text: `data: …` lines (and `error: …`), events apart.
     void feed(const std::string & text, std::string & pending) {
         pending += text;
@@ -451,6 +471,12 @@ se_engine * se_engine_load(const char * params_json, se_progress_fn progress, vo
                 }
             });
         }
+        // The progress callback points into the caller's stack: it is
+        // dropped once the load returns, however it returns.
+        struct clear_callback {
+            se_engine * e;
+            ~clear_callback() { e->ctx.set_state_callback([](server_state, common_json) {}); }
+        } clear{e.get()};
         if (!e->ctx.load_model(e->params)) {
             set_error(error, "the model did not load (see the engine's log for why: its file, its architecture, or memory)");
             return nullptr;
@@ -497,6 +523,17 @@ int se_engine_chat(se_engine * e, const char * request_json, const uint8_t * con
         };
         server_http_req req{{}, {}, "/v1/chat/completions", "", body, {}, stop};
         server_http_res_ptr res = e->routes->post_chat_completions(req);
+        // The response is completed however this ends (a throw included),
+        // so its slot is never left held.
+        struct complete {
+            server_http_res * r;
+            ~complete() {
+                try {
+                    r->on_complete();
+                } catch (...) {
+                }
+            }
+        } completed{res.get()};
         stream_state st{on_event, user};
         if (!res->is_stream()) {
             // An error answered before streaming: the body says why.
@@ -505,7 +542,6 @@ int se_engine_chat(se_engine * e, const char * request_json, const uint8_t * con
             if (!j.is_discarded() && j.contains("error") && j.at("error").contains("message")) {
                 why = j.at("error").at("message").get<std::string>();
             }
-            res->on_complete();
             set_error(error, why);
             return -1;
         }
@@ -520,16 +556,12 @@ int se_engine_chat(se_engine * e, const char * request_json, const uint8_t * con
                 break;
             }
         }
-        res->on_complete();
         if (stopped.load()) {
             return 1;
         }
-        if (!st.error.empty()) {
-            set_error(error, st.error);
-            return -1;
-        }
-        if (st.finish.empty()) {
-            set_error(error, "the engine's answer ended without a finish reason (cut off)");
+        const std::string why = st.check(pending);
+        if (!why.empty()) {
+            set_error(error, why);
             return -1;
         }
         common_json calls = common_json::array();
@@ -564,6 +596,33 @@ void se_engine_free(se_engine * e) {
         delete e;
     } catch (...) {
     }
+}
+
+int se_test_parse_sse(const char * text, size_t len, int throw_at_chunk, char ** error) {
+    // Parses SSE text as a chat's stream is (in pieces of 7 bytes, as a
+    // stream may arrive), for tests: 0 a whole answer, -1 not (`*error`).
+    try {
+        int seen = 0;
+        se_event_fn noop = [](void *, int, int, const char *, size_t, const char *, size_t) {};
+        stream_state st{noop, nullptr};
+        std::string pending;
+        const std::string all(text, len);
+        for (size_t i = 0; i < all.size(); i += 7) {
+            if (throw_at_chunk >= 0 && seen++ == throw_at_chunk) {
+                throw std::runtime_error("a feed that throws");
+            }
+            st.feed(all.substr(i, 7), pending);
+        }
+        const std::string why = st.check(pending);
+        if (!why.empty()) {
+            set_error(error, why);
+            return -1;
+        }
+        return 0;
+    } catch (const std::exception & ex) {
+        set_error(error, ex.what());
+    }
+    return -1;
 }
 
 void se_string_free(char * s) {
