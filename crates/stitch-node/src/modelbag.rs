@@ -87,7 +87,11 @@ impl Bag {
     let drawn = match self.left.iter().position(|m| fits(m)) {
       Some(i) => self.left.remove(i),
       None => {
-        let fitting: Vec<&String> = pool.iter().filter(|m| fits(m)).collect();
+        let mut fitting: Vec<&String> = pool.iter().filter(|m| fits(m)).collect();
+        // Not the last drawn again, when another fits.
+        if fitting.len() > 1 {
+          fitting.retain(|m| Some(*m) != self.last.as_ref());
+        }
         if fitting.is_empty() {
           return None;
         }
@@ -96,18 +100,6 @@ impl Bag {
     };
     self.last = Some(drawn.clone());
     Some(drawn)
-  }
-
-  /// Takes `model` out of the round when it is its next (a client started
-  /// a chat on the model it was shown); whether it was.
-  pub(crate) fn take(&mut self, pool: &[String], model: &str) -> bool {
-    if self.pool == pool && self.left.first().is_some_and(|m| m == model) {
-      self.left.remove(0);
-      self.last = Some(model.to_owned());
-      true
-    } else {
-      false
-    }
   }
 
   /// Moves on from the next model without running it (a reroll): it goes
@@ -167,10 +159,12 @@ pub(crate) fn with<T>(
   if *bag != before {
     // Lost with a crash at worst: the round starts over.
     let tmp = file(data).with_extension("json.tmp");
-    if let Ok(bytes) = serde_json::to_vec(bags)
-      && std::fs::write(&tmp, bytes).is_ok()
-    {
-      let _ = std::fs::rename(&tmp, file(data));
+    let written = serde_json::to_vec(bags)
+      .map_err(|e| e.to_string())
+      .and_then(|bytes| std::fs::write(&tmp, bytes).map_err(|e| e.to_string()))
+      .and_then(|()| std::fs::rename(&tmp, file(data)).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+      eprintln!("models: the bags not written ({e}): a restart starts their rounds over");
     }
   }
   out
@@ -274,7 +268,7 @@ mod tests {
   }
 
   #[test]
-  fn the_model_shown_is_taken_and_a_reroll_moves_on() {
+  fn a_reroll_moves_on_from_the_model_shown() {
     let p = pool(&["a", "b", "c"]);
     let mut pick = picker(11);
     let mut bag = Bag::default();
@@ -282,8 +276,7 @@ mod tests {
     bag.skip(&p, &mut pick);
     let next = bag.peek(&p, &mut pick).unwrap();
     assert_ne!(next, shown);
-    assert!(!bag.take(&p, &shown), "no longer the next");
-    assert!(bag.take(&p, &next));
+    assert_eq!(bag.draw(&p, &|_| true, &mut pick).as_ref(), Some(&next));
     assert_ne!(bag.peek(&p, &mut pick), Some(next));
     // Skipping the last of a round shows another model, not the same.
     let mut bag = Bag::default();

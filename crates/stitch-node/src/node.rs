@@ -4997,34 +4997,31 @@ async fn chat_steered(
   // The model the client picked, else the thread's own (design §2.7, "A
   // thread's model"), else the node's default.
   let picked = model.clone();
-  let model = crate::modelset::chat_model(s, thread.as_ref(), &place, model.as_deref()).await;
-  let (provider, provider_name, model) = s
-    .config
-    .resolve_authenticated(&s.data, Some(&model))
-    .await?;
-  let full_model = format!("{provider_name}/{model}");
-  // A model shown from a role's pool (`chat_model`: none picked for a
-  // thread with none of its own, or the role picked) is taken from the
-  // user's bag as its turn starts, so the next chat is shown another; so
-  // is the one a client sent for a new chat when it is what it was shown
-  // (design §2.7, "Pools"). The thread keeps the model, never the role.
+  // A role draws (design §2.7, "Pools"): the one picked, or the default
+  // for a thread with no model of its own yet and none picked. The draw
+  // takes the next model of the user's bag in one step, so two chats
+  // started at once get two models. A model picked by name is a pick,
+  // whatever the bag holds: it draws nothing and moves no bag.
   let role = match (picked.as_deref(), &thread) {
     (Some(role @ ("default" | "quick")), _) => Some(role),
-    (Some(_), Some(_)) => None,
-    (Some(_), None) => Some("default"),
+    (Some(_), _) => None,
     (None, None) => Some("default"),
     (None, Some(t)) => crate::modelset::thread_own(s, t)
       .await
       .is_none()
       .then_some("default"),
   };
-  // Whether the model is a role's draw (not one picked by name).
-  let mut drew = None;
-  if let Some(role) = role
-    && crate::modelset::taken(s, &place, role, &full_model).await
-  {
-    drew = Some(role);
-  }
+  let model = match role {
+    Some(role) => {
+      crate::modelset::draw(s, Some(&place), role, crate::modelset::Lane::Interactive).await
+    }
+    None => crate::modelset::chat_model(s, thread.as_ref(), &place, model.as_deref()).await,
+  };
+  let (provider, provider_name, model) = s
+    .config
+    .resolve_authenticated(&s.data, Some(&model))
+    .await?;
+  let full_model = format!("{provider_name}/{model}");
   // The model picked is the thread's from now, kept before it may compact
   // below: its summary, and the thread it continues in, are on it, not on
   // the model it had (a model out of usage the user just switched away
@@ -5119,20 +5116,24 @@ async fn chat_steered(
     // chosen for it.
     eprintln!("thread {this}: its model not kept: {e}");
   }
-  // A new chat whose model its role drew says so (`selection`), for
-  // `stitch model stats`: a drawn chat reads apart from a picked one.
-  if thread.is_none()
-    && let Some(role) = drew
-    && let Err(e) = crate::meta::set_in(
+  // A new chat says how its model was chosen and which it was (`selection`:
+  // `how`, the role that drew it or `explicit`, and `model`), for `stitch
+  // model stats`: a drawn chat reads apart from a picked one, on the model
+  // it started on whatever it is switched to later.
+  if thread.is_none() {
+    let mut chosen = toml::Table::new();
+    chosen.insert("how".into(), role.unwrap_or("explicit").into());
+    chosen.insert("model".into(), full_model.as_str().into());
+    if let Err(e) = crate::meta::set_in(
       s,
       &root,
       this,
       "selection",
-      role.into(),
+      toml::Value::Table(chosen),
       stitch_records::Author::user(s.state().node.clone()),
-    )
-  {
-    eprintln!("thread {this}: its selection not kept: {e}");
+    ) {
+      eprintln!("thread {this}: its selection not kept: {e}");
+    }
   }
   // A new thread's memory, as `/memory` chose before it started, wins
   // over its place's.

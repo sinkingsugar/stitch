@@ -52,10 +52,12 @@ export function ModelChip({ thread }: { thread: string | null }) {
   const poolN = rerollable ? pool.length : 0;
   const reroll = () => {
     setBusy(true);
-    A.rerollModel(place).then((s) => { if (s && stillHere.current) setEff(s); }, () => {}).finally(() => setBusy(false));
+    const asked = place;
+    A.rerollModel(place).then((s) => { if (s && stillHere.current && nowPlace.current === asked) setEff(s); }, () => {}).finally(() => setBusy(false));
   };
   const stillHere = useRef(true);
-  useEffect(() => { stillHere.current = rerollable; }, [rerollable, place]);
+  const nowPlace = useRef(place);
+  useEffect(() => { stillHere.current = rerollable; nowPlace.current = place; }, [rerollable, place]);
   useEffect(() => {
     if (!open) return;
     const hit = A.cachedModels(targetNode);

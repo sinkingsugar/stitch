@@ -683,8 +683,8 @@ pub(crate) async fn chat_model(
   };
   match (model, inherited.as_deref()) {
     // No model of its own yet, or a role picked for it now: the next of
-    // that role's pool, shown and not taken (`taken` takes it as the turn
-    // starts). An alias a thread kept from before follows its role (`named`).
+    // that role's pool, shown and not taken (the turn that starts draws
+    // it). An alias a thread kept from before follows its role (`named`).
     (None, None) => peek(s, Some(place), "default", Lane::Interactive).await,
     (Some(role @ ("default" | "quick")), _) => peek(s, Some(place), role, Lane::Interactive).await,
     (m, own) => named(s, Some(place), m.or(own)).await,
@@ -801,20 +801,6 @@ pub(crate) async fn picked(s: &Shared, place: Option<&Place>, model: &str) -> St
     role @ ("default" | "quick") => draw(s, place, role, Lane::Interactive).await,
     m => m.to_owned(),
   }
-}
-
-/// A chat's turn starts on `model`, which `chat_model` showed for `role`:
-/// taken from the user's bag when it is still its next (so the next chat
-/// is shown another). Whether `model` was that role's draw: also when the
-/// pool is that one model.
-pub(crate) async fn taken(s: &Shared, place: &Place, role: &str, model: &str) -> bool {
-  let pool = pool(s, Some(place), role).await;
-  if pool.len() < 2 {
-    return pool.first().is_some_and(|m| m == model);
-  }
-  crate::modelbag::with(&s.data, role, Lane::Interactive, |bag, _| {
-    bag.take(&pool, model)
-  })
 }
 
 /// Moves the user's bag of `role` on from the model shown (a reroll on a
@@ -940,9 +926,12 @@ pub struct Input {
   /// `reroll`, `pool`: the role (default `default`).
   #[serde(default)]
   pub role: Option<String>,
-  /// `reroll`, `pool`: the place (its name), as `Request::EffectiveModel` takes it.
+  /// `reroll`, `pool`: the place (its name), else the one of `cwd`, as
+  /// `Request::EffectiveModel` takes them; neither: no place's own.
   #[serde(default)]
   pub place: Option<String>,
+  #[serde(default)]
+  pub cwd: Option<String>,
   #[serde(default)]
   pub unset: bool,
   /// `ls`: the models of this node instead.
@@ -951,6 +940,22 @@ pub struct Input {
   /// `stats`: how far back to look (default 30).
   #[serde(default)]
   pub days: Option<u32>,
+}
+
+/// The place a `pool` or `reroll` is for: the one named, else the
+/// directory's (so a client in a project's checkout rerolls what its chat
+/// there draws from), else none.
+fn role_place(s: &Shared, input: &Input) -> Result<Option<Place>> {
+  Ok(
+    match (
+      input.place.as_deref().filter(|p| !p.is_empty()),
+      input.cwd.as_deref().filter(|c| !c.is_empty()),
+    ) {
+      (Some(p), _) => Some(s.place_named(p)?.1),
+      (None, Some(cwd)) => Some(s.place_of_dir(Some(cwd)).0),
+      (None, None) => None,
+    },
+  )
 }
 
 /// Acts on the user's models; what to print.
@@ -1178,10 +1183,7 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       if !ALIASES.contains(&role) {
         return Err(Error::Config(format!("no role `{role}`: default or quick")));
       }
-      let place = match input.place.as_deref().filter(|p| !p.is_empty()) {
-        Some(p) => Some(s.place_named(p)?.1),
-        None => None,
-      };
+      let place = role_place(s, &input)?;
       Ok(pool(s, place.as_ref(), role).await)
     }
     // A chat not started is shown the next model of its role's pool:
@@ -1191,10 +1193,7 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       if !ALIASES.contains(&role) {
         return Err(Error::Config(format!("no role `{role}`: default or quick")));
       }
-      let place = match input.place.as_deref().filter(|p| !p.is_empty()) {
-        Some(p) => Some(s.place_named(p)?.1),
-        None => None,
-      };
+      let place = role_place(s, &input)?;
       Ok(vec![reroll(s, place.as_ref(), role).await])
     }
     other => Err(Error::Config(format!(
@@ -1413,8 +1412,10 @@ pub(crate) fn stats_lines(rows: &[StatRow], days: u32) -> Vec<String> {
 /// The user's chats of the last `days` days that ran: those no thread
 /// spawned (nor a schedule, a room or an app started). `selection` is
 /// `drawn` when the chat's role drew its model (a new chat with none
-/// picked, design §2.7 "Pools"), else `picked`; the model is the one it
-/// runs on now; its work is its whole chain of compacted continuations'.
+/// picked, or the role picked; design §2.7 "Pools"), `picked` when the
+/// user named one, `(unrecorded)` for a chat from before; the model is the
+/// one it started on, whatever it was switched to later; its work is its
+/// whole chain of compacted continuations'.
 fn chat_rows(index: &Index, days: u32) -> Result<Vec<StatRow>> {
   let since = jiff::Timestamp::now()
     .checked_sub(jiff::SignedDuration::from_hours(24 * i64::from(days)))
@@ -1448,7 +1449,8 @@ fn chat_rows(index: &Index, days: u32) -> Result<Vec<StatRow>> {
     }
     let mut work: Option<stitch_store::Work> = None;
     let mut at = r.id.clone();
-    for _ in 0..64 {
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.insert(at.to_string()) {
       if let Some(w) = index.thread_work(&at)? {
         work = Some(match work {
           None => w,
@@ -1472,12 +1474,26 @@ fn chat_rows(index: &Index, days: u32) -> Result<Vec<StatRow>> {
     if work.is_none() {
       continue;
     }
-    let drawn = index
-      .current_user_value(&r.id, "selection")?
-      .is_some_and(|v| v.value.as_str().is_some_and(|s| !s.is_empty()));
+    // What the chat wrote as it started; one from before wrote nothing,
+    // and is read by the model its first thread runs on now.
+    let chosen = index.current_user_value(&r.id, "selection")?;
+    let said = |k: &str| {
+      chosen
+        .as_ref()
+        .and_then(|v| v.value.get(k))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    };
     rows.push(StatRow {
-      selection: if drawn { "drawn" } else { "picked" }.to_owned(),
-      model: crate::meta::thread_model(index, &at).unwrap_or_else(|| "(none)".into()),
+      selection: match said("how").as_deref() {
+        Some("explicit") => "picked",
+        Some(_) => "drawn",
+        None => "(unrecorded)",
+      }
+      .to_owned(),
+      model: said("model")
+        .or_else(|| crate::meta::thread_model(index, &r.id))
+        .unwrap_or_else(|| "(none)".into()),
       parent_model: String::new(),
       work,
     });
@@ -1503,7 +1519,7 @@ pub(crate) fn chats_lines(rows: &[StatRow], days: u32) -> Vec<String> {
     .max()
     .unwrap_or(0);
   let mut out = vec![format!(
-    "chats, last {days} days: {} (drawn: its role's pool chose the model; picked: named, or from before)",
+    "chats, last {days} days: {} (by the model each started on; drawn: its role's pool chose it; picked: named by the user)",
     rows.len()
   )];
   for ((sel, model), t) in groups.iter().take(STATS_LINES) {
@@ -1511,7 +1527,7 @@ pub(crate) fn chats_lines(rows: &[StatRow], days: u32) -> Vec<String> {
       .median()
       .map_or(String::new(), |m| format!("  median {}", elapsed_said(m)));
     out.push(format!(
-      "  {sel:<6}  {model:<w1$}  {:>count$}  {}  {} out{}{median}",
+      "  {sel:<12}  {model:<w1$}  {:>count$}  {}  {} out{}{median}",
       t.threads,
       t.avg_steps(),
       tokens_said(t.out),

@@ -3508,7 +3508,20 @@ pub(crate) fn turn_with(
         (Err(e), _) => Err(e),
         (Ok(()), Some(r)) => Ok(r),
         (Ok(()), None) => {
-          let model = crate::modelset::named(&s, Some(&place), model.as_deref()).await;
+          // A thread with no model of its own yet (a new chat started for
+          // this node from another) draws as a chat typed here does.
+          let model = match model.as_deref() {
+            None => {
+              crate::modelset::draw(
+                &s,
+                Some(&place),
+                "default",
+                crate::modelset::Lane::Interactive,
+              )
+              .await
+            }
+            m => crate::modelset::named(&s, Some(&place), m).await,
+          };
           let resolved = s.config.resolve_authenticated(&s.data, Some(&model)).await;
           // The model it runs on is the thread's, unless one was chosen.
           if let Ok((_, provider, m)) = &resolved

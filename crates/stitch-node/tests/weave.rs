@@ -4923,6 +4923,11 @@ async fn a_spawn_naming_no_model_inherits_its_spawners() {
     "{said}"
   );
   assert!(said.contains("inherit (default: reserved)"), "{said}");
+  // Every chat here named its model: none reads as drawn.
+  assert!(
+    said.contains("\n  picked ") && !said.contains("\n  drawn "),
+    "{said}"
+  );
   assert!(
     said.contains("anthropic/claude-sonnet-9") && said.contains("(from anthropic/claude-kept-1)"),
     "{said}"
@@ -4987,7 +4992,12 @@ async fn a_role_with_several_models_is_drawn_in_turn() {
   let chats = ["ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX"];
   let mut scripts: Vec<(&str, Vec<String>)> = chats
     .iter()
-    .map(|k| (*k, vec![answer("Hi."), answer("Again.")]))
+    .map(|k| {
+      (
+        *k,
+        vec![answer("Hi."), answer("Again."), answer("Switched.")],
+      )
+    })
     .collect();
   scripts.push((
     "GO",
@@ -5092,14 +5102,15 @@ async fn a_role_with_several_models_is_drawn_in_turn() {
     ),
     after
   );
-  // A client that sends the model it was shown takes it from the bag too.
+  // A model picked by name is a pick, even the very one shown: the bag
+  // stays where it was.
   let next = shown(&mut c).await;
   let mut req = global_chat(None, "FIVE: hello");
   if let Request::Chat { model, .. } = &mut req {
     *model = Some(next.clone());
   }
   c.chat(&req, |_| None).await.unwrap();
-  assert_ne!(shown(&mut c).await, next);
+  assert_eq!(shown(&mut c).await, next);
   // The role picked for a chat draws too, and the thread keeps the model.
   let next = shown(&mut c).await;
   let mut req = global_chat(None, "SIX: hello");
@@ -5148,18 +5159,38 @@ async fn a_role_with_several_models_is_drawn_in_turn() {
   assert!(ups.len() >= 2, "{ups:?}");
   assert_eq!(shown(&mut c).await, before, "the chats' bag is its own");
 
-  // The stats tell the chats whose model was drawn from the one picked.
+  // The stats tell the chats whose model was drawn from those picked, by
+  // the model each started on: one switched later stays where it started.
+  let mut req = global_chat(Some(threads[0].clone()), "switch");
+  if let Request::Chat { model, .. } = &mut req {
+    *model = Some("anthropic/claude-haiku-5-5".into());
+  }
+  c.chat(&req, |_| None).await.unwrap();
+  assert_eq!(of(&sent, "ONE")[2]["model"], "claude-haiku-5-5");
   let said = model_settings(&mut c, json!({"action": "stats"})).await;
-  let chats = said
+  let chats: Vec<Vec<&str>> = said
     .split("\nchats, last 30 days: ")
     .nth(1)
-    .unwrap_or_default();
-  assert!(chats.starts_with("7 "), "{said}");
-  assert_eq!(chats.matches("\n  drawn ").count(), 3, "{said}");
-  assert!(
-    chats.contains("\n  picked  anthropic/claude-sonnet-9"),
-    "{said}"
-  );
+    .unwrap_or_default()
+    .lines()
+    .skip(1)
+    .map(|l| l.split_whitespace().collect())
+    .collect();
+  let count = |how: &str, model: &str| {
+    chats
+      .iter()
+      .find(|l| l[0] == how && l[1] == model)
+      .map_or(0, |l| l[2].parse::<u32>().unwrap())
+  };
+  assert!(said.contains("\nchats, last 30 days: 7 "), "{said}");
+  // ONE to FOUR and SIX drew; FIVE and GO named theirs.
+  let drawn: u32 = pool.iter().map(|m| count("drawn", m)).sum();
+  assert_eq!(drawn, 5, "{said}");
+  assert!(pool.iter().all(|m| count("drawn", m) >= 1), "{said}");
+  let picked: u32 = pool.iter().map(|m| count("picked", m)).sum();
+  assert_eq!(picked, 2, "{said}");
+  assert!(!said.contains("claude-haiku-5-5"), "{said}");
+  assert!(!said.contains("(unrecorded)"), "{said}");
 
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
