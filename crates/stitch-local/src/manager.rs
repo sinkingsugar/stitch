@@ -179,9 +179,13 @@ impl Store {
 
 /// The fair queue: one holder at a time, the lowest (priority, arrival)
 /// next.
+/// The queue's state: whether one holds it, who waits (priority,
+/// arrival), and the last arrival number.
+type QueueState = (bool, BTreeSet<(Priority, u64)>, u64);
+
 #[derive(Default)]
 struct Queue {
-  state: Mutex<(bool, BTreeSet<(Priority, u64)>, u64)>,
+  state: Mutex<QueueState>,
   notify: Notify,
 }
 

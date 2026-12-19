@@ -2595,13 +2595,10 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
       };
       let model = fetch(&source)?;
       let mmproj = mmproj.as_deref().map(&mut fetch).transpose()?;
-      let gpu_layers = match gpu_layers.as_deref() {
-        None => None,
-        Some(n) => Some(match n.parse::<i64>() {
-          Ok(n) => toml::Value::Integer(n),
-          Err(_) => toml::Value::String(n.to_owned()),
-        }),
-      };
+      let gpu_layers = gpu_layers.as_deref().map(|n| match n.parse::<i64>() {
+        Ok(n) => toml::Value::Integer(n),
+        Err(_) => toml::Value::String(n.to_owned()),
+      });
       let m = Manifest {
         engine: stitch_local::engines::LLAMA.into(),
         format: "gguf".into(),

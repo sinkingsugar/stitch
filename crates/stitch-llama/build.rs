@@ -133,6 +133,23 @@ fn main() {
   // The chat engine's adapter (adapter/engine.cpp) over the server core,
   // built with the crate (not cached with llama.cpp) and linked before
   // the libraries it uses.
+  // Built for the deployment target the libraries are (cc reads it from
+  // the environment; unset, it takes the SDK's own, newer than the
+  // devices the app supports: "built for newer iOS version (27.2) than
+  // being linked (16.4)").
+  let deploy = match (os.as_str(), &mobile) {
+    ("macos", _) => Some((
+      "MACOSX_DEPLOYMENT_TARGET",
+      std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".into()),
+    )),
+    ("ios", Some((_, _, min, _))) => Some(("IPHONEOS_DEPLOYMENT_TARGET", min.clone())),
+    ("visionos", Some((_, _, min, _))) => Some(("XROS_DEPLOYMENT_TARGET", min.clone())),
+    _ => None,
+  };
+  if let Some((var, min)) = deploy {
+    // SAFETY: the build script is single-threaded here.
+    unsafe { std::env::set_var(var, min) };
+  }
   let mut adapter = cc::Build::new();
   adapter
     .cpp(true)

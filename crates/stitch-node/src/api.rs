@@ -2704,6 +2704,7 @@ mod wire_tests {
       },
       ScreenNotice(s("switched")),
       ScreenEnded(s("done")),
+      ModelStatus(s("loading")),
       ChatDone {
         thread: s("t"),
         segment: s("s"),

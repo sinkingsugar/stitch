@@ -306,11 +306,14 @@ fn read_exact(r: &mut impl Read, n: usize) -> std::io::Result<Vec<u8>> {
   Ok(v)
 }
 
+/// A frame read: its header and its attachments.
+pub type Frame<T> = (T, Vec<Vec<u8>>);
+
 /// Reads one frame; `None` at a clean end of the stream.
 pub fn read_frame<T: DeserializeOwned>(
   r: &mut impl Read,
   limits: &Limits,
-) -> Result<Option<(T, Vec<Vec<u8>>)>, FrameError> {
+) -> Result<Option<Frame<T>>, FrameError> {
   let Some(len) = read_u32(r)? else {
     return Ok(None);
   };
