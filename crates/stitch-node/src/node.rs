@@ -5003,20 +5003,33 @@ async fn chat_steered(
     .resolve_authenticated(&s.data, Some(&model))
     .await?;
   let full_model = format!("{provider_name}/{model}");
+  // A model shown from a role's pool (`chat_model`: none picked for a
+  // thread with none of its own, or the role picked) is taken from the
+  // user's bag as its turn starts, so the next chat is shown another; so
+  // is the one a client sent for a new chat when it is what it was shown
+  // (design §2.7, "Pools"). The thread keeps the model, never the role.
+  let role = match (picked.as_deref(), &thread) {
+    (Some(role @ ("default" | "quick")), _) => Some(role),
+    (Some(_), Some(_)) => None,
+    (Some(_), None) => Some("default"),
+    (None, None) => Some("default"),
+    (None, Some(t)) => crate::modelset::thread_own(s, t)
+      .await
+      .is_none()
+      .then_some("default"),
+  };
+  if let Some(role) = role {
+    crate::modelset::taken(s, &place, role, &full_model).await;
+  }
   // The model picked is the thread's from now, kept before it may compact
   // below: its summary, and the thread it continues in, are on it, not on
   // the model it had (a model out of usage the user just switched away
   // from failed the compaction, so the turn never ran on the one picked).
   // A new chat's thread keeps it below, once its ID is chosen.
-  if let (Some(t), Some(picked)) = (&thread, &picked) {
-    let kept = if crate::modelset::ALIASES.contains(&picked.as_str()) {
-      picked
-    } else {
-      &full_model
-    };
-    if let Err(e) = crate::meta::keep_model_in(s, &root, t, kept) {
-      eprintln!("thread {t}: its model not kept: {e}");
-    }
+  if let (Some(t), Some(_)) = (&thread, &picked)
+    && let Err(e) = crate::meta::keep_model_in(s, &root, t, &full_model)
+  {
+    eprintln!("thread {t}: its model not kept: {e}");
   }
   // Past its share of the model's window: it continues in a new thread,
   // from a summary and its last messages.
@@ -5093,13 +5106,8 @@ async fn chat_steered(
   // a turn a restart (or a failure) cuts never reaches its end, and the
   // client forgets a new chat's pick once its stream ends, so the next
   // turn ran on the default.
-  if let Some(picked) = &picked {
-    let kept = if crate::modelset::ALIASES.contains(&picked.as_str()) {
-      picked
-    } else {
-      &full_model
-    };
-    if let Err(e) = crate::meta::keep_model_in(s, &root, this, kept) {
+  if picked.is_some() {
+    if let Err(e) = crate::meta::keep_model_in(s, &root, this, &full_model) {
       eprintln!("thread {this}: its model not kept: {e}");
     }
   } else if let Err(e) = crate::meta::keep_ran_on(s, &root, this, &full_model) {
@@ -5408,15 +5416,10 @@ async fn chat_steered(
         // types and other nodes continuing it run on it. Kept as the turn
         // started (above); again here for the thread it ended in, when it
         // compacted into a new one (no write when it already is).
-        if let Some(picked) = &picked {
-          let kept = if crate::modelset::ALIASES.contains(&picked.as_str()) {
-            picked
-          } else {
-            &full_model
-          };
-          if let Err(e) = crate::meta::keep_model(s, &o.thread, kept) {
-            eprintln!("thread {}: its model not kept: {e}", o.thread);
-          }
+        if picked.is_some()
+          && let Err(e) = crate::meta::keep_model(s, &o.thread, &full_model)
+        {
+          eprintln!("thread {}: its model not kept: {e}", o.thread);
         }
         let mut done = o.clone();
         if s.memory.available() {

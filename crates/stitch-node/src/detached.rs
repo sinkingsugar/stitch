@@ -2006,8 +2006,9 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
   selection.profiles.extend(spec.profile.clone());
   let context = s.context(&place, start.as_deref(), &selection, Some(&id));
   let folder = s.folder_of(&place, spec.cwd.as_deref());
-  // As named (`quick`, `default`, or none: the user's, for its place).
-  let full_model = crate::modelset::named(s, Some(&place), spec.model.as_deref()).await;
+  // As named: a role (`quick`, `default`, or none: the default) draws
+  // from its pool for the place, and the thread keeps what it drew.
+  let full_model = crate::modelset::drawn(s, Some(&place), spec.model.as_deref()).await;
   let (provider, provider_name, model) = s
     .config
     .resolve_authenticated(&s.data, Some(&full_model))
@@ -3475,7 +3476,7 @@ pub(crate) fn turn_with(
       // turn.
       let chosen = match picked.as_deref() {
         Some(m) => {
-          let resolved = crate::modelset::named(&s, Some(&place), Some(m)).await;
+          let resolved = crate::modelset::picked(&s, Some(&place), m).await;
           match s
             .config
             .resolve_authenticated(&s.data, Some(&resolved))
@@ -3483,12 +3484,7 @@ pub(crate) fn turn_with(
           {
             Ok(r) => {
               let full = format!("{}/{}", r.1, r.2);
-              let kept = if crate::modelset::ALIASES.contains(&m) {
-                m
-              } else {
-                &full
-              };
-              if let Err(e) = crate::meta::keep_model(&s, &thread, kept) {
+              if let Err(e) = crate::meta::keep_model(&s, &thread, &full) {
                 eprintln!("thread {thread}: its model not kept: {e}");
               }
               Some(r)

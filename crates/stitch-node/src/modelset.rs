@@ -681,7 +681,195 @@ pub(crate) async fn chat_model(
     Some(t) if model.is_none() => thread_own(s, t).await,
     _ => None,
   };
-  named(s, Some(place), model.or(inherited.as_deref())).await
+  match (model, inherited.as_deref()) {
+    // No model of its own yet, or a role picked for it now: the next of
+    // that role's pool, shown and not taken (`taken` takes it as the turn
+    // starts). An alias a thread kept from before follows its role (`named`).
+    (None, None) => peek(s, Some(place), "default", Lane::Interactive).await,
+    (Some(role @ ("default" | "quick")), _) => peek(s, Some(place), role, Lane::Interactive).await,
+    (m, own) => named(s, Some(place), m.or(own)).await,
+  }
+}
+
+// ---------------------------------------------------------------------
+// Pools (design §2.7, "Pools"): a role may hold several models, drawn in
+// turn by new threads (`modelbag`).
+
+pub(crate) use crate::modelbag::Lane;
+
+/// The synced models of `role`: its `models` list, else its one `model`.
+fn synced_pool(s: &Shared, role: &str) -> Vec<String> {
+  let Some((f, _)) =
+    standing(&s.state().index.lock().expect("index lock"), CHOICE, "role").remove(role)
+  else {
+    return Vec::new();
+  };
+  let list: Vec<String> = f
+    .get("models")
+    .and_then(Value::as_array)
+    .map(|l| {
+      l.iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+    })
+    .unwrap_or_default();
+  if list.is_empty() {
+    f.get("model")
+      .and_then(Value::as_str)
+      .map(str::to_owned)
+      .into_iter()
+      .collect()
+  } else {
+    list
+  }
+}
+
+/// The pool of `role` (`default` or `quick`) for `place`: the models a new
+/// thread there draws from, those this node runs. One model unless the
+/// synced choice lists several and neither the place nor this node's
+/// `config.toml` sets its own (each sets one); never empty.
+pub(crate) async fn pool(s: &Shared, place: Option<&Place>, role: &str) -> Vec<String> {
+  let one = || async {
+    vec![match role {
+      "quick" => quick_model(s, place).await,
+      _ => default_model(s, place).await,
+    }]
+  };
+  let own = place.is_some_and(|p| {
+    let models = s.place_files(p).settings.models;
+    match role {
+      "quick" => models.quick.is_some(),
+      _ => models.default.is_some(),
+    }
+  });
+  if own || node_own(s, role).is_some() {
+    return one().await;
+  }
+  let listed = synced_pool(s, role);
+  if listed.len() < 2 {
+    return one().await;
+  }
+  let mut out: Vec<String> = Vec::new();
+  for m in listed {
+    if !out.contains(&m) && runnable(s, &m).await {
+      out.push(m);
+    }
+  }
+  if out.is_empty() { one().await } else { out }
+}
+
+/// The model the next new thread of `lane` draws for `role` in `place`,
+/// not taken: what a client shows before a chat starts.
+pub(crate) async fn peek(s: &Shared, place: Option<&Place>, role: &str, lane: Lane) -> String {
+  let pool = pool(s, place, role).await;
+  if pool.len() < 2 {
+    return pool.into_iter().next().unwrap_or_default();
+  }
+  crate::modelbag::with(&s.data, role, lane, |bag, pick| bag.peek(&pool, pick))
+    .unwrap_or_else(|| pool[0].clone())
+}
+
+/// Draws the model of a new thread of `lane` for `role` in `place`.
+pub(crate) async fn draw(s: &Shared, place: Option<&Place>, role: &str, lane: Lane) -> String {
+  let pool = pool(s, place, role).await;
+  if pool.len() < 2 {
+    return pool.into_iter().next().unwrap_or_default();
+  }
+  crate::modelbag::with(&s.data, role, lane, |bag, pick| {
+    bag.draw(&pool, &|_| true, pick)
+  })
+  .unwrap_or_else(|| pool[0].clone())
+}
+
+/// A model as an agent's or a schedule's new thread gets it: a role's
+/// name (or none: the default) draws from its pool; else the model named.
+pub(crate) async fn drawn(s: &Shared, place: Option<&Place>, model: Option<&str>) -> String {
+  match model {
+    None | Some("default") => draw(s, place, "default", Lane::Delegated).await,
+    Some("quick") => draw(s, place, "quick", Lane::Delegated).await,
+    Some(m) => m.to_owned(),
+  }
+}
+
+/// A model the user's client picked for a thread with a message (a
+/// `send`, an interjection): a role's name draws from its pool, as a new
+/// chat on it would, and the model drawn is the thread's (never the name:
+/// only a pick moves a thread, not its role changing); else the model.
+pub(crate) async fn picked(s: &Shared, place: Option<&Place>, model: &str) -> String {
+  match model {
+    role @ ("default" | "quick") => draw(s, place, role, Lane::Interactive).await,
+    m => m.to_owned(),
+  }
+}
+
+/// A chat's turn starts on `model`, which `chat_model` showed for `role`:
+/// taken from the user's bag when it is still its next (so the next chat
+/// is shown another). Whether `model` was that role's draw: also when the
+/// pool is that one model.
+pub(crate) async fn taken(s: &Shared, place: &Place, role: &str, model: &str) -> bool {
+  let pool = pool(s, Some(place), role).await;
+  if pool.len() < 2 {
+    return pool.first().is_some_and(|m| m == model);
+  }
+  crate::modelbag::with(&s.data, role, Lane::Interactive, |bag, _| {
+    bag.take(&pool, model)
+  })
+}
+
+/// Moves the user's bag of `role` on from the model shown (a reroll on a
+/// chat not started); the one shown now.
+pub(crate) async fn reroll(s: &Shared, place: Option<&Place>, role: &str) -> String {
+  let pool = pool(s, place, role).await;
+  if pool.len() < 2 {
+    return pool.into_iter().next().unwrap_or_default();
+  }
+  crate::modelbag::with(&s.data, role, Lane::Interactive, |bag, pick| {
+    bag.skip(&pool, pick);
+    bag.peek(&pool, pick)
+  })
+  .unwrap_or_else(|| pool[0].clone())
+}
+
+/// A model's family, by its name whatever the provider that routes it
+/// (`anthropic/claude-opus-5-5` and `openrouter/anthropic/claude-opus-5.5`
+/// are both `claude`): the name's first word.
+pub(crate) fn family(model: &str) -> &str {
+  let name = model.rsplit('/').next().unwrap_or(model);
+  name
+    .split(|c: char| !c.is_ascii_alphabetic())
+    .next()
+    .unwrap_or(name)
+}
+
+/// What a spawn asking for `different` gets (an independent look): a
+/// model of the default pool among `allowed` (the target node runs
+/// it, the user's reservations let it), of another family than `own`, the
+/// spawner's; else another model than `own` (`same-family`); else none,
+/// the default there (`none-other`). With why it is less than asked.
+pub(crate) async fn different(
+  s: &Shared,
+  place: Option<&Place>,
+  own: &str,
+  allowed: &[String],
+) -> (Option<String>, Option<&'static str>) {
+  let allowed = |m: &str| allowed.iter().any(|a| a == m);
+  let pool = pool(s, place, "default").await;
+  let take = |fits: &dyn Fn(&str) -> bool| {
+    if pool.len() < 2 {
+      return pool.first().filter(|m| fits(m)).cloned();
+    }
+    crate::modelbag::with(&s.data, "default", Lane::Delegated, |bag, pick| {
+      bag.draw(&pool, fits, pick)
+    })
+  };
+  if let Some(m) = take(&|m| allowed(m) && family(m) != family(own)) {
+    return (Some(m), None);
+  }
+  if let Some(m) = take(&|m| allowed(m) && m != own) {
+    return (Some(m), Some("same-family"));
+  }
+  (None, Some("none-other"))
 }
 
 /// Best-effort effective model for a peer that could not answer
@@ -746,6 +934,15 @@ pub struct Input {
   pub reserved: Option<bool>,
   #[serde(default)]
   pub model: Option<String>,
+  /// `default`, `quick`: more models, a pool with `model` (design §2.7).
+  #[serde(default)]
+  pub models: Vec<String>,
+  /// `reroll`: the role (default `default`).
+  #[serde(default)]
+  pub role: Option<String>,
+  /// `reroll`: the place (its name), as `Request::EffectiveModel` takes it.
+  #[serde(default)]
+  pub place: Option<String>,
   #[serde(default)]
   pub unset: bool,
   /// `ls`: the models of this node instead.
@@ -815,6 +1012,19 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       if here {
         // Another node's is not asked for (nor is its quick model).
         out.insert(at, format!("utility: {utility}"));
+        // A role with several models: what new threads here draw from.
+        for (i, role) in ["quick", "default"].into_iter().enumerate() {
+          let pool = pool(s, None, role).await;
+          if pool.len() > 1 {
+            out.insert(
+              at - i,
+              format!(
+                "{role} pool: {} (each new thread draws one in turn)",
+                pool.join(", ")
+              ),
+            );
+          }
+        }
         for role in ["default", "quick", "utility"] {
           if let Some(m) = node_own(s, role) {
             out.push(format!(
@@ -835,7 +1045,12 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       } else {
         out.push("set for every node:".into());
         for (role, (f, node)) in choices {
-          let m = f.get("model").and_then(Value::as_str).unwrap_or("");
+          let pool = synced_pool(s, &role).join(", ");
+          let m = if pool.is_empty() {
+            f.get("model").and_then(Value::as_str).unwrap_or("")
+          } else {
+            &pool
+          };
           out.push(format!("  {role}: {m}  (set on {node})"));
         }
         for (p, (f, node)) in patterns {
@@ -890,15 +1105,31 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
           }
         )]);
       }
-      match input.model.as_deref().filter(|m| !m.trim().is_empty()) {
+      let mut asked: Vec<String> = Vec::new();
+      for m in input.model.iter().chain(&input.models) {
+        let m = m.trim();
+        if !m.is_empty() && !asked.iter().any(|a| a == m) {
+          asked.push(m.to_owned());
+        }
+      }
+      match asked.first().map(|_| asked.join(", ")) {
         Some(m) => {
-          if !m.contains('/') {
+          if let Some(bad) = asked.iter().find(|m| !m.contains('/')) {
             return Err(Error::Config(format!(
-              "`{m}`: name a model as provider/model"
+              "`{bad}`: name a model as provider/model"
             )));
           }
-          publish_choice(s, role, Some(m))?;
-          let mut out = vec![format!("{role}: {m} (every node)")];
+          if asked.len() > 1 && role == "utility" {
+            return Err(Error::Config(
+              "the utility model is one model: no thread draws it".into(),
+            ));
+          }
+          publish_choice(s, role, Some(&asked))?;
+          let mut out = vec![if asked.len() > 1 {
+            format!("{role}: {m} (every node; each new thread draws one in turn)")
+          } else {
+            format!("{role}: {m} (every node)")
+          }];
           if let Some(own) = node_own(s, role) {
             out.push(format!(
               "this node keeps its own: {own} ({role}_model in config.toml)"
@@ -906,7 +1137,10 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
           }
           Ok(out)
         }
-        None => Ok(vec![match (node_own(s, role), synced(s, role)) {
+        None => Ok(vec![match (
+          node_own(s, role),
+          Some(synced_pool(s, role).join(", ")).filter(|p| !p.is_empty()),
+        ) {
           (Some(own), every) => format!(
             "{role}: {own} (this node's config.toml; every node: {})",
             every.as_deref().unwrap_or("none set")
@@ -932,6 +1166,19 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       }
       let rows = stat_rows(&index(), days)?;
       Ok(stats_lines(&rows, days))
+    }
+    // A chat not started is shown the next model of its role's pool:
+    // moves on to another (the user's bag here), and says it.
+    "reroll" => {
+      let role = input.role.as_deref().unwrap_or("default");
+      if !ALIASES.contains(&role) {
+        return Err(Error::Config(format!("no role `{role}`: default or quick")));
+      }
+      let place = match input.place.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) => Some(s.place_named(p)?.1),
+        None => None,
+      };
+      Ok(vec![reroll(s, place.as_ref(), role).await])
     }
     other => Err(Error::Config(format!(
       "no action `{other}`: ls, stats, set, rm, default, quick or utility"
@@ -1202,12 +1449,21 @@ fn publish_setting(s: &Shared, pattern: &str, settings: Option<&ModelSettings>) 
 }
 
 /// Writes the model of `role` (`None`: removed) for every node.
-fn publish_choice(s: &Shared, role: &str, model: Option<&str>) -> Result<()> {
+fn publish_choice(s: &Shared, role: &str, model: Option<&[String]>) -> Result<()> {
   let mut draft = Draft::new(CHOICE, Author::user(s.state().node.clone()))?.field("role", role)?;
   draft = match model {
-    Some(m) => draft
-      .field("model", m)?
-      .body(format!("# The {role} model: {m}\n")),
+    // A pool: `models`, with `model` its first for a node that reads only
+    // that (it then runs every thread on the first).
+    Some(pool) if pool.len() > 1 => draft
+      .field("model", pool[0].as_str())?
+      .field("models", pool.to_vec())?
+      .body(format!("# The {role} models: {}\n", pool.join(", "))),
+    Some(pool) => {
+      let m = pool.first().map(String::as_str).unwrap_or_default();
+      draft
+        .field("model", m)?
+        .body(format!("# The {role} model: {m}\n"))
+    }
     None => draft
       .field("removed", true)?
       .body(format!("# The {role} model unset\n")),
@@ -1633,6 +1889,16 @@ mod tests {
       pick_quick("anthropic/claude-opus-5-5", &always).0,
       "anthropic/claude-sonnet-5-5"
     );
+  }
+
+  #[test]
+  fn a_models_family_is_its_names_first_word() {
+    assert_eq!(family("anthropic/claude-opus-5-5"), "claude");
+    assert_eq!(family("openrouter/anthropic/claude-opus-5.5"), "claude");
+    assert_eq!(family("antigravity/gemini-4-neon"), "gemini");
+    assert_eq!(family("gemini/gemini-3.1-pro-preview"), "gemini");
+    assert_eq!(family("openai/gpt-6.3-astra"), "gpt");
+    assert_eq!(family("ollama/x"), "x");
   }
 
   #[test]

@@ -2205,18 +2205,22 @@ enum ModelCommand {
   /// The default model, for every node (alone: says it); a node's
   /// `config.toml` `default_model` wins on it, a project's
   /// `.stitch/settings.toml` `[models] default` in it.
+  ///
+  /// Several models make a pool: each new thread draws one in turn (every
+  /// model once before any comes again) and keeps it.
   Default {
-    /// `provider/model`.
-    model: Option<String>,
+    /// `provider/model`; several: a pool.
+    model: Vec<String>,
     #[arg(long, conflicts_with = "model")]
     unset: bool,
   },
   /// The quick model agents spawn quick work on (`model: "quick"`), for
   /// every node (alone: says it); a node's `quick_model` wins on it,
   /// `[models] quick` of a project in it.
+  /// Several models make a pool, as for the default.
   Quick {
-    /// `provider/model`.
-    model: Option<String>,
+    /// `provider/model`; several: a pool.
+    model: Vec<String>,
     #[arg(long, conflicts_with = "model")]
     unset: bool,
   },
@@ -5881,10 +5885,10 @@ fn run(cli: Cli) -> Result<()> {
       let input = match cmd {
         ModelCommand::Ls { node } => serde_json::json!({"action": "ls", "node": node}),
         ModelCommand::Default { model, unset } => {
-          serde_json::json!({"action": "default", "model": model, "unset": unset})
+          serde_json::json!({"action": "default", "models": model, "unset": unset})
         }
         ModelCommand::Quick { model, unset } => {
-          serde_json::json!({"action": "quick", "model": model, "unset": unset})
+          serde_json::json!({"action": "quick", "models": model, "unset": unset})
         }
         ModelCommand::Utility { model, unset } => {
           serde_json::json!({"action": "utility", "model": model, "unset": unset})

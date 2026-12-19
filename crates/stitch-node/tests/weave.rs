@@ -4961,6 +4961,197 @@ async fn a_spawn_naming_no_model_inherits_its_spawners() {
   node.wait().await.unwrap();
 }
 
+/// The model a new chat is shown (`Request::EffectiveModel`).
+async fn shown(c: &mut Client) -> String {
+  let req = Request::EffectiveModel {
+    thread: None,
+    place: None,
+    cwd: None,
+    model: None,
+    node: None,
+  };
+  match c.request(&req).await.unwrap() {
+    Reply::Lines(l) => l[0].clone(),
+    other => panic!("{other:?}"),
+  }
+}
+
+/// A role with several models is a pool (design §2.7, "Pools"): each new
+/// chat draws one in turn and keeps it, a client is shown the next one
+/// without taking it, a reroll moves on, agents' spawns draw from a round
+/// of their own, and `different` gets a model of another family.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_with_several_models_is_drawn_in_turn() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let chats = ["ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX"];
+  let mut scripts: Vec<(&str, Vec<String>)> = chats
+    .iter()
+    .map(|k| (*k, vec![answer("Hi."), answer("Again.")]))
+    .collect();
+  scripts.push((
+    "GO",
+    vec![
+      tool_call(
+        "s1",
+        "spawn",
+        json!({"goal": "OTHER: review it", "model": "different", "tools": false}),
+      ),
+      tool_call(
+        "s2",
+        "spawn",
+        json!({"goal": "UP1: settle it", "model": "default", "tools": false}),
+      ),
+      tool_call(
+        "s3",
+        "spawn",
+        json!({"goal": "UP2: settle it", "model": "default", "tools": false}),
+      ),
+      tool_call(
+        "s4",
+        "spawn",
+        json!({"goal": "UP3: settle it", "model": "default", "tools": false}),
+      ),
+      answer("Spawned."),
+    ],
+  ));
+  for k in ["OTHER", "UP1", "UP2", "UP3"] {
+    scripts.push((k, vec![answer("Done.")]));
+  }
+  let (node, mut c, sent) = alone(&d, scripts).await;
+  let pool = [
+    "anthropic/claude-opus-5",
+    "anthropic/claude-sonnet-9",
+    "anthropic/gpt-like-1",
+  ];
+  let said = model_settings(&mut c, json!({"action": "default", "models": pool})).await;
+  assert!(
+    said.starts_with(
+      "default: anthropic/claude-opus-5, anthropic/claude-sonnet-9, anthropic/gpt-like-1 (every \
+       node; each new thread draws one in turn)"
+    ),
+    "{said}"
+  );
+  let said = model_settings(&mut c, json!({"action": "ls"})).await;
+  assert!(
+    said.contains("\ndefault pool: anthropic/claude-opus-5, "),
+    "{said}"
+  );
+  // Older nodes read `model`: the first.
+  let index = || Index::open(&d.join("node").join("index.sqlite")).unwrap();
+  let choice = index().records(Some("model-choice")).unwrap();
+  assert_eq!(choice[0].fields["model"], json!(pool[0]));
+  assert_eq!(choice[0].fields["models"], json!(pool));
+
+  // Shown, twice the same: looking takes nothing. Then the chat runs on it.
+  let mut ran = Vec::new();
+  let mut threads = Vec::new();
+  for k in &chats[..3] {
+    let next = shown(&mut c).await;
+    assert_eq!(shown(&mut c).await, next);
+    let Reply::ChatDone { thread, .. } = c
+      .chat(&global_chat(None, &format!("{k}: hello")), |_| None)
+      .await
+      .unwrap()
+    else {
+      panic!()
+    };
+    let model = of(&sent, k)[0]["model"].as_str().unwrap().to_owned();
+    assert_eq!(format!("anthropic/{model}"), next, "{k}");
+    ran.push(next);
+    threads.push(thread);
+  }
+  // A round: every model once.
+  let mut round = ran.clone();
+  round.sort();
+  assert_eq!(round, pool);
+  // A thread keeps what it drew: its next turn, with the bag moved on.
+  c.chat(&global_chat(Some(threads[0].clone()), "more"), |_| None)
+    .await
+    .unwrap();
+  assert_eq!(
+    format!(
+      "anthropic/{}",
+      of(&sent, "ONE")[1]["model"].as_str().unwrap()
+    ),
+    ran[0]
+  );
+  // A reroll moves on to another model; the chat then runs on that one.
+  let before = shown(&mut c).await;
+  assert_ne!(before, ran[2], "none twice in a row");
+  let after = model_settings(&mut c, json!({"action": "reroll"})).await;
+  assert_ne!(after, before);
+  assert_eq!(shown(&mut c).await, after);
+  c.chat(&global_chat(None, "FOUR: hello"), |_| None)
+    .await
+    .unwrap();
+  assert_eq!(
+    format!(
+      "anthropic/{}",
+      of(&sent, "FOUR")[0]["model"].as_str().unwrap()
+    ),
+    after
+  );
+  // A client that sends the model it was shown takes it from the bag too.
+  let next = shown(&mut c).await;
+  let mut req = global_chat(None, "FIVE: hello");
+  if let Request::Chat { model, .. } = &mut req {
+    *model = Some(next.clone());
+  }
+  c.chat(&req, |_| None).await.unwrap();
+  assert_ne!(shown(&mut c).await, next);
+  // The role picked for a chat draws too, and the thread keeps the model.
+  let next = shown(&mut c).await;
+  let mut req = global_chat(None, "SIX: hello");
+  if let Request::Chat { model, .. } = &mut req {
+    *model = Some("default".into());
+  }
+  let Reply::ChatDone { thread, .. } = c.chat(&req, |_| None).await.unwrap() else {
+    panic!()
+  };
+  assert_eq!(
+    format!(
+      "anthropic/{}",
+      of(&sent, "SIX")[0]["model"].as_str().unwrap()
+    ),
+    next
+  );
+  let kept = index()
+    .current_user_value(&thread.parse().unwrap(), "model")
+    .unwrap()
+    .unwrap();
+  assert_eq!(kept.value, json!(next), "the model, not the role");
+
+  // Agents' spawns: `different` is of another family than the spawner's,
+  // and `default` draws a round of its own, the chats' left alone.
+  let before = shown(&mut c).await;
+  let mut req = global_chat(None, "GO: split it up");
+  if let Request::Chat { model, .. } = &mut req {
+    *model = Some("anthropic/claude-sonnet-9".into());
+  }
+  c.chat(&req, |_| None).await.unwrap();
+  until("the spawned threads to run", || {
+    ["OTHER", "UP1", "UP2", "UP3"]
+      .iter()
+      .all(|k| !of(&sent, k).is_empty())
+  })
+  .await;
+  assert_eq!(of(&sent, "OTHER")[0]["model"], "gpt-like-1");
+  let mut ups: Vec<String> = ["UP1", "UP2", "UP3"]
+    .iter()
+    .map(|k| format!("anthropic/{}", of(&sent, k)[0]["model"].as_str().unwrap()))
+    .collect();
+  // `different` took one of that round: the three after it hold the two
+  // left of it and the first of the next, each model at least once.
+  ups.sort();
+  ups.dedup();
+  assert!(ups.len() >= 2, "{ups:?}");
+  assert_eq!(shown(&mut c).await, before, "the chats' bag is its own");
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 /// For another node, a spawn naming no model inherits only what that
 /// node's list confirms it runs: one that lists the model runs it; one
 /// that does not, or whose list cannot be had, runs its default, and the
@@ -5259,9 +5450,10 @@ async fn a_thread_keeps_the_model_it_last_ran_on_when_the_default_changes() {
 
 /// Clients display the exact same resolution that a turn uses, without
 /// converting a displayed default into a permanent explicit thread pick
-/// (a thread that ran keeps the model it last ran on, though).
+/// (a thread that ran keeps the model it last ran on, though); a role
+/// picked is a pick of the model it resolves to then.
 #[tokio::test(flavor = "multi_thread")]
-async fn effective_models_follow_roles_but_preserve_deliberate_picks() {
+async fn effective_models_show_roles_and_a_thread_keeps_its_model() {
   let dir = tempfile::tempdir().unwrap();
   let (node, mut c, sent) = alone(dir.path(), vec![("PLAIN", vec![answer("Hi."); 5])]).await;
   let effective = |thread: Option<&str>, model: Option<&str>| Request::EffectiveModel {
@@ -5317,7 +5509,9 @@ async fn effective_models_follow_roles_but_preserve_deliberate_picks() {
     panic!()
   };
   assert_eq!(lines, ["anthropic/claude-sonnet-5-5"]);
-  // Follow default deliberately replaces that fixed choice, durably.
+  // The role picked draws from its pool and the thread keeps the model
+  // drawn, not the role (design §2.7, "Pools"): the default changing
+  // after does not move it.
   if let Request::Chat { model, .. } = &mut picked {
     *model = Some("default".into());
   }
@@ -5330,11 +5524,11 @@ async fn effective_models_follow_roles_but_preserve_deliberate_picks() {
   let Reply::Lines(lines) = c.request(&effective(Some(&thread), None)).await.unwrap() else {
     panic!()
   };
-  assert_eq!(lines, ["anthropic/claude-haiku-5-5"]);
+  assert_eq!(lines, ["anthropic/claude-opus-5"]);
   c.chat(&global_chat(Some(thread.clone()), "PLAIN follow"), |_| None)
     .await
     .unwrap();
-  assert_eq!(of(&sent, "PLAIN")[3]["model"], "claude-haiku-5-5");
+  assert_eq!(of(&sent, "PLAIN")[3]["model"], "claude-opus-5");
   // Quick falls back to default until set, and a local explicit override wins.
   let Reply::Lines(lines) = c
     .request(&effective(Some(&thread), Some("quick")))

@@ -26,7 +26,9 @@ summary) is spawned with `model: \"quick\"`, however large. Work that needs desi
 investigation or independent judgement leaves the model out: it then runs on your own \
 model. When quick work exposes an unresolved design decision, or fails twice, it goes to \
 the user's default model (`model: \"default\"`: from a quick thread, leaving the model out \
-only hands it to another one) or back to whoever asked, not to another quick thread.
+only hands it to another one) or back to whoever asked, not to another quick thread. \
+For an independent look at work of your own (a review, a second opinion), `model: \
+\"different\"` picks a model of another family than yours among the user's.
 - A spawned thread can recall memory but is not remembered. Spawn with `remember: true` \
 for investigation, debugging and design work whose lessons (what failed, why a choice \
 was made, gotchas) a later thread would otherwise rediscover; not for mechanical runs, \
