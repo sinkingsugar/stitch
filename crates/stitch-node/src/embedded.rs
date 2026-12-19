@@ -110,7 +110,7 @@ pub struct Services {
   /// A thread near its model's window is compacted (a summary by the quick
   /// model) and goes on.
   pub compaction: bool,
-  /// New threads are titled by the quick model.
+  /// New threads are titled by the utility model.
   pub titles: bool,
 }
 

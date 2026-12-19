@@ -4698,6 +4698,23 @@ async fn the_users_default_and_quick_models_are_used_by_every_thread() {
   .await;
   assert_eq!(said, "quick: anthropic/claude-haiku-5-5 (every node)");
 
+  // The utility model (internal housekeeping): built-in until set.
+  let said = model_settings(&mut c, json!({"action": "utility"})).await;
+  assert!(said.starts_with("utility: none set ("), "{said}");
+  let said = model_settings(
+    &mut c,
+    json!({"action": "utility", "model": "anthropic/claude-haiku-5-5"}),
+  )
+  .await;
+  assert_eq!(said, "utility: anthropic/claude-haiku-5-5 (every node)");
+  let said = model_settings(&mut c, json!({"action": "ls"})).await;
+  assert!(
+    said.contains("\nutility: anthropic/claude-haiku-5-5\n"),
+    "{said}"
+  );
+  let said = model_settings(&mut c, json!({"action": "utility", "unset": true})).await;
+  assert!(said.starts_with("utility: unset (now "), "{said}");
+
   chat_thread(&mut c, "PLAIN: hello").await;
   assert_eq!(of(&sent, "PLAIN")[0]["model"], "claude-opus-5");
 

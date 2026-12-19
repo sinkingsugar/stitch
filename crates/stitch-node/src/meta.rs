@@ -526,7 +526,7 @@ const TITLE_SYSTEM: &str = "You name conversations. Reply with the title only: 3
 in the conversation's language, no quotes, no final period.";
 
 /// Names a new thread from its first exchange, in the background (by
-/// `[threads] title_model`, else the place's quick model). A title the user gave first
+/// `[threads] title_model`, else the utility model). A title the user gave first
 /// stands.
 pub(crate) fn title_later(
   s: &Arc<Shared>,
@@ -559,8 +559,7 @@ async fn title_now(
     .threads
     .as_ref()
     .and_then(|t| t.title_model.as_deref());
-  let title_model =
-    crate::modelset::named(s, place.as_ref(), Some(configured.unwrap_or("quick"))).await;
+  let title_model = crate::modelset::housekeeping(s, place.as_ref(), configured).await;
   let (provider, _, model) = s
     .config
     .resolve_authenticated(&s.data, Some(&title_model))

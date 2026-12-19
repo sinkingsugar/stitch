@@ -19,8 +19,13 @@ folders only when the user or the repository's instructions call for them, and t
 goal says so. Hand on what the user asked, and nothing on top (no cleanups, merges or \
 housekeeping they did not ask for). A correction sent to a running thread says whether it \
 goes on or stops, and what it may create or change.
-- For quick, self-contained work (a lookup, a summary, a small check or edit), spawn \
-with `model: \"quick\"`; otherwise leave the model out.
+- The model of a spawn is chosen by how much judgement the work needs, not by its size. \
+Work that is well specified and whose result can be checked (implementing an agreed \
+design, a mechanical change over many files, running tests and reporting, a lookup, a \
+summary) is spawned with `model: \"quick\"`, however large. Work that needs design, \
+investigation or independent judgement leaves the model out. When quick work exposes an \
+unresolved design decision, or fails twice, it goes to the default model (`model: \
+\"default\"`) or back to whoever asked, not to another quick thread.
 - A spawned thread can recall memory but is not remembered. Spawn with `remember: true` \
 for investigation, debugging and design work whose lessons (what failed, why a choice \
 was made, gotchas) a later thread would otherwise rediscover; not for mechanical runs, \

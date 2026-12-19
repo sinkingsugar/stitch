@@ -1989,7 +1989,7 @@ impl Memory {
   }
 
   /// After a sleep: condenses the quiet cluster that is due, if any, into
-  /// a gist written by `[memory] gist_model` (else the quick model),
+  /// a gist written by `[memory] gist_model` (else the utility model),
   /// resolved by the host; dropping chaff; whether one was written.
   pub async fn gist(
     &self,

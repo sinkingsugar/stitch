@@ -2220,6 +2220,15 @@ enum ModelCommand {
     #[arg(long, conflicts_with = "model")]
     unset: bool,
   },
+  /// The utility model the node itself uses for housekeeping (titles,
+  /// digests, memory gists); unset: the light tier beside the default, else
+  /// the quick model.
+  Utility {
+    /// `provider/model`.
+    model: Option<String>,
+    #[arg(long, conflicts_with = "model")]
+    unset: bool,
+  },
   /// Set what is given for models matching a pattern (`*` matches
   /// anything): `stitch model set 'anthropic/claude-fable-*' --reserved`.
   Set {
@@ -5869,6 +5878,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         ModelCommand::Quick { model, unset } => {
           serde_json::json!({"action": "quick", "model": model, "unset": unset})
+        }
+        ModelCommand::Utility { model, unset } => {
+          serde_json::json!({"action": "utility", "model": model, "unset": unset})
         }
         ModelCommand::Set {
           pattern,

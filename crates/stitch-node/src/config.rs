@@ -50,6 +50,11 @@ pub struct Config {
   /// synced one, as `default_model` is.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub quick_model: Option<String>,
+  /// This node's utility model (titles, digests, memory gists: internal
+  /// housekeeping no thread runs on): over the synced one, as `quick_model`
+  /// is.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub utility_model: Option<String>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub providers: BTreeMap<String, ProviderConfig>,
   /// The root agent's shell.
@@ -115,7 +120,7 @@ pub struct Config {
   /// conversations waiting on the user.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub loose_ends: Option<LooseEndsSettings>,
-  /// Digests (design §2.25): the per-thread summaries the quick model keeps.
+  /// Digests (design §2.25): the per-thread summaries the utility model keeps.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub digests: Option<DigestSettings>,
   /// The fleet's identity (design §2.6, Peer identity v2): the designated
@@ -221,7 +226,7 @@ pub struct LooseEndsSettings {
 /// ```toml
 /// [digests]
 /// enabled = true            # false: no digests are written on this node
-/// model = "quick"           # default: the quick model, as titles take it
+/// model = "quick"           # default: the utility model, as titles take it
 /// daily_cap_usd = 2.0       # no more updates today once they cost this
 /// backfill = true           # the hourly sweep over threads with none or a stale one
 /// ```
@@ -401,7 +406,7 @@ pub struct ApnsSettings {
 /// ```toml
 /// [threads]
 /// summary_model = "anthropic/claude-sonnet-5-5"  # summarize and compact (default: quick)
-/// title_model = "anthropic/claude-haiku-5-5"     # titles (default: quick)
+/// title_model = "anthropic/claude-haiku-5-5"     # titles (default: utility)
 /// titles = true       # false: no generated titles
 /// compact_at = 80     # a thread past this percent of its model's context window
 ///                     # continues in a new thread, summarized; 0 turns it off
@@ -588,7 +593,7 @@ pub struct MemorySettings {
   /// 700 MB) on iOS and visionOS.
   pub context: Option<u32>,
   /// `provider/model` that condenses quiet memories into gists after a
-  /// sleep; the quick model when unset. Also takes `default` and `quick`.
+  /// sleep; the utility model when unset. Also takes `default`, `quick` and `utility`.
   pub gist_model: Option<String>,
 }
 

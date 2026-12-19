@@ -3728,7 +3728,7 @@ pub(crate) async fn sleep_memory(s: &Arc<Shared>) {
       .memory
       .as_ref()
       .and_then(|m| m.gist_model.as_deref());
-    let model = crate::modelset::named(s, None, Some(configured.unwrap_or("quick"))).await;
+    let model = crate::modelset::housekeeping(s, None, configured).await;
     if let Err(e) = s.memory.gist(s.state(), &s.config, &s.data, &model).await {
       eprintln!("memory: no gist: {e}");
     }

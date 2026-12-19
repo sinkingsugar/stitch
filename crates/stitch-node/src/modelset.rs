@@ -341,6 +341,7 @@ fn synced(s: &Shared, role: &str) -> Option<String> {
 fn node_own(s: &Shared, role: &str) -> Option<String> {
   match role {
     "quick" => s.config.quick_model.clone(),
+    "utility" => s.config.utility_model.clone(),
     _ => s.config.default_model.clone(),
   }
 }
@@ -352,6 +353,8 @@ fn chosen(s: &Shared, place: Option<&Place>, role: &str) -> Option<String> {
     let models = s.place_files(p).settings.models;
     match role {
       "quick" => models.quick,
+      // The node's own housekeeping: no place sets it.
+      "utility" => None,
       _ => models.default,
     }
   });
@@ -361,26 +364,43 @@ fn chosen(s: &Shared, place: Option<&Place>, role: &str) -> Option<String> {
 }
 
 /// The built-in models of each official provider: (provider, default,
-/// quick), in the order the providers are tried. Quick is the mid tier,
-/// since spawned worker threads do real edits on it. `None`: no tier is
-/// known, so quick is the default.
-pub(crate) const BUILTIN: &[(&str, &str, Option<&str>)] = &[
-  ("anthropic", "claude-opus-5-5", Some("claude-sonnet-5-5")),
+/// quick, light), in the order the providers are tried. Quick is the mid
+/// tier, since spawned worker threads do real edits on it; light is the
+/// cheapest tier, for the node's own housekeeping (`utility`). `None`: no
+/// tier is known, so quick is the default, and utility is quick.
+pub(crate) const BUILTIN: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+  (
+    "anthropic",
+    "claude-opus-5-5",
+    Some("claude-sonnet-5-5"),
+    Some("claude-haiku-5-5"),
+  ),
   // The tiers of OpenAI's `-luna`, `-sol` and `-terra` are not told
   // anywhere in the code, so no quick one is named.
-  ("openai", "gpt-5.6-sol", None),
-  ("gemini", "gemini-3.1-pro-preview", Some("gemini-3.5-flash")),
-  ("kimi", "kimi-k3.1-pro", Some("kimi-k2.7-code")),
-  ("deepseek", "deepseek-v4-pro", Some("deepseek-flash")),
+  ("openai", "gpt-5.6-sol", None, None),
+  (
+    "gemini",
+    "gemini-3.1-pro-preview",
+    Some("gemini-3.5-flash"),
+    Some("gemini-3.5-flash-lite"),
+  ),
+  ("kimi", "kimi-k3.1-pro", Some("kimi-k2.7-code"), None),
+  ("deepseek", "deepseek-v4-pro", Some("deepseek-flash"), None),
   // A router to every vendor's models: Claude's pair, by its IDs there.
   (
     "openrouter",
     "anthropic/claude-opus-5.5",
     Some("anthropic/claude-sonnet-5.5"),
+    None,
   ),
   // The Google Antigravity plan through agy (design §2.8, Antigravity):
   // its largest Gemini, and Flash for quick.
-  ("antigravity", "gemini-4-hydrogen", Some("gemini-3.8-flash")),
+  (
+    "antigravity",
+    "gemini-4-hydrogen",
+    Some("gemini-3.8-flash"),
+    None,
+  ),
 ];
 
 /// The provider's order when none is configured.
@@ -409,7 +429,7 @@ fn pick_default(billing: &[(&str, &str)], usable: &dyn Fn(&str) -> bool) -> Opti
   for tier in ["subscription", "API key"] {
     for p in ORDER {
       let has = billing.iter().any(|(n, b)| n == p && *b == tier);
-      let Some((_, d, _)) = BUILTIN.iter().find(|(n, ..)| n == p) else {
+      let Some((_, d, ..)) = BUILTIN.iter().find(|(n, ..)| n == p) else {
         continue;
       };
       let model = format!("{p}/{d}");
@@ -427,7 +447,7 @@ fn pick_default(billing: &[(&str, &str)], usable: &dyn Fn(&str) -> bool) -> Opti
 /// gave it.
 fn pick_quick(default: &str, usable: &dyn Fn(&str) -> bool) -> (String, bool) {
   let p = provider_of(default);
-  if let Some((_, d, Some(q))) = BUILTIN.iter().find(|(n, ..)| *n == p)
+  if let Some((_, d, Some(q), _)) = BUILTIN.iter().find(|(n, ..)| *n == p)
     && default == format!("{p}/{d}")
   {
     let model = format!("{p}/{q}");
@@ -436,6 +456,22 @@ fn pick_quick(default: &str, usable: &dyn Fn(&str) -> bool) -> (String, bool) {
     }
   }
   (default.to_owned(), false)
+}
+
+/// The built-in utility model beside `default`: its provider's light tier
+/// when `default` is that provider's own table default and `usable` accepts
+/// it, else `quick`. The flag says whether the table gave it.
+fn pick_utility(default: &str, quick: &str, usable: &dyn Fn(&str) -> bool) -> (String, bool) {
+  let p = provider_of(default);
+  if let Some((_, d, _, Some(l))) = BUILTIN.iter().find(|(n, ..)| *n == p)
+    && default == format!("{p}/{d}")
+  {
+    let model = format!("{p}/{l}");
+    if usable(&model) {
+      return (model, true);
+    }
+  }
+  (quick.to_owned(), false)
 }
 
 /// Whether the built-in `model` may be picked: not reserved, and in the
@@ -501,6 +537,23 @@ pub(crate) async fn quick_said(s: &Shared, place: Option<&Place>) -> (String, bo
   }
 }
 
+/// The utility model for `place`, as set, else the built-in one beside the
+/// default (or the quick one); and whether it is built-in.
+pub(crate) async fn utility_said(s: &Shared, place: Option<&Place>) -> (String, bool) {
+  match chosen(s, place, "utility") {
+    Some(m) => (m, false),
+    None => {
+      let (d, _) = default_said(s, place).await;
+      let quick = quick_said(s, place).await;
+      let settings = settings(s);
+      match pick_utility(&d, &quick.0, &|m| usable(s, &settings, m)) {
+        (u, true) => (u, true),
+        _ => quick,
+      }
+    }
+  }
+}
+
 /// A model as shown: `(built-in)` after one nobody chose.
 pub(crate) fn shown((model, builtin): &(String, bool)) -> String {
   if *builtin {
@@ -548,6 +601,22 @@ pub(crate) async fn quick_model(s: &Shared, place: Option<&Place>) -> String {
   quick_fallback(s, &d, false).await.0
 }
 
+/// The utility model for `place`: the one chosen, else the light tier of
+/// the default's provider, else the quick model.
+pub(crate) async fn utility_model(s: &Shared, place: Option<&Place>) -> String {
+  match chosen(s, place, "utility") {
+    Some(m) if runnable(s, &m).await => return m,
+    Some(m) => {
+      eprintln!("models: this node does not run the utility model {m}: the built-in one instead")
+    }
+    None => {}
+  }
+  let d = default_model(s, place).await;
+  let quick = quick_model(s, place).await;
+  let settings = settings(s);
+  pick_utility(&d, &quick, &|m| usable(s, &settings, m)).0
+}
+
 /// A model as named (`None`, `default`, `quick`, or `provider/model`),
 /// for a thread in `place`.
 pub(crate) async fn named(s: &Shared, place: Option<&Place>, model: Option<&str>) -> String {
@@ -555,6 +624,21 @@ pub(crate) async fn named(s: &Shared, place: Option<&Place>, model: Option<&str>
     None | Some("default") => default_model(s, place).await,
     Some("quick") => quick_model(s, place).await,
     Some(m) => m.to_owned(),
+  }
+}
+
+/// The model of the node's own housekeeping (a title, a digest, a memory
+/// gist) for `place`: the caller's `configured` one (a role's name or
+/// `provider/model`), else the utility model. Only here does `utility`
+/// name a model: no thread is picked or spawned on it (`named`).
+pub(crate) async fn housekeeping(
+  s: &Shared,
+  place: Option<&Place>,
+  configured: Option<&str>,
+) -> String {
+  match configured {
+    None | Some("utility") => utility_model(s, place).await,
+    m => named(s, place, m).await,
   }
 }
 
@@ -700,6 +784,7 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
     "ls" => {
       let (models, problems, default) = crate::node::models_of(s, input.node.as_deref()).await?;
       let quick = shown(&quick_said(s, None).await);
+      let utility = shown(&utility_said(s, None).await);
       let here = input
         .node
         .as_deref()
@@ -719,8 +804,13 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       .lines()
       .map(str::to_owned)
       .collect();
+      let at = out
+        .iter()
+        .position(|l| l.starts_with("quick:"))
+        .map_or(out.len(), |i| i + 1);
+      out.insert(at, format!("utility: {utility}"));
       if here {
-        for role in ["default", "quick"] {
+        for role in ["default", "quick", "utility"] {
           if let Some(m) = node_own(s, role) {
             out.push(format!(
               "this node's {role}: {m} ({role}_model in config.toml, over every node's)"
@@ -733,7 +823,7 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       out.push(String::new());
       if choices.is_empty() && patterns.is_empty() {
         out.push(
-          "nothing set: stitch model default|quick <provider/model>, stitch model set <pattern> \
+          "nothing set: stitch model default|quick|utility <provider/model>, stitch model set <pattern> \
            --reserved"
             .into(),
         );
@@ -778,7 +868,7 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       publish_setting(s, &pattern, None)?;
       Ok(vec![format!("{pattern}: removed")])
     }
-    role @ ("default" | "quick") => {
+    role @ ("default" | "quick" | "utility") => {
       if input.unset {
         if synced(s, role).is_none() {
           return Err(Error::Config(format!("no {role} model set")));
@@ -788,6 +878,8 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
           "{role}: unset (now {})",
           if role == "quick" {
             shown(&quick_said(s, None).await)
+          } else if role == "utility" {
+            shown(&utility_said(s, None).await)
           } else {
             shown(&default_said(s, None).await)
           }
@@ -818,6 +910,12 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
           (None, None) if role == "quick" => {
             format!("quick: none set ({})", shown(&quick_said(s, None).await))
           }
+          (None, None) if role == "utility" => {
+            format!(
+              "utility: none set ({})",
+              shown(&utility_said(s, None).await)
+            )
+          }
           (None, None) => format!(
             "default: none set (this node's, {})",
             shown(&node_default(s).await)
@@ -826,7 +924,7 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       }
     }
     other => Err(Error::Config(format!(
-      "no action `{other}`: ls, set, rm, default or quick"
+      "no action `{other}`: ls, set, rm, default, quick or utility"
     ))),
   }
 }
@@ -1227,6 +1325,32 @@ mod tests {
     assert_eq!(
       pick_quick("anthropic/claude-opus-5-5", &always).0,
       "anthropic/claude-sonnet-5-5"
+    );
+  }
+
+  #[test]
+  fn the_utility_model_is_the_light_tier_else_quick() {
+    let quick = "anthropic/claude-sonnet-5-5";
+    assert_eq!(
+      pick_utility("anthropic/claude-opus-5-5", quick, &always),
+      ("anthropic/claude-haiku-5-5".to_owned(), true)
+    );
+    // A provider with no light tier.
+    let q = "deepseek/deepseek-flash";
+    assert_eq!(
+      pick_utility("deepseek/deepseek-v4-pro", q, &always),
+      (q.to_owned(), false)
+    );
+    // A default that is not the provider's own.
+    assert_eq!(
+      pick_utility("anthropic/claude-sonnet-5-5", quick, &always),
+      (quick.to_owned(), false)
+    );
+    // A light tier the provider's list lacks or the user reserved.
+    assert_eq!(
+      pick_utility("anthropic/claude-opus-5-5", quick, &|m| m
+        != "anthropic/claude-haiku-5-5"),
+      (quick.to_owned(), false)
     );
   }
 }

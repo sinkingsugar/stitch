@@ -1,6 +1,6 @@
 //! Digests (design §2.25, step 2): a short structured summary of each thread
 //! (what it decided, found, changed, left open, asks of the user), written
-//! by the quick model after the thread's turns, kept as a synced `digest`
+//! by the utility model after the thread's turns, kept as a synced `digest`
 //! record that supersedes the thread's last one, and read from the index's
 //! `digests` table (`stitch_store::DigestRow`) by the list of threads.
 //!
@@ -1105,7 +1105,7 @@ pub(crate) struct Updated {
 async fn model_for(s: &Shared, thread: &RecordId) -> String {
   let place = s.thread_place(thread).ok().map(|(_, p)| p);
   let configured = s.config.digests.as_ref().and_then(|d| d.model.as_deref());
-  crate::modelset::named(s, place.as_ref(), Some(configured.unwrap_or("quick"))).await
+  crate::modelset::housekeeping(s, place.as_ref(), configured).await
 }
 
 /// One update of `thread`'s digest with the provider: what it holds since
