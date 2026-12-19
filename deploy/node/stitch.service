@@ -21,6 +21,9 @@ RestartSec=5
 # restart, as it does without a unit.
 KillMode=process
 TimeoutStopSec=60
+# A kernel OOM kill of one child (an agent's command, a model worker) must
+# not stop the whole node, as systemd's default (OOMPolicy=stop) does.
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target

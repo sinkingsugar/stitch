@@ -433,6 +433,22 @@ have=$("$bin" --version 2>/dev/null | sed -n 's/^stitch [^ ]* (\(.*\))$/\1/p' ||
 # Its trial begins: the commits it was built from (promoted by a later run,
 # before a newer main is taken).
 write_trial "$have" "$(git rev-parse HEAD)" "${app:+$(git -C "$app" rev-parse HEAD)}"
+# Units written before a setting joined the template get it here, without
+# `service install --update` by hand: OOMPolicy=continue (a kernel OOM kill
+# of one child must not stop the node). Takes effect at the restart below.
+if command -v systemctl >/dev/null 2>&1; then
+  reload_units=
+  for unit in "$HOME"/.config/systemd/user/*.service; do
+    [ -f "$unit" ] || continue
+    grep -q '^Environment=STITCH_SUPERVISED=1' "$unit" || continue
+    grep -q '^OOMPolicy=' "$unit" && continue
+    if sed -i 's/^\(KillMode=.*\)$/\1\nOOMPolicy=continue/' "$unit" && grep -q '^OOMPolicy=' "$unit"; then
+      echo "unit $(basename "$unit"): OOMPolicy=continue added"
+      reload_units=1
+    fi
+  done
+  [ -z "$reload_units" ] || systemctl --user daemon-reload || true
+fi
 # The node restarts into it once idle (it looks every 10 s, and wants the
 # binary unchanged over two looks); under a service, the service starts it
 # again. `jobs` starts the node (or the service) if none runs.
