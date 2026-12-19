@@ -308,6 +308,10 @@ impl Manifest {
     } else {
       1536
     };
+    // Unified memory (Apple): the device budget is also what the OS says
+    // is free, measured at each load (the fingerprint below leaves it out:
+    // it is no setting).
+    let unified = crate::memory::unified_available().map(|b| b >> 20);
     let params = serde_json::to_value(&p).map_err(|e| e.to_string())?;
 
     // The fingerprint: the engine and its version, the parameters, and
@@ -326,6 +330,10 @@ impl Manifest {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
       fp.add(&mtime.to_le_bytes());
+    }
+    let mut params = params;
+    if let Some(mib) = unified {
+      params["unified_budget_mib"] = serde_json::json!(mib);
     }
     Ok(Spec {
       name: name.to_owned(),

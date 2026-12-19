@@ -12,6 +12,7 @@ pub mod engines;
 pub mod gguf;
 pub mod manager;
 pub mod manifest;
+pub mod memory;
 pub mod protocol;
 pub mod worker;
 

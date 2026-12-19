@@ -189,6 +189,24 @@ void params_from(const common_json & j, se_engine & e) {
     p.fit_params_min_ctx = p.n_ctx;
     const size_t margin = (size_t) get_or<int64_t>(j, "margin_mib", 1536) * 1024 * 1024;
     p.fit_params_target = std::vector<size_t>(llama_max_devices(), margin);
+    // Unified memory (Apple): a GPU's free memory as Metal reports it
+    // counts only this process's buffers; its budget is also what the OS
+    // says is free, so the margin grows by the difference.
+    if (j.contains("unified_budget_mib") && !j.at("unified_budget_mib").is_null()) {
+        const size_t avail = (size_t) j.at("unified_budget_mib").get<int64_t>() * 1024 * 1024;
+        for (size_t i = 0; i < ggml_backend_dev_count() && i < p.fit_params_target.size(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                continue;
+            }
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            if (free > avail) {
+                p.fit_params_target[i] = margin + (free - avail);
+            }
+        }
+    }
     // The fit wants the overrides padded to their maximum (arg.cpp does it).
     while (p.tensor_buft_overrides.size() < llama_max_tensor_buft_overrides()) {
         p.tensor_buft_overrides.push_back({nullptr, nullptr});

@@ -465,11 +465,25 @@ impl Drop for Bitmap {
   }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "visionos"))]
 unsafe extern "C" {
   /// <os/proc.h>: how much more this process may allocate before iOS
   /// terminates it.
   fn os_proc_available_memory() -> usize;
+}
+
+/// How much more memory this app may take on iOS and visionOS (both limit
+/// it per app); `None` elsewhere. For a local chat model's budget.
+pub fn app_available_memory() -> Option<u64> {
+  #[cfg(any(target_os = "ios", target_os = "visionos"))]
+  {
+    // SAFETY: no arguments, no state.
+    Some(unsafe { os_proc_available_memory() } as u64)
+  }
+  #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
+  {
+    None
+  }
 }
 
 /// How much more memory this process may take, where the OS says (iOS,

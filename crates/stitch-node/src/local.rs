@@ -19,6 +19,10 @@ use stitch_providers::{
 /// The provider's kind and built-in name.
 pub const KIND: &str = "local";
 
+/// The longest side an image is sent at, and how many a request sends.
+const MAX_IMAGE_SIDE: u32 = 2048;
+const MAX_IMAGES: usize = 8;
+
 /// How long an idle engine stays (`[local] idle_secs`).
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(300);
 
@@ -303,7 +307,12 @@ impl External for Local {
     Box::pin(async move {
       let manifest = Manifest::read(&self.data, &request.model).map_err(err)?;
       let spec = manifest.spec(&request.model, Platform::HERE).map_err(err)?;
-      let (mut chat, blobs) = chat_request(request, manifest.sees());
+      // Images bounded before the engine decodes them: scaled to 2048 px
+      // on the long side at most (the projector's `image_max_tokens`
+      // sizes them from there), the latest 8 sent.
+      let mut bounded = request.clone();
+      crate::images::clamp(&mut bounded.messages, MAX_IMAGE_SIDE);
+      let (mut chat, blobs) = chat_request(&bounded, manifest.sees());
       chat.reasoning_effort = self.effort.clone();
       if self.effort.as_deref() == Some("none") {
         chat.thinking = Some(false);
@@ -348,6 +357,14 @@ impl External for Local {
 /// input as an object), images as their bytes beside it.
 fn chat_request(r: &Request, sees: bool) -> (ChatRequest, Vec<Vec<u8>>) {
   let mut blobs: Vec<Vec<u8>> = Vec::new();
+  let lifted = stitch_providers::lift_images(&r.messages);
+  let total = lifted
+    .iter()
+    .flat_map(|m| &m.content)
+    .filter(|c| matches!(c, Content::Image { .. }))
+    .count();
+  // The latest MAX_IMAGES go; earlier ones as notes.
+  let mut skip = total.saturating_sub(MAX_IMAGES);
   let mut messages = Vec::new();
   if let Some(s) = &r.system {
     messages.push(lp::Message {
@@ -356,13 +373,22 @@ fn chat_request(r: &Request, sees: bool) -> (ChatRequest, Vec<Vec<u8>>) {
       ..lp::Message::default()
     });
   }
-  for m in &stitch_providers::lift_images(&r.messages) {
+  for m in &lifted {
     let mut parts = Vec::new();
     let mut calls = Vec::new();
     for c in &stitch_providers::portable(&m.content) {
       match c {
         Content::Text(t) => parts.push(lp::Part::Text { text: t.clone() }),
-        Content::Image { media_type, data } if sees && blobs.len() < lp::Limits::DEFAULT.blobs => {
+        Content::Image { media_type, data } if sees && skip > 0 => {
+          skip -= 1;
+          parts.push(lp::Part::Text {
+            text: format!(
+              "[An earlier image ({media_type}, {} bytes): left out, only the latest {MAX_IMAGES} are sent.]",
+              data.len()
+            ),
+          });
+        }
+        Content::Image { media_type, data } if sees => {
           parts.push(lp::Part::Image {
             blob: blobs.len() as u32,
             media_type: media_type.clone(),

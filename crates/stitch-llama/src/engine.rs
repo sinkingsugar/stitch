@@ -95,6 +95,10 @@ pub struct Params {
   pub swa_full: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub thinking: Option<bool>,
+  /// Where memory is unified (Apple): what the OS says is free, in MiB;
+  /// a GPU's budget is then the smaller of its own and this.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub unified_budget_mib: Option<u64>,
 }
 
 impl Params {
@@ -123,6 +127,7 @@ impl Params {
       checkpoint_min_step: None,
       swa_full: false,
       thinking: None,
+      unified_budget_mib: None,
     }
   }
 }
