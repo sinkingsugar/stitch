@@ -1,0 +1,272 @@
+//! The engines behind the protocol: llama.cpp's server core
+//! (`stitch_llama::engine`), and a scripted one for tests.
+
+use serde_json::Value;
+
+use crate::protocol::{Call, ChatRequest, Delta, FinalMessage, Usage};
+
+/// What an engine streams while it answers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineEvent {
+  Delta(Delta),
+  /// The prompt being read, 0 to 1.
+  Prefill(f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatOutcome {
+  Done(FinalMessage, Usage),
+  Stopped,
+}
+
+/// What a load gave.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedInfo {
+  pub n_ctx: u32,
+  pub n_ctx_train: u32,
+  pub vision: bool,
+  pub caps: Value,
+}
+
+/// A loaded model.
+pub trait ChatEngine: Send {
+  fn info(&self) -> LoadedInfo;
+  fn chat(
+    &mut self,
+    request: &ChatRequest,
+    blobs: &[Vec<u8>],
+    on_event: &mut dyn FnMut(EngineEvent),
+    stop: &dyn Fn() -> bool,
+  ) -> Result<ChatOutcome, String>;
+}
+
+/// The engines this build has, with their versions.
+pub const LLAMA: &str = "llama.cpp";
+pub const FAKE: &str = "fake";
+
+/// The llama.cpp version linked (the submodule's release tag).
+pub const LLAMA_VERSION: &str = "b13501";
+
+/// Loads `params` (the engine's own) with `engine`.
+pub fn load(
+  engine: &str,
+  params: &Value,
+  progress: &mut dyn FnMut(f32),
+) -> Result<Box<dyn ChatEngine>, String> {
+  match engine {
+    LLAMA => {
+      let p: stitch_llama::engine::Params = serde_json::from_value(params.clone())
+        .map_err(|e| format!("the model's parameters: {e}"))?;
+      let mut stages: Vec<String> = Vec::new();
+      let e = stitch_llama::engine::Engine::load(&p, |stage, v| {
+        if !stages.iter().any(|s| s == stage) {
+          stages.push(stage.to_owned());
+        }
+        progress(v);
+      })?;
+      let info = e.info()?;
+      Ok(Box::new(Llama { engine: e, info }))
+    }
+    FAKE if std::env::var_os("STITCH_LOCAL_FAKE_ENGINE").is_some() => {
+      Ok(Box::new(Fake::new(params)?))
+    }
+    other => Err(format!(
+      "no engine `{other}` in this build (it has `{LLAMA}`)"
+    )),
+  }
+}
+
+struct Llama {
+  engine: stitch_llama::engine::Engine,
+  info: stitch_llama::engine::Info,
+}
+
+impl ChatEngine for Llama {
+  fn info(&self) -> LoadedInfo {
+    LoadedInfo {
+      n_ctx: self.info.n_ctx,
+      n_ctx_train: self.info.n_ctx_train,
+      vision: self.info.vision,
+      caps: self.info.template_caps.clone(),
+    }
+  }
+
+  fn chat(
+    &mut self,
+    request: &ChatRequest,
+    blobs: &[Vec<u8>],
+    on_event: &mut dyn FnMut(EngineEvent),
+    stop: &dyn Fn() -> bool,
+  ) -> Result<ChatOutcome, String> {
+    use stitch_llama::engine::{Event, Outcome};
+    // The protocol's request is the adapter's schema (by design).
+    let json = serde_json::to_string(request).map_err(|e| e.to_string())?;
+    let refs: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
+    let out = self.engine.chat(
+      &json,
+      &refs,
+      |ev| {
+        on_event(match ev {
+          Event::Text(text) => EngineEvent::Delta(Delta::Text { text }),
+          Event::Reasoning(text) => EngineEvent::Delta(Delta::Reasoning { text }),
+          Event::ToolStart { index, id, name } => {
+            EngineEvent::Delta(Delta::ToolStart { index, id, name })
+          }
+          Event::ToolArgs { index, partial } => {
+            EngineEvent::Delta(Delta::ToolArgs { index, partial })
+          }
+          Event::Progress {
+            total,
+            cache,
+            processed,
+          } => {
+            let todo = total.saturating_sub(cache).max(1);
+            EngineEvent::Prefill(
+              (processed.saturating_sub(cache) as f32 / todo as f32).clamp(0.0, 1.0),
+            )
+          }
+        })
+      },
+      stop,
+    )?;
+    Ok(match out {
+      Outcome::Stopped => ChatOutcome::Stopped,
+      Outcome::Done { message, usage } => ChatOutcome::Done(
+        FinalMessage {
+          content: message.content,
+          reasoning: message.reasoning,
+          tool_calls: message
+            .tool_calls
+            .into_iter()
+            .map(|c| Call {
+              id: c.id,
+              name: c.name,
+              arguments: c.arguments,
+            })
+            .collect(),
+          finish: message.finish,
+        },
+        Usage {
+          prompt: usage.prompt,
+          cached: usage.cached,
+          completion: usage.completion,
+          timings: usage.timings,
+        },
+      ),
+    })
+  }
+}
+
+/// A scripted engine, for tests of the worker, its manager and the
+/// provider (enabled by `STITCH_LOCAL_FAKE_ENGINE`). It answers `reply`,
+/// calls `tool` when the last message says "tool", aborts the process
+/// when it says "crash", and streams slowly when it says "slow".
+struct Fake {
+  reply: String,
+  n_ctx: u32,
+}
+
+impl Fake {
+  fn new(params: &Value) -> Result<Fake, String> {
+    if params.get("fail").is_some() {
+      return Err("the fake engine was told to fail its load".into());
+    }
+    Ok(Fake {
+      reply: params
+        .get("reply")
+        .and_then(Value::as_str)
+        .unwrap_or("hello")
+        .to_owned(),
+      n_ctx: params.get("n_ctx").and_then(Value::as_u64).unwrap_or(4096) as u32,
+    })
+  }
+}
+
+impl ChatEngine for Fake {
+  fn info(&self) -> LoadedInfo {
+    LoadedInfo {
+      n_ctx: self.n_ctx,
+      n_ctx_train: self.n_ctx,
+      vision: false,
+      caps: Value::Null,
+    }
+  }
+
+  fn chat(
+    &mut self,
+    request: &ChatRequest,
+    blobs: &[Vec<u8>],
+    on_event: &mut dyn FnMut(EngineEvent),
+    stop: &dyn Fn() -> bool,
+  ) -> Result<ChatOutcome, String> {
+    let last: String = request
+      .messages
+      .last()
+      .map(|m| {
+        m.content
+          .iter()
+          .filter_map(|p| match p {
+            crate::protocol::Part::Text { text } => Some(text.as_str()),
+            _ => None,
+          })
+          .collect()
+      })
+      .unwrap_or_default();
+    if last.contains("crash") {
+      std::process::abort();
+    }
+    on_event(EngineEvent::Prefill(1.0));
+    if last.contains("tool") {
+      on_event(EngineEvent::Delta(Delta::ToolStart {
+        index: 0,
+        id: "call_0".into(),
+        name: "echo".into(),
+      }));
+      on_event(EngineEvent::Delta(Delta::ToolArgs {
+        index: 0,
+        partial: "{\"text\":\"hi\"}".into(),
+      }));
+      return Ok(ChatOutcome::Done(
+        FinalMessage {
+          tool_calls: vec![Call {
+            id: "call_0".into(),
+            name: "echo".into(),
+            arguments: "{\"text\":\"hi\"}".into(),
+          }],
+          finish: "tool_calls".into(),
+          ..FinalMessage::default()
+        },
+        Usage {
+          prompt: 10,
+          completion: 5,
+          ..Usage::default()
+        },
+      ));
+    }
+    let slow = last.contains("slow");
+    let reply = format!("{} ({} images)", self.reply, blobs.len());
+    for word in reply.split_inclusive(' ') {
+      if stop() {
+        return Ok(ChatOutcome::Stopped);
+      }
+      if slow {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+      }
+      on_event(EngineEvent::Delta(Delta::Text {
+        text: word.to_owned(),
+      }));
+    }
+    Ok(ChatOutcome::Done(
+      FinalMessage {
+        content: reply,
+        finish: "stop".into(),
+        ..FinalMessage::default()
+      },
+      Usage {
+        prompt: 10,
+        completion: 3,
+        ..Usage::default()
+      },
+    ))
+  }
+}

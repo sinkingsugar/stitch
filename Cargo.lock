@@ -7958,9 +7958,26 @@ name = "stitch-llama"
 version = "0.1.0"
 dependencies = [
  "bindgen",
+ "cc",
  "cmake",
  "image",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "stitch-local"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "stitch-llama",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
 ]
 
 [[package]]

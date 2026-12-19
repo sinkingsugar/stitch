@@ -1,0 +1,74 @@
+/* A chat engine over llama.cpp's server core (tools/server's
+ * `server-context` library), in process, with no HTTP (design §2.36).
+ *
+ * The seam is the server's chat completions route, called directly; its
+ * OpenAI JSON and SSE stay inside engine.cpp. Across this C boundary go
+ * Stitch's own shapes: the load parameters and the request as JSON of
+ * this file's schema, images as bytes, and typed events back. Every C++
+ * exception is caught here: a function fails with an error string
+ * instead (free it with se_string_free). */
+#ifndef STITCH_ENGINE_H
+#define STITCH_ENGINE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct se_engine se_engine;
+
+/* Loading progress, 0 to 1, of a stage ("text_model", "mmproj_model"). */
+typedef void (*se_progress_fn)(void * user, const char * stage, float progress);
+
+/* Loads a model. `params_json` (Stitch's schema, see engine.cpp's
+ * `params_from`): model, mmproj, context, gpu_layers, mmproj_gpu,
+ * flash_attention, cache_type_k, cache_type_v, overrides, image_max_tokens,
+ * template, batch, ubatch, threads, fit, margin_mib, cache_ram_mib,
+ * checkpoints, checkpoint_min_step, swa_full, thinking. NULL and `*error`
+ * set on failure. */
+se_engine * se_engine_load(const char * params_json, se_progress_fn progress, void * user, char ** error);
+
+/* What was loaded, as JSON: n_ctx, n_ctx_train, vision, model,
+ * template_caps. Free with se_string_free. */
+char * se_engine_info(se_engine * engine);
+
+/* Event kinds of a chat. */
+enum se_event_kind {
+    SE_TEXT = 1,        /* a: the text */
+    SE_REASONING = 2,   /* a: the reasoning text */
+    SE_TOOL_START = 3,  /* index; a: the call's id; b: the tool's name */
+    SE_TOOL_ARGS = 4,   /* index; a: a piece of its JSON arguments */
+    SE_PROGRESS = 5,    /* a: the prompt's progress as JSON {total, cache, processed} */
+    SE_DONE = 6,        /* a: the final message as JSON {content, reasoning,
+                           tool_calls: [{id, name, arguments}], finish},
+                           b: usage as JSON {prompt, cached, completion, timings} */
+};
+
+typedef void (*se_event_fn)(void * user, int kind, int index, const char * a, size_t a_len, const char * b, size_t b_len);
+
+/* Polled while waiting: true stops the generation. */
+typedef bool (*se_stop_fn)(void * user);
+
+/* Runs one chat request, streaming its events, until it is done (0), is
+ * stopped (1) or fails (-1, `*error` set). `request_json` (Stitch's
+ * schema, see engine.cpp's `body_from`): messages, tools, tool_choice,
+ * max_tokens, reasoning_effort, thinking, sampling; an image part names
+ * an index into `blobs`. Only one chat runs at a time on an engine (the
+ * caller sees to it). */
+int se_engine_chat(se_engine * engine, const char * request_json, const uint8_t * const * blobs, const size_t * blob_lens,
+                   size_t n_blobs, se_event_fn on_event, se_stop_fn should_stop, void * user, char ** error);
+
+/* Stops the engine's loop (waiting for a decode under way) and frees the
+ * model. */
+void se_engine_free(se_engine * engine);
+
+void se_string_free(char * s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

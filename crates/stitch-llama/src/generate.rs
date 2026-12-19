@@ -76,6 +76,7 @@ impl std::fmt::Debug for Generator {
 
 impl Drop for Generator {
   fn drop(&mut self) {
+    let _serial = crate::serial();
     unsafe {
       if !self.sampler.is_null() {
         sys::llama_sampler_free(self.sampler);
@@ -95,6 +96,8 @@ impl Generator {
   pub fn load(model: &Path, opts: &GenerateOptions) -> Result<Generator> {
     init();
     let path = cstring(model)?;
+    // Released before `out` can drop (its Drop takes it).
+    let serial = crate::serial();
     unsafe {
       let mut mp = sys::llama_model_default_params();
       if !opts.gpu {
@@ -119,6 +122,7 @@ impl Generator {
       cp.n_threads = threads;
       cp.n_threads_batch = threads;
       out.ctx = sys::llama_init_from_model(m, cp);
+      drop(serial);
       if out.ctx.is_null() {
         return Err(Error::Load(format!("a context for {}", model.display())));
       }

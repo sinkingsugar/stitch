@@ -27,6 +27,7 @@ pub mod sys {
   include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
+pub mod engine;
 mod generate;
 pub use generate::{Ended, GenerateOptions, Generated, Generator};
 
@@ -49,6 +50,22 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 static INIT: Once = Once::new();
+
+/// Serializes llama.cpp's work in this process where it touches global
+/// state: loading and freeing models, and the fit of a chat model, which
+/// replaces the process's llama logger for its duration with one over a
+/// value on its stack (`common/fit.cpp`), so another thread logging then
+/// could call it after it is gone. The embedder's calls and a chat
+/// engine's load and free hold it; a chat engine's generation does not
+/// (it fits nothing). One process on desktops never has both (the chat
+/// engine runs in a worker there); on iOS and visionOS it does.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+  SERIAL
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 unsafe extern "C" fn quiet(_level: sys::ggml_log_level, text: *const c_char, _: *mut c_void) {
   if std::env::var_os("STITCH_LLAMA_LOG").is_some() && !text.is_null() {
@@ -128,6 +145,7 @@ unsafe impl Send for Embedder {}
 
 impl Drop for Embedder {
   fn drop(&mut self) {
+    let _serial = serial();
     unsafe {
       if !self.vision.is_null() {
         sys::mtmd_free(self.vision);
@@ -147,6 +165,9 @@ impl Embedder {
   pub fn load(model: &Path, projector: Option<&Path>, opts: &Options) -> Result<Embedder> {
     init();
     let path = cstring(model)?;
+    // Released before `out` can drop (its Drop takes it) and before the
+    // projector loads (which takes it again).
+    let serial = serial();
     unsafe {
       let mut mp = sys::llama_model_default_params();
       if !opts.gpu {
@@ -167,6 +188,7 @@ impl Embedder {
       cp.n_threads = threads;
       cp.n_threads_batch = threads;
       let ctx = sys::llama_init_from_model(m, cp);
+      drop(serial);
       let mut out = Embedder {
         model: m,
         ctx,
@@ -193,6 +215,7 @@ impl Embedder {
     if !self.vision.is_null() {
       return Ok(());
     }
+    let _serial = serial();
     let proj = cstring(projector)?;
     unsafe {
       let mut vp = sys::mtmd_context_params_default();
@@ -264,6 +287,7 @@ impl Embedder {
     if text.trim().is_empty() {
       return Err(Error::Empty);
     }
+    let _serial = serial();
     let mut tokens = self.tokenize(text)?;
     if tokens.is_empty() {
       return Err(Error::Empty);
@@ -279,6 +303,7 @@ impl Embedder {
     if !self.sees() {
       return Err(Error::NoVision);
     }
+    let _serial = serial();
     unsafe {
       let marker = std::ffi::CStr::from_ptr(sys::mtmd_default_marker())
         .to_string_lossy()

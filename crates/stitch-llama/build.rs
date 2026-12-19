@@ -22,7 +22,8 @@ fn main() {
     "ios" => Some((
       "iOS",
       if sim { "iphonesimulator" } else { "iphoneos" },
-      std::env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "16.0".into()),
+      // 16.4: ggml's BLAS backend calls `cblas_sgemm`, iOS 16.4 and later.
+      std::env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "16.4".into()),
       "ios",
     )),
     "visionos" => Some((
@@ -39,12 +40,22 @@ fn main() {
   cfg.profile("Release");
   for (k, v) in [
     ("BUILD_SHARED_LIBS", "OFF"),
-    ("LLAMA_BUILD_COMMON", "OFF"),
+    // The chat engine (design §2.36) is llama.cpp's server core, the
+    // `server-context` library: tools and the server are configured so
+    // that target exists, and only it (with what it needs) is built.
+    ("LLAMA_BUILD_COMMON", "ON"),
     ("LLAMA_BUILD_TESTS", "OFF"),
-    ("LLAMA_BUILD_TOOLS", "OFF"),
+    ("LLAMA_BUILD_TOOLS", "ON"),
     ("LLAMA_BUILD_EXAMPLES", "OFF"),
-    ("LLAMA_BUILD_SERVER", "OFF"),
+    ("LLAMA_BUILD_SERVER", "ON"),
     ("LLAMA_BUILD_APP", "OFF"),
+    ("LLAMA_BUILD_UI", "OFF"),
+    ("LLAMA_USE_PREBUILT_UI", "OFF"),
+    ("LLAMA_CONNECT", "OFF"),
+    // iOS-family systems make every executable a bundle, and the server's
+    // unconditional `install(TARGETS llama-server RUNTIME)` then fails at
+    // configure time (llama-server itself is never built).
+    ("CMAKE_MACOSX_BUNDLE", "OFF"),
     ("LLAMA_BUILD_MTMD", "ON"),
     ("LLAMA_OPENSSL", "OFF"),
     ("LLAMA_SUBPROCESS", "OFF"),
@@ -96,7 +107,7 @@ fn main() {
   if ninja {
     cfg.generator("Ninja");
   }
-  cfg.build_target("mtmd");
+  cfg.build_target("server-context");
   // Built once per configuration in a cache outside `target/`, shared by
   // every checkout and worktree: a fresh worktree would otherwise rebuild
   // llama.cpp (CUDA: many minutes) since its source path is new.
@@ -119,6 +130,29 @@ fn main() {
     None => cfg.build().join("build"),
   };
 
+  // The chat engine's adapter (adapter/engine.cpp) over the server core,
+  // built with the crate (not cached with llama.cpp) and linked before
+  // the libraries it uses.
+  let mut adapter = cc::Build::new();
+  adapter
+    .cpp(true)
+    .std("c++17")
+    .file(manifest.join("adapter/engine.cpp"))
+    .include(manifest.join("adapter"))
+    .include(src.join("include"))
+    .include(src.join("ggml/include"))
+    .include(src.join("common"))
+    .include(src.join("tools/server"))
+    .include(src.join("tools/mtmd"))
+    .include(src.join("vendor"))
+    // llama.cpp's headers, not ours: their warnings are not ours to fix.
+    .warnings(false)
+    .flag_if_supported("-Wno-unused-function")
+    .opt_level(2);
+  adapter.compile("stitch-engine");
+  println!("cargo:rerun-if-changed=adapter/engine.cpp");
+  println!("cargo:rerun-if-changed=adapter/engine.h");
+
   // Every static library the build made, in dependency order.
   println!("cargo:rustc-link-search=native={}", build.display());
   let mut dirs = Vec::new();
@@ -140,6 +174,12 @@ fn main() {
     }
   }
   let order = [
+    "server-context",
+    "llama-common",
+    "llama-common-base",
+    "cpp-httplib",
+    "vendor-hash",
+    "vendor-wuffs",
     "mtmd",
     "llama",
     "ggml",
@@ -199,9 +239,9 @@ fn main() {
     .clang_arg(format!("-I{}", src.join("include").display()))
     .clang_arg(format!("-I{}", src.join("ggml/include").display()))
     .clang_arg(format!("-I{}", src.join("tools/mtmd").display()))
-    .allowlist_function("llama_.*|mtmd_.*|ggml_log_.*")
-    .allowlist_type("llama_.*|mtmd_.*|ggml_log_.*")
-    .allowlist_var("LLAMA_.*|MTMD_.*")
+    .allowlist_function("llama_.*|mtmd_.*|ggml_log_.*|se_.*")
+    .allowlist_type("llama_.*|mtmd_.*|ggml_log_.*|se_.*")
+    .allowlist_var("LLAMA_.*|MTMD_.*|SE_.*")
     .prepend_enum_name(false)
     .layout_tests(false)
     .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));

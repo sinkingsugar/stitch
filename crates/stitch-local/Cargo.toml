@@ -1,0 +1,23 @@
+[package]
+name = "stitch-local"
+description = "Local chat models (design §2.36): the engine protocol, the worker process that runs a model (in process on iOS and visionOS), its manager, manifests and GGUF headers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = "0.2.190"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+stitch-llama = { path = "../stitch-llama" }
+thiserror = "2.0.21"
+tokio = { version = "1.53.2", features = ["rt", "sync", "time", "macros"] }
+toml = "1.1.8"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros"] }
