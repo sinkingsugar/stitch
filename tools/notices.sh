@@ -83,11 +83,6 @@ llama() {
     done < <(find "$src/vendor" -iname 'LICENSE*' | LC_ALL=C sort)
     echo
     echo "$sep"
-    echo "llama.cpp: vendor/stb/stb_image.h (Sean Barrett; MIT or public domain)"
-    echo
-    license_block "$src/vendor/stb/stb_image.h" "This software is available under 2 licenses"
-    echo
-    echo "$sep"
     echo "llama.cpp: vendor/miniaudio/miniaudio.h (David Reid; public domain or MIT-0)"
     echo
     license_block "$src/vendor/miniaudio/miniaudio.h" "This software is available as a choice of the following licenses"
