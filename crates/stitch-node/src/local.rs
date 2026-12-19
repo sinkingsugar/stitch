@@ -69,6 +69,25 @@ fn spawner(data: &Path) -> stitch_local::manager::Spawner {
   })
 }
 
+/// Whether the app is in the foreground (always, off iOS and visionOS):
+/// kept here so a manager made later (its first request) starts refusing
+/// when the app already left.
+static FOREGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The node of `data` stops: its engine ends cleanly (so a load under
+/// way is not counted as a crash at the next start). Nothing is made
+/// when it never had one.
+pub async fn shutdown(data: &Path) {
+  let m = managers()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .get(data)
+    .cloned();
+  if let Some(m) = m {
+    m.unload().await;
+  }
+}
+
 /// This data directory's manager (made on first use: nothing starts).
 pub fn manager(data: &Path) -> Arc<Manager> {
   let mut m = managers()
@@ -76,11 +95,13 @@ pub fn manager(data: &Path) -> Arc<Manager> {
     .unwrap_or_else(std::sync::PoisonError::into_inner);
   m.entry(data.to_owned())
     .or_insert_with(|| {
-      Manager::new(
+      let made = Manager::new(
         spawner(data),
         &stitch_local::manifest::dir(data),
         idle(data),
-      )
+      );
+      made.set_admitted(FOREGROUND.load(std::sync::atomic::Ordering::SeqCst));
+      made
     })
     .clone()
 }
@@ -110,6 +131,7 @@ pub async fn turn_ended() {
 /// The app's foreground (iOS, visionOS): leaving it stops and ends the
 /// engine and refuses requests until it is back.
 pub async fn set_foreground(on: bool) {
+  FOREGROUND.store(on, std::sync::atomic::Ordering::SeqCst);
   let all: Vec<Arc<Manager>> = managers()
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner)

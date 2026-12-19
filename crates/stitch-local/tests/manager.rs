@@ -520,3 +520,163 @@ async fn a_worker_outlives_the_thread_that_started_it() {
     }
   }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_queued_behind_crashes_are_refused_once_quarantined() {
+  let dir = tempfile::tempdir().unwrap();
+  let m = manager(dir.path(), Duration::from_secs(60));
+  let s = spec("q", serde_json::json!({}));
+  // Four queued at once, each of which crashes the engine.
+  let tasks: Vec<_> = (0..4)
+    .map(|_| {
+      let (m, s) = (m.clone(), s.clone());
+      tokio::spawn(async move {
+        m.chat(
+          &s,
+          ask("crash"),
+          vec![],
+          Priority::Interactive,
+          true,
+          &mut |_| {},
+        )
+        .await
+      })
+    })
+    .collect();
+  let mut crashed = 0;
+  let mut quarantined = 0;
+  for t in tasks {
+    match t.await.unwrap() {
+      Err(LocalError::Crashed(_)) => crashed += 1,
+      Err(LocalError::Quarantined(_)) => quarantined += 1,
+      other => panic!("{other:?}"),
+    }
+  }
+  assert_eq!((crashed, quarantined), (2, 2));
+  assert_eq!(
+    spawned(dir.path()),
+    2,
+    "no engine started past the quarantine"
+  );
+}
+
+fn crashes(dir: &Path) -> serde_json::Value {
+  let book: serde_json::Value =
+    serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+  book["crashes"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_first_request_then_a_clean_close_is_no_crash() {
+  let dir = tempfile::tempdir().unwrap();
+  let s = spec(
+    "c",
+    serde_json::json!({"reply": "one two three four five six seven"}),
+  );
+  for _ in 0..3 {
+    let m = manager(dir.path(), Duration::from_secs(60));
+    assert!(!m.quarantined(&s.key));
+    // The first request after the load, dropped: the load is unproven.
+    let r = tokio::time::timeout(
+      Duration::from_millis(400),
+      m.chat(
+        &s,
+        ask("slow please"),
+        vec![],
+        Priority::Interactive,
+        true,
+        &mut |_| {},
+      ),
+    )
+    .await;
+    assert!(r.is_err());
+    // Closed cleanly (an unload, an idle end, the node stopping).
+    m.unload().await;
+    assert_eq!(crashes(dir.path()), serde_json::json!({}));
+  }
+  // Reopened (a node's next start): still nothing counted.
+  let m = manager(dir.path(), Duration::from_secs(60));
+  assert!(!m.quarantined(&s.key));
+  assert_eq!(crashes(dir.path()), serde_json::json!({}));
+  // A crash before still counts after a clean failure.
+  let e = m
+    .chat(
+      &s,
+      ask("crash"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    )
+    .await;
+  assert!(matches!(e, Err(LocalError::Crashed(_))), "{e:?}");
+  let bad = Spec {
+    params: serde_json::json!({"fail": true}),
+    ..s.clone()
+  };
+  let e = m
+    .chat(
+      &bad,
+      ask("hello"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    )
+    .await;
+  assert!(matches!(e, Err(LocalError::Load { .. })), "{e:?}");
+  assert_eq!(
+    crashes(dir.path())[&s.key],
+    1,
+    "the clean failure kept the crash"
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_the_foreground_during_a_load_stops_before_any_chat() {
+  fake_engine();
+  let dir = tempfile::tempdir().unwrap();
+  let m = Manager::new(
+    Arc::new(Conn::in_process),
+    dir.path(),
+    Duration::from_secs(60),
+  );
+  let s = spec("f", serde_json::json!({"reply": "late", "load_ms": 800}));
+  let task = {
+    let (m, s) = (m.clone(), s.clone());
+    tokio::spawn(async move {
+      m.chat(
+        &s,
+        ask("hello"),
+        vec![],
+        Priority::Interactive,
+        true,
+        &mut |_| {},
+      )
+      .await
+    })
+  };
+  tokio::time::sleep(Duration::from_millis(200)).await;
+  m.set_foreground(false).await;
+  let r = task.await.unwrap();
+  assert!(matches!(r, Err(LocalError::Suspended)), "{r:?}");
+  assert!(!m.is_loaded(&s.key).await);
+  assert_eq!(crashes(dir.path()), serde_json::json!({}));
+
+  // A manager made while the app is away refuses, and starts nothing.
+  let late_dir = tempfile::tempdir().unwrap();
+  let late = manager(late_dir.path(), Duration::from_secs(60));
+  late.set_admitted(false);
+  let r = late
+    .chat(
+      &s,
+      ask("hello"),
+      vec![],
+      Priority::Interactive,
+      true,
+      &mut |_| {},
+    )
+    .await;
+  assert!(matches!(r, Err(LocalError::Suspended)), "{r:?}");
+  assert_eq!(spawned(late_dir.path()), 0);
+}

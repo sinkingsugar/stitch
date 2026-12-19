@@ -3697,6 +3697,8 @@ async fn start_inner(
     keep_cut_shells(&shared).await;
     shared.shells.close_all().await;
     shared.ssh.close_all().await;
+    // Local models' engines end cleanly (design §2.36).
+    crate::local::shutdown(&shared.data).await;
     Ok(())
   });
   Ok(NodeHandle {

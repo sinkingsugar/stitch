@@ -156,6 +156,14 @@ impl Store {
     }
   }
 
+  /// The load under way ended without a crash (a clean close, a load or
+  /// request error, a stop): its marker goes; its earlier crashes stay.
+  fn settled(&self) {
+    if self.with(|b| b.pending.take().is_some()) {
+      self.save();
+    }
+  }
+
   fn crashed(&self, key: &str) {
     self.with(|b| {
       b.pending = None;
@@ -369,12 +377,30 @@ impl Manager {
   /// Ends the engine (after the request under way, if any).
   pub async fn unload(&self) {
     let mut st = self.state.lock().await;
-    let conn = st.conn.take();
+    self.close(&mut st).await;
+  }
+
+  /// Ends the connection cleanly, holding the state's lock throughout, so
+  /// no new engine loads while the old one still holds its memory (a
+  /// thread's is joined).
+  async fn close(&self, st: &mut State) {
     st.loaded = None;
-    drop(st);
-    if let Some(c) = conn {
+    self.retire.store(false, Ordering::SeqCst);
+    *self
+      .draining
+      .0
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    if let Some(c) = st.conn.take() {
       let _ = tokio::task::spawn_blocking(move || c.close(Duration::from_secs(10))).await;
     }
+    self.store.settled();
+  }
+
+  /// Allows requests (the app in the foreground) or refuses them, without
+  /// ending anything (a manager made while the app is in the background).
+  pub fn set_admitted(&self, on: bool) {
+    self.admitted.store(on, Ordering::SeqCst);
   }
 
   /// Ends the engine now if nothing is queued or running (a turn ended
@@ -384,12 +410,7 @@ impl Manager {
       return;
     }
     if let Ok(mut st) = self.state.try_lock() {
-      let conn = st.conn.take();
-      st.loaded = None;
-      drop(st);
-      if let Some(c) = conn {
-        let _ = tokio::task::spawn_blocking(move || c.close(Duration::from_secs(10))).await;
-      }
+      self.close(&mut st).await;
     }
   }
 
@@ -463,6 +484,14 @@ impl Manager {
       return Err(LocalError::Suspended);
     }
     let mut st = self.state.lock().await;
+    // Checked again where it counts: requests queued behind the ones that
+    // crashed would crash too, and the app may have left meanwhile.
+    if !self.admitted.load(Ordering::SeqCst) {
+      return Err(LocalError::Suspended);
+    }
+    if self.store.quarantined(&spec.key) {
+      return Err(LocalError::Quarantined(spec.name.clone()));
+    }
     self.run(&mut st, spec, request, blobs, may_load, on).await
   }
 
@@ -541,6 +570,10 @@ impl Manager {
       self.load(st, spec, on).await?;
     }
 
+    // Not admitted any more (the app left while it loaded): no chat.
+    if !self.admitted.load(Ordering::SeqCst) {
+      return Err(LocalError::Suspended);
+    }
     st.next_id += 1;
     let id = st.next_id;
     let conn = st.conn.as_mut().expect("connected");
@@ -608,7 +641,21 @@ impl Manager {
     }
     let mut last = -1.0f32;
     loop {
-      let ev = st.conn.as_mut().expect("connected").events.recv().await;
+      // The app leaving the foreground while the model loads: given up
+      // (the connection is ended by the suspension's unload, or before
+      // the next request).
+      let interrupted = self.interrupt.notified();
+      tokio::pin!(interrupted);
+      interrupted.as_mut().enable();
+      if !self.admitted.load(Ordering::SeqCst) {
+        self.retire.store(true, Ordering::SeqCst);
+        self.store.settled();
+        return Err(LocalError::Suspended);
+      }
+      let ev = tokio::select! {
+        ev = st.conn.as_mut().expect("connected").events.recv() => ev,
+        () = interrupted => continue,
+      };
       match ev {
         Some(Ok((Out::Loaded { key, n_ctx, .. }, _))) if key == spec.key => {
           st.loaded = Some(Loaded {
@@ -644,8 +691,8 @@ impl Manager {
           },
           _,
         ))) => {
-          // A load that failed cleanly is no crash.
-          self.store.proven(&spec.key);
+          // A load that failed cleanly is no crash (its earlier ones stay).
+          self.store.settled();
           st.loaded = None;
           return Err(LocalError::Load {
             name: spec.name.clone(),
@@ -681,9 +728,19 @@ impl Manager {
           }
         }
       } else {
+        // Registered before admission is read, so a suspension between
+        // the two is not missed.
+        let interrupted = self.interrupt.notified();
+        tokio::pin!(interrupted);
+        interrupted.as_mut().enable();
+        if !self.admitted.load(Ordering::SeqCst) {
+          conn.send(&In::Cancel { id }, &[]);
+          cancelled_at = Some(tokio::time::Instant::now());
+          continue;
+        }
         tokio::select! {
           ev = conn.events.recv() => ev,
-          () = self.interrupt.notified() => {
+          () = interrupted => {
             conn.send(&In::Cancel { id }, &[]);
             cancelled_at = Some(tokio::time::Instant::now());
             continue;
@@ -735,6 +792,10 @@ impl Manager {
           });
         }
         Some(Ok((Out::Stopped { id: i }, _))) if i == id => {
+          self.store.settled();
+          if cancelled_at.is_some() && !self.admitted.load(Ordering::SeqCst) {
+            return Err(LocalError::Suspended);
+          }
           return Err(LocalError::Request("stopped".into()));
         }
         Some(Ok((
@@ -750,6 +811,7 @@ impl Manager {
           if kind == ErrorKind::Engine {
             st.loaded = None;
           }
+          self.store.settled();
           return Err(LocalError::Request(message));
         }
         Some(Ok(_)) => {}
@@ -792,11 +854,14 @@ impl Manager {
     }
   }
 
+  /// Kills the connection (a cancel it did not hear, a load abandoned):
+  /// ended by the manager, not a crash of the load.
   fn end_conn(&self, st: &mut State) {
     st.loaded = None;
     if let Some(mut c) = st.conn.take() {
       c.kill();
     }
+    self.store.settled();
   }
 }
 
