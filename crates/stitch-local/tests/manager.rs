@@ -460,3 +460,63 @@ async fn a_request_dropped_with_none_after_still_ends_the_engine_when_idle() {
   tokio::time::sleep(Duration::from_millis(1500)).await;
   assert!(!m.is_loaded(&s.key).await, "ended when idle");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_outlives_the_thread_that_started_it() {
+  // The node starts workers from pool threads that end when idle; a
+  // worker tied to its starting thread (PR_SET_PDEATHSIG) died mid-answer.
+  use stitch_local::protocol::{In, Out};
+  fake_engine();
+  let dir = tempfile::tempdir().unwrap();
+  let log = dir.path().join("w.log");
+  let mut conn = std::thread::spawn(move || {
+    Conn::process(
+      Path::new(env!("CARGO_BIN_EXE_stitch-local-worker")),
+      &[],
+      &log,
+    )
+    .unwrap()
+  })
+  .join()
+  .unwrap();
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  assert!(conn.exit_status().is_none(), "alive after its thread ended");
+  assert!(conn.send(
+    &In::Load {
+      key: "k".into(),
+      engine: "fake".into(),
+      params: serde_json::json!({}),
+    },
+    &[]
+  ));
+  assert!(conn.send(
+    &In::Chat {
+      id: 1,
+      key: "k".into(),
+      request: ask("hello"),
+    },
+    &[]
+  ));
+  // A chat naming another load is refused, not answered by this one.
+  assert!(conn.send(
+    &In::Chat {
+      id: 2,
+      key: "other".into(),
+      request: ask("hello"),
+    },
+    &[]
+  ));
+  let mut done = false;
+  let mut refused = false;
+  while !(done && refused) {
+    let ev = tokio::time::timeout(Duration::from_secs(5), conn.recv())
+      .await
+      .unwrap()
+      .unwrap();
+    match ev.unwrap().0 {
+      Out::Done { id: 1, .. } => done = true,
+      Out::Error { id: Some(2), .. } => refused = true,
+      _ => {}
+    }
+  }
+}

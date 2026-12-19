@@ -157,6 +157,11 @@ impl Conn {
     Sender(self.writer.clone())
   }
 
+  /// The next frame from the engine (or its end).
+  pub async fn recv(&mut self) -> Option<Incoming> {
+    self.events.recv().await
+  }
+
   /// Whether this is a process (it can be killed).
   pub fn is_process(&self) -> bool {
     self.child.is_some()

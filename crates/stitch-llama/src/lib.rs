@@ -67,8 +67,15 @@ pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-unsafe extern "C" fn quiet(_level: sys::ggml_log_level, text: *const c_char, _: *mut c_void) {
-  if std::env::var_os("STITCH_LLAMA_LOG").is_some() && !text.is_null() {
+unsafe extern "C" fn quiet(level: sys::ggml_log_level, text: *const c_char, _: *mut c_void) {
+  // `STITCH_LLAMA_LOG=debug` for everything; set otherwise, from info up.
+  let Some(want) = std::env::var_os("STITCH_LLAMA_LOG") else {
+    return;
+  };
+  if level == sys::GGML_LOG_LEVEL_DEBUG && want != "debug" {
+    return;
+  }
+  if !text.is_null() {
     // SAFETY: llama.cpp passes a NUL-terminated message.
     let s = unsafe { std::ffi::CStr::from_ptr(text) };
     eprint!("{}", s.to_string_lossy());

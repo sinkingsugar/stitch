@@ -265,13 +265,12 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send + 'sta
 ///
 /// Before anything of llama.cpp, CUDA or Metal runs: the frames get a
 /// private copy of standard output, and standard output becomes standard
-/// error, so nothing they print can corrupt a frame. On Linux the kernel
-/// kills it when the node dies (`PR_SET_PDEATHSIG`), and its
+/// error, so nothing they print can corrupt a frame. On Linux its
 /// `oom_score_adj` is 1000: under memory pressure the kernel's OOM killer
 /// picks it before the node. That biases the choice; it is no isolation
 /// from a kill of the whole cgroup (systemd's `OOMPolicy`, systemd-oomd).
-/// Everywhere it also exits when its parent changes (the node died) or
-/// its input closes.
+/// It exits when its parent changes (the node died: checked every second)
+/// or its input closes.
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub fn worker_main() -> i32 {
@@ -285,14 +284,12 @@ pub fn worker_main() -> i32 {
     }
     std::fs::File::from_raw_fd(fd)
   };
+  // Not PR_SET_PDEATHSIG: it fires when the parent's *thread* that
+  // started the process ends (the node starts it from a pool thread that
+  // ends when idle), which killed a healthy worker mid-answer. The parent
+  // is watched below instead.
   #[cfg(target_os = "linux")]
-  {
-    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
-    // SAFETY: prctl with integer arguments.
-    unsafe {
-      libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-    }
-  }
+  let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
   // SAFETY: getppid has no preconditions.
   let parent = unsafe { libc::getppid() };
   if parent == 1 {
