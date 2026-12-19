@@ -1592,6 +1592,18 @@ No `drafter` until speculative decoding exists. `stitch model local add <name> <
 
 The submodule moves from `65758d01f` (2026-11-18) to **`76559a2a` (tag `b13501`, master of 2026-12-19)**, 996 commits, which the models we test need (`a10292098171`, `af0cdb0a1e50`). *The embedder agrees* (a Linux desktop with an RTX 4090): `stitch-llama`'s `tests/embed.rs` and `stitch-memory`'s `tests/real.rs` pass; ten texts (English, Japanese, Italian, code, emoji, one letter, a text longer than the context) and three images embedded with both pins: on the CPU the same bit for bit (images within 3e-5), on CUDA cosine ≥ 0.99981, closer than that GPU and the CPU agree with each other (0.99978), which memory already accepts. Stored memory stays valid. `llama-common` and `mtmd` cross-build for iphoneos (16.0) and xros (1.0) arm64 with no errors (checked on a Mac, SDKs 27.2).
 
+#### Phase 2: MLX on macOS (decided 2026-12-19)
+
+Measured on an M4 Max (128 GB): mlx-swift-lm decodes 1.3–2× faster than llama.cpp's Metal backend (146 against 75 tok/s on Qwen4-35B-A3B at 4 bits) and reads a 16k prompt 26–34% faster; but MLX's weights are owned by the process (3.0 GB loaded and 5.7 GB at peak against about 1 GB for llama.cpp on a 4B model). So:
+
+- **An optional Swift helper behind the same worker protocol** (§ *The protocol*): another engine, built on its own; the default Rust/GGUF build never needs Xcode's Metal toolchain.
+- **Chosen per model, explicitly** (the manifest's `engine`), never automatically.
+- **Gated per architecture** on verified parity of streamed tool calls and reasoning with the llama.cpp engine, not on tokens per second alone.
+- **Shipped only after** measuring warm time to first token across successive tool calls in a growing 16–32k conversation (prefix reuse), not cold throughput.
+- **Not on iOS or visionOS** until measured on a device with a tight MLX cache limit.
+
+Nothing of phase 1 changes for it.
+
 #### Open
 
 - Whether `server-context`'s extra size (about 3 MB over the lean loop in the app, 5 MB over the encoder's llama.cpp alone) is acceptable.
