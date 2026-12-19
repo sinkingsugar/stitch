@@ -1,0 +1,28 @@
+[package]
+name = "stitch-candle"
+description = "Spike: EmbeddingGemma 2 (text, images, audio) in pure Rust with candle, from the same Q8_0 GGUF files stitch-llama reads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+metal = ["candle-core/metal", "candle-nn/metal"]
+# The grading example compares against llama.cpp (stitch-llama).
+reference = ["dep:stitch-llama"]
+
+[dependencies]
+candle-core = "0.11.1"
+candle-nn = { version = "0.11.1", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
+thiserror = "2.0.21"
+stitch-llama = { path = "../stitch-llama", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[[example]]
+name = "grade"
+required-features = ["reference"]
