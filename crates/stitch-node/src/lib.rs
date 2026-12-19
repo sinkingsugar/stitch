@@ -7,6 +7,12 @@
 //! `credentials.toml` (only without a keychain), `index.sqlite`, `blobs/`,
 //! and while the node runs `node.lock`, `node.sock` and `node.log`.
 
+// The node's futures nest deep (a peer's answer, through an action press,
+// down to a tool's turn): proving the outermost `Send` runs past the
+// default depth of 128, which newer compilers warn about and will refuse
+// (rust-lang/rust#159228).
+#![recursion_limit = "256"]
+
 pub mod actions;
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 pub mod antigravity;
