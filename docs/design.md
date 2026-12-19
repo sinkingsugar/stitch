@@ -69,7 +69,7 @@ To decide where something goes, ask two questions:
 - **Must it be correct, fast and stable across versions?** Then it goes in **Rust**:
   - the store and its format, and sync;
   - the node protocol;
-  - provider adapters and streaming, written by hand over HTTP (reqwest) and server-sent events, no provider SDKs or agent frameworks. Anthropic Messages, OpenAI-compatible Chat Completions (llama.cpp, Ollama, OpenRouter and others), Responses (OpenAI/Codex and xAI), and Gemini's native API (§2.8, Gemini); built in besides: Kimi on the Anthropic adapter, DeepSeek and OpenRouter on Chat Completions (§2.8);
+  - provider adapters and streaming, written by hand over HTTP (reqwest) and server-sent events, no provider SDKs or agent frameworks. Anthropic Messages, OpenAI-compatible Chat Completions (llama.cpp, Ollama, OpenRouter and others), Responses (OpenAI/Codex and xAI), and Gemini's native API (§2.8, Gemini); built in besides: Kimi on the Anthropic adapter, DeepSeek and OpenRouter on Chat Completions (§2.8); local GGUF chat models in process through `stitch-llama`, no HTTP (planned, §2.36);
   - provider credentials, in the OS keychain (a file readable by the owner only where there is none, such as a headless Linux box), never in records, so they never sync. Keychain entries belong to one data directory (decided 2026-10-12, after a test run overwrote the user's key): a second node on a machine, or a test, never reads or overwrites another's. On iOS and visionOS, one data directory per app, they are the data protection keychain's (milestone 4). A key is looked up in the data directory's file, then the environment, then the keychain, so a node that has none there never asks the keychain;
   - the run scheduler and permissions;
   - SSH and local shell sessions;
@@ -709,7 +709,7 @@ Starting a chat on the phone, asking questions and attaching images, videos, PDF
 - tools: the shell (local, and remote between nodes) and the `stitch` commands now; tools as Otter scripts later;
 - SSH and local shell;
 - engram;
-- local llama.cpp on nodes (embeddings first);
+- local llama.cpp on nodes (embeddings first; chat models in process planned 2026-12-19, §2.36);
 - BYOK;
 - embeds;
 - text tools;
@@ -1467,6 +1467,95 @@ Decided 2026-11-14, asked by the user ("the decision model reused for many thing
 - **One per data directory**, under the data directory's lock as any node: one embedded node in an application's process is what is built and tested. Several in one process are not a goal (nothing tests them): hosted agents for many users want a multi-tenant service, a separate design.
 - **A program in another language** embeds it through `examples/embedded_stdio.rs` (docs/embedded-stdio.md): the catalog and prompt in, tool calls out and their results back as JSON lines over its pipes, usage and budgets reported; its model is a scripted mock or a local GGUF chat model run in process (`stitch_llama::Generator`, offline, the file given).
 - **Not done:** host shards in the node's own Otter catalog (the catalogs are static: a host that wants Otter runs it in its own `ToolRunner`, with its own `Catalog`); agent-facing node tools (`schedule`, `subscribe`, `wake_at`, `recall`) offered beside the host's; the node's own model calls (a compaction's summary, a title, memory's) reach the supplied provider and the thread's budget but not the host's `metered`; pairing an embedded node with the user's own nodes.
+
+### 2.36 Local chat models: GGUF in process (plan, 2026-12-19; under review, nothing built)
+
+**Decided with the user on 2026-12-19:** a node runs open-weight chat models (GGUF) itself, **in process, through `stitch-llama`, on every platform**: Linux, macOS, iOS and visionOS alike. One path only: no `llama-server`, no supervised process, no second backend for desktops (an earlier draft of the same day supervised a `llama-server` on desktops; dropped, so the phone and the desktop run the same code and nothing has to be installed, kept alive or reaped). The price is crash isolation: a model the node loads can take the node down with it, so what loads is checked first (below, *Memory*).
+
+**What it is for.** Private or offline work, uncensored or specialised models, and a quick model that costs nothing; never a replacement for the default model. Every node may have its own models (a desktop with a 24 GB GPU runs a 30B; a phone a 4B).
+
+**Lazy, always** (the user's rule): nothing loads at node start, nothing preloads or warms up. Listing models, the model picker, `stitch model ls` and context-window lookups read the manifest and the GGUF's header (a pure-Rust reader of its key/value metadata: architecture, `context_length`, chat template present, size) and never load the model. The first request to a local model loads it (the turn waits; the thread shows "loading <model>…"), and it is freed after an idle time (`[local] idle_secs`, 300 by default; 0 frees it at the end of each turn), when another model needs its memory (*Eviction*), when the node stops, and on the phone 15 s after the app leaves the foreground, as the encoder is (§2.9).
+
+#### The build: llama.cpp's `common`, through a thin C shim
+
+- **The bump.** The llama.cpp submodule moves from `65758d01f` (2026-11-18) to **`76559a2a` (tag `b13501`, master of 2026-12-19)**, 996 commits; it includes the commits the models we test need (`a10292098171`, `af0cdb0a1e50`, the latter the one Muse Glimmer 1.5's GGUFs were tested on). *Embedder checked* (2026-12-19, a Linux desktop with an RTX 4090): `stitch-llama`'s `tests/embed.rs` and `stitch-memory`'s `tests/real.rs` pass on the bump; ten texts (English, Japanese, Italian, code, emoji, a one-letter and a 6,000-token text) and three images embedded with both pins: on the CPU bit for bit the same (cosine 1.000000, images within 3e-5), on CUDA cosine ≥ 0.99981 (largest component change 0.0024), closer than this GPU and the CPU already agree with each other (0.99978), which memory accepts fleet-wide. Stored memory stays valid; no re-encoding.
+- **Not porting templates and parsers.** Chat templates (Jinja), each family's tool-call and reasoning syntax, and streaming (partial) parsing are what llama.cpp's `common` library does and keeps up with as models come out (`common/chat.h`: `common_chat_templates_init`, the OpenAI-shaped message and tool parsers `common_chat_msgs_parse_oaicompat` / `common_chat_tools_parse_oaicompat`, and **`common_chat_session`**, which renders the prompt for a request and parses the model's output as it streams, `feed`/`finish` giving the message so far, with `common_chat_msg_diff::compute_diffs` for deltas and `apply_sampling` for the lazy tool-call grammar, its triggers, preserved tokens and extra stops); `common/sampling.h` (`common_sampler`: the grammar, penalties and the usual chain); `common/fit.h` (`common_fit_params`, `common_fit_measure`: placing a model and context in free device memory without allocating). Rewriting these in Rust would be a permanent chase after every new model family.
+- **How it is built.** `stitch-llama`'s `build.rs` turns `LLAMA_BUILD_COMMON` on and builds the `llama-common` target beside `mtmd` (tools, server, examples, tests, OpenSSL and `LLAMA_SUBPROCESS` stay off; `cpp-httplib` comes along as a private dependency of `common`'s download code, linked only where referenced). The C++ shim (`crates/stitch-llama/shim/chat.{h,cpp}`) is compiled by the `cc` crate against `common`'s headers and its vendored `nlohmann/json`, outside the CMake cache, and bindgen reads its C header beside `llama.h`/`mtmd.h`. The cache (`~/.cache/stitch/llama`) is keyed as before by the submodule's commit and `build.rs` itself, so turning `common` on gives a new key by itself; the shim, rebuilt with the crate, is not in the cache. Measured on that desktop (CPU build, 16 jobs): `llama-common` and `mtmd` add about 30 s to a cold llama.cpp build and 17 MB of static library (the CUDA build dominates as before). *iOS and visionOS:* llama.cpp's own XCFramework script builds without `common`, so its cross-build was checked on a Mac (2026-12-19, SDKs 27.2, the flags `build.rs` uses plus `LLAMA_BUILD_COMMON`): `llama-common` and `mtmd` build for iphoneos (16.0) and xros (1.0) arm64 with no errors, `cpp-httplib` and `subproc.cpp` (compiled out by `LLAMA_SUBPROCESS=OFF`) included; `libllama-common.a` is 9.8 MB there. What the app links grows by what the shim references of it.
+- **The shim's surface** (C, opaque handles, every string UTF-8, JSON where the shape is OpenAI's; **every C++ exception caught at the boundary** and returned as an error string, since one unwinding into Rust aborts the process):
+  - `templates_new(model, template_override) / templates_free`, `templates_caps(…)` (as JSON: tools, parallel calls, thinking, reasoning-effort levels).
+  - `session_new(templates, vocab, request_json, media_marker)`: the request is Chat Completions' (`messages`, `tools`, `tool_choice`, `parallel_tool_calls`, `reasoning_effort`, `chat_template_kwargs`), images given as `media_marker` content parts; it returns the rendered prompt's parts (template text, user input whose special tokens must not be parsed, media), the grammar and its triggers, preserved tokens, extra stops and thinking tags. `session_feed(session, piece, token)` and `session_finish(session)` return the diffs as JSON (reasoning, content, tool-call index, name, argument pieces, id).
+  - `sampler_new(model, session, sampling_json)` (the session's grammar and triggers applied, then temperature, top-k/p, min-p, penalties, seed) / `sampler_sample` / `sampler_accept` / `sampler_free`.
+  - `fit(paths, model_params, context_params, margins, n_ctx_min, …)` and `measure(…)`: `common_fit_params` and the per-device and host breakdown of `common_fit_measure`.
+  - Speculative decoding (`common/speculative.h`: a draft model, n-gram or MTP drafts) is a second step: its API wants a whole `common_params` and a second context; the manifest's `drafter` is accepted and said to be unused until then.
+- **The loop stays Rust** (`stitch_llama::chat`): tokenizing the prompt's parts (`mtmd_tokenize` with images, else `llama_tokenize`, special tokens parsed only in template parts), decoding in batches, sampling, feeding each piece to the session, cancelling, counting. The existing `Generator` (raw prompt in, text out, used by `examples/embedded_stdio.rs`) stays for that example until it moves onto the chat session.
+
+#### The provider
+
+- **A built-in provider `local`**, models named `local/<name>` by their manifest (`local/glimmer-30b`), on every node, of kind `local`: an `External` provider (as Antigravity's) implemented in the node, not in `stitch-providers` (which stays HTTP only and is not linked to llama.cpp). Nothing to configure; a node with no manifests lists none.
+- **One request shape with Chat Completions.** The request is built by the same code that builds an OpenAI-compatible request's `messages` (`openai.rs`, made shared), so history, tool results, `lift_images`, the tool-input rules (`replay_tool_input`) and PDFs-as-notes behave as for any provider; images are taken out of their data URLs and passed to `mtmd` as bitmaps, scaled down as the encoder's are (`fit_image`, then the projector's own `image_max_tokens`). The shim's diffs become the provider's events (`Text`, `Thinking`, `ToolCallStart`, `ToolCallInput`) and the final message the `Response` (content, tool calls with their IDs, reasoning kept for replay in the history where the template wants it).
+- **Reasoning:** the thread's effort goes as `reasoning_effort` where the template has levels (`templates_caps`), `none` turning thinking off; the manifest's `thinking` sets the default.
+- **Usage:** prompt tokens evaluated (`input`), prompt tokens reused from the KV cache (`cache_read`), generated (`output`). `metered` false: no dollars are counted, token budgets still apply.
+- **The KV cache is kept between steps.** An agent turn sends the whole history at each step; re-reading 30k tokens per step would make a local model unusable. The loaded model keeps one sequence and the tokens (and image chunk IDs) it holds; a request reuses the longest common prefix (`llama_memory_seq_rm` from the first difference) and evaluates the rest. **Sliding-window and recurrent models** (Muse Glimmer 1.5 is one: a 2048-token window on 39 of its 52 layers) cannot cut their cache at an arbitrary position; as llama.cpp's server does, the loop saves a **checkpoint** of the partial state (`llama_state_seq_get_data_ext` with `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`, a few MB) at the end of the prompt of each step, keeps the last few (4), and restores the newest one before the point of difference; with none usable the prompt is read whole. (`swa_full`, a full-size cache for those layers, is the simpler alternative and costs memory; a manifest flag.) A second thread on the same model takes its turn (below), so threads alternating on one model lose the prefix; several sequences (`n_seq_max` > 1, one per thread, LRU) are a later step.
+- **Cancel:** generation runs on a blocking thread and checks a flag between decode calls (prompt batches and tokens); the turn's interrupt or a dropped future sets it, and the partial answer is the response as for any provider that was cut off.
+- **Errors are provider errors:** a model file missing or unreadable, a template that does not render, out of memory (refused before loading, *Memory*), a decode that fails (`llama_decode` returning an error, an image the projector refuses): the turn ends with the error, the node goes on.
+- **Context window:** the manifest's `context`, else what the fit chose at the last load, else the GGUF's `context_length` (capped at 32k until loaded), without loading.
+- **Tools on a weak model:** the grammar constrains a tool call's syntax once the model starts one (lazy grammar, as llama.cpp's server does), so malformed calls are rare; which tools a local model is offered is the thread's tool set as for any model.
+
+#### The manifest and the CLI
+
+A model is a small TOML file of this node's (`<data>/local/<name>.toml`), never a synced record: its paths and flags are this machine's.
+
+```toml
+model = "/home/me/models/x/model-Q5_K_M-00001-of-00002.gguf"  # the GGUF, its first shard
+mmproj = "/home/me/models/x/mmproj-BF16.gguf"                  # optional: images
+drafter = "…"                    # optional: speculative decoding (not used yet)
+context = 32768                  # optional: else fitted, at most the model's own
+gpu_layers = "auto"              # auto (fitted) | all | 0 | N
+mmproj_gpu = "auto"              # auto | true | false
+flash_attention = "auto"         # auto | on | off
+cache_type_k = "q8_0"            # KV cache types (f16 by default)
+cache_type_v = "q8_0"
+overrides = ["blk\\..*\\.ffn_.*_exps\\.=CPU"]  # tensor placement (llama.cpp's -ot)
+template = "…"                   # optional: a Jinja template over the GGUF's own
+thinking = true                  # optional: the default when the thread sets no effort
+[sampling]                       # optional: else the GGUF's general.sampling.*, else llama.cpp's
+temperature = 0.7
+top_p = 0.95
+```
+
+`stitch model local add <name> <file.gguf | https://…> [--mmproj …] [--drafter …] [--context N]` writes it (a URL is downloaded, resumably, into `<data>/local/files/`, as the encoder's model is); `stitch model local ls` lists them with what the header says and no load; `stitch model local show <name>` adds a fit estimate (`measure`, which reads tensor shapes without loading weights: per device and host, at the chosen and the largest context); `stitch model local rm <name> [--files]`; `stitch model local unload [<name>]`. The app's Settings get the same (download from a URL, remove), as Memory's are; that is stitch-apple's side, through the FFI.
+
+#### Memory: refusing what would not fit
+
+A model loaded in process that runs out of memory takes the node down (ggml aborts on a failed CUDA or Metal allocation; the OS kills an iOS app over its limit). So:
+- **Fit before loading.** `fit` places the model in the free device memory left after a margin (1 GiB, plus the projector's size when it is to go on the GPU and is not loaded, plus the encoder's footprint when memory is on and its model not loaded, so memory keeps working): with `gpu_layers = "auto"` it chooses the layers (or expert tensors) on the GPU and, when `context` is unset, the context, down to a floor of 8k; when nothing fits it fails, and so does a manifest that pins `all` or a context that does not fit. A failure is the provider's error, saying what was needed and what was free ("needs 21.3 GB on CUDA0, 18.9 GB free").
+- **Host memory too.** `common_fit` assumes unlimited system memory, so the node checks the host part of the breakdown (weights not on the GPU, the context and compute buffers on the CPU) against what the OS says is available (Linux `MemAvailable`, macOS's free, inactive and purgeable pages, iOS `os_proc_available_memory`) less a margin (2 GiB, or 10%). Weights are memory-mapped and counted whole: a model that pages from disk is unusable anyway.
+- **Allocate at load, not during the turn.** The context reserves its compute buffers when it is made; the projector loads with `mtmd`'s warm-up pass, so its buffers are allocated (or refused) when it loads, not on an image in the middle of a turn. Images are bounded in size (as the encoder's, §2.9).
+- **Measured again at every load,** since what else runs on the machine changes (a game on the same GPU): fitted at 09:00 does not mean fits at 18:00.
+- **What remains:** an allocation failing later anyway (another process taking the GPU's memory between the check and the allocation, a driver error) can still abort the node; the node is restarted by its service manager and the turn is resumed as after any restart. Taken knowingly with in-process, and said in the docs.
+
+**Eviction (one GPU):** at most **one chat model loaded per node**. A request for another model waits for the loaded one's generation to end, frees it, then loads its own. **The memory encoder is never evicted** for a chat model: it is small (about 0.3–2.5 GB) and the node's own; the fit leaves its room. Requests to one model are served **one at a time**, first come first served (a `tokio` mutex per model, so a waiting turn can be cancelled); the thread waiting says so.
+
+#### iOS and visionOS
+
+The same code, with the phone's rules (§2.9's encoder, §2.32): **never on the background path**: no load, no generation in a background refresh, a sync or a push's handling; a turn on a local model while the app is in the background waits for the foreground, and one running when the app leaves is cancelled at the next token (Metal refuses a backgrounded app's work), its partial answer kept and the turn resumable. Freed 15 s after leaving the foreground (`RELEASE_AFTER`), or at once when the system asks. The fit uses `os_proc_available_memory` (the per-app limit, with the increased-memory entitlement the app already has); models are refused that would not leave the app 1 GiB. The encoder and a chat model together on a phone are tight: the chat model's fit counts the encoder as above, and a phone may simply list a 4B model as not fitting. The app's model picker shows local models with "on this device" and greys out those that do not fit (measured without loading).
+
+#### Steps
+
+1. The bump with the embedder check (done, above); `common` and the shim in the build, checked for iOS and visionOS on a Mac.
+2. `stitch_llama::chat` (load with fit and checks, KV prefix reuse, streaming through the session, cancel, images) with tests on a small GGUF (a tool call parsed, a stream's diffs, a cancel, a refused fit, a reused prefix), and the real model by hand.
+3. The `local` provider, the manifest, lazy load and idle release, eviction, `stitch model local …`, the thread's "loading" state.
+4. End to end on a desktop with a 30B model (tools and an image), and timings: cold load, prompt and generation tokens per second. The test model: Muse Glimmer 1.5 30B (architecture `muse-glimmer`, dense, 52 blocks, 2 KV heads, sliding window 2048, a 1M-token `context_length`, a 17 kB Jinja template with tools; GGUF sampling defaults temperature 1.0, top-k 64, top-p 0.95) at Q5_K_M (19.8 GB) with its 3.85 GB projector, on a 24 GB GPU: the weights and the projector do not both fit with a useful context, so it is also the test of the fit (the projector on the CPU, a quantized KV cache, or a few layers off the GPU).
+5. Next: several sequences per model, speculative decoding (`drafter`), the app's Settings, a prompt cache kept on disk across a release.
+
+#### Open
+
+- **Where manifests live and whether they sync.** Kept per node (their paths and flags are the machine's); a thread whose model is `local/x` moved to a node without `x` fails with "no local model `x` on <node>". Should a manifest (without paths) sync so other nodes list it as "on <node>" and a spawn can be routed there?
+- **A status event for "loading the model".** `Event` has no such variant today; a transient `Event::Status(String)` the clients may show, never stored, is proposed.
+- **Defaults:** `idle_secs` 300; one chat model per node; a 1 GiB device margin and 2 GiB host margin; an 8k context floor for the fit. Each a guess to measure.
+- **Several turns at once on one model** (a sequence each) and **two small models resident** at once are left for later; is one at a time acceptable at first?
+- **The residual abort risk** (above): acceptable, or should a model whose fit is close (within a few percent) be refused outright?
+- **Speculative decoding** now or later: cheap only for n-gram drafts; a draft model needs a second context.
 
 ## 3. Effect on the Otter requirements
 
