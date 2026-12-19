@@ -637,6 +637,11 @@ pub enum Fetch {
 const COMMANDS: &[(&str, &str, bool)] = &[
   ("/model", "pick the model for the next messages", false),
   (
+    "/reroll",
+    "draw another model from the default pool (a new chat)",
+    false,
+  ),
+  (
     "/spawn",
     "start a thread toward a goal, here or on another machine",
     false,
@@ -844,6 +849,9 @@ pub enum Action {
   /// Shell commands run without asking, or ask again.
   /// The approval mode: `ask`, `auto` or `yolo`.
   Mode(String),
+  /// Move the default pool's bag on to another model (a new chat on this
+  /// node); the place is the one `EffectiveModel` is asked with.
+  Reroll(Option<String>),
   /// Start a thread toward a goal, reporting to the open thread and
   /// starting from its conversation: on `node` (this one when `None`), on
   /// `model` (that node's default when `None`).
@@ -990,6 +998,7 @@ const INPUT_ROWS: u16 = 10;
 const HELP: &str = "\
 /                         the commands, to pick from
 /model [provider/model]   pick from the providers' models, or name one
+/reroll                   draw another model from the default pool (a new chat)
 /spawn [@node[:model]] <goal>
                           start a thread toward a goal, from this conversation, here or
                           on another machine (alone: pick the machine, then its model)
@@ -3232,6 +3241,13 @@ impl App {
             Some(Fetch::Models(None)),
           );
         }
+        "reroll" => {
+          if self.thread.is_some() || self.model.is_some() || self.runs_on.is_some() {
+            self.status = "reroll: only for a new chat with no model picked".into();
+            return Action::None;
+          }
+          return Action::Reroll(self.global.then(|| "global".to_owned()));
+        }
         "model" | "m" => {
           self.model = Some(arg.to_owned());
           self.status = format!("model {}", self.model_name());
@@ -3395,6 +3411,19 @@ impl App {
       "the new thread will be kept out of memory".into()
     };
     Action::None
+  }
+
+  /// The model a reroll drew (the one the next new chat shows), or why not.
+  pub fn on_reroll(&mut self, drawn: String) {
+    if self.thread.is_some() || self.model.is_some() {
+      return;
+    }
+    if drawn == self.default_model {
+      self.status = "reroll: the default is one model".into();
+    } else {
+      self.default_model = drawn;
+      self.status = format!("reroll: model {}", self.model_name());
+    }
   }
 
   /// Memory's state as the node said it: a new thread's choice, not
@@ -6537,6 +6566,38 @@ mod tests {
     app.on_key(key(KeyCode::Enter));
     app.default_model = "openai/gpt-6.1-sol".into();
     assert_eq!(app.model_name(), "openai/gpt-6.1-sol");
+  }
+
+  #[test]
+  fn reroll_is_offered_and_only_for_a_new_chat_with_no_pick() {
+    assert!(COMMANDS.iter().any(|(c, ..)| *c == "/reroll"));
+    let mut app = App::new("mbp", "a/one");
+    typed(&mut app, "/reroll");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::Reroll(None));
+    // The reply moves the shown model; the same one says it is a pool of one.
+    app.on_reroll("b/two".into());
+    assert_eq!(app.model_name(), "b/two");
+    app.on_reroll("b/two".into());
+    assert_eq!(app.status, "reroll: the default is one model");
+    // A pick or an open thread refuses it, and a late reply changes nothing.
+    typed(&mut app, "/model c/three");
+    app.on_key(key(KeyCode::Enter));
+    typed(&mut app, "/reroll");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    assert_eq!(
+      app.status,
+      "reroll: only for a new chat with no model picked"
+    );
+    app.on_reroll("d/four".into());
+    assert_eq!(app.default_model, "b/two");
+    let mut app = App::new("mbp", "a/one");
+    app.thread = Some("t1".into());
+    typed(&mut app, "/reroll");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    assert_eq!(
+      app.status,
+      "reroll: only for a new chat with no model picked"
+    );
   }
 
   #[test]

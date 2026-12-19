@@ -729,6 +729,8 @@ struct TuiState {
 }
 
 enum UiEvent {
+  /// The model a `/reroll` drew.
+  Rerolled(String),
   EffectiveModel(
     Option<String>,
     Option<String>,
@@ -1752,6 +1754,25 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
             });
           }
           Action::Mode(m) => ask_mode(&tx, &store, &exe, Some(m)),
+          Action::Reroll(place) => {
+            let (tx, data, exe) = (tx.clone(), store.data.clone(), exe.clone());
+            tokio::spawn(async move {
+              let input = serde_json::json!({"action": "reroll", "role": "default", "place": place});
+              let request = Request::ModelSettings { input: input.to_string() };
+              let event = match Client::connect_or_start(&data, &exe).await {
+                Ok(mut c) => match c.request(&request).await {
+                  Ok(Reply::Lines(lines)) => lines.into_iter().next().map(UiEvent::Rerolled),
+                  Ok(Reply::Error(e)) => Some(UiEvent::Notice(format!("Error: {e}"))),
+                  Ok(other) => Some(UiEvent::Notice(format!("Unexpected reply: {other:?}"))),
+                  Err(e) => Some(UiEvent::Notice(format!("Error: {e}"))),
+                },
+                Err(e) => Some(UiEvent::Notice(format!("Error: {e}"))),
+              };
+              if let Some(event) = event {
+                let _ = tx.send(event);
+              }
+            });
+          }
           Action::SendTo { thread, text } => {
             let req = Request::Send { thread, text, from: app.thread.clone(), keep: false, interject: false, scopes: Vec::new() };
             side_request(&tx, &store, &exe, req);
@@ -2116,6 +2137,7 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
             app.default_model = effective;
           }
         }
+        UiEvent::Rerolled(model) => app.on_reroll(model),
         UiEvent::Memory(state) => app.on_memory(state),
         UiEvent::ReadOnly(on) => app.read_only = on,
         UiEvent::RunsOn(node) => app.runs_on = node,

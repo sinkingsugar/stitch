@@ -100,6 +100,9 @@ ws.onclose = () => setTimeout(connect, backoff);
 > The envelope lives in one place.
 `;
 
+// The mock's default pool (two models) and the one a new chat would draw now.
+const mockPool: string[] = ["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5"];
+let mockPoolAt = 0;
 let n = 0;
 const user = (text: string, scopes?: ScopeChip[], at = ago(500)): Entry => ({ n: n++, id: `m${n}`, kind: "user", from: null, at, text, images: [], ...(scopes?.length ? { scopes } : {}) });
 /** What the node writes as a message's chips (`Part::Scope`): each target with its title and, for an effort, its threads. */
@@ -462,10 +465,15 @@ export class MockConn implements Api {
         return { Models: { models: ["openai/gpt-6-astra", "anthropic/claude-opus-5-5"], problems: [], default: "openai/gpt-6-astra" } };
       }
       return { Models: { models: ["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5", "openai/gpt-6-astra", "google/gemini-3-pro", "mock/mock"], problems: ["grok: no key"], default: "anthropic/claude-opus-5-5" } };
+    } else if (typeof req === "object" && "ModelSettings" in req && (() => { try { return ["pool", "reroll"].includes(JSON.parse(req.ModelSettings.input).action); } catch { return false; } })()) {
+      if (JSON.parse(req.ModelSettings.input).action === "reroll") mockPoolAt = (mockPoolAt + 1) % mockPool.length;
+      return { Lines: JSON.parse(req.ModelSettings.input).action === "pool" ? [...mockPool] : [mockPool[mockPoolAt]!] };
     } else if (typeof req === "object" && "EffectiveModel" in req) {
       const m = req.EffectiveModel.model;
       const remote = req.EffectiveModel.node && req.EffectiveModel.node !== "gamer";
       const def = remote ? "openai/gpt-6-astra" : "anthropic/claude-opus-5-5";
+      // A new chat with no pick: the local default pool's current model.
+      if (!remote && !m && !req.EffectiveModel.thread) return { Lines: [mockPool[mockPoolAt]!] };
       const quick = remote ? "openai/gpt-6-mini" : "anthropic/claude-haiku-4-5";
       return { Lines: [m && m !== "default" ? (m === "quick" ? quick : m) : def] };
     } else if (typeof req === "object" && "Toolset" in req) {

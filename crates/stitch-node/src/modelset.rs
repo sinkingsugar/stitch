@@ -937,10 +937,10 @@ pub struct Input {
   /// `default`, `quick`: more models, a pool with `model` (design §2.7).
   #[serde(default)]
   pub models: Vec<String>,
-  /// `reroll`: the role (default `default`).
+  /// `reroll`, `pool`: the role (default `default`).
   #[serde(default)]
   pub role: Option<String>,
-  /// `reroll`: the place (its name), as `Request::EffectiveModel` takes it.
+  /// `reroll`, `pool`: the place (its name), as `Request::EffectiveModel` takes it.
   #[serde(default)]
   pub place: Option<String>,
   #[serde(default)]
@@ -1164,8 +1164,25 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       if days == 0 {
         return Err(Error::Config("days must be at least 1".into()));
       }
-      let rows = stat_rows(&index(), days)?;
-      Ok(stats_lines(&rows, days))
+      let (rows, chats) = {
+        let index = index();
+        (stat_rows(&index, days)?, chat_rows(&index, days)?)
+      };
+      let mut out = stats_lines(&rows, days);
+      out.extend(chats_lines(&chats, days));
+      Ok(out)
+    }
+    // The models a new thread of `role` draws from here (one: no drawing).
+    "pool" => {
+      let role = input.role.as_deref().unwrap_or("default");
+      if !ALIASES.contains(&role) {
+        return Err(Error::Config(format!("no role `{role}`: default or quick")));
+      }
+      let place = match input.place.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) => Some(s.place_named(p)?.1),
+        None => None,
+      };
+      Ok(pool(s, place.as_ref(), role).await)
     }
     // A chat not started is shown the next model of its role's pool:
     // moves on to another (the user's bag here), and says it.
@@ -1389,6 +1406,120 @@ pub(crate) fn stats_lines(rows: &[StatRow], days: u32) -> Vec<String> {
   }
   if models.len() > STATS_LINES {
     out.push(format!("… {} more", models.len() - STATS_LINES));
+  }
+  out
+}
+
+/// The user's chats of the last `days` days that ran: those no thread
+/// spawned (nor a schedule, a room or an app started). `selection` is
+/// `drawn` when the chat's role drew its model (a new chat with none
+/// picked, design §2.7 "Pools"), else `picked`; the model is the one it
+/// runs on now; its work is its whole chain of compacted continuations'.
+fn chat_rows(index: &Index, days: u32) -> Result<Vec<StatRow>> {
+  let since = jiff::Timestamp::now()
+    .checked_sub(jiff::SignedDuration::from_hours(24 * i64::from(days)))
+    .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+  let threads = index.records(Some(stitch_records::kinds::THREAD))?;
+  // A thread's compacted continuation, by the thread it continues.
+  let mut next: BTreeMap<String, stitch_records::RecordId> = BTreeMap::new();
+  for r in &threads {
+    if r.fields.get("compacted").is_some()
+      && let Some(e) = index
+        .edges_from(&r.id)?
+        .into_iter()
+        .find(|e| e.rel == "continues")
+    {
+      next.insert(e.dst.id.to_string(), r.id.clone());
+    }
+  }
+  let mut rows = Vec::new();
+  for r in &threads {
+    let started_by_other = ["compacted", "in_room", "detached", "app", "room"]
+      .iter()
+      .any(|k| r.fields.get(*k).is_some());
+    if r.created < since
+      || started_by_other
+      || index
+        .edges_from(&r.id)?
+        .iter()
+        .any(|e| matches!(e.rel.as_str(), "spawned-by" | "scheduled-by" | "continues"))
+    {
+      continue;
+    }
+    let mut work: Option<stitch_store::Work> = None;
+    let mut at = r.id.clone();
+    for _ in 0..64 {
+      if let Some(w) = index.thread_work(&at)? {
+        work = Some(match work {
+          None => w,
+          Some(a) => stitch_store::Work {
+            steps: a.steps + w.steps,
+            output_tokens: a.output_tokens + w.output_tokens,
+            usd: match (a.usd, w.usd) {
+              (None, None) => None,
+              (x, y) => Some(x.unwrap_or(0.0) + y.unwrap_or(0.0)),
+            },
+            first_at: a.first_at.min(w.first_at),
+            last_at: a.last_at.max(w.last_at),
+          },
+        });
+      }
+      match next.get(at.as_str()) {
+        Some(n) => at = n.clone(),
+        None => break,
+      }
+    }
+    if work.is_none() {
+      continue;
+    }
+    let drawn = index
+      .current_user_value(&r.id, "selection")?
+      .is_some_and(|v| v.value.as_str().is_some_and(|s| !s.is_empty()));
+    rows.push(StatRow {
+      selection: if drawn { "drawn" } else { "picked" }.to_owned(),
+      model: crate::meta::thread_model(index, &at).unwrap_or_else(|| "(none)".into()),
+      parent_model: String::new(),
+      work,
+    });
+  }
+  Ok(rows)
+}
+
+/// The chats' part of the stats: by how the model was chosen and model.
+pub(crate) fn chats_lines(rows: &[StatRow], days: u32) -> Vec<String> {
+  if rows.is_empty() {
+    return vec![format!("no chats in the last {days} days")];
+  }
+  let mut by: BTreeMap<(&str, &str), Tally> = BTreeMap::new();
+  for r in rows {
+    by.entry((&r.selection, &r.model)).or_default().add(r);
+  }
+  let mut groups: Vec<_> = by.into_iter().collect();
+  groups.sort_by(|a, b| b.1.threads.cmp(&a.1.threads).then(a.0.cmp(&b.0)));
+  let w1 = groups.iter().map(|(k, _)| k.1.len()).max().unwrap_or(0);
+  let count = groups
+    .iter()
+    .map(|(_, t)| t.threads.to_string().len())
+    .max()
+    .unwrap_or(0);
+  let mut out = vec![format!(
+    "chats, last {days} days: {} (drawn: its role's pool chose the model; picked: named, or from before)",
+    rows.len()
+  )];
+  for ((sel, model), t) in groups.iter().take(STATS_LINES) {
+    let median = t
+      .median()
+      .map_or(String::new(), |m| format!("  median {}", elapsed_said(m)));
+    out.push(format!(
+      "  {sel:<6}  {model:<w1$}  {:>count$}  {}  {} out{}{median}",
+      t.threads,
+      t.avg_steps(),
+      tokens_said(t.out),
+      t.cost()
+    ));
+  }
+  if groups.len() > STATS_LINES {
+    out.push(format!("… {} more", groups.len() - STATS_LINES));
   }
   out
 }

@@ -175,3 +175,49 @@ describe("remote node model resolution and picks", () => {
     expect(S.picks.value["t-r"]).toBeUndefined();
   });
 });
+
+const stub = {
+  stream: async () => {}, follow: () => () => {}, listThreads: async () => ({ threads: [], places: [] }),
+  thread: async () => null, transcript: async () => ({ entries: [], forked_from: null }), live: async () => ({}),
+  looseEnds: async () => {}, schedule: async () => [], runsOn: async () => null, runners: async () => [],
+  runOn: async () => "", onState: () => {}, onThreadsChanged: () => {},
+};
+describe("default model pool reroll", () => {
+  test("modelPool is asked once per place; rerollModel returns the shown model", async () => {
+    const calls: string[] = [];
+    let at = 0;
+    const pool = ["a/one", "b/two"];
+    S.init({
+      ...stub,
+      call: async (req: Request) => {
+        if (typeof req === "object" && "ModelSettings" in req) {
+          calls.push(req.ModelSettings.input);
+          const i = JSON.parse(req.ModelSettings.input);
+          if (i.action === "reroll") at = (at + 1) % pool.length;
+          return { Lines: i.action === "pool" ? pool : [pool[at]] };
+        }
+        return "Ok";
+      },
+    } as unknown as Api);
+    A.clearModelPools();
+    expect(await A.modelPool(null)).toEqual(pool);
+    expect(await A.modelPool(null)).toEqual(pool);
+    expect(await A.modelPool("home")).toEqual(pool);
+    expect(calls).toEqual([
+      '{"action":"pool","role":"default","place":null}',
+      '{"action":"pool","role":"default","place":"home"}',
+    ]);
+    expect(await A.rerollModel("home")).toBe("b/two");
+    expect(await A.rerollModel("home")).toBe("a/one");
+    expect(calls.at(-1)).toBe('{"action":"reroll","role":"default","place":"home"}');
+  });
+
+  test("a failed pool request is not cached", async () => {
+    let n = 0;
+    S.init({ ...stub, call: async () => { if (n++ === 0) throw new Error("no"); return { Lines: ["x/y"] }; } } as unknown as Api);
+    A.clearModelPools();
+    await expect(A.modelPool(null)).rejects.toThrow();
+    await Promise.resolve();
+    expect(await A.modelPool(null)).toEqual(["x/y"]);
+  });
+});

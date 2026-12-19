@@ -221,6 +221,7 @@ a.fchip:hover { border-color: var(--mint); } .fchip .get { color: var(--mint); }
 .modelchip { align-self: flex-end; }
 .chipbtn { font-size: 12px; padding: 6px 10px; color: var(--ink2); display: inline-flex; align-items: center; gap: 6px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chipbtn.picked { color: var(--mint); border-color: rgba(97,197,197,.5); }
+.rerollbtn { padding: 6px 8px; margin-left: 4px; }
 .chiplabel { overflow: hidden; text-overflow: ellipsis; }
 .mdot { width: 7px; height: 7px; border-radius: 50%; background: var(--mint); flex: none; }
 .mlist.up { top: auto; bottom: 40px; right: 0; max-height: 60vh; overflow-y: auto; min-width: 300px; }

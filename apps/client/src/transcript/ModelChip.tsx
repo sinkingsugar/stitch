@@ -23,6 +23,10 @@ export function ModelChip({ thread }: { thread: string | null }) {
   const [open, setOpen] = useState(false);
   const [provider, setProvider] = useState<string | null>(null);
   const [err, setErr] = useState("");
+  const [pool, setPool] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  // Only a new chat on this node with no pick draws from the pool.
+  const rerollable = thread === null && pick === null && remote === null;
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const lastGroup = useRef<string | null>(null);
@@ -38,6 +42,20 @@ export function ModelChip({ thread }: { thread: string | null }) {
     A.effectiveModel(thread, pick, place, targetNode).then((s) => { if (live) setEff(s); }, () => { if (live) setEff(""); });
     return () => { live = false; };
   }, [thread, pick, place, targetNode, rowNow?.last_step, rowNow?.state]);
+  useEffect(() => {
+    setPool([]);
+    if (!rerollable) return;
+    let live = true;
+    A.modelPool(place).then((x) => { if (live) setPool(x); }, () => {});
+    return () => { live = false; };
+  }, [rerollable, place]);
+  const poolN = rerollable ? pool.length : 0;
+  const reroll = () => {
+    setBusy(true);
+    A.rerollModel(place).then((s) => { if (s && stillHere.current) setEff(s); }, () => {}).finally(() => setBusy(false));
+  };
+  const stillHere = useRef(true);
+  useEffect(() => { stillHere.current = rerollable; }, [rerollable, place]);
   useEffect(() => {
     if (!open) return;
     const hit = A.cachedModels(targetNode);
@@ -81,13 +99,16 @@ export function ModelChip({ thread }: { thread: string | null }) {
       <button ref={trigger} class={"chipbtn" + (pick ? " picked" : "")} aria-expanded={open} aria-label={`Model: ${short || "node choice"}`} title={`Model for the next turn${onNode}: ${eff || "…"}${pick ? " (picked for this chat)" : ""}`} onClick={() => open ? close() : setOpen(true)}>
         <span class="mdot" /><span class="chiplabel">{short || "model"}</span> ▾
       </button>
+      {poolN >= 2 && (
+        <button class="chipbtn rerollbtn" aria-label="Another model" title={`Draw another model from the default pool (${poolN} models)`} disabled={busy} onClick={reroll}>↻</button>
+      )}
       {open && (
         <>
           <div class="scrim" onClick={close} />
           <div ref={panel} class="mlist up" role="group" aria-label={provider === null ? `Choose a model${onNode}` : `${provider} models`}>
             {provider === null ? <>
               {row(null, thread ? "Thread's own / node's choice" : (remote ? `${remote}'s choice` : "Node's choice"))}
-              {row("default", "default", remote ? `${remote}'s default` : "the node's default")}
+              {row("default", "default", remote ? `${remote}'s default` : (pool.length >= 2 ? `next of ${pool.length} models` : "the node's default"))}
               {row("quick", "quick", remote ? `${remote}'s quick model` : "the quick model")}
               {groups.size > 0 && <hr />}
               {[...groups].map(([name, models]) => (

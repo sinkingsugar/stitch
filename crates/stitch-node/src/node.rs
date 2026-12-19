@@ -5018,8 +5018,12 @@ async fn chat_steered(
       .is_none()
       .then_some("default"),
   };
-  if let Some(role) = role {
-    crate::modelset::taken(s, &place, role, &full_model).await;
+  // Whether the model is a role's draw (not one picked by name).
+  let mut drew = None;
+  if let Some(role) = role
+    && crate::modelset::taken(s, &place, role, &full_model).await
+  {
+    drew = Some(role);
   }
   // The model picked is the thread's from now, kept before it may compact
   // below: its summary, and the thread it continues in, are on it, not on
@@ -5114,6 +5118,21 @@ async fn chat_steered(
     // None picked: the model it runs on is the thread's, unless one was
     // chosen for it.
     eprintln!("thread {this}: its model not kept: {e}");
+  }
+  // A new chat whose model its role drew says so (`selection`), for
+  // `stitch model stats`: a drawn chat reads apart from a picked one.
+  if thread.is_none()
+    && let Some(role) = drew
+    && let Err(e) = crate::meta::set_in(
+      s,
+      &root,
+      this,
+      "selection",
+      role.into(),
+      stitch_records::Author::user(s.state().node.clone()),
+    )
+  {
+    eprintln!("thread {this}: its selection not kept: {e}");
   }
   // A new thread's memory, as `/memory` chose before it started, wins
   // over its place's.

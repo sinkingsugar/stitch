@@ -5148,6 +5148,19 @@ async fn a_role_with_several_models_is_drawn_in_turn() {
   assert!(ups.len() >= 2, "{ups:?}");
   assert_eq!(shown(&mut c).await, before, "the chats' bag is its own");
 
+  // The stats tell the chats whose model was drawn from the one picked.
+  let said = model_settings(&mut c, json!({"action": "stats"})).await;
+  let chats = said
+    .split("\nchats, last 30 days: ")
+    .nth(1)
+    .unwrap_or_default();
+  assert!(chats.starts_with("7 "), "{said}");
+  assert_eq!(chats.matches("\n  drawn ").count(), 3, "{said}");
+  assert!(
+    chats.contains("\n  picked  anthropic/claude-sonnet-9"),
+    "{said}"
+  );
+
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
@@ -5920,7 +5933,10 @@ async fn model_stats_of_a_node_with_no_spawned_threads() {
   let d = std::fs::canonicalize(dir.path()).unwrap();
   let (_node, mut c, _sent) = alone(&d, vec![("PLAIN", vec![answer("Hi.")])]).await;
   let said = model_settings(&mut c, json!({"action": "stats"})).await;
-  assert_eq!(said, "no spawned threads in the last 30 days");
+  assert_eq!(
+    said,
+    "no spawned threads in the last 30 days\nno chats in the last 30 days"
+  );
   let err = c
     .request(&Request::ModelSettings {
       input: json!({"action": "stats", "days": 0}).to_string(),
