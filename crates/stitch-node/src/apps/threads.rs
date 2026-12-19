@@ -1966,7 +1966,7 @@ async fn create(s: &Arc<Shared>, owner: &Owner, n: &ThreadNeeds, body: &[u8]) ->
   // app threads runs it with no tools; one that does adds the grant's at
   // each turn (`Shared::selection`).
   let spec = crate::detached::Spec {
-    selection: None,
+    chosen: None,
     goal,
     model: (model != "default").then_some(model.clone()),
     repo: None,

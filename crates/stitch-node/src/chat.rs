@@ -594,9 +594,8 @@ pub struct Detached {
   pub budget: Limits,
   /// `provider/model`, kept so the thread resumes on the same model.
   pub model: Option<String>,
-  /// How its model was chosen (`selection`: `inherit`, `default`, `quick`,
-  /// `explicit`), when an agent spawned it.
-  pub selection: Option<String>,
+  /// How its model was chosen, when an agent spawned it.
+  pub(crate) chosen: Option<crate::weave::Chosen>,
   /// Where its shell sessions start.
   pub cwd: Option<String>,
   /// The assignment it runs (delegated by another node, design §2.7).
@@ -3082,8 +3081,8 @@ pub async fn send(
       if let Some(m) = &d.model {
         draft = draft.field("model", m.as_str())?;
       }
-      if let Some(sel) = &d.selection {
-        draft = draft.field("selection", sel.as_str())?;
+      if let Some(c) = &d.chosen {
+        draft = c.write(draft)?;
       }
       if let Some(c) = &d.cwd {
         draft = draft.field("cwd", c.as_str())?;

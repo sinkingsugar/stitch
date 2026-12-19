@@ -91,7 +91,7 @@ rebasing). A thread asked to work on Stitch otherwise does "Fix" itself.
   worktree. Several children for independent parts; one at a time where
   each needs the last one's result.
 - **The model: `quick` by default** (`model: "quick"`). Leave the model
-  out (the default, stronger one) only for a very complex job:
+  out (the child then runs on your own model) only for a very complex job:
   - a subtle concurrency, ordering or protocol bug (locks, async turns,
     sync between nodes, restarts, the store);
   - a change across several crates, or to the API or the store's format;

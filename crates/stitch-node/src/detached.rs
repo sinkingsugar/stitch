@@ -897,10 +897,10 @@ pub(crate) struct Spec {
   pub goal: String,
   /// `provider/model`; the default when `None`.
   pub model: Option<String>,
-  /// How an agent's spawn chose the model (`inherit`, `default`, `quick`,
-  /// `explicit`; design §2.7), kept on the thread's record for `stitch
-  /// model stats`; none for what no agent spawned.
-  pub selection: Option<String>,
+  /// How an agent's spawn chose the model (design §2.7), kept on the
+  /// thread's record for `stitch model stats`; none for what no agent
+  /// spawned.
+  pub chosen: Option<crate::weave::Chosen>,
   pub repo: Option<String>,
   pub cwd: Option<String>,
   pub parent: Option<RecordId>,
@@ -2096,7 +2096,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
         parent: spec.parent.clone(),
         budget: spec.budget,
         model: Some(full_model),
-        selection: spec.selection.clone(),
+        chosen: spec.chosen.clone(),
         cwd: spec.cwd.clone(),
         assignment: spec.assignment.clone(),
         continues: spec.continues.clone(),

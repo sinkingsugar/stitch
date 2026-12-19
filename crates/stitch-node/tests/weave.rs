@@ -804,7 +804,8 @@ async fn a_spawn_to_a_node_not_reached_says_so_with_who_could_run_it() {
     said.contains("Its model is the default there, not this thread's: mac is not reached"),
     "{said}"
   );
-  assert_eq!(assigned[0].fields["selection"], json!("default"));
+  assert_eq!(assigned[0].fields["selection"], json!("inherit"));
+  assert_eq!(assigned[0].fields["selection_fallback"], json!("unreached"));
   assert_eq!(assigned[0].fields.get("model"), None);
   p.request(&Request::Stop).await.unwrap();
   phone_node.wait().await.unwrap();
@@ -1143,6 +1144,27 @@ async fn keyed(scripts: Vec<(&str, Vec<String>)>) -> (String, Arc<Mutex<Vec<Valu
           buf.extend_from_slice(&chunk[..n]);
           if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            // The provider's model list (asked for when a spawn's model
+            // is checked): the "MODELS" script's entry, as it is, each
+            // time; none: hung up on, so the list is not known.
+            if head.starts_with("get ") {
+              let list = scripts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k == "MODELS")
+                .and_then(|(_, v)| v.front().cloned());
+              if let Some(body) = list {
+                let response = format!(
+                  "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
+                   {}\r\nconnection: close\r\n\r\n{body}",
+                  body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+              }
+              return;
+            }
             let len: usize = head
               .lines()
               .find_map(|l| {
@@ -4808,6 +4830,18 @@ async fn a_spawn_naming_no_model_inherits_its_spawners() {
           answer("Spawned."),
         ],
       ),
+      (
+        "NAMING",
+        vec![
+          tool_call(
+            "s5",
+            "spawn",
+            json!({"goal": "ASKED: look into it", "tools": false}),
+          ),
+          answer("Spawned."),
+        ],
+      ),
+      ("ASKED", vec![answer("Looked.")]),
       ("SAME", vec![answer("Designed.")]),
       ("UP", vec![answer("Settled.")]),
       ("NAMED", vec![answer("Checked.")]),
@@ -4866,9 +4900,36 @@ async fn a_spawn_naming_no_model_inherits_its_spawners() {
   until("the child below to run", || !of(&sent, "BELOW").is_empty()).await;
   assert_eq!(of(&sent, "HELD")[0]["model"], "claude-kept-1");
   assert_eq!(of(&sent, "BELOW")[0]["model"], "claude-opus-5");
+  // Named by the user in the chat itself: inherited.
+  c.chat(
+    &on(
+      "NAMING: carry on, on claude kept",
+      "anthropic/claude-kept-1",
+    ),
+    |_| None,
+  )
+  .await
+  .unwrap();
+  until("the child asked for to run", || {
+    !of(&sent, "ASKED").is_empty()
+  })
+  .await;
+  assert_eq!(of(&sent, "ASKED")[0]["model"], "claude-kept-1");
+
+  // The stats read what the spawns wrote.
+  let said = model_settings(&mut c, json!({"action": "stats"})).await;
+  assert!(
+    said.starts_with("spawned threads, last 30 days: 5"),
+    "{said}"
+  );
+  assert!(said.contains("inherit (default: reserved)"), "{said}");
+  assert!(
+    said.contains("anthropic/claude-sonnet-9") && said.contains("(from anthropic/claude-kept-1)"),
+    "{said}"
+  );
 
   let index = Index::open(&d.join("node").join("index.sqlite")).unwrap();
-  let selection = |key: &str| {
+  let field = |key: &str, name: &str| {
     index
       .records(Some("thread"))
       .unwrap()
@@ -4879,16 +4940,114 @@ async fn a_spawn_naming_no_model_inherits_its_spawners() {
           .is_some_and(|g| g.starts_with(key))
       })
       .unwrap_or_else(|| panic!("no thread {key}"))
-      .fields["selection"]
-      .clone()
+      .fields
+      .get(name)
+      .cloned()
+      .unwrap_or(Value::Null)
   };
-  assert_eq!(selection("SAME"), "inherit");
-  assert_eq!(selection("UP"), "default");
-  assert_eq!(selection("NAMED"), "explicit");
-  assert_eq!(selection("BELOW"), "default");
+  assert_eq!(field("SAME", "selection"), "inherit");
+  assert_eq!(field("SAME", "selection_fallback"), Value::Null);
+  assert_eq!(field("SAME", "parent_model"), "anthropic/claude-sonnet-9");
+  assert_eq!(field("UP", "selection"), "default");
+  assert_eq!(field("NAMED", "selection"), "explicit");
+  // What was asked stays apart from what it fell back to.
+  assert_eq!(field("BELOW", "selection"), "inherit");
+  assert_eq!(field("BELOW", "selection_fallback"), "reserved");
+  assert_eq!(field("BELOW", "parent_model"), "anthropic/claude-kept-1");
+  assert_eq!(field("ASKED", "selection"), "inherit");
+  assert_eq!(field("ASKED", "selection_fallback"), Value::Null);
 
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
+}
+
+/// For another node, a spawn naming no model inherits only what that
+/// node's list confirms it runs: one that lists the model runs it; one
+/// that does not, or whose list cannot be had, runs its default, and the
+/// result and the thread say why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawn_for_another_node_inherits_only_what_it_lists() {
+  for (list, fallback) in [
+    (
+      Some(r#"{"data": [{"id": "claude-sonnet-9"}, {"id": "claude-opus-5-5"}]}"#),
+      None,
+    ),
+    (
+      Some(r#"{"data": [{"id": "claude-opus-5-5"}]}"#),
+      Some("not-listed"),
+    ),
+    (None, Some("unknown")),
+  ] {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    let mut mac_says = vec![("CHILD", vec![answer("Looked.")])];
+    if let Some(l) = list {
+      mac_says.push(("MODELS", vec![l.to_owned()]));
+    }
+    let (phone_node, mac_node, mut p, _phone_sent, mac_sent) = keyed_pair(
+      &d,
+      vec![(
+        "BOSS",
+        vec![
+          tool_call(
+            "s1",
+            "spawn",
+            json!({"goal": "CHILD: look into it", "node": "mac", "tools": false}),
+          ),
+          answer("Spawned."),
+        ],
+      )],
+      mac_says,
+      false,
+    )
+    .await;
+    p.request(&Request::Sync { peer: None }).await.unwrap();
+    let mut req = global_chat(None, "BOSS: have the Mac look");
+    if let Request::Chat { model, .. } = &mut req {
+      *model = Some("anthropic/claude-sonnet-9".into());
+    }
+    let mut results = Vec::new();
+    p.chat(&req, |r| {
+      if let Reply::ToolResult { output, .. } = r {
+        results.push(output.clone());
+      }
+      None
+    })
+    .await
+    .unwrap();
+    until("the child to run on the Mac", || {
+      !of(&mac_sent, "CHILD").is_empty()
+    })
+    .await;
+    let ran = of(&mac_sent, "CHILD")[0]["model"].clone();
+    let index = Index::open(&d.join("phone").join("index.sqlite")).unwrap();
+    let assigned = index.records(Some("assignment")).unwrap();
+    let fields = &assigned[0].fields;
+    assert_eq!(fields["selection"], json!("inherit"), "{list:?}");
+    assert_eq!(
+      fields["parent_model"],
+      json!("anthropic/claude-sonnet-9"),
+      "{list:?}"
+    );
+    match fallback {
+      None => {
+        assert_eq!(ran, "claude-sonnet-9", "{list:?}");
+        assert_eq!(fields.get("selection_fallback"), None, "{list:?}");
+        assert!(!results[0].contains("not this thread's"), "{results:?}");
+      }
+      Some(why) => {
+        assert_ne!(ran, "claude-sonnet-9", "{list:?}");
+        assert_eq!(fields["selection_fallback"], json!(why), "{list:?}");
+        assert!(
+          results[0].contains("Its model is the default there, not this thread's: mac"),
+          "{results:?}"
+        );
+      }
+    }
+    p.request(&Request::Stop).await.unwrap();
+    phone_node.wait().await.unwrap();
+    mac_node.stop().await.unwrap();
+  }
 }
 
 /// A node's own `default_model` and `quick_model` (its `config.toml`) win

@@ -1035,7 +1035,7 @@ pub(crate) async fn wake(
     _ => None,
   };
   let spec = crate::detached::Spec {
-    selection: None,
+    chosen: None,
     goal: message,
     model: sch.model.clone(),
     repo: None,

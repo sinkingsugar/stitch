@@ -959,6 +959,17 @@ fn stat_rows(index: &Index, days: u32) -> Result<Vec<StatRow>> {
     if r.created < since {
       continue;
     }
+    // A room's participants are spawned by nobody's choice of model, and
+    // a compacted continuation is its thread again.
+    let field = |k: &str| {
+      r.fields
+        .get(k)
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+    };
+    if r.fields.get("in_room").is_some() || r.fields.get("compacted").is_some() {
+      continue;
+    }
     let Some(parent) = index
       .edges_from(&r.id)?
       .into_iter()
@@ -966,16 +977,23 @@ fn stat_rows(index: &Index, days: u32) -> Result<Vec<StatRow>> {
     else {
       continue;
     };
+    // What the spawn wrote, as it was then; a thread from before is read
+    // from what it and its spawner run on now.
+    let selection = match (field("selection"), field("selection_fallback")) {
+      (Some(sel), Some(why)) => format!("{sel} (default: {why})"),
+      (Some(sel), None) => sel.to_owned(),
+      (None, _) => "(unrecorded)".to_owned(),
+    };
     rows.push(StatRow {
-      selection: r
-        .fields
-        .get("selection")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("(unrecorded)")
-        .to_owned(),
-      model: crate::meta::thread_model(index, &r.id).unwrap_or_else(|| "(none)".into()),
-      parent_model: crate::meta::thread_model(index, &parent.dst.id)
+      selection,
+      model: field("model")
+        .filter(|m| !ALIASES.contains(m))
+        .map(str::to_owned)
+        .or_else(|| crate::meta::thread_model(index, &r.id))
+        .unwrap_or_else(|| "(none)".into()),
+      parent_model: field("parent_model")
+        .map(str::to_owned)
+        .or_else(|| crate::meta::thread_model(index, &parent.dst.id))
         .unwrap_or_else(|| "(none)".into()),
       work: index.thread_work(&r.id)?,
     });

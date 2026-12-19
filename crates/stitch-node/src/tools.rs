@@ -603,6 +603,8 @@ impl NodeTools {
         call.to_owned(),
         name.to_owned(),
         input.clone(),
+        // What a spawn naming no model inherits.
+        self.model.clone(),
         // A read-only room participant's spawn asks the user (design §2.27).
         self
           .shell

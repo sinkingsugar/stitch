@@ -1289,7 +1289,18 @@ async fn compact_as(
       draft = draft.field("compacted_tokens", t as i64)?;
     }
     for key in [
-      "detached", "goal", "budget", "cwd", "approval", "wake", "tools", "app", "app_name",
+      "detached",
+      "goal",
+      "budget",
+      "cwd",
+      "approval",
+      "wake",
+      "tools",
+      "app",
+      "app_name",
+      "selection",
+      "selection_fallback",
+      "parent_model",
     ] {
       if key == "budget" && lifted {
         continue;
