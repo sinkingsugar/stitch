@@ -2654,13 +2654,18 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
           Ok(m) => {
             let header = m.header();
             match header {
-              Ok(h) => println!(
-                "local/{n}  {}  {}  {}-token window{}",
-                h.architecture.as_deref().unwrap_or("?"),
-                gb(size(&m.model)),
-                m.context_window(Some(&h)),
-                if m.sees() { "  images" } else { "" }
-              ),
+              Ok(h) => {
+                println!(
+                  "local/{n}  {}  {}  {}-token window{}",
+                  h.architecture.as_deref().unwrap_or("?"),
+                  gb(size(&m.model)),
+                  m.context_window(Some(&h)),
+                  if m.sees() { "  images" } else { "" }
+                );
+                for v in m.variants(&n).iter().skip(1) {
+                  println!("local/{v}  (the same model, with its adapter)");
+                }
+              }
               Err(e) => println!("local/{n}  (unreadable: {e})"),
             }
           }
@@ -2689,6 +2694,12 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
         m.context_window(Some(&h)),
         gb(size(&m.model))
       );
+      if let Some(t) = m.thinking_off(&h) {
+        println!("{t}");
+      }
+      for v in m.variants(&name).iter().skip(1) {
+        println!("variant: local/{v}");
+      }
     }
     LocalCommand::Rm { name, files } => {
       let m = Manifest::read(&data, &name)?;

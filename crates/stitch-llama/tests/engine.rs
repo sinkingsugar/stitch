@@ -10,7 +10,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use stitch_llama::engine::{Engine, Event, Outcome, Params};
+use stitch_llama::engine::{
+  Adapter, AdapterKind, Engine, Event, Outcome, Params, ThinkingOff, TokenLogprob,
+  template_thinking,
+};
 
 static ONE: Mutex<()> = Mutex::new(());
 
@@ -216,17 +219,348 @@ fn thinking_turns_on_and_off() {
         "max_tokens":600,"thinking":{thinking},"sampling":{{"temperature":0}}}}"#
     )
   };
+  let info = e.info().unwrap();
+  eprintln!(
+    "thinking off: {:?} {}",
+    info.thinking_off, info.thinking_off_effort
+  );
   let Outcome::Done { message: off, .. } = e.chat(&ask(false), &[], |_| {}, || false).unwrap()
   else {
     panic!("stopped")
   };
-  assert!(off.reasoning.is_empty(), "{off:?}");
   assert!(off.content.contains("51"), "{off:?}");
   let Outcome::Done { message: on, .. } = e.chat(&ask(true), &[], |_| {}, || false).unwrap() else {
     panic!("stopped")
   };
   assert!(on.content.contains("51"), "{on:?}");
+  match info.thinking_off {
+    ThinkingOff::Template | ThinkingOff::EffortNone => {
+      assert!(off.reasoning.is_empty(), "{off:?}")
+    }
+    // The template cannot turn it off: its least, parsed as reasoning (not
+    // leaked into the answer), and no longer than at its default.
+    ThinkingOff::LowestEffort => {
+      assert!(!off.content.contains("to=self"), "{off:?}");
+      assert!(
+        off.reasoning.len() <= on.reasoning.len().max(1) * 2,
+        "{off:?} {on:?}"
+      );
+    }
+    ThinkingOff::Never => {}
+  }
   if caps["supports_thinking"].as_bool() == Some(true) || caps.get("supports_reasoning").is_some() {
     assert!(!on.reasoning.is_empty(), "{caps} {on:?}");
   }
+}
+
+/// A control-vector GGUF (`controlvector`, F32 `direction.<n>`): GGUF v3
+/// written by hand, for tests.
+fn write_control_vector(path: &std::path::Path, dirs: &[(u32, Vec<f32>)]) {
+  fn s(out: &mut Vec<u8>, v: &str) {
+    out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+    out.extend_from_slice(v.as_bytes());
+  }
+  let mut out = Vec::new();
+  out.extend_from_slice(b"GGUF");
+  out.extend_from_slice(&3u32.to_le_bytes());
+  out.extend_from_slice(&(dirs.len() as u64).to_le_bytes());
+  out.extend_from_slice(&1u64.to_le_bytes());
+  s(&mut out, "general.architecture");
+  out.extend_from_slice(&8u32.to_le_bytes());
+  s(&mut out, "controlvector");
+  let mut offset = 0u64;
+  for (il, v) in dirs {
+    s(&mut out, &format!("direction.{il}"));
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // F32
+    out.extend_from_slice(&offset.to_le_bytes());
+    offset += (v.len() as u64 * 4).next_multiple_of(32);
+  }
+  while !out.len().is_multiple_of(32) {
+    out.push(0);
+  }
+  for (_, v) in dirs {
+    let start = out.len();
+    for x in v {
+      out.extend_from_slice(&x.to_le_bytes());
+    }
+    while !(out.len() - start).is_multiple_of(32) {
+      out.push(0);
+    }
+  }
+  std::fs::write(path, out).unwrap();
+}
+
+/// A greedy answer: its text (reasoning and content), its tokens with
+/// their top-10 log-probabilities, and how much of its prompt came from
+/// the cache.
+struct Answer {
+  text: String,
+  tokens: Vec<TokenLogprob>,
+  cached: u64,
+}
+
+fn answer(e: &mut Engine, adapter: Option<&str>) -> Answer {
+  let adapter = adapter.map_or(String::new(), |a| format!(r#","adapter":"{a}""#));
+  let req = format!(
+    r#"{{"messages":[{{"role":"system","content":[{{"type":"text","text":"You are a concise assistant."}}]}},
+      {{"role":"user","content":[{{"type":"text","text":"Describe a lighthouse at night in three sentences."}}]}}],
+      "max_tokens":32,"logprobs":10,"thinking":false,"sampling":{{"temperature":0}}{adapter}}}"#
+  );
+  let Outcome::Done { message, usage } = e.chat(&req, &[], |_| {}, || false).unwrap() else {
+    panic!("stopped")
+  };
+  assert!(!message.logprobs.is_empty());
+  Answer {
+    text: format!("{}|{}", message.reasoning, message.content),
+    tokens: message.logprobs,
+    cached: usage.cached,
+  }
+}
+
+/// How far two answers' distributions are: the largest difference of a
+/// token's probability over the positions where both chose the same
+/// tokens so far, and how many positions that was. A greedy answer
+/// computed from a reused cache and one read cold differ by the numerics
+/// of other batch shapes only (hundredths at most): a near-tie may then
+/// go the other way, which is why texts are not compared.
+fn distance(a: &Answer, b: &Answer) -> (f64, usize) {
+  let p = |t: &TokenLogprob, id: i32| {
+    t.top
+      .iter()
+      .find(|c| c.id == id)
+      .map_or(0.0, |c| c.logprob.exp())
+  };
+  let mut worst = 0.0f64;
+  let mut n = 0;
+  for (x, y) in a.tokens.iter().zip(&b.tokens) {
+    for c in x.top.iter().chain(&y.top) {
+      worst = worst.max((p(x, c.id) - p(y, c.id)).abs());
+    }
+    n += 1;
+    if x.id != y.id {
+      break;
+    }
+  }
+  (worst, n)
+}
+
+#[test]
+fn adapters_switch_per_request_and_the_cache_never_crosses_them() {
+  let _one = ONE.lock().unwrap();
+  let Some(m) = model() else {
+    eprintln!("STITCH_CHAT_MODEL not set: skipped");
+    return;
+  };
+  // The model's width, from a stock load.
+  let n_embd = {
+    let e = Engine::load(&params(m.clone()), |_, _| {}).unwrap();
+    let info = e.info().unwrap();
+    assert!(info.adapters.is_empty());
+    info.n_embd as usize
+  };
+  let dir = std::env::temp_dir().join(format!("stitch-adapters-{}", std::process::id()));
+  std::fs::create_dir_all(&dir).unwrap();
+  // An ablation: a real one (`STITCH_CHAT_CVEC`), else a direction of our
+  // own after every block from 1 on, scaled far past 1 so that it moves
+  // the answer.
+  let (cvec, scale) = match std::env::var_os("STITCH_CHAT_CVEC") {
+    Some(p) => (PathBuf::from(p), 1.0),
+    None => {
+      let p = dir.join("cvec.gguf");
+      let mut seed = 0x9e3779b97f4a7c15u64;
+      let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f32 / (1u64 << 53) as f32 - 0.5
+      };
+      let dirs: Vec<(u32, Vec<f32>)> = (1..24)
+        .map(|il| (il, (0..n_embd).map(|_| next()).collect()))
+        .collect();
+      write_control_vector(&p, &dirs);
+      (p, 8.0)
+    }
+  };
+  let mut p = params(m);
+  p.cache_ram_mib = 1024;
+  p.adapters.push(Adapter {
+    name: "abl".into(),
+    kind: AdapterKind::Ablation,
+    path: cvec,
+    scale,
+    layers: None,
+  });
+  let lora = std::env::var_os("STITCH_CHAT_LORA").map(PathBuf::from);
+  if let Some(l) = &lora {
+    p.adapters.push(Adapter {
+      name: "lora".into(),
+      kind: AdapterKind::Lora,
+      path: l.clone(),
+      scale: 1.0,
+      layers: None,
+    });
+  }
+  let mut variants = vec![None, Some("abl")];
+  if lora.is_some() {
+    variants.push(Some("lora"));
+  }
+
+  // Cold: each variant first thing on a fresh engine.
+  let mut cold = std::collections::HashMap::new();
+  for v in &variants {
+    let mut e = Engine::load(&p, |_, _| {}).unwrap();
+    let a = answer(&mut e, *v);
+    assert_eq!(a.cached, 0);
+    eprintln!("cold {v:?}: {:?}", a.text);
+    cold.insert(*v, a);
+  }
+  // Each adapter moves the distribution far past the numerics' noise, so
+  // an answer computed on another state's cache would show.
+  const NOISE: f64 = 0.03;
+  for v in &variants[1..] {
+    let (d, n) = distance(&cold[v], &cold[&None]);
+    eprintln!("{v:?} against stock: {d:.3} over {n} tokens");
+    assert!(d > 3.0 * NOISE, "adapter {v:?} moved the answer by {d}");
+  }
+  let same = |a: &Answer, v: Option<&str>, what: &str| {
+    let (d, n) = distance(a, &cold[&v]);
+    eprintln!(
+      "{what} {v:?}: cached {}, {d:.4} from cold over {n} tokens",
+      a.cached
+    );
+    assert!(
+      d < NOISE,
+      "{what} {v:?}: {d} from cold ({:?} / {:?})",
+      a.text,
+      cold[&v].text
+    );
+  };
+
+  // Warm: one engine, switching back and forth.
+  let mut e = Engine::load(&p, |_, _| {}).unwrap();
+  let names: Vec<String> = e
+    .info()
+    .unwrap()
+    .adapters
+    .into_iter()
+    .map(|a| a.name)
+    .collect();
+  assert_eq!(names.len(), variants.len() - 1, "{names:?}");
+  let mut seen = std::collections::HashSet::new();
+  let mut order = vec![None, None, Some("abl"), None, Some("abl"), Some("abl")];
+  if lora.is_some() {
+    order.extend([Some("lora"), None, Some("lora"), Some("abl"), Some("lora")]);
+  }
+  let mut prev = None::<Option<&str>>;
+  for v in order {
+    let a = answer(&mut e, v);
+    same(&a, v, "warm");
+    if seen.insert(v) {
+      // The first request under a state: nothing computed under it yet,
+      // so nothing may come from the cache.
+      assert_eq!(a.cached, 0, "{v:?} reused another state's cache");
+    } else if prev == Some(v) {
+      assert!(a.cached > 0, "{v:?}: its own state was not reused");
+    }
+    prev = Some(v);
+  }
+
+  // A request under the ablation stopped mid-answer, then stock at once:
+  // the stopped one ends under its own state, stock is stock.
+  let seen_text = AtomicBool::new(false);
+  let req = r#"{"messages":[{"role":"user","content":[{"type":"text","text":"Count from one to two hundred in words."}]}],
+    "max_tokens":400,"thinking":false,"sampling":{"temperature":0},"adapter":"abl"}"#;
+  let out = e
+    .chat(
+      req,
+      &[],
+      |ev| {
+        if matches!(ev, Event::Text(_) | Event::Reasoning(_)) {
+          seen_text.store(true, Ordering::SeqCst);
+        }
+      },
+      || seen_text.load(Ordering::SeqCst),
+    )
+    .unwrap();
+  assert_eq!(out, Outcome::Stopped);
+  same(&answer(&mut e, None), None, "after a stop");
+  same(&answer(&mut e, Some("abl")), Some("abl"), "after a stop");
+
+  // An adapter not loaded is an error; the engine goes on.
+  let bad = r#"{"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"max_tokens":4,"adapter":"nope"}"#;
+  assert!(
+    e.chat(bad, &[], |_| {}, || false)
+      .unwrap_err()
+      .contains("nope")
+  );
+  same(&answer(&mut e, None), None, "after an error");
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn how_a_template_turns_thinking_off_is_read_from_it() {
+  // A template with an enable_thinking switch.
+  let flag = "{%- for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor -%}\
+    {%- if add_generation_prompt %}<|assistant|>{% if enable_thinking is defined and not enable_thinking %}<think></think>{% endif %}{% endif -%}";
+  assert_eq!(template_thinking(flag).unwrap().0, ThinkingOff::Template);
+  // Effort levels with none among them, and no switch.
+  let none = "{%- set e = reasoning_effort | default('high') -%}\
+    {%- if e not in ['none', 'low', 'high'] %}{{ raise_exception('effort ' ~ e) }}{% endif -%}\
+    {%- for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor -%}\
+    {%- if add_generation_prompt %}<|assistant|>[{{ e }}]{% endif -%}";
+  assert_eq!(template_thinking(none).unwrap().0, ThinkingOff::EffortNone);
+  // Levels without none, no switch: it always thinks, at its least with
+  // the lowest level (a recipient-style template, as some models have).
+  let lowest = "{%- set e = reasoning_effort | default('xhigh', true) -%}\
+    {%- set map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}\
+    {%- if e not in map %}{{ raise_exception('Unsupported reasoning_effort: ' ~ e) }}{% endif -%}\
+    <|start|>system<|message|>Reasoning strength: {{ map[e] }}.<|eot|>\
+    {%- for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>{% endfor -%}\
+    {%- if add_generation_prompt %}<|start|>assistant{% endif -%}";
+  assert_eq!(
+    template_thinking(lowest).unwrap(),
+    (ThinkingOff::LowestEffort, "low".into())
+  );
+  // Nothing about thinking at all.
+  let plain = "{%- for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor -%}\
+    {%- if add_generation_prompt %}<|assistant|>{% endif -%}";
+  assert_eq!(template_thinking(plain).unwrap().0, ThinkingOff::Never);
+  assert!(template_thinking("{% if %}").is_err());
+}
+
+#[test]
+fn a_bad_control_vector_is_refused_at_load() {
+  let _one = ONE.lock().unwrap();
+  let Some(m) = model() else {
+    eprintln!("STITCH_CHAT_MODEL not set: skipped");
+    return;
+  };
+  let dir = std::env::temp_dir().join(format!("stitch-badcvec-{}", std::process::id()));
+  std::fs::create_dir_all(&dir).unwrap();
+  let p = dir.join("narrow.gguf");
+  write_control_vector(&p, &[(1, vec![1.0; 7])]);
+  let mut params = params(m);
+  params.adapters.push(Adapter {
+    name: "narrow".into(),
+    kind: AdapterKind::Ablation,
+    path: p,
+    scale: 1.0,
+    layers: None,
+  });
+  let err = Engine::load(&params, |_, _| {}).err().unwrap();
+  assert!(err.contains("width"), "{err}");
+  // Its marker is gone however the load ended.
+  let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+    .unwrap()
+    .flatten()
+    .filter(|e| {
+      e.file_name()
+        .to_string_lossy()
+        .starts_with(&format!("stitch-adapter-{}-", std::process::id()))
+    })
+    .collect();
+  assert!(left.is_empty(), "{left:?}");
+  let _ = std::fs::remove_dir_all(&dir);
 }

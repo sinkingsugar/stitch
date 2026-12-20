@@ -99,6 +99,37 @@ pub struct Params {
   /// a GPU's budget is then the smaller of its own and this.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub unified_budget_mib: Option<u64>,
+  /// Steering adapters loaded with the model, none applied until a
+  /// request names one (`chat`'s `adapter`).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub adapters: Vec<Adapter>,
+}
+
+/// What a steering adapter does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterKind {
+  /// A LoRA (llama.cpp's adapter GGUF), at `scale`.
+  Lora,
+  /// A directional ablation: a control-vector GGUF (`direction.<block>`,
+  /// F32) whose unit directions are projected out of the residual stream
+  /// after each selected block, `h ← h − scale·(h·v̂)·v̂`.
+  Ablation,
+}
+
+/// A steering adapter of a load.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Adapter {
+  pub name: String,
+  pub kind: AdapterKind,
+  pub path: PathBuf,
+  pub scale: f32,
+  /// Ablation: the blocks it applies after, first and last (inclusive,
+  /// zero-based, as `direction.<n>` names them); all of its directions
+  /// when absent.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub layers: Option<[u32; 2]>,
 }
 
 impl Params {
@@ -128,8 +159,45 @@ impl Params {
       swa_full: false,
       thinking: None,
       unified_budget_mib: None,
+      adapters: Vec::new(),
     }
   }
+}
+
+/// How a request turns thinking off with a chat template.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingOff {
+  /// The template honours `enable_thinking = false`.
+  #[default]
+  Template,
+  /// It takes `reasoning_effort = "none"`.
+  EffortNone,
+  /// Neither: the model always thinks; its lowest effort level is the
+  /// least (`Info::thinking_off_effort`).
+  LowestEffort,
+  /// It has no way to turn thinking down.
+  Never,
+}
+
+/// How a chat template (its Jinja source) turns thinking off, without a
+/// model: the mode, and the level `LowestEffort` uses.
+pub fn template_thinking(template: &str) -> Result<(ThinkingOff, String), String> {
+  #[derive(Deserialize)]
+  struct T {
+    thinking_off: ThinkingOff,
+    thinking_off_effort: String,
+  }
+  init();
+  let src = CString::new(template).map_err(|_| "a NUL in the template".to_string())?;
+  let mut err: *mut c_char = std::ptr::null_mut();
+  // SAFETY: a C string and an out-pointer, valid for the call.
+  let p = unsafe { sys::se_template_thinking(src.as_ptr(), &mut err) };
+  if p.is_null() {
+    return Err(take_error(err));
+  }
+  let t: T = serde_json::from_str(&take_error(p)).map_err(|e| e.to_string())?;
+  Ok((t.thinking_off, t.thinking_off_effort))
 }
 
 /// What was loaded.
@@ -143,6 +211,24 @@ pub struct Info {
   pub model: String,
   /// The chat template's capabilities (tools, thinking, effort levels).
   pub template_caps: serde_json::Value,
+  /// How a request turns thinking off with this template.
+  #[serde(default)]
+  pub thinking_off: ThinkingOff,
+  /// The effort level `ThinkingOff::LowestEffort` uses.
+  #[serde(default)]
+  pub thinking_off_effort: String,
+  /// The width of the residual stream.
+  #[serde(default)]
+  pub n_embd: u32,
+  /// The steering adapters loaded with it, by name.
+  #[serde(default)]
+  pub adapters: Vec<LoadedAdapter>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct LoadedAdapter {
+  pub name: String,
+  pub kind: AdapterKind,
 }
 
 /// What a chat streams.
@@ -184,6 +270,26 @@ pub struct Message {
   pub tool_calls: Vec<Call>,
   /// `stop`, `length` or `tool_calls`.
   pub finish: String,
+  /// Each generated token's log-probability and the most likely ones in
+  /// its place, when the request asked (`logprobs`: how many).
+  #[serde(default)]
+  pub logprobs: Vec<TokenLogprob>,
+}
+
+/// A generated token: its id and log-probability, and the most likely
+/// tokens in its place.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct TokenLogprob {
+  pub id: i32,
+  pub logprob: f64,
+  #[serde(default)]
+  pub top: Vec<TopLogprob>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct TopLogprob {
+  pub id: i32,
+  pub logprob: f64,
 }
 
 /// Tokens it took.
@@ -200,6 +306,8 @@ pub struct Usage {
 }
 
 /// How a chat ended.
+// One per request, returned once: its size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
   Done {

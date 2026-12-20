@@ -315,10 +315,12 @@ impl External for Local {
   }
 
   fn models(&self) -> BoxFuture<'_, stitch_providers::Result<Vec<String>>> {
-    // Manifests only: listing never loads a model.
+    // Manifests only: listing never loads a model. Each model, then its
+    // variants with a steering adapter (`<name>+<adapter>`).
     let names = Manifest::names(&self.data)
       .into_iter()
-      .filter(|n| Manifest::read(&self.data, n).is_ok())
+      .filter_map(|n| Manifest::read(&self.data, &n).ok().map(|m| m.variants(&n)))
+      .flatten()
       .collect();
     Box::pin(async move { Ok(names) })
   }
@@ -329,6 +331,7 @@ impl External for Local {
   ) -> BoxFuture<'a, stitch_providers::Result<Option<u64>>> {
     // The window guaranteed: the manifest's within the model's, from its
     // header, without loading it.
+    let (model, _) = stitch_local::manifest::split_variant(model);
     let w = Manifest::read(&self.data, model).ok().map(|m| {
       let header = m.header().ok();
       u64::from(m.context_window(header.as_ref()))
@@ -342,8 +345,16 @@ impl External for Local {
     on_event: &'a mut (dyn FnMut(Event) + Send),
   ) -> BoxFuture<'a, stitch_providers::Result<Response>> {
     Box::pin(async move {
-      let manifest = Manifest::read(&self.data, &request.model).map_err(err)?;
-      let spec = manifest.spec(&request.model, Platform::HERE).map_err(err)?;
+      // `<name>+<adapter>`: the model's engine, with that steering
+      // adapter for this request (the same load as `<name>`'s).
+      let (name, adapter) = stitch_local::manifest::split_variant(&request.model);
+      let manifest = Manifest::read(&self.data, name).map_err(err)?;
+      if let Some(a) = adapter
+        && !manifest.has_adapter(a)
+      {
+        return Err(err(format!("local/{name} has no adapter `{a}`")));
+      }
+      let spec = manifest.spec(name, Platform::HERE).map_err(err)?;
       // Images bounded before the engine decodes them: scaled to 2048 px
       // on the long side at most (the projector's `image_max_tokens`
       // sizes them from there), the latest 8 sent.
@@ -357,6 +368,7 @@ impl External for Local {
       if let Some(s) = &manifest.sampling {
         chat.sampling = s.clone();
       }
+      chat.adapter = adapter.map(str::to_owned);
       let turn = turn();
       if turn.is_none() {
         bound_background(&mut chat);
@@ -407,6 +419,12 @@ fn bound_background(chat: &mut ChatRequest) {
       .max_tokens
       .map_or(BACKGROUND_MAX_TOKENS, |m| m.min(BACKGROUND_MAX_TOKENS)),
   );
+}
+
+/// A variant's model (`glimmer+abl` → `glimmer`): its reasoning is the
+/// model's, replayed to it with or without an adapter.
+fn base_model(model: &str) -> &str {
+  stitch_local::manifest::split_variant(model).0
 }
 
 /// The history as the engine takes it: the same semantic conversion as
@@ -501,8 +519,9 @@ fn chat_request(r: &Request, sees: bool) -> (ChatRequest, Vec<Vec<u8>>) {
             lp::Part::Image { .. } => None,
           })
           .collect();
-        // Its own reasoning back, where the template wants it.
-        let reasoning = stitch_providers::native_for(m, KIND, &r.model)
+        // Its own reasoning back, where the template wants it: the
+        // model's, whichever of its adapters wrote it.
+        let reasoning = stitch_providers::native_for(m, KIND, base_model(&r.model))
           .and_then(|n| n.get("reasoning"))
           .and_then(Value::as_str)
           .filter(|s| !s.is_empty())
@@ -610,7 +629,7 @@ fn response(r: &Request, a: stitch_local::Answer) -> Response {
     content,
     native: (!m.reasoning.is_empty()).then(|| Native {
       provider: KIND.into(),
-      model: r.model.clone(),
+      model: base_model(&r.model).to_owned(),
       content: json!({"reasoning": m.reasoning}),
     }),
     stop,
@@ -716,6 +735,44 @@ mod tests {
     assert!(
       matches!(&c.messages[1].content[1], lp::Part::Text { text } if text.contains("cannot see"))
     );
+  }
+
+  #[test]
+  fn a_models_adapters_are_variants_listed_without_loading() {
+    let data = std::env::temp_dir().join(format!("stitch-local-variants-{}", std::process::id()));
+    let m = Manifest::parse(
+      "model = \"/nowhere/m.gguf\"\ncontext = 8192\n[[adapters]]\nname = \"abl\"\nkind = \"ablation\"\npath = \"/nowhere/d.gguf\"",
+    )
+    .unwrap();
+    m.write(&data, "glimmer").unwrap();
+    let Provider::External(p) = provider(&data, None) else {
+      panic!("not external")
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+      .build()
+      .unwrap();
+    // Listed from the manifest: the files do not even exist.
+    let models = rt.block_on(p.models()).unwrap();
+    assert_eq!(models, ["glimmer", "glimmer+abl"]);
+    // A variant's window is its model's.
+    assert_eq!(
+      rt.block_on(p.context_window("glimmer+abl")).unwrap(),
+      Some(8192)
+    );
+    let _ = std::fs::remove_dir_all(&data);
+  }
+
+  #[test]
+  fn reasoning_is_the_models_whichever_variant_wrote_it() {
+    // The history's reasoning was written by `glimmer`; the thread now
+    // runs `glimmer+abl`: it is replayed all the same.
+    let mut r = req();
+    r.model = "glimmer+abl".into();
+    let (c, _) = chat_request(&r, true);
+    assert_eq!(c.messages[2].reasoning.as_deref(), Some("think"));
+    // And an answer under a variant is stored as the model's.
+    let resp = response(&r, answer(vec![], "stop"));
+    assert_eq!(resp.native.unwrap().model, "glimmer");
   }
 
   #[test]

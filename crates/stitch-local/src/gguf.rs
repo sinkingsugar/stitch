@@ -21,6 +21,8 @@ pub struct Header {
   pub context_length: Option<u64>,
   /// The size of `tokenizer.chat_template`, when there is one.
   pub chat_template: Option<usize>,
+  /// `tokenizer.chat_template` itself, when at most 1 MiB.
+  pub chat_template_text: Option<String>,
   /// `clip.has_vision_encoder` (a vision projector).
   pub vision: bool,
   /// `split.count` (a model in shards).
@@ -203,6 +205,21 @@ pub fn read_from(r: impl Read) -> Result<Header, GgufError> {
   for _ in 0..n_kv {
     let key = b.string(MAX_KEY)?;
     let t = b.u32()?;
+    if key == "tokenizer.chat_template" && t == 8 {
+      // Kept whole up to 1 MiB (what a manifest's own may be): how it
+      // turns thinking off is read from it without a load.
+      let n = b.u64()?;
+      if n > MAX_STRING {
+        return Err(GgufError::Bounds("string length"));
+      }
+      h.chat_template = Some(n as usize);
+      if n <= 1 << 20 {
+        h.chat_template_text = Some(String::from_utf8_lossy(&b.bytes(n)?).into_owned());
+      } else {
+        b.skip(n)?;
+      }
+      continue;
+    }
     match value(&mut b, t)? {
       Value::Text(s) => {
         match key.as_str() {
@@ -330,6 +347,8 @@ mod tests {
     assert_eq!(r.name.as_deref(), Some("Muse"));
     assert_eq!(r.context_length, Some(32768));
     assert_eq!(r.chat_template, Some(1000));
+    // Kept whole: how it turns thinking off is read from it.
+    assert_eq!(r.chat_template_text.as_deref(), Some(template.as_str()));
   }
 
   #[test]

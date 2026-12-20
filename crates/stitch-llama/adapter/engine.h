@@ -27,13 +27,23 @@ typedef void (*se_progress_fn)(void * user, const char * stage, float progress);
  * `params_from`): model, mmproj, context, gpu_layers, mmproj_gpu,
  * flash_attention, cache_type_k, cache_type_v, overrides, image_max_tokens,
  * template, batch, ubatch, threads, fit, margin_mib, cache_ram_mib,
- * checkpoints, checkpoint_min_step, swa_full, thinking. NULL and `*error`
- * set on failure. */
+ * checkpoints, checkpoint_min_step, swa_full, thinking, adapters
+ * ([{name, kind: "lora" | "ablation", path, scale, layers: [first, last]}]:
+ * steering adapters a request names, loaded with the model, none applied
+ * until named). NULL and `*error` set on failure. */
 se_engine * se_engine_load(const char * params_json, se_progress_fn progress, void * user, char ** error);
 
 /* What was loaded, as JSON: n_ctx, n_ctx_train, vision, model,
- * template_caps. Free with se_string_free. */
+ * template_caps, thinking_off (how a request turns thinking off with this
+ * template: "template", "effort_none", "lowest_effort" or "never"),
+ * thinking_off_effort (the level "lowest_effort" uses), n_embd, adapters
+ * ([{name, kind}]). Free with se_string_free. */
 char * se_engine_info(se_engine * engine);
+
+/* How a chat template (Jinja source) turns thinking off, without a model,
+ * as JSON: thinking_off, thinking_off_effort, effort_levels. NULL and
+ * `*error` set when it does not parse. Free with se_string_free. */
+char * se_template_thinking(const char * tmpl, char ** error);
 
 /* Event kinds of a chat. */
 enum se_event_kind {
@@ -43,7 +53,8 @@ enum se_event_kind {
     SE_TOOL_ARGS = 4,   /* index; a: a piece of its JSON arguments */
     SE_PROGRESS = 5,    /* a: the prompt's progress as JSON {total, cache, processed} */
     SE_DONE = 6,        /* a: the final message as JSON {content, reasoning,
-                           tool_calls: [{id, name, arguments}], finish},
+                           tool_calls: [{id, name, arguments}], finish,
+                           logprobs: [{id, logprob, top: [{id, logprob}]}]},
                            b: usage as JSON {prompt, cached, completion, timings} */
 };
 
@@ -55,7 +66,10 @@ typedef bool (*se_stop_fn)(void * user);
 /* Runs one chat request, streaming its events, until it is done (0), is
  * stopped (1) or fails (-1, `*error` set). `request_json` (Stitch's
  * schema, see engine.cpp's `body_from`): messages, tools, tool_choice,
- * max_tokens, reasoning_effort, thinking, sampling; an image part names
+ * max_tokens, reasoning_effort, thinking, sampling, adapter (a loaded
+ * adapter's name; absent: none, the stock model), logprobs (how many top
+ * log-probabilities per generated token the final message carries, at
+ * most 20); an image part names
  * an index into `blobs`. Only one chat runs at a time on an engine (the
  * caller sees to it). */
 int se_engine_chat(se_engine * engine, const char * request_json, const uint8_t * const * blobs, const size_t * blob_lens,

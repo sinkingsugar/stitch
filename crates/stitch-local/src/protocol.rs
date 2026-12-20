@@ -14,8 +14,10 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-/// The protocol's version: a node refuses a worker of another.
-pub const PROTOCOL: u32 = 1;
+/// The protocol's version: a node refuses a worker of another. 2: a chat
+/// names its steering adapter (a worker of 1 would ignore it and answer
+/// with the stock model).
+pub const PROTOCOL: u32 = 2;
 
 /// What a frame may hold.
 #[derive(Clone, Copy, Debug)]
@@ -169,6 +171,10 @@ pub struct ChatRequest {
   pub thinking: Option<bool>,
   #[serde(default)]
   pub sampling: Sampling,
+  /// A steering adapter loaded with the model, by name (`local/<model>+
+  /// <adapter>`); none: the stock model.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub adapter: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -369,6 +375,7 @@ mod tests {
           ],
           ..Message::default()
         }],
+        adapter: Some("style".into()),
         ..ChatRequest::default()
       },
     };

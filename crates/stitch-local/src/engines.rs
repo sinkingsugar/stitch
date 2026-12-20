@@ -87,7 +87,34 @@ impl ChatEngine for Llama {
       n_ctx: self.info.n_ctx,
       n_ctx_train: self.info.n_ctx_train,
       vision: self.info.vision,
-      caps: self.info.template_caps.clone(),
+      caps: {
+        // The template's own capabilities, with how a request turns
+        // thinking off with it (some templates cannot: the model then
+        // thinks at its least) and the adapters loaded.
+        let mut caps = self.info.template_caps.clone();
+        if let Value::Object(m) = &mut caps {
+          m.insert(
+            "thinking_off".into(),
+            serde_json::to_value(&self.info.thinking_off).unwrap_or_default(),
+          );
+          m.insert(
+            "thinking_off_effort".into(),
+            Value::String(self.info.thinking_off_effort.clone()),
+          );
+          m.insert(
+            "adapters".into(),
+            Value::Array(
+              self
+                .info
+                .adapters
+                .iter()
+                .map(|a| Value::String(a.name.clone()))
+                .collect(),
+            ),
+          );
+        }
+        caps
+      },
     }
   }
 

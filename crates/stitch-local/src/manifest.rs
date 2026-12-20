@@ -67,6 +67,125 @@ pub struct Manifest {
   /// Files this node downloaded for it (`rm --files` deletes those only).
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub downloaded: Vec<PathBuf>,
+  /// Steering adapters, loaded with the model: a thread picks one with
+  /// the variant `local/<name>+<adapter>`; `local/<name>` is the stock
+  /// model, on the same loaded engine.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub adapters: Vec<AdapterManifest>,
+}
+
+/// A steering adapter of a manifest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterManifest {
+  /// Its name in the variant (`local/<model>+<name>`).
+  pub name: String,
+  /// `lora` (a LoRA GGUF for this model) or `ablation` (a control-vector
+  /// GGUF, `direction.<block>`, projected out of the residual stream).
+  pub kind: String,
+  pub path: PathBuf,
+  /// 1.0 when unset: a LoRA's scale; an ablation's share of each
+  /// direction removed (1 removes it all).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub scale: Option<f32>,
+  /// Ablation only: `"a:b"`, the blocks it applies after, inclusive and
+  /// zero-based (as `direction.<n>` names them); all when unset.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub layers: Option<String>,
+}
+
+impl AdapterManifest {
+  fn kind(&self) -> Result<stitch_llama::engine::AdapterKind, String> {
+    use stitch_llama::engine::AdapterKind;
+    match self.kind.as_str() {
+      "lora" => Ok(AdapterKind::Lora),
+      "ablation" => Ok(AdapterKind::Ablation),
+      k => Err(format!(
+        "adapter `{}`: kind `{k}` (lora or ablation)",
+        self.name
+      )),
+    }
+  }
+
+  fn layers(&self) -> Result<Option<[u32; 2]>, String> {
+    let Some(l) = &self.layers else {
+      return Ok(None);
+    };
+    let bad = || {
+      format!(
+        "adapter `{}`: layers `{l}`: `first:last`, block indices",
+        self.name
+      )
+    };
+    let (a, b) = l.split_once(':').ok_or_else(bad)?;
+    let (a, b): (u32, u32) = (
+      a.trim().parse().map_err(|_| bad())?,
+      b.trim().parse().map_err(|_| bad())?,
+    );
+    if a > b || b > 4096 {
+      return Err(bad());
+    }
+    Ok(Some([a, b]))
+  }
+
+  fn check(&self) -> Result<(), String> {
+    if !valid_name(&self.name) {
+      return Err(format!(
+        "adapter `{}`: letters, digits, `-`, `_` and `.` (at most 64)",
+        self.name
+      ));
+    }
+    let kind = self.kind()?;
+    if self.layers.is_some() && kind != stitch_llama::engine::AdapterKind::Ablation {
+      return Err(format!("adapter `{}`: layers are an ablation's", self.name));
+    }
+    self.layers()?;
+    if let Some(s) = self.scale
+      && !(s.is_finite() && s.abs() <= 1000.0)
+    {
+      return Err(format!("adapter `{}`: scale {s}", self.name));
+    }
+    Ok(())
+  }
+
+  /// Checks its file against the model's header (without a load).
+  fn check_file(&self, model_arch: Option<&str>) -> Result<(), String> {
+    let h = gguf::read(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+    match self.kind()? {
+      stitch_llama::engine::AdapterKind::Lora => {
+        if h.kind.as_deref() != Some("adapter")
+          || h.values.get("adapter.type").map(String::as_str) != Some("lora")
+        {
+          return Err(format!("{}: not a LoRA adapter", self.path.display()));
+        }
+        if model_arch.is_some() && h.architecture.as_deref() != model_arch {
+          return Err(format!(
+            "{}: a LoRA for `{}`, the model is `{}`",
+            self.path.display(),
+            h.architecture.as_deref().unwrap_or("?"),
+            model_arch.unwrap_or("?")
+          ));
+        }
+      }
+      stitch_llama::engine::AdapterKind::Ablation => {
+        if h.architecture.as_deref() != Some("controlvector") {
+          return Err(format!(
+            "{}: not a control-vector GGUF (`direction.<block>` tensors)",
+            self.path.display()
+          ));
+        }
+      }
+    }
+    Ok(())
+  }
+}
+
+/// A model's name and its variant's adapter: `name+adapter`, or `name`.
+pub fn split_variant(model: &str) -> (&str, Option<&str>) {
+  match model.split_once('+') {
+    Some((m, a)) => (m, Some(a)),
+    None => (model, None),
+  }
 }
 
 fn default_engine() -> String {
@@ -219,7 +338,50 @@ impl Manifest {
       return Err(format!("flash_attention `{f}`: auto, on or off"));
     }
     self.layers()?;
+    if self.adapters.len() > 16 {
+      return Err("adapters: at most 16".into());
+    }
+    for (i, a) in self.adapters.iter().enumerate() {
+      a.check()?;
+      if self.adapters[..i].iter().any(|b| b.name == a.name) {
+        return Err(format!("two adapters named `{}`", a.name));
+      }
+    }
     Ok(())
+  }
+
+  /// The variants a thread may pick: `name`, then `name+<adapter>` for
+  /// each adapter (from the manifest: nothing loads).
+  pub fn variants(&self, name: &str) -> Vec<String> {
+    std::iter::once(name.to_owned())
+      .chain(self.adapters.iter().map(|a| format!("{name}+{}", a.name)))
+      .collect()
+  }
+
+  /// How a request turns thinking off with its chat template (the
+  /// manifest's, else the GGUF's), read from the template without a load;
+  /// a description for listings: some templates cannot, and the model
+  /// then thinks at its lowest effort.
+  pub fn thinking_off(&self, header: &gguf::Header) -> Option<String> {
+    use stitch_llama::engine::ThinkingOff;
+    let t = self
+      .template
+      .as_deref()
+      .or(header.chat_template_text.as_deref())?;
+    Some(match stitch_llama::engine::template_thinking(t) {
+      Ok((ThinkingOff::Template, _)) => "thinking can be turned off".into(),
+      Ok((ThinkingOff::EffortNone, _)) => "thinking can be turned off (effort none)".into(),
+      Ok((ThinkingOff::LowestEffort, e)) => {
+        format!("thinking cannot be turned off: at least effort `{e}`")
+      }
+      Ok((ThinkingOff::Never, _)) => "no thinking control in its template".into(),
+      Err(e) => format!("its chat template: {e}"),
+    })
+  }
+
+  /// Whether `adapter` is one of its adapters.
+  pub fn has_adapter(&self, adapter: &str) -> bool {
+    self.adapters.iter().any(|a| a.name == adapter)
   }
 
   fn layers(&self) -> Result<stitch_llama::engine::Layers, String> {
@@ -289,6 +451,16 @@ impl Manifest {
     p.template = self.template.clone();
     p.thinking = self.thinking;
     p.swa_full = self.swa_full.unwrap_or(false);
+    for a in &self.adapters {
+      a.check_file(header.architecture.as_deref())?;
+      p.adapters.push(stitch_llama::engine::Adapter {
+        name: a.name.clone(),
+        kind: a.kind()?,
+        path: a.path.clone(),
+        scale: a.scale.unwrap_or(1.0),
+        layers: a.layers()?,
+      });
+    }
     // Budgets set on purpose (common's defaults are 32 checkpoints a slot
     // and an 8 GiB host prompt cache). On a phone one Metal call must
     // drain within a background task's window: small batches, bounded
@@ -320,7 +492,11 @@ impl Manifest {
     fp.add(self.engine.as_bytes());
     fp.add(engines::LLAMA_VERSION.as_bytes());
     fp.add(params.to_string().as_bytes());
-    for f in shards.iter().chain(self.mmproj.iter()) {
+    for f in shards
+      .iter()
+      .chain(self.mmproj.iter())
+      .chain(self.adapters.iter().map(|a| &a.path))
+    {
       let meta = std::fs::metadata(f).map_err(|e| format!("{}: {e}", f.display()))?;
       fp.add(f.to_string_lossy().as_bytes());
       fp.add(&meta.len().to_le_bytes());
@@ -401,6 +577,142 @@ temperature = 0.7
         && !valid_name(".hidden")
         && !valid_name("a/b")
     );
+  }
+
+  #[test]
+  fn adapters_are_checked_and_make_variants() {
+    let m = Manifest::parse(
+      r#"
+model = "/m/x.gguf"
+[[adapters]]
+name = "style"
+kind = "lora"
+path = "/m/style.gguf"
+scale = 0.5
+[[adapters]]
+name = "abl"
+kind = "ablation"
+path = "/m/dir.gguf"
+layers = "1:51"
+"#,
+    )
+    .unwrap();
+    assert_eq!(m.variants("x"), ["x", "x+style", "x+abl"]);
+    assert!(m.has_adapter("abl") && !m.has_adapter("x"));
+    assert_eq!(m.adapters[1].layers().unwrap(), Some([1, 51]));
+    assert_eq!(split_variant("x+abl"), ("x", Some("abl")));
+    assert_eq!(split_variant("x"), ("x", None));
+    let one = |a: &str| Manifest::parse(&format!("model = \"/x.gguf\"\n[[adapters]]\n{a}"));
+    assert!(one("name = \"a\"\nkind = \"lora\"\npath = \"/a.gguf\"").is_ok());
+    // Unknown kinds and fields, bad names, layers on a LoRA or out of
+    // order, scales that are not numbers.
+    assert!(one("name = \"a\"\nkind = \"steer\"\npath = \"/a.gguf\"").is_err());
+    assert!(one("name = \"a\"\nkind = \"lora\"\npath = \"/a.gguf\"\nrank = 2").is_err());
+    assert!(one("name = \"a+b\"\nkind = \"lora\"\npath = \"/a.gguf\"").is_err());
+    assert!(one("name = \"a\"\nkind = \"lora\"\npath = \"/a.gguf\"\nlayers = \"1:2\"").is_err());
+    assert!(
+      one("name = \"a\"\nkind = \"ablation\"\npath = \"/a.gguf\"\nlayers = \"9:2\"").is_err()
+    );
+    assert!(one("name = \"a\"\nkind = \"ablation\"\npath = \"/a.gguf\"\nlayers = \"x\"").is_err());
+    assert!(one("name = \"a\"\nkind = \"lora\"\npath = \"/a.gguf\"\nscale = nan").is_err());
+    // Two of one name.
+    assert!(
+      Manifest::parse(
+        "model = \"/x.gguf\"\n[[adapters]]\nname = \"a\"\nkind = \"lora\"\npath = \"/a\"\n\
+         [[adapters]]\nname = \"a\"\nkind = \"ablation\"\npath = \"/b\""
+      )
+      .is_err()
+    );
+  }
+
+  #[test]
+  fn an_adapters_file_is_checked_against_the_model() {
+    let dir = std::env::temp_dir().join(format!("stitch-manifest-adapters-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // GGUF headers with only key/values (no tensors).
+    let write = |name: &str, kv: &[(&str, &str)]| {
+      let mut out = Vec::new();
+      out.extend_from_slice(b"GGUF");
+      out.extend_from_slice(&3u32.to_le_bytes());
+      out.extend_from_slice(&0u64.to_le_bytes());
+      out.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+      for (k, v) in kv {
+        out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        out.extend_from_slice(v.as_bytes());
+      }
+      let p = dir.join(name);
+      std::fs::write(&p, out).unwrap();
+      p
+    };
+    let model = write("m.gguf", &[("general.architecture", "llama")]);
+    let lora = write(
+      "l.gguf",
+      &[
+        ("general.architecture", "llama"),
+        ("general.type", "adapter"),
+        ("adapter.type", "lora"),
+      ],
+    );
+    let other = write(
+      "o.gguf",
+      &[
+        ("general.architecture", "qwen3"),
+        ("general.type", "adapter"),
+        ("adapter.type", "lora"),
+      ],
+    );
+    let cvec = write("c.gguf", &[("general.architecture", "controlvector")]);
+    let with = |kind: &str, path: &Path| Manifest {
+      engine: engines::LLAMA.into(),
+      format: "gguf".into(),
+      model: model.clone(),
+      adapters: vec![AdapterManifest {
+        name: "a".into(),
+        kind: kind.into(),
+        path: path.to_owned(),
+        scale: None,
+        layers: None,
+      }],
+      ..Manifest::default()
+    };
+    let spec = with("lora", &lora).spec("m", Platform::Desktop).unwrap();
+    assert_eq!(spec.params["adapters"][0]["kind"], "lora");
+    assert_eq!(spec.params["adapters"][0]["scale"], 1.0);
+    assert!(with("ablation", &cvec).spec("m", Platform::Desktop).is_ok());
+    // Another model's LoRA, a LoRA that is a control vector and back, the
+    // model itself as an adapter.
+    assert!(
+      with("lora", &other)
+        .spec("m", Platform::Desktop)
+        .unwrap_err()
+        .contains("qwen3")
+    );
+    assert!(with("lora", &cvec).spec("m", Platform::Desktop).is_err());
+    assert!(
+      with("ablation", &lora)
+        .spec("m", Platform::Desktop)
+        .is_err()
+    );
+    assert!(with("lora", &model).spec("m", Platform::Desktop).is_err());
+    // The adapter's file is part of the load's fingerprint.
+    let a = with("lora", &lora)
+      .spec("m", Platform::Desktop)
+      .unwrap()
+      .key;
+    let stock = Manifest {
+      engine: engines::LLAMA.into(),
+      format: "gguf".into(),
+      model: model.clone(),
+      ..Manifest::default()
+    }
+    .spec("m", Platform::Desktop)
+    .unwrap()
+    .key;
+    assert_ne!(a, stock);
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]

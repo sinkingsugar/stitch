@@ -23,8 +23,14 @@
 #include "server-common.h"
 #include "server-context.h"
 #include "server-http.h"
+#include "gguf.h"
 
+#include <unistd.h>
+
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <filesystem>
 #include <cstring>
 #include <exception>
 #include <list>
@@ -94,11 +100,54 @@ template <typename T> T get_or(const common_json & j, const char * key, T def) {
     return j.contains(key) && !j.at(key).is_null() ? j.at(key).get<T>() : def;
 }
 
+// A steering adapter the model was loaded with (design §2.36, Adapters):
+// a LoRA, scaled per request, or a directional ablation, projected out of
+// the residual stream after each selected block.
+struct adapter_def {
+    std::string name;
+    bool ablation = false;
+    float scale = 1.0f;
+    // The server's LoRA index: the LoRA itself, or for an ablation its
+    // marker (a LoRA with no tensors, which changes nothing but makes the
+    // ablation part of the server's cache key: a state computed under one
+    // adapter state is never reused under another).
+    int lora_id = -1;
+    // Ablation: a unit direction per block index (`il`, the block after
+    // which it applies), empty where none.
+    std::vector<std::vector<float>> dirs;
+};
+
+// How a request turns thinking off with this chat template.
+enum class thinking_off_mode {
+    TEMPLATE,       // the template honours enable_thinking = false
+    EFFORT_NONE,    // it takes reasoning_effort "none"
+    LOWEST_EFFORT,  // neither: its lowest effort level is the least thinking
+    NEVER,          // it has no way to turn thinking down
+};
+
+const char * thinking_off_name(thinking_off_mode m) {
+    switch (m) {
+        case thinking_off_mode::TEMPLATE: return "template";
+        case thinking_off_mode::EFFORT_NONE: return "effort_none";
+        case thinking_off_mode::LOWEST_EFFORT: return "lowest_effort";
+        default: return "never";
+    }
+}
+
 }  // namespace
 
 struct se_engine {
     common_params params;
     std::list<std::string> patterns;  // the override patterns params points into
+    std::vector<adapter_def> adapters;
+    // The ablation the eval callback projects (an index into `adapters`,
+    // -1 none). Changed only while the slot is idle (see `fence`).
+    std::atomic<int> ablation{-1};
+    std::vector<float> scratch;  // the callback's copy of a device tensor
+    int n_embd = 0;
+    thinking_off_mode thinking_off = thinking_off_mode::TEMPLATE;
+    std::string lowest_effort;
+    std::vector<std::string> effort_levels;
     server_context ctx;
     std::unique_ptr<server_routes> routes;
     std::thread loop;
@@ -116,6 +165,268 @@ struct se_engine {
 };
 
 namespace {
+
+// h <- h - s (h . v) v, for each row of `t` (F32, n_embd wide), v a unit
+// vector. In place: the caller copies a device tensor in and out.
+void project_out(float * data, int64_t rows, int64_t n, const float * v, float s) {
+    for (int64_t r = 0; r < rows; ++r) {
+        float * h = data + r * n;
+        double dot = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            dot += (double) h[i] * v[i];
+        }
+        const float k = (float) (s * dot);
+        for (int64_t i = 0; i < n; ++i) {
+            h[i] -= k * v[i];
+        }
+    }
+}
+
+// The scheduler's eval callback: asked of every node (`ask`), it wants the
+// blocks' outputs (`l_out-<il>`, after the control vector's add, where
+// llama.cpp's control vectors apply) for the blocks the active ablation
+// names, and projects its direction out of each once computed. The
+// scheduler computes the graph up to such a node, calls back, then goes on
+// from it: the next block reads the projected stream.
+bool ablation_eval(ggml_tensor * t, bool ask, void * user) {
+    auto * e = static_cast<se_engine *>(user);
+    const int a = e->ablation.load(std::memory_order_acquire);
+    if (a < 0 || std::strncmp(t->name, "l_out-", 6) != 0) {
+        return !ask;
+    }
+    const auto & ab = e->adapters[a];
+    char * end = nullptr;
+    const long il = std::strtol(t->name + 6, &end, 10);
+    if (end == t->name + 6 || *end != 0 || il < 0 || (size_t) il >= ab.dirs.size() || ab.dirs[il].empty()) {
+        return !ask;
+    }
+    if (ask) {
+        return true;
+    }
+    if (t->type != GGML_TYPE_F32 || t->ne[0] != (int64_t) ab.dirs[il].size() || !ggml_is_contiguous(t)) {
+        return true;  // not a residual stream of this model's width: left as it is
+    }
+    const int64_t rows = ggml_nrows(t);
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    if (buf && ggml_backend_buffer_is_host(buf)) {
+        project_out(static_cast<float *>(t->data), rows, t->ne[0], ab.dirs[il].data(), ab.scale);
+    } else {
+        e->scratch.resize((size_t) ggml_nelements(t));
+        ggml_backend_tensor_get(t, e->scratch.data(), 0, ggml_nbytes(t));
+        project_out(e->scratch.data(), rows, t->ne[0], ab.dirs[il].data(), ab.scale);
+        ggml_backend_tensor_set(t, e->scratch.data(), 0, ggml_nbytes(t));
+    }
+    return true;
+}
+
+// A GGUF's string value, "" when absent.
+std::string gguf_string(const std::string & path, const char * key) {
+    gguf_init_params gp = {/*no_alloc*/ true, /*ctx*/ nullptr};
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (!g) {
+        throw std::invalid_argument(path + ": not a GGUF file");
+    }
+    std::string out;
+    const int64_t k = gguf_find_key(g, key);
+    if (k >= 0 && gguf_get_kv_type(g, k) == GGUF_TYPE_STRING) {
+        out = gguf_get_val_str(g, k);
+    }
+    gguf_free(g);
+    return out;
+}
+
+// Reads a control-vector GGUF (llama.cpp's format: `direction.<il>`, F32,
+// one dimension) as unit directions by block index, within `layers`
+// ([first, last], inclusive; all when absent).
+std::vector<std::vector<float>> read_directions(const std::string & path, int first, int last) {
+    ggml_context * data = nullptr;
+    gguf_init_params gp = {/*no_alloc*/ false, &data};
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (!g) {
+        throw std::invalid_argument(path + ": not a GGUF file");
+    }
+    struct freer {
+        gguf_context * g;
+        ggml_context * d;
+        ~freer() {
+            gguf_free(g);
+            if (d) {
+                ggml_free(d);
+            }
+        }
+    } f{g, data};
+    std::vector<std::vector<float>> dirs;
+    int64_t width = -1;
+    size_t found = 0;
+    for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
+        const std::string name = gguf_get_tensor_name(g, i);
+        if (name.rfind("direction.", 0) != 0) {
+            continue;
+        }
+        char * end = nullptr;
+        const long il = std::strtol(name.c_str() + 10, &end, 10);
+        if (end == name.c_str() + 10 || *end != 0 || il < 0 || il > 4096) {
+            throw std::invalid_argument(path + ": `" + name + "` is not direction.<block>");
+        }
+        ggml_tensor * t = ggml_get_tensor(data, name.c_str());
+        if (!t || t->type != GGML_TYPE_F32 || ggml_n_dims(t) != 1) {
+            throw std::invalid_argument(path + ": `" + name + "` is not a one-dimensional F32 tensor");
+        }
+        if (width >= 0 && t->ne[0] != width) {
+            throw std::invalid_argument(path + ": its directions differ in width");
+        }
+        width = t->ne[0];
+        if ((first >= 0 && il < first) || (last >= 0 && il > last)) {
+            continue;
+        }
+        std::vector<float> v((const float *) t->data, (const float *) t->data + t->ne[0]);
+        double norm = 0.0;
+        for (float x : v) {
+            norm += (double) x * x;
+        }
+        norm = std::sqrt(norm);
+        if (!(norm > 1e-12) || !std::isfinite(norm)) {
+            throw std::invalid_argument(path + ": `" + name + "` is zero or not finite");
+        }
+        // Normalised once here: the projection takes a unit vector.
+        for (float & x : v) {
+            x = (float) (x / norm);
+        }
+        if (dirs.size() <= (size_t) il) {
+            dirs.resize(il + 1);
+        }
+        dirs[il] = std::move(v);
+        found++;
+    }
+    if (found == 0) {
+        throw std::invalid_argument(path + ": no direction.<block> tensor in its layer range");
+    }
+    return dirs;
+}
+
+// A LoRA with no tensors for `arch`, written to a temporary file (read at
+// load, then removed): an ablation's marker in the server's cache key.
+std::string write_marker(const std::string & arch, const std::string & name) {
+    static std::atomic<int> n{0};
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("stitch-adapter-" + std::to_string((long long) getpid()) + "-" + std::to_string(n++) + ".gguf");
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", arch.c_str());
+    gguf_set_val_str(g, "general.type", "adapter");
+    gguf_set_val_str(g, "general.name", name.c_str());
+    gguf_set_val_str(g, "adapter.type", "lora");
+    gguf_set_val_f32(g, "adapter.lora.alpha", 1.0f);
+    const bool ok = gguf_write_to_file(g, path.string().c_str(), false);
+    gguf_free(g);
+    if (!ok) {
+        throw std::runtime_error("could not write an adapter marker to " + path.string());
+    }
+    return path.string();
+}
+
+// The `layers` of an ablation: "a:b" (inclusive block indices), or all.
+std::pair<int, int> layer_range(const common_json & a) {
+    if (!a.contains("layers") || a.at("layers").is_null()) {
+        return {-1, -1};
+    }
+    const auto & l = a.at("layers");
+    return {l.at(0).get<int>(), l.at(1).get<int>()};
+}
+
+// The manifest's adapters as LoRAs (scale 0: a request names the one it
+// wants) and ablations with their markers.
+void adapters_from(const common_json & j, se_engine & e) {
+    if (!j.contains("adapters")) {
+        return;
+    }
+    std::string arch;
+    const auto & list = j.at("adapters");
+    for (size_t i = 0; i < list.size(); i++) {
+        const auto & a = list.at(i);
+        adapter_def d;
+        d.name = a.at("name").get<std::string>();
+        d.scale = get_or<float>(a, "scale", 1.0f);
+        const std::string kind = a.at("kind").get<std::string>();
+        const std::string path = a.at("path").get<std::string>();
+        for (const auto & other : e.adapters) {
+            if (other.name == d.name) {
+                throw std::invalid_argument("two adapters named `" + d.name + "`");
+            }
+        }
+        common_adapter_lora_info info{};
+        info.scale = 0.0f;
+        info.ptr = nullptr;
+        if (kind == "lora") {
+            info.path = path;
+        } else if (kind == "ablation") {
+            d.ablation = true;
+            const auto range = layer_range(a);
+            d.dirs = read_directions(path, range.first, range.second);
+            if (arch.empty()) {
+                arch = gguf_string(e.params.model.path, "general.architecture");
+            }
+            info.path = write_marker(arch, d.name);
+        } else {
+            throw std::invalid_argument("adapter `" + d.name + "`: kind `" + kind + "` (lora or ablation)");
+        }
+        d.lora_id = (int) e.params.lora_adapters.size();
+        e.params.lora_adapters.push_back(info);
+        e.adapters.push_back(std::move(d));
+    }
+    if (!e.adapters.empty()) {
+        // Loaded, not applied: stock until a request names one.
+        e.params.lora_init_without_apply = true;
+    }
+    for (const auto & d : e.adapters) {
+        if (d.ablation) {
+            e.params.cb_eval = ablation_eval;
+            e.params.cb_eval_user_data = &e;
+            break;
+        }
+    }
+}
+
+// Renders a one-message conversation, "" when the template throws.
+std::string render_probe(const common_chat_templates * t, bool thinking, const std::string & effort) {
+    try {
+        common_chat_templates_inputs in;
+        common_chat_msg m;
+        m.role = "user";
+        m.content = "Hello";
+        in.messages = {m};
+        in.add_generation_prompt = true;
+        in.use_jinja = true;
+        in.enable_thinking = thinking;
+        in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        if (!effort.empty()) {
+            in.chat_template_kwargs["reasoning_effort"] = common_json(effort).dump();
+        }
+        const auto p = common_chat_templates_apply(t, in);
+        return p.prompt.str() + "\x01" + p.generation_prompt;
+    } catch (...) {
+        return "";
+    }
+}
+
+// How thinking is turned off with this template: whether enable_thinking
+// changes what it renders (a template's own claim is not enough: some
+// declare thinking and ignore the flag), else its effort levels.
+thinking_off_mode probe_thinking(const common_chat_templates * t, const std::vector<std::string> & levels,
+                                 std::string & lowest) {
+    const std::string on = render_probe(t, true, "");
+    const std::string off = render_probe(t, false, "");
+    if (!on.empty() && !off.empty() && on != off) {
+        return thinking_off_mode::TEMPLATE;
+    }
+    if (std::find(levels.begin(), levels.end(), "none") != levels.end()) {
+        return thinking_off_mode::EFFORT_NONE;
+    }
+    if (!levels.empty()) {
+        lowest = levels.front();  // listed from the least effort up
+        return thinking_off_mode::LOWEST_EFFORT;
+    }
+    return thinking_off_mode::NEVER;
+}
 
 // Unified memory: each GPU's fit margin grows by how much its own free
 // figure exceeds what the OS says is free. The fit's margins are indexed by
@@ -241,10 +552,12 @@ void params_from(const common_json & j, se_engine & e) {
         p.default_template_kwargs["preserve_reasoning"] = "true";
     }
     p.model_alias.insert(p.model.get_name());
+    adapters_from(j, e);
 }
 
 // Stitch's request as the route's OpenAI Chat Completions body.
-std::string body_from(const common_json & r, const uint8_t * const * blobs, const size_t * lens, size_t n_blobs) {
+std::string body_from(const se_engine & e, const common_json & r, const uint8_t * const * blobs, const size_t * lens,
+                      size_t n_blobs) {
     common_json body = common_json::object();
     body["stream"] = true;
     body["return_progress"] = true;
@@ -329,13 +642,59 @@ std::string body_from(const common_json & r, const uint8_t * const * blobs, cons
     if (r.contains("max_tokens") && !r.at("max_tokens").is_null()) {
         body["max_tokens"] = r.at("max_tokens");
     }
-    if (r.contains("reasoning_effort") && !r.at("reasoning_effort").is_null()) {
-        body["reasoning_effort"] = r.at("reasoning_effort");
+    if (get_or<int>(r, "logprobs", 0) > 0) {
+        body["logprobs"] = true;
+        body["top_logprobs"] = std::min(get_or<int>(r, "logprobs", 0), 20);
     }
-    if (r.contains("thinking") && !r.at("thinking").is_null()) {
-        // A JSON boolean: the server reads the kwarg's JSON text, and a
-        // string ("true") is refused as one.
-        body["chat_template_kwargs"] = common_json{{"enable_thinking", r.at("thinking").get<bool>()}};
+    const std::string effort = get_or<std::string>(r, "reasoning_effort", "");
+    const bool off = (r.contains("thinking") && r.at("thinking").is_boolean() && !r.at("thinking").get<bool>()) ||
+                     effort == "none" || effort == "off";
+    if (off) {
+        // Thinking off, as this template can (`probe_thinking`). Where it
+        // cannot, the model still thinks (at its least), and its thinking
+        // must still be parsed as such: enable_thinking stays as it is.
+        switch (e.thinking_off) {
+            case thinking_off_mode::TEMPLATE:
+                // A JSON boolean: the server reads the kwarg's JSON text,
+                // and a string ("true") is refused as one.
+                body["chat_template_kwargs"] = common_json{{"enable_thinking", false}};
+                if (std::find(e.effort_levels.begin(), e.effort_levels.end(), "none") != e.effort_levels.end()) {
+                    body["reasoning_effort"] = "none";
+                }
+                break;
+            case thinking_off_mode::EFFORT_NONE:
+                body["chat_template_kwargs"] = common_json{{"enable_thinking", false}};
+                body["reasoning_effort"] = "none";
+                break;
+            case thinking_off_mode::LOWEST_EFFORT:
+                body["reasoning_effort"] = e.lowest_effort;
+                break;
+            case thinking_off_mode::NEVER:
+                break;
+        }
+    } else {
+        if (!effort.empty()) {
+            body["reasoning_effort"] = effort;
+        }
+        if (r.contains("thinking") && r.at("thinking").is_boolean()) {
+            body["chat_template_kwargs"] = common_json{{"enable_thinking", r.at("thinking").get<bool>()}};
+        }
+    }
+    // A steering adapter by name: a LoRA at its scale, or an ablation's
+    // marker (the eval callback projects; `se_engine_chat` sets which).
+    // Every other adapter is at 0, so no adapter is stock.
+    const std::string adapter = get_or<std::string>(r, "adapter", "");
+    if (!adapter.empty()) {
+        const adapter_def * d = nullptr;
+        for (const auto & a : e.adapters) {
+            if (a.name == adapter) {
+                d = &a;
+            }
+        }
+        if (!d) {
+            throw std::invalid_argument("no adapter `" + adapter + "` is loaded with this model");
+        }
+        body["lora"] = common_json::array({common_json{{"id", d->lora_id}, {"scale", d->ablation ? 1.0f : d->scale}}});
     }
     if (r.contains("sampling")) {
         const auto & s = r.at("sampling");
@@ -361,6 +720,7 @@ struct stream_state {
     std::string finish;
     common_json usage;
     common_json timings;
+    common_json logprobs = common_json::array();  // when the request asked
     std::string error;
     bool done = false;  // [DONE] seen
 
@@ -395,6 +755,21 @@ struct stream_state {
             return;
         }
         const auto & choice = j.at("choices").at(0);
+        if (choice.contains("logprobs") && choice.at("logprobs").is_object() &&
+            choice.at("logprobs").contains("content")) {
+            for (const auto & t : choice.at("logprobs").at("content")) {
+                common_json top = common_json::array();
+                if (t.contains("top_logprobs")) {
+                    for (const auto & c : t.at("top_logprobs")) {
+                        top.push_back(common_json{{"id", get_or<int>(c, "id", -1)},
+                                                  {"logprob", get_or<double>(c, "logprob", 0.0)}});
+                    }
+                }
+                logprobs.push_back(common_json{{"id", get_or<int>(t, "id", -1)},
+                                               {"logprob", get_or<double>(t, "logprob", 0.0)},
+                                               {"top", top}});
+            }
+        }
         if (choice.contains("finish_reason") && !choice.at("finish_reason").is_null()) {
             finish = choice.at("finish_reason").get<std::string>();
         }
@@ -484,6 +859,29 @@ struct stream_state {
     }
 };
 
+// Waits until no slot is processing: a slot is released only between
+// decodes (the server declines a cancel while one runs), so after this no
+// decode of an earlier request is under way or to come.
+void fence(se_engine & e) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (std::chrono::steady_clock::now() < deadline) {
+        server_http_req req{{}, {}, "/slots", "", "", {}, []() { return false; }};
+        auto res = e.routes->get_slots(req);
+        const common_json slots = common_json::parse_no_throw(res->data);
+        bool busy = !slots.is_array();
+        if (!busy) {
+            for (const auto & s : slots) {
+                busy = busy || get_or<bool>(s, "is_processing", false);
+            }
+        }
+        if (!busy) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    throw std::runtime_error("the engine stayed busy with an earlier request");
+}
+
 }  // namespace
 
 extern "C" {
@@ -492,6 +890,19 @@ se_engine * se_engine_load(const char * params_json, se_progress_fn progress, vo
     std::unique_ptr<se_engine> e;
     try {
         e = std::make_unique<se_engine>();
+        // Ablation markers are read by the load and removed after it,
+        // however it ends.
+        struct remove_markers {
+            se_engine * e;
+            ~remove_markers() {
+                for (const auto & a : e->adapters) {
+                    if (a.ablation && a.lora_id >= 0 && (size_t) a.lora_id < e->params.lora_adapters.size()) {
+                        std::error_code ec;
+                        std::filesystem::remove(e->params.lora_adapters[a.lora_id].path, ec);
+                    }
+                }
+            }
+        } markers{e.get()};
         params_from(common_json::parse(params_json), *e);
         e->routes = std::make_unique<server_routes>(e->params, e->ctx);
         if (progress) {
@@ -517,6 +928,35 @@ se_engine * se_engine_load(const char * params_json, se_progress_fn progress, vo
             return nullptr;
         }
         e->routes->update_meta(e->ctx);
+        if (llama_context * lctx = e->ctx.get_llama_context()) {
+            const llama_model * model = llama_get_model(lctx);
+            e->n_embd = llama_model_n_embd(model);
+            const int n_layer = llama_model_n_layer(model);
+            for (const auto & a : e->adapters) {
+                if (!a.ablation) {
+                    continue;
+                }
+                if ((int) a.dirs.size() > n_layer) {
+                    set_error(error, "adapter `" + a.name + "`: a direction past the model's " + std::to_string(n_layer) + " blocks");
+                    return nullptr;
+                }
+                for (const auto & d : a.dirs) {
+                    if (!d.empty() && (int) d.size() != e->n_embd) {
+                        set_error(error, "adapter `" + a.name + "`: directions of width " + std::to_string(d.size()) +
+                                             ", the model's is " + std::to_string(e->n_embd));
+                        return nullptr;
+                    }
+                }
+            }
+        }
+        {
+            const auto meta = e->ctx.get_meta();
+            const auto & caps = meta.chat_template_caps;
+            if (caps.contains("reasoning_effort_levels")) {
+                e->effort_levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+            }
+            e->thinking_off = probe_thinking(meta.chat_params.tmpls.get(), e->effort_levels, e->lowest_effort);
+        }
         se_engine * raw = e.get();
         e->running = true;
         e->loop = std::thread([raw]() { raw->ctx.start_loop(); });
@@ -538,7 +978,15 @@ char * se_engine_info(se_engine * e) {
             {"vision", meta.has_inp_image},
             {"model", meta.model_name},
             {"template_caps", meta.chat_template_caps},
+            {"thinking_off", thinking_off_name(e->thinking_off)},
+            {"thinking_off_effort", e->lowest_effort},
+            {"n_embd", e->n_embd},
         };
+        common_json adapters = common_json::array();
+        for (const auto & a : e->adapters) {
+            adapters.push_back(common_json{{"name", a.name}, {"kind", a.ablation ? "ablation" : "lora"}});
+        }
+        j["adapters"] = adapters;
         return dup_string(j.dump());
     } catch (...) {
         return nullptr;
@@ -548,7 +996,23 @@ char * se_engine_info(se_engine * e) {
 int se_engine_chat(se_engine * e, const char * request_json, const uint8_t * const * blobs, const size_t * blob_lens,
                    size_t n_blobs, se_event_fn on_event, se_stop_fn should_stop, void * user, char ** error) {
     try {
-        const std::string body = body_from(common_json::parse(request_json), blobs, blob_lens, n_blobs);
+        const common_json request = common_json::parse(request_json);
+        const std::string body = body_from(*e, request, blobs, blob_lens, n_blobs);
+        // The ablation this request runs under. It changes only once the
+        // slot is idle: a request stopped before (its stream ended, the
+        // server's cancel maybe not yet heard) may still be decoding, and
+        // must finish under the state its cache entry is keyed by.
+        int ablation = -1;
+        const std::string adapter = get_or<std::string>(request, "adapter", "");
+        for (size_t i = 0; i < e->adapters.size(); ++i) {
+            if (e->adapters[i].ablation && e->adapters[i].name == adapter) {
+                ablation = (int) i;
+            }
+        }
+        if (ablation != e->ablation.load()) {
+            fence(*e);
+            e->ablation.store(ablation, std::memory_order_release);
+        }
         std::atomic<bool> stopped{false};
         std::function<bool()> stop = [&]() {
             if (!stopped.load() && should_stop && should_stop(user)) {
@@ -608,6 +1072,7 @@ int se_engine_chat(se_engine * e, const char * request_json, const uint8_t * con
             {"reasoning", st.reasoning},
             {"tool_calls", calls},
             {"finish", st.finish},
+            {"logprobs", st.logprobs},
         };
         common_json usage = {
             {"prompt", get_or<int64_t>(st.usage, "prompt_tokens", 0)},
@@ -631,6 +1096,30 @@ void se_engine_free(se_engine * e) {
         delete e;
     } catch (...) {
     }
+}
+
+char * se_template_thinking(const char * tmpl, char ** error) {
+    try {
+        auto t = common_chat_templates_init(nullptr, tmpl);
+        const common_json caps = common_chat_templates_get_caps(t.get());
+        std::vector<std::string> levels;
+        if (caps.contains("reasoning_effort_levels")) {
+            levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+        }
+        std::string lowest;
+        const auto mode = probe_thinking(t.get(), levels, lowest);
+        const common_json j = {
+            {"thinking_off", thinking_off_name(mode)},
+            {"thinking_off_effort", lowest},
+            {"effort_levels", levels},
+        };
+        return dup_string(j.dump());
+    } catch (const std::exception & ex) {
+        set_error(error, ex.what());
+    } catch (...) {
+        set_error(error, "the chat template did not parse");
+    }
+    return nullptr;
 }
 
 void se_test_unified_margins(size_t margin, size_t avail, const int * types, const size_t * frees, size_t n,
