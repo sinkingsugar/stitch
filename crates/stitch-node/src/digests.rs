@@ -63,8 +63,19 @@ const SETTLE: Duration = Duration::from_secs(3);
 const PARALLEL: usize = 2;
 /// The day's cap when `[digests] daily_cap_usd` says none.
 pub(crate) const DEFAULT_CAP_USD: f64 = 2.0;
-/// The reply's length: 12 items of 400 characters and a headline.
-const MAX_REPLY_TOKENS: u32 = 2_500;
+/// The reply's budget. The digest itself (12 items of 400 characters and a
+/// headline) is about 2,500 tokens, but a model that thinks spends its
+/// thinking from the same `max_tokens` (Claude's adaptive thinking, on by
+/// default): at 2,500 a long window's thinking left the JSON cut short or
+/// no text at all, every hour (2026-12-20, claude-haiku-5-5). Paid only as
+/// used. A local model's background calls are capped lower anyway
+/// (`local::BACKGROUND_MAX_TOKENS`, no thinking).
+const MAX_REPLY_TOKENS: u32 = 16_000;
+/// Failed replies in a row put a thread's next try off: an hour after the
+/// first (the sweep's own pace), doubling, at most a day. A digest written
+/// clears it; a forced update (`stitch digest --update`) is not held to it.
+const BACKOFF_FIRST: Duration = Duration::from_secs(60 * 60);
+const BACKOFF_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 
 const DAY_KEY: &str = "digests-day";
 
@@ -423,15 +434,17 @@ pub(crate) fn user_prompt(
 // ---------------------------------------------------------------------
 // The reply: parsed leniently, validated strictly.
 
-/// The first JSON object in `text`: inside a fence, after prose, before
-/// trailing text.
+/// The first JSON object in `text` that has a `headline`: inside a fence,
+/// after prose, before trailing text. Only one with a headline: a reply cut
+/// short (its outer object never closes) holds complete item objects, and
+/// taking one of those read as "no headline" where the reply was cut.
 fn first_object(text: &str) -> Option<Value> {
   let mut from = 0;
-  for _ in 0..8 {
+  for _ in 0..64 {
     let start = from + text[from..].find('{')?;
     let mut it = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
     if let Some(Ok(v)) = it.next()
-      && v.is_object()
+      && v.get("headline").is_some()
     {
       return Some(v);
     }
@@ -468,7 +481,7 @@ pub(crate) fn read_reply(
   thread: &RecordId,
   valid: &HashSet<String>,
 ) -> std::result::Result<(Digest, Dropped), String> {
-  let v = first_object(text).ok_or("no JSON object in the reply")?;
+  let v = first_object(text).ok_or("no JSON object with a headline in the reply")?;
   let headline = v
     .get("headline")
     .and_then(Value::as_str)
@@ -529,6 +542,9 @@ pub(crate) struct Answer {
   pub(crate) text: String,
   /// Priced, when the price is known.
   pub(crate) usd: Option<f64>,
+  /// It stopped at `max_tokens` (thinking included, where the model
+  /// thinks): its text is cut short, or empty.
+  pub(crate) cut: bool,
 }
 
 /// A model that answers the digest prompt (a real provider, or a script).
@@ -550,6 +566,9 @@ pub(crate) struct Outcome {
   pub(crate) dropped: Dropped,
   /// Why it stopped early: a failed call, an unreadable reply.
   pub(crate) failed: Option<String>,
+  /// What failed was the model's reply (not the call): it counts toward
+  /// the thread's back-off.
+  pub(crate) unreadable: bool,
   /// The day's cap stopped it.
   pub(crate) capped: bool,
   /// Windows were left for a later update.
@@ -623,10 +642,21 @@ pub(crate) async fn run_windows(
         out.digest = Some(d);
       }
       Err(why) => {
+        // Cut at the token cap, the reason is that, whatever the text
+        // misses; the length says how far it got (0: no text at all).
+        let why = if answer.cut {
+          format!(
+            "cut off at {MAX_REPLY_TOKENS} tokens after {} characters",
+            answer.text.chars().count()
+          )
+        } else {
+          why
+        };
         out.failed = Some(format!(
           "unreadable reply ({why}): {}",
           clip(&answer.text, 200)
         ));
+        out.unreadable = true;
         out.more = true;
         break;
       }
@@ -666,6 +696,7 @@ impl Asker for Provided {
       Ok(Answer {
         text: response.text(),
         usd,
+        cut: response.stop == stitch_providers::StopReason::MaxTokens,
       })
     })
   }
@@ -788,6 +819,8 @@ pub(crate) struct Facts {
   pub(crate) digested: Option<Timestamp>,
   /// The latest update tried here, written or not.
   pub(crate) tried: Option<Timestamp>,
+  /// Its replies failed lately and it is put off (`backoff`).
+  pub(crate) backing_off: bool,
   /// The day's cap is reached.
   pub(crate) capped: bool,
 }
@@ -818,6 +851,9 @@ pub(crate) fn decide(f: &Facts, now: Timestamp, words: impl FnOnce() -> usize) -
   }
   if f.working {
     return Decision::Skip("working again: its next turn's end decides");
+  }
+  if f.backing_off {
+    return Decision::Skip("its replies failed lately: put off");
   }
   if words() < MIN_WORDS {
     return Decision::Skip("said too little since its digest");
@@ -857,6 +893,19 @@ pub(crate) struct Digests {
   /// Threads the sweep looked at and found not worth a call, at the step
   /// it saw: not read again until the thread moves.
   skipped: Mutex<HashMap<String, Timestamp>>,
+  /// Threads whose replies failed, how many times in a row and when last
+  /// (in memory: a restart tries each once more).
+  failing: Mutex<HashMap<String, (u32, Timestamp)>>,
+}
+
+/// How long a thread is put off after `n` failed replies in a row.
+pub(crate) fn backoff(n: u32) -> Duration {
+  if n == 0 {
+    return Duration::ZERO;
+  }
+  BACKOFF_FIRST
+    .saturating_mul(1 << (n - 1).min(16))
+    .min(BACKOFF_MAX)
 }
 
 #[derive(Default)]
@@ -875,6 +924,7 @@ impl Default for Digests {
       parallel: tokio::sync::Semaphore::new(PARALLEL),
       sweep: Default::default(),
       skipped: Default::default(),
+      failing: Default::default(),
     }
   }
 }
@@ -900,6 +950,28 @@ impl Digests {
       .expect("digests lock")
       .get(thread)
       .copied()
+  }
+
+  /// Whether `thread`'s failed replies still put it off at `now`.
+  fn backing_off(&self, thread: &str, now: Timestamp) -> bool {
+    self
+      .failing
+      .lock()
+      .expect("digests lock")
+      .get(thread)
+      .is_some_and(|(n, at)| since(now, *at) < backoff(*n))
+  }
+
+  /// A failed reply of `thread`: the count in a row, and the wait now.
+  fn failed(&self, thread: &str, now: Timestamp) -> (u32, Duration) {
+    let mut f = self.failing.lock().expect("digests lock");
+    let e = f.entry(thread.to_owned()).or_insert((0, now));
+    *e = (e.0 + 1, now);
+    (e.0, backoff(e.0))
+  }
+
+  fn succeeded(&self, thread: &str) {
+    self.failing.lock().expect("digests lock").remove(thread);
   }
 }
 
@@ -976,6 +1048,7 @@ fn facts(s: &Shared, thread: &RecordId) -> Option<Facts> {
     working,
     digested,
     tried: s.digests.tried_at(thread.as_str()),
+    backing_off: s.digests.backing_off(thread.as_str(), Timestamp::now()),
     capped: spent >= cap,
   })
 }
@@ -1262,6 +1335,21 @@ pub(crate) async fn update_with(
   if let Some(why) = &out.failed {
     eprintln!("digests: thread {thread}: {why}");
   }
+  // A reply that would not read puts the thread off, longer each time in
+  // a row; a window written is progress and clears it. A call that failed
+  // (the provider down, a local call giving way to a turn) is not the
+  // thread's doing and keeps the usual pace.
+  if out.windows > 0 {
+    s.digests.succeeded(thread.as_str());
+  } else if out.unreadable {
+    let (n, wait) = s.digests.failed(thread.as_str(), Timestamp::now());
+    if n > 1 {
+      eprintln!(
+        "digests: thread {thread}: {n} unreadable replies in a row: not tried again for {}h",
+        wait.as_secs() / 3600
+      );
+    }
+  }
   if out.dropped.anchors > 0 {
     eprintln!(
       "digests: thread {thread}: {} items dropped for an anchor not in the input",
@@ -1371,6 +1459,7 @@ pub(crate) fn survey(s: &Shared, now: Timestamp) -> (Vec<(Standing, bool)>, Vec<
   let busy = s.digests.busy.lock().expect("digests lock").clone();
   let skipped = s.digests.skipped.lock().expect("digests lock").clone();
   let tried = s.digests.tried.lock().expect("digests lock").clone();
+  let failing = s.digests.failing.lock().expect("digests lock").clone();
   let index = s.state().index.lock().expect("index lock");
   let digests: HashMap<RecordId, DigestRow> = index
     .digests()
@@ -1404,6 +1493,9 @@ pub(crate) fn survey(s: &Shared, now: Timestamp) -> (Vec<(Standing, bool)>, Vec<
       || busy.contains(id)
       || skipped.get(id) == Some(&last)
       || tried.get(id).is_some_and(|t| since(now, *t) < MIN_GAP)
+      || failing
+        .get(id)
+        .is_some_and(|(n, at)| since(now, *at) < backoff(*n))
     {
       continue;
     }
@@ -1843,6 +1935,8 @@ mod tests {
     replies: Mutex<VecDeque<std::result::Result<String, String>>>,
     seen: Mutex<Vec<(String, String)>>,
     usd: Option<f64>,
+    /// Every reply stopped at `max_tokens`.
+    cut: bool,
   }
 
   impl Script {
@@ -1851,6 +1945,7 @@ mod tests {
         replies: Mutex::new(replies.iter().map(|r| Ok((*r).to_owned())).collect()),
         seen: Mutex::new(Vec::new()),
         usd: Some(0.01),
+        cut: false,
       }
     }
 
@@ -1867,6 +1962,7 @@ mod tests {
           Some(Ok(text)) => Ok(Answer {
             text,
             usd: self.usd,
+            cut: self.cut,
           }),
           Some(Err(e)) => Err(Error::Config(e)),
           None => Err(Error::Config("the script ran out".into())),
@@ -2264,10 +2360,49 @@ mod tests {
       replies: Mutex::new(VecDeque::from([Err("503".to_owned())])),
       seen: Mutex::new(Vec::new()),
       usd: None,
+      cut: false,
     };
     let (out, _) = run(&script, None, &g, WINDOW_CHARS, &|| true).await;
     assert!(out.digest.is_none() && out.failed.unwrap().contains("503"));
+    assert!(!out.unreadable, "a failed call is not the reply's fault");
     assert_eq!(script.asked().len(), 1);
+  }
+
+  /// The replies of 2026-12-20 (claude-haiku-5-5, its adaptive thinking
+  /// spending the 2,500 tokens the digest had): JSON cut mid-item, read as
+  /// "no headline" for the complete item object inside it; and no text at
+  /// all, read as "no JSON object". Both are said as cut now.
+  #[tokio::test]
+  async fn a_reply_cut_at_the_token_cap_says_so() {
+    let cut = r#"{"headline": "Static checks and MSL compile clean; real weights missing, synthetic-weight run has 19 failing tests", "items": [{"kind": "goal", "text": "Run Phase 2E.4 Apple Silicon Metal portability and non-weight checks", "at": "m1"}, {"kind": "finding", "text": "19 tests fail on synth"#;
+    // Read as it is, the item inside is no digest.
+    let e = read_reply(cut, &tid(), &valid(&[1])).unwrap_err();
+    assert!(!e.contains("no headline"), "{e}");
+    let g = groups(&tid(), &transcript_of(4, 200));
+    for text in [cut, ""] {
+      let script = Script {
+        cut: true,
+        ..Script::new(&[text])
+      };
+      let (out, _) = run(&script, None, &g, WINDOW_CHARS, &|| true).await;
+      let why = out.failed.unwrap();
+      assert!(
+        why.contains(&format!(
+          "cut off at {MAX_REPLY_TOKENS} tokens after {} characters",
+          text.chars().count()
+        )),
+        "{why}"
+      );
+      assert!(out.unreadable && out.digest.is_none() && out.upto.is_none());
+    }
+    // The same reply whole reads.
+    let (d, _) = read_reply(
+      r#"{"headline": "h", "items": [{"kind": "goal", "text": "G", "at": "m1"}]}"#,
+      &tid(),
+      &valid(&[1]),
+    )
+    .unwrap();
+    assert_eq!(d.items.len(), 1);
   }
 
   #[tokio::test]
@@ -2320,6 +2455,7 @@ mod tests {
       working: false,
       digested: None,
       tried: None,
+      backing_off: false,
       capped: false,
     }
   }
@@ -2411,6 +2547,46 @@ mod tests {
       decide(&Facts { capped: true, ..facts() }, now, said),
       Decision::Skip(why) if why.contains("cap")
     ));
+    // Put off for failed replies: not even its words read.
+    assert!(matches!(
+      decide(
+        &Facts {
+          backing_off: true,
+          ..facts()
+        },
+        now,
+        || panic!("words read for a thread put off")
+      ),
+      Decision::Skip(why) if why.contains("failed")
+    ));
+  }
+
+  #[test]
+  fn failed_replies_in_a_row_put_a_thread_off_longer_each_time() {
+    let hour = Duration::from_secs(3600);
+    assert_eq!(backoff(0), Duration::ZERO);
+    assert_eq!(
+      (1..=7).map(backoff).collect::<Vec<_>>(),
+      [1, 2, 4, 8, 16, 24, 24].map(|h| hour * h)
+    );
+    assert_eq!(backoff(u32::MAX), hour * 24);
+    let d = Digests::default();
+    let t0 = ts("2026-12-20T05:06:00Z");
+    assert!(!d.backing_off("t", t0));
+    // The first failure: the next hourly sweep tries again.
+    assert_eq!(d.failed("t", t0), (1, hour));
+    assert!(d.backing_off("t", t0 + Duration::from_secs(59 * 60)));
+    assert!(!d.backing_off("t", t0 + Duration::from_secs(61 * 60)));
+    // The second: two hours; the third: four.
+    let t1 = t0 + Duration::from_secs(61 * 60);
+    assert_eq!(d.failed("t", t1), (2, hour * 2));
+    assert!(d.backing_off("t", t1 + Duration::from_secs(3 * 3600 / 2)));
+    assert_eq!(d.failed("t", t1 + hour * 2), (3, hour * 4));
+    // Another thread is not held; a digest written clears it.
+    assert!(!d.backing_off("u", t1));
+    d.succeeded("t");
+    assert!(!d.backing_off("t", t1 + hour * 2));
+    assert_eq!(d.failed("t", t1), (1, hour));
   }
 
   #[test]
