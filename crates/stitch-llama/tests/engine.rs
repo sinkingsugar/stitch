@@ -1,7 +1,8 @@
 //! The chat engine (llama.cpp's server core in process) against a real
 //! tool-capable chat model: `STITCH_CHAT_MODEL` names its GGUF, and
-//! `STITCH_CHAT_PROJECTOR` its vision projector for the image test.
-//! Without them the tests say so and pass. One engine at a time (the
+//! `STITCH_CHAT_PROJECTOR` its vision projector for the image test;
+//! `STITCH_CHAT_GPU_LAYERS` pins the placement (a count of layers on the
+//! GPU, or `all`; fitted to free memory otherwise). Without them the tests say so and pass. One engine at a time (the
 //! tests run one after the other in one thread: `--test-threads=1` is not
 //! needed, they share a lock).
 
@@ -11,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use stitch_llama::engine::{
-  Adapter, AdapterKind, Engine, Event, Outcome, Params, ThinkingOff, TokenLogprob,
+  Adapter, AdapterKind, Engine, Event, Layers, Outcome, Params, ThinkingOff, TokenLogprob,
   template_thinking,
 };
 
@@ -30,6 +31,11 @@ fn projector() -> Option<PathBuf> {
 fn params(model: PathBuf) -> Params {
   let mut p = Params::new(model);
   p.context = 8192;
+  match std::env::var("STITCH_CHAT_GPU_LAYERS").as_deref() {
+    Ok("all") => p.gpu_layers = Layers::All,
+    Ok(n) => p.gpu_layers = Layers::Count(n.parse().expect("STITCH_CHAT_GPU_LAYERS")),
+    Err(_) => {}
+  }
   p
 }
 
@@ -328,7 +334,7 @@ fn answer(e: &mut Engine, adapter: Option<&str>) -> Answer {
 /// token's probability over the positions where both chose the same
 /// tokens so far, and how many positions that was. A greedy answer
 /// computed from a reused cache and one read cold differ by the numerics
-/// of other batch shapes only (hundredths at most): a near-tie may then
+/// of other batch shapes only (a few hundredths): a near-tie may then
 /// go the other way, which is why texts are not compared.
 fn distance(a: &Answer, b: &Answer) -> (f64, usize) {
   let p = |t: &TokenLogprob, id: i32| {
@@ -421,13 +427,24 @@ fn adapters_switch_per_request_and_the_cache_never_crosses_them() {
     eprintln!("cold {v:?}: {:?}", a.text);
     cold.insert(*v, a);
   }
-  // Each adapter moves the distribution far past the numerics' noise, so
-  // an answer computed on another state's cache would show.
-  const NOISE: f64 = 0.03;
+  // How far an answer read from a cached prefix may be from the same
+  // answer read cold: the numerics of another batch shape (5 tokens
+  // computed against 162 cached, where cold computes all 167 at once),
+  // which depend on the model and the placement, not on adapters.
+  // Measured with no adapter switching at all (design §2.36), stock Muse
+  // Glimmer 1.5 Q5_K_M on an RTX 4090: 0.0198 with 52 of 53 layers on the
+  // GPU, 0.0323 with 44, 0.0426 with all of them (the same figure after a
+  // switch to an adapter and back), deterministic across runs; Gemma 4
+  // E2B about 0.02. Each first request under a state, computed cold, is
+  // 0.0000 from its reference.
+  const NOISE: f64 = 0.06;
+  // Each adapter moves the distribution far enough that an answer
+  // computed on another state's cache would show past the noise of both:
+  // Glimmer's ablation 0.30, its LoRA 0.134 to 0.147 by placement.
   for v in &variants[1..] {
     let (d, n) = distance(&cold[v], &cold[&None]);
     eprintln!("{v:?} against stock: {d:.3} over {n} tokens");
-    assert!(d > 3.0 * NOISE, "adapter {v:?} moved the answer by {d}");
+    assert!(d > 2.0 * NOISE, "adapter {v:?} moved the answer by {d}");
   }
   let same = |a: &Answer, v: Option<&str>, what: &str| {
     let (d, n) = distance(a, &cold[&v]);
