@@ -180,6 +180,11 @@ fn an_image_is_seen() {
   };
   let mut params = params(m);
   params.mmproj = Some(p);
+  // On the GPU (the default), where an F16 projector's GEMMs may run with
+  // F16 accumulation: a projector graph that does not ask for more
+  // overflowed there to NaN embeddings, and the model answered `::::…`
+  // (design §2.36).
+  params.mmproj_gpu = true;
   let mut e = Engine::load(&params, |_, _| {}).unwrap();
   assert!(e.info().unwrap().vision);
   // A red square on white.
@@ -194,7 +199,7 @@ fn an_image_is_seen() {
   img.write_to(&mut png, image::ImageFormat::Png).unwrap();
   let png = png.into_inner();
   let req = r#"{"messages":[{"role":"user","content":[{"type":"image","blob":0,"media_type":"image/png"},
-    {"type":"text","text":"What colour is the square? One word."}]}],"max_tokens":300,"sampling":{"temperature":0}}"#;
+    {"type":"text","text":"What colour is the square? One word."}]}],"max_tokens":600,"thinking":false,"sampling":{"temperature":0}}"#;
   let Outcome::Done { message, .. } = e.chat(req, &[&png], |_| {}, || false).unwrap() else {
     panic!("stopped")
   };

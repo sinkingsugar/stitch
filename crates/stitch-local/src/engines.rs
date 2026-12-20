@@ -45,7 +45,7 @@ pub const LLAMA: &str = "llama.cpp";
 pub const FAKE: &str = "fake";
 
 /// The llama.cpp version linked (the submodule's release tag).
-pub const LLAMA_VERSION: &str = "b13501";
+pub const LLAMA_VERSION: &str = "b13514";
 
 /// Loads `params` (the engine's own) with `engine`.
 pub fn load(
