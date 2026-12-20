@@ -44,8 +44,10 @@ pub trait ChatEngine: Send {
 pub const LLAMA: &str = "llama.cpp";
 pub const FAKE: &str = "fake";
 
-/// The llama.cpp version linked (the submodule's release tag).
-pub const LLAMA_VERSION: &str = "b13514";
+/// The llama.cpp version linked: the submodule's release tag, or `git
+/// describe`'s form (the last tag, commits since, the commit) when its commit
+/// has none yet.
+pub const LLAMA_VERSION: &str = "b13537-9-g80d05b1e6";
 
 /// Loads `params` (the engine's own) with `engine`.
 pub fn load(
