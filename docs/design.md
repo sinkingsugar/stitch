@@ -592,6 +592,8 @@ Survey sources: edge talk's `EdgeTalk/Utilities/{Anthropic,Codex,Grok}SignInMana
 
 ### 2.9 Memory: engram
 
+- **Progressive user search (local-90):** clients filter loaded titles and places immediately, request `SearchWords` without the encoder, then `Search` after 250 ms of quiet (Enter on the web skips the wait). Each lane coalesces independently; obsolete replies cannot replace current results. The CLI still requests the fused ranking. Cache only the last 32 short query embeddings in process, never hits. One archive snapshot after vector retrieval supplies all arms. Each thread has an in-memory inverted index and corpus statistics, replaced when immutable segment count changes (including late sync and rewind), dropped on deletion. No second persistent copy of private messages or FTS tokenizer drift: cold search rebuilds from the current lines. User words include memory-off threads; recall still computes BM25 on only its allowed messages. `STITCH_SEARCH_TIMING=1` on the node logs stage durations without query text.
+
 - **The engine is a library the node owns** (built): the engram crate is pure Rust, linked by `stitch-memory`.
 - **The policy is Rust for now** (as built, below): ambient recall, observe sweeps, cues, feedback, sleep and gists, ported whole from edge talk's scripts. It moves to Otter, over a few shards for the engine (observe, recall, feedback, sleep, pack) in place of edge talk's 21 `Engram.*` shards.
 

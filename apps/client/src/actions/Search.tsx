@@ -1,33 +1,42 @@
-// Global message search in the sidebar (Request::Search).
+// Global thread and message search in the sidebar.
 import { signal } from "@preact/signals";
 import type { SearchHit } from "../api/SearchHit";
+import { select, threads } from "../store";
+import { progressive } from "./progressive";
 import * as A from "./state";
 
-const hits = signal<SearchHit[] | null>(null);
-const asking = signal(false);
+const result = signal<{ hits: SearchHit[]; pending: boolean; failed: boolean }>({ hits: [], pending: false, failed: false });
 const q = signal("");
-
-async function go() {
-  const v = q.value.trim();
-  if (!v) { hits.value = null; return; }
-  asking.value = true;
-  hits.value = (await A.run("searching", () => A.search(v))) ?? [];
-  asking.value = false;
+const search = progressive(A.search, (hits, pending, failed) => { result.value = { hits, pending, failed }; });
+function input(value: string) {
+  q.value = value;
+  search.input(value);
 }
 
 export function SearchBox() {
+  const terms = q.value.trim().toLowerCase().split(/\s+/);
+  const titles = q.value.trim() ? threads.value.filter(t => {
+    const hay = `${t.title} ${t.place ?? ""}`.toLowerCase();
+    return terms.every(w => hay.includes(w));
+  }).slice(0, 6) : [];
+  const { hits, pending, failed } = result.value;
   return (
     <div class="gsearch">
       <input
-        placeholder="Search messages (Enter)" value={q.value}
-        onInput={(e) => { q.value = e.currentTarget.value; if (!q.value) hits.value = null; }}
-        onKeyDown={(e) => e.key === "Enter" && void go()}
+        placeholder="Search threads and messages" value={q.value}
+        onInput={(e) => input(e.currentTarget.value)}
+        onKeyDown={(e) => e.key === "Enter" && search.submit()}
       />
-      {hits.value && (
+      {q.value.trim() && (
         <div class="hits">
-          <div class="meta hhead">{hits.value.length} hit{hits.value.length === 1 ? "" : "s"} <button class="link" onClick={() => { hits.value = null; q.value = ""; }}>clear</button></div>
-          {hits.value.map((h, i) => (
-            <button key={i} class="hit" onClick={() => void A.openHit(h)}>
+          <div class="meta hhead">{pending ? "Searching…" : failed ? "Full search unavailable" : `${hits.length} messages`} <button class="link" onClick={() => input("")}>clear</button></div>
+          {titles.map(t => (
+            <button key={t.id} class="hit" onClick={() => void select(t.id)}>
+              <b>{t.title}</b><span class="meta">Thread · {t.place}</span>
+            </button>
+          ))}
+          {hits.map(h => (
+            <button key={`${h.thread}#${h.msg}`} class="hit" onClick={() => void A.openHit(h)}>
               <b>{h.title}</b>
               <span class="meta">{h.msg} · {h.sender} · {h.found_by}</span>
               <span class="snip">{h.snippet}</span>

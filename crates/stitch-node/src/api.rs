@@ -574,6 +574,11 @@ pub enum Request {
     cwd: Option<String>,
     limit: usize,
   },
+  /// Interactive first pass: global words only, never waits for the encoder.
+  SearchWords {
+    query: String,
+    limit: usize,
+  },
   /// Splits the checkout `cwd` is in off into a project of its own.
   Split {
     cwd: String,
@@ -2334,6 +2339,10 @@ mod wire_tests {
         query: s("q"),
         here: true,
         cwd: some("/"),
+        limit: 10,
+      },
+      SearchWords {
+        query: s("q"),
         limit: 10,
       },
       Split { cwd: s("/") },

@@ -123,6 +123,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::Models { .. }
     | Request::Runners
     | Request::RunsOn { .. }
+    | Request::SearchWords { .. }
     | Request::Search { .. }
     | Request::Live { .. }
     | Request::Artefacts { .. }
