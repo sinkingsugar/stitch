@@ -285,6 +285,8 @@ export class WsConn implements Api {
         if ("error" in f) return err(new Error(f.error)), true;
         const r = f.reply;
         if (typeof r === "object" && "Error" in r) return err(new Error(r.Error)), true;
+        // A chat stopped before its turn began: its message was not sent.
+        if (r === "Unsent") return err(new Error("stopped before it was sent: the message was not sent")), true;
         onReply(r);
         if (typeof r === "object" && "ChatDone" in r) return ok(), true;
         return false;

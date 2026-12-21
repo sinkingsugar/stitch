@@ -1221,6 +1221,65 @@ async fn messages_sent_while_it_works_are_woven_in_after_the_tools() {
   node.wait().await.unwrap();
 }
 
+/// Issue …-4kvb: a stop that reached a chat while its turn was being set
+/// up (the app's Stop, where Send was, a moment after it) wrote the
+/// user's message with an `interrupted` 11 ms after it and nothing else:
+/// no reply, no error, the message gone from the composer. Stopped before
+/// its turn begins, the message is not sent (`Unsent`, as one stopped
+/// while it waits for another turn): nothing is written, and the client
+/// gives it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_turn_begins_leaves_the_message_unsent() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, sent) = serve(vec![answer("Hello."), answer("Still here.")]).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::ChatDone { thread, .. } = c.chat(&chat(None, "Hi"), |_| None).await.unwrap() else {
+    panic!()
+  };
+
+  // The stop goes right behind the message, on its connection: it comes
+  // while the turn is set up, before any model call.
+  let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
+  to_chat.send(Request::Interrupt).unwrap();
+  let done = tokio::time::timeout(
+    std::time::Duration::from_secs(20),
+    c.chat_with(
+      &chat(Some(&thread), "Are you there?"),
+      Some(outgoing),
+      |_| None,
+    ),
+  )
+  .await
+  .expect("the stop ends it")
+  .unwrap();
+  assert!(matches!(done, Reply::Unsent), "{done:?}");
+  assert_eq!(sent.lock().unwrap().len(), 1, "no model call for it");
+  let said: Vec<String> = transcript_of(&data, &home, &thread)
+    .into_iter()
+    .map(|(_, text)| text)
+    .collect();
+  assert!(
+    !said.iter().any(|t| t.contains("Are you there?")),
+    "not written: {said:?}"
+  );
+
+  // Sent again, it is answered.
+  let done = c
+    .chat(&chat(Some(&thread), "Are you there?"), |_| None)
+    .await
+    .unwrap();
+  let Reply::ChatDone { stop, .. } = done else {
+    panic!("{done:?}")
+  };
+  assert_eq!(stop, "end_turn");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_stops_the_command_and_the_model() {
   let dir = tempfile::tempdir().unwrap();

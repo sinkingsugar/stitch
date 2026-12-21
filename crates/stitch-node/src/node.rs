@@ -5404,6 +5404,16 @@ async fn chat_steered(
           o.ok_or_else(|| Error::Config(format!("nothing to resume: thread {t}'s last turn ended")))
         })
       }
+      // Stopped while the turn was set up (catching up, recalling, a
+      // client's Stop a moment after its Send): nothing was written yet,
+      // so the message is not sent, as one stopped while it waited for
+      // another turn (`Unsent`: its client puts it back). Sent, it would
+      // be written with an `interrupted` and nothing after it, a message
+      // with no reply and no word why (issue …-4kvb). A suspension still
+      // writes it, to be resumed.
+      _ if !compacted && steer.interrupted() && !steer.suspended() => {
+        return Ok(Reply::Unsent);
+      }
       _ => chat::send(&ctx, input, &tools, &mut on_event).await,
     };
     // Messages sent to the thread and woven in: their senders hear its

@@ -2207,8 +2207,10 @@ impl Stitch {
         usd,
         thread_usd,
       }),
+      // Stopped before its turn began (while another turn ran on the
+      // thread, or while it was set up): the message was not sent.
       Reply::Unsent => Err(StitchError::of(
-        "interrupted before it was sent: another turn ran on the thread",
+        "stopped before it was sent: the message was not sent",
       )),
       other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
     }
