@@ -197,6 +197,32 @@ you, starting `[Stitch: the instructions and skills for this thread changed`, an
 them whole: from then on those are your instructions, with the same authority as these, \
 and these no longer apply.\n";
 
+/// `system` as a request sends it (2026-12: a fork or a thread continued on
+/// another node kept the prompt it started with, whose "This node" and
+/// thread ID are the old ones): the stored prompt, unchanged, then, for a
+/// prompt Stitch generated (an app's or embedded one has no "This node"
+/// section), a short final section made from the runtime's own values only
+/// (node, system, home, thread ID; never stored or user text). It corrects
+/// only those identity claims; paths and names in the instructions stand.
+pub fn for_request(system: &str, node: &str, thread: &stitch_records::RecordId) -> String {
+  if !system.contains("\n# This node\n- name: ") {
+    return system.to_owned();
+  }
+  let home = std::env::var_os("HOME")
+    .map(|h| format!(", {}", crate::node::home_label(Path::new(&h))))
+    .unwrap_or_default();
+  format!(
+    "{}\n\n# Current node and thread (authoritative)\n\nThis turn runs on node {node} ({} {}{home}); \
+     this thread is {thread}. If the \"This node\" or \"Where this turn runs\" section above names \
+     another node, system or home directory, or another thread as this one, that was where \
+     the prompt was written: it is historical. Unqualified shells, files, checkouts and \
+     tools are {node}'s. Everything else above, paths in instructions included, stands.\n",
+    system.trim_end(),
+    std::env::consts::OS,
+    std::env::consts::ARCH,
+  )
+}
+
 /// The prompt for a new root thread.
 /// `context` is the thread's instructions and skills (`crate::context`).
 pub fn root(home: Option<&RecordRoot>, node: &str, detached: bool, context: &str) -> String {

@@ -3810,7 +3810,12 @@ impl Run<'_> {
         (response, replay.calls, text, replay.done)
       } else {
         let mut request = Request::new(self.model.to_owned(), messages.clone());
-        request.system = self.system.clone();
+        // Stored as it was written; the current node and thread follow it
+        // (design §2.3), the same on every step and resumed turn.
+        request.system = self
+          .system
+          .as_deref()
+          .map(|s| crate::prompt::for_request(s, self.ctx.node.as_str(), &self.thread));
         request.cache_key = Some(self.thread.to_string());
         // Servers the tools need start here; a stop cuts that short, and the
         // model call below sees it.
@@ -5940,9 +5945,16 @@ mod tests {
   /// A mock Anthropic API: `responses` (SSE bodies) in order, one per
   /// connection.
   async fn serve(responses: Vec<String>) -> String {
+    serve_logged(responses).await.0
+  }
+
+  /// `serve`, with the request bodies it got.
+  async fn serve_logged(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
     tokio::spawn(async move {
       for response in responses {
         let (mut sock, _) = listener.accept().await.unwrap();
@@ -5964,6 +5976,9 @@ mod tests {
               let n = sock.read(&mut chunk).await.unwrap();
               buf.extend_from_slice(&chunk[..n]);
             }
+            if let Ok(v) = serde_json::from_slice(&buf[end + 4..end + 4 + len]) {
+              log.lock().unwrap().push(v);
+            }
             break;
           }
         }
@@ -5974,7 +5989,7 @@ mod tests {
         sock.shutdown().await.unwrap();
       }
     });
-    base
+    (base, seen)
   }
 
   fn sse(events: Vec<Value>) -> String {
@@ -5993,6 +6008,130 @@ mod tests {
       json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}),
       json!({"type": "message_stop"}),
     ])
+  }
+
+  /// 3sa9: a fork (or a thread continued on another node) kept the prompt
+  /// it started with, naming the old node and thread. What is sent ends
+  /// with the runtime's own correction, on every step and on a resumed
+  /// turn; the stored prompt is unchanged.
+  #[tokio::test]
+  async fn a_stale_prompt_is_followed_by_the_current_node_and_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let node: NodeName = "newnode".parse().unwrap();
+    let root = RecordRoot::init(
+      &dir.path().join("home"),
+      "home".parse().unwrap(),
+      stitch_store::Role::Home,
+    )
+    .unwrap();
+    let index = Mutex::new(Index::open_in_memory().unwrap());
+    let blobs = BlobStore::open(&dir.path().join("blobs")).unwrap();
+    let ctx = ChatContext {
+      node: &node,
+      root: &root,
+      index: &index,
+      blobs: &blobs,
+    };
+    let say = |t: &str| {
+      sse_reply(
+        json!({"type": "text", "text": ""}),
+        json!({"type": "text_delta", "text": t}),
+        "end_turn",
+      )
+    };
+    let (base, seen) = serve_logged(vec![say("one"), say("two")]).await;
+    let provider = Provider::Anthropic(stitch_providers::Anthropic {
+      base_url: base,
+      ..stitch_providers::Anthropic::new("k")
+    });
+    let stale = crate::prompt::root(None, "oldnode", false, "");
+    assert!(stale.contains("- name: oldnode"));
+    let thread = RecordId::random(Timestamp::now(), &"oldnode".parse().unwrap());
+    let input = |t: Option<&RecordId>, text: &str, system: Option<String>| ChatInput {
+      thread: t.cloned(),
+      id: t.is_none().then(|| thread.clone()),
+      text: text.into(),
+      attachments: Vec::new(),
+      provider: provider.clone(),
+      model: "claude-opus-5-5".into(),
+      system,
+      from: None,
+      detached: None,
+      limits: Limits::default(),
+      recalled: None,
+      instruction: None,
+      context: None,
+      folder: None,
+      steer: None,
+      spoken: false,
+      scope: None,
+      room_turn: None,
+      window: None,
+    };
+    let mut quiet = |_: ChatEvent| {};
+    send(
+      &ctx,
+      input(None, "hi", Some(stale.clone())),
+      &crate::tools::NoTools,
+      &mut quiet,
+    )
+    .await
+    .unwrap();
+    send(
+      &ctx,
+      input(Some(&thread), "again", None),
+      &crate::tools::NoTools,
+      &mut quiet,
+    )
+    .await
+    .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let mut systems = Vec::new();
+    for body in seen.iter() {
+      let sys = body["system"].to_string();
+      let sys = body["system"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+          body["system"].as_array().map(|a| {
+            a.iter()
+              .filter_map(|b| b["text"].as_str())
+              .collect::<Vec<_>>()
+              .join("")
+          })
+        })
+        .unwrap_or(sys);
+      assert!(sys.starts_with(stale.trim_end()), "stored prompt first");
+      let tail = sys
+        .rsplit("# Current node and thread (authoritative)")
+        .next()
+        .unwrap();
+      assert!(
+        sys.contains("# Current node and thread (authoritative)"),
+        "{sys}"
+      );
+      assert!(tail.contains("node newnode"), "{tail}");
+      assert!(tail.contains(&format!("thread is {thread}")), "{tail}");
+      assert!(tail.contains(std::env::consts::ARCH), "{tail}");
+      assert_eq!(tail.matches(&thread.to_string()).count(), 1, "{tail}");
+      assert!(
+        tail.contains("paths in instructions included, stands"),
+        "{tail}"
+      );
+      systems.push(sys);
+    }
+    assert_eq!(systems[0], systems[1], "stable across steps");
+    // The stored prompt is the one the thread started with.
+    let stored = system_of(&ctx, &ctx.root.read_record(&thread).unwrap())
+      .unwrap()
+      .unwrap();
+    assert_eq!(stored, stale);
+    // A prompt Stitch did not generate (an app's) is sent as it is.
+    assert_eq!(
+      crate::prompt::for_request("You are an app.", "newnode", &thread),
+      "You are an app."
+    );
   }
 
   /// Tools whose first `hang` calls never return (the node stops in
