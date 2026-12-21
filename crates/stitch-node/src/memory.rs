@@ -265,6 +265,8 @@ pub(crate) struct Memory {
   state: Mutex<State>,
   sessions: Mutex<HashMap<String, Session>>,
   archive: Mutex<Archive>,
+  // Cache cues, never answers: sync, rewind and deletion change eligibility.
+  search_cues: tokio::sync::Mutex<Vec<(String, Vec<f32>)>>,
   /// The order of the app's last foreground change applied (`foreground`).
   foreground_seq: Mutex<u64>,
 }
@@ -558,6 +560,7 @@ impl Memory {
       }),
       sessions: Mutex::new(HashMap::new()),
       archive: Mutex::new(Archive::default()),
+      search_cues: Default::default(),
       foreground_seq: Mutex::new(0),
     }
   }
@@ -1608,46 +1611,68 @@ impl Memory {
     query: &str,
     keep: &(dyn Fn(&RecordId) -> bool + Sync),
     top: usize,
+    semantic: bool,
   ) -> Vec<SearchHit> {
-    let words = self.archive.lock().expect("archive lock").scored(
-      state,
-      query,
-      &|d| keep(&d.thread),
-      SEARCH_DEPTH,
-    );
+    let start = Instant::now();
+    let cue = if semantic && self.encoder.is_some() {
+      // Single flight, bounded FIFO. The encoder serializes queries anyway.
+      let mut cache = self.search_cues.lock().await;
+      if let Some((_, cue)) = cache.iter().find(|(q, _)| q == query) {
+        Some(cue.clone())
+      } else {
+        let cue = self.embed(query, true).await;
+        if query.len() <= 4096
+          && let Some(v) = &cue
+        {
+          if cache.len() == 32 {
+            cache.remove(0);
+          }
+          cache.push((query.to_owned(), v.clone()));
+        }
+        cue
+      }
+    } else {
+      None
+    };
+    let embedded = Instant::now();
     let mut meaning: Vec<(RecordId, String)> = Vec::new();
     let mut images: Vec<(RecordId, String, Option<usize>)> = Vec::new();
-    if let Some(cue) = self.embed(query, true).await {
-      let (near_text, near_images) = {
-        let s = self.state.lock().expect("memory lock");
-        let fold = s.fold();
-        let near_text = fold
-          .cortex_centered(
-            &cue,
-            true,
-            SEARCH_MAX_DISTANCE,
-            stitch_memory::SEARCH_CENTERED_DISTANCE,
-            SEARCH_DEPTH * 2,
-            &|h| !fold.is_image(h) && fold.eligible(h, None),
-          )
-          .into_iter()
-          .filter_map(|(h, _)| fold.resolve(h).map(str::to_owned))
-          .collect::<Vec<_>>();
-        let near_images = fold
-          .search_images(
-            &cue,
-            stitch_memory::IMAGE_SEARCH_RAW_DISTANCE,
-            stitch_memory::IMAGE_CENTERED_DISTANCE,
-            SEARCH_DEPTH * 2,
-            &|h| fold.image_eligible(h, None),
-          )
-          .into_iter()
-          .filter_map(|(h, _)| fold.place_of(h).map(str::to_owned))
-          .collect::<Vec<_>>();
-        (near_text, near_images)
-      };
-      let mut archive = self.archive.lock().expect("archive lock");
-      archive.refresh(state);
+    let near = cue.map(|cue| {
+      let s = self.state.lock().expect("memory lock");
+      let fold = s.fold();
+      let near_text = fold
+        .cortex_centered(
+          &cue,
+          true,
+          SEARCH_MAX_DISTANCE,
+          stitch_memory::SEARCH_CENTERED_DISTANCE,
+          SEARCH_DEPTH * 2,
+          &|h| !fold.is_image(h) && fold.eligible(h, None),
+        )
+        .into_iter()
+        .filter_map(|(h, _)| fold.resolve(h).map(str::to_owned))
+        .collect::<Vec<_>>();
+      let near_images = fold
+        .search_images(
+          &cue,
+          stitch_memory::IMAGE_SEARCH_RAW_DISTANCE,
+          stitch_memory::IMAGE_CENTERED_DISTANCE,
+          SEARCH_DEPTH * 2,
+          &|h| fold.image_eligible(h, None),
+        )
+        .into_iter()
+        .filter_map(|(h, _)| fold.place_of(h).map(str::to_owned))
+        .collect::<Vec<_>>();
+      (near_text, near_images)
+    });
+    let scanned = Instant::now();
+    // One fresh snapshot for all arms, after any wait on the encoder.
+    let mut archive = self.archive.lock().expect("archive lock");
+    archive.refresh(state);
+    let refreshed = Instant::now();
+    let words = archive.ranked(query, keep, None, SEARCH_DEPTH);
+    let ranked = Instant::now();
+    if let Some((near_text, near_images)) = near {
       for place in near_text {
         let (Some(thread), Some(msg)) = (
           stitch_memory::thread_of(&place).and_then(|t| t.parse::<RecordId>().ok()),
@@ -1721,9 +1746,7 @@ impl Memory {
         e.3 = Some(*part_idx);
       }
     }
-    let mut archive = self.archive.lock().expect("archive lock");
-    archive.refresh(state);
-    let mut hits: Vec<(f32, Timestamp, String, String, SearchHit, bool)> = fused
+    let mut hits: Vec<_> = fused
       .into_iter()
       .filter_map(|((thread, msg), (score, by_words, by_meaning, by_image))| {
         let d = archive.doc(&thread, &msg)?;
@@ -1776,6 +1799,16 @@ impl Memory {
         .then_with(|| b.2.cmp(&a.2))
         .then_with(|| a.3.cmp(&b.3))
     });
+    if std::env::var_os("STITCH_SEARCH_TIMING").is_some() {
+      eprintln!(
+        "search: embed {:?}, vectors {:?}, refresh {:?}, words {:?}, fusion {:?}",
+        embedded - start,
+        scanned - embedded,
+        refreshed - scanned,
+        ranked - refreshed,
+        ranked.elapsed()
+      );
+    }
     // The user searches: their own conversations first, then what
     // threads among themselves said.
     user_first(hits, |(_, _, _, _, _, agent)| *agent)
@@ -3135,9 +3168,37 @@ fn parse(f: &Value) -> Option<Fact> {
 /// span (threads from before it, what it let go).
 #[derive(Default)]
 struct Archive {
-  /// Each thread as indexed: its last change, whether it is the agents'
-  /// alone (`agents_only`), its messages.
-  threads: HashMap<RecordId, (Timestamp, bool, Vec<Doc>)>,
+  threads: HashMap<RecordId, WordIndex>,
+}
+
+#[derive(Default)]
+struct WordIndex {
+  version: usize,
+  open: Option<Timestamp>,
+  agent: bool,
+  docs: Vec<Doc>,
+  postings: HashMap<String, Vec<(usize, u32)>>,
+  count: usize,
+  length: usize,
+}
+
+impl WordIndex {
+  fn push(&mut self, doc: Doc, words: Vec<String>) {
+    let id = self.docs.len();
+    self.count += usize::from(!words.is_empty());
+    self.length += words.len();
+    for term in words {
+      let list = self.postings.entry(term).or_default();
+      if let Some((last, freq)) = list.last_mut()
+        && *last == id
+      {
+        *freq += 1;
+      } else {
+        list.push((id, 1));
+      }
+    }
+    self.docs.push(doc);
+  }
 }
 
 /// Whether a thread is agent-to-agent: no message in it is the user's own
@@ -3176,7 +3237,6 @@ struct Doc {
   /// Whether the raw message carried an engram skip/dismiss marker (excluded
   /// from semantic/visual memory retrieval while keeping keyword search).
   skip_marked: bool,
-  terms: HashMap<String, u32>,
   len: usize,
   /// Its thread is agent-to-agent (`agents_only`).
   agent: bool,
@@ -3184,58 +3244,66 @@ struct Doc {
 
 impl Archive {
   fn refresh(&mut self, state: &NodeState) {
-    let threads = state
-      .index
-      .lock()
-      .expect("index lock")
-      .threads()
-      .unwrap_or_default();
-    let live: BTreeSet<RecordId> = threads.iter().map(|(r, _)| r.id.clone()).collect();
+    let (threads, counts) = {
+      let idx = state.index.lock().expect("index lock");
+      let (Ok(threads), Ok(counts)) = (
+        idx.records_shared(stitch_records::kinds::THREAD),
+        idx.search_versions(),
+      ) else {
+        self.threads.clear();
+        return;
+      };
+      (threads, counts)
+    };
+    let live: std::collections::HashSet<_> = threads.iter().map(|r| &r.id).collect();
     self.threads.retain(|t, _| live.contains(t));
-    for (r, last) in threads {
+    for r in threads.iter() {
+      let segments = counts.get(r.id.as_str()).copied().unwrap_or_default();
+      let Some(root) = state.root(&r.repo) else {
+        self.threads.remove(&r.id);
+        continue;
+      };
+      let open = root.open_segment_at(&r.id);
       if self
         .threads
         .get(&r.id)
-        .is_some_and(|(at, _, _)| *at == last)
+        .is_some_and(|idx| idx.version == segments && idx.open == open)
       {
         continue;
       }
-      let Some(root) = state.root(&r.repo) else {
-        continue;
-      };
       let title = r.title.clone().unwrap_or_default();
       let events = Memory::events(state, &root, &r.id);
       let agent = agents_only(&events);
-      let docs = events
-        .iter()
-        .filter_map(|e| match e {
-          Event::Msg(m) if observable_message(m) => Some(m),
-          _ => None,
-        })
-        .filter_map(|m| {
-          let raw_text = message_text(&m.parts);
-          let skip_marked = stitch_memory::skip_marked(&raw_text);
-          let text = stitch_memory::without_markers(&raw_text);
-          let images: Vec<(usize, Option<String>)> = m
-            .parts
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| match p {
-              Part::Attachment { att } if att.media_type.starts_with("image/") => {
-                Some((i, att.name.clone()))
-              }
-              _ => None,
-            })
-            .collect();
-          if text.trim().is_empty() && images.is_empty() {
-            return None;
-          }
-          let words = stitch_memory::terms(&text);
-          let mut terms: HashMap<String, u32> = HashMap::new();
-          for w in &words {
-            *terms.entry(w.clone()).or_default() += 1;
-          }
-          Some(Doc {
+      let mut index = WordIndex {
+        version: segments,
+        open,
+        agent,
+        ..Default::default()
+      };
+      for m in events.iter().filter_map(|e| match e {
+        Event::Msg(m) if observable_message(m) => Some(m),
+        _ => None,
+      }) {
+        let raw_text = message_text(&m.parts);
+        let skip_marked = stitch_memory::skip_marked(&raw_text);
+        let text = stitch_memory::without_markers(&raw_text);
+        let images: Vec<(usize, Option<String>)> = m
+          .parts
+          .iter()
+          .enumerate()
+          .filter_map(|(i, p)| match p {
+            Part::Attachment { att } if att.media_type.starts_with("image/") => {
+              Some((i, att.name.clone()))
+            }
+            _ => None,
+          })
+          .collect();
+        if text.trim().is_empty() && images.is_empty() {
+          continue;
+        }
+        let words = stitch_memory::terms(&text);
+        index.push(
+          Doc {
             thread: r.id.clone(),
             msg: m.id.clone(),
             handle: stitch_memory::handle(&format!("{}:{}#{}", r.repo, r.id, m.id)),
@@ -3249,19 +3317,19 @@ impl Archive {
             images,
             skip_marked,
             len: words.len(),
-            terms,
             agent,
-          })
-        })
-        .collect();
-      self.threads.insert(r.id.clone(), (last, agent, docs));
+          },
+          words,
+        );
+      }
+      self.threads.insert(r.id.clone(), index);
     }
   }
 
   /// Whether a thread as indexed is agent-to-agent; `None` before its
   /// first message is written.
   fn agents_only(&self, thread: &RecordId) -> Option<bool> {
-    self.threads.get(thread).map(|(_, a, _)| *a)
+    self.threads.get(thread).map(|idx| idx.agent)
   }
 
   /// The agent-to-agent threads, as indexed.
@@ -3269,7 +3337,7 @@ impl Archive {
     self
       .threads
       .iter()
-      .filter(|(_, (_, a, _))| *a)
+      .filter(|(_, idx)| idx.agent)
       .map(|(t, _)| t.to_string())
       .collect()
   }
@@ -3288,7 +3356,7 @@ impl Archive {
     self
       .threads
       .get(thread)
-      .and_then(|(_, _, docs)| docs.iter().find(|d| d.msg == msg))
+      .and_then(|idx| idx.docs.iter().find(|d| d.msg == msg))
   }
 
   /// The `top` best matches for `query` in the messages `keep` allows,
@@ -3300,56 +3368,92 @@ impl Archive {
     keep: &dyn Fn(&Doc) -> bool,
     top: usize,
   ) -> Vec<(f32, Doc)> {
+    self.refresh(state);
+    self
+      .ranked(query, &|_| true, Some(keep), top)
+      .into_iter()
+      .map(|(s, d)| (s, d.clone()))
+      .collect()
+  }
+
+  /// Compute statistics on the permitted corpus only. User search filters
+  /// whole threads; recall also excludes individual forgotten messages.
+  fn ranked(
+    &self,
+    query: &str,
+    thread: &dyn Fn(&RecordId) -> bool,
+    keep: Option<&dyn Fn(&Doc) -> bool>,
+    top: usize,
+  ) -> Vec<(f32, &Doc)> {
     let q: BTreeSet<String> = stitch_memory::terms(query).into_iter().collect();
     if q.is_empty() {
       return Vec::new();
     }
-    self.refresh(state);
-    let docs: Vec<&Doc> = self
-      .threads
-      .values()
-      .flat_map(|(_, _, d)| d)
-      .filter(|d| d.len > 0 && keep(d))
-      .collect();
-    if docs.is_empty() {
+    let mut n = 0;
+    let mut length = 0;
+    let mut indexes = Vec::new();
+    for (id, index) in &self.threads {
+      if index.count == 0 || !thread(id) {
+        continue;
+      }
+      if let Some(keep) = keep {
+        for d in &index.docs {
+          if d.len > 0 && keep(d) {
+            n += 1;
+            length += d.len;
+          }
+        }
+      } else {
+        n += index.count;
+        length += index.length;
+      }
+      indexes.push(index);
+    }
+    if n == 0 {
       return Vec::new();
     }
-    let n = docs.len() as f32;
-    let avg = docs.iter().map(|d| d.len).sum::<usize>() as f32 / n;
+    let n = n as f32;
+    let avg = length as f32 / n;
     let (k1, b) = (1.2f32, 0.75f32);
-    let df: HashMap<&String, f32> = q
-      .iter()
-      .map(|t| {
-        (
-          t,
-          docs.iter().filter(|d| d.terms.contains_key(t)).count() as f32,
-        )
-      })
-      .collect();
-    let mut scored: Vec<(f32, &Doc)> = docs
-      .iter()
-      .map(|d| {
-        let score: f32 = q
-          .iter()
-          .map(|t| {
-            let f = d.terms.get(t).copied().unwrap_or(0) as f32;
-            if f == 0.0 {
-              return 0.0;
+    let mut scores = HashMap::new();
+    let mut matches = Vec::new();
+    for term in q {
+      matches.clear();
+      for (i, idx) in indexes.iter().enumerate() {
+        if let Some(list) = idx.postings.get(&term) {
+          for &(j, freq) in list {
+            if keep.is_none_or(|k| k(&idx.docs[j])) {
+              matches.push((i, j, freq));
             }
-            let idf = ((n - df[t] + 0.5) / (df[t] + 0.5) + 1.0).ln();
-            idf * f * (k1 + 1.0) / (f + k1 * (1.0 - b + b * d.len as f32 / avg.max(1.0)))
-          })
-          .sum();
-        (score, *d)
-      })
-      .filter(|(s, _)| *s > 0.0)
-      .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.at.cmp(&a.1.at)));
-    scored
+          }
+        }
+      }
+      let df = matches.len() as f32;
+      let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+      for &(i, j, freq) in &matches {
+        let f = freq as f32;
+        let len = indexes[i].docs[j].len as f32;
+        *scores.entry((i, j)).or_insert(0.0f32) +=
+          idf * f * (k1 + 1.0) / (f + k1 * (1.0 - b + b * len / avg));
+      }
+    }
+    let mut scored: Vec<_> = scores
       .into_iter()
-      .take(top)
-      .map(|(s, d)| (s, d.clone()))
-      .collect()
+      .map(|((i, j), s)| (s, &indexes[i].docs[j]))
+      .collect();
+    let order = |a: &(f32, &Doc), b: &(f32, &Doc)| {
+      b.0
+        .total_cmp(&a.0)
+        .then_with(|| b.1.at.cmp(&a.1.at))
+        .then_with(|| a.1.thread.cmp(&b.1.thread))
+        .then_with(|| a.1.msg.cmp(&b.1.msg))
+    };
+    if scored.len() > top {
+      scored.select_nth_unstable_by(top, order);
+      scored.truncate(top);
+    }
+    scored.sort_unstable_by(order);
+    scored
   }
 }
 
@@ -3489,6 +3593,113 @@ fn snippet(text: &str, query: &str) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// STITCH_SEARCH_TIMING=1 cargo test -p stitch-node --lib search_benchmark -- --ignored --nocapture
+  #[tokio::test]
+  #[ignore = "synthetic 100k-message archive"]
+  async fn search_benchmark() {
+    use stitch_net::{BlobPolicy, Peers, Policy};
+    use stitch_records::{Author, Draft, kinds};
+    use stitch_store::{BlobStore, Index, RecordRoot, Role as RepoRole};
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let home = RecordRoot::init(&d.join("home"), "home".parse().unwrap(), RepoRole::Home).unwrap();
+    let node = "test".parse::<stitch_records::NodeName>().unwrap();
+    let now = Timestamp::now();
+    for i in 0..1000 {
+      let thread: RecordId = format!("2026-10-22T00{:02}{:02}Z-test-aaaa", i / 60, i % 60)
+        .parse()
+        .unwrap();
+      let rec = Draft::new(kinds::THREAD, Author::node(node.clone()))
+        .unwrap()
+        .field("title", "Garden")
+        .unwrap()
+        .into_record(thread.clone(), now);
+      home.publish_record(&rec).unwrap();
+      let events = (1..=100)
+        .map(|j| {
+          Event::Msg(Msg {
+            id: format!("m{j}"),
+            at: now,
+            role: Role::User,
+            from: None,
+            model: None,
+            parts: vec![Part::Text {
+              text: format!(
+                "Planting a garden in spring, care for the lemon tree specimen{j} plot{i}."
+              ),
+            }],
+            native: None,
+          })
+        })
+        .collect();
+      home
+        .append_step_from(&node, &thread, None, None, events)
+        .unwrap();
+      home.seal(&thread).unwrap();
+    }
+    let mut index = Index::open(&d.join("index.sqlite")).unwrap();
+    index.refresh(&home).unwrap();
+    let state = NodeState::new(
+      node,
+      [(home.repo().clone(), home)].into(),
+      index,
+      BlobStore::open(&d.join("blobs")).unwrap(),
+      Peers::default(),
+      None,
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    );
+    let memory = Memory::new(d, &MemorySettings::default());
+    for q in [
+      "specimen42",
+      "specimen42",
+      "garden",
+      "spring lemon",
+      "plot7",
+      "unknown",
+    ] {
+      let start = Instant::now();
+      let hits = memory.search(&state, q, &|_| true, 40, false).await;
+      eprintln!("{q}: {:?}", start.elapsed());
+      assert_eq!(hits.len(), if q == "unknown" { 0 } else { 40 });
+    }
+    // Opt in with an installed model directory. Only synthetic facts and
+    // a temporary fold; never open the live node's index or checkpoints.
+    if let Some(dir) = std::env::var_os("STITCH_SEARCH_MODELS") {
+      let mut memory = memory;
+      let files = ModelFiles::in_dir(Path::new(&dir)).expect("model files");
+      memory.encoder = Some(Arc::new(Encoder::new(files, false, true, CONTEXT)));
+      let facts = (0..1000)
+        .map(|i| {
+          let place = format!("home:2026-10-22T00{:02}{:02}Z-test-aaaa#m1", i / 60, i % 60);
+          let embedding = (0..stitch_memory::center().dim)
+            .map(|j| ((j * 73 + i * 19 + i * j) % 211) as i16 - 105)
+            .map(|v| v as i8)
+            .collect();
+          (
+            At::new("r", i as _, 1),
+            Fact::Observe {
+              place,
+              embedding,
+              demand: 0.0,
+              own: true,
+              supersedes: false,
+            },
+          )
+        })
+        .collect();
+      memory.state.lock().unwrap().folding.add(facts);
+      for q in ["garden", "spring lemon", "spring lemon"] {
+        let start = Instant::now();
+        let hits = memory.search(&state, q, &|_| true, 40, true).await;
+        eprintln!("full {q}: {:?}", start.elapsed());
+        assert_eq!(hits.len(), 40);
+      }
+      assert_eq!(memory.search_cues.lock().await.len(), 2);
+    }
+  }
 
   /// Catching up embeds an image only with room for it where the OS caps
   /// the app's memory (an iPhone crashed embedding one), always elsewhere.

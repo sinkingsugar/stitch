@@ -634,6 +634,7 @@ fn gated(r: &Request) -> bool {
       | Request::Touched { .. }
       | Request::Live { .. }
       | Request::InFlight { .. }
+      | Request::SearchWords { .. }
       | Request::Search { .. }
       | Request::Status
       | Request::Jobs

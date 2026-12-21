@@ -1348,6 +1348,22 @@ impl Index {
     Ok(self.pinned_first(out, |r| self.pinned(&r.id)))
   }
 
+  /// Counts of immutable segments and rewind records by thread. A change
+  /// invalidates search even on out-of-order sync or equal timestamps.
+  pub fn search_versions(&self) -> Result<HashMap<String, usize>> {
+    let mut stmt = self
+      .conn
+      .prepare_cached("SELECT thread, count(*) FROM segments GROUP BY thread")?;
+    let mut counts = stmt
+      .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))?
+      .collect::<rusqlite::Result<HashMap<String, usize>>>()?;
+    let mut rewinds = self.conn.prepare_cached("SELECT e.dst FROM records r JOIN edges e ON e.src = r.id WHERE r.kind = ?1 AND e.rel = 'thread'")?;
+    for id in rewinds.query_map([kinds::REWIND], |r| r.get::<_, String>(0))? {
+      *counts.entry(id?).or_default() += 1;
+    }
+    Ok(counts)
+  }
+
   /// Every thread with its last activity (its newest segment, else its
   /// creation), in no order.
   fn threads_active(&self) -> Result<Vec<(IndexedRecord, Timestamp)>> {

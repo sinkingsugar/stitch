@@ -304,6 +304,11 @@ async fn edit_and_resend_rewinds_the_thread_on_both_nodes() {
     Reply::ChatDone { .. } => {}
     other => panic!("{other:?}"),
   }
+  let words = Request::SearchWords {
+    query: "walrus".into(),
+    limit: 10,
+  };
+  assert!(matches!(p.request(&words).await.unwrap(), Reply::Hits(h) if !h.is_empty()));
   // Edit and resend the second message: rewound to the reply before it.
   assert!(matches!(
     p.request(&Request::Rewind {
@@ -314,6 +319,8 @@ async fn edit_and_resend_rewinds_the_thread_on_both_nodes() {
     .unwrap(),
     Reply::Ok
   ));
+  // Rewind alone changes the line, without adding a segment.
+  assert!(matches!(p.request(&words).await.unwrap(), Reply::Hits(h) if h.is_empty()));
   let (phone, mac) = (d.path().join("phone"), d.path().join("mac"));
   let phone_home = d.path().join("phone-home");
   let ids = |t: &[(String, String)]| t.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>();

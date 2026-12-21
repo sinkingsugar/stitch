@@ -260,6 +260,17 @@ fn has(data: &Path, id: &str) -> bool {
 }
 
 async fn hits(c: &mut Client, query: &str) -> Vec<String> {
+  let words = c
+    .request(&Request::SearchWords {
+      query: query.into(),
+      limit: 10,
+    })
+    .await
+    .unwrap();
+  let Reply::Hits(words) = words else {
+    panic!("{words:?}")
+  };
+  assert!(words.iter().all(|h| h.found_by == "words"));
   match c
     .request(&Request::Search {
       query: query.into(),
@@ -270,7 +281,13 @@ async fn hits(c: &mut Client, query: &str) -> Vec<String> {
     .await
     .unwrap()
   {
-    Reply::Hits(h) => h.into_iter().map(|h| h.thread).collect(),
+    Reply::Hits(h) => {
+      assert_eq!(
+        words.iter().map(|h| &h.thread).collect::<Vec<_>>(),
+        h.iter().map(|h| &h.thread).collect::<Vec<_>>()
+      );
+      h.into_iter().map(|h| h.thread).collect()
+    }
     other => panic!("{other:?}"),
   }
 }

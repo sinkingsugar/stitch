@@ -2625,11 +2625,30 @@ impl Stitch {
   /// Searches every thread's messages, by their words and (where memory
   /// runs) their meaning, best first: `stitch search`.
   pub async fn search(&self, query: String, limit: u32) -> Result<Vec<SearchHitInfo>> {
-    let req = Request::Search {
-      query,
-      here: false,
-      cwd: None,
-      limit: limit as usize,
+    self.search_pass(query, limit, false).await
+  }
+
+  /// Fast first pass for incremental message search.
+  pub async fn search_words(&self, query: String, limit: u32) -> Result<Vec<SearchHitInfo>> {
+    self.search_pass(query, limit, true).await
+  }
+
+  async fn search_pass(
+    &self,
+    query: String,
+    limit: u32,
+    words: bool,
+  ) -> Result<Vec<SearchHitInfo>> {
+    let limit = limit as usize;
+    let req = if words {
+      Request::SearchWords { query, limit }
+    } else {
+      Request::Search {
+        query,
+        here: false,
+        cwd: None,
+        limit,
+      }
     };
     match self.request(req).await? {
       Reply::Hits(hits) => Ok(

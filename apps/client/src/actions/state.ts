@@ -273,8 +273,8 @@ export async function toolset(thread: string, tools: string[] = [], skills: stri
   return r.Toolset;
 }
 
-export async function search(query: string): Promise<SearchHit[]> {
-  const r = await S.rpc({ Search: { query, here: false, cwd: null, limit: 40 } });
+export async function search(query: string, words = false): Promise<SearchHit[]> {
+  const r = await S.rpc(words ? { SearchWords: { query, limit: 40 } } : { Search: { query, here: false, cwd: null, limit: 40 } });
   if (typeof r !== "object" || !("Hits" in r)) throw new Error("unexpected reply");
   return r.Hits;
 }

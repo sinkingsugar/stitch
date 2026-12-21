@@ -6830,25 +6830,23 @@ where
         .map_err(Error::from)
         .and_then(|t| crate::meta::quote(s, &t))
         .map(|p| Reply::Lines(vec![p.display().to_string()])),
+      Request::SearchWords { query, limit } => Ok(Reply::Hits(
+        s.memory.search(s.state(), &query, &|_| true, limit.clamp(1, 200), false).await,
+      )),
       Request::Search {
         query,
         here,
         cwd,
         limit,
       } => {
-        let place = here.then(|| s.place_of_dir(cwd.as_deref()).0);
-        let places = std::sync::Mutex::new(HashMap::<RecordId, bool>::new());
-        let keep = |t: &RecordId| match &place {
-          None => true,
-          Some(p) => *places
-            .lock()
-            .expect("places lock")
-            .entry(t.clone())
-            .or_insert_with(|| s.thread_place(t).is_ok_and(|(_, tp)| tp == *p)),
-        };
+        // Load the place catalog once, not once per thread in a scoped search.
+        let scope = here.then(|| (s.place_of_dir(cwd.as_deref()).0, s.places()));
+        let keep = |t: &RecordId| scope.as_ref().is_none_or(|(p, places)| {
+          s.thread_place_in(t, places).is_ok_and(|(_, tp)| tp == *p)
+        });
         Ok(Reply::Hits(
           s.memory
-            .search(s.state(), &query, &keep, limit.clamp(1, 200))
+            .search(s.state(), &query, &keep, limit.clamp(1, 200), true)
             .await,
         ))
       }

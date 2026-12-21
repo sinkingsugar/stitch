@@ -324,6 +324,7 @@ pub(crate) fn refuses(s: &Shared, req: &Request) -> Option<String> {
       | Request::Transcript { .. }
       | Request::Live { .. }
       | Request::InFlight { .. }
+      | Request::SearchWords { .. }
       | Request::Search { .. }
       | Request::Suspend
       | Request::Memory { .. }
