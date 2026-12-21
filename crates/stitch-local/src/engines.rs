@@ -67,6 +67,10 @@ pub fn load(
         progress(v);
       })?;
       let info = e.info()?;
+      if info.drafter.starts_with("left out") {
+        // The worker's log (its standard error) says so too.
+        eprintln!("the drafter of {}: {}", p.model.display(), info.drafter);
+      }
       Ok(Box::new(Llama { engine: e, info }))
     }
     FAKE if std::env::var_os("STITCH_LOCAL_FAKE_ENGINE").is_some() => {
@@ -114,6 +118,8 @@ impl ChatEngine for Llama {
                 .collect(),
             ),
           );
+          // The drafter: "" none, "on", or why it was left out.
+          m.insert("drafter".into(), Value::String(self.info.drafter.clone()));
         }
         caps
       },

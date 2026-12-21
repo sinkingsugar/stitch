@@ -30,14 +30,18 @@ typedef void (*se_progress_fn)(void * user, const char * stage, float progress);
  * checkpoints, checkpoint_min_step, swa_full, thinking, adapters
  * ([{name, kind: "lora" | "ablation", path, scale, layers: [first, last]}]:
  * steering adapters a request names, loaded with the model, none applied
- * until named). NULL and `*error` set on failure. */
+ * until named), drafter ({path, n_max, p_min, gpu_layers: "all" | N,
+ * sampling: "greedy" | "probabilistic"}: a DFlash draft model for
+ * speculative decoding, left out when it would cost the model GPU layers).
+ * NULL and `*error` set on failure. */
 se_engine * se_engine_load(const char * params_json, se_progress_fn progress, void * user, char ** error);
 
 /* What was loaded, as JSON: n_ctx, n_ctx_train, vision, model,
  * template_caps, thinking_off (how a request turns thinking off with this
  * template: "template", "effort_none", "lowest_effort" or "never"),
  * thinking_off_effort (the level "lowest_effort" uses), n_embd, adapters
- * ([{name, kind}]). Free with se_string_free. */
+ * ([{name, kind}]), drafter ("" none asked, "on", or "left out: <why>").
+ * Free with se_string_free. */
 char * se_engine_info(se_engine * engine);
 
 /* How a chat template (Jinja source) turns thinking off, without a model,

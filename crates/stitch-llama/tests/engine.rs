@@ -2,7 +2,9 @@
 //! tool-capable chat model: `STITCH_CHAT_MODEL` names its GGUF, and
 //! `STITCH_CHAT_PROJECTOR` its vision projector for the image test;
 //! `STITCH_CHAT_GPU_LAYERS` pins the placement (a count of layers on the
-//! GPU, or `all`; fitted to free memory otherwise). Without them the tests say so and pass. One engine at a time (the
+//! GPU, or `all`; fitted to free memory otherwise); `STITCH_CHAT_DRAFTER`
+//! a DFlash drafter made for the model (with `STITCH_CHAT_CVEC` and
+//! `STITCH_CHAT_LORA` the adapters' tests use, optional). Without them the tests say so and pass. One engine at a time (the
 //! tests run one after the other in one thread: `--test-threads=1` is not
 //! needed, they share a lock).
 
@@ -12,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use stitch_llama::engine::{
-  Adapter, AdapterKind, Engine, Event, Layers, Outcome, Params, ThinkingOff, TokenLogprob,
+  Adapter, AdapterKind, Drafter, Engine, Event, Layers, Outcome, Params, ThinkingOff, TokenLogprob,
   template_thinking,
 };
 
@@ -585,4 +587,269 @@ fn a_bad_control_vector_is_refused_at_load() {
     .collect();
   assert!(left.is_empty(), "{left:?}");
   let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn drafter() -> Option<PathBuf> {
+  let p = PathBuf::from(std::env::var_os("STITCH_CHAT_DRAFTER")?);
+  p.is_file().then_some(p)
+}
+
+fn with_drafter(p: &Params, path: PathBuf) -> Params {
+  let mut p = p.clone();
+  p.drafter = Some(Drafter {
+    path,
+    n_max: 15,
+    p_min: None,
+    gpu_layers: Layers::All,
+    sampling: "greedy".into(),
+  });
+  p
+}
+
+/// Whether the drafter was left out for room the GPU does not have now
+/// (another program holds it): the test says so and passes.
+fn busy(e: &Engine) -> bool {
+  let d = e.info().unwrap().drafter;
+  let busy = d.starts_with("left out: it does not fit");
+  if busy {
+    eprintln!("skipped: the GPU has no room for the drafter now ({d})");
+  }
+  busy
+}
+
+/// A code request, greedy, under an adapter or none, optionally a step
+/// later in the same conversation.
+fn code_request(adapter: Option<&str>, earlier: Option<&str>) -> String {
+  let adapter = adapter.map_or(String::new(), |a| format!(r#","adapter":"{a}""#));
+  let follow = earlier.map_or(String::new(), |reply| {
+    format!(
+      r#",{{"role":"assistant","content":[{{"type":"text","text":{}}}]}},
+        {{"role":"user","content":[{{"type":"text","text":"Now add type hints and a docstring."}}]}}"#,
+      serde_json::to_string(reply).unwrap()
+    )
+  });
+  format!(
+    r#"{{"messages":[{{"role":"system","content":[{{"type":"text","text":"You are a concise programming assistant."}}]}},
+      {{"role":"user","content":[{{"type":"text","text":"Write a Python function that merges two sorted lists into one sorted list."}}]}}{follow}],
+      "max_tokens":160,"thinking":false,"sampling":{{"temperature":0}}{adapter}}}"#
+  )
+}
+
+/// The answer's text, its usage, and how many drafted tokens the model
+/// accepted of how many.
+fn run(e: &mut Engine, req: &str) -> (String, stitch_llama::engine::Usage, (u64, u64)) {
+  let Outcome::Done { message, usage } = e.chat(req, &[], |_| {}, || false).unwrap() else {
+    panic!("stopped")
+  };
+  let drafted = (
+    usage.timings["draft_n_accepted"].as_u64().unwrap_or(0),
+    usage.timings["draft_n"].as_u64().unwrap_or(0),
+  );
+  let mut text = format!("{}|{}", message.reasoning, message.content);
+  for c in &message.tool_calls {
+    text.push_str(&format!("|{}({})", c.name, c.arguments));
+  }
+  (text, usage, drafted)
+}
+
+/// Greedy output is the model's own with a drafter as without, under
+/// every adapter (the drafter's context runs the ablation's callback too,
+/// and must not be projected: the model's blocks only); its cache is
+/// reused across steps; a stop and a tool call work with it.
+#[test]
+fn a_drafter_keeps_the_models_output_and_its_cache() {
+  let _one = ONE.lock().unwrap();
+  let (Some(m), Some(d)) = (model(), drafter()) else {
+    eprintln!("STITCH_CHAT_MODEL or STITCH_CHAT_DRAFTER not set: skipped");
+    return;
+  };
+  let mut p = params(m);
+  // A smaller margin than the node's: the GPU may be shared, and the test
+  // needs the drafter on (a drafter left out is the next test's).
+  p.margin_mib = 512;
+  let mut variants = vec![None];
+  if let Some(c) = std::env::var_os("STITCH_CHAT_CVEC") {
+    p.adapters.push(Adapter {
+      name: "abl".into(),
+      kind: AdapterKind::Ablation,
+      path: PathBuf::from(c),
+      scale: 1.0,
+      layers: None,
+    });
+    variants.push(Some("abl"));
+  }
+  if let Some(l) = std::env::var_os("STITCH_CHAT_LORA") {
+    p.adapters.push(Adapter {
+      name: "lora".into(),
+      kind: AdapterKind::Lora,
+      path: PathBuf::from(l),
+      scale: 1.0,
+      layers: None,
+    });
+    variants.push(Some("lora"));
+  }
+  // Without the drafter: each variant's code answer, its distribution
+  // (`answer`), and the tool call.
+  let mut plain = Vec::new();
+  let mut dists = Vec::new();
+  {
+    let mut e = Engine::load(&p, |_, _| {}).unwrap();
+    assert_eq!(e.info().unwrap().drafter, "");
+    for v in &variants {
+      let (text, usage, drafted) = run(&mut e, &code_request(*v, None));
+      eprintln!(
+        "plain {v:?}: {:.1} tok/s",
+        usage.timings["predicted_per_second"]
+          .as_f64()
+          .unwrap_or(0.0)
+      );
+      assert_eq!(drafted.1, 0);
+      plain.push(text);
+      dists.push(answer(&mut e, *v));
+    }
+    let (text, ..) = run(&mut e, &weather_request());
+    plain.push(text);
+  }
+  // With it. Stock greedy is the same text. Under an adapter the
+  // distribution is the adapter's (within the noise of other batch shapes:
+  // the model verifies drafts in batches of up to 16 tokens, so its
+  // numerics are those of a 16-row batch rather than one row, enough to
+  // flip a near-tie; see `adapters_switch_per_request…`), and not
+  // closer to stock's: the drafter's blocks share the ablation's callback,
+  // and only the model's are projected.
+  const NOISE: f64 = 0.06;
+  let mut e = Engine::load(&with_drafter(&p, d), |_, _| {}).unwrap();
+  if busy(&e) {
+    return;
+  }
+  assert_eq!(e.info().unwrap().drafter, "on");
+  let mut first = None;
+  for (i, v) in variants.iter().enumerate() {
+    let (text, usage, drafted) = run(&mut e, &code_request(*v, None));
+    eprintln!(
+      "drafted {v:?}: {:.1} tok/s, {} of {} drafted tokens accepted",
+      usage.timings["predicted_per_second"]
+        .as_f64()
+        .unwrap_or(0.0),
+      drafted.0,
+      drafted.1
+    );
+    assert!(drafted.1 > 0, "{v:?}: nothing drafted");
+    let a = answer(&mut e, *v);
+    let (d, n) = distance(&a, &dists[i]);
+    eprintln!("drafted {v:?}: {d:.4} from without over {n} tokens");
+    assert!(d < NOISE, "{v:?}: {d} from the answer without the drafter");
+    if i > 0 {
+      let (s, n) = distance(&a, &dists[0]);
+      eprintln!("drafted {v:?}: {s:.4} from stock over {n} tokens");
+      assert!(d < s, "{v:?}: closer to stock ({s}) than to itself ({d})");
+    }
+    if v.is_none() {
+      assert_eq!(text, plain[i], "the drafter changed the greedy output");
+      first = Some((text, usage));
+    }
+  }
+  let i = variants.len();
+  let (text, ..) = run(&mut e, &weather_request());
+  assert_eq!(text, plain[i], "the tool call");
+  assert!(text.contains("get_weather"), "{text}");
+
+  // The next step of the conversation reads its prefix from the cache.
+  let (reply, usage) = first.unwrap();
+  let reply = reply
+    .split_once('|')
+    .map_or(reply.as_str(), |(_, c)| c)
+    .to_owned();
+  let _ = run(&mut e, &code_request(None, None));
+  let (_, next, drafted) = run(&mut e, &code_request(None, Some(&reply)));
+  eprintln!(
+    "next step: {} of {} prompt tokens cached, {} of {} drafted accepted",
+    next.cached, next.prompt, drafted.0, drafted.1
+  );
+  assert!(next.cached + 8 >= usage.prompt, "{next:?} after {usage:?}");
+  assert!(drafted.1 > 0);
+
+  // Stopped mid-answer, then the same answer.
+  let seen = AtomicBool::new(false);
+  let out = e
+    .chat(
+      &code_request(None, None),
+      &[],
+      |ev| {
+        if matches!(ev, Event::Text(_) | Event::Reasoning(_)) {
+          seen.store(true, Ordering::SeqCst);
+        }
+      },
+      || seen.load(Ordering::SeqCst),
+    )
+    .unwrap();
+  assert_eq!(out, Outcome::Stopped);
+  let (text, ..) = run(&mut e, &code_request(None, None));
+  assert_eq!(text, plain[0], "after a stop");
+}
+
+/// An image with a drafter: the drafter is fed the image's embeddings
+/// with the prompt, and the model still sees it.
+#[test]
+fn an_image_is_seen_with_a_drafter() {
+  let _one = ONE.lock().unwrap();
+  let (Some(m), Some(d), Some(proj)) = (model(), drafter(), projector()) else {
+    eprintln!("STITCH_CHAT_MODEL, STITCH_CHAT_DRAFTER or STITCH_CHAT_PROJECTOR not set: skipped");
+    return;
+  };
+  let mut p = with_drafter(&params(m), d);
+  p.mmproj = Some(proj);
+  // The projector on the CPU and a small margin: room for the drafter on
+  // a 24 GB GPU (a shared one, maybe).
+  p.mmproj_gpu = false;
+  p.margin_mib = 512;
+  let mut e = Engine::load(&p, |_, _| {}).unwrap();
+  if busy(&e) {
+    return;
+  }
+  let info = e.info().unwrap();
+  assert!(info.vision);
+  assert_eq!(info.drafter, "on");
+  let img = image::RgbImage::from_fn(256, 256, |x, y| {
+    if (64..192).contains(&x) && (64..192).contains(&y) {
+      image::Rgb([220, 20, 20])
+    } else {
+      image::Rgb([255, 255, 255])
+    }
+  });
+  let mut png = std::io::Cursor::new(Vec::new());
+  img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+  let png = png.into_inner();
+  let req = r#"{"messages":[{"role":"user","content":[{"type":"image","blob":0,"media_type":"image/png"},
+    {"type":"text","text":"What colour is the square? One word."}]}],"max_tokens":600,"thinking":false,"sampling":{"temperature":0}}"#;
+  let Outcome::Done { message, usage } = e.chat(req, &[&png], |_| {}, || false).unwrap() else {
+    panic!("stopped")
+  };
+  eprintln!("{message:?} {}", usage.timings);
+  assert!(
+    message.content.to_lowercase().contains("red"),
+    "{message:?}"
+  );
+}
+
+/// A drafter that does not fit beside a pinned placement is left out, said
+/// why, and the model runs without it.
+#[test]
+fn a_drafter_that_does_not_fit_is_left_out() {
+  let _one = ONE.lock().unwrap();
+  let (Some(m), Some(d)) = (model(), drafter()) else {
+    eprintln!("STITCH_CHAT_MODEL or STITCH_CHAT_DRAFTER not set: skipped");
+    return;
+  };
+  let mut p = with_drafter(&params(m), d);
+  // Pinned, with a margin no device has: the server does not fit a pinned
+  // load, so the margin only weighs on the drafter's check.
+  p.gpu_layers = Layers::Count(1);
+  p.margin_mib = 1 << 30;
+  let mut e = Engine::load(&p, |_, _| {}).unwrap();
+  let why = e.info().unwrap().drafter;
+  eprintln!("{why}");
+  assert!(why.starts_with("left out: it does not fit"), "{why}");
+  let (_, _, drafted) = run(&mut e, &code_request(None, None));
+  assert_eq!(drafted.1, 0);
 }

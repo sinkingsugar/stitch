@@ -103,6 +103,29 @@ pub struct Params {
   /// request names one (`chat`'s `adapter`).
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub adapters: Vec<Adapter>,
+  /// A draft model for speculative decoding (a DFlash GGUF): the target
+  /// verifies what it drafts, so the output stays the target's.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub drafter: Option<Drafter>,
+}
+
+/// How a drafter drafts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Drafter {
+  pub path: PathBuf,
+  /// The most tokens drafted a step (llama.cpp clamps it to the drafter's
+  /// trained block).
+  pub n_max: u32,
+  /// Drafting stops at a token the drafter gives less than this (none:
+  /// llama.cpp's 0).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub p_min: Option<f32>,
+  /// `all`, or a count (0: the CPU).
+  pub gpu_layers: Layers,
+  /// `greedy` (the drafter's argmax, kept while the target samples the
+  /// same) or `probabilistic` (sampled, verified by rejection).
+  pub sampling: String,
 }
 
 /// What a steering adapter does.
@@ -160,6 +183,7 @@ impl Params {
       thinking: None,
       unified_budget_mib: None,
       adapters: Vec::new(),
+      drafter: None,
     }
   }
 }
@@ -223,6 +247,10 @@ pub struct Info {
   /// The steering adapters loaded with it, by name.
   #[serde(default)]
   pub adapters: Vec<LoadedAdapter>,
+  /// The drafter: empty when none was asked for, `on`, or why it was left
+  /// out (`left out: …`).
+  #[serde(default)]
+  pub drafter: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]

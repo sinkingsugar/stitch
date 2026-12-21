@@ -72,6 +72,110 @@ pub struct Manifest {
   /// model, on the same loaded engine.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub adapters: Vec<AdapterManifest>,
+  /// A draft model for speculative decoding (a DFlash GGUF made for this
+  /// model): faster generation, the same output (the model verifies every
+  /// drafted token). Left out at load when it would cost the model GPU
+  /// layers.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub drafter: Option<DrafterManifest>,
+}
+
+/// A manifest's drafter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrafterManifest {
+  pub path: PathBuf,
+  /// The most tokens drafted a step (default 15; llama.cpp clamps it to
+  /// the drafter's trained block).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub n_max: Option<u32>,
+  /// Drafting stops at a token the drafter is less sure of than this (0
+  /// to 1; none by default).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub p_min: Option<f32>,
+  /// `all` (the default) or a count; 0 keeps it on the CPU.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gpu_layers: Option<toml::Value>,
+  /// `greedy` (the default: the drafter's best guess, kept while the
+  /// model samples the same) or `probabilistic` (sampled, verified by
+  /// rejection).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sampling: Option<String>,
+}
+
+/// The drafter's default draft length.
+pub const DEFAULT_DRAFT: u32 = 15;
+
+impl DrafterManifest {
+  fn layers(&self) -> Result<stitch_llama::engine::Layers, String> {
+    use stitch_llama::engine::Layers;
+    Ok(match &self.gpu_layers {
+      None => Layers::All,
+      Some(toml::Value::String(s)) if s == "all" => Layers::All,
+      Some(toml::Value::Integer(n)) if (0..=100_000).contains(n) => Layers::Count(*n as i32),
+      Some(other) => return Err(format!("drafter gpu_layers {other}: all or a count")),
+    })
+  }
+
+  fn sampling(&self) -> &str {
+    self.sampling.as_deref().unwrap_or("greedy")
+  }
+
+  fn check(&self) -> Result<(), String> {
+    if let Some(n) = self.n_max
+      && !(1..=64).contains(&n)
+    {
+      return Err(format!("drafter n_max {n}: 1 to 64"));
+    }
+    if let Some(p) = self.p_min
+      && !(0.0..=1.0).contains(&p)
+    {
+      return Err(format!("drafter p_min {p}: 0 to 1"));
+    }
+    if !["greedy", "probabilistic"].contains(&self.sampling()) {
+      return Err(format!(
+        "drafter sampling `{}`: greedy or probabilistic",
+        self.sampling()
+      ));
+    }
+    self.layers()?;
+    Ok(())
+  }
+
+  /// Checks its file without a load: a DFlash draft model's GGUF.
+  pub fn check_file(&self) -> Result<gguf::Header, String> {
+    let h = gguf::read(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+    if h.architecture.as_deref() != Some("dflash")
+      || h.kind.as_deref().is_some_and(|k| k != "model")
+    {
+      return Err(format!(
+        "{}: not a DFlash drafter (its architecture is `{}`)",
+        self.path.display(),
+        h.architecture.as_deref().unwrap_or("?")
+      ));
+    }
+    Ok(h)
+  }
+
+  /// How a listing says it.
+  pub fn describe(&self) -> String {
+    let mut s = format!(
+      "{} (drafts up to {}, {}",
+      self.path.display(),
+      self.n_max.unwrap_or(DEFAULT_DRAFT),
+      self.sampling()
+    );
+    if let Some(p) = self.p_min {
+      s.push_str(&format!(", p_min {p}"));
+    }
+    match self.layers() {
+      Ok(stitch_llama::engine::Layers::Count(0)) => s.push_str(", on the CPU"),
+      Ok(stitch_llama::engine::Layers::Count(n)) => s.push_str(&format!(", {n} layers on the GPU")),
+      _ => {}
+    }
+    s.push(')');
+    s
+  }
 }
 
 /// A steering adapter of a manifest.
@@ -341,6 +445,9 @@ impl Manifest {
     if self.adapters.len() > 16 {
       return Err("adapters: at most 16".into());
     }
+    if let Some(d) = &self.drafter {
+      d.check()?;
+    }
     for (i, a) in self.adapters.iter().enumerate() {
       a.check()?;
       if self.adapters[..i].iter().any(|b| b.name == a.name) {
@@ -461,6 +568,16 @@ impl Manifest {
         layers: a.layers()?,
       });
     }
+    if let Some(d) = &self.drafter {
+      d.check_file()?;
+      p.drafter = Some(stitch_llama::engine::Drafter {
+        path: d.path.clone(),
+        n_max: d.n_max.unwrap_or(DEFAULT_DRAFT),
+        p_min: d.p_min,
+        gpu_layers: d.layers()?,
+        sampling: d.sampling().to_owned(),
+      });
+    }
     // Budgets set on purpose (common's defaults are 32 checkpoints a slot
     // and an 8 GiB host prompt cache). On a phone one Metal call must
     // drain within a background task's window: small batches, bounded
@@ -496,6 +613,7 @@ impl Manifest {
       .iter()
       .chain(self.mmproj.iter())
       .chain(self.adapters.iter().map(|a| &a.path))
+      .chain(self.drafter.iter().map(|d| &d.path))
     {
       let meta = std::fs::metadata(f).map_err(|e| format!("{}: {e}", f.display()))?;
       fp.add(f.to_string_lossy().as_bytes());
@@ -565,7 +683,7 @@ temperature = 0.7
     assert!(m.sees());
     assert!(
       Manifest::parse("model = \"/x.gguf\"\ndrafter = \"/d.gguf\"").is_err(),
-      "no drafter"
+      "a drafter is a table"
     );
     assert!(Manifest::parse("model = \"/x.gguf\"\ngpu_layers = \"most\"").is_err());
     assert!(Manifest::parse("model = \"/x.gguf\"\ncache_type_k = \"q3\"").is_err());
@@ -712,6 +830,86 @@ layers = "1:51"
     .unwrap()
     .key;
     assert_ne!(a, stock);
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn a_drafter_is_checked_and_part_of_the_load() {
+    let d = |t: &str| Manifest::parse(&format!("model = \"/x.gguf\"\n[drafter]\n{t}"));
+    let m = d("path = \"/d.gguf\"\nn_max = 15\np_min = 0.3\ngpu_layers = \"all\"\nsampling = \"probabilistic\"")
+      .unwrap();
+    assert_eq!(m.drafter.as_ref().unwrap().p_min, Some(0.3));
+    assert!(d("path = \"/d.gguf\"").is_ok());
+    assert!(d("path = \"/d.gguf\"\nn_max = 0").is_err());
+    assert!(d("path = \"/d.gguf\"\nn_max = 65").is_err());
+    assert!(d("path = \"/d.gguf\"\np_min = 1.5").is_err());
+    assert!(d("path = \"/d.gguf\"\np_min = nan").is_err());
+    assert!(d("path = \"/d.gguf\"\nsampling = \"typical\"").is_err());
+    assert!(d("path = \"/d.gguf\"\ngpu_layers = \"auto\"").is_err());
+    assert!(d("path = \"/d.gguf\"\ntype = \"dflash\"").is_err());
+    assert!(d("n_max = 4").is_err(), "a path");
+
+    let dir = std::env::temp_dir().join(format!("stitch-manifest-drafter-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, kv: &[(&str, &str)]| {
+      let mut out = Vec::new();
+      out.extend_from_slice(b"GGUF");
+      out.extend_from_slice(&3u32.to_le_bytes());
+      out.extend_from_slice(&0u64.to_le_bytes());
+      out.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+      for (k, v) in kv {
+        out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        out.extend_from_slice(v.as_bytes());
+      }
+      let p = dir.join(name);
+      std::fs::write(&p, out).unwrap();
+      p
+    };
+    let model = write("m.gguf", &[("general.architecture", "llama")]);
+    let drafter = write(
+      "d.gguf",
+      &[
+        ("general.architecture", "dflash"),
+        ("general.type", "model"),
+      ],
+    );
+    let with = |path: &Path| Manifest {
+      engine: engines::LLAMA.into(),
+      format: "gguf".into(),
+      model: model.clone(),
+      drafter: Some(DrafterManifest {
+        path: path.to_owned(),
+        n_max: None,
+        p_min: None,
+        gpu_layers: None,
+        sampling: None,
+      }),
+      ..Manifest::default()
+    };
+    let spec = with(&drafter).spec("m", Platform::Desktop).unwrap();
+    assert_eq!(spec.params["drafter"]["n_max"], 15);
+    assert_eq!(spec.params["drafter"]["gpu_layers"], "all");
+    assert_eq!(spec.params["drafter"]["sampling"], "greedy");
+    assert!(spec.params["drafter"].get("p_min").is_none());
+    // The model itself, or a missing file, is no drafter.
+    assert!(
+      with(&model)
+        .spec("m", Platform::Desktop)
+        .unwrap_err()
+        .contains("not a DFlash drafter")
+    );
+    assert!(
+      with(&dir.join("none.gguf"))
+        .spec("m", Platform::Desktop)
+        .is_err()
+    );
+    // The drafter is part of the load's fingerprint.
+    let mut stock = with(&drafter);
+    stock.drafter = None;
+    assert_ne!(spec.key, stock.spec("m", Platform::Desktop).unwrap().key);
     let _ = std::fs::remove_dir_all(&dir);
   }
 

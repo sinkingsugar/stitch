@@ -2275,6 +2275,12 @@ enum LocalCommand {
     /// Its vision projector (a file or URL), for images.
     #[arg(long)]
     mmproj: Option<String>,
+    /// A draft model for speculative decoding (a DFlash GGUF made for this
+    /// model, a file or URL): faster generation, the same output. Its
+    /// settings (`n_max`, `p_min`, `gpu_layers`, `sampling`) are the
+    /// manifest's `[drafter]` table.
+    #[arg(long)]
+    drafter: Option<String>,
     /// The context window guaranteed (default 16384, at most the model's).
     #[arg(long)]
     context: Option<u32>,
@@ -2578,6 +2584,7 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
       name,
       source,
       mmproj,
+      drafter,
       context,
       gpu_layers,
       capabilities,
@@ -2615,6 +2622,15 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
       };
       let model = fetch(&source)?;
       let mmproj = mmproj.as_deref().map(&mut fetch).transpose()?;
+      let drafter = drafter.as_deref().map(&mut fetch).transpose()?.map(|path| {
+        stitch_local::manifest::DrafterManifest {
+          path,
+          n_max: None,
+          p_min: None,
+          gpu_layers: None,
+          sampling: None,
+        }
+      });
       let gpu_layers = gpu_layers.as_deref().map(|n| match n.parse::<i64>() {
         Ok(n) => toml::Value::Integer(n),
         Err(_) => toml::Value::String(n.to_owned()),
@@ -2628,6 +2644,7 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
         gpu_layers,
         capabilities,
         downloaded,
+        drafter,
         ..Manifest::default()
       };
       // The files checked (GGUF, every shard, a projector that is one).
@@ -2635,11 +2652,16 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
       let header = m.header()?;
       let path = m.write(&data, &name)?;
       println!(
-        "local/{name}: {} ({}), a {}-token window{}; {}",
+        "local/{name}: {} ({}), a {}-token window{}{}; {}",
         header.architecture.as_deref().unwrap_or("?"),
         gb(size(&m.model)),
         m.context_window(Some(&header)),
         if m.sees() { ", images" } else { "" },
+        if m.drafter.is_some() {
+          ", a drafter"
+        } else {
+          ""
+        },
         path.display()
       );
       println!("Nothing is loaded until a thread uses it (`--model local/{name}`).");
@@ -2656,11 +2678,12 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
             match header {
               Ok(h) => {
                 println!(
-                  "local/{n}  {}  {}  {}-token window{}",
+                  "local/{n}  {}  {}  {}-token window{}{}",
                   h.architecture.as_deref().unwrap_or("?"),
                   gb(size(&m.model)),
                   m.context_window(Some(&h)),
-                  if m.sees() { "  images" } else { "" }
+                  if m.sees() { "  images" } else { "" },
+                  if m.drafter.is_some() { "  drafter" } else { "" }
                 );
                 for v in m.variants(&n).iter().skip(1) {
                   println!("local/{v}  (the same model, with its adapter)");
@@ -2697,6 +2720,17 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
       if let Some(t) = m.thinking_off(&h) {
         println!("{t}");
       }
+      if let Some(d) = &m.drafter {
+        match d.check_file() {
+          Ok(dh) => println!(
+            "drafter: {}, {} ({}); used when it fits beside the model on the GPU",
+            d.describe(),
+            dh.name.as_deref().unwrap_or("DFlash"),
+            gb(size(&d.path))
+          ),
+          Err(e) => println!("drafter: {e}"),
+        }
+      }
       for v in m.variants(&name).iter().skip(1) {
         println!("variant: local/{v}");
       }
@@ -2709,7 +2743,11 @@ fn local_models(cli: &Cli, cmd: LocalCommand) -> Result<()> {
           .into_iter()
           .filter(|n| *n != name)
           .filter_map(|n| Manifest::read(&data, &n).ok())
-          .flat_map(|o| std::iter::once(o.model).chain(o.mmproj))
+          .flat_map(|o| {
+            std::iter::once(o.model)
+              .chain(o.mmproj)
+              .chain(o.drafter.map(|d| d.path))
+          })
           .collect();
         for f in &m.downloaded {
           let inside = own

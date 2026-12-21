@@ -689,7 +689,23 @@ impl Manager {
         () = interrupted => continue,
       };
       match ev {
-        Some(Ok((Out::Loaded { key, n_ctx, .. }, _))) if key == spec.key => {
+        Some(Ok((
+          Out::Loaded {
+            key, n_ctx, caps, ..
+          },
+          _,
+        )))
+          if key == spec.key =>
+        {
+          // A drafter left out (it would have cost the model GPU layers)
+          // is said; the model runs without it.
+          if let Some(why) = caps
+            .get("drafter")
+            .and_then(Value::as_str)
+            .filter(|d| d.starts_with("left out"))
+          {
+            on(Update::Status(format!("{}: the drafter {why}", spec.name)));
+          }
           st.loaded = Some(Loaded {
             key,
             n_ctx,

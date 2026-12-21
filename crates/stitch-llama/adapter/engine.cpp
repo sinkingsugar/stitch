@@ -22,6 +22,9 @@
 #include "common.h"
 #include "server-common.h"
 #include "server-context.h"
+#include "fit.h"
+#include "mtmd.h"
+#include "speculative.h"
 #include "server-http.h"
 #include "gguf.h"
 
@@ -144,6 +147,15 @@ struct se_engine {
     // -1 none). Changed only while the slot is idle (see `fence`).
     std::atomic<int> ablation{-1};
     std::vector<float> scratch;  // the callback's copy of a device tensor
+    // The target model's weight (and cache) buffers, learned from the
+    // blocks the warmup computes, before a drafter's context exists: a
+    // drafter's context is made from the same parameters and so calls the
+    // same eval callback, and its blocks are named `l_out-<il>` too; an
+    // ablation applies to the target's only.
+    std::vector<ggml_backend_buffer_t> target_buffers;
+    std::atomic<bool> learning{false};
+    // The drafter: "" none asked, "on" loaded, else why it was left out.
+    std::string drafter;
     int n_embd = 0;
     thinking_off_mode thinking_off = thinking_off_mode::TEMPLATE;
     std::string lowest_effort;
@@ -182,16 +194,55 @@ void project_out(float * data, int64_t rows, int64_t n, const float * v, float s
     }
 }
 
+// The weight-usage buffers (a model's weights, a KV cache) a node reads
+// near it: its sources, breadth first, a bounded number of nodes back.
+std::vector<ggml_backend_buffer_t> nearby_weights(const ggml_tensor * t) {
+    std::vector<ggml_backend_buffer_t> out;
+    std::vector<const ggml_tensor *> queue{t};
+    for (size_t i = 0; i < queue.size() && queue.size() < 48; ++i) {
+        for (const ggml_tensor * s : queue[i]->src) {
+            if (!s || std::find(queue.begin(), queue.end(), s) != queue.end()) {
+                continue;
+            }
+            queue.push_back(s);
+            const ggml_tensor * owner = s->view_src ? s->view_src : s;
+            ggml_backend_buffer_t b = owner->buffer;
+            if (b && ggml_backend_buffer_get_usage(b) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                std::find(out.begin(), out.end(), b) == out.end()) {
+                out.push_back(b);
+            }
+        }
+    }
+    return out;
+}
+
 // The scheduler's eval callback: asked of every node (`ask`), it wants the
 // blocks' outputs (`l_out-<il>`, after the control vector's add, where
 // llama.cpp's control vectors apply) for the blocks the active ablation
 // names, and projects its direction out of each once computed. The
 // scheduler computes the graph up to such a node, calls back, then goes on
 // from it: the next block reads the projected stream.
+// A drafter's context shares the callback (it is made from the same
+// parameters) and names its blocks alike: only the target's blocks, read
+// from the buffers the warmup saw, are projected.
 bool ablation_eval(ggml_tensor * t, bool ask, void * user) {
     auto * e = static_cast<se_engine *>(user);
+    if (std::strncmp(t->name, "l_out-", 6) != 0) {
+        return !ask;
+    }
+    if (e->learning.load(std::memory_order_relaxed)) {
+        // The load's warmup: only the target's graph runs.
+        if (ask) {
+            for (auto b : nearby_weights(t)) {
+                if (std::find(e->target_buffers.begin(), e->target_buffers.end(), b) == e->target_buffers.end()) {
+                    e->target_buffers.push_back(b);
+                }
+            }
+        }
+        return !ask;
+    }
     const int a = e->ablation.load(std::memory_order_acquire);
-    if (a < 0 || std::strncmp(t->name, "l_out-", 6) != 0) {
+    if (a < 0) {
         return !ask;
     }
     const auto & ab = e->adapters[a];
@@ -201,6 +252,14 @@ bool ablation_eval(ggml_tensor * t, bool ask, void * user) {
         return !ask;
     }
     if (ask) {
+        if (e->target_buffers.empty()) {
+            return true;  // no warmup seen: no drafter's context either
+        }
+        for (auto b : nearby_weights(t)) {
+            if (std::find(e->target_buffers.begin(), e->target_buffers.end(), b) == e->target_buffers.end()) {
+                return false;  // another model's block (a drafter's)
+            }
+        }
         return true;
     }
     if (t->type != GGML_TYPE_F32 || t->ne[0] != (int64_t) ab.dirs[il].size() || !ggml_is_contiguous(t)) {
@@ -386,6 +445,260 @@ void adapters_from(const common_json & j, se_engine & e) {
     }
 }
 
+// A GGUF's u32 value and an array's length, -1 when absent.
+int64_t gguf_u32_or_len(const std::string & path, const std::string & key) {
+    gguf_init_params gp = {/*no_alloc*/ true, /*ctx*/ nullptr};
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (!g) {
+        throw std::invalid_argument(path + ": not a GGUF file");
+    }
+    int64_t out = -1;
+    const int64_t k = gguf_find_key(g, key.c_str());
+    if (k >= 0) {
+        const auto type = gguf_get_kv_type(g, k);
+        if (type == GGUF_TYPE_UINT32) {
+            out = gguf_get_val_u32(g, k);
+        } else if (type == GGUF_TYPE_INT32) {
+            out = gguf_get_val_i32(g, k);
+        } else if (type == GGUF_TYPE_ARRAY) {
+            out = (int64_t) gguf_get_arr_n(g, k);
+        }
+    }
+    gguf_free(g);
+    return out;
+}
+
+// The manifest's drafter (design §2.36, Speculative decoding) as the
+// server's speculative settings: a DFlash-family draft model whose type
+// llama.cpp reads from its GGUF, drafting up to `n_max` tokens a step that
+// the target verifies, so the output is the target's.
+void drafter_from(const common_json & j, se_engine & e) {
+    if (!j.contains("drafter") || j.at("drafter").is_null()) {
+        return;
+    }
+    const auto & d = j.at("drafter");
+    common_params & p = e.params;
+    auto & s = p.speculative;
+    const std::string path = d.at("path").get<std::string>();
+    s.types = common_speculative_types_from_gguf(path);
+    if (s.types.empty()) {
+        throw std::invalid_argument(path + ": not a drafter this engine runs (a DFlash GGUF)");
+    }
+    s.draft.mparams.path = path;
+    s.draft.n_max = get_or<int>(d, "n_max", 15);
+    s.draft.n_min = 0;
+    s.draft.p_min = get_or<float>(d, "p_min", 0.0f);
+    const std::string sampling = get_or<std::string>(d, "sampling", "greedy");
+    if (sampling != "greedy" && sampling != "probabilistic") {
+        throw std::invalid_argument("drafter sampling `" + sampling + "`: greedy or probabilistic");
+    }
+    s.draft.probabilistic = sampling == "probabilistic";
+    const auto layers = d.contains("gpu_layers") ? d.at("gpu_layers") : common_json("all");
+    if (layers.is_number_integer()) {
+        s.draft.n_gpu_layers = layers.get<int>();
+    } else if (layers.is_string() && layers.get<std::string>() == "all") {
+        s.draft.n_gpu_layers = -2;
+    } else {
+        throw std::invalid_argument("drafter gpu_layers: `all` or a count");
+    }
+    s.draft.cpuparams = p.cpuparams;
+    s.draft.cpuparams_batch = p.cpuparams_batch;
+    e.drafter = "on";
+}
+
+// Whether two fitted placements put the target's layers in the same places.
+struct placement {
+    int32_t n_gpu_layers = 0;
+    std::vector<float> split;
+    std::vector<std::pair<std::string, ggml_backend_buffer_type_t>> overrides;
+    bool fitted = false;
+    bool operator==(const placement & o) const {
+        return n_gpu_layers == o.n_gpu_layers && split == o.split && overrides == o.overrides && fitted == o.fitted;
+    }
+};
+
+// The device memory the projector takes, by device, as load_model adds it
+// to the fit's margins.
+std::vector<size_t> mmproj_device_memory(const common_params & p) {
+    std::vector<size_t> out(ggml_backend_dev_count(), 0);
+    if (p.mmproj.path.empty()) {
+        return out;
+    }
+    mtmd_context_params mp = mtmd_context_params_default();
+    mp.use_gpu = p.mmproj_use_gpu;
+    mp.device = p.mmproj_device;
+    mp.print_timings = false;
+    mp.n_threads = p.cpuparams.n_threads;
+    mp.flash_attn_type = p.flash_attn_type;
+    mp.warmup = false;
+    mp.image_min_tokens = p.image_min_tokens;
+    mp.image_max_tokens = p.image_max_tokens;
+    mp.batch_max_tokens = p.mtmd_batch_max_tokens;
+    mp.media_marker = mtmd_default_marker();
+    const auto usage = mtmd_get_memory_usage(p.mmproj.path.c_str(), mp);
+    for (const auto & [dev, size] : usage.backend_mem_usage) {
+        for (size_t i = 0; i < out.size(); i++) {
+            if (ggml_backend_dev_get(i) == dev) {
+                out[i] += size;
+            }
+        }
+    }
+    return out;
+}
+
+// The target's placement as the load's fit makes it, `extra` more kept
+// free on the first device.
+placement fit_placement(const common_params & base, const std::vector<size_t> & mmproj, size_t extra) {
+    common_params q = base;
+    q.speculative = common_params_speculative{};
+    for (size_t i = 0; i < mmproj.size() && i < q.fit_params_target.size(); i++) {
+        q.fit_params_target[i] += mmproj[i];
+    }
+    if (!q.fit_params_target.empty()) {
+        q.fit_params_target[0] += extra;
+    }
+    auto mparams = common_model_params_to_llama(q);
+    auto cparams = common_context_params_to_llama(q);
+    const auto status = common_fit_params(q.model.get_paths(), &mparams, &cparams, q.tensor_split,
+                                          q.tensor_buft_overrides.data(), q.fit_params_target.data(), q.fit_params_min_ctx,
+                                          nullptr, GGML_LOG_LEVEL_ERROR);
+    placement out;
+    out.fitted = status == COMMON_PARAMS_FIT_STATUS_SUCCESS;
+    out.n_gpu_layers = mparams.n_gpu_layers;
+    out.split.assign(q.tensor_split, q.tensor_split + llama_max_devices());
+    for (const auto & o : q.tensor_buft_overrides) {
+        if (o.pattern) {
+            out.overrides.emplace_back(o.pattern, o.buft);
+        }
+    }
+    return out;
+}
+
+// Pinned placement (no fit): whether the target, the projector and
+// `extra` on the first device leave each device its margin. "" when they
+// do, else what is short.
+std::string pinned_shortfall(common_params p, const std::vector<size_t> & mmproj, size_t extra) {
+    p.speculative = common_params_speculative{};
+    std::vector<ggml_backend_dev_t> devs;
+    uint32_t ngl = 0, nsk = 0, nct = 0, nex = 0;
+    auto mparams = common_model_params_to_llama(p);
+    auto cparams = common_context_params_to_llama(p);
+    const auto mem = common_get_device_memory_data(p.model.get_paths(), &mparams, &cparams, devs, ngl, nsk, nct, nex,
+                                                   GGML_LOG_LEVEL_ERROR);
+    for (size_t i = 0; i < devs.size(); i++) {
+        int64_t need = (int64_t) (mem[i].model + mem[i].context + mem[i].compute);
+        for (size_t k = 0; k < mmproj.size(); k++) {
+            if (ggml_backend_dev_get(k) == devs[i]) {
+                need += (int64_t) mmproj[k];
+            }
+        }
+        if (i == 0) {
+            need += (int64_t) extra;
+        }
+        const int64_t margin = (int64_t) p.fit_params_target[std::min(i, p.fit_params_target.size() - 1)];
+        if (need + margin > mem[i].free) {
+            return std::to_string((need + margin - mem[i].free) >> 20) + " MiB short on " + ggml_backend_dev_name(devs[i]);
+        }
+    }
+    return "";
+}
+
+// What a DFlash drafter takes on the device, from the two GGUFs' headers.
+// llama.cpp's fit cannot measure it (a DFlash context needs the target's
+// to exist: "failed to measure the memory of the extra model, fitting
+// without it"), so it is estimated: its weights (when on the GPU), its
+// cache (sliding-window layers hold the window and a batch), its compute
+// (a batch through its feed-forward, the drafted block's logits, twice
+// over), the target's taps (each tapped layer's input for a batch) and
+// 128 MiB of slack. Measured on an RTX 4090 with Muse Glimmer 1.5 30B
+// INT4 and its 1.9 GB drafter at an 8k window: 2,250 MiB more with it;
+// this gives 2,310.
+size_t drafter_estimate(const common_params & p) {
+    const std::string & dp = p.speculative.draft.mparams.path;
+    gguf_init_params gp = {/*no_alloc*/ true, /*ctx*/ nullptr};
+    gguf_context * g = gguf_init_from_file(dp.c_str(), gp);
+    if (!g) {
+        throw std::invalid_argument(dp + ": not a GGUF file");
+    }
+    size_t weights = 0;
+    for (int64_t i = 0; i < gguf_get_n_tensors(g); i++) {
+        weights += gguf_get_tensor_size(g, i);
+    }
+    gguf_free(g);
+    const auto u = [&](const std::string & key, int64_t def) {
+        const int64_t v = gguf_u32_or_len(dp, "dflash." + key);
+        return v > 0 ? v : def;
+    };
+    const int64_t n_layer = u("block_count", 8);
+    const int64_t n_embd = u("embedding_length", 4096);
+    const int64_t n_ff = u("feed_forward_length", 4 * n_embd);
+    const int64_t n_kv = u("attention.head_count_kv", 8);
+    const int64_t k_len = u("attention.key_length", 128);
+    const int64_t v_len = u("attention.value_length", 128);
+    const int64_t n_swa = gguf_u32_or_len(dp, "dflash.attention.sliding_window");
+    const int64_t taps = u("target_layers", 0);
+    const std::string arch = gguf_string(p.model.path, "general.architecture");
+    const int64_t n_embd_tgt = std::max<int64_t>(gguf_u32_or_len(p.model.path, arch + ".embedding_length"), 0);
+    const int64_t n_vocab = std::max<int64_t>(gguf_u32_or_len(p.model.path, "tokenizer.ggml.tokens"), 0);
+    const int64_t batch = std::max(p.n_batch, p.n_ubatch);
+    const int64_t ubatch = p.n_ubatch;
+    int64_t cells = p.n_ctx;
+    if (n_swa > 0 && !p.swa_full) {
+        cells = std::min<int64_t>(cells, (n_swa + ubatch + 255) / 256 * 256);
+    }
+    const bool on_gpu = p.speculative.draft.n_gpu_layers != 0;
+    const int64_t kv = on_gpu ? n_layer * n_kv * (k_len + v_len) * 2 * cells : 0;
+    const int64_t compute = ubatch * (3 * n_ff + 8 * n_embd) * 4 + 2 * (p.speculative.draft.n_max + 1) * n_vocab * 4 * 2;
+    const int64_t tap = taps * n_embd_tgt * batch * 4;
+    return (on_gpu ? weights : 0) + (size_t) (kv + compute + tap) + ((size_t) 128 << 20);
+}
+
+// A drafter is taken only when it costs the target nothing: with room for
+// it, the fit must place the target's layers as it does without it (else
+// the drafter, a few times faster at best, would be paid for by layers on
+// the CPU, many times slower); pinned, the target and it must fit. Taken,
+// its estimate is kept free by the load's own fit (which cannot see it).
+// Left out, it is said why (`se_engine::drafter`).
+void check_drafter(se_engine & e) {
+    common_params & p = e.params;
+    if (!p.speculative.has_dft()) {
+        return;
+    }
+    auto drop = [&](const std::string & why) {
+        e.drafter = "left out: " + why;
+        p.speculative = common_params_speculative{};
+    };
+    try {
+        const size_t need = drafter_estimate(p);
+        const auto mmproj = mmproj_device_memory(p);
+        const std::string mib = std::to_string(need >> 20) + " MiB";
+        if (p.fit_params) {
+            const placement without = fit_placement(p, mmproj, 0);
+            const placement with = fit_placement(p, mmproj, need);
+            if (!(with == without)) {
+                // The fit's counts (the loader's, which may count the
+                // output layer too); -1: it changed nothing, all of them.
+                const auto layers = [](const placement & x) {
+                    return x.n_gpu_layers < 0 ? std::string("all") : std::to_string(x.n_gpu_layers);
+                };
+                drop("it does not fit beside the model (about " + mib + "): with it the fit would put fewer of " +
+                     "the model's layers on the GPU (" + layers(with) + " instead of " + layers(without) + ")");
+                return;
+            }
+            if (!p.fit_params_target.empty()) {
+                p.fit_params_target[0] += need;
+            }
+        } else {
+            const std::string short_by = pinned_shortfall(p, mmproj, need);
+            if (!short_by.empty()) {
+                drop("it does not fit beside the pinned placement (about " + mib + ", " + short_by + ")");
+            }
+        }
+    } catch (const std::exception & ex) {
+        drop(std::string("its memory could not be measured: ") + ex.what());
+    }
+}
+
 // Renders a one-message conversation, "" when the template throws.
 std::string render_probe(const common_chat_templates * t, bool thinking, const std::string & effort) {
     try {
@@ -553,6 +866,7 @@ void params_from(const common_json & j, se_engine & e) {
     }
     p.model_alias.insert(p.model.get_name());
     adapters_from(j, e);
+    drafter_from(j, e);
 }
 
 // Stitch's request as the route's OpenAI Chat Completions body.
@@ -904,6 +1218,7 @@ se_engine * se_engine_load(const char * params_json, se_progress_fn progress, vo
             }
         } markers{e.get()};
         params_from(common_json::parse(params_json), *e);
+        check_drafter(*e);
         e->routes = std::make_unique<server_routes>(e->params, e->ctx);
         if (progress) {
             e->ctx.set_state_callback([progress, user](server_state state, common_json payload) {
@@ -923,7 +1238,12 @@ se_engine * se_engine_load(const char * params_json, se_progress_fn progress, vo
             se_engine * e;
             ~clear_callback() { e->ctx.set_state_callback([](server_state, common_json) {}); }
         } clear{e.get()};
-        if (!e->ctx.load_model(e->params)) {
+        // The warmup in the load computes the target's graph alone: the
+        // ablation's callback learns its buffers then.
+        e->learning = e->params.cb_eval != nullptr;
+        const bool loaded = e->ctx.load_model(e->params);
+        e->learning = false;
+        if (!loaded) {
             set_error(error, "the model did not load (see the engine's log for why: its file, its architecture, or memory)");
             return nullptr;
         }
@@ -981,6 +1301,7 @@ char * se_engine_info(se_engine * e) {
             {"thinking_off", thinking_off_name(e->thinking_off)},
             {"thinking_off_effort", e->lowest_effort},
             {"n_embd", e->n_embd},
+            {"drafter", e->drafter},
         };
         common_json adapters = common_json::array();
         for (const auto & a : e->adapters) {
