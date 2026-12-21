@@ -105,7 +105,8 @@ template <typename T> T get_or(const common_json & j, const char * key, T def) {
 
 // A steering adapter the model was loaded with (design §2.36, Adapters):
 // a LoRA, scaled per request, or a directional ablation, projected out of
-// the residual stream after each selected block.
+// the residual stream after each selected block, in the graph (the control
+// vector's projection mode, `llama_set_adapter_cvec_mode`).
 struct adapter_def {
     std::string name;
     bool ablation = false;
@@ -119,6 +120,34 @@ struct adapter_def {
     // which it applies), empty where none.
     std::vector<std::vector<float>> dirs;
 };
+
+// An ablation as llama_set_adapter_cvec takes it: blocks 1.. in order, each
+// n_embd wide (zeros where it has no direction, which the projection
+// leaves as they are), and the range of blocks that have one.
+struct cvec_data {
+    std::vector<float> data;
+    int first = -1;
+    int last = -1;
+};
+
+cvec_data cvec_of(const adapter_def & a, int n_embd) {
+    cvec_data c;
+    if (a.dirs.size() < 2) {
+        return c;
+    }
+    c.data.assign((a.dirs.size() - 1) * (size_t) n_embd, 0.0f);
+    for (size_t il = 1; il < a.dirs.size(); ++il) {
+        if (a.dirs[il].empty()) {
+            continue;
+        }
+        std::copy(a.dirs[il].begin(), a.dirs[il].end(), c.data.begin() + (il - 1) * (size_t) n_embd);
+        if (c.first < 0) {
+            c.first = (int) il;
+        }
+        c.last = (int) il;
+    }
+    return c;
+}
 
 // How a request turns thinking off with this chat template.
 enum class thinking_off_mode {
@@ -143,17 +172,10 @@ struct se_engine {
     common_params params;
     std::list<std::string> patterns;  // the override patterns params points into
     std::vector<adapter_def> adapters;
-    // The ablation the eval callback projects (an index into `adapters`,
-    // -1 none). Changed only while the slot is idle (see `fence`).
-    std::atomic<int> ablation{-1};
-    std::vector<float> scratch;  // the callback's copy of a device tensor
-    // The target model's weight (and cache) buffers, learned from the
-    // blocks the warmup computes, before a drafter's context exists: a
-    // drafter's context is made from the same parameters and so calls the
-    // same eval callback, and its blocks are named `l_out-<il>` too; an
-    // ablation applies to the target's only.
-    std::vector<ggml_backend_buffer_t> target_buffers;
-    std::atomic<bool> learning{false};
+    // The ablation the context's control vector projects (an index into
+    // `adapters`, -1 none). Changed only while the slot is idle (see
+    // `fence`), its vector uploaded only then.
+    int ablation = -1;
     // The drafter: "" none asked, "on" loaded, else why it was left out.
     std::string drafter;
     int n_embd = 0;
@@ -177,106 +199,6 @@ struct se_engine {
 };
 
 namespace {
-
-// h <- h - s (h . v) v, for each row of `t` (F32, n_embd wide), v a unit
-// vector. In place: the caller copies a device tensor in and out.
-void project_out(float * data, int64_t rows, int64_t n, const float * v, float s) {
-    for (int64_t r = 0; r < rows; ++r) {
-        float * h = data + r * n;
-        double dot = 0.0;
-        for (int64_t i = 0; i < n; ++i) {
-            dot += (double) h[i] * v[i];
-        }
-        const float k = (float) (s * dot);
-        for (int64_t i = 0; i < n; ++i) {
-            h[i] -= k * v[i];
-        }
-    }
-}
-
-// The weight-usage buffers (a model's weights, a KV cache) a node reads
-// near it: its sources, breadth first, a bounded number of nodes back.
-std::vector<ggml_backend_buffer_t> nearby_weights(const ggml_tensor * t) {
-    std::vector<ggml_backend_buffer_t> out;
-    std::vector<const ggml_tensor *> queue{t};
-    for (size_t i = 0; i < queue.size() && queue.size() < 48; ++i) {
-        for (const ggml_tensor * s : queue[i]->src) {
-            if (!s || std::find(queue.begin(), queue.end(), s) != queue.end()) {
-                continue;
-            }
-            queue.push_back(s);
-            const ggml_tensor * owner = s->view_src ? s->view_src : s;
-            ggml_backend_buffer_t b = owner->buffer;
-            if (b && ggml_backend_buffer_get_usage(b) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                std::find(out.begin(), out.end(), b) == out.end()) {
-                out.push_back(b);
-            }
-        }
-    }
-    return out;
-}
-
-// The scheduler's eval callback: asked of every node (`ask`), it wants the
-// blocks' outputs (`l_out-<il>`, after the control vector's add, where
-// llama.cpp's control vectors apply) for the blocks the active ablation
-// names, and projects its direction out of each once computed. The
-// scheduler computes the graph up to such a node, calls back, then goes on
-// from it: the next block reads the projected stream.
-// A drafter's context shares the callback (it is made from the same
-// parameters) and names its blocks alike: only the target's blocks, read
-// from the buffers the warmup saw, are projected.
-bool ablation_eval(ggml_tensor * t, bool ask, void * user) {
-    auto * e = static_cast<se_engine *>(user);
-    if (std::strncmp(t->name, "l_out-", 6) != 0) {
-        return !ask;
-    }
-    if (e->learning.load(std::memory_order_relaxed)) {
-        // The load's warmup: only the target's graph runs.
-        if (ask) {
-            for (auto b : nearby_weights(t)) {
-                if (std::find(e->target_buffers.begin(), e->target_buffers.end(), b) == e->target_buffers.end()) {
-                    e->target_buffers.push_back(b);
-                }
-            }
-        }
-        return !ask;
-    }
-    const int a = e->ablation.load(std::memory_order_acquire);
-    if (a < 0) {
-        return !ask;
-    }
-    const auto & ab = e->adapters[a];
-    char * end = nullptr;
-    const long il = std::strtol(t->name + 6, &end, 10);
-    if (end == t->name + 6 || *end != 0 || il < 0 || (size_t) il >= ab.dirs.size() || ab.dirs[il].empty()) {
-        return !ask;
-    }
-    if (ask) {
-        if (e->target_buffers.empty()) {
-            return true;  // no warmup seen: no drafter's context either
-        }
-        for (auto b : nearby_weights(t)) {
-            if (std::find(e->target_buffers.begin(), e->target_buffers.end(), b) == e->target_buffers.end()) {
-                return false;  // another model's block (a drafter's)
-            }
-        }
-        return true;
-    }
-    if (t->type != GGML_TYPE_F32 || t->ne[0] != (int64_t) ab.dirs[il].size() || !ggml_is_contiguous(t)) {
-        return true;  // not a residual stream of this model's width: left as it is
-    }
-    const int64_t rows = ggml_nrows(t);
-    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
-    if (buf && ggml_backend_buffer_is_host(buf)) {
-        project_out(static_cast<float *>(t->data), rows, t->ne[0], ab.dirs[il].data(), ab.scale);
-    } else {
-        e->scratch.resize((size_t) ggml_nelements(t));
-        ggml_backend_tensor_get(t, e->scratch.data(), 0, ggml_nbytes(t));
-        project_out(e->scratch.data(), rows, t->ne[0], ab.dirs[il].data(), ab.scale);
-        ggml_backend_tensor_set(t, e->scratch.data(), 0, ggml_nbytes(t));
-    }
-    return true;
-}
 
 // A GGUF's string value, "" when absent.
 std::string gguf_string(const std::string & path, const char * key) {
@@ -337,6 +259,11 @@ std::vector<std::vector<float>> read_directions(const std::string & path, int fi
         width = t->ne[0];
         if ((first >= 0 && il < first) || (last >= 0 && il > last)) {
             continue;
+        }
+        if (il == 0) {
+            // llama.cpp's control vectors start after block 1 (as its own
+            // loader says: `direction.0` is no layer it applies after).
+            throw std::invalid_argument(path + ": `direction.0`: directions apply from block 1 (`layers` can leave it out)");
         }
         std::vector<float> v((const float *) t->data, (const float *) t->data + t->ne[0]);
         double norm = 0.0;
@@ -436,13 +363,26 @@ void adapters_from(const common_json & j, se_engine & e) {
         // Loaded, not applied: stock until a request names one.
         e.params.lora_init_without_apply = true;
     }
-    for (const auto & d : e.adapters) {
-        if (d.ablation) {
-            e.params.cb_eval = ablation_eval;
-            e.params.cb_eval_user_data = &e;
-            break;
+}
+
+// Puts ablation `a` (-1: none) in the context's control vector, projected
+// at the adapter's scale; only while no slot is processing (`fence`).
+void set_ablation(se_engine & e, int a) {
+    llama_context * lctx = e.ctx.get_llama_context();
+    if (!lctx) {
+        throw std::runtime_error("the engine has no context");
+    }
+    if (a < 0) {
+        llama_set_adapter_cvec(lctx, nullptr, 0, e.n_embd, -1, -1);
+    } else {
+        const adapter_def & ab = e.adapters[a];
+        const cvec_data c = cvec_of(ab, e.n_embd);
+        llama_set_adapter_cvec_mode(lctx, LLAMA_CVEC_MODE_PROJECT, ab.scale);
+        if (llama_set_adapter_cvec(lctx, c.data.data(), c.data.size(), e.n_embd, c.first, c.last) != 0) {
+            throw std::runtime_error("adapter `" + ab.name + "`: llama.cpp refused its control vector");
         }
     }
+    e.ablation = a;
 }
 
 // A GGUF's u32 value and an array's length, -1 when absent.
@@ -995,7 +935,7 @@ std::string body_from(const se_engine & e, const common_json & r, const uint8_t 
         }
     }
     // A steering adapter by name: a LoRA at its scale, or an ablation's
-    // marker (the eval callback projects; `se_engine_chat` sets which).
+    // marker (the context's control vector projects; `se_engine_chat` sets which).
     // Every other adapter is at 0, so no adapter is stock.
     const std::string adapter = get_or<std::string>(r, "adapter", "");
     if (!adapter.empty()) {
@@ -1238,12 +1178,7 @@ se_engine * se_engine_load(const char * params_json, se_progress_fn progress, vo
             se_engine * e;
             ~clear_callback() { e->ctx.set_state_callback([](server_state, common_json) {}); }
         } clear{e.get()};
-        // The warmup in the load computes the target's graph alone: the
-        // ablation's callback learns its buffers then.
-        e->learning = e->params.cb_eval != nullptr;
-        const bool loaded = e->ctx.load_model(e->params);
-        e->learning = false;
-        if (!loaded) {
+        if (!e->ctx.load_model(e->params)) {
             set_error(error, "the model did not load (see the engine's log for why: its file, its architecture, or memory)");
             return nullptr;
         }
@@ -1267,6 +1202,19 @@ se_engine * se_engine_load(const char * params_json, se_progress_fn progress, vo
                         return nullptr;
                     }
                 }
+            }
+            // Each ablation put in the control vector once and taken out
+            // (its tensors allocated, the vector checked by llama.cpp), so a
+            // request finds none refused; stock until a request names one.
+            bool any = false;
+            for (size_t i = 0; i < e->adapters.size(); ++i) {
+                if (e->adapters[i].ablation) {
+                    set_ablation(*e, (int) i);
+                    any = true;
+                }
+            }
+            if (any) {
+                set_ablation(*e, -1);
             }
         }
         {
@@ -1330,9 +1278,9 @@ int se_engine_chat(se_engine * e, const char * request_json, const uint8_t * con
                 ablation = (int) i;
             }
         }
-        if (ablation != e->ablation.load()) {
+        if (ablation != e->ablation) {
             fence(*e);
-            e->ablation.store(ablation, std::memory_order_release);
+            set_ablation(*e, ablation);
         }
         std::atomic<bool> stopped{false};
         std::function<bool()> stop = [&]() {

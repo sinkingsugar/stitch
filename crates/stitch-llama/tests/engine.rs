@@ -569,12 +569,16 @@ fn a_bad_control_vector_is_refused_at_load() {
   params.adapters.push(Adapter {
     name: "narrow".into(),
     kind: AdapterKind::Ablation,
-    path: p,
+    path: p.clone(),
     scale: 1.0,
     layers: None,
   });
   let err = Engine::load(&params, |_, _| {}).err().unwrap();
   assert!(err.contains("width"), "{err}");
+  // A direction after block 0: llama.cpp's control vectors start at 1.
+  write_control_vector(&p, &[(0, vec![1.0; 7]), (1, vec![1.0; 7])]);
+  let err = Engine::load(&params, |_, _| {}).err().unwrap();
+  assert!(err.contains("direction.0"), "{err}");
   // Its marker is gone however the load ended.
   let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
     .unwrap()
@@ -653,8 +657,8 @@ fn run(e: &mut Engine, req: &str) -> (String, stitch_llama::engine::Usage, (u64,
 }
 
 /// Greedy output is the model's own with a drafter as without, under
-/// every adapter (the drafter's context runs the ablation's callback too,
-/// and must not be projected: the model's blocks only); its cache is
+/// every adapter (the ablation is the model's context's control vector:
+/// the drafter's own context is never projected); its cache is
 /// reused across steps; a stop and a tool call work with it.
 #[test]
 fn a_drafter_keeps_the_models_output_and_its_cache() {
@@ -715,8 +719,8 @@ fn a_drafter_keeps_the_models_output_and_its_cache() {
   // the model verifies drafts in batches of up to 16 tokens, so its
   // numerics are those of a 16-row batch rather than one row, enough to
   // flip a near-tie; see `adapters_switch_per_request…`), and not
-  // closer to stock's: the drafter's blocks share the ablation's callback,
-  // and only the model's are projected.
+  // closer to stock's: the ablation is in the model's graph, not the
+  // drafter's.
   const NOISE: f64 = 0.06;
   let mut e = Engine::load(&with_drafter(&p, d), |_, _| {}).unwrap();
   if busy(&e) {

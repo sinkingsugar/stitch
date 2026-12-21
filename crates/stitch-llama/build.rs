@@ -12,6 +12,20 @@ fn main() {
   if !src.join("CMakeLists.txt").exists() {
     panic!("llama.cpp is missing: run `git submodule update --init` in the Stitch checkout");
   }
+  // Built again when the submodule moves to another commit (a bump, a
+  // checkout): nothing else here changes with it, so an incremental build
+  // (a node's self-update, a worktree) would link the llama.cpp of before.
+  if let Some(head) = std::process::Command::new("git")
+    .arg("-C")
+    .arg(&src)
+    .args(["rev-parse", "--path-format=absolute", "--git-path", "HEAD"])
+    .output()
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+  {
+    println!("cargo:rerun-if-changed={head}");
+  }
   let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
   let target = std::env::var("TARGET").unwrap();
   let apple = matches!(os.as_str(), "macos" | "ios" | "visionos");
