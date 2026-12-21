@@ -909,3 +909,142 @@ fn a_submodule_moved_to_a_fork_is_followed() {
   );
   assert_eq!(config_url(&w), fork.to_str().unwrap());
 }
+
+/// p7iu: a `git fetch` that never answers (the best-effort fallback fetch
+/// of origin/main, with a follow branch other than main) must not hold the
+/// updater: it is cut at STITCH_UPDATE_FETCH_TIMEOUT, its descendants
+/// terminated, the timeout logged. Isolated: a fake `git` first in the
+/// script's PATH (the script puts $HOME/.local/bin first), a local origin,
+/// no network, nothing installed for real; an outer guard kills the whole
+/// process group so the test itself can never hang.
+#[test]
+fn self_update_cuts_a_hanging_fetch_and_its_descendants() {
+  use std::os::unix::process::CommandExt;
+  use std::time::{Duration, Instant};
+
+  let w = World::new("hangfetch");
+  // origin has a `fleet` branch, so the follow fetch succeeds and only the
+  // fallback `fetch origin main` hangs.
+  git(&w.dir("stitch"), &["push", "-q", "origin", "main:fleet"]);
+  let marker = w.root.join("hung-child.pid");
+  let fake = format!(
+    "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\ncase \" $* \" in\n  *\" fetch \"*) if [ \"$last\" = main ]; then\n    sleep 300 &\n    echo $! > '{}'\n    wait\n    exit 1\n  fi;;\nesac\nexec /usr/bin/git \"$@\"\n",
+    marker.display()
+  );
+  write(&w.home().join(".local/bin/git"), &fake, true);
+  // The installed `stitch`, which only records its notices.
+  write(
+    &w.home().join(".cargo/bin/stitch"),
+    &STITCH.replace("@LABEL@", "old"),
+    true,
+  );
+
+  let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/node/self-update.sh");
+  let run_once = || {
+    let mut child = Command::new("bash")
+      .arg(&script)
+      .env("HOME", w.home())
+      .env("CARGO_HOME", w.home().join(".cargo"))
+      .env("STITCH_CHECKOUT", w.dir("stitch"))
+      .env("STITCH_DATA", w.root.join("data"))
+      .env("STITCH_UPDATE_SETTLE", "0")
+      .env("STITCH_FOLLOW", "fleet")
+      .env("STITCH_UPDATE_FETCH_TIMEOUT", "2")
+      .env("GIT_AUTHOR_NAME", "t")
+      .env("GIT_AUTHOR_EMAIL", "t@t")
+      .env("GIT_COMMITTER_NAME", "t")
+      .env("GIT_COMMITTER_EMAIL", "t@t")
+      .stdout(std::fs::File::create(w.root.join("out.log")).unwrap())
+      .stderr(std::fs::File::create(w.root.join("err.log")).unwrap())
+      .process_group(0)
+      .spawn()
+      .unwrap();
+    let pgid = child.id() as i32;
+
+    // Outer guard: 2s deadline + generous slack.
+    let start = Instant::now();
+    let mut finished = false;
+    while start.elapsed() < Duration::from_secs(20) {
+      if child.try_wait().unwrap().is_some() {
+        finished = true;
+        break;
+      }
+      std::thread::sleep(Duration::from_millis(100));
+    }
+    if !finished {
+      let _ = Command::new("kill")
+        .args(["-KILL", &format!("-{pgid}")])
+        .status();
+    }
+    let code = child.wait().unwrap().code();
+    let log = format!(
+      "{}{}",
+      std::fs::read_to_string(w.root.join("out.log")).unwrap_or_default(),
+      std::fs::read_to_string(w.root.join("err.log")).unwrap_or_default()
+    );
+    (finished, code, log)
+  };
+  let notices = || {
+    std::fs::read_to_string(w.home().join("notify.log"))
+      .unwrap_or_default()
+      .matches("fetch timed out")
+      .count()
+  };
+  let mark = w.home().join(".cache/stitch-self-update.fetch-timeout");
+
+  // The follow fetch succeeded before the best-effort one hung: that must
+  // not hide the timeout. Nonzero, logged, descendants gone, told once.
+  let (finished, code, log) = run_once();
+  let pid = std::fs::read_to_string(&marker)
+    .unwrap_or_default()
+    .trim()
+    .to_owned();
+  let alive = !pid.is_empty()
+    && Command::new("kill")
+      .args(["-0", &pid])
+      .output()
+      .map(|o| o.status.success())
+      .unwrap_or(false);
+  if alive {
+    let _ = Command::new("kill").args(["-KILL", &pid]).status();
+  }
+  assert!(
+    finished,
+    "updater still hung after the 20s guard (fetch has no timeout):\n{log}"
+  );
+  assert!(!alive, "the hung fetch's descendant {pid} survived:\n{log}");
+  assert!(
+    log.contains("fetch timed out"),
+    "timeout not logged:\n{log}"
+  );
+  assert!(
+    matches!(code, Some(c) if c != 0),
+    "timed out run exited {code:?}:\n{log}"
+  );
+  assert!(mark.exists(), "no marker:\n{log}");
+  assert_eq!(notices(), 1, "{log}");
+
+  // Again while it still hangs: nonzero again, not told again.
+  let (finished, code, log) = run_once();
+  assert!(
+    finished && matches!(code, Some(c) if c != 0),
+    "{code:?}\n{log}"
+  );
+  assert_eq!(notices(), 1, "told twice:\n{log}");
+
+  // Recovered: a run without a timeout exits 0 and ends the notice, so the
+  // next timeout is told again.
+  std::fs::remove_file(w.home().join(".local/bin/git")).unwrap();
+  let (finished, code, log) = run_once();
+  assert!(finished && code == Some(0), "{code:?}\n{log}");
+  assert!(!mark.exists(), "marker kept after a good run:\n{log}");
+}
+
+/// p7iu: a missing branch is still "nothing to follow": exit 0, no timeout.
+#[test]
+fn self_update_a_missing_branch_is_not_a_timeout() {
+  let w = World::new("nobranch");
+  let out = w.run(&[("STITCH_FOLLOW", "nope")], &[]);
+  assert!(out.contains("no origin/nope yet"), "{out}");
+  assert!(!out.contains("timed out"), "{out}");
+}

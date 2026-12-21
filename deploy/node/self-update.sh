@@ -67,6 +67,9 @@
 #                       uploaded
 # STITCH_APP_FOLLOW     the branch of the app's origin it follows (default
 #                       STITCH_FOLLOW's: the app is promoted with the core)
+# STITCH_UPDATE_FETCH_TIMEOUT  wall-clock seconds each `git fetch` may take
+#                       (default 180), best-effort ones too (p7iu: a fetch
+#                       that hung 19 hours held the lock and every tick)
 # STITCH_UPDATE_SETTLE  seconds to wait for the node to restart (default 25)
 set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -91,6 +94,78 @@ if [ -n "$app" ]; then
 fi
 echo "--- $(date '+%Y-%m-%d %H:%M:%S') following origin/$follow${app:+ (app: $app, origin/${STITCH_APP_FOLLOW:-$follow})}"
 
+# Every fetch of origin runs through fetch_origin: a wall-clock limit
+# (STITCH_UPDATE_FETCH_TIMEOUT, default 180 s) over git and everything it
+# starts (its own session, the whole process group killed: a hung
+# git-remote-https or ssh must not outlive it and hold the lock), no stdin,
+# no prompts, and a transfer slower than 1 kB/s for a minute is cut by git
+# itself. Credentials are left as the user has them (agent, helpers, ssh
+# config). A timeout is logged (to stdout, whatever the caller does with
+# git's stderr), tells the user once until a run without one (the marker),
+# and exits this run with 1 on the spot, best-effort fetch or not: nothing
+# is deployed after it. Without python3, GNU timeout or gtimeout there is
+# no way to bound a fetch: it fails clearly rather than run unbounded.
+# Returns git's status.
+fetch_timeout_mark="$HOME/.cache/stitch-self-update.fetch-timeout"
+fetch_origin() { # repo branch
+  local repo=$1 branch=$2 limit=${STITCH_UPDATE_FETCH_TIMEOUT:-180} rc=0
+  local -a cmd=(git -C "$repo" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60
+    fetch --quiet --no-recurse-submodules origin "$branch")
+  # For this fetch only: no prompt of any kind (credentials, agent and
+  # helpers stay as the user has them).
+  local -a env=(env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=false)
+  if [ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}" ]; then
+    env+=('GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=3')
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import os, signal, subprocess, sys
+limit = float(sys.argv[1])
+p = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, start_new_session=True)
+def kill(sig):
+    try:
+        os.killpg(p.pid, sig)
+    except OSError:
+        pass
+try:
+    sys.exit(p.wait(timeout=limit))
+except subprocess.TimeoutExpired:
+    kill(signal.SIGTERM)
+    try:
+        p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    kill(signal.SIGKILL)
+    p.wait()
+    sys.exit(124)
+' "$limit" "${env[@]}" "${cmd[@]}" </dev/null || rc=$?
+  elif command -v timeout >/dev/null 2>&1; then
+    timeout -k 5 "$limit" "${env[@]}" "${cmd[@]}" </dev/null || rc=$?
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout -k 5 "$limit" "${env[@]}" "${cmd[@]}" </dev/null || rc=$?
+  else
+    echo "no way to bound git fetch (python3, timeout or gtimeout needed): not updating"
+    exit 1
+  fi
+  # 124: the deadline; 137: GNU timeout's -k had to KILL it.
+  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+    echo "fetch timed out: git fetch origin $branch in $repo took over ${limit}s and was killed"
+    if [ ! -e "$fetch_timeout_mark" ]; then
+      : >"$fetch_timeout_mark"
+      "$bin" --data "$data" notify --title "Stitch update on $(hostname -s 2>/dev/null || hostname) fetch timed out" \
+        "git fetch origin $branch in $repo took over ${limit}s and was killed; the update did not run. Told once until a run without a timeout." \
+        >/dev/null 2>&1 || true
+    fi
+    fetch_timed_out=1
+    exit 1
+  fi
+  return "$rc"
+}
+# A run that ends without a timeout ends the notice (a timeout exits at once,
+# leaving the marker).
+fetch_timed_out=
+trap '[ -n "$fetch_timed_out" ] || rm -f "$fetch_timeout_mark"' EXIT
+
 # Not updating, and why. A checkout worked in pauses the rollout (and
 # TestFlight after it) without a sound: when that has lasted
 # STITCH_STUCK_AFTER seconds (default 3 hours) while origin/$follow has a
@@ -104,7 +179,7 @@ skip() {
   [ -s "$skipping" ] || echo "$now" >"$skipping"
   since=$(head -n1 "$skipping")
   if [ $((now - since)) -ge "${STITCH_STUCK_AFTER:-10800}" ] && ! grep -qx told "$skipping"; then
-    git fetch --quiet --no-recurse-submodules origin "$follow" 2>/dev/null || true
+    fetch_origin . "$follow" 2>/dev/null || true
     remote=$(git rev-parse --short=12 "origin/$follow" 2>/dev/null || true)
     installed=$("$bin" --version 2>/dev/null | sed -n 's/^stitch [^ ]* (\([^ ]*\) .*$/\1/p' || true)
     if [ -n "$remote" ] && [ "$remote" != "$installed" ]; then
@@ -141,11 +216,11 @@ for i in "${!repos[@]}"; do
   # Without the submodules: git's on-demand fetch of a submodule whose pin
   # moved uses the URL of .git/config, before the sync below, and a pin it
   # cannot find there would fail this fetch (taken for "no origin/$follow").
-  if ! git -C "$repo" fetch --quiet --no-recurse-submodules origin "$follow"; then
+  if ! fetch_origin "$repo" "$follow"; then
     skip "$repo: no origin/$follow yet: nothing to follow"
   fi
   remote=$(git -C "$repo" rev-parse "origin/$follow")
-  [ "$follow" = main ] || git -C "$repo" fetch --quiet --no-recurse-submodules origin main 2>/dev/null || true
+  [ "$follow" = main ] || fetch_origin "$repo" main 2>/dev/null || true
   if ! git -C "$repo" merge --ff-only --quiet "origin/$follow" 2>/dev/null \
     || [ "$(git -C "$repo" rev-parse HEAD)" != "$remote" ]; then
     head=$(git -C "$repo" rev-parse HEAD)
@@ -290,7 +365,7 @@ promote() {
   for i in "${!repos[@]}"; do
     repo=${repos[$i]}
     head=${heads[$i]}
-    git -C "$repo" fetch --quiet --no-recurse-submodules origin "$STITCH_PROMOTE" 2>/dev/null || true
+    fetch_origin "$repo" "$STITCH_PROMOTE" 2>/dev/null || true
     remote=$(git -C "$repo" rev-parse --verify --quiet "origin/$STITCH_PROMOTE" || true)
     [ "$remote" = "$head" ] && continue
     if [ -n "$remote" ] && ! git -C "$repo" merge-base --is-ancestor "$remote" "$head"; then
