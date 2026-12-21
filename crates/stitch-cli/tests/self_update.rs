@@ -824,3 +824,88 @@ fn an_app_commit_alone_has_a_trial_and_is_promoted() {
     "{out}"
   );
 }
+
+/// A submodule moved to another repository (llama.cpp to a fork whose
+/// pinned commit upstream does not have): the checkout's .git/config keeps
+/// the URL of its first init, so the script syncs the URLs before updating,
+/// and fetches the superproject without git's on-demand submodule fetch
+/// (which would use the old URL and fail the fetch). Built at the first run.
+#[test]
+fn a_submodule_moved_to_a_fork_is_followed() {
+  let w = World::new("fork");
+  let file = ["-c", "protocol.file.allow=always"];
+  let up = w.root.join("llama-upstream");
+  std::fs::create_dir_all(&up).unwrap();
+  git(&up, &["init", "-q", "-b", "master"]);
+  write(&up.join("f"), "upstream", false);
+  git(&up, &["add", "-A"]);
+  git(&up, &["commit", "-q", "-m", "upstream"]);
+  let fork = w.root.join("llama-fork");
+  git(
+    &w.root,
+    &["clone", "-q", up.to_str().unwrap(), fork.to_str().unwrap()],
+  );
+  write(&fork.join("f"), "upstream + a patch", false);
+  git(&fork, &["commit", "-q", "-am", "a patch"]);
+  let patched = git(&fork, &["rev-parse", "HEAD"]);
+
+  // Stitch with the submodule from upstream, as a node first had it.
+  w.upstream("stitch", "README", "with a submodule");
+  let clone = w.root.join("upstream-stitch");
+  let add = [
+    &file[..],
+    &[
+      "submodule",
+      "add",
+      "-q",
+      "--name",
+      "llama",
+      up.to_str().unwrap(),
+      "sub",
+    ],
+  ]
+  .concat();
+  git(&clone, &add);
+  git(&clone, &["commit", "-q", "-m", "submodule"]);
+  git(&clone, &["push", "-q", "origin", "main"]);
+  let env = [
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "protocol.file.allow"),
+    ("GIT_CONFIG_VALUE_0", "always"),
+  ];
+  let out = w.run(&env, &[]);
+  assert!(out.contains("built "), "{out}");
+  let config_url = |w: &World| git(&w.dir("stitch"), &["config", "submodule.llama.url"]);
+  assert_eq!(config_url(&w), up.to_str().unwrap());
+
+  // The flip: .gitmodules names the fork, the pin is the fork's commit.
+  git(
+    &clone,
+    &[
+      "config",
+      "-f",
+      ".gitmodules",
+      "submodule.llama.url",
+      fork.to_str().unwrap(),
+    ],
+  );
+  git(&clone, &["submodule", "sync", "-q"]);
+  git(
+    &clone.join("sub"),
+    &[&file[..], &["fetch", "-q", fork.to_str().unwrap()]].concat(),
+  );
+  git(&clone.join("sub"), &["checkout", "-q", &patched]);
+  git(&clone, &["commit", "-q", "-am", "llama.cpp from the fork"]);
+  git(&clone, &["push", "-q", "origin", "main"]);
+  let head = git(&clone, &["rev-parse", "--short=12", "HEAD"]);
+  let out = w.run(&env, &[]);
+  assert!(
+    out.contains("built ") && w.installed().contains(&head),
+    "{out}"
+  );
+  assert_eq!(
+    git(&w.dir("stitch").join("sub"), &["rev-parse", "HEAD"]),
+    patched
+  );
+  assert_eq!(config_url(&w), fork.to_str().unwrap());
+}

@@ -394,7 +394,7 @@ thread only when open issues changed, which triages them and calls
 cd ~/devel/stitch
 just update          # or, by hand:
 git pull
-git submodule update --init
+git submodule sync --recursive && git submodule update --init  # just submodules
 cargo install --locked --path crates/stitch-cli
 stitch jobs
 ```
@@ -418,8 +418,9 @@ start (`tail -n 20 ~/.stitch/node.log`) and that `stitch node status` answers.
 ### Update another node
 
 Over SSH (or at its terminal), on that machine, run the same steps:
-`git pull`, `git submodule update --init`,
-`cargo install --locked --path crates/stitch-cli`, then restart as above. Start the
+`git pull`, `git submodule sync --recursive`, `git submodule update --init`
+(synced first: a checkout keeps the submodule URL of its first init, and
+llama.cpp's may move), `cargo install --locked --path crates/stitch-cli`, then restart as above. Start the
 node from a login shell (`ssh host -t 'zsh -lc "stitch jobs"'`) so it gets a
 full `PATH`; `just update-remote <host>` does all of it.
 

@@ -28,6 +28,9 @@ worktree name base="main":
     git -C "$main" worktree add -b "{{name}}" "$dir" "{{base}}"
     # llama.cpp at its pinned commit only (seconds; the main checkout's is
     # shallow, so it cannot lend its objects).
+    # Synced first: the URL in the shared .git/config may be older than
+    # .gitmodules (a submodule moved to a fork).
+    git -C "$dir" submodule sync --recursive --quiet
     git -C "$dir" submodule update --init --depth 1
     # Not one shared target directory: artifacts are named by a hash of
     # their checkout's path, so a shared one only grows (710 GB by 2026-10-15).
@@ -151,10 +154,24 @@ install:
 # Pull Stitch and llama.cpp, install: the node restarts into it once idle
 update:
     git pull --ff-only
-    git submodule update --init
+    just submodules
     just install
     @sleep 12
     just start
+
+# The submodules (llama.cpp) at their pins, from the URLs .gitmodules has
+# (synced first: .git/config keeps the URL of the first init, so a submodule
+# moved to a fork would be fetched from the old repository); a failed fetch
+# is tried once more after syncing again
+submodules:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git submodule sync --recursive --quiet
+    if ! git submodule update --init --recursive; then
+        echo "submodule update failed: syncing the submodule URLs from .gitmodules and trying once more" >&2
+        git submodule sync --recursive
+        git submodule update --init --recursive
+    fi
 
 # Start the node if none runs, and say how it is
 start:

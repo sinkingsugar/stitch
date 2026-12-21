@@ -104,7 +104,7 @@ skip() {
   [ -s "$skipping" ] || echo "$now" >"$skipping"
   since=$(head -n1 "$skipping")
   if [ $((now - since)) -ge "${STITCH_STUCK_AFTER:-10800}" ] && ! grep -qx told "$skipping"; then
-    git fetch --quiet origin "$follow" 2>/dev/null || true
+    git fetch --quiet --no-recurse-submodules origin "$follow" 2>/dev/null || true
     remote=$(git rev-parse --short=12 "origin/$follow" 2>/dev/null || true)
     installed=$("$bin" --version 2>/dev/null | sed -n 's/^stitch [^ ]* (\([^ ]*\) .*$/\1/p' || true)
     if [ -n "$remote" ] && [ "$remote" != "$installed" ]; then
@@ -138,11 +138,14 @@ for i in "${!repos[@]}"; do
   if [ -f "$repo/.cargo/dev-link.toml" ]; then
     skip "$repo: just dev-link is active (.cargo/dev-link.toml): not updating; just dev-unlink"
   fi
-  if ! git -C "$repo" fetch --quiet origin "$follow"; then
+  # Without the submodules: git's on-demand fetch of a submodule whose pin
+  # moved uses the URL of .git/config, before the sync below, and a pin it
+  # cannot find there would fail this fetch (taken for "no origin/$follow").
+  if ! git -C "$repo" fetch --quiet --no-recurse-submodules origin "$follow"; then
     skip "$repo: no origin/$follow yet: nothing to follow"
   fi
   remote=$(git -C "$repo" rev-parse "origin/$follow")
-  [ "$follow" = main ] || git -C "$repo" fetch --quiet origin main 2>/dev/null || true
+  [ "$follow" = main ] || git -C "$repo" fetch --quiet --no-recurse-submodules origin main 2>/dev/null || true
   if ! git -C "$repo" merge --ff-only --quiet "origin/$follow" 2>/dev/null \
     || [ "$(git -C "$repo" rev-parse HEAD)" != "$remote" ]; then
     head=$(git -C "$repo" rev-parse HEAD)
@@ -287,7 +290,7 @@ promote() {
   for i in "${!repos[@]}"; do
     repo=${repos[$i]}
     head=${heads[$i]}
-    git -C "$repo" fetch --quiet origin "$STITCH_PROMOTE" 2>/dev/null || true
+    git -C "$repo" fetch --quiet --no-recurse-submodules origin "$STITCH_PROMOTE" 2>/dev/null || true
     remote=$(git -C "$repo" rev-parse --verify --quiet "origin/$STITCH_PROMOTE" || true)
     [ "$remote" = "$head" ] && continue
     if [ -n "$remote" ] && ! git -C "$repo" merge-base --is-ancestor "$remote" "$head"; then
@@ -419,7 +422,20 @@ if [ -z "${1:-}" ] && [ -f "$failed_mark" ] && [ "$(head -1 "$failed_mark")" = "
   exit 0
 fi
 
-git submodule update --init --quiet
+# The submodules (llama.cpp) at the commit's pins, from the URLs its
+# .gitmodules has: `update` alone keeps the URL .git/config was given at
+# init, so a submodule moved to another repository (a fork carrying
+# patches) would be fetched from the old one, which may lack the pinned
+# commit. A failed fetch is tried once more after syncing again.
+git submodule sync --recursive --quiet
+if ! git submodule update --init --recursive --quiet; then
+  echo "submodule update failed: syncing the submodule URLs from .gitmodules and trying once more"
+  git submodule sync --recursive
+  if ! git submodule update --init --recursive; then
+    tell submodules "the submodules of $(git log --oneline -1 HEAD | cut -c1-60) could not be fetched ($(git config -f .gitmodules --get-regexp 'submodule\..*\.url' | awk '{print $2}' | paste -sd' ' -)): tried again at the next run"
+    exit 1
+  fi
+fi
 # Built first, put in place only once it built: a failed build leaves the
 # running node and its binary as they are.
 if ! deploy/node/install.sh; then
