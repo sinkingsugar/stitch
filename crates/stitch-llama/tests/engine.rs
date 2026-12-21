@@ -52,6 +52,26 @@ fn weather_request() -> String {
   )
 }
 
+/// Issue 2026-12-21T203041Z-beast-4tju: a `-march=native` llama.cpp cached
+/// in CI by a newer runner CPU died with SIGILL on an older one.
+#[test]
+fn ci_builds_llama_portably() {
+  let built = env!("STITCH_LLAMA_GGML_NATIVE");
+  assert!(matches!(built, "ON" | "OFF"), "{built}");
+  let var = |v: &str| std::env::var(v).ok().filter(|s| !s.is_empty());
+  match var("STITCH_LLAMA_NATIVE").map(|v| v.to_ascii_lowercase()) {
+    Some(v) if matches!(v.as_str(), "off" | "0" | "false") => assert_eq!(built, "OFF"),
+    Some(v) if matches!(v.as_str(), "on" | "1" | "true") => assert_eq!(built, "ON"),
+    Some(v) => panic!("{v}"),
+    None => {
+      let ci = var("CI").is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false"));
+      if ci {
+        assert_eq!(built, "OFF");
+      }
+    }
+  }
+}
+
 #[test]
 fn a_tool_call_streams_and_ends_in_the_final_message() {
   let _one = ONE.lock().unwrap();

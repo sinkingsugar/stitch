@@ -49,7 +49,9 @@ fn main() {
     _ => None,
   };
 
+  let native = native(mobile.is_some());
   let mut cfg = cmake::Config::new(&src);
+  cfg.define("GGML_NATIVE", if native { "ON" } else { "OFF" });
   // Release even in debug builds: an unoptimized model runs far too slowly.
   cfg.profile("Release");
   for (k, v) in [
@@ -114,7 +116,6 @@ fn main() {
     cfg.define("CMAKE_SYSTEM_NAME", system);
     cfg.define("CMAKE_OSX_ARCHITECTURES", "arm64");
     cfg.define("CMAKE_OSX_DEPLOYMENT_TARGET", min);
-    cfg.define("GGML_NATIVE", "OFF");
     cfg.define("CMAKE_OSX_SYSROOT", sdk(sdk_name));
   }
   let ninja = which("ninja");
@@ -125,7 +126,7 @@ fn main() {
   // Built once per configuration in a cache outside `target/`, shared by
   // every checkout and worktree: a fresh worktree would otherwise rebuild
   // llama.cpp (CUDA: many minutes) since its source path is new.
-  let build = match cache_dir(&src, &target, &gpu, ninja) {
+  let build = match cache_dir(&src, &target, &gpu, ninja, native) {
     Some(dir) => {
       let build = dir.join("build");
       if !dir.join(DONE).exists() {
@@ -264,6 +265,13 @@ fn main() {
   println!("cargo:rerun-if-env-changed=STITCH_LLAMA_CUDA_ARCH");
   println!("cargo:rerun-if-env-changed=CUDA_PATH");
   println!("cargo:rerun-if-env-changed=STITCH_LLAMA_CACHE");
+  println!("cargo:rerun-if-env-changed=STITCH_LLAMA_NATIVE");
+  println!("cargo:rerun-if-env-changed=CI");
+  println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+  println!(
+    "cargo:rustc-env=STITCH_LLAMA_GGML_NATIVE={}",
+    if native { "ON" } else { "OFF" }
+  );
 
   let mut bindings = bindgen::Builder::default()
     .header(manifest.join("wrapper.h").display().to_string())
@@ -337,6 +345,29 @@ fn gpu() -> Gpu {
   }
 }
 
+/// Whether ggml is built for this machine's CPU (`-march=native`).
+/// `STITCH_LLAMA_NATIVE=on|off` decides; unset, off for mobile
+/// cross-builds, under `SOURCE_DATE_EPOCH` (as ggml's own default) and in
+/// CI, where the cache is shared by runners of different CPUs and a build
+/// made on a newer one dies with SIGILL on an older; on elsewhere.
+fn native(mobile: bool) -> bool {
+  if mobile {
+    return false;
+  }
+  let set = |v: &str| std::env::var(v).ok().filter(|s| !s.is_empty());
+  match set("STITCH_LLAMA_NATIVE") {
+    Some(v) => match v.to_ascii_lowercase().as_str() {
+      "on" | "1" | "true" => true,
+      "off" | "0" | "false" => false,
+      other => panic!("STITCH_LLAMA_NATIVE={other}: on or off"),
+    },
+    None => {
+      let ci = set("CI").is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false"));
+      set("SOURCE_DATE_EPOCH").is_none() && !ci
+    }
+  }
+}
+
 /// Marks a complete build in a cache directory.
 const DONE: &str = ".stitch-built";
 
@@ -345,7 +376,7 @@ const DONE: &str = ".stitch-built";
 /// one directory per submodule commit and everything that changes the
 /// objects. None, so built in `OUT_DIR` as before, when the submodule has
 /// local changes or its commit cannot be read.
-fn cache_dir(src: &Path, target: &str, gpu: &Gpu, ninja: bool) -> Option<PathBuf> {
+fn cache_dir(src: &Path, target: &str, gpu: &Gpu, ninja: bool, native: bool) -> Option<PathBuf> {
   use std::hash::{Hash, Hasher};
   let root = match std::env::var_os("STITCH_LLAMA_CACHE") {
     Some(v) if v == "off" => return None,
@@ -377,9 +408,10 @@ fn cache_dir(src: &Path, target: &str, gpu: &Gpu, ninja: bool) -> Option<PathBuf
     Gpu::Vulkan => "vulkan".to_owned(),
   };
   let mut h = std::collections::hash_map::DefaultHasher::new();
-  (target, gpu, ninja, include_str!("build.rs")).hash(&mut h);
+  (target, gpu, ninja, native, include_str!("build.rs")).hash(&mut h);
   for var in [
     "STITCH_LLAMA_CUDA_ARCH",
+    "SOURCE_DATE_EPOCH",
     "NVCC_CCBIN",
     "MACOSX_DEPLOYMENT_TARGET",
     "IPHONEOS_DEPLOYMENT_TARGET",
