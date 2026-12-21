@@ -71,10 +71,77 @@ pub struct Options {
   /// The home agy signs in to (`sign_in_home`): where `stitch auth login
   /// antigravity` runs agy's sign-in.
   pub sign_in_home: PathBuf,
-  /// The sign-in token agy wrote there.
+  /// The sign-in token agy wrote there (agy on Linux and Windows).
   pub token: PathBuf,
+  /// Whether the login Keychain holds agy's sign-in (agy on macOS keeps
+  /// it there, writing no token file): `keychain_has_sign_in`, another
+  /// in tests so none reads the real Keychain.
+  pub keychain: fn() -> bool,
   /// The hook's command line, as agy runs it.
   pub hook: String,
+}
+
+/// How agy is signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignIn {
+  /// The token file in the sign-in home.
+  Token,
+  /// The login Keychain the sign-in home's `Library/Keychains` holds (macOS).
+  Keychain,
+}
+
+/// The Keychain item agy keeps its sign-in in on macOS: a generic password
+/// of this service and account.
+pub const KEYCHAIN_SERVICE: &str = "gemini";
+pub const KEYCHAIN_ACCOUNT: &str = "antigravity";
+
+/// Whether the user's Keychains hold agy's sign-in: the item's existence
+/// only, asked without loading its attributes or its secret (so it never
+/// prompts). Always false off macOS.
+pub fn keychain_has_sign_in() -> bool {
+  #[cfg(target_os = "macos")]
+  {
+    use security_framework::item::{ItemClass, ItemSearchOptions};
+    ItemSearchOptions::new()
+      .class(ItemClass::generic_password())
+      .service(KEYCHAIN_SERVICE)
+      .account(KEYCHAIN_ACCOUNT)
+      .search()
+      .is_ok()
+  }
+  #[cfg(not(target_os = "macos"))]
+  false
+}
+
+/// The Keychains of `home`, which agy on macOS finds through `$HOME`.
+fn keychains_in(home: &Path) -> PathBuf {
+  home.join("Library/Keychains")
+}
+
+/// `link` made a symbolic link to `target`, unless it already is one
+/// (nothing off unix).
+fn link_to(target: &Path, link: &Path) -> Result<()> {
+  if std::fs::read_link(link).ok().as_deref() == Some(target) {
+    return Ok(());
+  }
+  if let Some(parent) = link.parent() {
+    std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+  }
+  let _ = std::fs::remove_file(link);
+  #[cfg(unix)]
+  std::os::unix::fs::symlink(target, link).map_err(|e| io_error(link, e))?;
+  Ok(())
+}
+
+/// What a scratch home of agy's needs of the sign-in: on unix, its
+/// `Library/Keychains` linked to the sign-in home's when that has one (agy
+/// on macOS reads its credential from the login Keychain it finds there).
+pub(crate) fn link_keychains(opts: &Options, home: &Path) -> Result<()> {
+  let keychains = keychains_in(&opts.sign_in_home);
+  if cfg!(unix) && keychains.is_dir() {
+    link_to(&keychains, &keychains_in(home))?;
+  }
+  Ok(())
 }
 
 /// Where agy's sign-in is read from: `STITCH_AGY_HOME` when set (the
@@ -113,21 +180,41 @@ impl Options {
       env: Vec::new(),
       token: token_in(&sign_in_home),
       sign_in_home,
+      keychain: keychain_has_sign_in,
       hook: hook_command(),
     }
+  }
+
+  /// How agy is signed in, if it is: its token file, else (macOS) its
+  /// Keychain item, looked for only when the sign-in home has Keychains of
+  /// its own (so a test's empty home is never signed in).
+  pub fn sign_in(&self) -> Option<SignIn> {
+    if self.token.is_file() {
+      Some(SignIn::Token)
+    } else if keychains_in(&self.sign_in_home).is_dir() && (self.keychain)() {
+      Some(SignIn::Keychain)
+    } else {
+      None
+    }
+  }
+
+  /// Whether agy is signed in.
+  pub fn signed_in(&self) -> bool {
+    self.sign_in().is_some()
   }
 
   /// How things stand, for `stitch auth status`.
   pub fn status(&self) -> String {
     if !self.program.is_file() {
-      format!(
+      return format!(
         "not available: Google's Antigravity CLI (`agy`) is not installed (not at {})",
         self.program.display()
-      )
-    } else if self.token.is_file() {
-      format!("signed in through agy ({})", self.token.display())
-    } else {
-      "not signed in (`stitch auth login antigravity` runs agy's sign-in)".into()
+      );
+    }
+    match self.sign_in() {
+      Some(SignIn::Token) => format!("signed in through agy ({})", self.token.display()),
+      Some(SignIn::Keychain) => "signed in through agy (macOS Keychain)".into(),
+      None => "not signed in (`stitch auth login antigravity` runs agy's sign-in)".into(),
     }
   }
 
@@ -591,12 +678,14 @@ impl Bridge {
         self.opts.program.display()
       )));
     }
-    if !self.opts.token.is_file() {
+    if !self.opts.signed_in() {
       return Err(Error::Api {
         provider: KIND,
         status: 401,
         kind: "not signed in".into(),
-        message: "sign in to Google Antigravity by running `agy` on this machine".into(),
+        message: "not signed in to Google Antigravity: run `stitch auth login antigravity` \
+                  on this machine"
+          .into(),
       });
     }
     Ok(())
@@ -679,19 +768,21 @@ impl Bridge {
       .cloned()
   }
 
-  /// What every process shares: the sign-in token linked, the scratch
-  /// workspace trusted, and so agy's conversations (a session made in one
-  /// process resumes in another), all in `home/.gemini/antigravity-cli`.
+  /// What every process shares: the sign-in token linked (when agy wrote
+  /// one), the scratch workspace trusted, and so agy's conversations (a
+  /// session made in one process resumes in another), all in
+  /// `home/.gemini/antigravity-cli`.
   fn write_shared(&self) -> Result<PathBuf> {
     let cli = self.home().join(".gemini/antigravity-cli");
     for d in [&cli, &self.work()] {
       std::fs::create_dir_all(d).map_err(|e| io_error(d, e))?;
     }
     let link = cli.join("antigravity-oauth-token");
-    if std::fs::read_link(&link).ok().as_deref() != Some(self.opts.token.as_path()) {
+    if self.opts.token.is_file() {
+      link_to(&self.opts.token, &link)?;
+    } else {
+      // No dangling link: a sign-in in the Keychain has no file.
       let _ = std::fs::remove_file(&link);
-      #[cfg(unix)]
-      std::os::unix::fs::symlink(&self.opts.token, &link).map_err(|e| io_error(&link, e))?;
     }
     write_json(
       cli.join("settings.json"),
@@ -703,18 +794,15 @@ impl Bridge {
   /// The home of the process for the tool set `key`: its own
   /// `.gemini/config` (the hook, and the MCP configuration naming exactly
   /// `tools` as eager, at `/mcp/<key>`), `.gemini/antigravity-cli` the
-  /// shared one. agy reads both from `$HOME`, once, when it starts.
+  /// shared one, `Library/Keychains` the sign-in home's (macOS). agy reads
+  /// them from `$HOME`, once, when it starts.
   fn write_home(&self, key: &str, tools: &[ToolDef], port: u16, token: &str) -> Result<PathBuf> {
     let shared = self.write_shared()?;
     let home = self.opts.dir.join("procs").join(key);
     let config = home.join(".gemini/config");
     std::fs::create_dir_all(&config).map_err(|e| io_error(&config, e))?;
-    let link = home.join(".gemini/antigravity-cli");
-    if std::fs::read_link(&link).ok().as_deref() != Some(shared.as_path()) {
-      let _ = std::fs::remove_file(&link);
-      #[cfg(unix)]
-      std::os::unix::fs::symlink(&shared, &link).map_err(|e| io_error(&link, e))?;
-    }
+    link_to(&shared, &home.join(".gemini/antigravity-cli"))?;
+    link_keychains(&self.opts, &home)?;
     write_json(
       config.join("hooks.json"),
       json!({"stitch-gate": {"PreToolUse": [{"matcher": "*", "hooks": [
@@ -1584,6 +1672,80 @@ mod tests {
       .collect();
     // 57K in all: one 4K browser tool is enough.
     assert_eq!(lazy, ["browser_00"]);
+  }
+
+  /// Options over a scratch sign-in home with Keychains (as on macOS) and
+  /// no token file, the Keychain probe `keychain`, agy "installed".
+  fn keychain_opts(dir: &Path, keychain: fn() -> bool) -> Options {
+    let sign_in_home = dir.join("user");
+    std::fs::create_dir_all(keychains_in(&sign_in_home)).unwrap();
+    let program = dir.join("agy");
+    std::fs::write(&program, "").unwrap();
+    Options {
+      program,
+      token: token_in(&sign_in_home),
+      sign_in_home,
+      keychain,
+      ..Options::new(&dir.join("data"))
+    }
+  }
+
+  /// agy on macOS keeps its sign-in in the Keychain and writes no token:
+  /// signed in all the same, and each process's home finds the Keychains
+  /// (no token link left dangling).
+  #[cfg(unix)]
+  #[test]
+  fn a_sign_in_in_the_keychain_is_signed_in_and_linked() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = keychain_opts(dir.path(), || true);
+    assert_eq!(opts.sign_in(), Some(SignIn::Keychain));
+    assert_eq!(opts.status(), "signed in through agy (macOS Keychain)");
+    let bridge = Bridge::new(opts.clone());
+    bridge.ready().unwrap();
+    let home = bridge
+      .write_home("k", &[tool("spawn", 10)], 1234, "tok")
+      .unwrap();
+    let link = home.join("Library/Keychains");
+    assert_eq!(
+      std::fs::read_link(&link).unwrap(),
+      keychains_in(&opts.sign_in_home)
+    );
+    // Again: the link stands as it is.
+    bridge
+      .write_home("k", &[tool("spawn", 10)], 1234, "tok")
+      .unwrap();
+    assert_eq!(
+      std::fs::read_link(&link).unwrap(),
+      keychains_in(&opts.sign_in_home)
+    );
+    let token_link = bridge
+      .home()
+      .join(".gemini/antigravity-cli/antigravity-oauth-token");
+    assert!(std::fs::symlink_metadata(&token_link).is_err());
+
+    // A token file, written later, is linked.
+    std::fs::create_dir_all(opts.token.parent().unwrap()).unwrap();
+    std::fs::write(&opts.token, "{}").unwrap();
+    assert_eq!(opts.sign_in(), Some(SignIn::Token));
+    bridge
+      .write_home("k", &[tool("spawn", 10)], 1234, "tok")
+      .unwrap();
+    assert_eq!(std::fs::read_link(&token_link).unwrap(), opts.token);
+  }
+
+  #[test]
+  fn no_token_and_no_keychain_item_is_not_signed_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = keychain_opts(dir.path(), || false);
+    assert_eq!(opts.sign_in(), None);
+    let err = Bridge::new(opts).ready().unwrap_err().to_string();
+    assert!(err.contains("stitch auth login antigravity"), "{err}");
+    // A home with no Keychains is not asked about them.
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = keychain_opts(dir.path(), || true);
+    std::fs::remove_dir_all(keychains_in(&opts.sign_in_home)).unwrap();
+    opts.keychain = || panic!("asked the Keychain");
+    assert_eq!(opts.sign_in(), None);
   }
 
   #[test]

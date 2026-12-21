@@ -183,11 +183,15 @@ pub(crate) async fn generate(opts: &Options, r: &ImageRequest) -> Result<Generat
     std::fs::create_dir_all(d).map_err(|e| io_error(d, e))?;
   }
 
-  let token_link = cli.join("antigravity-oauth-token");
-  #[cfg(unix)]
-  std::os::unix::fs::symlink(&opts.token, &token_link).map_err(|e| io_error(&token_link, e))?;
-  #[cfg(not(unix))]
-  std::fs::copy(&opts.token, &token_link).map_err(|e| io_error(&token_link, e))?;
+  // The sign-in: the token file when agy wrote one, the Keychains on macOS.
+  if opts.token.is_file() {
+    let token_link = cli.join("antigravity-oauth-token");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&opts.token, &token_link).map_err(|e| io_error(&token_link, e))?;
+    #[cfg(not(unix))]
+    std::fs::copy(&opts.token, &token_link).map_err(|e| io_error(&token_link, e))?;
+  }
+  crate::link_keychains(opts, &home)?;
 
   let settings = serde_json::to_vec_pretty(&json!({"trustedWorkspaces": [&work]}))
     .map_err(|e| protocol(e.to_string()))?;

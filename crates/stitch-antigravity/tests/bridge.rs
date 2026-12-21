@@ -122,6 +122,7 @@ impl Env {
       env: vec![("FAKE_AGY".into(), "1".into())],
       token,
       sign_in_home: data.clone(),
+      keychain: || false,
       hook: "true".into(),
     };
     Env {

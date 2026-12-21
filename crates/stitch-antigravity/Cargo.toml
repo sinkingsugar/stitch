@@ -21,6 +21,10 @@ serde_json = "1.0.154"
 stitch-providers = { version = "0.1.0", path = "../stitch-providers" }
 tokio = { version = "1.53.2", features = ["rt", "macros", "net", "io-util", "sync", "time", "process", "fs"] }
 
+# agy on macOS keeps its sign-in in the login Keychain: its item looked for.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+
 [dev-dependencies]
 tempfile = "3.27.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }

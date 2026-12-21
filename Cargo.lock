@@ -7869,6 +7869,7 @@ dependencies = [
  "hyper-util",
  "image",
  "rand 0.10.3",
+ "security-framework",
  "serde",
  "serde_json",
  "stitch-providers",
