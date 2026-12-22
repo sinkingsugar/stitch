@@ -605,23 +605,23 @@ override** settings; choose None to inherit the thread/synced default.
 
 With nothing set, a node uses a built-in pair for the first provider it has
 credentials for (signed-in subscriptions first, then API keys; anthropic,
-openai, gemini, grok, kimi, deepseek, openrouter): anthropic `claude-opus-5-5` and
-`claude-sonnet-5-5`, openai `gpt-5.6-sol` (quick is the same), gemini
+openai, gemini, grok, kimi, deepseek, openrouter): anthropic `claude-opus-5-6` and
+`claude-sonnet-5-6`, openai `gpt-5.6-sol` (quick is the same), gemini
 `gemini-3.1-pro-preview` and `gemini-3.5-flash`, kimi `kimi-k3.1-pro` and
 `kimi-k2.7-code`, deepseek `deepseek-v4-pro` and `deepseek-flash`, openrouter
-`anthropic/claude-opus-5.5` and `anthropic/claude-sonnet-5.5`. Quick is the table's only when the
+`anthropic/claude-opus-5.6` and `anthropic/claude-sonnet-5.6`. Quick is the table's only when the
 default is that provider's own (a Haiku default keeps Haiku as quick). A model
 marked `--reserved` is skipped. `stitch model ls` marks them `(built-in)`;
 signing in or out changes them at once. A node with no credentials says
-`anthropic/claude-opus-5-5`.
+`anthropic/claude-opus-5-6`.
 
 Other providers and this node's own models, in `config.toml` (restart after).
 Unset by default; when set, they win on this node over the synced ones
 (`stitch model default|quick`), a project's `[models]` still winning in it:
 
 ```toml
-default_model = "anthropic/claude-opus-5-5"   # this node's default
-quick_model = "anthropic/claude-sonnet-5-5"   # this node's quick model
+default_model = "anthropic/claude-opus-5-6"   # this node's default
+quick_model = "anthropic/claude-sonnet-5-6"   # this node's quick model
 
 [providers.ollama]
 kind = "openai"                  # Chat Completions; or "anthropic", "responses", "gemini"
@@ -653,8 +653,8 @@ To verify, use one of these:
 
 **Prompt caching** is on, per node in `config.toml` (restart with
 `stitch node restart` after changing it). Anthropic caches for five minutes by
-default (`1.25×` input on writes, `0.1×` on reads — `0.05×` on Opus 5.5,
-`0.025×` on Fable 5.1/5.2). Setting `cache_ttl = "1h"` keeps a thread's prompt
+default (`1.25×` input on writes, `0.1×` on reads — `0.05×` on Opus 5.5/5.6
+and Sonnet 5.5/5.6, `0.025×` on Fable 5.1/5.2). Setting `cache_ttl = "1h"` keeps a thread's prompt
 cached for an hour (`2×` input on writes, reads the same):
 
 ```toml

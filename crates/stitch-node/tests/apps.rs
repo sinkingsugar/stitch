@@ -69,7 +69,7 @@ fn tool_use(id: &str, name: &str, input: Value) -> String {
   sse(vec![
     (
       "message_start",
-      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50}}}),
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-6", "usage": {"input_tokens": 50}}}),
     ),
     (
       "content_block_start",
@@ -95,7 +95,7 @@ fn answer(text: &str) -> String {
   sse(vec![
     (
       "message_start",
-      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 80}}}),
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-6", "usage": {"input_tokens": 80}}}),
     ),
     (
       "content_block_start",

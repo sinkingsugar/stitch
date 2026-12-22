@@ -371,8 +371,8 @@ fn chosen(s: &Shared, place: Option<&Place>, role: &str) -> Option<String> {
 pub(crate) const BUILTIN: &[(&str, &str, Option<&str>, Option<&str>)] = &[
   (
     "anthropic",
-    "claude-opus-5-5",
-    Some("claude-sonnet-5-5"),
+    "claude-opus-5-6",
+    Some("claude-sonnet-5-6"),
     Some("claude-haiku-5-5"),
   ),
   // The tiers of OpenAI's `-luna`, `-sol` and `-terra` are not told
@@ -389,8 +389,8 @@ pub(crate) const BUILTIN: &[(&str, &str, Option<&str>, Option<&str>)] = &[
   // A router to every vendor's models: Claude's pair, by its IDs there.
   (
     "openrouter",
-    "anthropic/claude-opus-5.5",
-    Some("anthropic/claude-sonnet-5.5"),
+    "anthropic/claude-opus-5.6",
+    Some("anthropic/claude-sonnet-5.6"),
     None,
   ),
   // The Google Antigravity plan through agy (design §2.8, Antigravity):
@@ -1991,8 +1991,8 @@ mod tests {
   #[test]
   fn subscriptions_come_before_keys_then_the_fixed_order() {
     let both = [("anthropic", "subscription"), ("openai", "subscription")];
-    assert_eq!(pick(&both).0, "anthropic/claude-opus-5-5");
-    assert_eq!(pick(&both).1, "anthropic/claude-sonnet-5-5");
+    assert_eq!(pick(&both).0, "anthropic/claude-opus-5-6");
+    assert_eq!(pick(&both).1, "anthropic/claude-sonnet-5-6");
     let mixed = [("anthropic", "API key"), ("openai", "subscription")];
     assert_eq!(pick(&mixed).0, "openai/gpt-5.6-sol");
     let keys = [("deepseek", "API key"), ("gemini", "API key")];
@@ -2009,8 +2009,8 @@ mod tests {
     assert_eq!(
       pick(&[("openrouter", "API key")]),
       (
-        "openrouter/anthropic/claude-opus-5.5".into(),
-        "openrouter/anthropic/claude-sonnet-5.5".into()
+        "openrouter/anthropic/claude-opus-5.6".into(),
+        "openrouter/anthropic/claude-sonnet-5.6".into()
       )
     );
   }
@@ -2028,10 +2028,10 @@ mod tests {
     let ok = |m: &str| !reserved(&settings, m);
     let billing = [("anthropic", "subscription"), ("openai", "API key")];
     assert_eq!(pick_default(&billing, &ok).unwrap(), "openai/gpt-5.6-sol");
-    let (q, table) = pick_quick("anthropic/claude-opus-5-5", &|m| {
-      m != "anthropic/claude-sonnet-5-5"
+    let (q, table) = pick_quick("anthropic/claude-opus-5-6", &|m| {
+      m != "anthropic/claude-sonnet-5-6"
     });
-    assert_eq!((q.as_str(), table), ("anthropic/claude-opus-5-5", false));
+    assert_eq!((q.as_str(), table), ("anthropic/claude-opus-5-6", false));
   }
 
   #[test]
@@ -2072,19 +2072,19 @@ mod tests {
     assert_eq!((q.as_str(), table), ("deepseek/deepseek-flash", true));
     assert_eq!(pick_quick("ollama/x", &always).0, "ollama/x");
     // Only a provider's own table default gets the table quick.
-    for other in ["anthropic/claude-haiku-5-5", "anthropic/claude-opus-5"] {
+    for other in ["anthropic/claude-haiku-5-5", "anthropic/claude-opus-5-5"] {
       assert_eq!(pick_quick(other, &always), (other.to_owned(), false));
     }
     assert_eq!(
-      pick_quick("anthropic/claude-opus-5-5", &always).0,
-      "anthropic/claude-sonnet-5-5"
+      pick_quick("anthropic/claude-opus-5-6", &always).0,
+      "anthropic/claude-sonnet-5-6"
     );
   }
 
   #[test]
   fn a_models_family_is_its_names_first_word() {
-    assert_eq!(family("anthropic/claude-opus-5-5"), "claude");
-    assert_eq!(family("openrouter/anthropic/claude-opus-5.5"), "claude");
+    assert_eq!(family("anthropic/claude-opus-5-6"), "claude");
+    assert_eq!(family("openrouter/anthropic/claude-opus-5.6"), "claude");
     assert_eq!(family("antigravity/gemini-4-neon"), "gemini");
     assert_eq!(family("gemini/gemini-3.1-pro-preview"), "gemini");
     assert_eq!(family("openai/gpt-6.3-astra"), "gpt");

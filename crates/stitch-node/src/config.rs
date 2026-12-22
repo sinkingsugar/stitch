@@ -3,8 +3,8 @@
 //! ```toml
 //! node = "mbp"
 //! discovery = "n0"            # or "local": direct addresses only
-//! default_model = "anthropic/claude-opus-5-5"   # over the synced one
-//! quick_model = "anthropic/claude-sonnet-5-5"   # likewise
+//! default_model = "anthropic/claude-opus-5-6"   # over the synced one
+//! quick_model = "anthropic/claude-sonnet-5-6"   # likewise
 //!
 //! [providers.ollama]
 //! kind = "openai"
@@ -24,7 +24,7 @@ use crate::{Error, Result, keys};
 
 /// The model of a node with no default set and no provider with credentials
 /// (`modelset::BUILTIN` picks one when there is).
-pub const DEFAULT_MODEL: &str = "anthropic/claude-opus-5-5";
+pub const DEFAULT_MODEL: &str = "anthropic/claude-opus-5-6";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -1327,7 +1327,7 @@ mod tests {
     let (p, name, model) = c.resolve_using(None, |_, _| None).unwrap();
     assert_eq!(
       (p.kind(), name.as_str(), model.as_str()),
-      ("anthropic", "anthropic", "claude-opus-5-5")
+      ("anthropic", "anthropic", "claude-opus-5-6")
     );
     let (p, _, model) = c
       .resolve_using(Some("ollama/qwen3:32b"), |_, _| None)

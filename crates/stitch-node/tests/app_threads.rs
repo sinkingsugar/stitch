@@ -83,13 +83,13 @@ fn tool_use(id: &str, name: &str, input: Value) -> String {
   tool_use_of(id, name, input, 50)
 }
 
-/// A tool call whose step read `tokens` tokens (claude-opus-5-5: $4 a
+/// A tool call whose step read `tokens` tokens (claude-opus-5-6: $4 a
 /// million).
 fn tool_use_of(id: &str, name: &str, input: Value, tokens: u64) -> String {
   sse(vec![
     (
       "message_start",
-      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": tokens}}}),
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-6", "usage": {"input_tokens": tokens}}}),
     ),
     (
       "content_block_start",
@@ -115,7 +115,7 @@ fn answer(text: &str) -> String {
   sse(vec![
     (
       "message_start",
-      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 80}}}),
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-6", "usage": {"input_tokens": 80}}}),
     ),
     (
       "content_block_start",
@@ -170,6 +170,7 @@ fn setup(data: &Path, home: &Path, anthropic: &str, port: u16, yolo: bool) {
     ProviderConfig {
       kind: "anthropic".into(),
       base_url: Some(anthropic.into()),
+      context_window: Some(1_000_000),
       ..ProviderConfig::default()
     },
   );

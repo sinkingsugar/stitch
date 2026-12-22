@@ -33,11 +33,13 @@ const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 /// instead. Models without the check accept it and ignore it.
 const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 /// Models that accept `fallbacks: "default"` on the Claude API.
-const FALLBACK_MODELS: [&str; 5] = [
+const FALLBACK_MODELS: [&str; 7] = [
   "claude-fable-5-2",
   "claude-fable-5-1",
+  "claude-opus-5-6",
   "claude-opus-5-5",
   "claude-opus-5",
+  "claude-sonnet-5-6",
   "claude-sonnet-5-5",
 ];
 
@@ -806,5 +808,25 @@ mod tests {
       .collect();
     let raw = json!({"_raw": cut});
     assert_eq!(inputs, [&obj, &raw, &obj, &raw]);
+  }
+
+  #[test]
+  fn opus_5_6_and_sonnet_5_6_send_fallback_and_block_binding() {
+    let p = Anthropic::new("sk-ant-api-x");
+    for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+      let r = Request::new(model, vec![Message::user(vec![Content::Text("hi".into())])]);
+      let (body, headers) = p.body(&r);
+      assert_eq!(body["fallbacks"], "default", "{model}");
+      assert_eq!(
+        body["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block",
+        "{model}"
+      );
+      let beta = headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+      assert!(beta.contains(FALLBACK_BETA), "{model}: {beta}");
+      assert!(beta.contains(BINDING_BETA), "{model}: {beta}");
+    }
   }
 }

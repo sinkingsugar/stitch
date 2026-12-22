@@ -1,5 +1,5 @@
 //! Cost estimates for usage events, in USD, for models with known prices
-//! (list prices, October 2026: Anthropic's, Moonshot's Kimi, DeepSeek's).
+//! (list prices, December 2026: Anthropic's, Moonshot's Kimi, DeepSeek's).
 //! Each model's cache writes are priced as its provider bills them:
 //! Anthropic's at 1.25 times input for five minutes and twice for an
 //! hour, Kimi's at once and twice input, DeepSeek's not at all. Unknown
@@ -57,11 +57,12 @@ fn prices(model: &str) -> Option<Prices> {
     "claude-fable-5-2" | "claude-mythos-5-2" => claude(8.0, 40.0, 0.20),
     "claude-fable-5-1" | "claude-mythos-5-1" => claude(10.0, 50.0, 0.25),
     "claude-fable-5" => claude(10.0, 50.0, 1.0),
-    "claude-opus-5-5" => claude(4.0, 20.0, 0.20),
+    "claude-opus-5-6" | "claude-opus-5-5" => claude(4.0, 20.0, 0.20),
     "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" => {
       claude(5.0, 25.0, 0.50)
     }
-    "claude-sonnet-5-5" | "claude-sonnet-5" => claude(2.0, 10.0, 0.20),
+    "claude-sonnet-5-6" | "claude-sonnet-5-5" => claude(2.0, 10.0, 0.10),
+    "claude-sonnet-5" => claude(2.0, 10.0, 0.20),
     "claude-sonnet-4-6" => claude(3.0, 15.0, 0.30),
     "claude-haiku-5-5" => claude(0.10, 0.50, 0.01),
     "claude-haiku-4-5" => claude(1.0, 5.0, 0.10),
@@ -181,9 +182,24 @@ mod tests {
     let u = usage(0, 0, 0, 2_000_000, 1_000_000);
     // Claude: 1.25 and 2 times input.
     assert!(close(
+      estimate("claude-opus-5-6", &u).unwrap(),
+      4.0 * 1.25 + 8.0
+    ));
+    assert!(close(
       estimate("claude-opus-5-5", &u).unwrap(),
       4.0 * 1.25 + 8.0
     ));
+    let rw = usage(1_000_000, 1_000_000, 1_000_000, 0, 0);
+    assert!(close(
+      estimate("claude-opus-5-6", &rw).unwrap(),
+      4.0 + 20.0 + 0.20
+    ));
+    assert!(close(
+      estimate("claude-sonnet-5-6", &rw).unwrap(),
+      2.0 + 10.0 + 0.10
+    ));
+    assert_eq!(list_price("claude-opus-5-6"), Some((4.0, 20.0)));
+    assert_eq!(list_price("claude-sonnet-5-6"), Some((2.0, 10.0)));
     // Kimi: once and twice input.
     assert!(close(estimate("kimi-k3.1-pro", &u).unwrap(), 2.0 + 4.0));
     assert!(close(estimate("kimi-k3", &u).unwrap(), 3.0 + 6.0));

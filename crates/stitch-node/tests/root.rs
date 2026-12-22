@@ -4009,7 +4009,7 @@ async fn incomplete_quick_summaries_fall_back_but_explicit_overrides_do_not() {
       );
     } else {
       assert!(matches!(result.unwrap(), Reply::Forked(_)));
-      assert_eq!(sent.lock().unwrap()[2]["model"], "claude-opus-5-5");
+      assert_eq!(sent.lock().unwrap()[2]["model"], "claude-opus-5-6");
     }
     assert_eq!(sent.lock().unwrap()[1]["model"], "claude-haiku-5-5");
     c.request(&Request::Stop).await.unwrap();
@@ -4067,7 +4067,7 @@ async fn summaries_keep_the_full_source_when_quick_has_too_little_context() {
   .unwrap();
   let summary = sent.lock().unwrap()[1].clone();
   assert_eq!(
-    summary["model"], "claude-opus-5-5",
+    summary["model"], "claude-opus-5-6",
     "skip the undersized quick model"
   );
   assert!(
@@ -4144,7 +4144,7 @@ async fn a_compaction_as_the_model_is_switched_summarizes_on_the_one_picked() {
   assert_ne!(first, second, "it went on in a new thread");
   let sent = sent.lock().unwrap().clone();
   assert_eq!(
-    sent[0]["model"], "claude-opus-5-5",
+    sent[0]["model"], "claude-opus-5-6",
     "the first turn: the default"
   );
   assert_eq!(sent[1]["model"], "m", "the summary: the model picked");
