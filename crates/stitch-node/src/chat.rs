@@ -1345,6 +1345,25 @@ pub(crate) fn is_failed(e: &Event) -> bool {
   matches!(e, Event::Other(v) if v.get("t").and_then(Value::as_str) == Some("failed"))
 }
 
+/// A `refusal` event (the model declined; nothing of its reply is kept)
+/// as the notice every client shows; `None` for any other event.
+pub(crate) fn refusal_shown(e: &Event) -> Option<String> {
+  let Event::Other(v) = e else {
+    return None;
+  };
+  if v.get("t").and_then(Value::as_str) != Some("refusal") {
+    return None;
+  }
+  let text = |k: &str| v.get(k).and_then(Value::as_str);
+  let model = text("model").unwrap_or("The model");
+  let category = text("category")
+    .map(|c| format!(" ({c})"))
+    .unwrap_or_default();
+  Some(format!(
+    "{model} declined to answer{category}. No reply was kept."
+  ))
+}
+
 /// A thread's last turn that never ended (`unfinished`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unfinished {
@@ -4674,6 +4693,9 @@ pub struct Shown {
   pub actions: Vec<crate::actions::Action>,
   /// A tool call's ID, on its `tool` entry: a set's, which a press names.
   pub call: Option<String>,
+  /// A `failed` entry that is a declined reply (`refusal_shown`), which
+  /// `read_thread` says under the message before it.
+  pub refusal: bool,
   /// A press of one of those buttons (who `press`; `text` its line).
   pub press: Option<crate::actions::Press>,
   /// A `compacted` divider's compaction (design §2.15).
@@ -5355,8 +5377,11 @@ fn push_shown(e: Event, out: &mut Vec<Shown>) {
       };
       out.push(Shown::of(if r.ok { "output" } else { "error" }, shown));
     }
-    Event::Other(v) if v.get("t").and_then(Value::as_str) == Some("refusal") => {
-      out.push(Shown::of("refusal", v.to_string()));
+    // A declined reply: a failure notice, as a failed call's.
+    ref e if refusal_shown(e).is_some() => {
+      let mut shown = Shown::of("failed", refusal_shown(e).unwrap_or_default());
+      shown.refusal = true;
+      out.push(shown);
     }
     // A room's note (design §2.27: a participant's question settled):
     // a quiet line, no message.

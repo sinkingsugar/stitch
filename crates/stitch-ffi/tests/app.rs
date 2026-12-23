@@ -205,3 +205,58 @@ fn a_sign_in_shows_its_page_and_is_cancelled_when_closed() {
   );
   wait(stitch.stop()).unwrap();
 }
+
+/// A declined reply is a `failed` entry in the app's transcript, as other
+/// turn failures are (issue ku4k).
+#[test]
+fn a_refusal_reads_as_a_failure_notice() {
+  use stitch_records::{Author, Draft, Event, NodeName, kinds};
+
+  let dir = tempfile::tempdir().unwrap();
+  let data = dir.path().join("data");
+  Config {
+    discovery: Some("local".into()),
+    sync_interval_secs: Some(0),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
+    ..Config::default()
+  }
+  .save(&data)
+  .unwrap();
+  let stitch = Stitch::open(data.display().to_string(), "phone".into()).unwrap();
+  wait(stitch.stop()).unwrap();
+  drop(stitch);
+
+  let node: NodeName = "phone".parse().unwrap();
+  let root = stitch_store::RecordRoot::open(&data.join("home")).unwrap();
+  let draft = Draft::new(kinds::THREAD, Author::user(node.clone()))
+    .unwrap()
+    .body("# Declined\n");
+  let thread = root.publish(&node, draft).unwrap().id;
+  let refusal = Event::Other(serde_json::json!({
+    "t": "refusal",
+    "at": "2026-12-23T09:52:44Z",
+    "model": "claude-opus-5-6",
+    "category": null,
+  }));
+  root
+    .publish_segment(&node, &thread, None, None, vec![refusal])
+    .unwrap();
+  stitch_store::Index::open(&data.join("index.sqlite"))
+    .unwrap()
+    .refresh(&root)
+    .unwrap();
+
+  let stitch = Stitch::open(data.display().to_string(), "phone".into()).unwrap();
+  let entries = wait(stitch.clone().transcript(thread.to_string())).unwrap();
+  assert_eq!(entries.len(), 1);
+  assert_eq!(entries[0].who, "failed");
+  assert_eq!(
+    entries[0].text,
+    "claude-opus-5-6 declined to answer. No reply was kept."
+  );
+  assert!(entries[0].id.is_none());
+  wait(stitch.stop()).unwrap();
+}

@@ -2358,7 +2358,8 @@ fn messages(s: &Arc<Shared>, first: &RecordId, after: i64) -> Response {
 /// wake}]`) and `set` (its ID, which a press names); a press of one is
 /// `{n, kind: "press", at, text, set, item, label, tool, ok, output,
 /// wake}`; a turn whose model call failed is `{n, kind: "failed", at,
-/// text}` (why, as `crate::failed` says it); a room's note (a
+/// text}` (why, as `crate::failed` says it; a declined reply is one too,
+/// `chat::refusal_shown`); a room's note (a
 /// participant's question settled, design §2.27) `{n, kind: "note", at,
 /// text}`. `n`
 /// numbers the lineage's events; `after` skips those up to it; `next` is
@@ -2737,6 +2738,17 @@ pub(crate) fn transcript(s: &Arc<Shared>, thread: &RecordId, window: Window) -> 
           "kind": "failed",
           "at": v.get("at").and_then(Value::as_str).unwrap_or_default(),
           "text": crate::failed::shown(&e),
+        }));
+      }
+      // A declined reply: the same notice to the web client.
+      ref e if crate::chat::refusal_shown(e).is_some() => {
+        let Event::Other(v) = e else { continue };
+        out.push(json!({
+          "n": n,
+          "inherited": inherited.contains(&n),
+          "kind": "failed",
+          "at": v.get("at").and_then(Value::as_str).unwrap_or_default(),
+          "text": crate::chat::refusal_shown(e).unwrap_or_default(),
         }));
       }
       _ => {}

@@ -1222,3 +1222,87 @@ async fn a_spawned_threads_goal_carries_its_scopes() {
   ));
   node_handle.wait().await.unwrap();
 }
+
+/// `read_thread` says a declined reply under the message it followed, with
+/// calls folded, and counts no message for it (issue ku4k).
+#[tokio::test(flavor = "multi_thread")]
+async fn read_thread_shows_refusals_without_numbering_them() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (data, home) = (d.join("data"), d.join("home"));
+  std::fs::create_dir_all(&home).unwrap();
+  let root = home_root(&home);
+  let node: NodeName = "mbp".parse().unwrap();
+  let refusal = |t: &str| {
+    Event::Other(json!({
+      "t": "refusal",
+      "at": at(t).to_string(),
+      "model": "claude-opus-5-6",
+      "category": "general_harms",
+    }))
+  };
+  let mut events = vec![
+    msg("m1", Who::User, "10:00:00", "Look at it."),
+    msg("m2", Who::Assistant, "10:00:05", "Looking."),
+    Event::ToolCall(ToolCall {
+      id: "c1".into(),
+      at: at("10:00:06"),
+      name: "view_file".into(),
+      input: json!({"path": "x.png"}),
+    }),
+    Event::ToolResult(ToolResult {
+      id: "c1".into(),
+      at: at("10:00:07"),
+      ok: true,
+      output: json!({"text": "an image"}),
+    }),
+  ];
+  let mut image = msg("m3", Who::User, "10:00:08", "From view_file (call c1):");
+  if let Event::Msg(m) = &mut image {
+    m.from = Some("tool".into());
+  }
+  events.push(image);
+  events.push(refusal("10:00:09"));
+  events.push(msg("m4", Who::User, "10:01:00", "Well?"));
+  events.push(refusal("10:01:05"));
+  let target = thread(&root, &node, "Declined", None, None, events);
+  let (base, sent) = serve(vec![
+    tool_call("r1", "read_thread", json!({"thread": target.to_string()})),
+    tool_call(
+      "r2",
+      "read_thread",
+      json!({"thread": target.to_string(), "from": 4, "limit": 1}),
+    ),
+    answer("Read."),
+  ])
+  .await;
+  setup(&data, &home, &base);
+  let node_handle = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  c.chat(&chat(None, "Read it", vec![]), |_| None)
+    .await
+    .unwrap();
+
+  let requests = sent.lock().unwrap().clone();
+  let whole = tool_results(&requests[1]).remove(0);
+  let notice = "  ! claude-opus-5-6 declined to answer (general_harms). No reply was kept.\n";
+  assert!(whole.contains("Messages 1–4 of 4"), "{whole}");
+  assert_eq!(whole.matches(notice).count(), 2, "{whole}");
+  let after = |id: &str| {
+    let from = whole.find(&format!("[{target}#{id}]")).unwrap();
+    let rest = &whole[from + 1..];
+    rest[..rest.find(&format!("[{target}#")).unwrap_or(rest.len())].to_owned()
+  };
+  assert!(after("m2").contains("1 tool call") && !after("m2").contains(notice));
+  assert!(after("m3").contains(notice), "{whole}");
+  assert!(after("m4").contains(notice), "{whole}");
+  let last = tool_results(&requests[2]).pop().unwrap();
+  assert!(last.contains("Messages 4–4 of 4"), "{last}");
+  assert_eq!(last.matches(notice).count(), 1, "{last}");
+
+  assert!(matches!(
+    c.request(&Request::Stop).await.unwrap(),
+    Reply::Ok
+  ));
+  node_handle.wait().await.unwrap();
+}

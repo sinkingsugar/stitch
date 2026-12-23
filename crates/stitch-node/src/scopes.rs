@@ -1230,6 +1230,8 @@ fn sendable(media_type: &str) -> bool {
 struct Entry<'a> {
   msg: &'a Shown,
   calls: Vec<(&'a Shown, Option<&'a Shown>)>,
+  /// Replies declined after it (`chat::Shown::refusal`).
+  refusals: Vec<&'a Shown>,
 }
 
 fn head_tail(text: &str, max: usize) -> String {
@@ -1374,6 +1376,8 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<ThreadRead> {
   let shown = chat::transcript_shown(&ctx, &thread, None)?;
   let mut entries: Vec<Entry<'_>> = Vec::new();
   let mut context: Vec<&Shown> = Vec::new();
+  // Declined replies before any message.
+  let mut orphans: Vec<&Shown> = Vec::new();
   for e in &shown {
     match e.who.as_str() {
       "tool" => {
@@ -1389,9 +1393,15 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<ThreadRead> {
         }
       }
       "fork" | "compacted" => context.push(e),
+      // Said under the message before it, never one of the numbered.
+      "failed" if e.refusal => match entries.last_mut() {
+        Some(last) => last.refusals.push(e),
+        None => orphans.push(e),
+      },
       _ if e.id.is_some() => entries.push(Entry {
         msg: e,
         calls: Vec::new(),
+        refusals: Vec::new(),
       }),
       _ => {}
     }
@@ -1417,6 +1427,11 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<ThreadRead> {
     && let Some(c) = context.first()
   {
     out.push_str(&format!("\n[context] {}\n", head_tail(&c.text, 1_500)));
+  }
+  if start == 0 {
+    for r in &orphans {
+      out.push_str(&format!("\n  ! {}\n", r.text));
+    }
   }
   if total == 0 {
     out.push_str("\nNo messages yet.\n");
@@ -1468,9 +1483,6 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<ThreadRead> {
     for a in &e.msg.attachments {
       out.push_str(&format!("  {}\n", attachment_line(&state.blobs, a)));
     }
-    if e.calls.is_empty() {
-      continue;
-    }
     if i.include_tools {
       for (c, r) in &e.calls {
         out.push_str(&format!("  · {}\n", clip(&c.text, READ_TOOL)));
@@ -1479,7 +1491,7 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<ThreadRead> {
           out.push_str(&format!("    → {tag}{}\n", head_tail(&r.text, READ_TOOL)));
         }
       }
-    } else {
+    } else if !e.calls.is_empty() {
       let names: Vec<String> = e
         .calls
         .iter()
@@ -1493,6 +1505,9 @@ pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<ThreadRead> {
         names.join("; "),
         if e.calls.len() > 6 { "; …" } else { "" }
       ));
+    }
+    for r in &e.refusals {
+      out.push_str(&format!("  ! {}\n", r.text));
     }
   }
   let mut hints = Vec::new();
@@ -1737,10 +1752,12 @@ mod tests {
       Entry {
         msg: &m1,
         calls: Vec::new(),
+        refusals: Vec::new(),
       },
       Entry {
         msg: &m2,
         calls: Vec::new(),
+        refusals: Vec::new(),
       },
     ];
     let picked: Vec<&Entry<'_>> = entries.iter().collect();

@@ -490,3 +490,94 @@ async fn a_failing_request_is_answered_and_the_connection_goes_on() {
   }
   node.stop().await.unwrap();
 }
+
+/// A declined reply with no text (issue ku4k) reads in the web transcript
+/// as a failure notice; the model's history and message IDs do not change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_shows_in_the_transcript_and_not_in_history() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let refusal = anthropic_refusal()
+    .replace("claude-opus-5-5", "claude-opus-5-6")
+    .replace("cyber", "general_harms");
+  let (anthropic, sent) = serve(vec![
+    anthropic_reply("One.", "sig-1"),
+    refusal,
+    anthropic_reply("Three.", "sig-3"),
+  ])
+  .await;
+  let (openai, _) = serve(vec![]).await;
+  let data = d.join("mbp");
+  setup(&data, "mbp", &d.join("home"), &anthropic, &openai);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  let mut thread = None;
+  for text in ["first", "second", "third"] {
+    let Reply::ChatDone { thread: t, .. } = c
+      .chat(&chat(thread.as_deref(), text, vec![], None), |_| None)
+      .await
+      .unwrap()
+    else {
+      panic!()
+    };
+    thread = Some(t);
+  }
+  let thread = thread.unwrap();
+
+  let read = |tail| Request::Transcript {
+    thread: thread.clone(),
+    after: None,
+    before: None,
+    tail,
+  };
+  let Reply::Lines(l) = c.request(&read(None)).await.unwrap() else {
+    panic!()
+  };
+  let all: serde_json::Value = serde_json::from_str(&l[0]).unwrap();
+  let entries = all["entries"].as_array().unwrap();
+  let kinds: Vec<&str> = entries
+    .iter()
+    .map(|e| e["kind"].as_str().unwrap())
+    .collect();
+  assert_eq!(
+    kinds,
+    ["user", "assistant", "user", "failed", "user", "assistant"],
+    "{all}"
+  );
+  let notice = &entries[3];
+  assert_eq!(
+    notice["text"],
+    "claude-opus-5-6 declined to answer (general_harms). No reply was kept."
+  );
+  assert!(
+    notice["id"].is_null() && notice["at"].is_string(),
+    "{notice}"
+  );
+  let ids: Vec<&str> = entries.iter().filter_map(|e| e["id"].as_str()).collect();
+  assert_eq!(ids, ["m1", "m2", "m3", "m4", "m5"]);
+
+  // A window that starts at the notice.
+  let Reply::Lines(l) = c.request(&read(Some(3))).await.unwrap() else {
+    panic!()
+  };
+  let tail: serde_json::Value = serde_json::from_str(&l[0]).unwrap();
+  assert_eq!(tail["entries"][0], *notice, "{tail}");
+
+  let body = sent.lock().unwrap()[2].clone();
+  let history = body["messages"].to_string();
+  assert!(!history.contains("declined to answer"), "{history}");
+  let roles: Vec<&str> = body["messages"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|m| m["role"].as_str().unwrap())
+    .collect();
+  assert_eq!(roles, ["user", "assistant", "user", "user"], "{history}");
+
+  assert!(matches!(
+    c.request(&Request::Stop).await.unwrap(),
+    Reply::Ok
+  ));
+  node.wait().await.unwrap();
+}
