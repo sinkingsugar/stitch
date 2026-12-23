@@ -2303,7 +2303,7 @@ async fn goes_on_compacted(
   };
   if let Some(owner) = crate::apps::threads::owner_of(s, thread) {
     let place = s.thread_place(thread).ok().map(|(_, p)| p);
-    if !crate::apps::threads::may_spend(s, &owner, place.as_ref()).await {
+    if !crate::apps::threads::may_spend(s, &owner, place.as_ref(), full_model).await {
       return Midway::No;
     }
   }
@@ -3260,10 +3260,10 @@ pub(crate) fn turn_with(
     };
     let place = s.thread_place(&thread).ok().map(|(_, p)| p);
     let model = crate::modelset::named(&s, place.as_ref(), own.as_deref()).await;
-    // An app's thread compacts only while its grant stands and its
-    // family has money left today (the summary is counted to it).
+    // An app's thread compacts only while its grant stands and (for
+    // API-billed models) its family has money left today.
     let may_compact = match crate::apps::threads::owner_of(&s, &thread) {
-      Some(owner) => crate::apps::threads::may_spend(&s, &owner, place.as_ref()).await,
+      Some(owner) => crate::apps::threads::may_spend(&s, &owner, place.as_ref(), &model).await,
       None => true,
     };
     // Nothing left of its budget (its chain's, or what it was given): no

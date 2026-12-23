@@ -426,8 +426,9 @@
       });
     },
     // {threads: [{id, title, goal, state, outcome, place, cost, last_words,
-    // …}], spent_today, daily_usd, concurrent, at_work}; state is working,
-    // approval (waiting on the user), idle, done or cancelled.
+    // …}], spent_today, daily_usd, concurrent, at_work}; daily_usd is null
+    // when all declared models use a subscription or local inference; state is
+    // working, approval (waiting on the user), idle, done or cancelled.
     list: function () { return call('GET', ''); },
     get: function (t) { return call('GET', '/' + id(t)); },
     // A message to one of its threads: woven into its turn at work, else

@@ -949,7 +949,7 @@ pub(crate) async fn request(
       allow,
       needs,
     } => {
-      let said = threads::allow(s, &app, thread.as_deref(), allow, needs.as_deref())?;
+      let said = threads::allow(s, &app, thread.as_deref(), allow, needs.as_deref()).await?;
       // The grant syncs with the app's conversation at once.
       if let Some(t) = said.0.as_ref().and_then(|t| s.thread_place(t).ok()) {
         let s = s.clone();

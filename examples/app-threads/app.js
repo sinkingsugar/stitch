@@ -117,7 +117,9 @@ async function refresh() {
     const r = await stitch.threads.list();
     rows = {};
     r.threads.forEach((t) => { rows[t.id] = t; });
-    $('spend').textContent = `$${(r.spent_today || 0).toFixed(2)} of $${r.daily_usd} today`;
+    $('spend').textContent = r.daily_usd == null
+      ? 'no USD limit'
+      : `$${(r.spent_today || 0).toFixed(2)} of $${r.daily_usd} today`;
     showGrant(null);
     if (!current && projects.length) { await open(projects[projects.length - 1].thread); return; }
     renderSide();

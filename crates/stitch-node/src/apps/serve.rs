@@ -326,13 +326,13 @@ async fn file(s: &Arc<Shared>, o: &Opened, path: &str, client: Client) -> Respon
         .unwrap_or_default(),
       None => BTreeMap::new(),
     };
-    bytes = with_bridge(&bytes, &start(s, o, &thread_state), o, client);
+    bytes = with_bridge(&bytes, &start(s, o, &thread_state).await, o, client);
   }
   Response::new(200, media_type, bytes).header("Cache-Control", "no-cache")
 }
 
 /// What the bridge starts with.
-fn start(s: &Arc<Shared>, o: &Opened, state: &BTreeMap<String, String>) -> Value {
+async fn start(s: &Arc<Shared>, o: &Opened, state: &BTreeMap<String, String>) -> Value {
   json!({
     "name": o.m.name,
     "version": &o.manifest.hex()[..8],
@@ -341,14 +341,14 @@ fn start(s: &Arc<Shared>, o: &Opened, state: &BTreeMap<String, String>) -> Value
     "state": state,
     "generation": s.apps.generation(),
     "live": live_said(s, o),
-    "threads": threads_said(s, o),
+    "threads": threads_said(s, o).await,
   })
 }
 
 /// Where an app stands for threads of its own, with the generation its
 /// long poll waits past when it may run them.
-fn threads_said(s: &Arc<Shared>, o: &Opened) -> Value {
-  let mut v = super::threads::said(s, &o.m);
+async fn threads_said(s: &Arc<Shared>, o: &Opened) -> Value {
+  let mut v = super::threads::said(s, &o.m).await;
   if v["consent"] != "none"
     && let Some(t) = &o.m.thread
   {
@@ -671,7 +671,7 @@ async fn api(s: &Arc<Shared>, o: &Opened, api: &str, query: &str, req: &Request)
         "state": st,
         "generation": generation,
         "live": live_said(s, o),
-        "threads": threads_said(s, o),
+        "threads": threads_said(s, o).await,
       }))
     }
     ("report", true) => {

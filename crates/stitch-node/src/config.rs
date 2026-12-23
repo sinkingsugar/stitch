@@ -922,8 +922,17 @@ impl Config {
   }
 
   /// How `provider`'s calls are billed here, as `resolve_authenticated`
-  /// picks: `subscription`, `API key`, or `none`.
+  /// picks: `subscription`, `API key`, `this node (no charge)`, or `none`.
   pub async fn billing(&self, data: &Path, provider: &str) -> &'static str {
+    if let Some(e) = crate::embedded::supplied(data) {
+      let probe = format!("{provider}/_");
+      return match e.resolve(&probe) {
+        Ok((p, _, _)) if p.is_subscription() => "subscription",
+        Ok((p, _, _)) if !p.metered() => "this node (no charge)",
+        Ok(_) => "API key",
+        Err(_) => "none",
+      };
+    }
     let Some(cfg) = self.provider_config(provider) else {
       return "none";
     };
@@ -951,6 +960,53 @@ impl Config {
     } else {
       "none"
     }
+  }
+
+  /// Whether calls to `full` (`provider/model`) run without per-token USD
+  /// billing here: a signed-in subscription (Anthropic/OpenAI/Grok OAuth,
+  /// Antigravity), a local model on this node, or an embedded provider that
+  /// says it is a subscription or unmetered.
+  pub async fn is_unmetered(&self, data: &Path, full: &str) -> bool {
+    if let Some(e) = crate::embedded::supplied(data) {
+      return e
+        .resolve(full)
+        .is_ok_and(|(p, _, _)| p.is_subscription() || !p.metered());
+    }
+    let provider = full.split_once('/').map_or(full, |(p, _)| p);
+    let Some(cfg) = self.provider_config(provider) else {
+      return false;
+    };
+    if cfg.kind == crate::local::KIND || cfg.kind == ANTIGRAVITY {
+      return true;
+    }
+    if let Some(service) = subscription_service(provider, &cfg)
+      && matches!(crate::auth::signed_in(data, service).await, Ok(true))
+    {
+      return true;
+    }
+    false
+  }
+
+  /// Synchronous counterpart of [`Self::is_unmetered`].
+  pub fn is_unmetered_sync(&self, data: &Path, full: &str) -> bool {
+    if let Some(e) = crate::embedded::supplied(data) {
+      return e
+        .resolve(full)
+        .is_ok_and(|(p, _, _)| p.is_subscription() || !p.metered());
+    }
+    let provider = full.split_once('/').map_or(full, |(p, _)| p);
+    let Some(cfg) = self.provider_config(provider) else {
+      return false;
+    };
+    if cfg.kind == crate::local::KIND || cfg.kind == ANTIGRAVITY {
+      return true;
+    }
+    if let Some(service) = subscription_service(provider, &cfg)
+      && crate::auth::signed_in_sync(data, service)
+    {
+      return true;
+    }
+    false
   }
 
   /// The provider and model for `model` (`provider/model`, or the default).
@@ -1534,6 +1590,77 @@ mod subscription_tests {
       cfg.kind = "unrelated".into();
       assert_eq!(subscription_service(name, &cfg), None);
     }
+  }
+
+  #[tokio::test]
+  async fn is_unmetered_detects_subscriptions_and_local_not_api_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    // Local and Antigravity are always unmetered.
+    assert!(cfg.is_unmetered(dir.path(), "local/qwen3").await);
+    assert!(cfg.is_unmetered_sync(dir.path(), "local/qwen3"));
+    assert!(
+      cfg
+        .is_unmetered(dir.path(), "antigravity/gemini-4-neon")
+        .await
+    );
+    assert!(cfg.is_unmetered_sync(dir.path(), "antigravity/gemini-4-neon"));
+
+    // Anthropic / OpenAI / Grok with API keys only are metered.
+    std::fs::write(
+      dir.path().join("credentials.toml"),
+      "anthropic = \"sk-a\"\nopenai = \"sk-o\"\ngrok = \"sk-g\"\n",
+    )
+    .unwrap();
+    for m in [
+      "anthropic/claude-opus-5-6",
+      "openai/gpt-6",
+      "grok/grok-4",
+      "gemini/gemini-3-flash",
+    ] {
+      assert!(!cfg.is_unmetered(dir.path(), m).await, "{m}");
+      assert!(!cfg.is_unmetered_sync(dir.path(), m), "{m}");
+    }
+
+    // Signing in with an OAuth subscription makes that provider unmetered.
+    let cred = serde_json::json!({
+      "keychain": false,
+      "credentials": {
+        "access_token": "tok",
+        "refresh_token": "ref",
+        "expires_at": u64::MAX,
+        "account_id": "acct"
+      }
+    });
+    for (svc, model) in [
+      ("anthropic", "anthropic/claude-opus-5-6"),
+      ("openai", "openai/gpt-6"),
+      ("grok", "grok/grok-4"),
+    ] {
+      std::fs::write(
+        dir.path().join(format!("oauth-{svc}.json")),
+        serde_json::to_vec(&cred).unwrap(),
+      )
+      .unwrap();
+      assert!(cfg.is_unmetered(dir.path(), model).await, "{model}");
+      assert!(cfg.is_unmetered_sync(dir.path(), model), "{model}");
+    }
+
+    // A custom endpoint never inherits OAuth and stays metered.
+    cfg.providers.insert(
+      "anthropic".into(),
+      ProviderConfig {
+        kind: "anthropic".into(),
+        base_url: Some("https://proxy.example.com".into()),
+        ..ProviderConfig::default()
+      },
+    );
+    assert!(
+      !cfg
+        .is_unmetered(dir.path(), "anthropic/claude-opus-5-6")
+        .await
+    );
+    assert!(!cfg.is_unmetered_sync(dir.path(), "anthropic/claude-opus-5-6"));
   }
 
   #[test]

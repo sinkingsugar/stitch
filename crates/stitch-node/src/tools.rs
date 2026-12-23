@@ -170,6 +170,10 @@ pub trait ToolRunner: Send + Sync {
   fn redact(&self, text: String) -> String {
     text
   }
+  /// Tells the runner whether the turn's provider runs without per-token
+  /// USD billing (a subscription or local model): an app's guard skips USD
+  /// caps and list-price metering for it.
+  fn set_unmetered(&self, _unmetered: bool) {}
   /// Before each model call: why the loop must stop instead, if it must
   /// (an app's thread past its grant or its family's money, design
   /// §2.22). Nothing by default.
@@ -1184,6 +1188,12 @@ impl ToolRunner for NodeTools {
     match &self.host {
       Some(h) => h.redact(text),
       None => text,
+    }
+  }
+
+  fn set_unmetered(&self, unmetered: bool) {
+    if let Some(g) = &self.guard {
+      g.set_unmetered(unmetered);
     }
   }
 

@@ -366,7 +366,7 @@ fn counted(
   usage: &stitch_providers::Usage,
   cost: Option<f64>,
 ) -> Option<f64> {
-  if cost.is_none() && provider.kind() == "anthropic" && provider.is_subscription() {
+  if cost.is_none() && provider.is_subscription() {
     return None;
   }
   if !provider.metered() {
@@ -525,11 +525,11 @@ async fn ask_summary(
     context_window: None,
   });
   // An app's thread: the summary is its family's spend too (design
-  // §2.22), at its price, or at the thread model's when unknown.
-  if let Some(owner) = crate::apps::threads::owner_of(s, thread) {
-    let usd = crate::pricing::priced(&response.model, &response.usage, response.cost)
-      .or_else(|| crate::pricing::priced(full, &response.usage, None))
-      .unwrap_or(0.0);
+  // §2.22), only when the summary model is metered (not on a subscription
+  // or local model).
+  if let Some(owner) = crate::apps::threads::owner_of(s, thread)
+    && let Some(usd) = usd
+  {
     s.apps.family.ledgers.charge(s, &owner, usd).await;
   }
   if !summary_complete(&response) {
@@ -1132,9 +1132,7 @@ pub(crate) async fn compaction_bound(
       }
     };
     let usd = counted(&provider, full, &name, &usage, None);
-    unpriced |= usd.is_none()
-      && provider.metered()
-      && !(provider.kind() == "anthropic" && provider.is_subscription());
+    unpriced |= usd.is_none() && provider.metered() && !provider.is_subscription();
     bound.add(&usage, usd);
   }
   if unpriced {

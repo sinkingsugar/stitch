@@ -935,3 +935,207 @@ async fn parallel_sends_do_not_pass_the_apps_concurrency_and_a_denial_stops_its_
   assert!(said.join("\n").contains("1 at work cancelled"), "{said:?}");
   drop(node);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_models_need_no_price_and_have_no_usd_limits() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let work = d.join("work");
+  write_app(
+    &work.join("tesla"),
+    json!({
+      "threads": {
+        "tools": ["viewer"],
+        "models": ["default", "quick"],
+        "budget": {"usd": 0.01},
+        "daily_usd": 0.01,
+        "concurrent": 2
+      }
+    }),
+  );
+  // Mock provider solely for the user's chat that runs show_app; the node's
+  // default & quick models are Anthropic on its official endpoint (so a
+  // Claude OAuth subscription applies) with an unpriced model ID.
+  let (base, _sent) = serve(vec![
+    tool_use(
+      "c1",
+      "show_app",
+      json!({"path": work.join("tesla").display().to_string(), "name": "Tesla"}),
+    ),
+    answer("Shown."),
+  ])
+  .await;
+  let (data, home, port) = (d.join("data"), d.join("home"), free_port());
+  let mut c = Config {
+    node: Some("mbp".into()),
+    discovery: Some("local".into()),
+    sync_interval_secs: Some(0),
+    default_model: Some("anthropic/claude-future-unpriced".into()),
+    quick_model: Some("anthropic/claude-opus-5-6".into()),
+    threads: Some(stitch_node::config::ThreadSettings {
+      titles: Some(false),
+      ..Default::default()
+    }),
+    apps: Some(AppsSettings {
+      port: Some(port),
+      ..Default::default()
+    }),
+    ..Config::default()
+  };
+  c.providers.insert(
+    "mock".into(),
+    ProviderConfig {
+      kind: "anthropic".into(),
+      base_url: Some(base.clone()),
+      context_window: Some(1_000_000),
+      ..ProviderConfig::default()
+    },
+  );
+  c.save(&data).unwrap();
+  keys::set(&data, "mock", "sk-test", Store::File).unwrap();
+  keys::set(&data, "anthropic", "sk-api-key", Store::File).unwrap();
+  let root = RecordRoot::init(&home, "home".parse().unwrap(), Role::Home).unwrap();
+  Index::open(&data.join("index.sqlite"))
+    .unwrap()
+    .refresh(&root)
+    .unwrap();
+
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut client = Client::connect(&data).await.unwrap();
+  let mut req = chat(None, "show the app", &work);
+  if let Request::Chat { ref mut model, .. } = req {
+    *model = Some("mock/claude-opus-5-6".into());
+  }
+  let Reply::ChatDone { thread, .. } = client.chat(&req, |_| None).await.unwrap() else {
+    panic!()
+  };
+  let host = shown_host(&mut client, &thread).await;
+
+  // Without a subscription (API key only), allow-threads shows the USD
+  // budget and creating a thread with an unpriced model is refused (403).
+  let Reply::Lines(preview_api) = client
+    .request(&Request::AppThreads {
+      app: "Tesla".into(),
+      thread: Some(thread.clone()),
+      allow: true,
+      needs: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let preview_api_text = preview_api.join("\n");
+  assert!(
+    preview_api_text.contains("$0.01 a thread"),
+    "{preview_api_text}"
+  );
+  let hash = preview_api_text
+    .split("--needs ")
+    .nth(1)
+    .unwrap()
+    .split_whitespace()
+    .next()
+    .unwrap()
+    .to_owned();
+  let Reply::Lines(_) = client
+    .request(&Request::AppThreads {
+      app: "Tesla".into(),
+      thread: Some(thread.clone()),
+      allow: true,
+      needs: Some(hash),
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+
+  let refused_api = node
+    .serve_app(post(
+      &host,
+      "/_stitch/threads",
+      json!({"goal": "Estimate range"}),
+    ))
+    .await;
+  assert_eq!(refused_api.status, 403, "{}", text(&refused_api));
+  assert!(
+    text(&refused_api).contains("its price is not known here"),
+    "{}",
+    text(&refused_api)
+  );
+  let list_api = json_of(&node.serve_app(get(&host, "/_stitch/threads")).await);
+  assert_eq!(list_api["daily_usd"], json!(0.01), "{list_api}");
+
+  // Now sign in with a Claude OAuth subscription (private file): the same
+  // grant now reports no USD limits, list() reports daily_usd: null, and
+  // creating a thread with the unpriced subscription model is admitted
+  // (no 403 unknown-price error and no budget_usd cap).
+  std::fs::write(
+    data.join("oauth-anthropic.json"),
+    serde_json::to_vec(&json!({
+      "keychain": false,
+      "credentials": {
+        "access_token": "oauth-test-token",
+        "refresh_token": "oauth-refresh-token",
+        "expires_at": u64::MAX,
+        "account_id": null
+      }
+    }))
+    .unwrap(),
+  )
+  .unwrap();
+
+  let Reply::Lines(preview_sub) = client
+    .request(&Request::AppThreads {
+      app: "Tesla".into(),
+      thread: Some(thread.clone()),
+      allow: true,
+      needs: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let preview_sub_text = preview_sub.join("\n");
+  assert!(
+    preview_sub_text.contains("no USD limit"),
+    "expected no USD limit in allow-threads preview: {preview_sub_text}"
+  );
+  assert!(
+    preview_sub_text.contains("subscription"),
+    "expected subscription billing in allow-threads preview: {preview_sub_text}"
+  );
+
+  let list_sub = json_of(&node.serve_app(get(&host, "/_stitch/threads")).await);
+  assert!(
+    list_sub["daily_usd"].is_null(),
+    "expected daily_usd null for subscription-only app: {list_sub}"
+  );
+
+  // Even asking for a budget_usd higher than the manifest's $0.01 is not
+  // rejected for a subscription model, and the unpriced model is admitted.
+  let created = node
+    .serve_app(post(
+      &host,
+      "/_stitch/threads",
+      json!({"goal": "Estimate range", "budget_usd": 50.0}),
+    ))
+    .await;
+  assert_eq!(
+    created.status,
+    200,
+    "expected subscription create to be admitted: {}",
+    text(&created)
+  );
+  let id = json_of(&created)["id"].as_str().unwrap().to_owned();
+  let _ = node
+    .serve_app(post(
+      &host,
+      &format!("/_stitch/threads/{id}/cancel"),
+      json!({}),
+    ))
+    .await;
+  drop(node);
+}

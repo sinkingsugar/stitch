@@ -3759,6 +3759,9 @@ impl Run<'_> {
     // the model was told its turn had no reply (`NO_REPLY`, once a turn).
     let (mut said_with_calls, mut told_no_reply) = (true, false);
     let mut end = End::Answered;
+    self
+      .tools
+      .set_unmetered(self.provider.is_subscription() || !self.provider.metered());
     let (model, stop, text) = loop {
       steps += 1;
       // The tools may stop the loop before any model call (an app's

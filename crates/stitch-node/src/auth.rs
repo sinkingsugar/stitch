@@ -264,6 +264,14 @@ pub async fn signed_in(data: &Path, service: Service) -> Result<bool> {
   let _guard = lock(data, service).await?;
   Ok(load(data, service)?.is_some())
 }
+/// Synchronous check for whether a subscription session is stored (reads the
+/// atomically written state file without taking the refresh lock).
+pub fn signed_in_sync(data: &Path, service: Service) -> bool {
+  if crate::embedded::sealed(data) {
+    return false;
+  }
+  matches!(load(data, service), Ok(Some(_)))
+}
 pub async fn logout(data: &Path, service: Service) -> Result<()> {
   let _guard = lock(data, service).await?;
   write_file(data, service, None, false)?;

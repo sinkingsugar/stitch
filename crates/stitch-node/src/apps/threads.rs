@@ -361,6 +361,12 @@ impl ThreadNeeds {
 
   /// The grant as the user reads it, a line each.
   pub fn said(&self) -> Vec<String> {
+    self.said_with(false, false)
+  }
+
+  /// The grant as the user reads it on a node, noting when its models use
+  /// a subscription or local inference (no USD limits).
+  pub(crate) fn said_with(&self, all_unmetered: bool, any_unmetered: bool) -> Vec<String> {
     let list = |l: &[String]| {
       if l.is_empty() {
         "none".to_owned()
@@ -373,13 +379,32 @@ impl ThreadNeeds {
       Per::Thread => "a thread",
       Per::Turn => "a turn",
     };
-    let mut budget = format!("${} {per}", b.usd.unwrap_or(DEFAULT_USD));
+    let mut budget = if all_unmetered {
+      "no USD limit (subscription/local)".to_owned()
+    } else {
+      format!("${} {per}", b.usd.unwrap_or(DEFAULT_USD))
+    };
     if let Some(m) = b.minutes {
       budget.push_str(&format!(", {m} minutes {per}"));
     }
     if let Some(s) = b.steps {
       budget.push_str(&format!(", {s} model calls a turn"));
     }
+    let concurrent = self.concurrent.unwrap_or(DEFAULT_CONCURRENT);
+    let budget_line = if all_unmetered {
+      format!("budget: {budget}; {concurrent} at work at once")
+    } else if any_unmetered {
+      format!(
+        "budget: {budget}; ${} a day for all (API-billed models only; subscription/local models \
+         have no USD limit); {concurrent} at work at once",
+        self.daily_usd.unwrap_or(DEFAULT_DAILY_USD),
+      )
+    } else {
+      format!(
+        "budget: {budget}; ${} a day for all; {concurrent} at work at once",
+        self.daily_usd.unwrap_or(DEFAULT_DAILY_USD),
+      )
+    };
     let mut lines = vec![format!("places: {}", list(&self.places))];
     if let Some(d) = &self.data {
       lines.push(format!(
@@ -394,11 +419,7 @@ impl ThreadNeeds {
       format!("Otter tools without asking: {}", list(&self.otter)),
       format!("MCP tools without asking: {}", list(&self.mcp_allow)),
       format!("models: {}", list(&self.models)),
-      format!(
-        "budget: {budget}; ${} a day for all; {} at work at once",
-        self.daily_usd.unwrap_or(DEFAULT_DAILY_USD),
-        self.concurrent.unwrap_or(DEFAULT_CONCURRENT)
-      ),
+      budget_line,
     ]);
     lines
   }
@@ -517,14 +538,32 @@ fn how(name: &str, thread: &RecordId, needs: &str) -> String {
   format!("stitch app allow-threads \"{name}\" --thread {thread} --needs {needs}")
 }
 
+/// How each declared model of `n` resolves and is billed on this node:
+/// `(written, full, billing, unmetered)`.
+async fn models_billing(s: &Shared, n: &ThreadNeeds) -> Vec<(String, String, &'static str, bool)> {
+  let mut out = Vec::with_capacity(n.models.len());
+  for written in &n.models {
+    let full =
+      crate::modelset::named(s, None, (written != "default").then_some(written.as_str())).await;
+    let unmetered = s.config.is_unmetered(&s.data, &full).await;
+    let provider = full.split_once('/').map_or(full.as_str(), |(p, _)| p);
+    let billing = s.config.billing(&s.data, provider).await;
+    out.push((written.clone(), full, billing, unmetered));
+  }
+  out
+}
+
 /// What a page hears of its grant.
-pub(crate) fn said(s: &Shared, m: &Manifest) -> Value {
+pub(crate) async fn said(s: &Shared, m: &Manifest) -> Value {
   let c = consent(&s.state().index.lock().expect("index lock"), m);
   let mut v = json!({"consent": c.word()});
   if let (Some(t), Some(needs)) = (&m.thread, m.needs.as_ref())
     && let Some(n) = &needs.threads
   {
-    v["needs"] = json!(n.said());
+    let models = models_billing(s, n).await;
+    let all_unmetered = !models.is_empty() && models.iter().all(|(_, _, _, u)| *u);
+    let any_unmetered = models.iter().any(|(_, _, _, u)| *u);
+    v["needs"] = json!(n.said_with(all_unmetered, any_unmetered));
     v["allow"] = json!(how(&m.name, t, &needs.hash()));
   }
   if let Some(c) = super::containers::said(s, m) {
@@ -631,7 +670,7 @@ pub(crate) fn bound_now(skills: &[BoundSkill]) -> crate::toolset::Bound {
 /// needs of its latest version there, or denies it. Without `needs` (the
 /// hash shown), nothing is written: what would be granted is shown, with
 /// the command that grants it. What was done, as said.
-pub(crate) fn allow(
+pub(crate) async fn allow(
   s: &Arc<Shared>,
   app: &str,
   thread: Option<&str>,
@@ -683,9 +722,28 @@ pub(crate) fn allow(
   };
   let hash = needs.hash();
   let skills = bind_skills(s, t);
+  let models = models_billing(s, t).await;
+  let all_unmetered = !models.is_empty() && models.iter().all(|(_, _, _, u)| *u);
+  let any_unmetered = models.iter().any(|(_, _, _, u)| *u);
   let mut out = Vec::new();
   let lines = |out: &mut Vec<String>| {
-    out.extend(t.said().into_iter().map(|l| format!("  {l}")));
+    out.extend(
+      t.said_with(all_unmetered, any_unmetered)
+        .into_iter()
+        .map(|l| format!("  {l}")),
+    );
+    for (written, full, billing, unmetered) in &models {
+      let note = if *unmetered {
+        match *billing {
+          "this node (no charge)" => "this node, no USD limit".to_owned(),
+          "none" => "no USD limit".to_owned(),
+          b => format!("{b}, no USD limit"),
+        }
+      } else {
+        (*billing).to_owned()
+      };
+      out.push(format!("  model {written}: {full} ({note})"));
+    }
     for (written, place) in granted_places(s, t) {
       let at = match s.place_dir(&place) {
         Some(d) => d.display().to_string(),
@@ -990,14 +1048,22 @@ pub(crate) fn needs_now(s: &Shared, owner: &Owner, place: Option<&Place>) -> Opt
 }
 
 /// Whether an app's thread may spend now outside its steps (a compaction's
-/// summary): its grant stands in `place` and the family's day is not
-/// spent. A thread of another node's family never.
-pub(crate) async fn may_spend(s: &Arc<Shared>, owner: &Owner, place: Option<&Place>) -> bool {
+/// summary): its grant stands in `place` and, for API-billed models, the
+/// family's day is not spent. A thread of another node's family never.
+pub(crate) async fn may_spend(
+  s: &Arc<Shared>,
+  owner: &Owner,
+  place: Option<&Place>,
+  model: &str,
+) -> bool {
   let Some(n) = needs_now(s, owner, place) else {
     return false;
   };
   if family_node(s, owner).as_deref() != Some(s.state().node.as_str()) {
     return false;
+  }
+  if s.config.is_unmetered(&s.data, model).await {
+    return true;
   }
   let daily = n.daily_usd.unwrap_or(DEFAULT_DAILY_USD);
   s.apps
@@ -1278,22 +1344,45 @@ pub(crate) fn lineage_spent(
   thread: &RecordId,
   since: Option<Timestamp>,
 ) -> (f64, Option<Timestamp>) {
-  let born = {
+  let (born, thread_model) = {
     let first = first_of(s, thread);
-    s.state()
-      .index
-      .lock()
-      .expect("index lock")
-      .record(&first)
-      .ok()
-      .flatten()
-      .map(|r| r.created)
+    let index = s.state().index.lock().expect("index lock");
+    let born = index.record(&first).ok().flatten().map(|r| r.created);
+    let m = crate::meta::chosen_model(&index, thread)
+      .or_else(|| crate::meta::last_ran_model(&index, thread))
+      .or_else(|| crate::meta::chosen_model(&index, &first))
+      .or_else(|| crate::meta::last_ran_model(&index, &first))
+      .or_else(|| {
+        index.record(&first).ok().flatten().and_then(|r| {
+          r.fields
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        })
+      });
+    (born, m)
   };
+  let thread_full = thread_model
+    .as_deref()
+    .or(s.config.default_model.as_deref())
+    .unwrap_or(crate::config::DEFAULT_MODEL);
+  let thread_unmetered = s.config.is_unmetered_sync(&s.data, thread_full);
   let mut usd = 0.0;
   for e in lineage_events(s, thread) {
     if let Event::Usage(u) = e
       && since.is_none_or(|t| u.at >= t)
     {
+      if let Some(d) = u.usd {
+        usd += d;
+        continue;
+      }
+      let known_provider = u
+        .model
+        .split_once('/')
+        .is_some_and(|(p, _)| s.config.provider_config(p).is_some());
+      if s.config.is_unmetered_sync(&s.data, &u.model) || (thread_unmetered && !known_provider) {
+        continue;
+      }
       let usage = stitch_providers::Usage {
         input_tokens: u.input_tokens,
         output_tokens: u.output_tokens,
@@ -1301,7 +1390,7 @@ pub(crate) fn lineage_spent(
         cache_write_tokens: u.cache_write_tokens.unwrap_or(0),
         cache_write_1h_tokens: 0,
       };
-      usd += crate::pricing::priced(&u.model, &usage, u.usd).unwrap_or(0.0);
+      usd += crate::pricing::priced(&u.model, &usage, None).unwrap_or(0.0);
     }
   }
   (usd, born)
@@ -1412,8 +1501,8 @@ fn refused(status: u16, error: impl Into<String>) -> Response {
 }
 
 /// What a page is told when its app may not run threads (yet).
-fn not_granted(s: &Shared, m: &Manifest) -> Response {
-  let mut v = said(s, m);
+async fn not_granted(s: &Shared, m: &Manifest) -> Response {
+  let mut v = said(s, m).await;
   let c = v["consent"].as_str().unwrap_or("none").to_owned();
   v["error"] = json!(match c.as_str() {
     "none" => format!(
@@ -1454,7 +1543,7 @@ pub(crate) async fn api(
 ) -> Response {
   let post = req.method.eq_ignore_ascii_case("POST");
   if rest == "/grant" && !post {
-    return json_of(said(s, m));
+    return json_of(said(s, m).await);
   }
   let owner = match family_of(m) {
     Ok(o) => o,
@@ -1472,12 +1561,15 @@ pub(crate) async fn api(
   // more needs this version's.
   let needs = match (&granted, consent) {
     (Some(Grant::Allowed { needs, .. }), _) => (**needs).clone(),
-    _ => return not_granted(s, m),
+    _ => return not_granted(s, m).await,
   };
   let parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
   match (parts.as_slice(), post) {
     ([""], false) => {
       let spent = s.apps.family.ledgers.spent(s, &owner).await;
+      let models = models_billing(s, &needs).await;
+      let all_unmetered = !models.is_empty() && models.iter().all(|(_, _, _, u)| *u);
+      let daily_usd = (!all_unmetered).then_some(needs.daily_usd).flatten();
       let s2 = s.clone();
       let o = owner.clone();
       let n = needs.clone();
@@ -1487,7 +1579,7 @@ pub(crate) async fn api(
         json_of(json!({
           "threads": rows,
           "spent_today": spent,
-          "daily_usd": n.daily_usd,
+          "daily_usd": daily_usd,
           "concurrent": n.concurrent,
           "at_work": at_work(&s2, &ids).len(),
         }))
@@ -1497,7 +1589,7 @@ pub(crate) async fn api(
     }
     ([""], true) => {
       if consent != Consent::Allowed {
-        return not_granted(s, m);
+        return not_granted(s, m).await;
       }
       create(s, &owner, &needs, &req.body).await
     }
@@ -1538,7 +1630,7 @@ pub(crate) async fn api(
         (["files", hash], false) => file(s, &thread, hash).await,
         (["send"], true) => {
           if consent != Consent::Allowed {
-            return not_granted(s, m);
+            return not_granted(s, m).await;
           }
           send(s, &owner, &needs, &thread, &req.body).await
         }
@@ -1774,16 +1866,19 @@ async fn admit(
   n: &ThreadNeeds,
   thread: &RecordId,
   starting: bool,
+  unmetered: bool,
 ) -> Option<Response> {
-  let daily = n.daily_usd.unwrap_or(DEFAULT_DAILY_USD);
-  if let Some(spent) = s.apps.family.ledgers.spent_day(s, owner, daily).await {
-    return Some(refused(
-      429,
-      format!(
-        "this app's threads spent ${spent:.2} today, its daily ${daily}: tomorrow, or a larger \
-         grant"
-      ),
-    ));
+  if !unmetered {
+    let daily = n.daily_usd.unwrap_or(DEFAULT_DAILY_USD);
+    if let Some(spent) = s.apps.family.ledgers.spent_day(s, owner, daily).await {
+      return Some(refused(
+        429,
+        format!(
+          "this app's threads spent ${spent:.2} today, its daily ${daily}: tomorrow, or a larger \
+           grant"
+        ),
+      ));
+    }
   }
   if !starting {
     return None;
@@ -1849,7 +1944,7 @@ async fn create(s: &Arc<Shared>, owner: &Owner, n: &ThreadNeeds, body: &[u8]) ->
       Err(_) => None,
     },
   };
-  let Some((place_name, _)) = place else {
+  let Some((place_name, resolved_place)) = place else {
     return refused(
       403,
       format!(
@@ -1869,30 +1964,49 @@ async fn create(s: &Arc<Shared>, owner: &Owner, n: &ThreadNeeds, body: &[u8]) ->
       ),
     );
   }
-  // Its price must be known: an app's thread spends only what is counted.
-  let full = crate::modelset::named(s, None, (model != "default").then_some(model.as_str())).await;
-  let one = stitch_providers::Usage {
-    input_tokens: 1,
-    ..Default::default()
-  };
-  if crate::pricing::priced(&full, &one, None).is_none() {
-    return refused(
-      403,
-      format!(
-        "model {model} ({full}): its price is not known here, and an app's thread spends only \
-         what can be counted"
-      ),
-    );
-  }
-  let usd = match (c.budget_usd, n.budget.usd) {
-    (Some(a), Some(g)) if a > g => {
+  // Subscription and local models are unmetered: no known USD price is
+  // required and no USD spend limits apply. API-billed models must have a
+  // known price so spend can be counted.
+  let full = crate::modelset::named(
+    s,
+    Some(&resolved_place),
+    (model != "default").then_some(model.as_str()),
+  )
+  .await;
+  let unmetered = s.config.is_unmetered(&s.data, &full).await;
+  let usd = if unmetered {
+    if let Some(a) = c.budget_usd
+      && !(a > 0.0 && a.is_finite())
+    {
+      return refused(400, "budget_usd: more than 0");
+    }
+    None
+  } else {
+    let one = stitch_providers::Usage {
+      input_tokens: 1,
+      ..Default::default()
+    };
+    if crate::pricing::priced(&full, &one, None).is_none() {
       return refused(
         403,
-        format!("budget_usd {a}: more than this app's ${g} a thread"),
+        format!(
+          "model {model} ({full}): its price is not known here, and an app's thread spends only \
+           what can be counted"
+        ),
       );
     }
-    (Some(a), _) if a <= 0.0 => return refused(400, "budget_usd: more than 0"),
-    (a, g) => a.or(g),
+    match (c.budget_usd, n.budget.usd) {
+      (Some(a), Some(g)) if a > g => {
+        return refused(
+          403,
+          format!("budget_usd {a}: more than this app's ${g} a thread"),
+        );
+      }
+      (Some(a), _) if !(a > 0.0 && a.is_finite()) => {
+        return refused(400, "budget_usd: more than 0");
+      }
+      (a, g) => a.or(g),
+    }
   };
   let minutes = match (c.budget_minutes, n.budget.minutes) {
     (Some(a), Some(g)) if a > g => {
@@ -1915,7 +2029,7 @@ async fn create(s: &Arc<Shared>, owner: &Owner, n: &ThreadNeeds, body: &[u8]) ->
     return refused(429, "an app creates a thread at most every 2 seconds");
   }
   let id = RecordId::random(Timestamp::now(), &s.state().node);
-  if let Some(r) = admit(s, owner, n, &id, true).await {
+  if let Some(r) = admit(s, owner, n, &id, true, unmetered).await {
     return r;
   }
   let unclaim = || s.apps.family.ledgers.unclaim(owner, &id);
@@ -2103,8 +2217,12 @@ async fn send(
   if too_soon(&s.apps.family.sends, first, SEND_EVERY) {
     return refused(429, "at most a message a second to a thread");
   }
+  let own = crate::modelset::thread_own(s, &thread).await;
+  let place = s.thread_place(&thread).ok().map(|(_, p)| p);
+  let full = crate::modelset::named(s, place.as_ref(), own.as_deref()).await;
+  let unmetered = s.config.is_unmetered(&s.data, &full).await;
   let running = working(s, first);
-  if let Some(r) = admit(s, owner, n, first, !running).await {
+  if let Some(r) = admit(s, owner, n, first, !running, unmetered).await {
     return r;
   }
   let attachments = match store(s, owner, checked) {
@@ -2127,8 +2245,11 @@ async fn send(
   }
   // The turn's budget is what remains of the thread's, never more than
   // the grant gives now (a budget the user raised for a turn of theirs
-  // does not carry to the app's).
-  let spent = {
+  // does not carry to the app's). Unmetered (subscription/local) threads
+  // carry no USD cap.
+  let spent = if unmetered {
+    0.0
+  } else {
     let (s2, f) = (s.clone(), first.clone());
     tokio::task::spawn_blocking(move || lineage_spent(&s2, &f, None).0)
       .await
@@ -2136,8 +2257,12 @@ async fn send(
   };
   let budget = (n.budget.per == Per::Thread).then(|| {
     let mut b = crate::weave::remaining(s, &thread);
-    let left = (n.budget.usd.unwrap_or(DEFAULT_USD) - spent).max(0.0);
-    b.usd = Some(b.usd.map_or(left, |u| u.min(left)));
+    if unmetered {
+      b.usd = None;
+    } else {
+      let left = (n.budget.usd.unwrap_or(DEFAULT_USD) - spent).max(0.0);
+      b.usd = Some(b.usd.map_or(left, |u| u.min(left)));
+    }
     if let Some(g) = n.budget.steps {
       b.steps = Some(b.steps.map_or(g, |x| x.min(g)));
     }
@@ -3227,6 +3352,41 @@ mod tests {
         .said()
         .iter()
         .any(|l| l.contains("$1 a turn")),
+    );
+  }
+
+  #[test]
+  fn grant_display_omits_usd_limits_for_subscription_or_local_models() {
+    let t = needs(json!({
+      "threads": {
+        "models": ["default", "quick"],
+        "budget": {"usd": 2, "steps": 25},
+        "daily_usd": 10,
+        "concurrent": 3
+      }
+    }))
+    .unwrap()
+    .threads
+    .unwrap();
+    let all_sub = t.said_with(true, true).join("\n");
+    assert!(
+      all_sub.contains("no USD limit (subscription/local)"),
+      "{all_sub}"
+    );
+    assert!(all_sub.contains("25 model calls a turn"), "{all_sub}");
+    assert!(all_sub.contains("3 at work at once"), "{all_sub}");
+    assert!(!all_sub.contains("$2"), "{all_sub}");
+    assert!(!all_sub.contains("$10"), "{all_sub}");
+
+    let mixed = t.said_with(false, true).join("\n");
+    assert!(mixed.contains("$2 a thread"), "{mixed}");
+    assert!(mixed.contains("API-billed models only"), "{mixed}");
+
+    let api = t.said_with(false, false).join("\n");
+    assert!(api.contains("$2 a thread"), "{api}");
+    assert!(
+      api.contains("$10 a day for all; 3 at work at once"),
+      "{api}"
     );
   }
 

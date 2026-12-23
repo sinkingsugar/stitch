@@ -186,6 +186,10 @@ pub(crate) struct Guard {
   /// This guard's own key in the ledger's reservations: a turn's guard
   /// dropped late never releases the next turn's.
   key: u64,
+  /// Whether this turn's provider runs without per-token USD billing
+  /// (subscription or local model): USD caps and list-price metering are
+  /// skipped for it.
+  unmetered: std::sync::atomic::AtomicBool,
 }
 
 /// Guards made, for their keys.
@@ -240,7 +244,18 @@ impl Guard {
         born: None,
         unknown: None,
       }),
+      unmetered: std::sync::atomic::AtomicBool::new(false),
     }
+  }
+
+  pub(crate) fn set_unmetered(&self, unmetered: bool) {
+    self
+      .unmetered
+      .store(unmetered, std::sync::atomic::Ordering::Relaxed);
+  }
+
+  pub(crate) fn is_unmetered(&self) -> bool {
+    self.unmetered.load(std::sync::atomic::Ordering::Relaxed)
   }
 
   /// The node, while it runs.
@@ -352,7 +367,13 @@ impl Guard {
               crate::imagegen::model(&s.config, &s.data)
             })
             .unwrap_or_default();
-          if crate::pricing::image_price(model.rsplit('/').next().unwrap_or("")).is_none() {
+          let unmetered = self
+            .s
+            .upgrade()
+            .is_some_and(|s| s.config.is_unmetered_sync(&s.data, &model));
+          if !unmetered
+            && crate::pricing::image_price(model.rsplit('/').next().unwrap_or("")).is_none()
+          {
             return Verdict::Refuse(format!(
               "generate_image with {model}: its price is not known here, and an app's thread \
                spends only what can be counted"
@@ -524,6 +545,9 @@ impl Guard {
       };
       (spent, per_turn, m.last_cost.max(0.01))
     };
+    if self.is_unmetered() {
+      return None;
+    }
     let cap = n.budget.usd.unwrap_or(threads::DEFAULT_USD);
     if spent >= cap {
       return Some(format!(
@@ -543,10 +567,21 @@ impl Guard {
   /// What a step or a tool spent: priced (at list prices when the
   /// provider gave none), kept in the turn's meter and the family's
   /// ledger; a cost that cannot be priced stops the turn at its next step.
+  /// Subscription and local (unmetered) steps cost $0 and are never
+  /// rejected as unpriced.
   pub(crate) fn metered(&self, model: &str, usage: &stitch_providers::Usage, usd: Option<f64>) {
     let Some(s) = self.s.upgrade() else {
       return;
     };
+    let known_provider = model
+      .split_once('/')
+      .is_some_and(|(p, _)| s.config.provider_config(p).is_some());
+    if usd.is_none()
+      && (s.config.is_unmetered_sync(&s.data, model) || (self.is_unmetered() && !known_provider))
+    {
+      s.apps.family.ledgers.spend(&self.owner, self.key, 0.0);
+      return;
+    }
     let cost = crate::pricing::priced(model, usage, usd);
     {
       let mut m = self.meter.lock().expect("meter lock");
@@ -864,6 +899,7 @@ mod tests {
         born: None,
         unknown: None,
       }),
+      unmetered: std::sync::atomic::AtomicBool::new(false),
     }
   }
 
@@ -953,5 +989,99 @@ mod tests {
       revoked.authorize("view_file", &json!({"path": "a.md"}), &otter, &mcp),
       Verdict::Refuse(w) if w.contains("no longer")
     ));
+  }
+
+  #[tokio::test]
+  async fn unmetered_guard_skips_usd_caps_and_unknown_prices_but_enforces_steps() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(d.path()).unwrap();
+    let data = dir.join("data");
+    let home = dir.join("home");
+    let cfg = crate::config::Config {
+      node: Some("mbp".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..crate::config::Config::default()
+    };
+    cfg.save(&data).unwrap();
+    let root =
+      stitch_store::RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home)
+        .unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = crate::node::start(&data).await.unwrap();
+    let s = node.shared();
+
+    let t: RecordId = "2026-12-23T100000Z-mbp-abcd".parse().unwrap();
+    let owner = Owner {
+      thread: t.clone(),
+      name: "Tesla".into(),
+    };
+    let mut g = Guard::new(
+      s,
+      owner.clone(),
+      t,
+      Place::Global,
+      vec![dir.clone()],
+      Vec::new(),
+      dir.clone(),
+      Default::default(),
+    );
+    g.fixed = Some(
+      serde_json::from_value::<super::super::threads::Needs>(json!({
+        "threads": {
+          "tools": ["images"],
+          "budget": {"usd": 0.01, "steps": 2},
+          "daily_usd": 0.01
+        }
+      }))
+      .unwrap()
+      .checked()
+      .unwrap()
+      .threads,
+    );
+    g.set_unmetered(true);
+
+    // generate_image on antigravity/image-generator (subscription/unmetered)
+    // is allowed without a list price.
+    let (otter, mcp) = (
+      crate::otter::OtterTools::default(),
+      crate::mcp::McpTools::default(),
+    );
+    assert!(matches!(
+      g.authorize(
+        "generate_image",
+        &json!({"prompt": "car", "model": "antigravity/image-generator"}),
+        &otter,
+        &mcp
+      ),
+      Verdict::RunWith(_)
+    ));
+
+    // Step 1 admitted; metering an unpriced model and a huge claude-opus-5-6
+    // token count records $0 and does not stop step 2.
+    assert_eq!(g.admit().await, None);
+    let huge = stitch_providers::Usage {
+      input_tokens: 10_000_000,
+      output_tokens: 1_000_000,
+      ..Default::default()
+    };
+    g.metered("claude-future-unpriced", &huge, None);
+    g.metered("claude-opus-5-6", &huge, None);
+    assert_eq!(s.apps.family.ledgers.spent(s, &owner).await, 0.0);
+
+    // Step 2 still admitted (no USD limit, no unknown-price stop).
+    assert_eq!(g.admit().await, None);
+
+    // Step 3 stopped by the declared step limit (non-USD limits still hold).
+    let stopped = g.admit().await.expect("step limit holds");
+    assert!(stopped.contains("2 model calls"), "{stopped}");
+    drop(node);
   }
 }
