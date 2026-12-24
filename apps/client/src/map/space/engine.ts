@@ -441,7 +441,9 @@ export function createSpace(host: HTMLElement, io: SpaceIO): Space {
     L.items.forEach((it, i) => {
       const t = it.t, age = clamp01((now - t.e) / DAY / 14);
       let c: RGB, a: number;
-      if (it.kind === NK.Need) { c = NEED; a = 1; }
+      const hue = io.stats().nodeHues.get(t.node);
+      if (hue != null) { c = hsl(hue, 0.78, 0.64, tmp); a = it.kind >= NK.Work ? 1 : lerp(1, 0.68, age); }
+      else if (it.kind === NK.Need) { c = NEED; a = 1; }
       else if (it.kind === NK.Work) { c = WORK; a = 1; }
       else if (it.kind === NK.Root) { c = hsl(214, 0.42, lerp(0.8, 0.5, age), tmp); a = lerp(1, 0.75, age); }
       else if (it.kind === NK.Lone) { c = hsl(216, 0.22, lerp(0.58, 0.36, age), tmp); a = lerp(0.62, 0.38, age); }
@@ -632,7 +634,7 @@ export function createSpace(host: HTMLElement, io: SpaceIO): Space {
     }
     return l;
   }
-  const titleOf = (t: MThread, size: number, max: number) => ellipsize(t.title || t.id, size, max);
+  const titleOf = (t: MThread, size: number, max: number) => ellipsize(io.filter().nodes && t.node ? `${t.node} · ${t.title || t.id}` : t.title || t.id, size, max);
   function placeAll() {
     labV = camV;
     project();

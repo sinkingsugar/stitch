@@ -10,6 +10,19 @@ const row = (id: string, o: Partial<ThreadItem> = {}): ThreadItem => ({
   id, title: id, goal: "", node: "n", place: "p1", parent: null, state: "idle", started: iso(2), last_step: iso(1), model_calls: 3, cost: 1, last_words: null, unread: false, question: null, ...o,
 } as unknown as ThreadItem);
 
+test("node colours follow the current machine, independent of filters and row order", () => {
+  const a = row("a", { node: "desk" }), b = row("b", { node: "mobile", parent: "a" });
+  expect(rowsSignature([a])).not.toBe(rowsSignature([{ ...a, node: "mobile" }]));
+  const m = buildModel([a, b], NOW);
+  const st = applyFilter(m, defaultFilter(), NOW);
+  expect(st.nodeHues.size).toBe(0);
+  const f = { ...defaultFilter(), nodes: true };
+  const colors = applyFilter(m, f, NOW);
+  expect(colors.layoutSig).toBe(st.layoutSig);
+  expect(new Set(colors.nodeHues.values()).size).toBe(2);
+  expect(applyFilter(buildModel([b, a], NOW), { ...f, needs: true }, NOW).nodeHues).toEqual(colors.nodeHues);
+});
+
 test("a spawn tree rolls up into one effort, however deep, with its flags", () => {
   const m = buildModel([
     row("r"), row("a", { parent: "r", state: "working" }), row("b", { parent: "a", state: "blocked", question: { id: "q", command: "ls" } }), row("c", { parent: "b", unread: true }), row("solo", { place: "p2" }),
