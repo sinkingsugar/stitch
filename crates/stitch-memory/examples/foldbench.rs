@@ -101,7 +101,7 @@ fn main() {
       let a = fold.peek(&format!("home:cue#m{i}"), cue, 0.3);
       let (ceiling, _) = ambient_ceiling(a.novelty);
       proposed += fold
-        .cortex(cue, ceiling, stitch_memory::PROPOSER_TOP, &|h| {
+        .cortex(cue, ceiling, stitch_memory::AMBIENT_READS, &|h| {
           fold.eligible(h, Some("cue"))
         })
         .len();

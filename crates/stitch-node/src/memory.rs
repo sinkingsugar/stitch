@@ -16,7 +16,8 @@
 //!   cue (embedded as it will be stored), its novelty sets how close a
 //!   memory must be, the cortex proposes too, and every candidate is
 //!   resolved, floored, deduplicated against what the thread was already
-//!   given and verified against the cue. Only a cue with a topic gets a
+//!   given and verified against the cue: near it (nearer when it is of
+//!   another project), and sharing words with it. Only a cue with a topic gets a
 //!   note; a thread with an unanswered note gets none; whatever was not
 //!   used waits for the next turn. The note is part of the message (not
 //!   the system prompt) and invites an invisible dismissal.
@@ -37,12 +38,12 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use stitch_memory::{
-  AMBIENT_BUDGET, AMBIENT_BUFFER, ANSWER_WORDS, Applied, At, Encoder, Fact, Fold, Folding,
-  ModelFiles, PROPOSER_TOP, QUOTE_WORDS, SAME_THREAD_DUP_OVERLAP, Stats,
+  AMBIENT_BUDGET, AMBIENT_BUFFER, AMBIENT_READS, ANSWER_WORDS, Applied, At, CueWords, Encoder,
+  Fact, Fold, Folding, ModelFiles, QUOTE_WORDS, SAME_THREAD_DUP_OVERLAP, Stats, WORD_SAMPLE, Words,
 };
 use stitch_net::NodeState;
 use stitch_providers::{Content, Message, Request, ToolDef};
-use stitch_records::{Author, Draft, Event, Msg, Part, RecordId, Role, kinds};
+use stitch_records::{Author, Draft, Event, Msg, Part, RecordId, RepoId, Role, kinds};
 use stitch_store::RecordRoot;
 
 use crate::chat::{ChatContext, thread_events};
@@ -212,6 +213,23 @@ fn canonical_dest(place: &str) -> String {
   }
 }
 
+/// The repository a memory's thread is in now (a project split moves it),
+/// else the one its place was written with.
+fn repo_of(state: &NodeState, place: &str) -> Option<RepoId> {
+  let thread: RecordId = stitch_memory::thread_of(place)?.parse().ok()?;
+  let record = state
+    .index
+    .lock()
+    .expect("index lock")
+    .record(&thread)
+    .ok()
+    .flatten();
+  record.map(|r| r.repo).or_else(|| {
+    let (head, _) = place.split_once('#')?;
+    head.rsplit_once(':')?.0.parse().ok()
+  })
+}
+
 /// A thread's cue: the user's last message, as stored, and its novelty.
 #[derive(Clone)]
 struct Cue {
@@ -265,6 +283,9 @@ pub(crate) struct Memory {
   state: Mutex<State>,
   sessions: Mutex<HashMap<String, Session>>,
   archive: Mutex<Archive>,
+  /// The words of the memories sampled to weigh a cue's (`cue_words`), by
+  /// place; `None`: not readable here.
+  sample: Mutex<HashMap<String, Option<Words>>>,
   // Cache cues, never answers: sync, rewind and deletion change eligibility.
   search_cues: tokio::sync::Mutex<Vec<(String, Vec<f32>)>>,
   /// The order of the app's last foreground change applied (`foreground`).
@@ -560,6 +581,7 @@ impl Memory {
       }),
       sessions: Mutex::new(HashMap::new()),
       archive: Mutex::new(Archive::default()),
+      sample: Mutex::default(),
       search_cues: Default::default(),
       foreground_seq: Mutex::new(0),
     }
@@ -727,6 +749,7 @@ impl Memory {
       sessions.remove(t);
     }
     drop(sessions);
+    self.sample.lock().expect("sample lock").clear();
     let mut archive = self.archive.lock().expect("archive lock");
     for t in threads {
       archive.threads.remove(t);
@@ -902,22 +925,13 @@ impl Memory {
     place: String,
     stats: Option<stitch_memory::Stats>,
   ) -> Option<Recollection> {
-    let (head, msg) = place.split_once('#')?;
+    let (_, msg) = place.split_once('#')?;
     let thread: RecordId = stitch_memory::thread_of(&place)?.parse().ok()?;
     let (msg, image) = match msg.split_once(':') {
       Some((m, a)) => (m, Some(a)),
       None => (msg, None),
     };
-    // The thread's repository now (a project split moves it).
-    let repo = state
-      .index
-      .lock()
-      .expect("index lock")
-      .record(&thread)
-      .ok()
-      .flatten()
-      .map(|r| r.repo)
-      .or_else(|| head.rsplit_once(':').and_then(|(r, _)| r.parse().ok()))?;
+    let repo = repo_of(state, &place)?;
     let root = state.root(&repo)?;
     let events = Self::events(state, &root, &thread);
     let msgs = messages_and_answers(&events);
@@ -1100,8 +1114,8 @@ impl Memory {
       // The cortex proposes too (a mixed-topic cue never seeds the graph),
       // eligible memories only, gated and ranked by centered doc → doc
       // distance so cone-mean chaff cannot crowd out real matches; first in
-      // line. Over-fetch slightly so filtered/insubstantial entries do not
-      // starve the budget.
+      // line. All of them: which share the cue's words is known only once
+      // they are read.
       let proposed: Vec<u64> = {
         let s = self.state.lock().expect("memory lock");
         s.fold()
@@ -1110,7 +1124,7 @@ impl Memory {
             false,
             ceiling,
             stitch_memory::AMBIENT_CENTERED_DISTANCE,
-            PROPOSER_TOP * 2,
+            usize::MAX,
             &|h| s.fold().eligible(h, Some(t)),
           )
           .into_iter()
@@ -1126,8 +1140,11 @@ impl Memory {
     let mut lines = String::new();
     let mut quoted: Vec<String> = Vec::new();
     let mut seen_dests: BTreeSet<String> = BTreeSet::new();
+    let mut words: Option<CueWords> = None;
+    let mut reads = 0;
     for h in candidates {
-      if shown.len() >= AMBIENT_BUDGET || (wandering && !shown.is_empty()) {
+      if shown.len() >= AMBIENT_BUDGET || (wandering && !shown.is_empty()) || reads == AMBIENT_READS
+      {
         break;
       }
       // Verified against the cue: the graph proposes on activation alone.
@@ -1146,11 +1163,22 @@ impl Memory {
       if !ok || already.contains(&h) {
         continue;
       }
+      if centered > stitch_memory::AMBIENT_ELSEWHERE_DISTANCE && self.elsewhere(state, root, h) {
+        continue;
+      }
+      reads += 1;
       let Some(r) = self.resolve(state, h) else {
         continue;
       };
       // The floor judges the memory's own words, not its paired answer.
       if !substantial_recollection(&r) {
+        continue;
+      }
+      // Near is not enough: it must share the message's words.
+      let score = words
+        .get_or_insert_with(|| self.cue_words(state, &cue.text))
+        .score(&r.text);
+      if score < stitch_memory::AMBIENT_SHARED_WORDS {
         continue;
       }
       if !seen_dests.insert(canonical_dest(&r.place)) {
@@ -1212,6 +1240,111 @@ impl Memory {
       shown,
       measures,
     })
+  }
+
+  /// Whether a memory is of another project than `root`'s. What belongs to
+  /// no project (global threads, on the phone too, and folders) is one
+  /// place, the home workspace; a gist is of every project its memories
+  /// came from.
+  fn elsewhere(&self, state: &NodeState, root: &RecordRoot, h: u64) -> bool {
+    let places: Vec<String> = {
+      let s = self.state.lock().expect("memory lock");
+      let fold = s.fold();
+      match fold.resolve(h) {
+        Some(p) => match p.strip_prefix("gist:").and_then(unhex) {
+          Some(g) => fold
+            .merged(g)
+            .iter()
+            .filter_map(|m| fold.place_of(*m).map(str::to_owned))
+            .collect(),
+          None => vec![p.to_owned()],
+        },
+        None => return true,
+      }
+    };
+    !places
+      .iter()
+      .any(|p| repo_of(state, p).as_ref() == Some(root.repo()))
+  }
+
+  /// A cue's words, weighed by how rare they are among the memories: in a
+  /// sample of them (`Fold::sampled`), read once and kept.
+  fn cue_words(&self, state: &NodeState, cue: &str) -> CueWords {
+    let sampled: Vec<String> = {
+      let s = self.state.lock().expect("memory lock");
+      let fold = s.fold();
+      let mut seen = BTreeSet::new();
+      fold
+        .sampled()
+        .into_iter()
+        .filter_map(|h| fold.resolve(h).map(str::to_owned))
+        .filter(|p| seen.insert(p.clone()))
+        .collect()
+    };
+    let mut sample = self.sample.lock().expect("sample lock");
+    // Those not read yet, a thread at a time; more while some are not
+    // readable here.
+    let places = loop {
+      let (mut places, mut missing) = (BTreeSet::new(), Vec::new());
+      for p in &sampled {
+        if places.len() == WORD_SAMPLE {
+          break;
+        }
+        match sample.get(p) {
+          Some(None) => continue,
+          Some(Some(_)) => {}
+          None => missing.push(p.as_str()),
+        }
+        places.insert(p.as_str());
+      }
+      if missing.is_empty() {
+        break places;
+      }
+      self.read_words(state, &missing, &mut sample);
+    };
+    sample.retain(|p, w| w.is_none() || places.contains(p.as_str()));
+    CueWords::new(cue, &sample.values().flatten().collect::<Vec<_>>())
+  }
+
+  /// Reads the words of the memories at `places` into `sample`.
+  fn read_words(
+    &self,
+    state: &NodeState,
+    places: &[&str],
+    sample: &mut HashMap<String, Option<Words>>,
+  ) {
+    let mut threads: HashMap<&str, Vec<&str>> = HashMap::new();
+    for p in places {
+      let gist = p.strip_prefix("gist:").and_then(unhex).and_then(|g| {
+        let s = self.state.lock().expect("memory lock");
+        s.fold().gist(g).map(Words::of)
+      });
+      sample.insert((*p).to_owned(), gist);
+      if let Some(t) = stitch_memory::thread_of(p) {
+        threads.entry(t).or_default().push(p);
+      }
+    }
+    for (thread, places) in threads {
+      let Some(events) = thread.parse::<RecordId>().ok().and_then(|t| {
+        let root = state.root(&repo_of(state, places[0])?)?;
+        Some(Self::events(state, &root, &t))
+      }) else {
+        continue;
+      };
+      for e in &events {
+        if let Event::Msg(m) = e
+          && let Some(p) = places
+            .iter()
+            .find(|p| stitch_memory::msg_of(p) == Some(m.id.as_str()))
+        {
+          let text = message_text(&m.parts);
+          let kept = observable_message(m)
+            && !stitch_memory::skip_marked(&text)
+            && stitch_memory::substantial(&text);
+          sample.insert((*p).to_string(), kept.then(|| Words::of(&text)));
+        }
+      }
+    }
   }
 
   /// Whether the thread may get a follow-up now: in memory, the user spoke
@@ -3876,6 +4009,175 @@ mod tests {
       let json = serde_json::to_value(to_toml(&f)).unwrap();
       assert_eq!(parse(&json), Some(f));
     }
+  }
+
+  /// A node with a home workspace and a project, and one message of the
+  /// user's in a thread of its own for each `(repository, centered
+  /// distance from the cue, days ago, text)`; and the cue's embedding.
+  fn remembering(
+    d: &Path,
+    said: &[(&str, f32, i64, &str)],
+  ) -> (NodeState, Memory, Vec<u64>, Vec<f32>) {
+    use stitch_net::{BlobPolicy, Peers, Policy};
+    use stitch_store::{BlobStore, Index, Role as RepoRole};
+    let center = &stitch_memory::center().doc_center;
+    // Around the center, `distance` off the first axis toward the `k`-th.
+    let vector = |distance: f32, k: usize| -> Vec<f32> {
+      let cos = 1.0 - distance;
+      let mut v = center.clone();
+      v[0] += 0.5 * cos;
+      v[k] += 0.5 * (1.0 - cos * cos).sqrt();
+      v
+    };
+    let project = "p-0000000000000001";
+    let mut index = Index::open(&d.join("index.sqlite")).unwrap();
+    let mut roots = std::collections::BTreeMap::new();
+    for (repo, role) in [("home", RepoRole::Home), (project, RepoRole::Project)] {
+      let root = RecordRoot::init(&d.join(repo), repo.parse().unwrap(), role).unwrap();
+      roots.insert(root.repo().clone(), root);
+    }
+    let node: stitch_records::NodeName = "test".parse().unwrap();
+    let mut facts = Vec::new();
+    let mut handles = Vec::new();
+    for (i, (repo, distance, days, text)) in said.iter().enumerate() {
+      let repo = if *repo == "home" { "home" } else { project };
+      let root = &roots[&repo.parse().unwrap()];
+      let at = Timestamp::now() - jiff::SignedDuration::from_hours(24 * days);
+      let thread: RecordId = format!("2026-10-22T0000{i:02}Z-test-aaaa").parse().unwrap();
+      let record = Draft::new(kinds::THREAD, Author::node(node.clone()))
+        .unwrap()
+        .into_record(thread.clone(), at);
+      root.publish_record(&record).unwrap();
+      let said = Event::Msg(Msg {
+        id: "m1".into(),
+        at,
+        role: Role::User,
+        from: None,
+        model: None,
+        parts: vec![Part::Text {
+          text: (*text).into(),
+        }],
+        native: None,
+      });
+      root
+        .append_step_from(&node, &thread, None, None, vec![said])
+        .unwrap();
+      let place = format!("{repo}:{thread}#m1");
+      handles.push(stitch_memory::handle(&place));
+      facts.push((
+        At::new("r", i as u32, at.as_second()),
+        Fact::Observe {
+          place,
+          embedding: stitch_memory::pack(&vector(*distance, i + 1)),
+          demand: 0.0,
+          own: true,
+          supersedes: false,
+        },
+      ));
+    }
+    for root in roots.values() {
+      index.refresh(root).unwrap();
+    }
+    let state = NodeState::new(
+      node,
+      roots,
+      index,
+      BlobStore::open(&d.join("blobs")).unwrap(),
+      Peers::default(),
+      None,
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    );
+    let memory = Memory::new(d, &MemorySettings::default());
+    memory.state.lock().unwrap().folding.add(facts);
+    (state, memory, handles, vector(0.0, 1))
+  }
+
+  /// What a new thread in `repo` is given unasked with the message `text`.
+  fn volunteered(
+    state: &NodeState,
+    memory: &Memory,
+    repo: &str,
+    cue: &[f32],
+    text: &str,
+  ) -> BTreeSet<u64> {
+    let root = state.root(&repo.parse().unwrap()).unwrap();
+    let thread = RecordId::random(Timestamp::now(), &state.node);
+    memory.with_session(&thread, |s| {
+      s.cue = Some(Cue {
+        raw: cue.to_vec(),
+        novelty: 0.8,
+        text: text.into(),
+      });
+    });
+    memory
+      .drain(state, &root, &thread, vec![], true)
+      .map(|n| n.shown.iter().map(|s| s.handle).collect())
+      .unwrap_or_default()
+  }
+
+  /// Unasked, a memory is given when it is near the message and shares its
+  /// words, however old; one of another project only when it is nearer.
+  #[test]
+  fn unasked_memories_share_words_and_stay_near() {
+    const PROJECT: &str = "p-0000000000000001";
+    let ask = "How often should the wasabi on the terrace get water?";
+    let about = |s: &str| format!("The wasabi on the terrace wants water {s}");
+    let dir = tempfile::tempdir().unwrap();
+    let said = [
+      ("home", 0.55, 0, about("twice weekly")),
+      ("home", 0.55, 200, about("daily during August")),
+      ("home", 0.65, 0, about("never")),
+      (
+        "home",
+        0.20,
+        0,
+        "Sushi restaurants grate fresh roots beside customers".to_owned(),
+      ),
+      ("project", 0.55, 0, about("through this pump controller")),
+      ("project", 0.38, 0, about("from that reservoir sensor")),
+    ];
+    let said: Vec<_> = said
+      .iter()
+      .map(|(r, d, a, t)| (*r, *d, *a, t.as_str()))
+      .collect();
+    let (state, memory, h, cue) = remembering(dir.path(), &said);
+    // Too far, no shared words, and another project's: not given.
+    assert_eq!(
+      volunteered(&state, &memory, "home", &cue, ask),
+      [h[0], h[1], h[5]].into()
+    );
+    assert_eq!(
+      volunteered(&state, &memory, PROJECT, &cue, ask),
+      [h[4], h[5]].into()
+    );
+    // A message without a topic gets nothing, whatever is near.
+    assert!(volunteered(&state, &memory, "home", &cue, "wasabi water?").is_empty());
+  }
+
+  /// A gist is of the projects its memories came from.
+  #[test]
+  fn a_gist_belongs_where_its_memories_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, memory, h, _) = remembering(
+      dir.path(),
+      &[("home", 0.1, 0, "one"), ("project", 0.1, 0, "two")],
+    );
+    let gist = |i: usize, text: &str| {
+      let fact = Fact::Gist {
+        text: text.into(),
+        embedding: vec![i as i8 + 1; stitch_memory::center().dim],
+        kept: vec![h[i]],
+        dropped: vec![],
+      };
+      let mut s = memory.state.lock().unwrap();
+      s.folding.add(vec![(At::new("s", i as u32, 0), fact)]);
+      stitch_memory::handle(&format!("gist:{text}"))
+    };
+    let home = state.home().unwrap();
+    assert!(!memory.elsewhere(&state, &home, gist(0, "of home")));
+    assert!(memory.elsewhere(&state, &home, gist(1, "of the project")));
   }
 
   /// Inspect (`gists`, `show`, `recall`), `penalize`, and `forget` over a real

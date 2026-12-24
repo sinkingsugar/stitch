@@ -15,11 +15,15 @@
 //! - **Credit:** a shown memory helped when its unique distinctive tokens
 //!   come back in the answer, at least max(3, min(⌈0.3 × distinct⌉, 8)):
 //!   the fraction alone rewarded short questions and starved long answers.
+//! - **Shared words:** an unasked memory must share words with the message,
+//!   weighed by how rare they are among memories (`CueWords`, BM25).
 //! - **Markers:** U+2063 (skip: "not memory-worthy") and U+2060 (dismiss:
 //!   "the memories shown did not help", implies skip); zero natural
 //!   occurrences in 160k field messages.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+
+use crate::WORD_SAMPLE;
 
 /// "This message is not memory-worthy": never observed.
 pub const SKIP: char = '\u{2063}';
@@ -60,6 +64,15 @@ const STOPWORDS: &[&str] = &[
   "until", "upon", "very", "wanna", "want", "well", "were", "what", "whatever", "when", "where",
   "whether", "which", "while", "whom", "whose", "will", "with", "within", "without", "would",
   "yeah", "your", "yours", "yourself",
+];
+
+/// English words too short for `STOPWORDS`, which a small memory cannot
+/// tell from rare ones.
+#[rustfmt::skip]
+const SHORT_WORDS: &[&str] = &[
+  "all", "and", "any", "are", "but", "can", "did", "for", "get", "got", "had", "has", "her", "him",
+  "his", "how", "its", "let", "may", "not", "now", "off", "one", "our", "out", "own", "say", "see",
+  "she", "the", "too", "try", "two", "use", "was", "way", "who", "why", "yes", "yet", "you",
 ];
 
 /// Lowercased tokens, split at whitespace and punctuation.
@@ -200,6 +213,73 @@ pub fn terms(text: &str) -> Vec<String> {
     .collect()
 }
 
+/// A text's keyword-search terms, counted.
+#[derive(Clone, Debug, Default)]
+pub struct Words {
+  counts: HashMap<String, u32>,
+  len: usize,
+}
+
+impl Words {
+  pub fn of(text: &str) -> Words {
+    let mut words = Words::default();
+    for t in terms(text) {
+      *words.counts.entry(t).or_default() += 1;
+      words.len += 1;
+    }
+    words
+  }
+}
+
+/// A message's words, each weighed by how rare it is in a sample of
+/// memories, to score what a memory shares with it: BM25 (k1 1.2, b 0.75).
+pub struct CueWords {
+  weights: HashMap<String, f32>,
+  average: f32,
+}
+
+impl CueWords {
+  pub fn new(cue: &str, sample: &[&Words]) -> CueWords {
+    let known = sample.len() as f32;
+    let length: usize = sample.iter().map(|w| w.len).sum();
+    let weights = Words::of(cue)
+      .counts
+      .into_keys()
+      .map(|t| {
+        let df = sample.iter().filter(|w| w.counts.contains_key(&t)).count() as f32;
+        // A young memory has too few texts to call any word rare: its words
+        // count as a full sample's would, but for the common ones.
+        let n = if SHORT_WORDS.contains(&t.as_str()) {
+          known
+        } else {
+          known.max(WORD_SAMPLE as f32)
+        };
+        let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+        (t, idf)
+      })
+      .collect();
+    CueWords {
+      weights,
+      average: (length as f32 / known.max(1.0)).max(1.0),
+    }
+  }
+
+  /// How much a memory's own text shares with the message.
+  pub fn score(&self, memory: &str) -> f32 {
+    let words = Words::of(memory);
+    let (k1, b) = (1.2, 0.75);
+    let norm = k1 * (1.0 - b + b * words.len as f32 / self.average);
+    self
+      .weights
+      .iter()
+      .filter_map(|(t, idf)| {
+        let f = *words.counts.get(t)? as f32;
+        Some(idf * f * (k1 + 1.0) / (f + norm))
+      })
+      .sum()
+  }
+}
+
 /// Whether the text dismisses the memories it was shown.
 pub fn dismiss_marked(text: &str) -> bool {
   text.contains(DISMISS) || text.contains(DISMISS_ASCII)
@@ -303,6 +383,45 @@ mod tests {
       helpful_ans,
       "what supports a 6 plugs box?"
     ));
+  }
+
+  #[test]
+  fn shared_words_weigh_by_rarity() {
+    // Ordinary traffic: everyone says "the", "you", "check".
+    let traffic: Vec<Words> = (0..WORD_SAMPLE)
+      .map(|i| Words::of(&format!("can you check the build number{i} and tell me")))
+      .collect();
+    let sample: Vec<&Words> = traffic.iter().collect();
+    let cue = CueWords::new("can you check why the wasabi leaves are yellow?", &sample);
+    let about = cue.score("the wasabi leaves turn yellow in full sun");
+    let filler = cue.score("can you check the build and tell me when it is done?");
+    assert!(about >= crate::AMBIENT_SHARED_WORDS, "{about}");
+    assert!(filler < 1.0, "{filler}");
+    // The same words in a long text say less.
+    let long = format!(
+      "the wasabi leaves {}",
+      "something else entirely ".repeat(200)
+    );
+    assert!(cue.score(&long) < about / 2.0);
+    assert_eq!(cue.score("nothing alike"), 0.0);
+  }
+
+  #[test]
+  fn shared_words_do_not_depend_on_how_much_is_remembered() {
+    let cue = "how often should I water the wasabi in the terrace pots?";
+    let same = "wasabi: water it twice a week, the terrace dries fast";
+    let other = "can you fix the build and run it for me?";
+    let score = |n: usize, text: &str| {
+      let traffic: Vec<Words> = (0..n)
+        .map(|i| Words::of(&format!("fix the build for topic{i} and run it again")))
+        .collect();
+      CueWords::new(cue, &traffic.iter().collect::<Vec<_>>()).score(text)
+    };
+    // From a first memory on, what is about it passes and filler does not.
+    for n in [1, 5, 50, WORD_SAMPLE] {
+      assert!(score(n, same) >= crate::AMBIENT_SHARED_WORDS, "{n}");
+      assert!(score(n, other) < crate::AMBIENT_SHARED_WORDS, "{n}");
+    }
   }
 
   #[test]
