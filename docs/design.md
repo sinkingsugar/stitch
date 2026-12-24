@@ -1693,6 +1693,38 @@ layers = "1:51"              # ablation only: blocks first:last, inclusive (defa
 - Several sequences per model (one slot per thread), two small models resident, a prompt cache kept on disk across a worker's exit: later (speculative decoding is built: *Speculative decoding*, above).
 - Whether the memory encoder moves into the worker too (its own spike).
 
+### 2.37 Phone control (draft; a hardware spike in progress, `spikes/phone`)
+
+**A direction, not a decision.** The agent sees and drives the user's own iPhone from the computer it is plugged into, with nothing installed on the phone for it: no app, no signing, no WebDriverAgent. iOS 27 or later only.
+
+**Design:**
+
+- **A built-in `phone` skill** with lazy tools, as `desktop` (§2.33): `phone_list`, `phone_capture` and `phone_act` called with `Tool.Call` in `otter_run`; `phone_handoff` called directly only. No `Phone.*` shards. Approvals, read-only refusal, `UNDECLARABLE` and `never_untrusted` as `desktop`'s.
+- **One engine in the node's process**, with one session per phone (tunnel, display stream, input), its operations serialized. The tunnel's TCP/IP stack is in the process too: no root, no network interface.
+- **Input delivery is apart from `phone_act`** (the spike's `Input` trait): CoreDevice's touchscreen is one backend; a Bluetooth mouse and keyboard could be another. A backend says that a touch was *sent*; only a capture taken after says that it landed.
+- **The phone is in its owner's hands.** Unlike a window, a phone's screen changes under the agent whenever its user picks it up, and a tap goes to whatever is there. So `phone_act` names the capture it was aimed at, captures again just before the input, and sends nothing when the screen is another one. The spike learned this by doing it wrong: its user opened another app between a capture and a tap, and the tap went there. The time from that last capture to the touch stays open; the display stream's own frames could shorten it.
+- **USB first.** Wi-Fi and the accessibility tree come later.
+- **Setup is the user's:** trust the computer, turn on Developer Mode (it restarts the phone), and the developer image. Pairing records stay where the system keeps them. Apple's image is not redistributed: Xcode's copy is used where there is one; elsewhere its source is open.
+
+**Dependency:** `idevice` 0.1.68 as released, not the forks of it and of `jktcp` that iphone-control uses. The release has every service needed, and all that ran below ran on it. The forks' fixes that could matter here (a pending connect that freezes the tunnel, flow control, a cap on tunnel writes) are the reason to look again if long sessions stall.
+
+**Ran on hardware** (one iPhone 17 Pro, iOS 27.2.1, USB, a Mac with Xcode 27.2, 2026-12-24):
+
+- Pairing, version, lock state, Developer Mode and the installed image are read. The phone is listed twice when Wi-Fi is on too (USB and network).
+- Tunnel open in 65 to 121 ms, beside Xcode's own.
+- A screenshot (PNG, 1206x2622) in 0.75 to 0.86 s, without the display stream. Opening an app works.
+- The display stream starts in 272 ms; with RTCP feedback, 36 frames in its 0.74 s, and it stops cleanly (the phone then reports no session).
+- Xcode's copy of the image parses, and the phone gives its personalization identifiers.
+
+**Unverified:**
+
+- **Whether a tap lands, with the stream or without it.** Taps were sent both ways without an error, but the phone was in use and the captures prove nothing either way. That input is dropped without the stream is what idevice and iphone-control say.
+- Whether RTCP feedback is needed, or only the open stream.
+- Installing the image: it was there already, so Apple's signing server was never asked. `idevice` asks it over plain HTTP.
+- Recovery from a lost connection, and a real unplug and replug, in particular whether the phone goes on streaming.
+- What the stream costs: battery, heat, auto-lock, any effect on the phone's sound (it starts an audio stream first).
+- Linux, Wi-Fi, other phones, landscape.
+
 ## 3. Effect on the Otter requirements
 
 The node is a Rust host. That is the case Otter's `embedding.md` already supports, so the requirements shrink. Otter's §7 orders the work that remains into tracks; the table maps each requirement to Stitch's need, and §5 says which milestone waits on which track.
