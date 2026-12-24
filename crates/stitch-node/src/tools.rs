@@ -255,6 +255,7 @@ pub(crate) struct NodeTools {
   /// The image models behind `generate_image` (default and available list);
   /// `None` when the node has none it can ask.
   pub images: Option<crate::imagegen::Catalog>,
+  pub sound: tokio::sync::OnceCell<Option<stitch_providers::Responses>>,
   /// A chat the user is in: a turn at its step limit asks them for more
   /// (`ToolRunner::more_steps`).
   pub asks_more_steps: bool,
@@ -584,6 +585,12 @@ impl NodeTools {
       "decide" => Box::pin(crate::decide::tool::call(
         self.shared.upgrade(),
         thread,
+        input,
+      )),
+      "generate_audio" | "get_audio_result" => Box::pin(crate::sound::call(
+        self.sound.get().and_then(Option::as_ref),
+        &self.blobs,
+        name,
         input,
       )),
       "generate_image" => match &self.images {
@@ -1048,6 +1055,9 @@ impl NodeTools {
       self.on("calendar"),
       self.on("maps"),
     ));
+    if self.on("sound") && matches!(self.sound.get(), Some(Some(_))) {
+      out.extend(crate::sound::definitions());
+    }
     if self.on("images")
       && let Some(cat) = &self.images
     {
@@ -1110,7 +1120,27 @@ impl ToolRunner for NodeTools {
     if let Some(h) = &self.host {
       return h.prepare();
     }
-    Box::pin(self.mcp.prepare())
+    Box::pin(async {
+      let sound = self.sound.get_or_init(|| async {
+        if !self.on("sound")
+          || self.guard.is_some()
+          || self.ceiling.refuses("generate_audio").is_some()
+        {
+          return None;
+        }
+        let s = self.shared.upgrade()?;
+        let (provider, _, _) = s
+          .config
+          .resolve_authenticated(&s.data, Some(&self.model))
+          .await
+          .ok()?;
+        let stitch_providers::Provider::Responses(provider) = provider else {
+          return None;
+        };
+        provider.sound_available().await.then_some(provider)
+      });
+      tokio::join!(self.mcp.prepare(), sound);
+    })
   }
 
   fn definitions(&self) -> Vec<ToolDef> {

@@ -87,6 +87,8 @@ Agent loops are written in Otter over Rust primitives (a model stream, a tool ca
 
 ### 2.3 Orchestration, not chat
 
+**OpenAI Sound** (2026-12-24). The `sound` tool group is available on ChatGPT subscriptions listing both `sound_generate_audio` and `sound_get_audio_result` under `connector_openai_audiogen` on the same apps MCP server as Video Understanding. Discovery runs with MCP preparation and shares the video listing cache. `generate_audio(prompt, seconds)` sends `caption.description` and `seconds` once, for effects, ambience and instrumental music. Speech needs the separate voice and extension tools, not offered. Sound may keep clips and prompts in private history. The model follows pending receipts with `get_audio_result(task_id)`; Stitch never retries generation or polls on its own. Text receipts pass through; inline MCP WAV and `.dat` resources become reply attachments. No automatic download of external links. Checked live: listing and a nonexistent task's error only; successful inline file handling tested with fixtures, not a live generation.
+
 The way the work is actually done:
 - bounce between agents;
 - spawn agents to do work;

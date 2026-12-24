@@ -88,6 +88,7 @@ pub mod secrets;
 mod selfimprove;
 pub mod setup;
 pub mod share;
+mod sound;
 mod ssh;
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 mod toasts;

@@ -4057,6 +4057,11 @@ impl Run<'_> {
           } else {
             crate::tools::ToolOutcome::err(output.clone())
           })
+        } else if name == "generate_audio" && replayed.as_ref() == Some(id) {
+          // Sound may already have accepted the request before the stop.
+          Some(crate::tools::ToolOutcome::err(
+            "Sound generation interrupted; status unknown. Do not resubmit.",
+          ))
         } else {
           // Clients following the thread show it in flight meanwhile.
           keep_pending(

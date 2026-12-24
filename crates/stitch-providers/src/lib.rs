@@ -541,7 +541,11 @@ pub fn lift_images(messages: &[Message]) -> Vec<Message> {
         let mut kept = Vec::with_capacity(m.content.len());
         let mut images = Vec::new();
         for c in m.content.drain(..) {
-          if matches!(c, Content::Image { .. }) {
+          // Like generated images, Sound files must be replayed as inputs,
+          // not as input_audio inside an assistant message.
+          if matches!(&c, Content::File { media_type, .. } if media_type.starts_with("audio/")) {
+            carried.push(c);
+          } else if matches!(c, Content::Image { .. }) {
             if let Some(Content::Text(t)) = kept.last()
               && t.starts_with("[image ")
             {
@@ -867,6 +871,24 @@ mod model_list_tests {
     assert_eq!(lifted[3].content, vec![note("Done.")]);
     assert_eq!(lifted[4].role, Role::User);
     assert_eq!(lifted[4].content, vec![label, image]);
+  }
+
+  #[test]
+  fn sound_is_replayed_as_user_input() {
+    let file = Content::File {
+      media_type: "audio/wav".into(),
+      name: Some("fixture.wav".into()),
+      path: "fixture.wav".into(),
+      bytes: 12,
+    };
+    let lifted = lift_images(&[Message {
+      role: Role::Assistant,
+      content: vec![Content::Text("Done".into()), file.clone()],
+      native: None,
+    }]);
+    assert_eq!(lifted[0].content.len(), 1);
+    assert_eq!(lifted[1].role, Role::User);
+    assert_eq!(lifted[1].content, vec![file]);
   }
 
   #[test]

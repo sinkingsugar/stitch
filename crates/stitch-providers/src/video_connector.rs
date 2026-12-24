@@ -101,7 +101,7 @@ impl Responses {
       return Err(Error::protocol(
         KIND,
         format!(
-          "video connector: {}",
+          "ChatGPT apps: {}",
           e["message"].as_str().unwrap_or("an error")
         ),
       ));
@@ -112,7 +112,30 @@ impl Responses {
   /// The connector's `video_view` tool when this account lists it: only
   /// on a ChatGPT subscription, asked once an hour per account.
   pub async fn video_connector(&self) -> Option<String> {
-    let account = self.account_id.clone()?;
+    self.connectors().await?.video
+  }
+
+  /// Sound and video share the same account listing.
+  pub async fn sound_available(&self) -> bool {
+    self.connectors().await.is_some_and(|c| c.sound)
+  }
+
+  /// Only the two Sound operations discovered on this subscription.
+  pub async fn sound_call(&self, name: &str, arguments: Value) -> Result<Value> {
+    if !matches!(name, "generate_audio" | "get_audio_result") || !self.sound_available().await {
+      return Err(Error::protocol(KIND, "Sound unavailable"));
+    }
+    self
+      .apps_call(
+        "tools/call",
+        json!({"name":format!("sound_{name}"),"arguments":arguments}),
+        Duration::from_secs(300),
+      )
+      .await
+  }
+
+  async fn connectors(&self) -> Option<Connectors> {
+    let account = (self.apps_url(), self.account_id.clone()?);
     if self.grok {
       return None;
     }
@@ -123,10 +146,10 @@ impl Responses {
     }
     // A failed listing counts as none, for the hour: local reading then.
     let name = self
-      .apps_call("tools/list", json!({}), Duration::from_secs(30))
+      .apps_call("tools/list", json!({}), Duration::from_secs(5))
       .await
       .ok()
-      .and_then(|r| view_tool(&r));
+      .map(|r| connectors(&r));
     listed()
       .lock()
       .expect("listed")
@@ -188,7 +211,31 @@ impl Responses {
 
 /// The connectors listed per account: the view tool's name, or none, and
 /// when it was asked.
-type Listed = std::collections::HashMap<String, (Option<String>, Instant)>;
+#[derive(Clone)]
+struct Connectors {
+  video: Option<String>,
+  sound: bool,
+}
+
+fn connectors(result: &Value) -> Connectors {
+  let sound = ["sound_generate_audio", "sound_get_audio_result"]
+    .iter()
+    .all(|name| {
+      result["tools"].as_array().is_some_and(|tools| {
+        let mut matches = tools.iter().filter(|t| t["name"] == *name);
+        matches
+          .next()
+          .is_some_and(|t| t["_meta"]["connector_id"] == "connector_openai_audiogen")
+          && matches.next().is_none()
+      })
+    });
+  Connectors {
+    video: view_tool(result),
+    sound,
+  }
+}
+
+type Listed = std::collections::HashMap<(String, String), (Option<Connectors>, Instant)>;
 
 fn listed() -> &'static Mutex<Listed> {
   static LISTED: OnceLock<Mutex<Listed>> = OnceLock::new();
@@ -264,6 +311,19 @@ fn read_page(result: &Value, seen: &mut VideoSeen, first: bool) -> Result<Option
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn sound_requires_both_tools_from_the_right_connector() {
+    let mut listing = json!({"tools":[
+      {"name":"sound_generate_audio","_meta":{"connector_id":"connector_openai_audiogen"}},
+      {"name":"sound_get_audio_result","_meta":{"connector_id":"connector_openai_audiogen"}}
+    ]});
+    assert!(connectors(&listing).sound);
+    listing["tools"][1]["_meta"]["connector_id"] = "other".into();
+    assert!(!connectors(&listing).sound);
+    listing["tools"].as_array_mut().unwrap().pop();
+    assert!(!connectors(&listing).sound);
+  }
 
   #[test]
   fn finds_the_view_tool_by_its_connector() {

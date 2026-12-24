@@ -878,6 +878,50 @@ async fn responses_truncation_and_failure_are_not_success() {
   }
 }
 
+#[tokio::test]
+async fn sound_uses_subscription_apps_once_per_request() {
+  let rpc = |result: Value| ok(json!({"jsonrpc":"2.0","id":1,"result":result}));
+  let id = "ag_00000000000000000000000000000000";
+  let receipt = json!({"content":[{"type":"text","text":id}]});
+  let files = json!({"content":[{"type":"audio","mimeType":"audio/wav","data":"UklGRi4uLi5XQVZF"},
+    {"type":"resource","resource":{"uri":"file:///fixture.dat","blob":"AQID"}}]});
+  let (base, seen) = serve(vec![
+    rpc(json!({"tools":[
+      {"name":"sound_generate_audio","_meta":{"connector_id":"connector_openai_audiogen"}},
+      {"name":"sound_get_audio_result","_meta":{"connector_id":"connector_openai_audiogen"}}
+    ]})),
+    rpc(receipt.clone()),
+    rpc(files.clone()),
+  ])
+  .await;
+  let mut p = stitch_providers::Responses::codex("fixture".into(), "test-account".into());
+  p.base_url = format!("{base}/backend-api/codex");
+  assert!(p.sound_available().await);
+  assert!(p.sound_call("other", json!({})).await.is_err());
+  let args = json!({"caption":{"description":"fixture"},"seconds":0.1});
+  assert_eq!(
+    p.sound_call("generate_audio", args.clone()).await.unwrap(),
+    receipt
+  );
+  assert_eq!(
+    p.sound_call("get_audio_result", json!({"task_id":id}))
+      .await
+      .unwrap(),
+    files
+  );
+  assert_eq!(paths(&seen), vec!["POST /backend-api/wham/apps"; 3]);
+  let calls = seen.lock().unwrap();
+  assert_eq!(calls[0].body["method"], "tools/list");
+  assert_eq!(
+    calls[1].body["params"],
+    json!({"name":"sound_generate_audio","arguments":args})
+  );
+  assert_eq!(
+    calls[2].body["params"],
+    json!({"name":"sound_get_audio_result","arguments":{"task_id":id}})
+  );
+}
+
 fn ok(body: Value) -> String {
   status(200, body, "")
 }

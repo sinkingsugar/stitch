@@ -1258,6 +1258,7 @@ impl Shared {
       started: std::time::Instant::now(),
       attended: client_env.is_some(),
       images: crate::imagegen::catalog(&self.config, &self.data),
+      sound: Default::default(),
       asks_more_steps: false,
       guard,
       ceiling,

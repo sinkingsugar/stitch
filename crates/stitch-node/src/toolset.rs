@@ -68,6 +68,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
   ("self_improve", &["self_improve"]),
   ("memory", &["recall"]),
   ("images", &["generate_image"]),
+  ("sound", &["generate_audio", "get_audio_result"]),
   // Closed questions over a text, answered by the decision model (design
   // §2.29): priced to the thread.
   ("decide", &["decide"]),
