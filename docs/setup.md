@@ -1557,11 +1557,12 @@ gist_model = "anthropic/claude-haiku-5-5"   # writes gists; quick when unset
 Per thread: `stitch memory off [thread]`, `stitch memory on [thread]` (the
 latest of this place by default), or `/memory on|off` in the TUI.
 
-**Recalibrating the 0.49 gate.** An unasked memory reaches a message only
-within 0.49 cosine distance of the cue, with both embeddings centered. The
-constant is `stitch_memory::AMBIENT_CENTERED_DISTANCE`. It is compiled in,
-with no config or environment override yet, and it is provisional (design
-§2.9).
+**Recalibrating unasked recall.** An unasked memory reaches a message only
+within 0.60 cosine distance of the cue, with both embeddings centered (0.42
+from another project), and only when it shares enough of its words (a BM25
+score of 8). The constants are `stitch_memory::AMBIENT_CENTERED_DISTANCE`,
+`AMBIENT_ELSEWHERE_DISTANCE` and `AMBIENT_SHARED_WORDS`. They are compiled
+in, with no config or environment override (design §2.9).
 
 To collect the data:
 

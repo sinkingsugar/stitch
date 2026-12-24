@@ -99,19 +99,26 @@ pub const AMBIENT_MIDDLE_DISTANCE: f32 = 0.322;
 pub const AMBIENT_WANDER_DISTANCE: f32 = 0.374;
 /// And the same pair centered (`center().doc_center` off both), which the
 /// raw ceilings above do not see: raw, any two short chatty messages sit
-/// 0.20–0.30 apart, inside every ceiling. On the first field threads, the
-/// unasked recalls that were relevant came in at ≤ 0.458 centered and the
-/// irrelevant ones at ≥ 0.528 (raw: ≤ 0.189 against ≥ 0.200), across cue
-/// lengths: a note's memory must be within this too. Provisional (a
-/// handful of threads): `stitch memory notes` gathers the outcomes to
-/// re-measure it with (design §2.9).
-pub const AMBIENT_CENTERED_DISTANCE: f32 = 0.49;
+/// 0.20–0.30 apart, inside every ceiling. Distance alone does not tell a
+/// memory that helps from one that only sounds alike, so it is loose, and
+/// a memory must share words with the message too (`AMBIENT_SHARED_WORDS`;
+/// design §2.9 has the replay both come from).
+pub const AMBIENT_CENTERED_DISTANCE: f32 = 0.60;
+/// The same for a memory of another project than the message's: its words
+/// overlap by trade (threads, builds, nodes), not by topic.
+pub const AMBIENT_ELSEWHERE_DISTANCE: f32 = 0.42;
+/// The words an unasked memory must share with the message, at least: the
+/// BM25 score `CueWords` gives it.
+pub const AMBIENT_SHARED_WORDS: f32 = 8.0;
+/// Memories `CueWords` reads to tell rare words from common ones: the
+/// scores barely move with the number (design §2.9), what is read does.
+pub const WORD_SAMPLE: usize = 256;
 /// Cue novelty at or below this: a dup-band match exists (established); at
 /// or above the other: nothing even link-band close (new territory).
 pub const ESTABLISHED_NOVELTY: f32 = 1.0 - DUP_JACCARD;
 pub const NOVEL_NOVELTY: f32 = 1.0 - LINK_JACCARD;
-/// Cortex memories proposed for an unasked recall, before the filters.
-pub const PROPOSER_TOP: usize = 5;
+/// Memories read for one unasked note, at most, closest first.
+pub const AMBIENT_READS: usize = 64;
 /// Memories in one unasked note, at most; handles parked between turns.
 pub const AMBIENT_BUDGET: usize = 4;
 pub const AMBIENT_BUFFER: usize = 8;
@@ -1137,6 +1144,20 @@ impl Fold {
         None => true,
       }
     })
+  }
+
+  /// Remembered messages and gists eligible somewhere, in handle order: a
+  /// handle is a hash, so the first ones are an even sample, the same on
+  /// every node, which changes only as memories come and go.
+  pub fn sampled(&self) -> Vec<u64> {
+    let mut out: Vec<u64> = self
+      .vectors
+      .keys()
+      .copied()
+      .filter(|h| !self.is_image(*h) && self.eligible(*h, None))
+      .collect();
+    out.sort_unstable();
+    out
   }
 
   /// An episode's state, when the handle has one. `used` reflects genuine

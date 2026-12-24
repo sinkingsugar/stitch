@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use stitch_memory::{
-  AMBIENT_CENTERED_DISTANCE, At, Encoder, Fact, Fold, IMAGE_CENTERED_DISTANCE,
-  IMAGE_SEARCH_RAW_DISTANCE, ModelFiles, PROPOSER_TOP, ambient_ceiling, handle, pack,
+  AMBIENT_CENTERED_DISTANCE, AMBIENT_READS, At, Encoder, Fact, Fold, IMAGE_CENTERED_DISTANCE,
+  IMAGE_SEARCH_RAW_DISTANCE, ModelFiles, ambient_ceiling, handle, pack,
 };
 
 fn observe(place: &str, v: &[f32]) -> Fact {
@@ -104,7 +104,7 @@ fn what_was_said_comes_back_to_a_question() {
       false,
       ceiling,
       AMBIENT_CENTERED_DISTANCE,
-      PROPOSER_TOP,
+      AMBIENT_READS,
       &|_| true,
     )
   };

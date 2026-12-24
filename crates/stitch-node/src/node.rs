@@ -2998,6 +2998,15 @@ fn raise_open_files() {
   }
 }
 
+/// Deterministic tag identifying this node's Linux systemd shell scopes
+/// (`stitch-sh-<tag>-*.scope`), derived from its canonical data directory so
+/// multiple nodes on one machine never touch each other's scopes.
+pub(crate) fn scope_tag(data: &Path) -> String {
+  let canon = std::fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
+  let hash = blake3::hash(canon.as_os_str().as_encoded_bytes());
+  hash.to_hex()[..12].to_owned()
+}
+
 /// Starts the node for `data` and returns once it serves its socket.
 pub async fn start(data: &Path) -> Result<NodeHandle> {
   std::fs::create_dir_all(data).map_err(Error::io(data.display()))?;
@@ -3074,9 +3083,20 @@ async fn start_inner(
 ) -> Result<NodeHandle> {
   let personal = embedded.is_none();
   let embedded_services = embedded.as_ref().map(|e| e.services);
+  let tag = scope_tag(data);
+  let scopes_marker = data.join("scopes-used");
   if personal {
     let _ = crate::selfimprove::NODE_STARTED.set(std::time::Instant::now());
     raise_open_files();
+    if stitch_shell::CAN_SPAWN && (scopes_marker.exists() || stitch_shell::has_active_scope(&tag)) {
+      let cleanup_tag = tag.clone();
+      let cleaned = tokio::task::spawn_blocking(move || stitch_shell::cleanup_scopes(&cleanup_tag))
+        .await
+        .unwrap_or(0);
+      if cleaned > 0 {
+        eprintln!("shells: cleaned up {cleaned} leftover scope(s) from a previous run");
+      }
+    }
   }
   let socket = if cfg!(mobile) || !personal {
     None
@@ -3324,7 +3344,7 @@ async fn start_inner(
     node_state: state,
     embedded,
     shutdown: shutdown.clone(),
-    shells: Arc::new(Shells::default()),
+    shells: Arc::new(Shells::with_scope_tag(tag, scopes_marker)),
     detached: Default::default(),
     checkouts: Mutex::new(place::Checkouts::load(data)),
     web,
@@ -3697,6 +3717,13 @@ async fn start_inner(
     // What runs in threads' shells is cut: each is told at the next start.
     keep_cut_shells(&shared).await;
     shared.shells.close_all().await;
+    if personal
+      && stitch_shell::CAN_SPAWN
+      && let Some(tag) = shared.shells.scope_tag().map(str::to_owned)
+      && (shared.shells.had_local_spawned() || stitch_shell::has_active_scope(&tag))
+    {
+      let _ = tokio::task::spawn_blocking(move || stitch_shell::cleanup_scopes(&tag)).await;
+    }
     shared.ssh.close_all().await;
     // Local models' engines end cleanly (design §2.36).
     crate::local::shutdown(&shared.data).await;
@@ -8041,6 +8068,112 @@ mod lock_tests {
 /// and enabled, as its tools are (issue 2026-11-10T194410Z-mbp-gcvm).
 #[cfg(all(test, not(mobile)))]
 mod browser_skill_tests {
+  #[cfg(target_os = "linux")]
+  #[tokio::test(flavor = "multi_thread")]
+  async fn node_startup_and_shutdown_clean_only_its_own_scopes() {
+    if !stitch_shell::scope_available() {
+      eprintln!("no systemd user manager here: skipped");
+      return;
+    }
+    struct Guard(i32);
+    impl Drop for Guard {
+      fn drop(&mut self) {
+        if self.0 > 0 {
+          // SAFETY: best-effort test cleanup of our own spawned sleep process.
+          #[allow(unsafe_code)]
+          unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+          }
+        }
+      }
+    }
+    let alive = |pid: i32| {
+      #[allow(unsafe_code)]
+      unsafe {
+        libc::kill(pid, 0) == 0
+      }
+    };
+    let spawn_orphan = |tag: String| async move {
+      let mut cfg = stitch_shell::Config::new(std::env::temp_dir());
+      cfg.scope = stitch_shell::Scope::Auto {
+        node_tag: Some(tag),
+        limits: None,
+      };
+      let s = stitch_shell::Session::spawn(cfg).await.unwrap();
+      assert!(s.scope_unit().is_some());
+      let o = s
+        .run(
+          "(setsid sleep 60 </dev/null >/dev/null 2>&1 & echo $!)",
+          stitch_shell::Wait::prompt(std::time::Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+      let pid: i32 = o
+        .output
+        .lines()
+        .last()
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("pid parse failed ({e}): {:?}", o.output));
+      s.close().await;
+      pid
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_a = dir.path().join("node-a");
+    let data_b = dir.path().join("node-b");
+    std::fs::create_dir_all(&data_a).unwrap();
+    std::fs::create_dir_all(&data_b).unwrap();
+    let tag_a = super::scope_tag(&data_a);
+    let tag_b = super::scope_tag(&data_b);
+    assert_ne!(tag_a, tag_b);
+
+    crate::config::Config {
+      node: Some("nodea".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data_a)
+    .unwrap();
+
+    // Leftovers before node A starts: one for A (from a prior crash) and one for B.
+    let pid_a1 = spawn_orphan(tag_a.clone()).await;
+    let _ga1 = Guard(pid_a1);
+    let pid_b = spawn_orphan(tag_b.clone()).await;
+    let _gb = Guard(pid_b);
+    assert!(alive(pid_a1) && alive(pid_b));
+
+    // Starting node A cleans up A's leftover scope, leaving B untouched.
+    let node_a = crate::start(&data_a).await.unwrap();
+    assert_eq!(node_a.shared().shells.scope_tag(), Some(tag_a.as_str()));
+    assert!(
+      !alive(pid_a1),
+      "startup should clean node A's leftover scope"
+    );
+    assert!(alive(pid_b), "startup must not touch node B's scope");
+
+    // Another detached scope under node A is cleaned on clean shutdown, still leaving B.
+    let pid_a2 = spawn_orphan(tag_a.clone()).await;
+    let _ga2 = Guard(pid_a2);
+    assert!(alive(pid_a2));
+
+    node_a.stop().await.unwrap();
+    assert!(
+      !alive(pid_a2),
+      "shutdown should clean node A's leftover scope"
+    );
+    assert!(alive(pid_b), "shutdown must not touch node B's scope");
+
+    assert!(stitch_shell::cleanup_scopes(&tag_b) >= 1);
+    assert!(!alive(pid_b));
+  }
+
   #[tokio::test]
   async fn the_browser_skill_is_listed_only_with_a_browser() {
     let dir = tempfile::tempdir().unwrap();

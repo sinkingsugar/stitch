@@ -360,7 +360,7 @@ async fn memories_cross_threads_and_survive_a_restart() {
   assert!(cols[0].contains(&format!("{second}#m")), "{cols:?}");
   let (raw, centered): (f64, f64) = (cols[2].parse().unwrap(), cols[3].parse().unwrap());
   assert!(
-    raw > 0.0 && raw <= 0.374 && centered > 0.0 && centered <= 0.49,
+    raw > 0.0 && raw <= 0.374 && centered > 0.0 && centered <= 0.6,
     "{cols:?}"
   );
   assert!(cols[4].parse::<u32>().unwrap() >= 4, "{cols:?}");
@@ -665,7 +665,7 @@ async fn what_an_exchange_surfaces_can_bring_an_afterthought() {
   c.chat(
     &chat(
       None,
-      "How is the misting cycle of the aeroponic tower set up again?",
+      "How is the misting of the aeroponic tower set up again: its timer, pump and nozzles?",
     ),
     |r| {
       if let Reply::Afterthought(t) = r {

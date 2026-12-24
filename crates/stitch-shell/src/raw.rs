@@ -91,6 +91,7 @@ impl RawPty {
       tty,
       helper: cfg.helper,
       sandbox: cfg.sandbox,
+      scope: crate::scope::Scope::Disabled,
     };
     let child = match tokio::time::timeout(
       STARTUP,
