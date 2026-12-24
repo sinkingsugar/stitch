@@ -13,7 +13,7 @@ const COMPARED: u32 = 874;
 const SHOWN: u32 = 1568;
 
 /// The status bar (clock, signal, battery) changes by itself.
-const STATUS_BAR: f64 = 0.065;
+pub(crate) const STATUS_BAR: f64 = 0.065;
 /// Notification banners show above this.
 pub(crate) const BANNER: f64 = 0.2;
 
@@ -21,6 +21,9 @@ pub(crate) const BANNER: f64 = 0.2;
 const TOLERANCE: u8 = 16;
 /// The part of the screen below the banners that may differ.
 const ELSEWHERE: f64 = 0.05;
+/// The same with no finger to look under: typing goes where the cursor is,
+/// which a small change may have moved.
+const UNAIMED: f64 = 0.005;
 /// The part of the band where banners show that may differ.
 const TOP: f64 = 0.05;
 /// The part of what is under the finger that may differ, and how far around
@@ -122,13 +125,20 @@ impl Screen {
   /// screen as a whole).
   pub fn compare(&self, now: &Screen, points: &[Point]) -> Now {
     let all = self.differs(now, |_, y| y >= STATUS_BAR);
-    if self.differs(now, |_, y| y >= BANNER) > ELSEWHERE {
+    let may = if points.is_empty() {
+      UNAIMED
+    } else {
+      ELSEWHERE
+    };
+    if self.differs(now, |_, y| y >= BANNER) > may {
       return Now::Other(all);
     }
     let ratio = f64::from(self.small.width()) / f64::from(self.small.height());
+    // A banner that reaches into the box of a point below is the band's.
     let under = |p: &Point| {
+      let from = if p.y < BANNER { STATUS_BAR } else { BANNER };
       self.differs(now, |x, y| {
-        (x - p.x).abs() <= REACH && (y - p.y).abs() <= REACH * ratio && y >= STATUS_BAR
+        (x - p.x).abs() <= REACH && (y - p.y).abs() <= REACH * ratio && y >= from
       }) > UNDER
     };
     // What changed under a point in the band may be a banner, which goes.
@@ -186,6 +196,10 @@ pub(crate) mod tests {
     assert_eq!(was.compare(&now, &[KEY]), Now::Top);
     let up = Point { x: 0.9, y: 0.1 };
     assert_eq!(was.compare(&now, &[up]), Now::Top);
+    let near = Point { x: 0.5, y: 0.21 };
+    let low = |x: u32, y: u32| (10..390).contains(&x) && (60..174).contains(&y);
+    let now = screen(|x, y| if low(x, y) { [90; 3] } else { [10; 3] });
+    assert_eq!(was.compare(&now, &[near]), Now::Top);
     let other = screen(|_, y| if y % 4 == 0 { [200; 3] } else { [10; 3] });
     assert!(matches!(was.compare(&other, &[KEY]), Now::Other(p) if p > 0.2));
   }
@@ -197,6 +211,16 @@ pub(crate) mod tests {
     let now = screen(|x, y| if button(x, y) { [200; 3] } else { [10; 3] });
     assert!(matches!(was.compare(&now, &[KEY]), Now::Other(p) if p < 0.01));
     assert_eq!(was.compare(&now, &[]), Now::Same);
+    // Typing is stricter about the whole.
+    let line = screen(|_, y| {
+      if (300..310).contains(&y) {
+        [200; 3]
+      } else {
+        [10; 3]
+      }
+    });
+    assert_eq!(was.compare(&line, &[KEY]), Now::Same);
+    assert!(matches!(was.compare(&line, &[]), Now::Other(_)));
   }
 
   #[test]

@@ -13,6 +13,7 @@
 mod engine;
 mod keys;
 mod screen;
+mod state;
 mod stream;
 pub mod usb;
 
@@ -24,6 +25,9 @@ pub use keys::{Button, Key};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Whether to go on with an input.
+pub type Go<'a> = &'a (dyn Fn() -> bool + Sync);
 
 /// The oldest iOS whose developer services take touches.
 pub const MIN_IOS: u32 = 27;
@@ -94,12 +98,14 @@ pub trait Link: Send {
   /// Opens what `input` goes through, so that sending it is quick. Sends
   /// nothing: safe to repeat.
   fn ready<'a>(&'a mut self, input: &'a Input) -> Fut<'a, Result<()>>;
+  /// Whether `ready` opens a display stream for `input`, which goes on on
+  /// the phone when the link is lost.
+  fn streams(&self, input: &Input) -> bool;
   /// Sends `input`, once. `Ok` says that it was sent, not that it landed; an
-  /// error does not say that it was not.
-  fn send<'a>(&'a mut self, input: &'a Input) -> Fut<'a, Result<()>>;
+  /// error does not say that it was not. A long one stops at the next whole
+  /// key when `go` says no.
+  fn send<'a>(&'a mut self, input: &'a Input, go: Go<'a>) -> Fut<'a, Result<()>>;
   fn apps(&mut self) -> Fut<'_, Result<Vec<App>>>;
-  /// Whether it has a display stream open, which outlives a lost link.
-  fn streaming(&self) -> bool;
-  /// Ends it, stopping what it left running on the phone.
-  fn close(self: Box<Self>) -> Fut<'static, ()>;
+  /// Ends it. An error when its display stream may still run on the phone.
+  fn close(self: Box<Self>) -> Fut<'static, Result<()>>;
 }

@@ -1142,7 +1142,8 @@ changes nothing; in order:
 1. **Linux only: `usbmuxd`** (the package of that name), which starts when a
    phone is plugged in. macOS has it.
 2. **Pairing:** unlock the phone, plug it in, tap **Trust** and enter the
-   passcode. The system keeps the pairing record, not Stitch.
+   passcode. The system keeps the pairing record, not Stitch. (On Linux, if
+   the phone does not ask, `idevicepair pair` makes it.)
 3. **Developer Mode:** `stitch phone developer-mode` makes the switch show;
    turn it on in the phone's Settings, Privacy & Security, Developer Mode.
    The phone restarts and asks once more. It lets a paired computer do more

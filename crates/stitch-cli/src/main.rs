@@ -6135,7 +6135,7 @@ fn run(cli: Cli) -> Result<()> {
       }
     }
     Command::Phone(c) => {
-      if !runtime()?.block_on(phone::run(&c))? {
+      if !runtime()?.block_on(phone::run(c))? {
         std::process::exit(1);
       }
     }

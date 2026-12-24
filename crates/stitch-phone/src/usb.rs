@@ -18,11 +18,11 @@ use idevice::provider::{IdeviceProvider, RsdProvider, UsbmuxdProvider};
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr};
-use idevice::{IdeviceService, ReadWrite, RsdService};
+use idevice::{IdeviceError, IdeviceService, ReadWrite, RsdService};
 
 use crate::keys::{LEFT_SHIFT, key_of};
 use crate::stream::{self, Stream};
-use crate::{App, Backend, Check, Found, Fut, Input, Link, MIN_IOS, Point, Result};
+use crate::{App, Backend, Check, Found, Fut, Go, Input, Link, MIN_IOS, Point, Result};
 
 const LABEL: &str = "stitch";
 /// The developer image, among the cryptexes a phone has.
@@ -119,12 +119,57 @@ pub fn xcode_image() -> Option<PathBuf> {
     .then(|| dir.into())
 }
 
+/// Why there is no lockdown session.
+enum NoSession {
+  /// The computer is not paired, or the phone forgot it.
+  Unpaired(String),
+  Failed(String),
+}
+
+impl From<NoSession> for String {
+  fn from(e: NoSession) -> String {
+    match e {
+      NoSession::Unpaired(e) => format!("this computer is not paired with the phone ({e})"),
+      NoSession::Failed(e) => e,
+    }
+  }
+}
+
 /// A lockdown session, which only a paired computer gets.
-async fn lockdown(provider: &UsbmuxdProvider) -> Result<LockdownClient> {
-  let pairing = limit("pairing record", 5, provider.get_pairing_file()).await?;
-  let mut client = limit("lockdown", 5, LockdownClient::connect(provider)).await?;
-  limit("pairing", 5, client.start_session(&pairing)).await?;
-  Ok(client)
+async fn lockdown(provider: &UsbmuxdProvider) -> std::result::Result<LockdownClient, NoSession> {
+  let connecting = LockdownClient::connect(provider);
+  let connected = limit("connection", 5, connecting).await;
+  let mut client = connected.map_err(NoSession::Failed)?;
+  let pairing = limit("pairing record", 5, provider.get_pairing_file()).await;
+  let pairing = pairing.map_err(NoSession::Unpaired)?;
+  match tokio::time::timeout(Duration::from_secs(5), client.start_session(&pairing)).await {
+    Ok(Ok(_)) => Ok(client),
+    Ok(Err(IdeviceError::InvalidHostID)) => Err(NoSession::Unpaired("the phone forgot it".into())),
+    Ok(Err(e)) => Err(NoSession::Failed(format!("session: {e}"))),
+    Err(_) => Err(NoSession::Failed("session: no answer in 5 s".into())),
+  }
+}
+
+/// Its iOS, when it is an iPhone recent enough; else what is wrong.
+async fn supported(client: &mut LockdownClient) -> std::result::Result<String, Check> {
+  let failed = |e| missing("iOS", e, "unplug the phone, plug it in and try again");
+  let class = value(client, "DeviceClass").await.map_err(failed)?;
+  let version = value(client, "ProductVersion").await.map_err(failed)?;
+  if class != "iPhone" {
+    return Err(missing(
+      "Device",
+      format!("{class}, not an iPhone"),
+      "use an iPhone",
+    ));
+  }
+  if major(&version).is_none_or(|m| m < MIN_IOS) {
+    return Err(missing(
+      "iOS",
+      format!("iOS {version}; {MIN_IOS} or later is needed"),
+      "update it in Settings, General, Software Update",
+    ));
+  }
+  Ok(version)
 }
 
 /// A value lockdown gives, as text.
@@ -184,44 +229,36 @@ async fn checks(usb: &Usb, udid: &str) -> Vec<Check> {
   };
   let mut client = match lockdown(&provider).await {
     Ok(c) => c,
-    Err(e) => {
+    Err(NoSession::Unpaired(e)) => {
+      let linux = if cfg!(target_os = "macos") {
+        ""
+      } else {
+        "; if it does not ask, run `idevicepair pair` (from libimobiledevice's tools)"
+      };
       out.push(missing(
         "Pairing",
         format!("this computer is not paired with the phone ({e})"),
-        "unlock the phone, unplug it and plug it in again, tap Trust and enter the passcode on it",
+        format!(
+          "unlock the phone, unplug it and plug it in again, tap Trust and enter the passcode on \
+           it{linux}"
+        ),
+      ));
+      return out;
+    }
+    Err(NoSession::Failed(e)) => {
+      out.push(missing(
+        "Connection",
+        e,
+        "unlock the phone, unplug it and plug it in again; if it stays, restart it",
       ));
       return out;
     }
   };
   out.push(good("Pairing", "paired"));
-  let class = value(&mut client, "DeviceClass").await;
-  let version = value(&mut client, "ProductVersion").await;
-  match (class, version) {
-    (Ok(class), Ok(version)) => {
-      if class != "iPhone" {
-        out.push(missing(
-          "Device",
-          format!("{class}, not an iPhone"),
-          "use an iPhone",
-        ));
-        return out;
-      }
-      if major(&version).is_none_or(|m| m < MIN_IOS) {
-        out.push(missing(
-          "iOS",
-          format!("iOS {version}; {MIN_IOS} or later is needed"),
-          "update it in Settings, General, Software Update",
-        ));
-        return out;
-      }
-      out.push(good("iOS", version));
-    }
-    (Err(e), _) | (_, Err(e)) => {
-      out.push(missing(
-        "iOS",
-        e,
-        "unplug the phone, plug it in and try again",
-      ));
+  match supported(&mut client).await {
+    Ok(version) => out.push(good("iOS", version)),
+    Err(c) => {
+      out.push(c);
       return out;
     }
   }
@@ -241,13 +278,32 @@ async fn checks(usb: &Usb, udid: &str) -> Vec<Check> {
       return out;
     }
   }
-  let image = async { Tunnel::open(&provider).await?.image().await };
+  let image = async {
+    let mut tunnel = Tunnel::open(&provider).await?;
+    let image = tunnel.image().await?;
+    let services = [
+      ScreenCaptureServiceClient::<Io>::rsd_service_name(),
+      UniversalHidServiceClient::<Io>::rsd_service_name(),
+      AppServiceClient::<Io>::rsd_service_name(),
+    ];
+    let has = |s: &std::borrow::Cow<str>| tunnel.rsd.services.contains_key(s.as_ref());
+    Ok::<_, String>((image, services.iter().all(has)))
+  };
   match image.await {
-    Ok(Some(v)) => out.push(good("Developer image", format!("installed ({v})"))),
-    Ok(None) => out.push(missing(
+    Ok((Some(v), true)) => out.push(good("Developer image", format!("installed ({v})"))),
+    Ok((Some(v), false)) => out.push(missing(
+      "Developer image",
+      format!("installed ({v}), but without the services needed"),
+      "restart the phone, then run `stitch phone image` with the image of Xcode 27 or later",
+    )),
+    Ok((None, _)) => out.push(missing(
       "Developer image",
       "not installed",
-      "unlock the phone and run `stitch phone image`",
+      if xcode_image().is_some() {
+        "unlock the phone and run `stitch phone image`"
+      } else {
+        "there is none on this computer: `stitch phone image` says where to get it"
+      },
     )),
     Err(e) => out.push(missing(
       "Developer image",
@@ -323,6 +379,8 @@ impl Backend for Usb {
   fn open<'a>(&'a self, udid: &'a str, stream_left: bool) -> Fut<'a, Result<Box<dyn Link>>> {
     Box::pin(async move {
       let provider = self.provider(udid).await?;
+      let mut client = lockdown(&provider).await?;
+      supported(&mut client).await.map_err(|c| c.said)?;
       let mut tunnel = Tunnel::open(&provider).await?;
       // Not there without the developer image.
       let screen = connect(&mut tunnel, "screenshots").await?;
@@ -483,7 +541,11 @@ impl Link for Wire {
     })
   }
 
-  fn send<'a>(&'a mut self, input: &'a Input) -> Fut<'a, Result<()>> {
+  fn streams(&self, input: &Input) -> bool {
+    needs_stream(input)
+  }
+
+  fn send<'a>(&'a mut self, input: &'a Input, go: Go<'a>) -> Fut<'a, Result<()>> {
     Box::pin(async move {
       match input {
         Input::Tap(p) => self.gesture(&[*p], Duration::ZERO).await?,
@@ -497,7 +559,10 @@ impl Link for Wire {
           self.gesture(&path, Duration::from_millis(16)).await?;
         }
         Input::Text(text) => {
-          for c in text.chars() {
+          for (i, c) in text.chars().enumerate() {
+            if !go() {
+              return Err(format!("stopped after {i} characters"));
+            }
             let (usage, shift) = key_of(c).ok_or_else(|| format!("no key types {c:?}"))?;
             self.key(usage, shift).await?;
           }
@@ -536,14 +601,11 @@ impl Link for Wire {
     })
   }
 
-  fn streaming(&self) -> bool {
-    self.stream.is_some()
-  }
-
-  fn close(mut self: Box<Self>) -> Fut<'static, ()> {
+  fn close(mut self: Box<Self>) -> Fut<'static, Result<()>> {
     Box::pin(async move {
-      if let Some(stream) = self.stream.take() {
-        let _ = stream.stop().await;
+      match self.stream.take() {
+        Some(stream) => stream.stop().await,
+        None => Ok(()),
       }
     })
   }

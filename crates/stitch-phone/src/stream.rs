@@ -44,6 +44,20 @@ pub(crate) async fn stop_left(tunnel: &mut Tunnel) -> Result<()> {
 /// start is stopped.
 pub(crate) async fn start(tunnel: &mut Tunnel) -> Result<Stream> {
   let mut client: Client = connect(tunnel, "display stream").await?;
+  // Stopping ours stops every one: none is started beside another's.
+  let status = limit(
+    "display stream",
+    10,
+    client.get_media_stream_server_status(),
+  )
+  .await?;
+  let sessions = status.as_dictionary().and_then(|d| d.get("sessions"));
+  if sessions
+    .and_then(|s| s.as_array())
+    .is_none_or(|s| !s.is_empty())
+  {
+    return Err("another program is showing the phone's screen: ask the user to close it".into());
+  }
   let audio = limit("display stream", 5, tunnel.adapter.bind_udp(0)).await?;
   let video = limit("display stream", 5, tunnel.adapter.bind_udp(0)).await?;
   let host = tunnel.adapter.host_ip().to_string();

@@ -36,7 +36,7 @@ pub struct Phones {
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 impl Phones {
   pub fn new(settings: PhoneSettings, data: &Path) -> Self {
-    let file = data.join("phone").join("held.json");
+    let file = data.join("phone").join("state.json");
     Phones {
       enabled: settings.enabled,
       engine: stitch_phone::Engine::new(std::sync::Arc::new(stitch_phone::usb::Usb), Some(file)),
@@ -51,13 +51,14 @@ impl Phones {
   pub(crate) async fn call(
     &self,
     ctx: &crate::desktop::tools::CallCtx<'_>,
+    id: &str,
     name: &str,
     input: &Value,
   ) -> crate::tools::ToolOutcome {
     if !self.offered() {
       return crate::tools::ToolOutcome::err("the phone tools are off on this node");
     }
-    tools::call(&self.engine, ctx, name, input).await
+    tools::call(&self.engine, ctx, id, name, input).await
   }
 }
 
@@ -78,6 +79,7 @@ impl Phones {
     &self,
     _: &crate::desktop::tools::CallCtx<'_>,
     _: &str,
+    _: &str,
     _: &Value,
   ) -> crate::tools::ToolOutcome {
     crate::tools::ToolOutcome::err("the phone tools are not on this node")
@@ -95,7 +97,7 @@ pub fn definitions() -> Vec<ToolDef> {
         "additionalProperties": false,
         "properties": {
           "target": target,
-          "apps": { "type": "string", "description": "Part of an app's name." }
+          "apps": { "type": "string", "description": "At least 3 letters of an app's name." }
         }
       }),
     },

@@ -49,6 +49,11 @@ and is refused in a read-only thread.
   done**: look whether it did what you meant.
 - **Never repeat an action whose result you have not seen.** When the
   connection fails while sending, it may have arrived all the same.
+- The check sees that the screen changed, not what the change means: read
+  names, amounts and the field the cursor is in yourself, in the latest
+  capture, before you type or press return.
+- A video or an animation over much of the screen makes every touch refused:
+  stop it, or hand off.
 - When the screen shows an app you did not open, stop: a notification may
   have taken the touch, or the user is using the phone. Do not try to undo
   it; tell the user what was touched.
@@ -60,7 +65,8 @@ there then opens another app. So the top fifth is refused, unless you say
 `near_top: true`. First try another way:
 
 - open the app you want: `{action: "launch" app: "com.apple.calculator"}`
-  (find the ID with `{apps: "calc"} | Tool.Call("phone_list")`);
+  (find the ID with `{apps: "calc"} | Tool.Call("phone_list")`, three
+  letters or more of its name);
 - go back by swiping from the left edge towards the middle;
 - scroll the target down, then capture again;
 - hand off to the user.

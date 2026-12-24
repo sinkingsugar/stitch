@@ -2,6 +2,7 @@
 //! engine called.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -15,33 +16,36 @@ const MAX_TEXT: usize = 500;
 pub(super) async fn call(
   engine: &Arc<Engine>,
   ctx: &CallCtx<'_>,
+  id: &str,
   name: &str,
   input: &Value,
 ) -> ToolOutcome {
+  let who = Who {
+    thread: ctx.thread.to_string(),
+    call: id.to_owned(),
+    run: crate::otter::calls::run(),
+  };
   let done = match name {
     "phone_list" => list(engine, ctx, input).await,
     "phone_capture" => {
       let target = input.get("target").and_then(Value::as_str);
-      match engine.capture(target, &who(ctx)).await {
+      match engine.capture(target, &who).await {
         Ok(shot) => shown(ctx, shot, "Captured").await,
         Err(e) => Err(e),
       }
     }
-    "phone_act" => act(engine, ctx, input).await,
+    "phone_act" => act(engine, ctx, &who, input).await,
     "phone_handoff" => handoff(engine, ctx, input).await,
     _ => Err(format!("no phone tool {name}")),
   };
   done.unwrap_or_else(ToolOutcome::err)
 }
 
-fn who(ctx: &CallCtx<'_>) -> Who {
-  Who {
-    thread: ctx.thread.to_string(),
-    run: crate::otter::calls::run(),
-  }
-}
-
-async fn list(engine: &Engine, ctx: &CallCtx<'_>, input: &Value) -> Result<ToolOutcome, String> {
+async fn list(
+  engine: &Arc<Engine>,
+  ctx: &CallCtx<'_>,
+  input: &Value,
+) -> Result<ToolOutcome, String> {
   let phones = engine.list().await?;
   if phones.is_empty() {
     return Ok(ToolOutcome::ok(format!(
@@ -52,8 +56,8 @@ async fn list(engine: &Engine, ctx: &CallCtx<'_>, input: &Value) -> Result<ToolO
   let mut out = format!("iPhones on {}:", ctx.node);
   for p in phones {
     out.push_str(&format!("\n- `{}`", p.id));
-    if let Some(why) = p.held {
-      out.push_str(&format!(", in the user's hands ({why})"));
+    if p.held {
+      out.push_str(", in the user's hands");
     }
     match p.checks.iter().find(|c| !c.good) {
       None => out.push_str(": ready"),
@@ -67,12 +71,15 @@ async fn list(engine: &Engine, ctx: &CallCtx<'_>, input: &Value) -> Result<ToolO
   }
   if let Some(part) = input.get("apps").and_then(Value::as_str) {
     let target = input.get("target").and_then(Value::as_str);
-    let apps = engine.apps(target, part).await?;
+    let (apps, more) = engine.apps(target, part).await?;
     if apps.is_empty() {
       out.push_str(&format!("\nNo app has \"{part}\" in its name."));
     }
     for a in apps {
       out.push_str(&format!("\n- {}: `{}`", a.name, a.bundle));
+    }
+    if more > 0 {
+      out.push_str(&format!("\n{more} more: say more of the name."));
     }
   }
   Ok(ToolOutcome::ok(out))
@@ -214,6 +221,7 @@ fn describe(input: &Input, at: &[(f64, f64)]) -> String {
 async fn act(
   engine: &Arc<Engine>,
   ctx: &CallCtx<'_>,
+  who: &Who,
   input: &Value,
 ) -> Result<ToolOutcome, String> {
   if ctx.read_only {
@@ -238,7 +246,7 @@ async fn act(
   let target = input.get("target").and_then(Value::as_str);
   // What is wrong with it is said before the user is asked.
   let plan = engine
-    .plan(target, &who(ctx), capture, &at, near_top, |p| what.on(p))
+    .plan(target, who, capture, &at, near_top, |p| what.on(p))
     .await?;
   let said = describe(plan.input(), &at);
   let phone = plan.phone().to_owned();
@@ -252,24 +260,45 @@ async fn act(
     } else {
       ""
     };
-    let line = format!("On {phone} ({}): {said}{top}", ctx.node);
-    let ask = ApprovalRequest::new(ctx.thread.clone(), "phone".into(), line);
+    let line = format!("On {phone} ({}): {said}{top} {}", ctx.node, tag());
+    let mut ask = ApprovalRequest::new(ctx.thread.clone(), "phone".into(), line);
+    // The user's alone to answer, never a thread's commands.
+    ask.user_only = true;
     if !approver(ask).await.allow {
       return Err("the user declined the phone action".into());
     }
   }
   // The screen is checked after the answer, however long it took.
   let done = engine.act(plan, settle).await?;
-  match done.after {
+  // The user saw the text in the question; it is not said again.
+  let said = match input.get("text").and_then(Value::as_str) {
+    Some(t) if at.is_empty() => format!("{} characters typed", t.chars().count()),
+    _ => said,
+  };
+  let after = match done.after {
     Ok(shot) => {
       let before = format!("Sent to `{phone}`: {said}. Look whether it did what you meant. Now");
       shown(ctx, shot, &before).await
     }
-    Err(e) => Ok(ToolOutcome::ok(format!(
-      "Sent to `{phone}`: {said}. The screen after it could not be captured ({e}): do not send it \
+    Err(e) => Err(e),
+  };
+  // It was sent, whatever came after.
+  Ok(after.unwrap_or_else(|e| {
+    ToolOutcome::ok(format!(
+      "Sent to `{phone}`: {said}. There is no picture of the screen after it ({e}): do not send it \
        again before you see the screen."
-    ))),
-  }
+    ))
+  }))
+}
+
+/// Makes a question its own: an answer to another with the same words, asked
+/// before or at the same time, is not an answer to it.
+fn tag() -> String {
+  static ASKED: AtomicU64 = AtomicU64::new(0);
+  let n = ASKED.fetch_add(1, Relaxed);
+  let now = jiff::Timestamp::now().as_millisecond();
+  let hash = blake3::hash(format!("{now} {n}").as_bytes());
+  format!("[{}]", &hash.to_hex()[..6])
 }
 
 async fn handoff(
@@ -287,19 +316,16 @@ async fn handoff(
     return Err("there is nobody to hand the phone to here".into());
   };
   let target = input.get("target").and_then(Value::as_str);
-  let phone = engine.hand_over(target, reason).await?;
-  // A question of its own each time: an answer to an earlier one with the
-  // same words is not an answer to this.
-  let now = jiff::Timestamp::now().as_millisecond();
+  let (phone, token) = engine.hand_over(target).await?;
   let mut ask = ApprovalRequest::new(
     ctx.thread.clone(),
     "phone".into(),
     format!(
       "Your turn on your iPhone ({phone}, plugged into {}): {reason}. Stitch leaves it alone \
        meanwhile. Allow: you are done and Stitch may use it again. Decline: you will not do it, \
-       and Stitch may use it again. [{:x}]",
+       and Stitch may use it again. {}",
       ctx.node,
-      now & 0xff_ffff
+      tag()
     ),
   );
   ask.user_only = true;
@@ -320,7 +346,11 @@ async fn handoff(
       "the user was not asked ({r}): {phone} stays theirs. Call phone_handoff again"
     ));
   }
-  engine.hand_back(&phone)?;
+  if !engine.hand_back(&phone, &token)? {
+    return Err(format!(
+      "{phone} was handed to the user again meanwhile, and stays theirs until they answer that"
+    ));
+  }
   if answer.allow {
     Ok(ToolOutcome::ok(format!(
       "The user is done and handed `{phone}` back. Capture the screen before acting."
@@ -337,7 +367,7 @@ mod tests {
   use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 
   use serde_json::json;
-  use stitch_phone::{App, Backend, Check, Found, Fut, Link};
+  use stitch_phone::{App, Backend, Check, Found, Fut, Go, Link};
 
   use super::*;
   use crate::tools::{Asker, Decision};
@@ -373,18 +403,18 @@ mod tests {
     fn ready<'a>(&'a mut self, _: &'a Input) -> Fut<'a, Result<(), String>> {
       Box::pin(async { Ok(()) })
     }
-    fn send<'a>(&'a mut self, input: &'a Input) -> Fut<'a, Result<(), String>> {
+    fn streams(&self, _: &Input) -> bool {
+      false
+    }
+    fn send<'a>(&'a mut self, input: &'a Input, _: Go<'a>) -> Fut<'a, Result<(), String>> {
       self.0.0.lock().unwrap().push(input.clone());
       Box::pin(async { Ok(()) })
     }
     fn apps(&mut self) -> Fut<'_, Result<Vec<App>, String>> {
       Box::pin(async { Ok(Vec::new()) })
     }
-    fn streaming(&self) -> bool {
-      false
-    }
-    fn close(self: Box<Self>) -> Fut<'static, ()> {
-      Box::pin(async {})
+    fn close(self: Box<Self>) -> Fut<'static, Result<(), String>> {
+      Box::pin(async { Ok(()) })
     }
   }
 
@@ -435,7 +465,7 @@ mod tests {
         read_only,
         scratch: self.dir.path(),
       };
-      super::call(&self.engine, &ctx, name, &input).await
+      super::call(&self.engine, &ctx, "c1", name, &input).await
     }
 
     async fn capture(&self) -> String {
@@ -465,6 +495,7 @@ mod tests {
       assert!(!out.ok && out.output.contains(why), "{}", out.output);
     }
     assert_eq!(b.sent(), 0);
+    assert!(b.asked.lock().unwrap()[0].user_only);
     let line = b.asked.lock().unwrap()[0].command.clone();
     assert!(line.contains("tap at (100, 200)"), "{line}");
     let out = b
@@ -543,10 +574,43 @@ mod tests {
       assert!(b.call(&done, true, "phone_handoff", give.clone()).await.ok);
     }
     // For the user alone, whatever the mode, and a new question each time.
-    let asked = b.asked.lock().unwrap();
-    assert!(asked.iter().all(|a| a.user_only));
-    assert_ne!(asked[0].command, asked[1].command);
-    drop(asked);
+    {
+      let asked = b.asked.lock().unwrap();
+      assert!(asked.iter().all(|a| a.user_only));
+      assert_ne!(asked[0].command, asked[1].command);
+    }
     b.capture().await;
+  }
+
+  /// The tools on a real phone, by hand: a JSON line `{"tool": …, "input":
+  /// {…}}` each, results printed, captures left in the directory it names.
+  /// Every action it is given is sent: watch the phone.
+  ///
+  /// `cargo test -p stitch-node --lib drive_a_real_phone -- --ignored --nocapture`
+  #[tokio::test]
+  #[ignore = "acts on the iPhone plugged in"]
+  async fn drive_a_real_phone() {
+    let mut b = Bench::new();
+    b.engine = Engine::new(Arc::new(stitch_phone::usb::Usb), None);
+    let yes = b.asker(false, Some(true));
+    println!("captures in {}", b.dir.path().display());
+    for line in std::io::stdin().lines() {
+      let Ok(v) = serde_json::from_str::<Value>(&line.unwrap()) else {
+        println!("not JSON");
+        continue;
+      };
+      let begun = std::time::Instant::now();
+      let tool = v["tool"].as_str().unwrap_or("");
+      let out = b.call(&yes, false, tool, v["input"].clone()).await;
+      let ms = begun.elapsed().as_millis();
+      println!(
+        "[{} in {ms} ms] {}",
+        if out.ok { "ok" } else { "failed" },
+        out.output
+      );
+      for i in out.images {
+        println!("image: {}", i.path.display());
+      }
+    }
   }
 }

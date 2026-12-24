@@ -8211,6 +8211,7 @@ dependencies = [
  "blake3",
  "idevice",
  "image",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

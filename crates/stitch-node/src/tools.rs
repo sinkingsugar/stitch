@@ -881,6 +881,7 @@ impl NodeTools {
         let asker = self.shell.asker();
         let scratch = self.scratch.clone();
         let (thread, name, input) = (thread.clone(), name.to_owned(), input.clone());
+        let id = call.to_owned();
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
@@ -895,7 +896,7 @@ impl NodeTools {
             scratch: &scratch,
           };
           if name.starts_with("phone_") {
-            s.phones.call(&ctx, &name, &input).await
+            s.phones.call(&ctx, &id, &name, &input).await
           } else {
             crate::desktop::tools::call(&s.desktop, &ctx, &name, &input).await
           }
@@ -1171,6 +1172,8 @@ impl ToolRunner for NodeTools {
       return h.call(thread, call, name, input);
     }
     let offered = match crate::toolset::group_of(name) {
+      // Not there at all without its skill, listed or called by name.
+      Some("phone") if !self.reads_built_in(crate::phone::SKILL) => false,
       Some(g) => self.on(g),
       None if name == "read_skill" => self.reads_skills(),
       None if name == "app_command" || name == "app_shell" => self.guard.is_some(),

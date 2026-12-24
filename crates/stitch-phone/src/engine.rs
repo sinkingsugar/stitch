@@ -2,15 +2,16 @@
 //! keep an action from landing on something nobody looked at (design §2.37).
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::screen::{self, BANNER, Now, Screen};
+use crate::screen::{self, BANNER, Now, STATUS_BAR, Screen};
+use crate::state::{Call, Kept};
 use crate::{App, Backend, Check, Input, Link, Point, Result};
 
 /// A session unused this long is closed.
@@ -18,6 +19,12 @@ const IDLE: Duration = Duration::from_secs(60);
 /// How long a banner over the screen is waited out, and between looks.
 const BANNER_WAIT: Duration = Duration::from_secs(15);
 const BANNER_LOOK: Duration = Duration::from_millis(1500);
+/// Apps named at most, and the shortest text they are found by.
+const APPS: usize = 20;
+const APP_TEXT: usize = 3;
+/// How long a call that sent something before the node restarted is refused,
+/// from the first time: as long as a script making it may run.
+const AGAIN_FOR: Duration = Duration::from_secs(600);
 /// Captures kept per phone.
 const KEPT: usize = 8;
 
@@ -29,6 +36,9 @@ pub type Run = Arc<dyn Any + Send + Sync>;
 #[derive(Clone)]
 pub struct Who {
   pub thread: String,
+  /// The tool call, the script's when a script makes it: the same when the
+  /// node runs it again after a restart.
+  pub call: String,
   pub run: Option<Run>,
 }
 
@@ -37,8 +47,8 @@ pub struct Listed {
   /// Stable, and does not give the phone's identifier away.
   pub id: String,
   pub checks: Vec<Check>,
-  /// Why its user has it, when they do.
-  pub held: Option<String>,
+  /// Its user has it.
+  pub held: bool,
 }
 
 /// A capture as the agent gets it.
@@ -58,6 +68,8 @@ pub struct Planned {
   input: Input,
   aimed: Option<Arc<Seen>>,
   points: Vec<Point>,
+  /// The phone's, when it was planned.
+  hands: u64,
 }
 
 impl Planned {
@@ -90,9 +102,17 @@ struct Seen {
 struct Session {
   link: Option<Box<dyn Link>>,
   used: Option<Instant>,
-  /// A link with a display stream was lost: the phone goes on streaming
-  /// until told to stop.
-  stream_left: bool,
+  /// An operation is under way: still set at the next, it was interrupted,
+  /// and its answer may yet come for the next one's.
+  busy: bool,
+}
+
+impl Session {
+  /// Forgets a link that failed.
+  fn lost(&mut self) {
+    self.busy = false;
+    self.link = None;
+  }
 }
 
 struct Phone {
@@ -100,16 +120,19 @@ struct Phone {
   udid: String,
   session: tokio::sync::Mutex<Session>,
   seen: Mutex<VecDeque<Arc<Seen>>>,
+  /// How often its user was given it: what was planned before is void.
+  hands: AtomicU64,
 }
 
 /// The phones of this machine.
 pub struct Engine {
   backend: Arc<dyn Backend>,
   phones: Mutex<HashMap<String, Arc<Phone>>>,
-  /// Phones their user took, and why: kept in `file`, so that a restart
-  /// does not hand one back.
-  held: Mutex<BTreeMap<String, String>>,
-  file: Option<PathBuf>,
+  /// Why it could not be read, when it could not: then nothing is done.
+  kept: Result<Kept>,
+  /// Calls something was sent for before the node restarted, and when one
+  /// was first made again.
+  before: Mutex<Vec<(Call, Option<Instant>)>>,
   made: AtomicU64,
 }
 
@@ -133,20 +156,75 @@ impl Drop for Asked {
 }
 
 impl Engine {
-  /// `file`: where phones their user took are kept across restarts.
+  /// `file`: what has to outlive the process.
   pub fn new(backend: Arc<dyn Backend>, file: Option<PathBuf>) -> Arc<Self> {
-    let held = file
-      .as_ref()
-      .and_then(|f| std::fs::read(f).ok())
-      .and_then(|b| serde_json::from_slice(&b).ok())
-      .unwrap_or_default();
-    Arc::new(Engine {
+    let kept = Kept::open(file);
+    let (sent, left) = match &kept {
+      Ok(k) => k.read(|s| (s.sent.clone(), !s.streaming.is_empty())),
+      Err(_) => (Vec::new(), false),
+    };
+    let engine = Arc::new(Engine {
       backend,
       phones: Mutex::default(),
-      held: Mutex::new(held),
-      file,
+      kept,
+      before: Mutex::new(sent.into_iter().map(|c| (c, None)).collect()),
       made: AtomicU64::new(0),
+    });
+    // A stream the last process left: stopped, when its phone is here.
+    if left && let Ok(rt) = tokio::runtime::Handle::try_current() {
+      let engine = engine.clone();
+      rt.spawn(async move {
+        for phone in engine.phones().await.unwrap_or_default() {
+          let mut s = phone.session.lock().await;
+          engine.stop_stream(&phone, &mut s).await;
+        }
+      });
+    }
+    engine
+  }
+
+  fn kept(&self) -> Result<&Kept> {
+    self.kept.as_ref().map_err(Clone::clone)
+  }
+
+  /// Whether a display stream of ours may run on the phone.
+  fn streaming(&self, phone: &Phone) -> bool {
+    self
+      .kept()
+      .is_ok_and(|k| k.read(|s| s.streaming.contains(&phone.id)))
+  }
+
+  fn set_streaming(&self, phone: &Phone, on: bool) -> Result<()> {
+    if self.streaming(phone) == on {
+      return Ok(());
+    }
+    self.kept()?.change(|s| {
+      if on {
+        s.streaming.insert(phone.id.clone());
+      } else {
+        s.streaming.remove(&phone.id);
+      }
     })
+  }
+
+  /// Stops the display stream a lost session left, by opening another.
+  async fn stop_stream(&self, phone: &Phone, s: &mut Session) {
+    if s.link.is_some() || !self.streaming(phone) || self.free(phone).is_err() {
+      return;
+    }
+    if let Ok(link) = self.backend.open(&phone.udid, true).await {
+      let _ = self.set_streaming(phone, false);
+      let _ = link.close().await;
+    }
+  }
+
+  async fn close(&self, phone: &Phone, s: &mut Session) {
+    s.busy = false;
+    if let Some(link) = s.link.take()
+      && link.close().await.is_ok()
+    {
+      let _ = self.set_streaming(phone, false);
+    }
   }
 
   async fn phones(&self) -> Result<Vec<Arc<Phone>>> {
@@ -162,6 +240,7 @@ impl Engine {
             udid: f.udid,
             session: Default::default(),
             seen: Default::default(),
+            hands: Default::default(),
           })
         })
         .clone()
@@ -197,52 +276,53 @@ impl Engine {
       out.push(Listed {
         id: p.id.clone(),
         checks: self.backend.check(&p.udid).await,
-        held: self.held_by(&p.id),
+        held: self.free(&p).is_err(),
       });
     }
     Ok(out)
   }
 
-  /// The apps whose name or identifier has `part` in it.
-  pub async fn apps(&self, target: Option<&str>, part: &str) -> Result<Vec<App>> {
+  /// The apps whose name has `part` in it, and how many more there are:
+  /// never all of them, which would say much of the phone's user.
+  pub async fn apps(
+    self: &Arc<Self>,
+    target: Option<&str>,
+    part: &str,
+  ) -> Result<(Vec<App>, usize)> {
     let part = part.trim().to_lowercase();
-    if part.is_empty() {
-      return Err("say part of the app's name".into());
+    if part.chars().filter(|c| c.is_alphanumeric()).count() < APP_TEXT {
+      return Err(format!("say at least {APP_TEXT} letters of the app's name"));
     }
     let phone = self.phone(target).await?;
     let mut s = phone.session.lock().await;
-    self.free(&phone)?;
-    for again in [true, false] {
-      let r = match self.open(&phone, &mut s).await {
-        Ok(link) => link.apps().await,
-        Err(e) => return Err(e),
-      };
-      match r {
+    for again in [s.link.is_some(), false] {
+      self.free(&phone)?;
+      let link = self.open(&phone, &mut s).await?;
+      match link.apps().await {
         Ok(mut apps) => {
-          self.keep(&phone, &mut s);
-          apps.retain(|a| {
-            a.name.to_lowercase().contains(&part) || a.bundle.to_lowercase().contains(&part)
-          });
+          s.busy = false;
+          apps.retain(|a| a.name.to_lowercase().contains(&part));
           apps.sort_by(|a, b| a.name.cmp(&b.name));
-          return Ok(apps);
+          let more = apps.len().saturating_sub(APPS);
+          apps.truncate(APPS);
+          return Ok((apps, more));
         }
         Err(e) => {
-          lost(&mut s);
+          s.lost();
           if !again {
             return Err(e);
           }
         }
       }
     }
-    unreachable!("the second try returns")
+    unreachable!("the last try returns")
   }
 
   /// A screenshot, which the thread may then aim at.
-  pub async fn capture(&self, target: Option<&str>, who: &Who) -> Result<Shot> {
+  pub async fn capture(self: &Arc<Self>, target: Option<&str>, who: &Who) -> Result<Shot> {
     let phone = self.phone(target).await?;
     let mut s = phone.session.lock().await;
     let (screen, shown) = self.look(&phone, &mut s, None).await?;
-    self.keep(&phone, &mut s);
     Ok(self.remember(&phone, who, screen, shown))
   }
 
@@ -257,7 +337,9 @@ impl Engine {
     near_top: bool,
     make: impl FnOnce(&[Point]) -> Input,
   ) -> Result<Planned> {
+    self.not_again(who)?;
     let phone = self.phone(target).await?;
+    let hands = phone.hands.load(SeqCst);
     self.free(&phone)?;
     let aimed = match aimed {
       None => None,
@@ -294,20 +376,22 @@ impl Engine {
         }
         points.push(Point { x: x / w, y: y / h });
       }
+      // Not compared, since it changes by itself.
+      if points.iter().any(|p| p.y < STATUS_BAR) {
+        return Err("a touch cannot begin or end in the status bar".into());
+      }
+      if points.first().is_some_and(|p| p.y < BANNER) && !near_top {
+        return Err(format!(
+          "that point is in the top fifth of the screen, where a notification can appear just \
+           before the touch and take it, opening another app. Prefer another way: launch the \
+           app you want, swipe from the left edge to go back, scroll the target down, or hand \
+           off to the user. If only this will do, repeat it with near_top: true (from y = {} \
+           on, none is needed)",
+          (h * BANNER).ceil()
+        ));
+      }
     } else if !at.is_empty() {
       return Err("a touch names the capture its point was read from".into());
-    }
-    if let Some(p) = points.first()
-      && p.y < BANNER
-      && !near_top
-    {
-      return Err(format!(
-        "that point is in the top fifth of the screen, where a notification can appear just \
-         before the touch and take it, opening another app. Prefer another way: launch the app \
-         you want, swipe from the left edge to go back, scroll the target down, or hand off to \
-         the user. If only this will do, repeat it with near_top: true (y >= {:.0} needs none)",
-        aimed.as_ref().map_or(0.0, |s| f64::from(s.height) * BANNER)
-      ));
     }
     let input = make(&points);
     Ok(Planned {
@@ -316,13 +400,31 @@ impl Engine {
       input,
       aimed,
       points,
+      hands,
     })
+  }
+
+  /// Refuses a call something was sent for before the node restarted: the
+  /// node runs an unanswered call again, and it would send it again.
+  fn not_again(&self, who: &Who) -> Result<()> {
+    let mut before = self.before.lock().expect("before lock");
+    before.retain(|(_, first)| first.is_none_or(|t| t.elapsed() < AGAIN_FOR));
+    let call = who.call();
+    let Some((_, first)) = before.iter_mut().find(|(c, _)| *c == call) else {
+      return Ok(());
+    };
+    first.get_or_insert_with(Instant::now);
+    Err(
+      "the node restarted while this call ran, after it had sent something to the phone: it may \
+       have been delivered, and is not sent again. Capture the screen to see"
+        .into(),
+    )
   }
 
   /// Sends a planned action, once, if the screen is still the one it was
   /// aimed at; then looks again after `settle`. Dropped before it is sent,
   /// it never is; dropped while it is, it is finished (a finger is not left
-  /// down).
+  /// down), but typing, which stops at a whole key.
   pub async fn act(self: &Arc<Self>, plan: Planned, settle: Duration) -> Result<Acted> {
     let dropped = Arc::new(AtomicBool::new(false));
     let _asked = Asked(dropped.clone());
@@ -332,7 +434,12 @@ impl Engine {
       .map_err(|e| format!("the action failed: {e}; it may have been delivered"))?
   }
 
-  async fn perform(&self, plan: Planned, settle: Duration, dropped: &AtomicBool) -> Result<Acted> {
+  async fn perform(
+    self: &Arc<Self>,
+    plan: Planned,
+    settle: Duration,
+    dropped: &AtomicBool,
+  ) -> Result<Acted> {
     let phone = &plan.phone;
     let mut s = phone.session.lock().await;
     let deadline = Instant::now() + BANNER_WAIT;
@@ -367,26 +474,34 @@ impl Engine {
         }
       }
     }
-    // Taken or stopped while looking.
+    // Taken or stopped while looking, or taken and given back since it was
+    // planned.
     self.free(phone)?;
+    if phone.hands.load(SeqCst) != plan.hands {
+      return Err(format!(
+        "nothing was sent: the user had the phone since. {AGAIN}"
+      ));
+    }
     if dropped.load(SeqCst) {
       return Err("stopped: nothing was sent".into());
     }
+    // Written down before it is sent: a node that stops from here on does
+    // not send it again.
+    let noted = self.kept()?.change(|s| s.note(plan.who.call()));
+    noted.map_err(|e| format!("nothing was sent: {e}"))?;
+    let go = || !dropped.load(SeqCst) && self.free(phone).is_ok();
     let link = s.link.as_mut().ok_or("the session closed")?;
-    if let Err(e) = link.send(&plan.input).await {
+    if let Err(e) = link.send(&plan.input, &go).await {
       // Never sent again: it may have arrived.
-      lost(&mut s);
+      s.lost();
       return Err(format!(
-        "the connection failed while sending ({e}): it may have been delivered or not, and is \
-         not sent again. Capture the screen to see"
+        "the action was not finished ({e}): it may have been delivered, whole or in part, and \
+         is not sent again. Capture the screen to see"
       ));
     }
     tokio::time::sleep(settle).await;
-    let after = match self.look(phone, &mut s, None).await {
-      Ok((screen, shown)) => Ok(self.remember(phone, &plan.who, screen, shown)),
-      Err(e) => Err(e),
-    };
-    self.keep(phone, &mut s);
+    let looked = self.look(phone, &mut s, None).await;
+    let after = looked.map(|(screen, shown)| self.remember(phone, &plan.who, screen, shown));
     Ok(Acted { after })
   }
 
@@ -394,7 +509,7 @@ impl Engine {
   /// when that one turns out dead: looking is safe to repeat. With `input`,
   /// what it goes through is opened first.
   async fn look(
-    &self,
+    self: &Arc<Self>,
     phone: &Arc<Phone>,
     s: &mut Session,
     input: Option<&Input>,
@@ -402,29 +517,31 @@ impl Engine {
     for again in [s.link.is_some(), false] {
       self.free(phone)?;
       let link = self.open(phone, s).await?;
-      let png = async {
-        if link.locked().await? {
-          return Ok(None);
-        }
+      let looked = async {
         if let Some(input) = input {
+          if link.streams(input) {
+            self.set_streaming(phone, true)?;
+          }
           link.ready(input).await?;
         }
-        link.screenshot().await.map(Some)
-      }
-      .await;
-      match png {
-        Ok(Some(png)) => {
+        let png = link.screenshot().await?;
+        // Whether it is locked is asked while the picture is read: as late
+        // as it can be, at no cost.
+        let read = tokio::task::spawn_blocking(move || screen::decode(&png));
+        Ok::<_, String>((read, link.locked().await?))
+      };
+      match looked.await {
+        Ok((read, locked)) => {
+          s.busy = false;
           // Taken while it was made: not theirs to see.
           self.free(phone)?;
-          return tokio::task::spawn_blocking(move || screen::decode(&png))
-            .await
-            .map_err(|e| e.to_string())?;
-        }
-        Ok(None) => {
-          return Err("the phone is locked: ask the user to unlock it (nothing here can)".into());
+          if locked {
+            return Err("the phone is locked: ask the user to unlock it (nothing here can)".into());
+          }
+          return read.await.map_err(|e| e.to_string())?;
         }
         Err(e) => {
-          lost(s);
+          s.lost();
           if !again {
             return Err(e);
           }
@@ -434,9 +551,18 @@ impl Engine {
     unreachable!("the last try returns")
   }
 
-  async fn open<'a>(&self, phone: &Phone, s: &'a mut Session) -> Result<&'a mut Box<dyn Link>> {
+  /// The session's link, opened when there is none, and marked busy.
+  async fn open<'a>(
+    self: &Arc<Self>,
+    phone: &Arc<Phone>,
+    s: &'a mut Session,
+  ) -> Result<&'a mut Box<dyn Link>> {
+    if s.busy {
+      s.lost();
+    }
     if s.link.is_none() {
-      let link = match self.backend.open(&phone.udid, s.stream_left).await {
+      let left = self.streaming(phone);
+      let link = match self.backend.open(&phone.udid, left).await {
         Ok(link) => link,
         // What the user has to do, when that is why.
         Err(e) => {
@@ -452,25 +578,28 @@ impl Engine {
           });
         }
       };
-      s.stream_left = false;
       s.link = Some(link);
+      self.set_streaming(phone, false)?;
     }
+    self.keep(phone, s);
+    s.busy = true;
     Ok(s.link.as_mut().expect("just opened"))
   }
 
   /// Marks the session used, and closes it once it is not.
-  fn keep(&self, phone: &Arc<Phone>, s: &mut Session) {
+  fn keep(self: &Arc<Self>, phone: &Arc<Phone>, s: &mut Session) {
     let now = Instant::now();
     s.used = Some(now);
-    let phone: Weak<Phone> = Arc::downgrade(phone);
+    let (engine, phone) = (Arc::downgrade(self), Arc::downgrade(phone));
     tokio::spawn(async move {
       tokio::time::sleep(IDLE).await;
-      let Some(phone) = phone.upgrade() else { return };
+      let (Some(engine), Some(phone)) = (engine.upgrade(), phone.upgrade()) else {
+        return;
+      };
       let mut s = phone.session.lock().await;
-      if s.used == Some(now)
-        && let Some(link) = s.link.take()
-      {
-        link.close().await;
+      if s.used == Some(now) {
+        engine.close(&phone, &mut s).await;
+        engine.stop_stream(&phone, &mut s).await;
       }
     });
   }
@@ -502,59 +631,60 @@ impl Engine {
     }
   }
 
-  fn held_by(&self, phone: &str) -> Option<String> {
-    self.held.lock().expect("held lock").get(phone).cloned()
-  }
-
   /// Refused while its user has the phone.
   fn free(&self, phone: &Phone) -> Result<()> {
-    match self.held_by(&phone.id) {
-      None => Ok(()),
-      Some(why) => Err(format!(
-        "the user has {} in hand ({why}) and has not handed it back: call phone_handoff to ask \
-         them for it",
+    if self.kept()?.read(|s| s.held.contains_key(&phone.id)) {
+      return Err(format!(
+        "the user has {} in hand and has not given it back: call phone_handoff to ask them for it",
         phone.id
-      )),
+      ));
     }
-  }
-
-  fn hold(&self, phone: &str, why: Option<&str>) -> Result<()> {
-    let mut held = self.held.lock().expect("held lock");
-    match why {
-      Some(why) => held.insert(phone.to_owned(), why.to_owned()),
-      None => held.remove(phone),
-    };
-    let Some(file) = &self.file else {
-      return Ok(());
-    };
-    let write = || {
-      if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-      }
-      let new = file.with_extension("new");
-      std::fs::write(&new, serde_json::to_vec(&*held)?)?;
-      std::fs::rename(&new, file)
-    };
-    write().map_err(|e| format!("{}: {e}", file.display()))
+    Ok(())
   }
 
   /// Gives the phone to its user: nothing more is sent to it or seen of it,
-  /// by any thread, until [`Engine::hand_back`]. Returns once what was going
-  /// on is over and the session closed.
-  pub async fn hand_over(&self, target: Option<&str>, why: &str) -> Result<String> {
+  /// by any thread, until [`Engine::hand_back`] with the token this gives
+  /// beside the phone's ID. Given again meanwhile, only the last one's token
+  /// counts. Returns once what was going on is over and the session closed,
+  /// which happens also when this is dropped.
+  pub async fn hand_over(self: &Arc<Self>, target: Option<&str>) -> Result<(String, String)> {
     let phone = self.phone(target).await?;
-    self.hold(&phone.id, Some(why))?;
-    let mut s = phone.session.lock().await;
-    if let Some(link) = s.link.take() {
-      link.close().await;
-    }
-    phone.seen.lock().expect("seen lock").clear();
-    Ok(phone.id.clone())
+    let id = phone.id.clone();
+    let token = uuid::Uuid::new_v4().to_string();
+    self.kept()?.change(|s| {
+      s.held.insert(id.clone(), token.clone());
+    })?;
+    phone.hands.fetch_add(1, SeqCst);
+    let engine = self.clone();
+    let closing = tokio::spawn(async move {
+      let mut s = phone.session.lock().await;
+      engine.close(&phone, &mut s).await;
+      phone.seen.lock().expect("seen lock").clear();
+    });
+    closing.await.map_err(|e| e.to_string())?;
+    Ok((id, token))
   }
 
-  /// The user gave the phone back.
-  pub fn hand_back(&self, phone: &str) -> Result<()> {
-    self.hold(phone, None)
+  /// The user gave the phone back; false when it was handed to them again
+  /// since, and the answer to that is what counts.
+  pub fn hand_back(&self, phone: &str, token: &str) -> Result<bool> {
+    let kept = self.kept()?;
+    if kept.read(|s| s.held.get(phone).is_some_and(|t| t != token)) {
+      return Ok(false);
+    }
+    kept.change(|s| {
+      s.held.remove(phone);
+    })?;
+    Ok(true)
+  }
+}
+
+impl Who {
+  fn call(&self) -> Call {
+    Call {
+      thread: self.thread.clone(),
+      call: self.call.clone(),
+    }
   }
 }
 
@@ -564,298 +694,5 @@ const AGAIN: &str = "Capture the screen again and look at it before acting.";
 const SIDEWAYS: &str = "the screen is held sideways, where touches cannot be placed yet: ask the \
   user to turn it upright";
 
-/// Forgets a session that failed.
-fn lost(s: &mut Session) {
-  if let Some(link) = s.link.take() {
-    s.stream_left |= link.streaming();
-  }
-}
-
 #[cfg(test)]
-mod tests {
-  use std::sync::atomic::AtomicUsize;
-
-  use super::*;
-  use crate::screen::tests::png;
-  use crate::{Found, Fut};
-
-  /// A phone in memory. Its screen is a flat shade with, on a banner, a
-  /// lighter band at the top.
-  #[derive(Default)]
-  struct Fake {
-    sent: Mutex<Vec<Input>>,
-    shade: AtomicUsize,
-    /// Looks that still see a banner.
-    banner: AtomicUsize,
-    locked: AtomicBool,
-    /// The next operations that fail: of looking, of sending.
-    fail_look: AtomicUsize,
-    fail_send: AtomicBool,
-    streaming: AtomicBool,
-    opened: Mutex<Vec<bool>>,
-    closed: AtomicUsize,
-    slow_look: AtomicBool,
-  }
-
-  #[derive(Clone)]
-  struct Fakes(Arc<Fake>);
-
-  fn take(n: &AtomicUsize) -> bool {
-    n.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()
-  }
-
-  impl Backend for Fakes {
-    fn list(&self) -> Fut<'_, Result<Vec<Found>>> {
-      Box::pin(async {
-        Ok(vec![Found {
-          udid: "secret-udid".into(),
-        }])
-      })
-    }
-    fn check<'a>(&'a self, _: &'a str) -> Fut<'a, Vec<Check>> {
-      Box::pin(async { Vec::new() })
-    }
-    fn open<'a>(&'a self, _: &'a str, left: bool) -> Fut<'a, Result<Box<dyn Link>>> {
-      self.0.opened.lock().unwrap().push(left);
-      Box::pin(async move { Ok(Box::new(self.clone()) as Box<dyn Link>) })
-    }
-  }
-
-  impl Link for Fakes {
-    fn locked(&mut self) -> Fut<'_, Result<bool>> {
-      Box::pin(async { Ok(self.0.locked.load(SeqCst)) })
-    }
-    fn screenshot(&mut self) -> Fut<'_, Result<Vec<u8>>> {
-      Box::pin(async {
-        if self.0.slow_look.load(SeqCst) {
-          tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        if take(&self.0.fail_look) {
-          return Err("gone".into());
-        }
-        let shade = self.0.shade.load(SeqCst) as u8;
-        let banner = take(&self.0.banner);
-        Ok(png(|_, y| match y {
-          60..160 if banner => [200; 3],
-          _ => [shade; 3],
-        }))
-      })
-    }
-    fn ready<'a>(&'a mut self, _: &'a Input) -> Fut<'a, Result<()>> {
-      Box::pin(async { Ok(()) })
-    }
-    fn send<'a>(&'a mut self, input: &'a Input) -> Fut<'a, Result<()>> {
-      Box::pin(async {
-        self.0.sent.lock().unwrap().push(input.clone());
-        if self.0.fail_send.swap(false, SeqCst) {
-          return Err("gone".into());
-        }
-        Ok(())
-      })
-    }
-    fn apps(&mut self) -> Fut<'_, Result<Vec<App>>> {
-      Box::pin(async {
-        let app = |name: &str, bundle: &str| App {
-          name: name.into(),
-          bundle: bundle.into(),
-        };
-        Ok(vec![
-          app("Calculator", "com.apple.calculator"),
-          app("Diary", "example.private"),
-        ])
-      })
-    }
-    fn streaming(&self) -> bool {
-      self.0.streaming.load(SeqCst)
-    }
-    fn close(self: Box<Self>) -> Fut<'static, ()> {
-      self.0.closed.fetch_add(1, SeqCst);
-      Box::pin(async {})
-    }
-  }
-
-  fn who(thread: &str) -> Who {
-    Who {
-      thread: thread.into(),
-      run: None,
-    }
-  }
-
-  fn engine() -> (Arc<Engine>, Arc<Fake>) {
-    let fake = Arc::new(Fake::default());
-    (Engine::new(Arc::new(Fakes(fake.clone())), None), fake)
-  }
-
-  async fn tap(e: &Arc<Engine>, who: &Who, id: &str, y: f64) -> Result<Acted> {
-    let plan = e
-      .plan(None, who, Some(id), &[(200.0, y)], false, |p| {
-        Input::Tap(p[0])
-      })
-      .await?;
-    e.act(plan, Duration::ZERO).await
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn a_tap_goes_out_once_where_the_capture_said() {
-    let (e, fake) = engine();
-    let me = who("t");
-    let shot = e.capture(None, &me).await.unwrap();
-    assert!(!shot.phone.contains("secret"));
-    let done = tap(&e, &me, &shot.id, 437.0).await.unwrap();
-    assert_ne!(done.after.unwrap().id, shot.id);
-    let sent = fake.sent.lock().unwrap().clone();
-    assert!(matches!(sent[..], [Input::Tap(p)] if (p.y - 0.5).abs() < 0.001));
-    // The session is kept, then closed once unused.
-    assert_eq!(fake.opened.lock().unwrap().len(), 1);
-    tokio::time::sleep(IDLE * 2).await;
-    assert_eq!(fake.closed.load(SeqCst), 1);
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn nothing_is_sent_to_another_screen_or_from_another_threads_capture() {
-    let (e, fake) = engine();
-    let me = who("t");
-    let shot = e.capture(None, &me).await.unwrap();
-    let err = tap(&e, &who("other"), &shot.id, 437.0).await.unwrap_err();
-    assert!(err.contains("no capture"), "{err}");
-    fake.shade.store(120, SeqCst);
-    let err = tap(&e, &me, &shot.id, 437.0).await.unwrap_err();
-    assert!(err.contains("nothing was sent"), "{err}");
-    fake.locked.store(true, SeqCst);
-    let err = tap(&e, &me, &shot.id, 437.0).await.unwrap_err();
-    assert!(err.contains("locked"), "{err}");
-    assert!(fake.sent.lock().unwrap().is_empty());
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn a_banner_is_waited_out_for_a_while() {
-    let (e, fake) = engine();
-    let me = who("t");
-    let shot = e.capture(None, &me).await.unwrap();
-    fake.banner.store(3, SeqCst);
-    tap(&e, &me, &shot.id, 437.0).await.unwrap();
-    assert_eq!(fake.sent.lock().unwrap().len(), 1);
-    fake.banner.store(1000, SeqCst);
-    let err = tap(&e, &me, &shot.id, 437.0).await.unwrap_err();
-    assert!(err.contains("top of the screen"), "{err}");
-    assert_eq!(fake.sent.lock().unwrap().len(), 1);
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn the_top_of_the_screen_is_refused_unless_said() {
-    let (e, fake) = engine();
-    let me = who("t");
-    let shot = e.capture(None, &me).await.unwrap();
-    let err = tap(&e, &me, &shot.id, 90.0).await.unwrap_err();
-    assert!(err.contains("near_top"), "{err}");
-    let plan = e
-      .plan(None, &me, Some(&shot.id), &[(200.0, 90.0)], true, |p| {
-        Input::Tap(p[0])
-      })
-      .await
-      .unwrap();
-    e.act(plan, Duration::ZERO).await.unwrap();
-    assert_eq!(fake.sent.lock().unwrap().len(), 1);
-    for out in [(-1.0, 400.0), (200.0, 874.0), (f64::NAN, 400.0)] {
-      let at = [out];
-      let plan = e.plan(None, &me, Some(&shot.id), &at, true, |p| Input::Tap(p[0]));
-      assert!(plan.await.is_err(), "{out:?}");
-    }
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn a_capture_made_in_the_same_script_was_not_seen() {
-    let (e, fake) = engine();
-    let run = |n: u8| Who {
-      thread: "t".into(),
-      run: Some(Arc::new(n)),
-    };
-    let first = run(1);
-    let shot = e.capture(None, &first).await.unwrap();
-    let err = tap(&e, &first, &shot.id, 437.0).await.unwrap_err();
-    assert!(err.contains("have not seen"), "{err}");
-    assert!(fake.sent.lock().unwrap().is_empty());
-    // In the next, it was; and it may serve several actions.
-    let second = run(2);
-    tap(&e, &second, &shot.id, 437.0).await.unwrap();
-    tap(&e, &second, &shot.id, 500.0).await.unwrap();
-    assert_eq!(fake.sent.lock().unwrap().len(), 2);
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn looking_is_tried_again_and_sending_never() {
-    let (e, fake) = engine();
-    let me = who("t");
-    let shot = e.capture(None, &me).await.unwrap();
-    // The link died while unused, with a stream on: the next stops it.
-    fake.streaming.store(true, SeqCst);
-    fake.fail_look.store(1, SeqCst);
-    tap(&e, &me, &shot.id, 437.0).await.unwrap();
-    assert_eq!(*fake.opened.lock().unwrap(), [false, true]);
-    fake.streaming.store(false, SeqCst);
-    fake.fail_send.store(true, SeqCst);
-    let err = tap(&e, &me, &shot.id, 437.0).await.unwrap_err();
-    assert!(err.contains("may have been delivered"), "{err}");
-    assert_eq!(fake.sent.lock().unwrap().len(), 2);
-    // Dead for good: an error, after two tries.
-    fake.fail_look.store(9, SeqCst);
-    assert!(e.capture(None, &me).await.is_err());
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn an_action_stopped_before_it_is_sent_never_is() {
-    let (e, fake) = engine();
-    let me = who("t");
-    let shot = e.capture(None, &me).await.unwrap();
-    fake.slow_look.store(true, SeqCst);
-    let slow = tap(&e, &me, &shot.id, 437.0);
-    assert!(
-      tokio::time::timeout(Duration::from_millis(500), slow)
-        .await
-        .is_err()
-    );
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert!(fake.sent.lock().unwrap().is_empty());
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn a_phone_in_its_users_hands_is_left_alone_until_handed_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("phone/held.json");
-    let fake = Arc::new(Fake::default());
-    let make = || Engine::new(Arc::new(Fakes(fake.clone())), Some(file.clone()));
-    let e = make();
-    let me = who("t");
-    let shot = e.capture(None, &me).await.unwrap();
-    let plan = e.plan(None, &me, Some(&shot.id), &[(200.0, 437.0)], false, |p| {
-      Input::Tap(p[0])
-    });
-    let plan = plan.await.unwrap();
-    let id = e.hand_over(None, "log in").await.unwrap();
-    assert_eq!(fake.closed.load(SeqCst), 1);
-    for err in [
-      // Planned (and approved) before: still not sent.
-      e.act(plan, Duration::ZERO).await.unwrap_err(),
-      e.capture(None, &who("other")).await.unwrap_err(),
-      e.apps(None, "calc").await.unwrap_err(),
-      // Nor after a restart.
-      make().capture(None, &me).await.unwrap_err(),
-    ] {
-      assert!(err.contains("phone_handoff"), "{err}");
-    }
-    e.hand_back(&id).unwrap();
-    assert!(fake.sent.lock().unwrap().is_empty());
-    // What was seen before is not to be aimed at.
-    assert!(tap(&e, &me, &shot.id, 437.0).await.is_err());
-    assert!(make().capture(None, &me).await.is_ok());
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn only_the_apps_asked_for_are_named() {
-    let (e, _) = engine();
-    let apps = e.apps(None, "calc").await.unwrap();
-    assert_eq!(apps.len(), 1);
-    assert_eq!(apps[0].bundle, "com.apple.calculator");
-    assert!(e.apps(None, " ").await.is_err());
-  }
-}
+mod tests;

@@ -435,3 +435,50 @@ async fn where_the_phone_is_off_neither_its_line_nor_its_tools_show() {
     assert!(!system.contains(PHONE_LINE));
   }
 }
+
+/// Without its skill (off, or the user's own of that name in its place) a
+/// phone tool is not there to be called by name either. The call has no
+/// action: were it to pass, it would still reach no phone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_tool_called_by_name_needs_its_skill() {
+  for (own, skills, there) in [
+    (false, vec![], true),
+    (false, vec!["-phone".to_owned()], false),
+    (true, vec![], false),
+  ] {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+    let (base, sent) = serve(vec![
+      tool_call("r1", "phone_act", json!({})),
+      tool_call(
+        "r2",
+        "otter_run",
+        json!({"code": "{} | Tool.Call(\"phone_act\")"}),
+      ),
+      answer("No."),
+    ])
+    .await;
+    setup_with(&data, &home, &base, false, true);
+    if own {
+      let skill = home.join("skills/phone");
+      std::fs::create_dir_all(&skill).unwrap();
+      let text = "---\nname: phone\ndescription: Numbers I call.\n---\nNone.\n";
+      std::fs::write(skill.join("SKILL.md"), text).unwrap();
+    }
+    let node = stitch_node::start(&data).await.unwrap();
+    let mut c = Client::connect(&data).await.unwrap();
+    let mut request = chat(None, "Use my iPhone");
+    if let Request::Chat { skills: s, .. } = &mut request {
+      *s = skills;
+    }
+    let (_, results) = turn(&mut c, request).await;
+    c.request(&Request::Stop).await.unwrap();
+    node.wait().await.unwrap();
+    assert!(phone_tools(&sent.lock().unwrap()[0]).is_empty());
+    assert_eq!(results.len(), 2);
+    for (ok, said) in results {
+      assert!(!ok);
+      assert_eq!(said.contains("phone_act needs `action`"), there, "{said}");
+    }
+  }
+}

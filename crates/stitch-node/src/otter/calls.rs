@@ -134,6 +134,7 @@ pub(crate) fn in_script() -> bool {
 
 /// The script run whose call the current task runs: the same for its calls,
 /// another for another run's.
+#[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 pub(crate) fn run() -> Option<Arc<dyn std::any::Any + Send + Sync>> {
   SCRIPT.try_with(|w| w.clone() as _).ok()
 }
