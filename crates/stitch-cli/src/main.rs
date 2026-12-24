@@ -25,6 +25,7 @@ use stitch_store::{AssignmentStatus, AttentionItem, BlobStore, Index, RecordRoot
 
 mod doomed;
 mod noderun;
+mod phone;
 mod service;
 mod tui;
 mod upgrade;
@@ -585,6 +586,10 @@ enum Command {
   /// shell tools' host `linux`): its plugin, installed with consent.
   #[command(subcommand)]
   Guest(GuestCommand),
+  /// Your iPhone, plugged into this computer: what it needs before agents
+  /// can use it (their `phone` skill).
+  #[command(subcommand)]
+  Phone(phone::PhoneCommand),
   /// Folders outside git: the same `~` path is the same folder on every
   /// node; these join or part others.
   #[command(subcommand)]
@@ -6127,6 +6132,11 @@ fn run(cli: Cli) -> Result<()> {
       if stitch_node::running(&data) {
         stop_node(&cli)?;
         println!("memory starts with the node's next start (the next command)");
+      }
+    }
+    Command::Phone(c) => {
+      if !runtime()?.block_on(phone::run(c))? {
+        std::process::exit(1);
       }
     }
     Command::Guest(GuestCommand::Status) => {

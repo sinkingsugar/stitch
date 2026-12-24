@@ -66,6 +66,9 @@ pub struct Config {
   /// Desktop screen streaming, agent desktop tools and external surface providers.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub desktop: Option<crate::desktop::DesktopSettings>,
+  /// The user's iPhone on USB, for the `phone` tools.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub phone: Option<crate::phone::PhoneSettings>,
   /// The web search behind `search_web`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub search: Option<SearchSettings>,

@@ -16,6 +16,7 @@ The [command overview](commands.md), [full CLI help](cli.md),
 - [4. Shell approvals](#4-shell-approvals)
 - [5. MCP servers](#5-mcp-servers)
 - [5a. Otter tools](#5a-tools-written-in-otter)
+- [5b. Your iPhone, over USB](#5b-your-iphone-over-usb)
 - [6. Per-thread tool and skill sets](#6-tool-and-skill-sets-per-thread)
 - [7. Places and folder-file sync](#7-places-settings-and-skills-of-a-folder-or-checkout)
 - [8. Shared Mail.app tools example](#8-worked-example-mail-with-mailapp-on-the-mac-and-from-other-nodes)
@@ -1130,6 +1131,52 @@ config.toml, the rest of the file kept, and `node.log` says so.
 | `the tool call timed out after Ns` | Raise `timeout_secs`. What it logged follows. |
 | `run [otter]: otter_run <code>` | A thread runs Otter code with effects (below): approve it, or `always`. |
 | `Google Flights returned no usable data: …` | Google throttled the requests, or the network failed. Wait a minute or two. |
+
+## 5b. Your iPhone, over USB
+
+An agent can see and use the iPhone plugged into a Mac or Linux node: with
+nothing installed on the phone, by its `phone` skill (design §2.37). The
+phone needs iOS 27 or later. `stitch phone doctor` says what is missing and
+changes nothing.
+
+**New, and little tried.** On a real iPhone, on a Mac, reading its state,
+screenshots, opening an app and taps have worked, in an experiment before
+these tools were built. Not tried yet: the tools end to end, swipes, long
+presses, typing, buttons, the handoff, replugging the cable, installing the
+developer image, setting up a new phone, and Linux. Check what an agent says
+it did.
+
+What it needs, in order:
+
+1. **Linux only: `usbmuxd`** (the package of that name), which starts when a
+   phone is plugged in. macOS has it.
+2. **Pairing:** unlock the phone, plug it in, tap **Trust** and enter the
+   passcode. The system keeps the pairing record, not Stitch. (On Linux, if
+   the phone does not ask, `idevicepair pair` makes it.)
+3. **Developer Mode:** `stitch phone developer-mode` makes the switch show;
+   turn it on in the phone's Settings, Privacy & Security, Developer Mode.
+   The phone restarts and asks once more. It lets a paired computer do more
+   with the phone: turn it off when you no longer use this.
+4. **Apple's developer image:** `stitch phone image` installs the one Xcode
+   27 or later keeps on a Mac. Without Xcode, copy
+   `/Library/Developer/DeveloperDiskImages/iOS_DDI/Restore` from a Mac that
+   has it and give it with `--from`. It is Apple's: Stitch does not include
+   or download it. Apple's server signs it for the phone, whose hardware
+   identifiers it is sent, over plain HTTP.
+
+Then ask an agent to use the phone, on that node or from another with a
+thread there. Each action asks you, unless the node runs without asking
+(yolo). The agent cannot unlock the phone; it hands it to you for
+passwords, codes and payments, and leaves it alone until you say you are
+done. Turn on a Focus for longer work: a notification over the screen may
+take a tap.
+
+```toml
+[phone]
+enabled = false   # default: on where usbmuxd is; no skill and no tools without
+```
+
+`stitch thread tools last -phone` turns it off for a thread.
 
 ## 6. Tool and skill sets per thread
 

@@ -1553,6 +1553,10 @@ pub struct SkillGroup {
   /// on the user longer than a script may run. Discovery only: a tool the
   /// thread is not offered (its group off, a profile, the node) stays out.
   pub on_read: &'static [&'static str],
+  /// None of its tools is ever listed before the skill is read, whatever
+  /// else the thread has: without `otter_run` to call them, reading it lists
+  /// them all; without the skill, they are not there.
+  pub unlisted: bool,
 }
 
 impl BuiltInSkill {
@@ -1739,6 +1743,7 @@ pub const SKILLS: &[BuiltInSkill] = &[
       name: "browser",
       listed: &["browser_screenshot"],
       on_read: &[],
+      unlisted: false,
     }),
   },
   // For the `desktop` tools (design §2.33), offered where the node's
@@ -1758,6 +1763,26 @@ pub const SKILLS: &[BuiltInSkill] = &[
       name: "desktop",
       listed: &[],
       on_read: &["desktop_handoff"],
+      unlisted: false,
+    }),
+  },
+  // For the `phone` tools (design §2.37), offered where an iPhone can be
+  // reached: `Shared::skills` leaves it out otherwise, on mobile nodes
+  // always. A thread that does not use a phone pays its line and nothing
+  // more.
+  BuiltInSkill {
+    name: crate::phone::SKILL,
+    description: "See and use the user's own iPhone, plugged into this computer by USB (iOS 27 \
+      or later, nothing installed on it), with the phone_* tools: screenshots, taps, swipes, \
+      typing, opening apps, and handing the phone to the user.",
+    text: include_str!("skills/phone/SKILL.md"),
+    files: &[],
+    lazy: true,
+    group: Some(SkillGroup {
+      name: "phone",
+      listed: &[],
+      on_read: &["phone_handoff"],
+      unlisted: true,
     }),
   },
 ];

@@ -36,6 +36,7 @@ stitch-net = { version = "0.1.0", path = "../stitch-net" }
 stitch-node = { version = "0.1.0", path = "../stitch-node" }
 stitch-local = { version = "0.1.0", path = "../stitch-local" }
 stitch-discord = { version = "0.1.0", path = "../stitch-discord" }
+stitch-phone = { version = "0.1.0", path = "../stitch-phone" }
 stitch-providers = { version = "0.1.0", path = "../stitch-providers" }
 stitch-proxy = { version = "0.1.0", path = "../stitch-proxy" }
 stitch-records = { version = "0.1.0", path = "../stitch-records" }

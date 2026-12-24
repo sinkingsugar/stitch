@@ -391,19 +391,26 @@ impl NodeTools {
   /// and not among those it keeps listed, and `otter_run` there to call
   /// it (without the `otter` skill, they are listed as before).
   fn lazy_behind(&self, name: &str) -> Option<&'static str> {
-    if !self.otter.language || self.activated.lock().expect("activated").contains(name) {
+    if self.activated.lock().expect("activated").contains(name) {
       return None;
     }
     crate::apps::SKILLS
       .iter()
       .find(|b| {
         b.group_lazy().contains(&name)
-          && self
-            .remote_skills
-            .iter()
-            .any(|k| k.name == b.name && k.node == crate::apps::BUILT_IN)
+          && (self.otter.language || b.group.as_ref().is_some_and(|g| g.unlisted))
+          && self.reads_built_in(b.name)
       })
       .map(|b| b.name)
+  }
+
+  /// Whether `read_skill` reads Stitch's own skill `name` here (not when it
+  /// is off, or the place has another of that name).
+  fn reads_built_in(&self, name: &str) -> bool {
+    self
+      .remote_skills
+      .iter()
+      .any(|k| k.name == name && k.node == crate::apps::BUILT_IN)
   }
 
   /// The lazy tools of `skill` here: its scripts' and its group's.
@@ -434,10 +441,14 @@ impl NodeTools {
       return Vec::new();
     }
     let offered: Vec<String> = self.offered().into_iter().map(|d| d.name).collect();
-    let now: Vec<&'static str> = g
-      .on_read
-      .iter()
-      .copied()
+    // Nothing to call the others with: listed too.
+    let brought = if g.unlisted && !self.otter.language {
+      b.group_lazy()
+    } else {
+      g.on_read.to_vec()
+    };
+    let now: Vec<&'static str> = brought
+      .into_iter()
       .filter(|t| offered.iter().any(|o| o == t))
       .filter(|t| {
         self.lazy_behind(t) == Some(b.name) || self.activated.lock().expect("activated").contains(t)
@@ -872,11 +883,12 @@ impl NodeTools {
           out
         })
       }
-      n if n.starts_with("desktop_") => {
+      n if n.starts_with("desktop_") || n.starts_with("phone_") => {
         let shared = self.shared.upgrade();
         let asker = self.shell.asker();
         let scratch = self.scratch.clone();
         let (thread, name, input) = (thread.clone(), name.to_owned(), input.clone());
+        let id = call.to_owned();
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
@@ -890,7 +902,11 @@ impl NodeTools {
             read_only,
             scratch: &scratch,
           };
-          crate::desktop::tools::call(&s.desktop, &ctx, &name, &input).await
+          if name.starts_with("phone_") {
+            s.phones.call(&ctx, &id, &name, &input).await
+          } else {
+            crate::desktop::tools::call(&s.desktop, &ctx, &name, &input).await
+          }
         })
       }
       "read_skill" => {
@@ -904,7 +920,12 @@ impl NodeTools {
           _ => Vec::new(),
         };
         let mut lazy = crate::otter::lazy_section(&self.lazy_defs(wanted)).unwrap_or_default();
-        if !listed.is_empty() {
+        if !listed.is_empty() && !self.otter.language {
+          lazy.push_str(&format!(
+            "\n\n[Now in your tool list: {}. Call them directly, by name.]",
+            listed.join(", ")
+          ));
+        } else if !listed.is_empty() {
           lazy.push_str(&format!(
             "\n\n[Now in your tool list: {}. Call {} directly, by name, never with Tool.Call: \
              {} for the user longer than a script may run.]",
@@ -1046,6 +1067,14 @@ impl NodeTools {
     {
       out.extend(crate::desktop::tools::definitions());
     }
+    // Only behind its skill: without it, not listed bare but gone.
+    if self.on("phone")
+      && self.reads_built_in(crate::phone::SKILL)
+      && let Some(s) = self.shared.upgrade()
+      && s.phones.offered()
+    {
+      out.extend(crate::phone::definitions());
+    }
     if self.on("memory") && self.memory.available() {
       out.push(crate::memory::Memory::definition());
     }
@@ -1173,6 +1202,8 @@ impl ToolRunner for NodeTools {
       return h.call(thread, call, name, input);
     }
     let offered = match crate::toolset::group_of(name) {
+      // Not there at all without its skill, listed or called by name.
+      Some("phone") if !self.reads_built_in(crate::phone::SKILL) => false,
       Some(g) => self.on(g),
       None if name == "read_skill" => self.reads_skills(),
       None if name == "app_command" || name == "app_shell" => self.guard.is_some(),

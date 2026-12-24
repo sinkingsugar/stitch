@@ -166,6 +166,8 @@ fn setup(data: &Path, name: &str, home: &Path, anthropic: &str, port: u16) {
     ProviderConfig {
       kind: "anthropic".into(),
       base_url: Some(anthropic.into()),
+      // Not asked of the server here, which only plays the replies.
+      context_window: Some(1_000_000),
       ..ProviderConfig::default()
     },
   );

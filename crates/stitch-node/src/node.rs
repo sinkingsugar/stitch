@@ -474,6 +474,8 @@ pub(crate) struct Shared {
   pub(crate) browsers: Arc<crate::browser::Browsers>,
   /// Desktop screen streaming, agent desktop tools and handoffs (`stitch/screen/1`).
   pub(crate) desktop: Arc<crate::desktop::DesktopEngine>,
+  /// The iPhones plugged into this machine (`phone`).
+  pub(crate) phones: Arc<crate::phone::Phones>,
   /// The tools each thread's reading of a skill put in its tool list
   /// (`SkillGroup::on_read`), kept for its next turns while the node runs.
   pub(crate) activated: Mutex<HashMap<String, crate::tools::Activated>>,
@@ -1565,10 +1567,12 @@ impl Shared {
     // Stitch's own, unless the user's or the place's takes the name;
     // `edge-talk` only where edge talk's database is, `browser` only while
     // a browser is linked and enabled, `desktop` only where the node's
-    // desktop is enabled (their tools are offered then only).
+    // desktop is enabled, `phone` only where an iPhone can be reached (their
+    // tools are offered then only).
     let edge_talk = crate::otter::edge_talk::db().is_some();
     let browser = self.browsers.any_enabled();
     let desktop = self.desktop.enabled();
+    let phone = self.phones.offered();
     for b in crate::apps::SKILLS {
       if b.name == crate::otter::edge_talk::SKILL && !edge_talk {
         continue;
@@ -1577,6 +1581,9 @@ impl Shared {
         continue;
       }
       if b.name == "desktop" && !desktop {
+        continue;
+      }
+      if b.name == crate::phone::SKILL && !phone {
         continue;
       }
       if !out.iter().any(|s| s.name == b.name) {
@@ -3292,6 +3299,7 @@ async fn start_inner(
   ));
   let browsers = crate::browser::Browsers::new(data, config.browser.clone().unwrap_or_default());
   let desktop = crate::desktop::DesktopEngine::new(config.desktop.clone().unwrap_or_default());
+  let phones = crate::phone::Phones::new(config.phone.clone().unwrap_or_default(), data);
   let memory = Arc::new(crate::memory::Memory::new(
     data,
     &config.memory.clone().unwrap_or_default(),
@@ -3350,6 +3358,7 @@ async fn start_inner(
     web,
     browsers,
     desktop,
+    phones: Arc::new(phones),
     activated: Default::default(),
     memory,
     mcp: crate::mcp::Mcp::with_vault(data, vault.clone()),
@@ -4378,7 +4387,7 @@ async fn push_to_phones(s: &Arc<Shared>, push: &crate::apns::Push<'_>) -> Vec<St
 /// selection has it on, and a fixer is never given the user's own browser,
 /// signed in as them. The tools and the prompt's skills list agree here.
 fn group_offered(selection: &Selection, fixer: bool, group: &str) -> bool {
-  selection.group_on(group) && !(fixer && group == "browser")
+  selection.group_on(group) && !(fixer && matches!(group, "browser" | "phone"))
 }
 
 /// What the model is told of its thread's mode once the user switched it.
