@@ -47,6 +47,9 @@ export function Files({ files }: { files: FileRef[] | undefined }) {
   if (!files?.length) return null;
   return (
     <div class="files">
+      {files.filter((f) => f.type === "audio/wav").map((f) => (
+        <audio key={`play-${f.hash}`} controls preload="none" aria-label={f.name ?? "Audio"} src={blobUrl(f.hash)} />
+      ))}
       {files.map((f) => (
         <a
           key={f.hash}

@@ -59,14 +59,56 @@ pub(crate) async fn call(
     return ToolOutcome::err("Expected a Sound task ID or a prompt and 0.1–180 seconds in tenths");
   };
   match provider.sound_call(name, args).await {
-    Ok(result) => receipt(blobs, &result),
+    Ok(result) => receipt(blobs, &result).await,
     Err(_) => ToolOutcome::err("No confirmed response from Sound. Do not resubmit generation."),
   }
 }
 
-// Keep the connector's receipts intact: they specify when (and whether)
-// to check again. Accept inline MCP files only, never fetch a supplied URL.
-fn receipt(blobs: &BlobStore, result: &Value) -> ToolOutcome {
+// Sound's sediment links carry a short-lived signed URL. Never send OAuth
+// headers, follow redirects, or put URLs (even in HTTP errors) in the thread.
+fn link(block: &Value) -> Option<(reqwest::Url, usize, bool)> {
+  let dat = match block["mimeType"].as_str()? {
+    "audio/wav" => false,
+    "application/octet-stream" if block["name"].as_str()?.ends_with(".dat") => true,
+    _ => return None,
+  };
+  let url = reqwest::Url::parse(block["_meta"]["openai/downloadUrl"].as_str()?).ok()?;
+  let size = usize::try_from(block["size"].as_u64()?).ok()?;
+  (block["uri"].as_str()?.starts_with("sediment://")
+    && (1..=64 * 1024 * 1024).contains(&size)
+    && url.scheme() == "https"
+    && url.port().is_none()
+    && url.username().is_empty()
+    && url.password().is_none()
+    && url.host_str()?.ends_with(".oaiusercontent.com")
+    && url.path().starts_with("/files/")
+    && url.path().ends_with("/raw"))
+  .then_some((url, size, dat))
+}
+
+async fn download(block: &Value) -> Option<(Vec<u8>, bool)> {
+  let (url, size, dat) = link(block)?;
+  let client = reqwest::Client::builder()
+    .redirect(reqwest::redirect::Policy::none())
+    .timeout(std::time::Duration::from_secs(60))
+    .build()
+    .ok()?;
+  let mut response = client.get(url).send().await.ok()?;
+  if !response.status().is_success() {
+    return None;
+  }
+  let mut data = Vec::with_capacity(size);
+  while let Some(chunk) = response.chunk().await.ok()? {
+    if chunk.len() > size - data.len() {
+      return None;
+    }
+    data.extend_from_slice(&chunk);
+  }
+  (data.len() == size).then_some((data, dat))
+}
+
+// Keep the connector's receipts intact: they specify when to check again.
+async fn receipt(blobs: &BlobStore, result: &Value) -> ToolOutcome {
   let Some(blocks) = result["content"].as_array() else {
     return ToolOutcome::err("Missing Sound receipt");
   };
@@ -80,25 +122,36 @@ fn receipt(blobs: &BlobStore, result: &Value) -> ToolOutcome {
   }
   let mut out = ToolOutcome::ok(text);
   for b in blocks {
-    let (encoded, dat) = match b["type"].as_str() {
-      Some("text") => continue,
-      Some("audio") => (&b["data"], false),
-      Some("resource") => {
-        let r = &b["resource"];
-        (
-          &r["blob"],
-          r["uri"].as_str().is_some_and(|s| s.ends_with(".dat")),
-        )
-      }
-      _ => {
+    let (data, dat) = if b["type"] == "resource_link" {
+      let Some(file) = download(b).await else {
         return ToolOutcome::err(format!(
-          "Unsupported Sound result; do not resubmit. {}",
+          "Sound file download failed; do not resubmit generation. {}",
           out.output
         ));
-      }
-    };
-    let Ok(data) = STANDARD.decode(encoded.as_str().unwrap_or_default()) else {
-      return ToolOutcome::err("Invalid Sound file encoding");
+      };
+      file
+    } else {
+      let (encoded, dat) = match b["type"].as_str() {
+        Some("text") => continue,
+        Some("audio") => (&b["data"], false),
+        Some("resource") => {
+          let r = &b["resource"];
+          (
+            &r["blob"],
+            r["uri"].as_str().is_some_and(|s| s.ends_with(".dat")),
+          )
+        }
+        _ => {
+          return ToolOutcome::err(format!(
+            "Unsupported Sound result; do not resubmit. {}",
+            out.output
+          ));
+        }
+      };
+      let Ok(data) = STANDARD.decode(encoded.as_str().unwrap_or_default()) else {
+        return ToolOutcome::err("Invalid Sound file encoding");
+      };
+      (data, dat)
     };
     if data.is_empty() || (!dat && stitch_providers::media::sniff_audio(&data) != Some("audio/wav"))
     {
@@ -134,6 +187,26 @@ fn receipt(blobs: &BlobStore, result: &Value) -> ToolOutcome {
 mod tests {
   use super::*;
   #[test]
+  fn sound_links_are_limited_to_storage() {
+    let mut b = json!({"type":"resource_link","mimeType":"audio/wav","size":288044,"uri":"sediment://fixture","_meta":{"openai/downloadUrl":"https://store.oaiusercontent.com/files/fixture/raw?sig=fixture"}});
+    assert_eq!(link(&b).unwrap().1, 288044);
+    b["size"] = json!(100_000_000);
+    assert!(link(&b).is_none());
+    b["size"] = json!(20809);
+    b["mimeType"] = json!("application/octet-stream");
+    b["name"] = json!("fixture.dat");
+    assert!(link(&b).unwrap().2);
+    for url in [
+      "http://store.oaiusercontent.com/files/f/raw",
+      "https://evil-oaiusercontent.com/files/f/raw",
+      "https://store.oaiusercontent.com.example.org/files/f/raw",
+      "https://localhost/files/f/raw",
+    ] {
+      b["_meta"]["openai/downloadUrl"] = json!(url);
+      assert!(link(&b).is_none());
+    }
+  }
+  #[test]
   fn sound_requests() {
     assert_eq!(
       arguments(
@@ -157,6 +230,11 @@ mod tests {
   }
   #[test]
   fn sound_receipts() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap();
+    let receipt = |blobs: &BlobStore, result: &Value| rt.block_on(receipt(blobs, result));
     let dir = tempfile::tempdir().unwrap();
     let blobs = BlobStore::open(dir.path()).unwrap();
     let mut reply = json!({"content":[{"type":"text","text":"receipt"}]});
