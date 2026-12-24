@@ -191,6 +191,8 @@ export function MapView({ on }: { on: boolean }) {
           title={st.unreadOn ? "Showing unread marks (quiet outlines). Click to hide." : st.unreadFrac > 0.4 ? "Most threads are unread, so the marks are off. Click to show." : "Show unread marks"}>
           <i class="mdot unread" />unread {real ? <b>{Math.round(100 * st.unread / real)}%</b> : null}
         </button>
+        <button class={"tog" + (f.nodes ? " on" : "")} aria-pressed={!!f.nodes} onClick={() => M.setFilter({ nodes: !f.nodes })}
+          title="Color by current node. A collapsed effort shows its root’s node.">Nodes</button>
       </header>
       <div class="mapstage">
         <span class="mapstat">{M.loaded.value ? statLine : ""}</span>
@@ -206,7 +208,9 @@ export function MapView({ on }: { on: boolean }) {
         {dim === "3d" && sp.k === "failed" && (
           <div class="spacefail" role="status">3D is unavailable here ({sp.why}). The 2D map works. <button onClick={() => setMapDim("2d")}>Use 2D</button></div>
         )}
-        <div class="maplegend"><span><i class="mdot work" />working</span><span><i class="mdot need" />needs you</span><span><i class="mdot unread" />unread</span><span><i class="mdot idle" />idle · fades with age</span></div>
+        {f.nodes ? <div class="maplegend nodelegend">
+          {[...st.nodeHues].map(([name, hue]) => <span key={name}><i class="mdot" style={{ background: `hsl(${hue} 78% 64%)` }} />{name}</span>)}
+        </div> : <div class="maplegend"><span><i class="mdot work" />working</span><span><i class="mdot need" />needs you</span><span><i class="mdot unread" />unread</span><span><i class="mdot idle" />idle · fades with age</span></div>}
         <div class="maphint">{in3d
           ? "drag to orbit · right-drag or shift-drag to pan · scroll / pinch to zoom · click to select · double-click or Enter to open · height = recency"
           : "scroll / pinch to zoom · drag to pan · click an island to dive in · click empty space to go back · double-click or Enter to open"} · shift-click to pick for a chat</div>

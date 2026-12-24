@@ -361,7 +361,8 @@ export function createIslands(canvas: HTMLCanvasElement, host: HTMLElement, io: 
       }
       ctx.globalAlpha = f;
       ctx.beginPath(); ctx.arc(sx, sy, rs, 0, TAU);
-      ctx.fillStyle = sty.fill; ctx.fill();
+      const hue = io.stats().nodeHues.get(d.t?.node);
+      ctx.fillStyle = hue == null ? sty.fill : `hsl(${hue} 78% 64%)`; ctx.fill();
       if (rs > 3) { ctx.lineWidth = 1; ctx.strokeStyle = sty.stroke; if (d.t && d.t.synthetic) ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]); }
       if (flags.unread && io.stats().unreadOn && rs > 2.5) { // a quiet cue: a hairline, low contrast
         ctx.beginPath(); ctx.arc(sx, sy, rs + 2, 0, TAU);
@@ -405,7 +406,7 @@ export function createIslands(canvas: HTMLCanvasElement, host: HTMLElement, io: 
 
   function leafLabel(l: N) {
     const n = l.leaf, t: MThread = n.data.t, rs = l.rs;
-    const title = t.title || t.id;
+    const title = io.filter().nodes && t.node ? `${t.node} · ${t.title || t.id}` : t.title || t.id;
     const maxW = rs * 1.52, maxH = rs * 1.32;
     let size = Math.min(15, Math.max(10, rs * 0.2));
     let lines: string[] | null = null;
@@ -446,7 +447,7 @@ export function createIslands(canvas: HTMLCanvasElement, host: HTMLElement, io: 
   function tagLabel(l: N) {
     const n = l.tag, t: MThread = n.data.t;
     const size = l.rs > 260 ? 13 : 12;
-    const text = ellipsize(t.title || t.id, size, Math.min(l.rs * 1.5, 300));
+    const text = ellipsize(io.filter().nodes && t.node ? `${t.node} · ${t.title || t.id}` : t.title || t.id, size, Math.min(l.rs * 1.5, 300));
     if (!text) return;
     setFont(size, 600);
     const w = tw(text) * size + 16, h = 19;

@@ -51,7 +51,7 @@ let n = 0;
 
 /** What changing would show on the map: a row's id, state, last step and so on. */
 export const rowsSignature = (l: ThreadItem[]): string =>
-  l.map((r) => `${r.id}|${r.state}|${r.last_step ?? ""}|${r.unread ? 1 : 0}|${r.question?.id ?? ""}|${r.title}|${r.cost ?? 0}|${r.place}|${r.parent ?? ""}|${r.digest?.at ?? ""}`).join("\n");
+  l.map((r) => `${r.id}|${r.node}|${r.state}|${r.last_step ?? ""}|${r.unread ? 1 : 0}|${r.question?.id ?? ""}|${r.title}|${r.cost ?? 0}|${r.place}|${r.parent ?? ""}|${r.digest?.at ?? ""}`).join("\n");
 
 function bump(kind: "data" | "filter") {
   change.value = { n: ++n, kind };

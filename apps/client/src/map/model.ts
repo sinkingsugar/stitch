@@ -14,6 +14,7 @@ export interface MFilter {
   q: string;
   time: TimeFilter;
   needs: boolean;
+  nodes?: boolean;
   /** null: automatic (off when most threads are unread). */
   unread: boolean | null;
 }
@@ -104,6 +105,7 @@ export interface Stats {
   unread: number;
   unreadFrac: number;
   unreadOn: boolean;
+  nodeHues: Map<string, number>;
   nPlacesVis: number;
   nEffortsVis: number;
   /** Changes when places or efforts appear or vanish (the layout must be packed again). */
@@ -308,7 +310,13 @@ export function applyFilter(m: Model, f: MFilter, now: number): Stats {
   for (const t of m.threads) if (!t.synthetic && t.unread) unread++;
   const unreadFrac = m.real ? unread / m.real : 0;
   const unreadOn = f.unread == null ? unreadFrac <= 0.4 : f.unread;
-  return { hits, needs, total: m.real, query: toks.length > 0, unread, unreadFrac, unreadOn, nPlacesVis: nvis, nEffortsVis: nEff, layoutSig };
+  // Use the entire forest so search, time and activity can't reshuffle the legend.
+  const nodeHues = new Map<string, number>();
+  if (f.nodes) {
+    const names = new Set(m.threads.map(t => t.node).filter(Boolean));
+    [...names].sort().forEach((name, i) => nodeHues.set(name, (210 + i * 137.508) % 360));
+  }
+  return { hits, needs, total: m.real, query: toks.length > 0, unread, unreadFrac, unreadOn, nodeHues, nPlacesVis: nvis, nEffortsVis: nEff, layoutSig };
 }
 
 export const visPlaces = (m: Model) => m.places.filter((p) => p.vis);
