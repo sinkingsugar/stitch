@@ -362,6 +362,13 @@ pub struct Shells {
   /// Sessions in a throwaway Linux guest of their own (`fresh`, design
   /// §2.32): the guest goes when the session closes.
   pub(crate) fresh: std::sync::Mutex<HashSet<String>>,
+  /// Node identity tag for Linux systemd session scopes (`stitch-sh-<tag>-…`).
+  scope_tag: Option<String>,
+  /// Marker file (`<data>/scopes-used`) touched once a local shell is spawned
+  /// so a restart after a crash knows to inspect systemd for failed scopes too.
+  scopes_marker: Option<std::path::PathBuf>,
+  /// Whether this node has spawned at least one local shell session.
+  local_spawned: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn session_key(thread: &RecordId, name: &str) -> String {
@@ -411,6 +418,34 @@ pub(crate) fn file_condition_of(until: &FileUntil) -> String {
 }
 
 impl Shells {
+  pub fn with_scope_tag(tag: String, marker: std::path::PathBuf) -> Self {
+    Shells {
+      scope_tag: Some(tag),
+      scopes_marker: Some(marker),
+      ..Shells::default()
+    }
+  }
+
+  pub fn scope_tag(&self) -> Option<&str> {
+    self.scope_tag.as_deref()
+  }
+
+  pub(crate) fn mark_local_spawned(&self) {
+    if !self
+      .local_spawned
+      .swap(true, std::sync::atomic::Ordering::AcqRel)
+      && let Some(path) = &self.scopes_marker
+    {
+      let _ = std::fs::write(path, b"");
+    }
+  }
+
+  pub(crate) fn had_local_spawned(&self) -> bool {
+    self
+      .local_spawned
+      .load(std::sync::atomic::Ordering::Acquire)
+  }
+
   pub async fn close_all(&self) {
     // No job tells of sessions closing because the node stops.
     for j in self.jobs.lock().expect("jobs lock").drain(..) {
@@ -1694,8 +1729,19 @@ fn output_of(session: &Session, entered: Option<Instant>) -> Option<String> {
 /// How a job that fired ended, as the jobs list says it.
 fn state_of(fired: &Fired, stopped: Option<&Stopped>) -> String {
   let exit = |w: &stitch_shell::Waited| match &w.outcome.status {
+    Status::AtPrompt { exit } if w.outcome.oom_killed => {
+      if *exit == 0 {
+        "ended with exit 0 (a process was killed for out of memory)".into()
+      } else {
+        format!("ended with exit {exit} (killed for out of memory)")
+      }
+    }
     Status::AtPrompt { exit } => format!("ended with exit {exit}"),
-    Status::Closed => "ended: the session closed".into(),
+    Status::Closed => match &w.outcome.ended {
+      Some(how) => format!("ended: {how}"),
+      None if w.outcome.oom_killed => "ended: the shell was killed for out of memory".into(),
+      None => "ended: the session closed".into(),
+    },
     Status::Running { .. } => "fired; its command runs on".into(),
   };
   match fired {
@@ -1907,8 +1953,21 @@ fn note_of(job: &Job, fired: Fired, stopped: Option<&Stopped>) -> String {
   };
   let (w, screen) = w;
   let ended = match &w.outcome.status {
+    Status::AtPrompt { exit } if w.outcome.oom_killed => {
+      if *exit == 0 {
+        format!("ended with exit 0 after {ran} (a process was killed for out of memory)")
+      } else {
+        format!("ended with exit {exit} after {ran} (killed for out of memory)")
+      }
+    }
     Status::AtPrompt { exit } => format!("ended with exit {exit} after {ran}"),
-    Status::Closed => format!("ended after {ran}: the session closed"),
+    Status::Closed => match &w.outcome.ended {
+      Some(how) => format!("ended after {ran}: {how}"),
+      None if w.outcome.oom_killed => {
+        format!("ended after {ran}: the shell was killed for out of memory")
+      }
+      None => format!("ended after {ran}: the session closed"),
+    },
     Status::Running { .. } => format!("runs on after {ran}"),
   };
   // A screen job: what the screen shows now.
@@ -1940,6 +1999,95 @@ fn note_of(job: &Job, fired: Fired, stopped: Option<&Stopped>) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn state_and_note_report_oom_accurately() {
+    let waited = |status, ended: Option<&str>, oom_killed| stitch_shell::Waited {
+      matched: None,
+      done: true,
+      outcome: stitch_shell::Outcome {
+        status,
+        output: String::new(),
+        truncated: false,
+        screen: None,
+        elapsed: Duration::from_secs(1),
+        ended: ended.map(str::to_owned),
+        oom_killed,
+      },
+    };
+    let job = Job {
+      id: 7,
+      thread: "2026-12-24T070000Z-node-aaaa".parse().unwrap(),
+      target: Target::Session("main".into()),
+      command: "cargo test".into(),
+      entered: None,
+      condition: "tells when it ends".into(),
+      line: None,
+      screen: false,
+      limit: Limit::default(),
+      started: jiff::Timestamp::now(),
+      task: tokio::runtime::Runtime::new()
+        .unwrap()
+        .spawn(async {})
+        .abort_handle(),
+    };
+
+    let f = Fired::Session(
+      Ok(waited(Status::AtPrompt { exit: 137 }, None, true)),
+      String::new(),
+    );
+    assert_eq!(
+      state_of(&f, None),
+      "ended with exit 137 (killed for out of memory)"
+    );
+    assert!(
+      note_of(&job, f, None).contains("ended with exit 137 after")
+        && note_of(
+          &job,
+          Fired::Session(
+            Ok(waited(Status::AtPrompt { exit: 137 }, None, true)),
+            String::new()
+          ),
+          None
+        )
+        .contains("(killed for out of memory)")
+    );
+
+    let f_plain = Fired::Session(
+      Ok(waited(Status::AtPrompt { exit: 137 }, None, false)),
+      String::new(),
+    );
+    assert_eq!(state_of(&f_plain, None), "ended with exit 137");
+    assert!(!note_of(&job, f_plain, None).contains("memory"));
+
+    let f_closed_oom = Fired::Session(
+      Ok(waited(
+        Status::Closed,
+        Some("the shell was killed for out of memory"),
+        true,
+      )),
+      String::new(),
+    );
+    assert_eq!(
+      state_of(&f_closed_oom, None),
+      "ended: the shell was killed for out of memory"
+    );
+    assert!(note_of(&job, f_closed_oom, None).contains("the shell was killed for out of memory"));
+
+    let f_closed_kill = Fired::Session(
+      Ok(waited(
+        Status::Closed,
+        Some("the shell was killed by signal 9 (SIGKILL)"),
+        false,
+      )),
+      String::new(),
+    );
+    assert_eq!(
+      state_of(&f_closed_kill, None),
+      "ended: the shell was killed by signal 9 (SIGKILL)"
+    );
+    assert!(!note_of(&job, f_closed_kill, None).contains("memory"));
+  }
 
   #[test]
   fn screen_conditions_read_as_a_sentence() {

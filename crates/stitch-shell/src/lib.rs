@@ -20,6 +20,7 @@ mod pty;
 mod raw;
 mod remote;
 mod sandbox;
+mod scope;
 mod session;
 mod spawn;
 
@@ -29,6 +30,10 @@ pub use raw::{RawPty, RawPtyConfig, RawRead, RawWriteError};
 pub use regex::Regex;
 pub use remote::{BoxFuture, Remote, RemoteConfig, Resumed, remote_rc};
 pub use sandbox::Sandbox;
+pub use scope::{
+  Scope, ScopeLimits, ScopeOomPolicy, available as scope_available, cleanup_scopes,
+  has_active_scope, unit_prefix as scope_unit_prefix,
+};
 pub use session::{
   Command, Config, Error, Outcome, Redact, Screen, ScreenUntil, Session, ShellKind, Status,
   StopSignal, Until, Wait, Waited, signal_group,

@@ -86,6 +86,9 @@ pub(crate) struct Spawn {
   pub helper: Option<PathBuf>,
   /// Where the shell may write (`sandbox`); none: anywhere.
   pub sandbox: Option<crate::sandbox::Sandbox>,
+  /// Optional Linux systemd user scope wrapping (`scope`).
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub scope: crate::scope::Scope,
 }
 
 /// What the node and the shell helper speak. The node passes the one it
@@ -104,6 +107,8 @@ pub(crate) struct Child {
   /// helper says): its pid, and its group's, may be another process's
   /// from then on.
   reaped: Arc<AtomicBool>,
+  /// Transient systemd `.scope` unit name on Linux, if wrapped.
+  unit: Option<String>,
 }
 
 /// Who reaps the shell.
@@ -150,6 +155,11 @@ impl Waiter {
 impl Child {
   pub fn id(&self) -> libc::pid_t {
     self.shell
+  }
+
+  /// Transient systemd `.scope` unit name on Linux, if wrapped.
+  pub fn scope_unit(&self) -> Option<&str> {
+    self.unit.as_deref()
   }
 
   /// Whether the shell was reaped (see `reaped`); shared, it says so the
@@ -327,13 +337,24 @@ pub(crate) fn spawn(s: &Spawn) -> io::Result<Child> {
       .chain(argv.into_iter().skip(1))
       .collect(),
   );
+  #[cfg(target_os = "macos")]
+  let spawn_env: Option<BTreeMap<OsString, OsString>> = None;
+  #[cfg(target_os = "macos")]
+  let unit: Option<String> = None;
+  // Outside `Sandbox::wrap`: `systemd-run` connects to the user manager and
+  // places this process in its own `.scope` before Landlock is applied.
   #[cfg(target_os = "linux")]
-  let args = argv;
-  let shell = posix_spawn(s, &program, &args, FLAGS, None)?;
+  let (program, args, spawn_env, unit) = {
+    let wrapped = crate::scope::wrap(&s.scope, program, argv, &s.env);
+    (wrapped.program, wrapped.argv, wrapped.env, wrapped.unit)
+  };
+  let env = spawn_env.as_ref().unwrap_or(&s.env);
+  let shell = posix_spawn(s, &program, &args, env, FLAGS, None)?;
   Ok(Child {
     shell,
     waiter: Some(Waiter::Own),
     reaped: Arc::default(),
+    unit,
   })
 }
 
@@ -359,8 +380,15 @@ fn spawn_helper(
   .chain(argv.iter().cloned())
   .collect();
   // Not a session leader: the helper's child is, made the classic way.
-  let pid = posix_spawn(s, helper, &args, FLAGS & !0x0400, Some(writer.as_raw_fd()))
-    .map_err(HelperFailed::NotSpawned)?;
+  let pid = posix_spawn(
+    s,
+    helper,
+    &args,
+    &s.env,
+    FLAGS & !0x0400,
+    Some(writer.as_raw_fd()),
+  )
+  .map_err(HelperFailed::NotSpawned)?;
   drop(writer);
   let mut report = BufReader::new(reader);
   let mut line = String::new();
@@ -399,6 +427,7 @@ fn spawn_helper(
       shell,
       waiter: Some(Waiter::Helper { pid, report }),
       reaped: Arc::default(),
+      unit: None,
     });
   }
   let _ = reap(pid);
@@ -423,20 +452,20 @@ fn spawn_helper(
   ))
 }
 
-/// `posix_spawn` of `program` with `args` (`argv[0]` first) and the
-/// environment, directory and terminal of `s`; `report` becomes fd 3.
+/// `posix_spawn` of `program` with `args` (`argv[0]` first), `env`, and the
+/// directory and terminal of `s`; `report` becomes fd 3.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn posix_spawn(
   s: &Spawn,
   program: &Path,
   args: &[OsString],
+  env_map: &BTreeMap<OsString, OsString>,
   flags: libc::c_short,
   report: Option<RawFd>,
 ) -> io::Result<libc::pid_t> {
   let path = c(program.as_os_str())?;
   let args = args.iter().map(|a| c(a)).collect::<io::Result<Vec<_>>>()?;
-  let env = s
-    .env
+  let env = env_map
     .iter()
     .map(|(k, v)| {
       let mut kv = k.clone();
@@ -605,6 +634,7 @@ mod tests {
       tty: OsStr::from_bytes(tty.as_bytes()).into(),
       helper,
       sandbox: None,
+      scope: crate::scope::Scope::Disabled,
     })
     .unwrap();
     drop(pts);

@@ -96,6 +96,8 @@ pub struct Config {
   pub helper: Option<PathBuf>,
   /// Where the shell and what it runs may write; none: anywhere.
   pub sandbox: Option<Sandbox>,
+  /// Optional Linux systemd user scope wrapping (`Scope::Auto` by default).
+  pub scope: crate::scope::Scope,
   /// Applied to a command's output before it is cut to `max_output`, so
   /// what it hides is never cut in two (the host's secrets).
   pub redact: Option<Redact>,
@@ -124,6 +126,7 @@ impl Config {
       max_output: 30_000,
       helper: std::env::var_os("STITCH_SHELL_HELPER").map(PathBuf::from),
       sandbox: None,
+      scope: crate::scope::Scope::default(),
       redact: None,
     }
   }
@@ -204,6 +207,10 @@ pub struct Outcome {
   /// How the shell ended, when the session has (`Status::Closed`): its
   /// exit status, or what its remote end said (a guest stopped, and why).
   pub ended: Option<String>,
+  /// Whether this command or session was confirmed killed for out of memory
+  /// (kernel cgroup OOM in `memory.events`, or `systemd-oomd` `Result=oom-kill`).
+  /// Always `false` when the cause is unknown or a plain signal.
+  pub oom_killed: bool,
 }
 
 /// What `wait_for` waits for.
@@ -654,6 +661,8 @@ struct Entered {
   /// Prompts seen before it: one more and it ended.
   prompts: u64,
   started: Instant,
+  /// Scope `oom_kill + oom_group_kill` snapshot before this command started.
+  oom_before: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -684,6 +693,8 @@ struct State {
   end_why: Option<String>,
   /// How the shell ended, once reaped: exit status or signal.
   exited: Option<String>,
+  /// Whether the shell's end was confirmed OOM (`ScopeMonitor`).
+  exited_oom: bool,
   /// The log line when input was last written: what was shown after it
   /// counts as seen by a wait that starts later (`ScreenUntil::gone`).
   input_line: u64,
@@ -729,6 +740,11 @@ struct Local {
   dir: tempfile::TempDir,
   /// Started in a sandbox (`Config::sandbox`).
   sandboxed: bool,
+  /// Set before `close()` / `Drop` signals the shell so `Ender` does not treat
+  /// our own `SIGKILL` as an unexpected kill.
+  closing: Arc<std::sync::atomic::AtomicBool>,
+  /// Linux systemd scope monitor (`memory.events` + unit state), if scoped.
+  scope: Option<Arc<crate::scope::ScopeMonitor>>,
 }
 
 impl Local {
@@ -737,20 +753,64 @@ impl Local {
   }
 }
 
+/// Result of waiting for a shell's end.
+struct EndInfo {
+  text: String,
+  oom_killed: bool,
+}
+
 /// How the reader learns how the shell ended, once its output ended.
 enum Ender {
-  Local(spawn::Child),
+  Local {
+    child: spawn::Child,
+    closing: Arc<std::sync::atomic::AtomicBool>,
+    scope: Option<Arc<crate::scope::ScopeMonitor>>,
+  },
   Remote(Arc<dyn Remote>),
 }
 
 impl Ender {
-  async fn wait(self) -> String {
+  async fn wait(self) -> EndInfo {
     match self {
-      Ender::Local(child) => match child.wait().await {
-        Ok(status) => exit_text(status),
-        Err(e) => format!("waiting for it failed: {e}"),
+      Ender::Local {
+        child,
+        closing,
+        scope,
+      } => match child.wait().await {
+        Ok(status) => {
+          use std::os::unix::process::ExitStatusExt;
+          let sigkill = status.signal() == Some(libc::SIGKILL);
+          let oom = if sigkill
+            && !closing.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(scope) = scope
+          {
+            tokio::task::spawn_blocking(move || scope.check_sigkill_oom())
+              .await
+              .unwrap_or(false)
+          } else {
+            false
+          };
+          if oom {
+            EndInfo {
+              text: "the shell was killed for out of memory".into(),
+              oom_killed: true,
+            }
+          } else {
+            EndInfo {
+              text: exit_text(status),
+              oom_killed: false,
+            }
+          }
+        }
+        Err(e) => EndInfo {
+          text: format!("waiting for it failed: {e}"),
+          oom_killed: false,
+        },
       },
-      Ender::Remote(r) => r.ended().await,
+      Ender::Remote(r) => EndInfo {
+        text: r.ended().await,
+        oom_killed: false,
+      },
     }
   }
 }
@@ -789,6 +849,7 @@ impl Drop for Inner {
     if let Some(l) = self.local()
       && !l.reaped()
     {
+      l.closing.store(true, std::sync::atomic::Ordering::Release);
       let _ = rustix::process::kill_process(l.shell, Signal::HUP);
       let _ = rustix::process::kill_process_group(l.shell, Signal::KILL);
     }
@@ -947,6 +1008,7 @@ impl Session {
       tty,
       helper: cfg.helper.clone(),
       sandbox: cfg.sandbox.clone(),
+      scope: cfg.scope.clone(),
     };
     // It blocks (looking the program up, the helper's report): off the
     // async threads, and not forever.
@@ -965,6 +1027,10 @@ impl Session {
       }
     };
     let reaped = child.reaped();
+    let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scope = child
+      .scope_unit()
+      .map(|u| Arc::new(crate::scope::ScopeMonitor::new(u.to_owned())));
     // The shell has the terminal now: its end must be seen when it ends.
     drop(pts);
     let shell = Pid::from_raw(child.id()).ok_or_else(|| Error::Startup("no process ID".into()))?;
@@ -978,8 +1044,14 @@ impl Session {
         reaped,
         dir: rc,
         sandboxed: cfg.sandbox.is_some(),
+        closing: closing.clone(),
+        scope: scope.clone(),
       }),
-      ender: Ender::Local(child),
+      ender: Ender::Local {
+        child,
+        closing,
+        scope,
+      },
       nonce,
       rows: cfg.rows,
       cols: cfg.cols,
@@ -987,7 +1059,15 @@ impl Session {
       redact: cfg.redact.clone(),
       resumed: None,
     });
-    session.first_prompt(program, STARTUP).await
+    let session = session.first_prompt(program, STARTUP).await?;
+    let pid = shell.as_raw_nonzero().get();
+    crate::scope::raise_oom_score_adj(pid);
+    if let Some(local) = session.inner.local()
+      && let Some(monitor) = &local.scope
+    {
+      monitor.attach(pid);
+    }
+    Ok(session)
   }
 
   /// A session over a terminal elsewhere (`Remote`, an SSH channel): its
@@ -1043,6 +1123,7 @@ impl Session {
       named: None,
       end_why: None,
       exited: None,
+      exited_oom: false,
       input_line: 0,
       news: News::default(),
       sourced: Vec::new(),
@@ -1099,14 +1180,15 @@ impl Session {
             let exited = ender.wait().await;
             if let Some(inner) = weak.upgrade() {
               let mut s = inner.state.lock().expect("state lock");
-              s.exited = Some(exited);
+              s.exited = Some(exited.text);
+              s.exited_oom = exited.oom_killed;
               drop(s);
               inner.changed.send_modify(|v| *v += 1);
             }
             return;
           }
           let bytes = &buf[..n];
-          let done: Vec<PathBuf> = {
+          let (done, saw_prompt): (Vec<PathBuf>, bool) = {
             let mut s = inner.state.lock().expect("state lock");
             let State {
               log,
@@ -1117,6 +1199,7 @@ impl Session {
             log_parser.advance(log, bytes);
             screen.process(bytes);
             let markers = std::mem::take(&mut s.log.markers);
+            let saw_prompt = !markers.is_empty();
             for m in markers {
               s.prompts += 1;
               s.last_prompt = Some(m);
@@ -1127,8 +1210,14 @@ impl Session {
               .into_iter()
               .partition(|(_, before)| *before < prompts);
             s.sourced = left;
-            done.into_iter().map(|(file, _)| file).collect()
+            (done.into_iter().map(|(file, _)| file).collect(), saw_prompt)
           };
+          if saw_prompt
+            && let Some(local) = inner.local()
+            && let Some(scope) = &local.scope
+          {
+            scope.update_baseline();
+          }
           for file in done {
             let _ = std::fs::remove_file(file);
           }
@@ -1243,6 +1332,34 @@ impl Session {
   pub fn shell_pid(&self) -> Option<i32> {
     let l = self.inner.local()?;
     (!l.reaped()).then(|| l.shell.as_raw_nonzero().get())
+  }
+
+  /// The systemd transient `.scope` unit name if this local session runs in one.
+  pub fn scope_unit(&self) -> Option<&str> {
+    self.inner.local()?.scope.as_ref().map(|s| s.unit())
+  }
+
+  fn oom_kill_count(&self) -> Option<u64> {
+    self.inner.local()?.scope.as_ref()?.oom_count()
+  }
+
+  /// Waits briefly for `Ender` to report how a closed session ended.
+  async fn wait_exited(&self, limit: Duration) {
+    let mut rx = self.inner.changed.subscribe();
+    let _ = tokio::time::timeout(limit, async {
+      loop {
+        {
+          let s = self.inner.state.lock().expect("state lock");
+          if !s.ended || s.exited.is_some() {
+            return;
+          }
+        }
+        if rx.changed().await.is_err() {
+          return;
+        }
+      }
+    })
+    .await;
   }
 
   /// Whether the shell runs in a sandbox (`Config::sandbox`).
@@ -1461,6 +1578,7 @@ impl Session {
           (input, from, Some(command), file)
         }
       };
+      let oom_now = session.oom_kill_count();
       let (prompts_before, seen) = {
         let mut st = inner.state.lock().expect("state lock");
         // What was sent is kept a while, with where it was written: the
@@ -1502,7 +1620,7 @@ impl Session {
       // writer's lock is let go, so the next input finds it busy.
       let mut st = inner.state.lock().expect("state lock");
       let named = st.named.take();
-      if at_prompt && (input.contains(&b'\r') || input.contains(&b'\n')) {
+      let oom_before = if at_prompt && (input.contains(&b'\r') || input.contains(&b'\n')) {
         st.pending = st.prompts == prompts_before;
         let text = String::from_utf8_lossy(&input);
         let typed = command
@@ -1522,14 +1640,18 @@ impl Session {
           from,
           prompts: prompts_before,
           started: Instant::now(),
+          oom_before: oom_now,
         });
-      }
+        oom_now
+      } else {
+        st.entered.as_ref().and_then(|e| e.oom_before).or(oom_now)
+      };
       let news = st.news.clone();
       drop(st);
       drop(w);
-      Ok((from, prompts_before, news, seen))
+      Ok((from, prompts_before, news, seen, oom_before))
     });
-    let (from, prompts_before, news, mut seen) = written
+    let (from, prompts_before, news, mut seen, oom_before) = written
       .await
       .map_err(|e| Error::Io(std::io::Error::other(e)))??;
     let deadline = tokio::time::Instant::now() + wait.timeout;
@@ -1568,24 +1690,17 @@ impl Session {
       }
     }
     // Ended: how, once its backend said (a moment after its output ended).
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
-      loop {
-        {
-          let s = self.inner.state.lock().expect("state lock");
-          if !s.ended || s.exited.is_some() {
-            return;
-          }
-        }
-        if rx.changed().await.is_err() {
-          return;
-        }
-      }
-    })
-    .await;
-    Ok(self.outcome(from, prompts_before, started.elapsed()))
+    self.wait_exited(Duration::from_secs(1)).await;
+    Ok(self.outcome(from, prompts_before, oom_before, started.elapsed()))
   }
 
-  fn outcome(&self, from: u64, prompts_before: u64, elapsed: Duration) -> Outcome {
+  fn outcome(
+    &self,
+    from: u64,
+    prompts_before: u64,
+    oom_before: Option<u64>,
+    elapsed: Duration,
+  ) -> Outcome {
     let status = self.status();
     let s = self.inner.state.lock().expect("state lock");
     let finished = s.prompts > prompts_before;
@@ -1615,6 +1730,15 @@ impl Session {
     let ended = (status == Status::Closed)
       .then(|| s.exited.clone())
       .flatten();
+    let exited_oom = s.exited_oom;
+    drop(s);
+    let oom_killed = match status {
+      Status::Closed => exited_oom,
+      Status::AtPrompt { .. } => {
+        oom_before.is_some_and(|before| self.oom_kill_count().is_some_and(|now| now > before))
+      }
+      Status::Running { .. } => false,
+    };
     Outcome {
       status,
       output,
@@ -1622,6 +1746,7 @@ impl Session {
       screen: shown,
       elapsed,
       ended,
+      oom_killed,
     }
   }
 
@@ -1874,12 +1999,12 @@ impl Session {
   pub async fn wait_for(&self, until: &Until, timeout: Option<Duration>) -> Result<Waited> {
     let started = Instant::now();
     let mut rx = self.inner.changed.subscribe();
-    let (from, prompts) = {
+    let (from, prompts, oom_before) = {
       let s = self.inner.state.lock().expect("state lock");
       match &s.entered {
-        Some(e) => (e.from, e.prompts),
+        Some(e) => (e.from, e.prompts, e.oom_before),
         // Nothing entered yet: nothing runs, and all output counts.
-        None => (0, s.prompts.saturating_sub(1)),
+        None => (0, s.prompts.saturating_sub(1), None),
       }
     };
     let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
@@ -1988,10 +2113,13 @@ impl Session {
         None => break (None, false),
       }
     };
+    if done {
+      self.wait_exited(Duration::from_secs(1)).await;
+    }
     Ok(Waited {
       matched,
       done,
-      outcome: self.outcome(from, prompts, started.elapsed()),
+      outcome: self.outcome(from, prompts, oom_before, started.elapsed()),
     })
   }
 
@@ -2073,6 +2201,7 @@ impl Session {
     if l.reaped() {
       return;
     }
+    l.closing.store(true, std::sync::atomic::Ordering::Release);
     let command = self.command_pgrp();
     let _ = rustix::process::kill_process(l.shell, Signal::HUP);
     self.until_ended(Duration::from_millis(500)).await;
@@ -2110,6 +2239,7 @@ impl State {
         from: self.log.current_line(),
         prompts: 1,
         started: Instant::now(),
+        oom_before: None,
       });
     }
   }

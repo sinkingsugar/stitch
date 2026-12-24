@@ -2034,6 +2034,13 @@ fn helper_built_beside_test(exe: &Path) -> Option<PathBuf> {
 
 fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
   let state = match &o.status {
+    Status::AtPrompt { exit } if o.oom_killed => {
+      if *exit == 0 {
+        "exit 0 (a process was killed for out of memory)".into()
+      } else {
+        format!("exit {exit} (killed for out of memory)")
+      }
+    }
     Status::AtPrompt { exit } => format!("exit {exit}"),
     Status::Running { program, .. } => {
       format!(
@@ -2043,6 +2050,9 @@ fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
     }
     Status::Closed => match &o.ended {
       Some(how) => format!("the session has ended: {how}"),
+      None if o.oom_killed => {
+        "the session has ended: the shell was killed for out of memory".into()
+      }
       None => "the session has ended".into(),
     },
   };
@@ -2224,6 +2234,10 @@ impl ShellTools {
     }
     cfg.shell = self.kind.clone();
     cfg.redact = self.redact.clone();
+    cfg.scope = stitch_shell::Scope::Auto {
+      node_tag: self.shells.scope_tag().map(str::to_owned),
+      limits: None,
+    };
     if let Some(helper) = shell_helper() {
       cfg.helper = Some(helper.clone());
     }
@@ -2234,6 +2248,7 @@ impl ShellTools {
         self.sandbox.clone()
       };
     }
+    self.shells.mark_local_spawned();
     let s = match Session::spawn(cfg).await {
       Ok(s) => s,
       Err(e) => {
@@ -3999,6 +4014,46 @@ mod tests {
   /// Issue 86sm: where the app lent a web view for the Linux machine and
   /// its plugin is not installed, a command without `host` says where to
   /// get it, not only that SSH hosts exist.
+  #[test]
+  fn describe_reports_oom_only_when_confirmed() {
+    let base = |status, ended: Option<&str>, oom_killed| stitch_shell::Outcome {
+      status,
+      output: String::new(),
+      truncated: false,
+      screen: None,
+      elapsed: Duration::from_secs(1),
+      ended: ended.map(str::to_owned),
+      oom_killed,
+    };
+    let oom_exit = describe(&base(Status::AtPrompt { exit: 137 }, None, true));
+    assert!(oom_exit.ok);
+    assert_eq!(oom_exit.output, "exit 137 (killed for out of memory)");
+
+    let plain_exit = describe(&base(Status::AtPrompt { exit: 137 }, None, false));
+    assert_eq!(plain_exit.output, "exit 137");
+
+    let oom_closed = describe(&base(
+      Status::Closed,
+      Some("the shell was killed for out of memory"),
+      true,
+    ));
+    assert!(!oom_closed.ok);
+    assert_eq!(
+      oom_closed.output,
+      "the session has ended: the shell was killed for out of memory"
+    );
+
+    let sigkill_closed = describe(&base(
+      Status::Closed,
+      Some("the shell was killed by signal 9 (SIGKILL)"),
+      false,
+    ));
+    assert_eq!(
+      sigkill_closed.output,
+      "the session has ended: the shell was killed by signal 9 (SIGKILL)"
+    );
+  }
+
   #[test]
   fn no_local_shell_says_where_the_linux_machine_comes_from() {
     struct NoView;
