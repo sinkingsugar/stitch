@@ -96,7 +96,7 @@ pub(crate) async fn start(tunnel: &mut Tunnel, streaming: Mark<'_>) -> Result<St
     PRIMARY_DISPLAY,
     session,
   );
-  streaming()?;
+  streaming(true)?;
   let (first, came) = oneshot::channel();
   let started = async {
     limit(
@@ -124,7 +124,10 @@ pub(crate) async fn start(tunnel: &mut Tunnel, streaming: Mark<'_>) -> Result<St
   match started {
     Ok(receive) => Ok(Stream { client, receive }),
     Err(e) => {
-      let _ = limit("display stream", 5, client.stop_media_stream()).await;
+      let stopped = limit("display stream", 5, client.stop_media_stream()).await;
+      if stopped.is_ok() {
+        streaming(false)?;
+      }
       Err(e)
     }
   }

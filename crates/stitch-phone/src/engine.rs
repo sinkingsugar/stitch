@@ -85,6 +85,15 @@ impl Planned {
   }
 }
 
+/// A phone given to its user.
+#[derive(Debug)]
+pub struct Given {
+  pub phone: String,
+  pub token: String,
+  /// A display stream of ours may still run: it could not be stopped.
+  pub streaming: bool,
+}
+
 /// An action that was sent.
 #[derive(Debug)]
 pub struct Acted {
@@ -284,10 +293,16 @@ impl Engine {
   pub async fn list(&self) -> Result<Vec<Listed>> {
     let mut out = Vec::new();
     for p in self.phones().await? {
+      // In its user's hands, it is not even asked how it is.
+      let held = self.free(&p).is_err();
       out.push(Listed {
         id: p.id.clone(),
-        checks: self.backend.check(&p.udid).await,
-        held: self.free(&p).is_err(),
+        checks: if held {
+          Vec::new()
+        } else {
+          self.backend.check(&p.udid).await
+        },
+        held,
       });
     }
     Ok(out)
@@ -536,7 +551,7 @@ impl Engine {
       let link = self.open(phone, s).await?;
       let looked = async {
         if let Some(input) = input {
-          let mark = || self.set_streaming(phone, true);
+          let mark = |on| self.set_streaming(phone, on);
           link.ready(input, &mark).await?;
         }
         let at = Instant::now();
@@ -663,11 +678,10 @@ impl Engine {
   }
 
   /// Gives the phone to its user: nothing more is sent to it or seen of it,
-  /// by any thread, until [`Engine::hand_back`] with the token this gives
-  /// beside the phone's ID. Given again meanwhile, only the last one's token
+  /// by any thread, until [`Engine::hand_back`] with the token this gives. Given again meanwhile, only the last one's token
   /// counts. Returns once what was going on is over and the session closed,
   /// which happens also when this is dropped.
-  pub async fn hand_over(self: &Arc<Self>, target: Option<&str>) -> Result<(String, String)> {
+  pub async fn hand_over(self: &Arc<Self>, target: Option<&str>) -> Result<Given> {
     let phone = self.phone(target).await?;
     let id = phone.id.clone();
     let token = uuid::Uuid::new_v4().to_string();
@@ -682,9 +696,14 @@ impl Engine {
       // The user is not asked before this is over.
       engine.stop_stream(&phone, &mut s).await;
       phone.seen.lock().expect("seen lock").clear();
+      engine.streaming(&phone)
     });
-    closing.await.map_err(|e| e.to_string())?;
-    Ok((id, token))
+    let streaming = closing.await.map_err(|e| e.to_string())?;
+    Ok(Given {
+      phone: id,
+      token,
+      streaming,
+    })
   }
 
   /// The user gave the phone back; false when it was handed to them again

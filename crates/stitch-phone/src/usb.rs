@@ -27,7 +27,6 @@ use crate::stream::{self, Stream};
 use crate::{App, Backend, Check, Found, Fut, Go, Input, Link, MIN_IOS, Mark, Point, Result};
 
 const LABEL: &str = "stitch";
-const NO_ANSWER: &str = "no answer";
 /// The developer image, among the cryptexes a phone has.
 const IMAGE: &str = "com.apple.MobileAsset.DDI";
 /// HID's Consumer page, which has the phone's buttons.
@@ -35,6 +34,14 @@ const CONSUMER: u64 = 0x0C;
 /// An event sent to the key service sooner after it is opened is lost
 /// (iphone-control's measurements).
 const KEYS_SETTLE: Duration = Duration::from_millis(200);
+
+/// An error without what the device sent along with it (idevice puts whole
+/// answers in some), which may say more of the phone than is needed.
+fn plain(e: &str) -> String {
+  let end = e.find(['{', '[', '\n']).unwrap_or(e.len());
+  let short: String = e[..end].chars().take(160).collect();
+  short.trim_end_matches([' ', ':', '(']).to_owned()
+}
 
 /// Every step has a limit: a stalled cable gives an error, never a hang.
 pub(crate) async fn limit<T, E: std::fmt::Display>(
@@ -44,8 +51,8 @@ pub(crate) async fn limit<T, E: std::fmt::Display>(
 ) -> Result<T> {
   match tokio::time::timeout(Duration::from_secs(secs), step).await {
     Ok(Ok(v)) => Ok(v),
-    Ok(Err(e)) => Err(format!("{what}: {e}")),
-    Err(_) => Err(format!("{what}: {NO_ANSWER} in {secs} s")),
+    Ok(Err(e)) => Err(format!("{what}: {}", plain(&e.to_string()))),
+    Err(_) => Err(format!("{what}: no answer in {secs} s")),
   }
 }
 
@@ -143,18 +150,22 @@ async fn lockdown(provider: &UsbmuxdProvider) -> std::result::Result<LockdownCli
   let connecting = LockdownClient::connect(provider);
   let connected = limit("connection", 5, connecting).await;
   let mut client = connected.map_err(NoSession::Failed)?;
-  let pairing = limit("pairing record", 5, provider.get_pairing_file()).await;
-  let pairing = pairing.map_err(|e| {
-    if e.contains(NO_ANSWER) {
-      NoSession::Failed(e)
-    } else {
-      NoSession::Unpaired(e)
+  let asking = tokio::time::timeout(Duration::from_secs(5), provider.get_pairing_file());
+  let pairing = match asking.await {
+    Ok(Ok(p)) => p,
+    Ok(Err(IdeviceError::Socket(e))) => {
+      return Err(NoSession::Failed(format!("pairing record: {e}")));
     }
-  })?;
+    Ok(Err(e)) => return Err(NoSession::Unpaired(plain(&e.to_string()))),
+    Err(_) => return Err(NoSession::Failed("pairing record: no answer in 5 s".into())),
+  };
   match tokio::time::timeout(Duration::from_secs(5), client.start_session(&pairing)).await {
     Ok(Ok(_)) => Ok(client),
     Ok(Err(IdeviceError::InvalidHostID)) => Err(NoSession::Unpaired("the phone forgot it".into())),
-    Ok(Err(e)) => Err(NoSession::Failed(format!("session: {e}"))),
+    Ok(Err(e)) => Err(NoSession::Failed(format!(
+      "session: {}",
+      plain(&e.to_string())
+    ))),
     Err(_) => Err(NoSession::Failed("session: no answer in 5 s".into())),
   }
 }
@@ -621,6 +632,12 @@ impl Link for Wire {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn an_error_does_not_carry_the_devices_answer() {
+    assert_eq!(plain("device error: {\"UDID\": \"x\"}"), "device error");
+    assert_eq!(plain("not found"), "not found");
+  }
 
   #[test]
   fn versions_are_read_by_their_first_number() {

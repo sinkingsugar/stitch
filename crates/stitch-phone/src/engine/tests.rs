@@ -77,7 +77,7 @@ impl Link for Fakes {
         return Err("another program is showing the screen".into());
       }
       if self.0.streaming.load(SeqCst) {
-        streaming()?;
+        streaming(true)?;
       }
       Ok(())
     })
@@ -332,7 +332,10 @@ async fn a_phone_in_its_users_hands_is_left_alone_until_handed_back() {
   let me = who("t");
   let shot = e.capture(None, &me).await.unwrap();
   let approved = plan(&e, &me, &shot.id, 437.0, false).await.unwrap();
-  let (id, token) = e.hand_over(None).await.unwrap();
+  let first = e.hand_over(None).await.unwrap();
+  let id = first.phone;
+  assert!(!first.streaming);
+  assert!(e.list().await.unwrap()[0].held);
   assert_eq!(b.fake.closed.load(SeqCst), 1);
   for err in [
     e.capture(None, &who("other")).await.unwrap_err(),
@@ -343,8 +346,8 @@ async fn a_phone_in_its_users_hands_is_left_alone_until_handed_back() {
     assert!(err.contains("phone_handoff"), "{err}");
   }
   // Handed over again meanwhile: the first answer does not give it back.
-  let (_, last) = e.hand_over(None).await.unwrap();
-  assert!(!e.hand_back(&id, &token).unwrap());
+  let last = e.hand_over(None).await.unwrap().token;
+  assert!(!e.hand_back(&id, &first.token).unwrap());
   assert!(e.capture(None, &me).await.is_err());
   assert!(e.hand_back(&id, &last).unwrap());
   // Planned and approved before: void, as is what was seen before.
@@ -441,7 +444,7 @@ async fn a_stream_lost_while_typing_is_stopped_before_the_phone_is_theirs() {
   b.fake.streaming.store(true, SeqCst);
   b.fake.fail_send.store(true, SeqCst);
   assert!(tap(&e, &me, &shot.id, 437.0).await.is_err());
-  e.hand_over(None).await.unwrap();
+  assert!(!e.hand_over(None).await.unwrap().streaming);
   assert_eq!(b.fake.opened.lock().unwrap().last(), Some(&true));
 }
 

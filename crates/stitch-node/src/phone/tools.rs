@@ -316,12 +316,20 @@ async fn handoff(
     return Err("there is nobody to hand the phone to here".into());
   };
   let target = input.get("target").and_then(Value::as_str);
-  let (phone, token) = engine.hand_over(target).await?;
+  let given = engine.hand_over(target).await?;
+  let phone = given.phone;
+  // Theirs all the same, and they have to know.
+  let warning = if given.streaming {
+    " Before you begin, unplug it: Stitch could not make sure that the phone stopped sending its \
+     screen to this computer."
+  } else {
+    ""
+  };
   let mut ask = ApprovalRequest::new(
     ctx.thread.clone(),
     "phone".into(),
     format!(
-      "Your turn on your iPhone ({phone}, plugged into {}): {reason}. Stitch leaves it alone \
+      "Your turn on your iPhone ({phone}, plugged into {}): {reason}.{warning} Stitch leaves it alone \
        meanwhile. Allow: you are done and Stitch may use it again. Decline: you will not do it, \
        and Stitch may use it again. {}",
       ctx.node,
@@ -346,7 +354,7 @@ async fn handoff(
       "the user was not asked ({r}): {phone} stays theirs. Call phone_handoff again"
     ));
   }
-  if !engine.hand_back(&phone, &token)? {
+  if !engine.hand_back(&phone, &given.token)? {
     return Err(format!(
       "{phone} was handed to the user again meanwhile, and stays theirs until they answer that"
     ));
