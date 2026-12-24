@@ -58,6 +58,20 @@ and is refused in a read-only thread.
   have taken the touch, or the user is using the phone. Do not try to undo
   it; tell the user what was touched.
 
+### What is proven, and what is not yet
+
+On a real iPhone, screenshots, opening an app and taps have worked, in an
+experiment before these tools were built. **Not yet tried on a real phone:**
+these tools end to end, `swipe`, `long_press`, `text`, `key`, `button`,
+`phone_handoff`, a cable pulled and plugged in again, installing the
+developer image, setting up a new phone, and Linux computers.
+
+So after each action, and always after one of those, confirm on a fresh
+capture that it did what you meant (`phone_capture` again when the picture in
+the result does not settle it). Never assume or report that it worked because
+it was sent. When it did not, tell the user so, and that this action is
+untried: do not repeat it in the hope that it will.
+
 ### The top of the screen
 
 Notifications appear over the top of the screen at any moment, and a tap

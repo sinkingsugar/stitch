@@ -36,6 +36,14 @@ const NO_IMAGE: &str = "There is no developer image here. It is Apple's, so Stit
 - copy /Library/Developer/DeveloperDiskImages/iOS_DDI/Restore from such a Mac, and run
   `stitch phone image --from <that directory>`.";
 
+/// What a phone found ready does not say.
+const UNTRIED: &str = "
+This is new. On a real iPhone, on a Mac: reading its state, screenshots, opening an app and
+taps have worked, in an experiment before these tools were built. Not tried yet: the tools
+end to end, swipes, long presses, typing, buttons, handing the phone over, replugging the
+cable, installing the developer image, setting up a new phone, and Linux. Check what an
+agent says it did.";
+
 const NO_USBMUXD: &str = "usbmuxd, which talks to iPhones over USB, is not running here.
 On Linux, install it (the package is `usbmuxd`), then plug the phone in: it starts by itself.";
 
@@ -113,6 +121,7 @@ async fn doctor(engine: &Engine, whole: bool) -> Result<bool> {
     }
     if missing.is_none() {
       println!("  ready: ask an agent to use your iPhone");
+      println!("{UNTRIED}");
     }
   }
   Ok(ready)

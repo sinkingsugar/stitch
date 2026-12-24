@@ -1697,7 +1697,7 @@ layers = "1:51"              # ablation only: blocks first:last, inclusive (defa
 
 **Decided 2026-12-24**, with the user, after a hardware spike showed that injected taps land. The agent sees and drives the user's own iPhone from the computer it is plugged into, with nothing installed on the phone for it: no app, no signing, no WebDriverAgent. iOS 27 or later, USB, screenshots only. Out of scope for now: Wi-Fi, the accessibility tree, live video, a Bluetooth keyboard and mouse as another way to deliver input.
 
-**Built** (branch `phone-spike`; what was tried on a phone is below):
+**Built, and landed before it ran on a phone** (2026-12-24, by the user's decision). Only the spike's code ran on one, for status, the tunnel, screenshots, opening an app and taps; the tools as built were tested against a fake phone alone. Both lists are below.
 
 - **`crates/stitch-phone`**, linked on desktops only (on iOS and visionOS the crate is empty, and the node's `phone` module offers nothing). `Engine` has one session per phone, its operations one at a time, closed after a minute unused. `Backend` and `Link` are how a phone is reached (`usb::Usb` the real one, a fake in the tests), so input can be delivered another way later. The tunnel's TCP/IP stack is in the process: no root, no network interface.
 - **Hidden in a skill.** The user's requirement: a thread that does not use a phone pays one line. All four tools are lazy behind the built-in `phone` skill as `desktop`'s are (§2.17), `phone_handoff` joining the tool list only once the skill is read (`on_read`), since a script cannot wait for the user that long. `SkillGroup::unlisted` closes what `desktop` leaves open: a lazy group's tools are listed after all without `otter_run`, or when its skill is off or another takes its name; the phone's then are listed only by reading the skill, or not there at all. The skill itself shows where a phone can be reached: `[phone] enabled`, by default where usbmuxd is; never on mobile nodes, in embedded ones, or for fixers.
@@ -1740,14 +1740,16 @@ The time from the last look to the touch (some 0.7 s in the spike, nearly all th
 
 **Not run on a phone yet:**
 
-- The crate and the tools as built: the spike's code ran, not this. The screen check's thresholds.
-- Long press, swipe, text, keys, buttons; whether the last three need the stream.
+- The crate and the tools as built, end to end: the spike's code ran, not this. The screen check's thresholds.
+- Swipe, long press, text, keys, buttons; whether the last three need the stream. The skill says so, and tells the agent to confirm them on a fresh capture.
+- `phone_handoff`.
 - A real unplug and replug: usbmuxd then loses the device too.
+- Setting up a phone that never was.
 - Installing the image: it was there already. `idevice` asks Apple's signing server over plain HTTP. Whether it stays after a restart.
 - `developer-mode`, and the doctor's advice for a phone that lacks something.
 - Whether touches land without the stream when Xcode is not installed, or on other phones and versions.
 - A long stream: battery, heat, auto-lock, any effect on the phone's sound (it starts an audio stream first).
-- Linux, a phone held sideways (touches are refused).
+- Linux: it builds and its tests pass there, with no phone. A phone held sideways (touches are refused).
 
 ## 3. Effect on the Otter requirements
 
