@@ -36,10 +36,12 @@ use crate::{Error, Result};
 pub const NEEDS_FILE: &str = "stitch-app.json";
 /// Built-in tool groups an app may not declare: they reach outside its
 /// family (`weave`), into every conversation (`memory`), act as the user
-/// (`browser`, `desktop`, `apps`), or reach the node itself (`shell`: any
+/// (`browser`, `desktop`, `phone`, `apps`), or reach the node itself (`shell`: any
 /// process of the user's account can talk to the node's socket and read
 /// its records, and a command line cannot be confined to the family).
-const UNDECLARABLE: &[&str] = &["weave", "memory", "apps", "browser", "desktop", "shell"];
+const UNDECLARABLE: &[&str] = &[
+  "weave", "memory", "apps", "browser", "desktop", "phone", "shell",
+];
 /// The Otter tools that run code a thread writes: never granted unasked.
 const OTTER_LANGUAGE: &[&str] = &["otter_run", "otter_check", "otter_describe", "otter_search"];
 /// Defaults, filled in when the manifest says nothing, so the grant lists
@@ -3193,6 +3195,8 @@ mod tests {
       (json!({"threads": {"tools": ["desktop"]}}), "desktop"),
       (json!({"threads": {"tools": ["browser_act"]}}), "browser"),
       (json!({"threads": {"tools": ["desktop_*"]}}), "desktop"),
+      (json!({"threads": {"tools": ["phone"]}}), "phone"),
+      (json!({"threads": {"tools": ["phone_act"]}}), "phone"),
       (
         json!({"threads": {"tools": ["desktop_capture"]}}),
         "desktop",
@@ -3243,7 +3247,7 @@ mod tests {
     };
     assert!(sel.group_on("viewer"));
     for g in [
-      "shell", "weave", "memory", "web", "files", "browser", "desktop", "apps",
+      "shell", "weave", "memory", "web", "files", "browser", "desktop", "phone", "apps",
     ] {
       assert!(!sel.group_on(g), "{g}");
     }

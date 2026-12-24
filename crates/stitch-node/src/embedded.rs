@@ -255,6 +255,9 @@ fn config(name: &stitch_records::NodeName, p: &Supplied, services: Services) -> 
     enabled: Some(false),
     ..Default::default()
   });
+  c.phone = Some(crate::phone::PhoneSettings {
+    enabled: Some(false),
+  });
   c.apps = Some(AppsSettings {
     port: Some(0),
     ..AppsSettings::default()

@@ -69,6 +69,7 @@ pub mod notices;
 pub mod otter;
 mod peer;
 pub mod personal;
+pub mod phone;
 pub mod place;
 pub mod placeset;
 pub mod pricing;

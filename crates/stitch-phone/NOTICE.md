@@ -1,10 +1,11 @@
 # Notices
 
-`src/stream.rs` adapts code from two MIT-licensed projects.
+`src/stream.rs` and `src/keys.rs` adapt code from two MIT-licensed projects.
 
 ## idevice (github.com/jkcoxson/idevice), v0.1.68
 
-`tools/src/coredevice_stream.rs`: how the display stream is started.
+`tools/src/coredevice_stream.rs`: how the display stream is started;
+`tools/src/hid.rs`: the keys of a US keyboard.
 
 > Copyright 2026 Jackson Coxson
 >
@@ -28,7 +29,9 @@
 
 ## iphone-control (github.com/Derrors/iphone-control)
 
-`crates/ictl-device/src/media.rs`: the schedule of the RTCP feedback.
+`crates/ictl-device/src/media.rs`: the schedule of the RTCP feedback;
+`crates/ictl-device/src/hid.rs`: the phone's buttons, and the wait before the
+first key.
 
 > Copyright (c) 2026 iphone-control contributors
 

@@ -69,7 +69,7 @@ pub(crate) const REFUSED: [&str; 9] = [
 /// Tools a script may not call because they wait on the user far longer
 /// than `otter_run` may run (a handoff waits up to 30 minutes): called
 /// directly, they keep their own wait, approval and cancellation.
-pub(crate) const DIRECT_ONLY: [&str; 1] = ["desktop_handoff"];
+pub(crate) const DIRECT_ONLY: [&str; 2] = ["desktop_handoff", "phone_handoff"];
 
 /// Images a script's calls return, passed on with `otter_run`'s result at
 /// most: the latest kept, a note for the rest.
@@ -130,6 +130,12 @@ pub(crate) const FROM_SCRIPT: &str = "[from otter_run, Tool.Call] ";
 /// Whether the current task runs a script's call.
 pub(crate) fn in_script() -> bool {
   SCRIPT.try_with(|_| ()).is_ok()
+}
+
+/// The script run whose call the current task runs: the same for its calls,
+/// another for another run's.
+pub(crate) fn run() -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+  SCRIPT.try_with(|w| w.clone() as _).ok()
 }
 
 /// Runs `asking` (a call's wait on the user's approval), its tool kept in
@@ -333,8 +339,8 @@ const HELP: &str = "`{video: \"dQw4w9WgXcQ\"} | Tool.Call(\"youtube_video\")`: t
   read-only threads), the question saying it comes from otter_run; otter_run itself never \
   asks because of Tool.Call. Images a tool returns go on with otter_run's result (at most 8 a \
   run, the latest), the String noting them. Not callable: otter_run, spawn, self_improve, send, \
-  wait, cancel, wake_at, schedule, subscribe, and desktop_handoff (it waits for the user longer \
-  than a run lasts: call it directly). Only in otter_run: elsewhere (a \
+  wait, cancel, wake_at, schedule, subscribe, and desktop_handoff and phone_handoff (they wait for the user \
+  longer than a run lasts: call them directly). Only in otter_run: elsewhere (a \
   skill's tool, a schedule's check) it fails, there being no tools there. Calls on several \
   wires run at once.";
 

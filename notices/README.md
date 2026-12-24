@@ -50,6 +50,13 @@ To add or update one: change the file and its row in applibs/README.md, and
 its entry in applibs.txt (the license file its package publishes, at that
 version).
 
+### Adapted code
+
+- `crates/stitch-phone` adapts parts of **idevice** (github.com/jkcoxson/idevice)
+  and **iphone-control** (github.com/Derrors/iphone-control), both MIT: which
+  parts, and the license, are in
+  [its NOTICE.md](../crates/stitch-phone/NOTICE.md).
+
 ### Downloaded at run time
 
 - **EmbeddingGemma 2** (`ggml-org/embeddinggemma-2-GGUF` on Hugging Face,

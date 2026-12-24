@@ -2,7 +2,8 @@
 //! are lazy behind it, none listed before the skill is read;
 //! `read_skill("desktop")` lists `desktop_handoff` (discovery only) for
 //! the turn's next steps and the thread's next turns, and never where the
-//! desktop tools are off for the thread or the node.
+//! desktop tools are off for the thread or the node. And the `phone` skill
+//! (design §2.37), whose tools are never listed before it is read.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -117,10 +118,17 @@ fn answer(text: &str) -> String {
 }
 
 fn setup(data: &Path, home: &Path, anthropic: &str, desktop: bool) {
+  setup_with(data, home, anthropic, desktop, false);
+}
+
+fn setup_with(data: &Path, home: &Path, anthropic: &str, desktop: bool, phone: bool) {
   let mut c = Config {
     desktop: Some(stitch_node::desktop::DesktopSettings {
       enabled: Some(desktop),
       ..Default::default()
+    }),
+    phone: Some(stitch_node::phone::PhoneSettings {
+      enabled: Some(phone),
     }),
     node: Some("mbp".into()),
     discovery: Some("local".into()),
@@ -190,6 +198,13 @@ fn desktop_tools(body: &Value) -> Vec<String> {
   tools_of(body)
     .into_iter()
     .filter(|n| n.starts_with("desktop_"))
+    .collect()
+}
+
+fn phone_tools(body: &Value) -> Vec<String> {
+  tools_of(body)
+    .into_iter()
+    .filter(|n| n.starts_with("phone_"))
     .collect()
 }
 
@@ -326,4 +341,97 @@ async fn a_node_with_its_desktop_off_has_no_desktop_skill() {
   assert!(!results[0].0, "{}", results[0].1);
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
+}
+
+/// The phone tools before and after `read_skill("phone")` in a thread with
+/// these changes to its tools and skills, the system prompt, and what the
+/// skill said.
+async fn phone_thread(
+  enabled: bool,
+  tools: &[&str],
+  skills: &[&str],
+) -> (Vec<String>, Vec<String>, String, String) {
+  let dir = tempfile::tempdir().unwrap();
+  let data = dir.path().join("data");
+  let (base, sent) = serve(vec![
+    tool_call("r1", "read_skill", json!({"name": "phone"})),
+    answer("Read."),
+  ])
+  .await;
+  setup_with(&data, &dir.path().join("home"), &base, false, enabled);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let mut request = chat(None, "Use my iPhone");
+  if let Request::Chat {
+    tools: t,
+    skills: s,
+    ..
+  } = &mut request
+  {
+    *t = tools.iter().map(|x| x.to_string()).collect();
+    *s = skills.iter().map(|x| x.to_string()).collect();
+  }
+  let (done, results) = turn(&mut c, request).await;
+  assert!(matches!(done, Reply::ChatDone { .. }), "{done:?}");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+  let bodies = sent.lock().unwrap();
+  // Nor does any other definition carry one of them: only the skill's line.
+  let elsewhere = bodies[0]["tools"].to_string();
+  assert!(
+    !elsewhere.contains("phone_act") && !elsewhere.contains("phone_capture"),
+    "{elsewhere}"
+  );
+  (
+    phone_tools(&bodies[0]),
+    phone_tools(&bodies[1]),
+    bodies[0]["system"].to_string(),
+    results[0].1.clone(),
+  )
+}
+
+const PHONE_LINE: &str = "- phone: See and use the user's own iPhone";
+
+/// By default a thread has the skill's line, and no phone tool's definition,
+/// `phone_handoff`'s included.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_phone_tool_is_listed_before_its_skill_is_read() {
+  let (before, after, system, skill) = phone_thread(true, &[], &[]).await;
+  assert!(before.is_empty(), "{before:?}");
+  assert_eq!(system.matches(PHONE_LINE).count(), 1, "{system}");
+  assert_eq!(after, ["phone_handoff"]);
+  for t in ["phone_list", "phone_capture", "phone_act"] {
+    assert!(skill.contains(&format!("## {t}")), "{skill}");
+  }
+  assert!(skill.contains("Now in your tool list: phone_handoff"));
+}
+
+/// Without `otter_run` a lazy group's tools are otherwise listed; these not.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_otter_reading_the_phone_skill_is_still_what_lists_its_tools() {
+  let (before, mut after, _, skill) = phone_thread(true, &[], &["-otter"]).await;
+  assert!(before.is_empty(), "{before:?}");
+  after.sort();
+  assert_eq!(
+    after,
+    ["phone_act", "phone_capture", "phone_handoff", "phone_list"]
+  );
+  assert!(skill.contains("Call them directly"), "{skill}");
+}
+
+/// Off for the thread, its skill off, or off on the node: nothing at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn where_the_phone_is_off_neither_its_line_nor_its_tools_show() {
+  for (enabled, tools, skills) in [
+    (false, &[][..], &[][..]),
+    (true, &["-phone"][..], &[][..]),
+    (true, &[][..], &["-phone"][..]),
+  ] {
+    let (before, after, system, _) = phone_thread(enabled, tools, skills).await;
+    assert!(
+      before.is_empty() && after.is_empty(),
+      "{before:?} {after:?}"
+    );
+    assert!(!system.contains(PHONE_LINE));
+  }
 }
