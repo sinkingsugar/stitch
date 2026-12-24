@@ -1139,12 +1139,11 @@ nothing installed on the phone, by its `phone` skill (design §2.37). The
 phone needs iOS 27 or later. `stitch phone doctor` says what is missing and
 changes nothing.
 
-**New, and little tried.** On a real iPhone, on a Mac, reading its state,
-screenshots, opening an app and taps have worked, in an experiment before
-these tools were built. Not tried yet: the tools end to end, swipes, long
-presses, typing, buttons, the handoff, replugging the cable, installing the
-developer image, setting up a new phone, and Linux. Check what an agent says
-it did.
+**New, and little tried.** On one iPhone and a Mac, screenshots, opening
+apps, taps, swipes, long presses, typing, Home and volume have worked. Not
+tried yet: the handoff, replugging the cable, installing the developer
+image, setting up a new phone, other iPhones, and Linux. Check what an agent
+says it did.
 
 What it needs, in order:
 

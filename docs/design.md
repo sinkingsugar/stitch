@@ -1699,7 +1699,7 @@ layers = "1:51"              # ablation only: blocks first:last, inclusive (defa
 
 **Decided 2026-12-24**, with the user, after a hardware spike showed that injected taps land. The agent sees and drives the user's own iPhone from the computer it is plugged into, with nothing installed on the phone for it: no app, no signing, no WebDriverAgent. iOS 27 or later, USB, screenshots only. Out of scope for now: Wi-Fi, the accessibility tree, live video, a Bluetooth keyboard and mouse as another way to deliver input.
 
-**Built, and landed before it ran on a phone** (2026-12-24, by the user's decision). Only the spike's code ran on one, for status, the tunnel, screenshots, opening an app and taps; the tools as built were tested against a fake phone alone. Both lists are below.
+**Built**, and landed on 2026-12-24 by the user's decision before it had run on a phone; it ran on one that evening. What did and did not is below.
 
 - **`crates/stitch-phone`**, linked on desktops only (on iOS and visionOS the crate is empty, and the node's `phone` module offers nothing). `Engine` has one session per phone, its operations one at a time, closed after a minute unused. `Backend` and `Link` are how a phone is reached (`usb::Usb` the real one, a fake in the tests), so input can be delivered another way later. The tunnel's TCP/IP stack is in the process: no root, no network interface.
 - **Hidden in a skill.** The user's requirement: a thread that does not use a phone pays one line. All four tools are lazy behind the built-in `phone` skill as `desktop`'s are (§2.17), `phone_handoff` joining the tool list only once the skill is read (`on_read`), since a script cannot wait for the user that long. `SkillGroup::unlisted` closes what `desktop` leaves open: a lazy group's tools are listed after all without `otter_run`, or when its skill is off or another takes its name; the phone's then are listed only by reading the skill, or not there at all. The skill itself shows where a phone can be reached: `[phone] enabled`, by default where usbmuxd is; never on mobile nodes, in embedded ones, or for fixers.
@@ -1718,7 +1718,9 @@ The time from the last look to the touch (some 0.7 s in the spike, nearly all th
 
 **The user's phone stays the user's.** Nothing unlocks it: a locked phone is an error that says to ask. `phone_handoff` suspends all threads, closes the session and forgets the captures, until the user says they are done, and voids what was planned or approved before; a time out, a stopped thread or a restart does not give it back (it is in the state file; one that cannot be read refuses everything), asking again does, and only the answer to the last asking counts. The side button is left out: it would lock the phone.
 
-**No display stream for touches**: they land without it (below). Keys and buttons take another service, only known (from iphone-control) to work with the stream, so it is opened for them and closed with the session. A phone goes on streaming after a lost link, so that one is opened is written down just before, and the next session, a minute's idleness or the node's next start stops it. Stopping stops every program's stream (`stopAll` is all idevice has): ours is not started while another runs, but one started after ours is stopped with it.
+**No display stream**: every input lands without it (below), so none is started. The code that starts one, and what keeps one from being left running or another program's from being stopped, stays for a phone found to need it (`needs_stream`); to be removed if none is. A phone goes on streaming after a lost link, so that one is opened is written down just before, and the next session, a minute's idleness or the node's next start stops it. Stopping stops every program's stream (`stopAll` is all idevice has).
+
+**What is left unused is closed by the phone** after some seconds, and sending over it fails only then, too late to send again (found on the phone: any key or button after a pause failed). So before each input what it goes through is opened anew, or, for touches, asked something first.
 
 **Dependency:** `idevice` 0.1.68 as released, not the forks of it and of `jktcp` that iphone-control uses: all that ran ran on it. Without its `pair` feature, which brings an `rsa` with an open advisory. The forks' fixes that could matter here (a pending connect that freezes the tunnel, flow control, a cap on tunnel writes) are the reason to look again if long sessions stall.
 
@@ -1733,24 +1735,32 @@ The time from the last look to the touch (some 0.7 s in the spike, nearly all th
   | read, no feedback | 2 of 2 |
   | open, never read | 1 of 1 |
 
-  For the taps without a stream the phone listed no media session before or just after the tap, and the first two came before the run had opened any. Three controls without a tap changed nothing. idevice and iphone-control say that input is dropped without the stream; for touches on this phone and version that is not so. Keys and buttons, which take another service, were not tried.
+  For the taps without a stream the phone listed no media session before or just after the tap, and the first two came before the run had opened any. Three controls without a tap changed nothing. idevice and iphone-control say that input is dropped without the stream; for touches on this phone and version that is not so. Keys and buttons, which take another service, were tried later (below).
 - Before that run, one uncontrolled observation agreed: the tap that opened another app from its notification was sent without the stream (from the captures and the user's account).
 - The check before the tap held taps back while something covered the top of the screen, once for seven looks, 2 s apart, and the run went on after.
 - **A link broken inside the process** (the connections to usbmuxd cut, or stalled), once each: a cut shows at once, a stall after 8 s (`jktcp`'s limit on connecting). A new tunnel and stream gave a frame in 0.39 and 0.27 s. **The phone did not close the old stream by itself:** it still listed its two sessions on reconnecting. Starting a stream and stopping it (`stopAll`) left none. So a session that uses the stream must, on reconnecting, stop what an earlier one left; how long the phone would keep it is not known.
 - Tunnel open in 61 to 121 ms, beside Xcode's own. A screenshot (PNG, 1206x2622) in 0.69 to 0.86 s, without the stream. Opening an app works. The stream starts in about 0.27 s.
 - Pairing, version, lock state, Developer Mode and the installed image are read. The phone can be listed twice, on USB and on Wi-Fi. Xcode's copy of the image parses, and the phone gives its personalization identifiers.
 
+**Ran on hardware, the tools as built** (the same phone and Mac, 2026-12-24, through `phone_list`, `phone_capture` and `phone_act`; approvals answered by the test):
+
+- Opening an app, taps, a vertical swipe (a list scrolled), a long press (it brought up a menu).
+- **Text, keys and buttons, without the display stream:** a word with a capital, a space, a digit and 19 punctuation marks, all as sent, with an English and Italian keyboard on the phone; backspace; return, which submitted a search; Home; both volume buttons. Escape did nothing visible in the one place it was tried, which may be the app's doing; tab was not tried.
+- The check refused what it should: a swipe over a number that had changed since the capture, and a tap on a list still gliding 1.5 s after a swipe (15% changed). A point in the top fifth was refused, and taken with `near_top`. No banner came.
+- One capture served three taps while the number they typed grew.
+- Two faults, fixed and tried again: the list of apps never answered (now asked for in parts, as the phone offers: 0.3 s), and keys and buttons after a pause (above).
+- A stream left by a test that ended without closing it still ran some 15 minutes later, and was stopped from the state file as a node's start does.
+- An action takes about 4 s with its two captures, in a debug build.
+- **Auto-lock** (set to 5 minutes): the phone stayed unlocked for over 8 minutes of injected input with nobody touching it and no stream, so input seems to count as use; within 6 minutes of the last input it was locked. For 14 minutes with a stream left on and captures alone, it did not lock: the stream or the captures kept it open. `stitch phone doctor` said ready, and locked, when it was.
+
 **Not run on a phone yet:**
 
-- The crate and the tools as built, end to end: the spike's code ran, not this. The screen check's thresholds.
-- Swipe, long press, text, keys, buttons; whether the last three need the stream. The skill says so, and tells the agent to confirm them on a fresh capture.
-- `phone_handoff`.
 - A real unplug and replug: usbmuxd then loses the device too.
-- Setting up a phone that never was.
+- `phone_handoff` with a user, and the tools called by a model through a node.
+- A notification banner while the built tools act: the spike's check held back taps under one.
 - Installing the image: it was there already. `idevice` asks Apple's signing server over plain HTTP. Whether it stays after a restart.
-- `developer-mode`, and the doctor's advice for a phone that lacks something.
-- Whether touches land without the stream when Xcode is not installed, or on other phones and versions.
-- A long stream: battery, heat, auto-lock, any effect on the phone's sound (it starts an audio stream first).
+- `developer-mode`, the doctor's advice for a phone that lacks something, and setting up a phone that never was.
+- Any of this when Xcode is not installed, or on other phones and versions.
 - Linux: it builds and its tests pass there, with no phone. A phone held sideways (touches are refused).
 
 ## 3. Effect on the Otter requirements

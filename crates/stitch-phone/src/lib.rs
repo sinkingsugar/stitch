@@ -100,7 +100,8 @@ pub trait Link: Send {
   /// The screen, as PNG.
   fn screenshot(&mut self) -> Fut<'_, Result<Vec<u8>>>;
   /// Opens what `input` goes through, so that sending it is quick. Sends
-  /// nothing: safe to repeat.
+  /// nothing: safe to repeat. Asked before every input: a connection that was
+  /// left unused may be dead, which sending over it would show too late.
   ///
   /// It calls `streaming(true)` just before it starts a display stream, which goes
   /// on on the phone when the link is lost; and starts none when that fails.

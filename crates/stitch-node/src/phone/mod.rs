@@ -118,7 +118,7 @@ pub fn definitions() -> Vec<ToolDef> {
     },
     ToolDef {
       name: "phone_act".into(),
-      description: "One action on the phone, and the screen after it. It is sent only while the screen is still the one in `capture`, which you must have looked at (not one made in the same script). Sent does not mean done: confirm on the screen (only tap and launch have been tried on a real phone so far). Never type passwords, codes or payment details: phone_handoff.".into(),
+      description: "One action on the phone, and the screen after it. It is sent only while the screen is still the one in `capture`, which you must have looked at (not one made in the same script). Sent does not mean done: confirm on the screen. Never type passwords, codes or payment details: phone_handoff.".into(),
       input_schema: json!({
         "type": "object",
         "additionalProperties": false,

@@ -9,6 +9,8 @@ use crate::{Found, Fut, Go, Mark};
 #[derive(Default)]
 struct Fake {
   sent: Mutex<Vec<Input>>,
+  /// Inputs made ready.
+  readied: AtomicUsize,
   /// Keys typed: text goes at one each 100 ms.
   typed: AtomicUsize,
   shade: AtomicUsize,
@@ -72,6 +74,7 @@ impl Link for Fakes {
     })
   }
   fn ready<'a>(&'a mut self, _: &'a Input, streaming: Mark<'a>) -> Fut<'a, Result<()>> {
+    self.0.readied.fetch_add(1, SeqCst);
     Box::pin(async {
       if self.0.others_stream.load(SeqCst) {
         return Err("another program is showing the screen".into());
@@ -265,6 +268,21 @@ async fn looking_is_tried_again_and_sending_never() {
   // Dead for good: an error, not a loop.
   fake.fail_look.store(9, SeqCst);
   assert!(e.capture(None, &me).await.is_err());
+}
+
+/// The phone closes what is left unused: an input over it would be lost, and
+/// not sent again.
+#[tokio::test(start_paused = true)]
+async fn every_input_has_its_way_made_ready_first() {
+  let (e, fake) = engine();
+  let me = who("t");
+  let shot = e.capture(None, &me).await.unwrap();
+  for n in 1..=3 {
+    tap(&e, &me, &shot.id, 437.0).await.unwrap();
+    assert_eq!(fake.readied.load(SeqCst), n);
+    tokio::time::sleep(IDLE / 2).await;
+  }
+  assert_eq!(fake.opened.lock().unwrap().len(), 1);
 }
 
 /// Were the node to run a call again after a restart.

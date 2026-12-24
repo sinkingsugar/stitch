@@ -12,6 +12,7 @@ workspace = true
 # Desktops only: on iOS and visionOS the crate is empty and links nothing.
 [target.'cfg(not(any(target_os = "ios", target_os = "visionos")))'.dependencies]
 blake3 = "1.8.7"
+futures-util = "0.3.34"
 # Exact: before 0.2 any point release of idevice may break its API. Without
 # `pair` (the system's usbmuxd pairs), which would bring rsa 0.9.
 idevice = { version = "=0.1.68", default-features = false, features = [

@@ -5,13 +5,14 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures_util::TryStreamExt;
 use idevice::amfi::AmfiClient;
 use idevice::core_device::hid::{
   ButtonState, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
   UniversalHidServiceClient,
 };
 use idevice::core_device::{
-  AppServiceClient, DisplayServiceClient, ImageFormat, ScreenCaptureServiceClient,
+  AppListEntry, AppServiceClient, DisplayServiceClient, ImageFormat, ScreenCaptureServiceClient,
 };
 use idevice::core_device_proxy::CoreDeviceProxy;
 use idevice::cryptexd::{Cryptex1Assets, CryptexdClient, install_ddi};
@@ -367,11 +368,19 @@ impl Tunnel {
   }
 }
 
-/// Whether the phone takes `input` only while its display stream is open.
-/// Touches land without it (measured, design §2.37). Keys and buttons go
-/// through another service, only known to work with it.
-fn needs_stream(input: &Input) -> bool {
-  matches!(input, Input::Text(_) | Input::Key(_) | Input::Button(_))
+/// Whether the phone takes `input` only while its display stream is open:
+/// none does, measured with touches, text, keys and buttons (design §2.37).
+/// The stream stays for a phone found to need it.
+fn needs_stream(_: &Input) -> bool {
+  false
+}
+
+/// The feature by which the phone lists its apps in parts. Where it has it,
+/// the one that gives them all at once may never answer.
+const APPS_IN_PARTS: &str = "com.apple.coredevice.feature.streamapplist";
+
+fn lists_in_parts(features: Option<&[String]>) -> bool {
+  features.is_some_and(|f| f.iter().any(|f| f == APPS_IN_PARTS))
 }
 
 type Io = Box<dyn ReadWrite>;
@@ -543,8 +552,12 @@ impl Link for Wire {
 
   fn ready<'a>(&'a mut self, input: &'a Input, streaming: Mark<'a>) -> Fut<'a, Result<()>> {
     Box::pin(async move {
+      // The phone closes a connection left unused for some seconds, which
+      // shows only once something is sent over it, too late to try again. So
+      // what gets no answer goes over a new one; a touch's is asked first.
       match input {
         Input::Launch(_) => {
+          self.apps = None;
           client!(self.apps, "apps");
         }
         Input::Tap(_) | Input::LongPress(..) | Input::Swipe(..) => self.arrived().await?,
@@ -552,11 +565,10 @@ impl Link for Wire {
           if needs_stream(input) && self.stream.is_none() {
             self.stream = Some(stream::start(&mut self.tunnel, streaming).await?);
           }
-          if self.keys.is_none() {
-            client!(self.keys, "keys");
-            self.arrived().await?;
-            tokio::time::sleep(KEYS_SETTLE).await;
-          }
+          self.keys = None;
+          client!(self.keys, "keys");
+          self.arrived().await?;
+          tokio::time::sleep(KEYS_SETTLE).await;
         }
       }
       Ok(())
@@ -609,9 +621,18 @@ impl Link for Wire {
 
   fn apps(&mut self) -> Fut<'_, Result<Vec<App>>> {
     Box::pin(async {
+      let name = AppServiceClient::<Io>::rsd_service_name();
+      let service = self.tunnel.rsd.services.get(name.as_ref());
+      let in_parts = lists_in_parts(service.and_then(|s| s.features.as_deref()));
+      self.apps = None;
       let apps = client!(self.apps, "apps");
-      let listed = limit("apps", 15, apps.list_apps(false, true, false, false, true)).await?;
-      let app = |a: idevice::core_device::AppListEntry| App {
+      let listed: Vec<AppListEntry> = if in_parts {
+        let parts = apps.stream_apps(false, true, false, false, true);
+        limit("apps", 15, parts.try_collect()).await?
+      } else {
+        limit("apps", 15, apps.list_apps(false, true, false, false, true)).await?
+      };
+      let app = |a: AppListEntry| App {
         name: a.name,
         bundle: a.bundle_identifier,
       };
@@ -637,6 +658,15 @@ mod tests {
   fn an_error_does_not_carry_the_devices_answer() {
     assert_eq!(plain("device error: {\"UDID\": \"x\"}"), "device error");
     assert_eq!(plain("not found"), "not found");
+  }
+
+  #[test]
+  fn apps_are_listed_in_parts_where_the_phone_can() {
+    let has = |f: &[&str]| f.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    let all = "com.apple.coredevice.feature.listapps";
+    assert!(lists_in_parts(Some(&has(&[all, APPS_IN_PARTS]))));
+    assert!(!lists_in_parts(Some(&has(&[all]))));
+    assert!(!lists_in_parts(None));
   }
 
   #[test]
