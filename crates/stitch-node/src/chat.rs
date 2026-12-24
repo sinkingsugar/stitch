@@ -3251,16 +3251,20 @@ struct Run<'a> {
 /// which segment. A loop stopped mid-step (the node stopped, crashed or
 /// its machine rebooted, while a call waited on the user's approval) is
 /// resumed from it: the same calls, the same questions, so an answer
-/// given meanwhile still counts.
+/// given meanwhile still counts. A call that had started is not run again
+/// (`PendingStep::replay`).
 pub(crate) struct PendingStep {
   pub(crate) prev: Option<RecordId>,
   msg_n: usize,
   events: Vec<Event>,
+  /// The call the loop had started, when it had one (`Some(None)`: none
+  /// yet). `None`: kept by an older build, which did not say.
+  started: Option<Option<String>>,
   /// The call that waited on the user when the loop stopped
   /// (`waiting_on_user`).
   waiting: Option<String>,
-  /// The call replayed after an earlier stop (`Replay::replaying`).
-  replayed: Option<String>,
+  /// The call that had run something by then (`call_ran_something`).
+  entered: Option<String>,
 }
 
 /// A pending step made ready to run again: its events, the messages they
@@ -3272,28 +3276,28 @@ struct Replay {
   model: String,
   calls: Vec<(String, String, Value)>,
   done: std::collections::HashMap<String, (bool, String)>,
-  /// The call the loop stopped in while it executed, run again now: kept
-  /// as replayed (`keep_pending`), so a stop in it again does not replay
-  /// it a third time.
-  replaying: Option<String>,
 }
 
-/// The result of a call the node stopped in twice, the second time as it
-/// was replayed: not run a third time (2026-11-02, n6rx: a call that
-/// killed its node was replayed on every start, in a loop).
-const STOPPED_TWICE: &str = "not run again: the node stopped while this call ran, twice (it may \
-                             be what stops the node); call it again only if you are sure it is \
-                             safe";
+/// The result of a call the node stopped in: not run again (2026-12-24,
+/// vr5n: commands ran twice; and one that stops its node would stop it at
+/// every start, n6rx).
+const INTERRUPTED: &str = "interrupted: the node stopped or restarted while this call ran. It was \
+                           not run again: it may have partly or wholly taken effect (files, \
+                           commits, messages, threads). Shell sessions and jobs it had on this \
+                           node are gone, the directory with them. Check what it did before \
+                           calling it again.";
+
+/// The same for `generate_audio`: Sound may have accepted the request.
+const SOUND_INTERRUPTED: &str = "Sound generation interrupted; status unknown. Do not resubmit.";
 
 impl PendingStep {
   fn replay(mut self, thread: &RecordId, blobs: &BlobStore) -> Result<Replay> {
     // The call the loop stopped in: the first without a result (calls run
     // in turn). Whether the node was killed or stopped cleanly (SIGTERM,
-    // a Stop: the loop's future dropped clears `running`), one that
-    // waited on the user is replayed as often as it takes, its question
-    // with it; one that executed is replayed once, and the node stopping
-    // in it again, it gets an error result instead (it may be what stops
-    // the node: issue n6rx).
+    // a Stop), one that had not started runs, and one that waited on the
+    // user, nothing of it run yet, is replayed as often as it takes, its
+    // question with it. Any other may have taken effect: it gets an error
+    // result, and the calls after it, which never started, run.
     let unresolved = self.events.iter().find_map(|e| match e {
       Event::ToolCall(c)
         if !self
@@ -3301,32 +3305,23 @@ impl PendingStep {
           .iter()
           .any(|r| matches!(r, Event::ToolResult(r) if r.id == c.id)) =>
       {
-        Some(c.id.clone())
+        Some((c.id.clone(), c.name.clone()))
       }
       _ => None,
     });
-    let mut replaying = unresolved.filter(|id| self.waiting.as_ref() != Some(id));
-    if let Some(id) = &replaying
-      && self.replayed.as_ref() == Some(id)
-    {
-      let name = self
-        .events
-        .iter()
-        .find_map(|e| match e {
-          Event::ToolCall(c) if c.id == *id => Some(c.name.as_str()),
-          _ => None,
-        })
-        .unwrap_or("?");
-      eprintln!(
-        "thread {thread}: call {id} ({name}) not run again: the node stopped while it ran, twice"
-      );
+    if let Some((id, name)) = unresolved.filter(|(id, _)| self.may_have_run(id)) {
+      eprintln!("thread {thread}: call {id} ({name}) not run again: the node stopped while it ran");
+      let text = if name == "generate_audio" {
+        SOUND_INTERRUPTED
+      } else {
+        INTERRUPTED
+      };
       self.events.push(Event::ToolResult(ToolResult {
-        id: id.clone(),
+        id,
         at: now(),
         ok: false,
-        output: json!({"text": STOPPED_TWICE}),
+        output: json!({"text": text}),
       }));
-      replaying = None;
     }
     let unanswered: Vec<&Event> = self
       .events
@@ -3386,8 +3381,16 @@ impl PendingStep {
       model,
       calls,
       done,
-      replaying,
     })
+  }
+
+  /// Whether `call`, which has no result, may have taken effect: it had
+  /// started (or an older build kept the step, which did not say), and was
+  /// not just waiting on the user with nothing run before.
+  fn may_have_run(&self, call: &str) -> bool {
+    let is = |id: &Option<String>| id.as_deref() == Some(call);
+    let started = self.started.as_ref().is_none_or(is);
+    started && (is(&self.entered) || !is(&self.waiting))
   }
 }
 
@@ -3421,8 +3424,9 @@ pub(crate) fn pending_step(ctx: &ChatContext<'_>, thread: &RecordId) -> Option<P
     prev,
     msg_n,
     events,
+    started: v.get("started").map(|_| id_at("/started")),
     waiting: id_at("/waiting"),
-    replayed: id_at("/replayed"),
+    entered: id_at("/entered"),
   })
 }
 
@@ -3443,8 +3447,10 @@ fn event_of(v: &Value) -> Option<Event> {
 /// Keeps the step in progress (`pending_step`); `running`: the call that
 /// starts now, which clients following the thread show in flight
 /// (`step_in_flight`), with this process's ID to tell a live loop's from
-/// one a stopped node left behind; `replayed`: the call of a replayed
-/// step that was running when the node stopped (`Replay::replaying`).
+/// one a stopped node left behind. Kept as `started` too, null when none
+/// has: unlike `running`, no guard clears it, so a loop resumed after any
+/// stop knows the call began. The marks of the call before (`waiting`,
+/// `entered`) go.
 fn keep_pending(
   ctx: &ChatContext<'_>,
   thread: &RecordId,
@@ -3452,19 +3458,16 @@ fn keep_pending(
   msg_n: usize,
   events: &[Event],
   running: Option<&str>,
-  replayed: Option<&str>,
 ) {
   let mut v = json!({
     "prev": prev.map(|p| p.to_string()),
     "msg_n": msg_n,
     "events": events.iter().map(Event::to_value).collect::<Vec<_>>(),
     "pid": std::process::id(),
+    "started": running,
   });
   if let Some(id) = running {
     v["running"] = json!({"id": id, "since": now().to_string()});
-  }
-  if let Some(id) = replayed {
-    v["replayed"] = json!(id);
   }
   let kept = ctx
     .index
@@ -3480,8 +3483,24 @@ fn keep_pending(
 /// `wait`): marked in its kept step while it waits (`on`), unmarked when
 /// the wait ends. Cleared only so, never by a guard: a node stopping
 /// during the wait, cleanly or not, leaves the mark, and the call is
-/// replayed as often as it stops there (`PendingStep::replay`).
+/// replayed as often as it stops there, unless something of it ran before
+/// (`call_ran_something`, `PendingStep::replay`).
 pub(crate) fn waiting_on_user(index: &Mutex<Index>, thread: &RecordId, on: bool) {
+  mark_running_call(index, thread, "waiting", on);
+}
+
+/// Something of the call `thread`'s loop runs takes effect now: a command
+/// entered in a shell for it, a script's call done. Marked in its kept
+/// step till the call ends: it may wait on the user after that (`git commit
+/// … && stitch issue land …`, a script's next call), and replaying it then
+/// would run what it ran again.
+pub(crate) fn call_ran_something(index: &Mutex<Index>, thread: &RecordId) {
+  mark_running_call(index, thread, "entered", true);
+}
+
+/// Sets `mark` in `thread`'s kept step to the call its loop runs, or
+/// removes it.
+fn mark_running_call(index: &Mutex<Index>, thread: &RecordId, mark: &str, on: bool) {
   let index = index.lock().unwrap_or_else(|e| e.into_inner());
   let key = pending_key(thread);
   let Some(mut v) = index
@@ -3501,9 +3520,13 @@ pub(crate) fn waiting_on_user(index: &Mutex<Index>, thread: &RecordId, on: bool)
   };
   match (on, running) {
     (true, Some(id)) => {
-      o.insert("waiting".into(), json!(id));
+      let id = json!(id);
+      if o.get(mark) == Some(&id) {
+        return;
+      }
+      o.insert(mark.into(), id);
     }
-    (false, _) if o.remove("waiting").is_some() => {}
+    (false, _) if o.remove(mark).is_some() => {}
     _ => return,
   }
   let _ = index.set_local(&key, Some(&v.to_string()));
@@ -3796,17 +3819,14 @@ impl Run<'_> {
         end = End::OverBudget(why.clone());
         break (self.model.to_owned(), StopReason::Other(why), String::new());
       }
-      // The call of a replayed step that ran when the node stopped.
-      let mut replayed: Option<String> = None;
       let (response, calls, text, done) = if let Some(replay) = self.replay.take() {
         // The step the loop stopped in, as it was: no model call, its
-        // calls run again (those that had their result keep it).
+        // calls without a result run (`PendingStep::replay`).
         tokio::select! {
           () = self.tools.prepare() => {}
           () = stopped(self.steer.as_ref()) => {}
         }
         events = replay.events;
-        replayed = replay.replaying;
         self.msg_n = replay.msg_n;
         self.last_at = last_msg_time(&events).or(self.last_at);
         messages.extend(replay.messages);
@@ -4029,7 +4049,6 @@ impl Run<'_> {
           self.msg_n,
           &events,
           None,
-          replayed.as_deref(),
         );
       }
       for (id, name, call_input) in &calls {
@@ -4057,11 +4076,6 @@ impl Run<'_> {
           } else {
             crate::tools::ToolOutcome::err(output.clone())
           })
-        } else if name == "generate_audio" && replayed.as_ref() == Some(id) {
-          // Sound may already have accepted the request before the stop.
-          Some(crate::tools::ToolOutcome::err(
-            "Sound generation interrupted; status unknown. Do not resubmit.",
-          ))
         } else {
           // Clients following the thread show it in flight meanwhile.
           keep_pending(
@@ -4071,7 +4085,6 @@ impl Run<'_> {
             self.msg_n,
             &events,
             Some(id),
-            replayed.as_deref(),
           );
           let _in_flight = InFlightGuard {
             ctx,
@@ -4240,7 +4253,6 @@ impl Run<'_> {
               self.msg_n,
               &events,
               None,
-              replayed.as_deref(),
             );
           }
         }
@@ -6167,14 +6179,26 @@ mod tests {
     );
   }
 
+  /// What a call does when the node stops in it.
+  #[derive(Clone, Copy, PartialEq)]
+  enum Doing {
+    Executing,
+    /// Waiting on the user, nothing run yet (marked as an approval's
+    /// asking marks it).
+    Waiting,
+    /// Waiting on the user after a command was entered in a shell for it
+    /// (`git commit … && stitch issue land …`; a script's second call).
+    EnteredThenWaiting,
+  }
+
   /// Tools whose first `hang` calls never return (the node stops in
-  /// them): executing, or with `waits`, waiting on the user (marked as an
-  /// approval's asking marks it).
+  /// them), and the calls that ran, by ID.
   struct Hanging<'i> {
-    calls: std::sync::atomic::AtomicUsize,
+    ran: Mutex<Vec<String>>,
     hang: usize,
     called: tokio::sync::Notify,
-    waits: Option<&'i Mutex<Index>>,
+    doing: Doing,
+    index: &'i Mutex<Index>,
   }
 
   impl ToolRunner for Hanging<'_> {
@@ -6184,21 +6208,28 @@ mod tests {
     fn call<'a>(
       &'a self,
       thread: &'a RecordId,
-      _call: &'a str,
+      call: &'a str,
       _name: &'a str,
       _input: &'a Value,
     ) -> crate::tools::BoxFuture<'a, crate::tools::ToolOutcome> {
-      let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+      let n = {
+        let mut ran = self.ran.lock().unwrap();
+        ran.push(call.to_owned());
+        ran.len()
+      };
       Box::pin(async move {
-        if let Some(index) = self.waits {
-          waiting_on_user(index, thread, true);
+        if self.doing == Doing::EnteredThenWaiting {
+          call_ran_something(self.index, thread);
+        }
+        if self.doing != Doing::Executing {
+          waiting_on_user(self.index, thread, true);
         }
         self.called.notify_one();
         if n <= self.hang {
           std::future::pending::<()>().await;
         }
-        if let Some(index) = self.waits {
-          waiting_on_user(index, thread, false);
+        if self.doing != Doing::Executing {
+          waiting_on_user(self.index, thread, false);
         }
         crate::tools::ToolOutcome::ok("ran")
       })
@@ -6220,20 +6251,49 @@ mod tests {
   /// How the node stops in a call: killed (its step left with the call
   /// running), or cleanly (SIGTERM, a Stop: `abort_all` drops the loop's
   /// future, as the tests do, and its guard clears the running call).
-  #[derive(Clone, Copy)]
+  #[derive(Clone, Copy, Debug)]
   enum Stop {
     Crash,
     Clean,
   }
 
-  /// A thread whose call the node stops in `stops` times (the tools hang
-  /// in it that often), resumed after each: the calls run, the call's
-  /// result in the history (its text, whether an error), the last reply.
-  async fn stopped_in_a_call(
+  const STOPS: [Stop; 2] = [Stop::Crash, Stop::Clean];
+
+  /// How the node stops in a step's first call, `t1`.
+  struct Stopped {
     stop: Stop,
-    waits: bool,
+    doing: Doing,
+    /// How often: the tools hang in the first calls, that many.
     stops: usize,
-  ) -> (usize, (String, bool), String) {
+    /// The step's calls: `t1`, `t2`, … of these tools.
+    calls: &'static [&'static str],
+    /// Changes the step kept, after each stop.
+    kept: fn(&mut Value),
+  }
+
+  impl Stopped {
+    fn once(stop: Stop, doing: Doing) -> Stopped {
+      Stopped {
+        stop,
+        doing,
+        stops: 1,
+        calls: &["shell_run"],
+        kept: |_| {},
+      }
+    }
+  }
+
+  /// What came of it: the calls that ran, in order; each call's result in
+  /// the history (its text, whether an error); the last reply.
+  struct Came {
+    ran: Vec<String>,
+    results: Vec<(String, bool)>,
+    text: String,
+  }
+
+  /// A thread whose first call the node stops in, resumed after each stop.
+  async fn stopped_in_a_call(how: Stopped) -> Came {
+    let stop = how.stop;
     use stitch_store::Role as StoreRole;
     let dir = tempfile::tempdir().unwrap();
     let node: NodeName = "geek".parse().unwrap();
@@ -6251,12 +6311,23 @@ mod tests {
       index: &index,
       blobs: &blobs,
     };
+    let mut step = vec![
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 10}}}),
+    ];
+    let input = json!({"command": "pkill -f \"stitch node\""}).to_string();
+    for (n, name) in how.calls.iter().enumerate() {
+      step.extend([
+        json!({"type": "content_block_start", "index": n, "content_block": {"type": "tool_use", "id": format!("t{}", n + 1), "name": name, "input": {}}}),
+        json!({"type": "content_block_delta", "index": n, "delta": {"type": "input_json_delta", "partial_json": input}}),
+        json!({"type": "content_block_stop", "index": n}),
+      ]);
+    }
+    step.extend([
+      json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}}),
+      json!({"type": "message_stop"}),
+    ]);
     let base = serve(vec![
-      sse_reply(
-        json!({"type": "tool_use", "id": "t1", "name": "shell_run", "input": {}}),
-        json!({"type": "input_json_delta", "partial_json": json!({"command": "pkill -f \"stitch node\""}).to_string()}),
-        "tool_use",
-      ),
+      sse(step),
       sse_reply(
         json!({"type": "text", "text": ""}),
         json!({"type": "text_delta", "text": "Done."}),
@@ -6269,10 +6340,11 @@ mod tests {
       ..stitch_providers::Anthropic::new("k")
     });
     let tools = Hanging {
-      calls: Default::default(),
-      hang: stops,
+      ran: Default::default(),
+      hang: how.stops,
       called: Default::default(),
-      waits: waits.then_some(&index),
+      doing: how.doing,
+      index: &index,
     };
     let thread = RecordId::random(Timestamp::now(), &node);
     let input = ChatInput {
@@ -6300,6 +6372,18 @@ mod tests {
       if let Stop::Crash = stop {
         node_died(&ctx, &thread, "t1");
       }
+      let index = index.lock().unwrap();
+      let key = pending_key(&thread);
+      let mut v: Value = serde_json::from_str(&index.local(&key).unwrap().unwrap()).unwrap();
+      (how.kept)(&mut v);
+      index.set_local(&key, Some(&v.to_string())).unwrap();
+    };
+    let came = |text: String| Came {
+      ran: tools.ran.lock().unwrap().clone(),
+      results: (1..=how.calls.len())
+        .map(|n| call_result(&ctx, &thread, &format!("t{n}")))
+        .collect(),
+      text,
     };
     let mut quiet = |_: ChatEvent| {};
     // The node stops in the call.
@@ -6310,7 +6394,7 @@ mod tests {
     stopped();
     // It starts again, the call is replayed, and the node stops in it
     // again, as often as asked.
-    for _ in 1..stops {
+    for _ in 1..how.stops {
       let mut quiet = |_: ChatEvent| {};
       let resumed = resume(
         &ctx,
@@ -6326,8 +6410,7 @@ mod tests {
       tokio::select! {
         r = resumed => {
           // Not run again: the loop finished without it.
-          let text = r.unwrap().map(|o| o.text).unwrap_or_default();
-          return (tools.calls.load(Ordering::SeqCst), call_result(&ctx, &thread), text);
+          return came(r.unwrap().map(|o| o.text).unwrap_or_default());
         }
         () = tools.called.notified() => {}
       }
@@ -6352,15 +6435,11 @@ mod tests {
     .expect("the loop finishes")
     .unwrap()
     .expect("resumed");
-    (
-      tools.calls.load(Ordering::SeqCst),
-      call_result(&ctx, &thread),
-      outcome.text,
-    )
+    came(outcome.text)
   }
 
-  /// Call `t1`'s result in `thread`'s history: its text, whether an error.
-  fn call_result(ctx: &ChatContext<'_>, thread: &RecordId) -> (String, bool) {
+  /// A call's result in `thread`'s history: its text, whether an error.
+  fn call_result(ctx: &ChatContext<'_>, thread: &RecordId, call: &str) -> (String, bool) {
     history(ctx, thread)
       .unwrap()
       .messages
@@ -6371,25 +6450,88 @@ mod tests {
           id,
           output,
           is_error,
-        } if id == "t1" => Some((output.clone(), *is_error)),
+        } if id == call => Some((output.clone(), *is_error)),
         _ => None,
       })
       .expect("its result")
   }
 
-  /// 2026-11-02 (n6rx): a call that stopped its node (`pkill -f "stitch
-  /// node"`, a SIGTERM: a clean stop) was replayed on every start,
-  /// stopping it again, in a loop. A call executing when the node stopped
-  /// is replayed once, however the node stopped; the node stopping again
-  /// in it, it gets an error result instead, and the loop goes on.
+  /// A call's result says the node's stop interrupted it.
+  #[track_caller]
+  fn assert_interrupted((output, error): &(String, bool)) {
+    assert!(error, "an error: {output}");
+    assert!(output.starts_with("interrupted: the node"), "{output}");
+    assert!(output.contains("not run again"), "{output}");
+  }
+
+  /// 2026-12-23 (vr5n): a command the node restarted in was run a second
+  /// time on resume (its edits applied twice). A call that had started is
+  /// never run again, however the node stopped (so one that stops its node,
+  /// n6rx, cannot do so in a loop): its result says so, the loop goes on.
   #[tokio::test(flavor = "multi_thread")]
-  async fn a_call_the_node_stopped_in_twice_is_not_run_a_third_time() {
-    for stop in [Stop::Crash, Stop::Clean] {
-      let (calls, (output, error), text) = stopped_in_a_call(stop, false, 2).await;
-      assert_eq!(calls, 2, "run once, replayed once");
-      assert!(error, "an error: {output}");
-      assert!(output.contains("not run again"), "{output}");
-      assert_eq!(text, "Done.");
+  async fn a_call_the_node_stopped_in_is_not_run_again() {
+    for stop in STOPS {
+      let came = stopped_in_a_call(Stopped::once(stop, Doing::Executing)).await;
+      assert_eq!(came.ran, ["t1"], "{stop:?}: run once");
+      assert_interrupted(&came.results[0]);
+      assert_eq!(came.text, "Done.");
+    }
+  }
+
+  /// The calls after an interrupted one never started: they run.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn the_calls_after_an_interrupted_one_run() {
+    for stop in STOPS {
+      let came = stopped_in_a_call(Stopped {
+        calls: &["shell_run", "shell_run"],
+        ..Stopped::once(stop, Doing::Executing)
+      })
+      .await;
+      assert_eq!(came.ran, ["t1", "t2"], "{stop:?}");
+      assert_interrupted(&came.results[0]);
+      assert_eq!(came.results[1], ("ran".into(), false));
+      assert_eq!(came.text, "Done.");
+    }
+  }
+
+  /// The node stopped after the step was kept and before its first call
+  /// began (the step as `keep_pending` writes it then): it runs.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_call_that_had_not_started_runs() {
+    for stop in STOPS {
+      let came = stopped_in_a_call(Stopped {
+        kept: |v| {
+          v["started"] = Value::Null;
+          v.as_object_mut().unwrap().remove("running");
+        },
+        ..Stopped::once(stop, Doing::Executing)
+      })
+      .await;
+      assert_eq!(came.ran, ["t1", "t1"], "{stop:?}");
+      assert_eq!(came.results[0], ("ran".into(), false));
+      assert_eq!(came.text, "Done.");
+    }
+  }
+
+  /// A step an older build kept does not say whether its call started: it
+  /// may have, so it is not run again. One marked as waiting is replayed,
+  /// its question with it.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_call_an_older_build_kept_is_not_run_again() {
+    let old = |stop, doing| Stopped {
+      kept: |v| {
+        v.as_object_mut().unwrap().remove("started");
+      },
+      ..Stopped::once(stop, doing)
+    };
+    for stop in STOPS {
+      let came = stopped_in_a_call(old(stop, Doing::Executing)).await;
+      assert_eq!(came.ran, ["t1"], "{stop:?}");
+      assert_interrupted(&came.results[0]);
+      assert_eq!(came.text, "Done.");
+      let came = stopped_in_a_call(old(stop, Doing::Waiting)).await;
+      assert_eq!(came.ran, ["t1", "t1"], "{stop:?}");
+      assert_eq!(came.results[0], ("ran".into(), false));
     }
   }
 
@@ -6397,12 +6539,43 @@ mod tests {
   /// is replayed however often it stops, its question with it.
   #[tokio::test(flavor = "multi_thread")]
   async fn a_call_waiting_on_the_user_is_replayed_after_every_stop() {
-    for stop in [Stop::Crash, Stop::Clean] {
-      let (calls, (output, error), text) = stopped_in_a_call(stop, true, 3).await;
-      assert_eq!(calls, 4, "replayed after each stop");
-      assert!(!error, "{output}");
-      assert_eq!(output, "ran");
-      assert_eq!(text, "Done.");
+    for stop in STOPS {
+      let came = stopped_in_a_call(Stopped {
+        stops: 3,
+        ..Stopped::once(stop, Doing::Waiting)
+      })
+      .await;
+      assert_eq!(came.ran, ["t1"; 4], "{stop:?}: replayed after each stop");
+      assert_eq!(came.results[0], ("ran".into(), false));
+      assert_eq!(came.text, "Done.");
+    }
+  }
+
+  /// A call that entered a command and then waits on the user (the command
+  /// asks through the node, or a script's next call does) is not replayed:
+  /// the command would run twice.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_call_that_ran_something_then_waits_is_not_replayed() {
+    for stop in STOPS {
+      let came = stopped_in_a_call(Stopped::once(stop, Doing::EnteredThenWaiting)).await;
+      assert_eq!(came.ran, ["t1"], "{stop:?}");
+      assert_interrupted(&came.results[0]);
+      assert_eq!(came.text, "Done.");
+    }
+  }
+
+  /// A sound's generation says its own: it may have been accepted.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_sound_the_node_stopped_in_is_not_submitted_again() {
+    for stop in STOPS {
+      let came = stopped_in_a_call(Stopped {
+        calls: &["generate_audio"],
+        ..Stopped::once(stop, Doing::Executing)
+      })
+      .await;
+      assert_eq!(came.ran, ["t1"], "{stop:?}");
+      assert_eq!(came.results[0], (SOUND_INTERRUPTED.into(), true));
+      assert_eq!(came.text, "Done.");
     }
   }
 }

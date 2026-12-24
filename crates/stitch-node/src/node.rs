@@ -3458,6 +3458,12 @@ async fn start_inner(
     },
   ));
   let weak = Arc::downgrade(&shared);
+  shared.shells.set_acting(Box::new(move |thread| {
+    if let Some(s) = weak.upgrade() {
+      chat::call_ran_something(&s.state().index, thread);
+    }
+  }));
+  let weak = Arc::downgrade(&shared);
   shared.state().set_answerer(Box::new(move |peer, question| {
     let s = weak.clone();
     Box::pin(async move {

@@ -267,7 +267,7 @@ async fn looking_is_tried_again_and_sending_never() {
   assert!(e.capture(None, &me).await.is_err());
 }
 
-/// The node runs an unanswered call again after a restart.
+/// Were the node to run a call again after a restart.
 #[tokio::test(start_paused = true)]
 async fn a_call_that_sent_something_sends_nothing_when_run_again() {
   let b = Bench::new();

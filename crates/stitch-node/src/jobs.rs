@@ -22,6 +22,10 @@ pub type Notifier = Arc<dyn Fn(RecordId, String) + Send + Sync>;
 /// `Untold`.
 pub type Weaver = Arc<dyn Fn(RecordId, String, crate::chat::Untold) -> bool + Send + Sync>;
 
+/// Told that something of a thread's running call takes effect
+/// (`chat::call_ran_something`).
+pub(crate) type Acting = Box<dyn Fn(&RecordId) + Send + Sync>;
+
 /// How long a person's typing pauses before the thread is told of it.
 const TYPED_PAUSE: Duration = Duration::from_millis(1500);
 
@@ -338,6 +342,7 @@ pub struct Shells {
   stopping: std::sync::Mutex<HashSet<String>>,
   notify: OnceLock<Notifier>,
   weave: OnceLock<Weaver>,
+  acting: OnceLock<Acting>,
   /// Typing in attached sessions, by session: a count that a pause checks.
   typing: std::sync::Mutex<HashMap<String, u64>>,
   /// Sessions started for one background command (none named): closed
@@ -524,6 +529,19 @@ impl Shells {
 
   pub fn set_weaver(&self, weave: Weaver) {
     let _ = self.weave.set(weave);
+  }
+
+  pub(crate) fn set_acting(&self, acting: Acting) {
+    let _ = self.acting.set(acting);
+  }
+
+  /// `thread`'s running call types into a session now, or a script it runs
+  /// had a call done: the node stopping in it from here on, it is not
+  /// replayed.
+  pub(crate) fn acting(&self, thread: &RecordId) {
+    if let Some(f) = self.acting.get() {
+      f(thread);
+    }
   }
 
   fn next_job(&self) -> u64 {

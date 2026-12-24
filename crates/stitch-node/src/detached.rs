@@ -1145,8 +1145,9 @@ async fn ask_and_wait(
     .entry(thread.clone())
     .or_default() += 1;
   let _asking = Asking(s, thread);
-  // A node stopping while it asks replays the call, as often as it takes
-  // (`chat::waiting_on_user`): unmarked only once the asking ends.
+  // A node stopping while it asks replays the call, as often as it takes,
+  // unless it ran something before (`chat::waiting_on_user`): unmarked
+  // only once the asking ends.
   let id = req.thread.clone();
   chat::waiting_on_user(&s.state().index, &id, true);
   let decision = ask_and_wait_inner(s, root, req, peer, inline).await;
@@ -3892,9 +3893,10 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
     let detachments = s.clone();
     // Its loop takes notes from now, before its task first runs: what is
     // told at start (`tell_cut_shells`, right after this returns) is
-    // woven into the step it replays, not a turn of its own that writes a
-    // message first, so the step kept is moot and its call is never
-    // replayed (issue svf3). Notes it does not take wake it after.
+    // woven into the step it resumes, not a turn of its own that writes a
+    // message first, so the step kept is moot, its waiting call never
+    // replayed and an interrupted one never told (issue svf3). Notes it
+    // does not take wake it after.
     let steer = chat::Steer::open();
     let steering = Steering::new(s, &id, steer.clone());
     let s = s.clone();
@@ -4013,7 +4015,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
             .map(|s| s.is_empty())
             .unwrap_or(true);
           // Its first step not written but kept (its calls were running):
-          // that step is replayed as any other.
+          // that step is resumed as any other.
           let pending = chat::pending_step(&ctx, &t.id).is_some_and(|p| p.prev.is_none());
           if !started && !pending {
             // It stopped before its first step was written, and nothing of

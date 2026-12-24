@@ -987,7 +987,14 @@ impl NodeTools {
       // thread's own call, approved as its tool is (`crate::otter::calls`).
       "otter_run" if self.otter.has(name) => Box::pin(async move {
         let dispatch = move |n: String, i: Value| -> BoxFuture<'a, ToolOutcome> {
-          Box::pin(async move { self.call(thread, call, &n, &i).await })
+          Box::pin(async move {
+            let out = self.call(thread, call, &n, &i).await;
+            // Done, whatever it did: the script, waiting on the user in a
+            // later call when the node stops, is not run again from its
+            // start.
+            self.shell.shells.acting(thread);
+            out
+          })
         };
         self
           .otter
@@ -3154,6 +3161,7 @@ impl ShellTools {
         }
         // A moment to fail at once (a typo, a missing file) before it is a job.
         let waiting = Waiting::new(&self.shells, thread, session_name, &session);
+        self.shells.acting(thread);
         let o = session
           .run(command, Wait::prompt(Duration::from_secs(1)))
           .await;
@@ -3397,6 +3405,7 @@ impl ShellTools {
           screen,
         };
         let waiting = Waiting::new(&self.shells, thread, session_name, &session);
+        self.shells.acting(thread);
         let o = session.run(command, wait).await;
         waiting.done();
         let out = match o {
@@ -3576,6 +3585,7 @@ impl ShellTools {
         };
         let entered = enter && matches!(session.status(), Status::AtPrompt { .. });
         let waiting = entered.then(|| Waiting::new(&self.shells, thread, session_name, &session));
+        self.shells.acting(thread);
         let o = if separate_enter {
           let typed = session
             .send_minding(&first, Wait::prompt(Duration::ZERO))

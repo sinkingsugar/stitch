@@ -1080,20 +1080,20 @@ async fn a_thread_resumed_after_a_restart_replays_its_waiting_call() {
   node.wait().await.unwrap();
 }
 
-/// Issue n6rx (2026-11-02): a thread's command that stopped its node
-/// (`pkill -f "stitch node"`: a SIGTERM, which stops the node as cleanly
-/// as a Stop request) was replayed at every start, stopping it again, for
-/// 40 minutes. A command the node stopped (cleanly) in while it ran is
-/// replayed once; stopped in again, it is not run a third time: its
-/// result says why, and the thread goes on.
+/// Issue vr5n (2026-12-23): a command its node restarted in was run a
+/// second time when the thread resumed, in a fresh shell (edits applied
+/// twice, commits repeated). It is run once: its result says the restart
+/// interrupted it, and the thread goes on. So a command that stops its
+/// node (`pkill -f "stitch node"`, a SIGTERM, as clean a stop as a Stop
+/// request: issue n6rx) cannot stop it again at every start.
 ///
 /// One worker, as a small runner or container has (issue svf3,
 /// 2026-11-22): the turn the note of the cut shells starts runs before
 /// the resumed loop (the task spawned last runs first) unless the
 /// resumed loop takes notes from the start; with more workers it was a
-/// race, the call not replayed (or its third start reported "done").
+/// race, the call's step moot and its result never told.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn a_command_the_node_stops_in_twice_is_not_run_a_third_time() {
+async fn a_command_the_node_stops_in_is_not_run_again() {
   let dir = tempfile::tempdir().unwrap();
   let d = std::fs::canonicalize(dir.path()).unwrap();
   let runs = d.join("runs.txt");
@@ -1106,46 +1106,35 @@ async fn a_command_the_node_stops_in_twice_is_not_run_a_third_time() {
       .map(|t| t.lines().count())
       .unwrap_or(0)
   };
-  let mut thread = None;
-  for n in 1..=2 {
-    let node = if n == 1 {
-      stitch_node::start(&data).await.unwrap()
-    } else {
-      restart(&data).await
-    };
-    let mut c = Client::connect(&data).await.unwrap();
-    if thread.is_none() {
-      let Reply::Detached(t) = c
-        .request(&detach("Stop the node", None, None))
-        .await
-        .unwrap()
-      else {
-        panic!()
-      };
-      thread = Some(t);
-    }
-    let t = thread.clone().unwrap();
-    // It runs (its approval answered once: a replay finds it answered).
-    for _ in 0..400 {
-      if ran() >= n {
-        break;
-      }
-      let q = records(&home, "question")
-        .into_iter()
-        .find(|q| refs(&home, q, "thread").as_deref() == Some(t.as_str()));
-      if let Some(q) = q
-        && records(&home, "answer").is_empty()
-      {
-        answer_when_known(&mut c, q.id.as_str()).await;
-      }
-      tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(ran(), n, "run {n}");
-    // The node stops (cleanly) while it runs.
-    c.request(&Request::Stop).await.unwrap();
-    node.wait().await.unwrap();
-  }
-  let t = thread.unwrap();
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::Detached(t) = c
+    .request(&detach("Stop the node", None, None))
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let q = until("the question", || {
+    records(&home, "question")
+      .into_iter()
+      .find(|q| refs(&home, q, "thread").as_deref() == Some(t.as_str()))
+  })
+  .await;
+  answer_when_known(&mut c, q.id.as_str()).await;
+  until("its run", || (ran() == 1).then_some(())).await;
+  // Marked as entered before it was typed: were it to ask the user through
+  // the node now, it would not be replayed either.
+  let kept = Index::open(&data.join("index.sqlite"))
+    .unwrap()
+    .local(&format!("pending-step:{t}"))
+    .unwrap()
+    .unwrap();
+  let kept: Value = serde_json::from_str(&kept).unwrap();
+  assert_eq!(kept["entered"], "t1", "{kept}");
+  // The node stops (cleanly) while it runs.
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
   let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   let report = until("the report", || {
@@ -1154,7 +1143,7 @@ async fn a_command_the_node_stops_in_twice_is_not_run_a_third_time() {
       .find(|r| refs(&home, r, "thread").as_deref() == Some(t.as_str()))
   })
   .await;
-  assert_eq!(ran(), 2, "not run a third time");
+  assert_eq!(ran(), 1, "not run again");
   let body = RecordRoot::open(&home)
     .unwrap()
     .read_record(&report.id)
@@ -1166,7 +1155,84 @@ async fn a_command_the_node_stops_in_twice_is_not_run_a_third_time() {
   let model_calls = sent.lock().unwrap().clone();
   assert_eq!(model_calls.len(), 2);
   let last = model_calls[1].to_string();
+  assert!(last.contains("interrupted: the node"), "{last}");
   assert!(last.contains("not run again"), "{last}");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// A script whose first command ran and whose second waits on an approval
+/// when the node stops is not replayed (the first would run twice, issue
+/// vr5n). The question stays open meanwhile: the model asking for the same
+/// command again takes it up, and the user is asked once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_ran_a_command_before_it_asked_is_not_replayed() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (runs, made) = (d.join("runs.txt"), d.join("made.txt"));
+  let call = |command: String| format!("{{command: \"{command}\"}} | Tool.Call(\"shell_run\")");
+  let first = call(format!("echo run >> '{}'", runs.display()));
+  let second = call(format!("touch '{}'", made.display()));
+  let script = |id: &str, code: String| call_in(id, "otter_run", json!({ "code": code }), 50);
+  let (base, sent) = serve(vec![
+    script("t1", format!("{first}\n{second}")),
+    script("t2", second.clone()),
+    answer("Done."),
+  ])
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::Detached(t) = c.request(&detach("Do both", None, None)).await.unwrap() else {
+    panic!()
+  };
+  let asked = |command: &str| {
+    let of: Vec<_> = records(&home, "question")
+      .into_iter()
+      .filter(|q| {
+        refs(&home, q, "thread").as_deref() == Some(t.as_str())
+          && q.fields["command"].as_str().unwrap().contains(command)
+      })
+      .collect();
+    of
+  };
+  let q = until("the first question", || asked("echo run").pop()).await;
+  answer_when_known(&mut c, q.id.as_str()).await;
+  let q = until("the second question", || asked("touch").pop()).await;
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+
+  let node = restart(&data).await;
+  let mut c = Client::connect(&data).await.unwrap();
+  until("the model told", || {
+    (sent.lock().unwrap().len() == 2).then_some(())
+  })
+  .await;
+  let told = sent.lock().unwrap()[1].to_string();
+  assert!(told.contains("interrupted: the node"), "{told}");
+  // Answered once the new call waits on it.
+  let index = Index::open(&data.join("index.sqlite")).unwrap();
+  let key = format!("pending-step:{t}");
+  until("the new call waiting", || {
+    let kept: Value = serde_json::from_str(&index.local(&key).unwrap()?).unwrap();
+    (kept["waiting"] == "t2").then_some(())
+  })
+  .await;
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  assert_eq!(asked("touch").len(), 1, "the open question taken up");
+  answer_when_known(&mut c, q.id.as_str()).await;
+  until("the second command", || made.exists().then_some(())).await;
+  until("the report", || {
+    records(&home, "report")
+      .into_iter()
+      .find(|r| refs(&home, r, "thread").as_deref() == Some(t.as_str()))
+  })
+  .await;
+  let ran = std::fs::read_to_string(&runs).unwrap();
+  assert_eq!(ran.lines().count(), 1, "the first command ran once");
+  assert_eq!(asked("echo run").len(), 1);
+  assert_eq!(asked("touch").len(), 1, "asked once");
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }

@@ -430,8 +430,9 @@ impl Engine {
     })
   }
 
-  /// Refuses a call something was sent for before the node restarted: the
-  /// node runs an unanswered call again, and it would send it again.
+  /// Refuses a call something was sent for before the node restarted. The
+  /// node runs again only a call that waited on the user with nothing of it
+  /// run; should it take this one for such, it would send it again.
   fn not_again(&self, who: &Who) -> Result<()> {
     let mut before = self.before.lock().expect("before lock");
     before.retain(|(_, first)| first.is_none_or(|t| t.elapsed() < AGAIN_FOR));
