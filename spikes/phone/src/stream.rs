@@ -69,6 +69,15 @@ pub async fn display_service(
   .await
 }
 
+/// How many media sessions the phone has open, whoever opened them.
+pub async fn sessions(tunnel: &mut Tunnel) -> Result<usize> {
+  let mut client = display_service(tunnel).await?;
+  let status = limit("status", 10, client.get_media_stream_server_status()).await?;
+  let sessions = status.as_dictionary().and_then(|d| d.get("sessions"));
+  let sessions = sessions.and_then(|s| s.as_array());
+  Ok(sessions.ok_or("no list of media sessions")?.len())
+}
+
 /// Audio first (it sets the screen-sharing session up), then video in the
 /// same session. When either fails, what did start is stopped.
 pub async fn start(tunnel: &mut Tunnel, care: Care) -> Result<Stream> {

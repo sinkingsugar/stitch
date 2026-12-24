@@ -1693,37 +1693,55 @@ layers = "1:51"              # ablation only: blocks first:last, inclusive (defa
 - Several sequences per model (one slot per thread), two small models resident, a prompt cache kept on disk across a worker's exit: later (speculative decoding is built: *Speculative decoding*, above).
 - Whether the memory encoder moves into the worker too (its own spike).
 
-### 2.37 Phone control (draft; a hardware spike in progress, `spikes/phone`)
+### 2.37 Phone control (draft; hardware spike in `spikes/phone`)
 
-**A direction, not a decision.** The agent sees and drives the user's own iPhone from the computer it is plugged into, with nothing installed on the phone for it: no app, no signing, no WebDriverAgent. iOS 27 or later only.
+**A direction, not a decision.** The agent sees and drives the user's own iPhone from the computer it is plugged into, with nothing installed on the phone for it: no app, no signing, no WebDriverAgent. iOS 27 or later only. The spike showed that injected taps land.
 
 **Design:**
 
 - **A built-in `phone` skill** with lazy tools, as `desktop` (§2.33): `phone_list`, `phone_capture` and `phone_act` called with `Tool.Call` in `otter_run`; `phone_handoff` called directly only. No `Phone.*` shards. Approvals, read-only refusal, `UNDECLARABLE` and `never_untrusted` as `desktop`'s.
-- **One engine in the node's process**, with one session per phone (tunnel, display stream, input), its operations serialized. The tunnel's TCP/IP stack is in the process too: no root, no network interface.
+- **One engine in the node's process**, with one session per phone, its operations serialized. The tunnel's TCP/IP stack is in the process too: no root, no network interface.
 - **Input delivery is apart from `phone_act`** (the spike's `Input` trait): CoreDevice's touchscreen is one backend; a Bluetooth mouse and keyboard could be another. A backend says that a touch was *sent*; only a capture taken after says that it landed.
-- **The phone is in its owner's hands.** Unlike a window, a phone's screen changes under the agent whenever its user picks it up, and a tap goes to whatever is there. So `phone_act` names the capture it was aimed at, captures again just before the input, and sends nothing when the screen is another one. The spike learned this by doing it wrong: its user opened another app between a capture and a tap, and the tap went there. The time from that last capture to the touch stays open; the display stream's own frames could shorten it.
+- **Taps go without the display stream** (proposal, from the measurements below): it is not needed for them, so nothing has to be kept alive, and a lost link leaves nothing streaming. It stays an option for watching the screen, and for any phone or kind of input found to need it.
 - **USB first.** Wi-Fi and the accessibility tree come later.
 - **Setup is the user's:** trust the computer, turn on Developer Mode (it restarts the phone), and the developer image. Pairing records stay where the system keeps them. Apple's image is not redistributed: Xcode's copy is used where there is one; elsewhere its source is open.
 
-**Dependency:** `idevice` 0.1.68 as released, not the forks of it and of `jktcp` that iphone-control uses. The release has every service needed, and all that ran below ran on it. The forks' fixes that could matter here (a pending connect that freezes the tunnel, flow control, a cap on tunnel writes) are the reason to look again if long sessions stall.
+**Hazard: a notification banner takes the tap.** A banner can appear over the target at any moment, and a tap near the top of the screen then opens another app. It happened in the spike: a tap aimed at the first app's top right corner opened another app from its notification. The user may also pick the phone up and change the screen. A capture just before the tap narrows the gap and does not close it: 0.69 to 0.80 s passed from asking for that capture to sending the tap, nearly all of it the capture. Proposed handling:
+
+1. `phone_act` names the capture it was aimed at, captures again, and sends nothing when the screen is another one. A change at the top alone is waited out for a limited time, then reported.
+2. Points in the top fifth of the screen, where banners show, are refused by default, with a reason that names other ways: open the app directly, scroll the target down, or hand off to the user. An explicit option allows one, and the approval says so.
+3. After each action, a capture. When the screen is another app's, the engine stops: no further input, no attempt to undo, and the agent tells the user what was tapped. A script's next `phone_act` is refused until a new `phone_capture`.
+4. The skill suggests that the user turn on a Focus for long work. The agent never changes it.
+5. Later: the stream's frames would show a banner sooner than a capture does, and the accessibility tree could name the app in front. Neither closes the gap either.
+
+**Dependency:** `idevice` 0.1.68 as released, not the forks of it and of `jktcp` that iphone-control uses: all that ran below ran on it. The forks' fixes that could matter here (a pending connect that freezes the tunnel, flow control, a cap on tunnel writes) are the reason to look again if long sessions stall.
 
 **Ran on hardware** (one iPhone 17 Pro, iOS 27.2.1, USB, a Mac with Xcode 27.2, 2026-12-24):
 
-- Pairing, version, lock state, Developer Mode and the installed image are read. The phone is listed twice when Wi-Fi is on too (USB and network).
-- Tunnel open in 65 to 121 ms, beside Xcode's own.
-- A screenshot (PNG, 1206x2622) in 0.75 to 0.86 s, without the display stream. Opening an app works.
-- The display stream starts in 272 ms; with RTCP feedback, 36 frames in its 0.74 s, and it stops cleanly (the phone then reports no session).
-- Xcode's copy of the image parses, and the phone gives its personalization identifiers.
+- **Taps land, with the stream and without it.** Calculator's digit keys, the digit changing from tap to tap, each tap on a tunnel of its own: 14 of 14 registered, and the number shown held the digits sent, in order.
+
+  | Display stream | Landed |
+  |---|---|
+  | none | 7 of 7 |
+  | read, with RTCP feedback | 4 of 4 |
+  | read, no feedback | 2 of 2 |
+  | open, never read | 1 of 1 |
+
+  For the taps without a stream the phone listed no media session before or just after the tap, and the first two came before the run had opened any. Three controls without a tap changed nothing. idevice and iphone-control say that input is dropped without the stream; for touches on this phone and version that is not so. Keys and buttons, which take another service, were not tried.
+- Before that run, one uncontrolled observation agreed: the tap that opened another app from its notification was sent without the stream (from the captures and the user's account).
+- The check before the tap held taps back while something covered the top of the screen, once for seven looks, 2 s apart, and the run went on after.
+- **A link broken inside the process** (the connections to usbmuxd cut, or stalled), once each: a cut shows at once, a stall after 8 s (`jktcp`'s limit on connecting). A new tunnel and stream gave a frame in 0.39 and 0.27 s. **The phone did not close the old stream by itself:** it still listed its two sessions on reconnecting. Starting a stream and stopping it (`stopAll`) left none. So a session that uses the stream must, on reconnecting, stop what an earlier one left; how long the phone would keep it is not known.
+- Tunnel open in 61 to 121 ms, beside Xcode's own. A screenshot (PNG, 1206x2622) in 0.69 to 0.86 s, without the stream. Opening an app works. The stream starts in about 0.27 s.
+- Pairing, version, lock state, Developer Mode and the installed image are read. The phone can be listed twice, on USB and on Wi-Fi. Xcode's copy of the image parses, and the phone gives its personalization identifiers.
 
 **Unverified:**
 
-- **Whether a tap lands, with the stream or without it.** Taps were sent both ways without an error, but the phone was in use and the captures prove nothing either way. That input is dropped without the stream is what idevice and iphone-control say.
-- Whether RTCP feedback is needed, or only the open stream.
+- A real unplug and replug: usbmuxd then loses the device too.
 - Installing the image: it was there already, so Apple's signing server was never asked. `idevice` asks it over plain HTTP.
-- Recovery from a lost connection, and a real unplug and replug, in particular whether the phone goes on streaming.
-- What the stream costs: battery, heat, auto-lock, any effect on the phone's sound (it starts an audio stream first).
-- Linux, Wi-Fi, other phones, landscape.
+- Swipes, text, keys and buttons; any of them without the stream.
+- Whether taps land without the stream when Xcode is not installed, or on other phones and versions.
+- A long stream: battery, heat, auto-lock, any effect on the phone's sound (it starts an audio stream first).
+- Linux, Wi-Fi, landscape.
 
 ## 3. Effect on the Otter requirements
 

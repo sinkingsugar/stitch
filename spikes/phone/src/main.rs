@@ -6,6 +6,7 @@ mod input;
 mod relay;
 mod screen;
 mod stream;
+mod trial;
 
 use std::{
   path::Path,
@@ -16,6 +17,7 @@ use std::{
 use device::{Result, Tunnel, limit};
 use idevice::usbmuxd::UsbmuxdAddr;
 use input::{CoreDeviceHid, Input, Point};
+use screen::Screen;
 use stream::Care;
 
 const USAGE: &str = "phone-spike <command>
@@ -28,6 +30,10 @@ const USAGE: &str = "phone-spike <command>
                               a tap at fractions of the screen, sent only while
                               the screen is as in expected.png; care is none (no
                               stream), unread, nofeedback or feedback
+  trial <reference.png> <out.png>
+                              the controlled run on Calculator's digit keys
+  clear <reference.png> <out.png>
+                              Calculator's clear key
   hold <care> <seconds>       keep the stream open and count what comes
   status                      whether the phone has a media stream open
   recover <cut|stall>         break the link with the stream open, then open it again";
@@ -57,6 +63,8 @@ async fn main() -> Result<()> {
       unlocked().await?;
       tap(at, care(how)?, expected, out).await
     }
+    ["trial", reference, out] => trial::run(reference, out).await,
+    ["clear", reference, out] => trial::clear(reference, out).await,
     ["hold", how, secs] => hold(care(how)?.ok_or("needs a stream")?, secs.parse()?).await,
     ["status"] => status(&mut connect().await?).await,
     ["recover", how @ ("cut" | "stall")] => recover(how == "stall").await,
@@ -172,7 +180,7 @@ fn report(stream: &stream::Stream) {
 /// the screen is still that one, so not into an app the user just opened.
 /// What the screen shows instead is not saved.
 async fn tap(at: Point, care: Option<Care>, expected: &str, out: &str) -> Result<()> {
-  let expected = std::fs::read(expected)?;
+  let expected = Screen::decode(&std::fs::read(expected)?)?;
   let mut tunnel = connect().await?;
   let stream = match care {
     Some(care) => {
@@ -191,8 +199,8 @@ async fn tap(at: Point, care: Option<Care>, expected: &str, out: &str) -> Result
   };
   let sent = async {
     let mut input = CoreDeviceHid::open(&mut tunnel).await?;
-    let before = tunnel.screenshot().await?;
-    let off = screen::difference(&expected, &before)?;
+    let before = Screen::decode(&tunnel.screenshot().await?)?;
+    let off = screen::difference(&expected, &before, screen::below_status_bar);
     if off > screen::SAME {
       return Err(
         format!(
@@ -205,7 +213,8 @@ async fn tap(at: Point, care: Option<Care>, expected: &str, out: &str) -> Result
     input.tap(at).await?;
     tokio::time::sleep(Duration::from_millis(800)).await;
     let after = tunnel.screenshot().await?;
-    Ok::<_, device::Error>((screen::difference(&before, &after)?, after))
+    let changed = screen::difference(&before, &Screen::decode(&after)?, screen::below_status_bar);
+    Ok::<_, device::Error>((changed, after))
   }
   .await;
   if let Some(stream) = stream {
