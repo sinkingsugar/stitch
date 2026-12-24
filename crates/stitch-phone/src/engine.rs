@@ -16,6 +16,9 @@ use crate::{App, Backend, Check, Input, Link, Point, Result};
 
 /// A session unused this long is closed.
 const IDLE: Duration = Duration::from_secs(60);
+/// How old the last look may be when the input goes out: later (a slow disk,
+/// a busy machine), it does not.
+const FRESH: Duration = Duration::from_secs(3);
 /// How long a banner over the screen is waited out, and between looks.
 const BANNER_WAIT: Duration = Duration::from_secs(15);
 const BANNER_LOOK: Duration = Duration::from_millis(1500);
@@ -159,28 +162,36 @@ impl Engine {
   /// `file`: what has to outlive the process.
   pub fn new(backend: Arc<dyn Backend>, file: Option<PathBuf>) -> Arc<Self> {
     let kept = Kept::open(file);
-    let (sent, left) = match &kept {
-      Ok(k) => k.read(|s| (s.sent.clone(), !s.streaming.is_empty())),
-      Err(_) => (Vec::new(), false),
-    };
-    let engine = Arc::new(Engine {
+    let sent = kept
+      .as_ref()
+      .map_or(Vec::new(), |k| k.read(|s| s.sent.clone()));
+    Arc::new(Engine {
       backend,
       phones: Mutex::default(),
       kept,
-      before: Mutex::new(sent.into_iter().map(|c| (c, None)).collect()),
+      before: Mutex::new(sent.into_iter().map(|(c, _)| (c, None)).collect()),
       made: AtomicU64::new(0),
-    });
-    // A stream the last process left: stopped, when its phone is here.
-    if left && let Ok(rt) = tokio::runtime::Handle::try_current() {
-      let engine = engine.clone();
-      rt.spawn(async move {
-        for phone in engine.phones().await.unwrap_or_default() {
-          let mut s = phone.session.lock().await;
+    })
+  }
+
+  /// Stops a display stream that the node left on a phone when it stopped,
+  /// if the phone is here.
+  pub fn tidy(self: &Arc<Self>) {
+    if !self
+      .kept()
+      .is_ok_and(|k| k.read(|s| !s.streaming.is_empty()))
+    {
+      return;
+    }
+    let engine = self.clone();
+    tokio::spawn(async move {
+      for phone in engine.phones().await.unwrap_or_default() {
+        let mut s = phone.session.lock().await;
+        if engine.free(&phone).is_ok() {
           engine.stop_stream(&phone, &mut s).await;
         }
-      });
-    }
-    engine
+      }
+    });
   }
 
   fn kept(&self) -> Result<&Kept> {
@@ -209,7 +220,7 @@ impl Engine {
 
   /// Stops the display stream a lost session left, by opening another.
   async fn stop_stream(&self, phone: &Phone, s: &mut Session) {
-    if s.link.is_some() || !self.streaming(phone) || self.free(phone).is_err() {
+    if s.link.is_some() || !self.streaming(phone) {
       return;
     }
     if let Ok(link) = self.backend.open(&phone.udid, true).await {
@@ -322,7 +333,7 @@ impl Engine {
   pub async fn capture(self: &Arc<Self>, target: Option<&str>, who: &Who) -> Result<Shot> {
     let phone = self.phone(target).await?;
     let mut s = phone.session.lock().await;
-    let (screen, shown) = self.look(&phone, &mut s, None).await?;
+    let (screen, shown, _) = self.look(&phone, &mut s, None).await?;
     Ok(self.remember(&phone, who, screen, shown))
   }
 
@@ -443,17 +454,17 @@ impl Engine {
     let phone = &plan.phone;
     let mut s = phone.session.lock().await;
     let deadline = Instant::now() + BANNER_WAIT;
-    loop {
+    let at = loop {
       if dropped.load(SeqCst) {
         return Err("stopped: nothing was sent".into());
       }
-      let (now, _) = self.look(phone, &mut s, Some(&plan.input)).await?;
+      let (now, _, at) = self.look(phone, &mut s, Some(&plan.input)).await?;
       if !plan.points.is_empty() && now.sideways() {
         return Err(SIDEWAYS.into());
       }
-      let Some(aimed) = &plan.aimed else { break };
+      let Some(aimed) = &plan.aimed else { break at };
       match aimed.screen.compare(&now, &plan.points) {
-        Now::Same => break,
+        Now::Same => break at,
         Now::Top if Instant::now() < deadline => tokio::time::sleep(BANNER_LOOK).await,
         Now::Top => {
           return Err(format!(
@@ -473,7 +484,7 @@ impl Engine {
           ));
         }
       }
-    }
+    };
     // Taken or stopped while looking, or taken and given back since it was
     // planned.
     self.free(phone)?;
@@ -482,14 +493,20 @@ impl Engine {
         "nothing was sent: the user had the phone since. {AGAIN}"
       ));
     }
-    if dropped.load(SeqCst) {
-      return Err("stopped: nothing was sent".into());
-    }
     // Written down before it is sent: a node that stops from here on does
     // not send it again.
     let noted = self.kept()?.change(|s| s.note(plan.who.call()));
     noted.map_err(|e| format!("nothing was sent: {e}"))?;
     let go = || !dropped.load(SeqCst) && self.free(phone).is_ok();
+    // Last, since writing takes its time.
+    if !go() {
+      return Err("stopped, or the user took the phone: nothing was sent".into());
+    }
+    if at.elapsed() > FRESH {
+      return Err(format!(
+        "nothing was sent: this computer took too long after the last look. {AGAIN}"
+      ));
+    }
     let link = s.link.as_mut().ok_or("the session closed")?;
     if let Err(e) = link.send(&plan.input, &go).await {
       // Never sent again: it may have arrived.
@@ -501,7 +518,7 @@ impl Engine {
     }
     tokio::time::sleep(settle).await;
     let looked = self.look(phone, &mut s, None).await;
-    let after = looked.map(|(screen, shown)| self.remember(phone, &plan.who, screen, shown));
+    let after = looked.map(|(screen, shown, _)| self.remember(phone, &plan.who, screen, shown));
     Ok(Acted { after })
   }
 
@@ -513,32 +530,32 @@ impl Engine {
     phone: &Arc<Phone>,
     s: &mut Session,
     input: Option<&Input>,
-  ) -> Result<(Screen, screen::Shown)> {
+  ) -> Result<(Screen, screen::Shown, Instant)> {
     for again in [s.link.is_some(), false] {
       self.free(phone)?;
       let link = self.open(phone, s).await?;
       let looked = async {
         if let Some(input) = input {
-          if link.streams(input) {
-            self.set_streaming(phone, true)?;
-          }
-          link.ready(input).await?;
+          let mark = || self.set_streaming(phone, true);
+          link.ready(input, &mark).await?;
         }
+        let at = Instant::now();
         let png = link.screenshot().await?;
         // Whether it is locked is asked while the picture is read: as late
         // as it can be, at no cost.
         let read = tokio::task::spawn_blocking(move || screen::decode(&png));
-        Ok::<_, String>((read, link.locked().await?))
+        Ok::<_, String>((read, link.locked().await?, at))
       };
       match looked.await {
-        Ok((read, locked)) => {
+        Ok((read, locked, at)) => {
           s.busy = false;
           // Taken while it was made: not theirs to see.
           self.free(phone)?;
           if locked {
             return Err("the phone is locked: ask the user to unlock it (nothing here can)".into());
           }
-          return read.await.map_err(|e| e.to_string())?;
+          let (screen, shown) = read.await.map_err(|e| e.to_string())??;
+          return Ok((screen, shown, at));
         }
         Err(e) => {
           s.lost();
@@ -578,8 +595,9 @@ impl Engine {
           });
         }
       };
-      s.link = Some(link);
+      // Before it is kept: failing here, the session is not left open.
       self.set_streaming(phone, false)?;
+      s.link = Some(link);
     }
     self.keep(phone, s);
     s.busy = true;
@@ -599,7 +617,9 @@ impl Engine {
       let mut s = phone.session.lock().await;
       if s.used == Some(now) {
         engine.close(&phone, &mut s).await;
-        engine.stop_stream(&phone, &mut s).await;
+        if engine.free(&phone).is_ok() {
+          engine.stop_stream(&phone, &mut s).await;
+        }
       }
     });
   }
@@ -659,6 +679,8 @@ impl Engine {
     let closing = tokio::spawn(async move {
       let mut s = phone.session.lock().await;
       engine.close(&phone, &mut s).await;
+      // The user is not asked before this is over.
+      engine.stop_stream(&phone, &mut s).await;
       phone.seen.lock().expect("seen lock").clear();
     });
     closing.await.map_err(|e| e.to_string())?;
@@ -668,14 +690,13 @@ impl Engine {
   /// The user gave the phone back; false when it was handed to them again
   /// since, and the answer to that is what counts.
   pub fn hand_back(&self, phone: &str, token: &str) -> Result<bool> {
-    let kept = self.kept()?;
-    if kept.read(|s| s.held.get(phone).is_some_and(|t| t != token)) {
-      return Ok(false);
-    }
-    kept.change(|s| {
-      s.held.remove(phone);
-    })?;
-    Ok(true)
+    self.kept()?.change(|s| {
+      let ours = s.held.get(phone).is_none_or(|t| t == token);
+      if ours {
+        s.held.remove(phone);
+      }
+      ours
+    })
   }
 }
 

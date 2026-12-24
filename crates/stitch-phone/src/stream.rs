@@ -16,8 +16,8 @@ use idevice::core_device::{
 use idevice::tcp::handle::UdpSocketHandle;
 use tokio::sync::oneshot;
 
-use crate::Result;
 use crate::usb::{Tunnel, connect, limit};
+use crate::{Mark, Result};
 
 /// What Device Hub sends; the device's own mask gives an invalid video
 /// configuration (idevice's note).
@@ -42,7 +42,7 @@ pub(crate) async fn stop_left(tunnel: &mut Tunnel) -> Result<()> {
 /// Audio first (it sets the screen-sharing session up), then video in the
 /// same session; returns once pictures come. When any of it fails, what did
 /// start is stopped.
-pub(crate) async fn start(tunnel: &mut Tunnel) -> Result<Stream> {
+pub(crate) async fn start(tunnel: &mut Tunnel, streaming: Mark<'_>) -> Result<Stream> {
   let mut client: Client = connect(tunnel, "display stream").await?;
   // Stopping ours stops every one: none is started beside another's.
   let status = limit(
@@ -96,6 +96,7 @@ pub(crate) async fn start(tunnel: &mut Tunnel) -> Result<Stream> {
     PRIMARY_DISPLAY,
     session,
   );
+  streaming()?;
   let (first, came) = oneshot::channel();
   let started = async {
     limit(

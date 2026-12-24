@@ -26,6 +26,9 @@ pub use keys::{Button, Key};
 pub type Result<T> = std::result::Result<T, String>;
 pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Writes down that a display stream is about to start.
+pub type Mark<'a> = &'a (dyn Fn() -> Result<()> + Sync);
+
 /// Whether to go on with an input.
 pub type Go<'a> = &'a (dyn Fn() -> bool + Sync);
 
@@ -97,10 +100,10 @@ pub trait Link: Send {
   fn screenshot(&mut self) -> Fut<'_, Result<Vec<u8>>>;
   /// Opens what `input` goes through, so that sending it is quick. Sends
   /// nothing: safe to repeat.
-  fn ready<'a>(&'a mut self, input: &'a Input) -> Fut<'a, Result<()>>;
-  /// Whether `ready` opens a display stream for `input`, which goes on on
-  /// the phone when the link is lost.
-  fn streams(&self, input: &Input) -> bool;
+  ///
+  /// It calls `streaming` just before it starts a display stream, which goes
+  /// on on the phone when the link is lost; and starts none when that fails.
+  fn ready<'a>(&'a mut self, input: &'a Input, streaming: Mark<'a>) -> Fut<'a, Result<()>>;
   /// Sends `input`, once. `Ok` says that it was sent, not that it landed; an
   /// error does not say that it was not. A long one stops at the next whole
   /// key when `go` says no.

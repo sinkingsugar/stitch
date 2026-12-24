@@ -250,6 +250,10 @@ async fn act(
     .await?;
   let said = describe(plan.input(), &at);
   let phone = plan.phone().to_owned();
+  let typed = match plan.input() {
+    Input::Text(t) => Some(format!("{} characters typed", t.chars().count())),
+    _ => None,
+  };
   // Fail closed: without yolo and nobody to ask, nothing is sent.
   if !ctx.asker.yolo {
     let Some(approver) = &ctx.asker.approver else {
@@ -271,10 +275,7 @@ async fn act(
   // The screen is checked after the answer, however long it took.
   let done = engine.act(plan, settle).await?;
   // The user saw the text in the question; it is not said again.
-  let said = match input.get("text").and_then(Value::as_str) {
-    Some(t) if at.is_empty() => format!("{} characters typed", t.chars().count()),
-    _ => said,
-  };
+  let said = typed.unwrap_or(said);
   let after = match done.after {
     Ok(shot) => {
       let before = format!("Sent to `{phone}`: {said}. Look whether it did what you meant. Now");
@@ -297,8 +298,7 @@ fn tag() -> String {
   static ASKED: AtomicU64 = AtomicU64::new(0);
   let n = ASKED.fetch_add(1, Relaxed);
   let now = jiff::Timestamp::now().as_millisecond();
-  let hash = blake3::hash(format!("{now} {n}").as_bytes());
-  format!("[{}]", &hash.to_hex()[..6])
+  format!("[{now:x}-{n}]")
 }
 
 async fn handoff(
@@ -367,7 +367,7 @@ mod tests {
   use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 
   use serde_json::json;
-  use stitch_phone::{App, Backend, Check, Found, Fut, Go, Link};
+  use stitch_phone::{App, Backend, Check, Found, Fut, Go, Link, Mark};
 
   use super::*;
   use crate::tools::{Asker, Decision};
@@ -400,11 +400,8 @@ mod tests {
       img.write_to(&mut out, image::ImageFormat::Png).unwrap();
       Box::pin(async { Ok(out.into_inner()) })
     }
-    fn ready<'a>(&'a mut self, _: &'a Input) -> Fut<'a, Result<(), String>> {
+    fn ready<'a>(&'a mut self, _: &'a Input, _: Mark<'a>) -> Fut<'a, Result<(), String>> {
       Box::pin(async { Ok(()) })
-    }
-    fn streams(&self, _: &Input) -> bool {
-      false
     }
     fn send<'a>(&'a mut self, input: &'a Input, _: Go<'a>) -> Fut<'a, Result<(), String>> {
       self.0.0.lock().unwrap().push(input.clone());

@@ -37,10 +37,16 @@ pub struct Phones {
 impl Phones {
   pub fn new(settings: PhoneSettings, data: &Path) -> Self {
     let file = data.join("phone").join("state.json");
-    Phones {
+    let usb = std::sync::Arc::new(stitch_phone::usb::Usb);
+    let phones = Phones {
       enabled: settings.enabled,
-      engine: stitch_phone::Engine::new(std::sync::Arc::new(stitch_phone::usb::Usb), Some(file)),
+      engine: stitch_phone::Engine::new(usb, Some(file)),
+    };
+    // Off, it reaches for no phone.
+    if phones.offered() {
+      phones.engine.tidy();
     }
+    phones
   }
 
   /// Whether the skill and its tools are here.

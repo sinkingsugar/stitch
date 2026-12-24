@@ -10,7 +10,9 @@ use idevice::core_device::hid::{
   ButtonState, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
   UniversalHidServiceClient,
 };
-use idevice::core_device::{AppServiceClient, ImageFormat, ScreenCaptureServiceClient};
+use idevice::core_device::{
+  AppServiceClient, DisplayServiceClient, ImageFormat, ScreenCaptureServiceClient,
+};
 use idevice::core_device_proxy::CoreDeviceProxy;
 use idevice::cryptexd::{Cryptex1Assets, CryptexdClient, install_ddi};
 use idevice::lockdown::LockdownClient;
@@ -22,9 +24,10 @@ use idevice::{IdeviceError, IdeviceService, ReadWrite, RsdService};
 
 use crate::keys::{LEFT_SHIFT, key_of};
 use crate::stream::{self, Stream};
-use crate::{App, Backend, Check, Found, Fut, Go, Input, Link, MIN_IOS, Point, Result};
+use crate::{App, Backend, Check, Found, Fut, Go, Input, Link, MIN_IOS, Mark, Point, Result};
 
 const LABEL: &str = "stitch";
+const NO_ANSWER: &str = "no answer";
 /// The developer image, among the cryptexes a phone has.
 const IMAGE: &str = "com.apple.MobileAsset.DDI";
 /// HID's Consumer page, which has the phone's buttons.
@@ -42,7 +45,7 @@ pub(crate) async fn limit<T, E: std::fmt::Display>(
   match tokio::time::timeout(Duration::from_secs(secs), step).await {
     Ok(Ok(v)) => Ok(v),
     Ok(Err(e)) => Err(format!("{what}: {e}")),
-    Err(_) => Err(format!("{what}: no answer in {secs} s")),
+    Err(_) => Err(format!("{what}: {NO_ANSWER} in {secs} s")),
   }
 }
 
@@ -141,7 +144,13 @@ async fn lockdown(provider: &UsbmuxdProvider) -> std::result::Result<LockdownCli
   let connected = limit("connection", 5, connecting).await;
   let mut client = connected.map_err(NoSession::Failed)?;
   let pairing = limit("pairing record", 5, provider.get_pairing_file()).await;
-  let pairing = pairing.map_err(NoSession::Unpaired)?;
+  let pairing = pairing.map_err(|e| {
+    if e.contains(NO_ANSWER) {
+      NoSession::Failed(e)
+    } else {
+      NoSession::Unpaired(e)
+    }
+  })?;
   match tokio::time::timeout(Duration::from_secs(5), client.start_session(&pairing)).await {
     Ok(Ok(_)) => Ok(client),
     Ok(Err(IdeviceError::InvalidHostID)) => Err(NoSession::Unpaired("the phone forgot it".into())),
@@ -285,6 +294,8 @@ async fn checks(usb: &Usb, udid: &str) -> Vec<Check> {
       ScreenCaptureServiceClient::<Io>::rsd_service_name(),
       UniversalHidServiceClient::<Io>::rsd_service_name(),
       AppServiceClient::<Io>::rsd_service_name(),
+      IndigoHidClient::<Io>::rsd_service_name(),
+      DisplayServiceClient::<Io>::rsd_service_name(),
     ];
     let has = |s: &std::borrow::Cow<str>| tunnel.rsd.services.contains_key(s.as_ref());
     Ok::<_, String>((image, services.iter().all(has)))
@@ -519,7 +530,7 @@ impl Link for Wire {
     })
   }
 
-  fn ready<'a>(&'a mut self, input: &'a Input) -> Fut<'a, Result<()>> {
+  fn ready<'a>(&'a mut self, input: &'a Input, streaming: Mark<'a>) -> Fut<'a, Result<()>> {
     Box::pin(async move {
       match input {
         Input::Launch(_) => {
@@ -528,7 +539,7 @@ impl Link for Wire {
         Input::Tap(_) | Input::LongPress(..) | Input::Swipe(..) => self.arrived().await?,
         Input::Text(_) | Input::Key(_) | Input::Button(_) => {
           if needs_stream(input) && self.stream.is_none() {
-            self.stream = Some(stream::start(&mut self.tunnel).await?);
+            self.stream = Some(stream::start(&mut self.tunnel, streaming).await?);
           }
           if self.keys.is_none() {
             client!(self.keys, "keys");
@@ -539,10 +550,6 @@ impl Link for Wire {
       }
       Ok(())
     })
-  }
-
-  fn streams(&self, input: &Input) -> bool {
-    needs_stream(input)
   }
 
   fn send<'a>(&'a mut self, input: &'a Input, go: Go<'a>) -> Fut<'a, Result<()>> {

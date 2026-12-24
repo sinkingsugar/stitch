@@ -2,7 +2,7 @@ use std::sync::atomic::AtomicUsize;
 
 use super::*;
 use crate::screen::tests::png;
-use crate::{Found, Fut, Go};
+use crate::{Found, Fut, Go, Mark};
 
 /// A phone in memory. Its screen is a flat shade with, on a banner, a
 /// lighter band at the top.
@@ -20,6 +20,7 @@ struct Fake {
   fail_send: AtomicBool,
   /// Input takes a display stream.
   streaming: AtomicBool,
+  others_stream: AtomicBool,
   /// Each session opened, and whether it stopped a stream left before.
   opened: Mutex<Vec<bool>>,
   closed: AtomicUsize,
@@ -70,11 +71,16 @@ impl Link for Fakes {
       }))
     })
   }
-  fn streams(&self, _: &Input) -> bool {
-    self.0.streaming.load(SeqCst)
-  }
-  fn ready<'a>(&'a mut self, _: &'a Input) -> Fut<'a, Result<()>> {
-    Box::pin(async { Ok(()) })
+  fn ready<'a>(&'a mut self, _: &'a Input, streaming: Mark<'a>) -> Fut<'a, Result<()>> {
+    Box::pin(async {
+      if self.0.others_stream.load(SeqCst) {
+        return Err("another program is showing the screen".into());
+      }
+      if self.0.streaming.load(SeqCst) {
+        streaming()?;
+      }
+      Ok(())
+    })
   }
   fn send<'a>(&'a mut self, input: &'a Input, go: Go<'a>) -> Fut<'a, Result<()>> {
     Box::pin(async move {
@@ -348,9 +354,16 @@ async fn a_phone_in_its_users_hands_is_left_alone_until_handed_back() {
   assert!(b.fake.sent.lock().unwrap().is_empty());
   assert!(b.engine().capture(None, &me).await.is_ok());
   // Whether someone has it is not known: nobody touches it.
-  std::fs::write(b.file(), "{").unwrap();
-  let err = b.engine().capture(None, &me).await.unwrap_err();
-  assert!(err.contains("cannot be read"), "{err}");
+  for bad in [
+    "{",
+    "{}",
+    "[]",
+    r#"{"version":2,"held":{},"streaming":[],"sent":[]}"#,
+  ] {
+    std::fs::write(b.file(), bad).unwrap();
+    let err = b.engine().capture(None, &me).await.unwrap_err();
+    assert!(err.contains("cannot be read"), "{bad}: {err}");
+  }
 }
 
 #[tokio::test(start_paused = true)]
@@ -397,9 +410,39 @@ async fn a_display_stream_is_not_left_running() {
   let shot = e.capture(None, &me).await.unwrap();
   let done = tap(&e, &me, &shot.id, 437.0).await.unwrap();
   assert!(done.after.is_ok());
-  let _next = b.engine();
+  b.engine().tidy();
   tokio::time::sleep(Duration::from_secs(1)).await;
   assert_eq!(opened(), [false, false, true, false, true]);
+}
+
+/// Stopping ours would stop theirs.
+#[tokio::test(start_paused = true)]
+async fn another_programs_display_stream_is_not_stopped() {
+  let b = Bench::new();
+  let e = b.engine();
+  let me = who("t");
+  let shot = e.capture(None, &me).await.unwrap();
+  b.fake.streaming.store(true, SeqCst);
+  b.fake.others_stream.store(true, SeqCst);
+  assert!(tap(&e, &me, &shot.id, 437.0).await.is_err());
+  tokio::time::sleep(IDLE * 2).await;
+  b.engine().tidy();
+  tokio::time::sleep(Duration::from_secs(1)).await;
+  assert!(!b.fake.opened.lock().unwrap().contains(&true));
+}
+
+/// The user is asked only once nothing shows the screen any more.
+#[tokio::test(start_paused = true)]
+async fn a_stream_lost_while_typing_is_stopped_before_the_phone_is_theirs() {
+  let b = Bench::new();
+  let e = b.engine();
+  let me = who("t");
+  let shot = e.capture(None, &me).await.unwrap();
+  b.fake.streaming.store(true, SeqCst);
+  b.fake.fail_send.store(true, SeqCst);
+  assert!(tap(&e, &me, &shot.id, 437.0).await.is_err());
+  e.hand_over(None).await.unwrap();
+  assert_eq!(b.fake.opened.lock().unwrap().last(), Some(&true));
 }
 
 #[tokio::test(start_paused = true)]
