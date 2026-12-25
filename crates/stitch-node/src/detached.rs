@@ -1987,10 +1987,11 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
   // A folder's files as other nodes left them, before it reads them; what
   // it changes, published when it ends (design §2.16). A phone's project
   // cloned first, so its directory is the place's. A project with no
-  // checkout here: found first without asking; if still missing, the
-  // detached thread record is published up front so `checkout::ensure` can
-  // ask to clone inside the spawned task (never blocking `spawn`).
-  let has_checkout = crate::checkout::find_only(s, &place).await?;
+  // checkout here (and with tools): found first without asking; if still
+  // missing, the detached thread record is published up front so
+  // `checkout::ensure` can ask to clone inside the spawned task (never
+  // blocking `spawn`).
+  let has_checkout = spec.no_tools || crate::checkout::find_only(s, &place).await?;
   let folder_turn = if has_checkout {
     Some(crate::folders::turn(s, &place, Some(&id)).await)
   } else {
@@ -2127,13 +2128,32 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       (None, None) => spec.parent.as_ref().map(|p| format!("thread {p}")),
     };
     let mut tx = Some(tx);
+    let mut place_off = place_off;
     // What its steps spend from here (`left_after`).
     let since = jiff::Timestamp::now();
     let (start, selection, post_clone_context) = if pre_published {
       if let Some(tx) = tx.take() {
         let _ = tx.send(id.clone());
       }
+      // A cancel written right after the record was published before this
+      // task registered: honour it without asking to clone.
+      let cancelled_already = || {
+        s2.state()
+          .index
+          .lock()
+          .expect("index lock")
+          .sources(kinds::REPORT, "thread", &id, None)
+          .unwrap_or_default()
+          .iter()
+          .any(|r| r.fields.get("outcome").and_then(Value::as_str) == Some("cancelled"))
+      };
+      if cancelled_already() {
+        return;
+      }
       if let Err(e) = crate::checkout::ensure(&s2, &place, Some(&id), Some(&root)).await {
+        if cancelled_already() {
+          return;
+        }
         let state = s2.state();
         let ctx = ChatContext {
           node: &state.node,
@@ -2147,6 +2167,21 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
         let e = chat::failed_before_call(&ctx, &id, &from_str, &spec.goal, &spec.attachments, e);
         finish(&s2, &root, &id, Err(e), since).await;
         return;
+      }
+      if cancelled_already() {
+        return;
+      }
+      // Re-check place memory settings now that the checkout exists on disk
+      // (a `memory = false` in its `.stitch/settings.toml` wins over `remember`).
+      if spec.remember && !place_off && s2.place_memory_off(&place) && !s2.memory.is_switched(&id) {
+        if let Err(e) = s2.memory.switch(s2.state(), &root, &id, false, spec.recall) {
+          eprintln!("thread {id}: memory switch after clone failed: {e}");
+        } else {
+          place_off = true;
+          eprintln!(
+            "thread {id}: out of memory, as its place's `memory = false` says (after clone)"
+          );
+        }
       }
       _folder_turn = Some(crate::folders::turn(&s2, &place, Some(&id)).await);
       let start = s2.start_dir(&place, spec.cwd.as_deref().map(Path::new), Some(&id));
@@ -3975,6 +4010,50 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
       let Ok((root, place)) = s.thread_place(&t.id) else {
         return;
       };
+      let no_tools = t.fields.get("tools").and_then(Value::as_bool) == Some(false);
+      // A project thread resumed after a restart (including one stopped while
+      // waiting for its clone approval) must still have its checkout before
+      // running — never silently fall back to the home directory (design §2.3).
+      if !no_tools
+        && let Err(e) = crate::checkout::ensure(&s, &place, Some(&t.id), Some(&root)).await
+      {
+        let state = s.state();
+        let ctx = ChatContext {
+          node: &state.node,
+          root: &root,
+          index: &state.index,
+          blobs: &state.blobs,
+        };
+        let goal = t
+          .fields
+          .get("goal")
+          .and_then(Value::as_str)
+          .unwrap_or_default();
+        let from = root
+          .read_record(&t.id)
+          .ok()
+          .and_then(|r| {
+            r.refs
+              .first("spawned-by")
+              .map(|p| format!("thread {}", p.id))
+          })
+          .unwrap_or_else(|| format!("user@{}", state.node));
+        let e = chat::failed_before_call(&ctx, &t.id, &from, goal, &[], e);
+        let to = reopened.as_ref().and_then(|r| r.to.clone());
+        let keep = reopened.as_ref().is_some_and(|r| r.keep);
+        finish_to(
+          &s,
+          &root,
+          &t.id,
+          Err(e),
+          to,
+          false,
+          keep,
+          jiff::Timestamp::now(),
+        )
+        .await;
+        return;
+      }
       let _folder_turn = crate::folders::turn(&s, &place, Some(&t.id)).await;
       // Its report goes to whoever started it (or the turn's sender);
       // those whose messages it took hear its reply too.

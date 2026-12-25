@@ -284,7 +284,7 @@ fn destination_parent(parents: &[PathBuf], home: Option<&Path>) -> Option<PathBu
 
 /// A path or URL as a POSIX shell reads it: as it is when it holds only
 /// safe characters, else in single quotes.
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
   let safe = !s.is_empty()
     && s
       .chars()

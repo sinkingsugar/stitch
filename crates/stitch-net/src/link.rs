@@ -832,6 +832,35 @@ impl Net {
     }
   }
 
+  /// Fetches one blob from a peer resumable via `GetBlobAt` (protocol v3),
+  /// continuing from any partial transfer kept in `blobs/tmp/partial-<hash>`,
+  /// and falling back to `GetBlob` if the peer only speaks v2.
+  pub async fn fetch_blob_resumable(&self, peer: EndpointAddr, hash: &BlobHash) -> Result<bool> {
+    let link = self.link(&peer, None).await.map_err(|e| match e {
+      AskError::Unreachable(why) => Error::Net(why),
+      AskError::Failed(e) => e,
+    })?;
+    let conn = link.conn.clone();
+    match get_blob_at(&self.state, &conn, hash).await {
+      Ok(got) => Ok(got),
+      Err(_) if !alive(&conn) => {
+        self.drop_link(&link.key, &conn);
+        // Retry once on a fresh link, resuming from what was already received.
+        let link = self.link(&peer, None).await.map_err(|e| match e {
+          AskError::Unreachable(why) => Error::Net(why),
+          AskError::Failed(e) => e,
+        })?;
+        match get_blob_at(&self.state, &link.conn, hash).await {
+          Ok(got) => Ok(got),
+          Err(Error::Protocol(_)) => self.fetch_blob(peer, hash).await,
+          Err(e2) => Err(refusal(&link.conn, e2)),
+        }
+      }
+      Err(Error::Protocol(_)) => self.fetch_blob(peer, hash).await,
+      Err(e) => Err(refusal(&conn, e)),
+    }
+  }
+
   /// Fetches one blob from whichever of `peers` holds it: all are asked
   /// at once (`find` bounds each answer, so a peer that is offline costs
   /// no more), and it comes from the first that has it, the others let

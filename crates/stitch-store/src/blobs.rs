@@ -70,7 +70,7 @@ impl BlobStore {
       .dir
       .join("tmp")
       .join(format!("{:016x}", rand::random::<u64>()));
-    let file = fs::File::create(&tmp).at(&tmp)?;
+    let file = open_private(&tmp, false)?;
     Ok(BlobWriter {
       store: self.clone(),
       tmp,
@@ -96,11 +96,7 @@ impl BlobStore {
       }
       Err(_) => 0,
     };
-    let file = fs::OpenOptions::new()
-      .create(true)
-      .append(true)
-      .open(&tmp)
-      .at(&tmp)?;
+    let file = open_private(&tmp, true)?;
     Ok(BlobWriter {
       store: self.clone(),
       tmp,
@@ -116,6 +112,12 @@ impl BlobStore {
     let _ = fs::remove_file(self.dir.join("tmp").join(format!("partial-{}", hash.hex())));
   }
 
+  /// Removes a blob from the store if present (used to clean up transient
+  /// transfer-only blobs that were not in the store beforehand).
+  pub fn remove(&self, hash: &BlobHash) {
+    let _ = fs::remove_file(self.path(hash));
+  }
+
   pub fn open_blob(&self, hash: &BlobHash) -> Result<fs::File> {
     let p = self.path(hash);
     fs::File::open(&p).at(&p)
@@ -128,6 +130,23 @@ impl BlobStore {
     hasher.update_reader(fs::File::open(&p).at(&p)?).at(&p)?;
     Ok(hasher.finalize() == hash.0)
   }
+}
+
+/// Opens a blob staging file with owner-only permissions (`0600` on Unix) so
+/// sensitive content hashed into the store is never world-readable.
+fn open_private(path: &Path, append: bool) -> Result<fs::File> {
+  let mut opts = fs::OpenOptions::new();
+  if append {
+    opts.create(true).append(true);
+  } else {
+    opts.create_new(true).write(true);
+  }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.mode(0o600);
+  }
+  opts.open(path).at(path)
 }
 
 /// A blob being written. Dropped without `finish`, it leaves nothing behind.

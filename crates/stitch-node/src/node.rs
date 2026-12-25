@@ -530,6 +530,8 @@ pub(crate) struct Shared {
   restart: Mutex<Option<Restart>>,
   /// Folder sync's locks and the turns it waits for.
   pub(crate) folder_sync: crate::folders::FolderSync,
+  /// Transient blobs newly staged by `TransferStage`, eligible for cleanup.
+  pub(crate) transfer_staged: crate::transfer::TransferStaged,
   /// A phone's clones of projects, one fetch at a time each.
   pub(crate) clones: crate::clones::Clones,
   /// Push notifications to the user's phones, when this node has a key.
@@ -3380,6 +3382,7 @@ async fn start_inner(
     shells_hold: Mutex::new(None),
     restart: Mutex::new(None),
     folder_sync: Default::default(),
+    transfer_staged: Default::default(),
     clones: Default::default(),
     pusher: Default::default(),
     #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
@@ -6014,7 +6017,10 @@ pub(crate) enum Question {
   /// Stage a file or directory on this node into its blob store for a direct
   /// transfer (`transfer::answer_stage`): `Reply::Lines` with
   /// `transfer::TransferManifest` as JSON.
-  TransferStage { path: String },
+  TransferStage {
+    path: String,
+    caller: Option<crate::transfer::TransferCaller>,
+  },
   /// Pull a staged transfer's blobs from `from_peer` (else the asking peer)
   /// and materialize them at `dest` (`transfer::answer_receive`):
   /// `Reply::Lines` with `transfer::TransferResult` as JSON.
@@ -6023,7 +6029,11 @@ pub(crate) enum Question {
     dest: String,
     overwrite: bool,
     from_peer: Option<String>,
+    caller: Option<crate::transfer::TransferCaller>,
   },
+  /// Remove transient blobs that `TransferStage` newly added to this node's
+  /// blob store (`transfer::answer_cleanup`): `Reply::Ok`.
+  TransferCleanup { hashes: Vec<[u8; 32]> },
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -6072,16 +6082,28 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
       role,
       place,
     }) => crate::elsewhere::answer_model_role(s, &action, &role, place.as_deref()).await,
-    Ok(Question::TransferStage { path }) => crate::transfer::answer_stage(s, &path).await,
+    Ok(Question::TransferStage { path, caller }) => {
+      crate::transfer::answer_stage(s, peer, &path, caller.as_ref()).await
+    }
     Ok(Question::TransferReceive {
       manifest,
       dest,
       overwrite,
       from_peer,
+      caller,
     }) => {
-      crate::transfer::answer_receive(s, peer, &manifest, &dest, overwrite, from_peer.as_deref())
-        .await
+      crate::transfer::answer_receive(
+        s,
+        peer,
+        &manifest,
+        &dest,
+        overwrite,
+        from_peer.as_deref(),
+        caller.as_ref(),
+      )
+      .await
     }
+    Ok(Question::TransferCleanup { hashes }) => crate::transfer::answer_cleanup(s, &hashes),
     Err(e) => Reply::Error(format!("a question this node does not know: {e}")),
   };
   postcard::to_stdvec(&reply).unwrap_or_default()
@@ -7690,8 +7712,20 @@ where
         cwd,
         overwrite,
       } => {
-        let res = crate::transfer::run(s, &from, &to, cwd.as_deref().map(Path::new), overwrite)
-          .await?;
+        if let Err(why) = crate::peer::the_user_alone(s, peer).await {
+          return Err(Error::Config(format!(
+            "{why}; agents should use the `transfer` tool instead of `stitch cp`"
+          )));
+        }
+        let res = crate::transfer::run(
+          s,
+          &from,
+          &to,
+          cwd.as_deref().map(Path::new),
+          overwrite,
+          None,
+        )
+        .await?;
         let json = serde_json::to_string(&res).map_err(|e| Error::Protocol(e.to_string()))?;
         Ok(Reply::Lines(vec![json]))
       }

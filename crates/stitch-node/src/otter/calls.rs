@@ -54,7 +54,7 @@ pub(crate) const NAME: &str = "Tool.Call";
 /// Tools a script may not call: `otter_run` (no recursion), and those that
 /// weave threads or wake this one later: their work outlives the script
 /// and belongs to the model's own turn.
-pub(crate) const REFUSED: [&str; 9] = [
+pub(crate) const REFUSED: [&str; 10] = [
   "otter_run",
   "spawn",
   "self_improve",
@@ -64,6 +64,7 @@ pub(crate) const REFUSED: [&str; 9] = [
   "wake_at",
   "schedule",
   "subscribe",
+  "transfer",
 ];
 
 /// Tools a script may not call because they wait on the user far longer

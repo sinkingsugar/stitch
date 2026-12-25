@@ -112,7 +112,7 @@ profile = { tools = ["notify", "support_*"], shards = ["+Http.Get"], effects = [
 
 Set with `profile` on the `subscribe` tool and on `schedule` create (`{tools, shards, effects, trusted}`), and on the CLI with `--tools a,b --shards '+X,-Y.*' --effects time --trusted` (or `--untrusted` for a profile with nothing but `event_reply`) on `stitch event subscribe` and `stitch schedule add`. Shown by `stitch event ls` and `stitch schedule show` (`profile: untrusted: tools event_reply, notify; shard effects none (pure)`).
 
-**Refused as it is set:** an untrusted profile may not allow what reaches past the turn: the shell group (the user's own CLI is a command away), the browser (the user's signed-in sessions), `spawn`, `send`, `cancel` (other threads, which no profile holds), `schedule`, `wake_at`, `subscribe` (later turns, new unprofiled subscriptions), `self_improve`, `commit_push`. A pattern or a group that takes any of them (`*`, `weave`) is refused too. Unknown keys, bad entries and unknown effect classes are refused. A trusted profile may name anything.
+**Refused as it is set:** an untrusted profile may not allow what reaches past the turn: the shell group (the user's own CLI is a command away), the browser (the user's signed-in sessions), `spawn`, `send`, `cancel` (other threads, which no profile holds), `schedule`, `wake_at`, `subscribe` (later turns, new unprofiled subscriptions), `self_improve`, `commit_push`, `transfer`. A pattern or a group that takes any of them (`*`, `weave`) is refused too. Unknown keys, bad entries and unknown effect classes are refused. A trusted profile may name anything.
 
 ### The ceiling
 

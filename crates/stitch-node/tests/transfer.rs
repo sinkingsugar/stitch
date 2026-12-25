@@ -188,13 +188,24 @@ async fn push_pull_directory_and_overwrite_between_paired_nodes() {
   assert_eq!(replaced.bytes, new_payload.len() as u64);
   assert_eq!(std::fs::read(&landed).unwrap(), new_payload);
 
-  // 3) Pull a nested directory (with a symlink skipped) from beta -> alpha.
+  // 3) Pull a nested directory (with an empty dir, a 0600 secret file, and a
+  // symlink skipped) from beta -> alpha.
   let beta_assets = d.join("beta_assets");
   std::fs::create_dir_all(beta_assets.join("textures")).unwrap();
+  std::fs::create_dir_all(beta_assets.join("empty_dir")).unwrap();
   std::fs::write(beta_assets.join("manifest.json"), r#"{"v":1}"#).unwrap();
   std::fs::write(beta_assets.join("textures/albedo.raw"), [9u8, 8, 7, 6]).unwrap();
+  std::fs::write(beta_assets.join("secret.key"), "private-key-material").unwrap();
   #[cfg(unix)]
-  std::os::unix::fs::symlink("/etc/hosts", beta_assets.join("link")).unwrap();
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+      beta_assets.join("secret.key"),
+      std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", beta_assets.join("link")).unwrap();
+  }
 
   let alpha_out = d.join("alpha_pulled");
   let pulled = transfer(
@@ -207,9 +218,10 @@ async fn push_pull_directory_and_overwrite_between_paired_nodes() {
   .unwrap();
   assert_eq!(pulled.from_node, "beta");
   assert_eq!(pulled.to_node, "alpha");
-  assert_eq!(pulled.files, 2);
+  assert_eq!(pulled.files, 3);
   #[cfg(unix)]
   assert_eq!(pulled.skipped_symlinks, 1);
+  assert!(alpha_out.join("empty_dir").is_dir());
   assert_eq!(
     std::fs::read_to_string(alpha_out.join("manifest.json")).unwrap(),
     r#"{"v":1}"#
@@ -218,7 +230,34 @@ async fn push_pull_directory_and_overwrite_between_paired_nodes() {
     std::fs::read(alpha_out.join("textures/albedo.raw")).unwrap(),
     vec![9, 8, 7, 6]
   );
+  assert_eq!(
+    std::fs::read_to_string(alpha_out.join("secret.key")).unwrap(),
+    "private-key-material"
+  );
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+      std::fs::metadata(alpha_out.join("secret.key"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777,
+      0o600
+    );
+  }
   assert!(!alpha_out.join("link").exists());
+
+  // 4) Transient blobs staged/fetched only for these transfers were cleaned up
+  // on both nodes (neither blob store holds the transferred payloads).
+  let secret_hash = stitch_records::BlobHash(blake3::hash(b"private-key-material"));
+  let payload_hash = stitch_records::BlobHash(blake3::hash(&new_payload));
+  let alpha_blobs = BlobStore::open(&alpha_data.join("blobs")).unwrap();
+  let beta_blobs = BlobStore::open(&beta_data.join("blobs")).unwrap();
+  assert!(!alpha_blobs.contains(&secret_hash));
+  assert!(!beta_blobs.contains(&secret_hash));
+  assert!(!alpha_blobs.contains(&payload_hash));
+  assert!(!beta_blobs.contains(&payload_hash));
 
   assert!(matches!(
     alpha.request(&Request::Stop).await.unwrap(),

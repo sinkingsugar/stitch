@@ -638,6 +638,8 @@ impl NodeTools {
       "transfer" => {
         let (shared, thread, input) = (self.shared.upgrade(), thread.clone(), input.clone());
         let asker = self.shell.asker();
+        // Yolo (`allow`) only — never `auto` (no hazard guard for cross-node transfers).
+        let strict_yolo = self.shell.rules.mode == "allow" || self.shell.rules.live.get().yolo;
         let fixer = self.shell.rules.fixer;
         let cwd = self.shell.cwd.clone();
         Box::pin(async move {
@@ -645,7 +647,7 @@ impl NodeTools {
             return ToolOutcome::err("the node is stopping");
           };
           crate::weave::outcome(
-            crate::transfer::tool(&s, &thread, &asker, fixer, Some(&cwd), input).await,
+            crate::transfer::tool(&s, &thread, &asker, strict_yolo, fixer, Some(&cwd), input).await,
           )
         })
       }

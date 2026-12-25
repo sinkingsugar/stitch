@@ -1400,7 +1400,7 @@ fn fixer_guarded_command(words: &[String], named: bool) -> bool {
       // and removing it are the user's; its status reads.
       "guest" => !matches!(sub(1), "status" | ""),
       "toolset" | "yolo" | "mode" | "key" | "secret" | "var" | "approve" | "ssh" | "peer"
-      | "join" | "invite" => true,
+      | "join" | "invite" | "cp" | "transfer" => true,
       _ => false,
     },
     p if p.contains("stitch-self-update") => true,

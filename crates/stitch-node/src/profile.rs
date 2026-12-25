@@ -60,6 +60,7 @@ pub const NEVER_UNTRUSTED: &[&str] = &[
   "subscribe",
   "self_improve",
   "commit_push",
+  "transfer",
 ];
 
 /// Shards whose calls are the thread's own tool calls, each checked
@@ -614,6 +615,8 @@ mod tests {
       "shell_run",
       "spawn",
       "send",
+      "transfer",
+      "trans*",
       "weave",
       "*",
       "sub*",

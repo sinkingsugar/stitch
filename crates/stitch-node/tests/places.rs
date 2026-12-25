@@ -1424,6 +1424,85 @@ async fn a_detached_thread_without_checkout_asks_to_clone_and_runs() {
     "expected cloned checkout path in turn context, got: {sent}"
   );
 
+  // 3) Restart while a detached thread's clone approval is pending: after
+  // restart, `resume_all` must still enforce `checkout::ensure` (never run
+  // without the checkout), reuse the open clone question, and complete once
+  // approved.
+  std::fs::remove_dir_all(&widget).unwrap();
+  let n_before_restart = seen.lock().unwrap().len();
+  let Reply::Detached(restarted_thread) = c
+    .request(&detach("work across restart", &widget_repo))
+    .await
+    .unwrap()
+  else {
+    panic!("expected Detached");
+  };
+  let restarted_id: stitch_records::RecordId = restarted_thread.parse().unwrap();
+  let mut q3 = None;
+  for _ in 0..200 {
+    let index = Index::open(&data.join("index.sqlite")).unwrap();
+    q3 = index
+      .sources("question", "thread", &restarted_id, None)
+      .unwrap()
+      .into_iter()
+      .find(|q| q.fields.get("session").and_then(Value::as_str) == Some("clone"));
+    if q3.is_some() {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+  }
+  let q3 = q3.expect("clone question before restart");
+  // Stop and restart the node while the question is still unanswered.
+  assert!(matches!(
+    c.request(&Request::Stop).await.unwrap(),
+    Reply::Ok
+  ));
+  node.wait().await.unwrap();
+
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  // Give resume_all time to start; it must NOT have called the model yet.
+  tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+  assert_eq!(
+    seen.lock().unwrap().len(),
+    n_before_restart,
+    "resumed thread must not call model while clone approval is pending"
+  );
+  assert!(!widget.exists());
+  // Answer the original clone question -> resumes, clones, completes.
+  c.request(&Request::Answer {
+    question: q3.id.to_string(),
+    allow: true,
+    reason: None,
+    always: false,
+  })
+  .await
+  .unwrap();
+  let mut resumed_report = None;
+  for _ in 0..200 {
+    let index = Index::open(&data.join("index.sqlite")).unwrap();
+    resumed_report = index
+      .sources("report", "thread", &restarted_id, None)
+      .unwrap()
+      .into_iter()
+      .next();
+    if resumed_report.is_some() {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+  }
+  let rep = resumed_report.expect("done report after restart and clone approval");
+  assert_eq!(
+    rep.fields.get("outcome").and_then(Value::as_str),
+    Some("done")
+  );
+  assert!(widget.join(".git").exists());
+  let sent = seen.lock().unwrap()[n_before_restart].to_string();
+  assert!(
+    sent.contains("SECRET_AGENT_RULE_CLONED_ON_DEMAND"),
+    "expected cloned AGENTS.md after restart, got: {sent}"
+  );
+
   assert!(matches!(
     c.request(&Request::Stop).await.unwrap(),
     Reply::Ok
