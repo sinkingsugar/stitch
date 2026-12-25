@@ -3467,13 +3467,7 @@ pub(crate) fn deliver(s: &Arc<Shared>) {
       }
       continue;
     }
-    if s
-      .detached
-      .waiting
-      .lock()
-      .expect("waiting lock")
-      .contains(thread.as_str())
-    {
+    if is_waiting_for(s, &thread, child.as_ref()) {
       woke = true;
       continue;
     }
@@ -3576,13 +3570,7 @@ pub(crate) fn tell_blocked(s: &Arc<Shared>, thread: &RecordId, question: &Record
   let (Some(parent), Some(q)) = (parent, q) else {
     return;
   };
-  if s
-    .detached
-    .waiting
-    .lock()
-    .expect("waiting lock")
-    .contains(parent.as_str())
-  {
+  if is_waiting_for(s, &parent, Some(thread)) {
     return;
   }
   let key = format!("{parent} {question}");
@@ -4616,6 +4604,27 @@ fn chain_root(index: &stitch_store::Index, thread: &RecordId) -> RecordId {
     .unwrap_or_else(|| thread.clone())
 }
 
+/// Whether `parent` (or its compaction chain) is currently in `wait` for
+/// `child`'s compaction chain.
+fn is_waiting_for(s: &Shared, parent: &RecordId, child: Option<&RecordId>) -> bool {
+  let Some(child) = child else {
+    return false;
+  };
+  let (parent_key, child_root) = {
+    let index = s.state().index.lock().expect("index lock");
+    (
+      chain_root(&index, parent).to_string(),
+      chain_root(&index, child),
+    )
+  };
+  s.detached
+    .waiting
+    .lock()
+    .expect("waiting lock")
+    .get(&parent_key)
+    .is_some_and(|waits| waits.iter().any(|(_, set)| set.contains(&child_root)))
+}
+
 /// Prunes asks on `parent` (and its compaction chain) for `child` (and its
 /// compaction chain) at or before `up_to`, keeping any newer ask.
 pub(crate) fn prune_outstanding(s: &Shared, parent: &RecordId, child: &RecordId, up_to: Timestamp) {
@@ -5021,25 +5030,39 @@ pub(crate) async fn wait(
   /// Listed while it waits, however the wait ends: the call interrupted
   /// or its loop aborted included. Then what came meanwhile and was not
   /// taken here wakes it.
-  struct Waiting<'a>(&'a Arc<Shared>, String);
+  struct Waiting<'a>(&'a Arc<Shared>, String, u64);
   impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-      self
-        .0
-        .detached
-        .waiting
-        .lock()
-        .expect("waiting lock")
-        .remove(&self.1);
+      {
+        let mut waiting = self.0.detached.waiting.lock().expect("waiting lock");
+        if let Some(list) = waiting.get_mut(&self.1) {
+          list.retain(|(id, _)| *id != self.2);
+          if list.is_empty() {
+            waiting.remove(&self.1);
+          }
+        }
+      }
       deliver(self.0);
     }
   }
+  let (parent_key, target_roots): (String, std::collections::HashSet<RecordId>) = {
+    let index = s.state().index.lock().expect("index lock");
+    let parent_key = chain_root(&index, parent).to_string();
+    let roots = targets.iter().map(|(t, _)| chain_root(&index, t)).collect();
+    (parent_key, roots)
+  };
+  let wait_id = s
+    .detached
+    .next_wait
+    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
   s.detached
     .waiting
     .lock()
     .expect("waiting lock")
-    .insert(parent.to_string());
-  let waiting = Waiting(s, parent.to_string());
+    .entry(parent_key.clone())
+    .or_default()
+    .push((wait_id, target_roots));
+  let waiting = Waiting(s, parent_key, wait_id);
   let starting = |t: &RecordId| {
     s.detached
       .starting
@@ -6377,6 +6400,306 @@ mod tests {
       "report body must appear once: {}",
       explicit.text
     );
+    node.stop().await.unwrap();
+  }
+
+  /// Issue 2026-12-25T031136Z-gamer-gu3r: a report from a thread NOT in a
+  /// targeted `wait { threads: [a] }` must be delivered via `notify` (weaving
+  /// into `steer` and cutting `wait` short) instead of being held while `a`
+  /// runs; a report from `a` (or its compacted successor) is still taken by
+  /// `wait`.
+  #[tokio::test]
+  async fn report_from_non_waited_thread_cuts_targeted_wait_short() {
+    use stitch_records::{Author, Ref};
+    let (_dir, node, s, root) = test_wait_node().await;
+    let me = s.state().node.clone();
+    let parent = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::user(me.clone()))
+        .unwrap()
+        .field("title", "Parent")
+        .unwrap(),
+    );
+    // Create A and B as owned by a remote node ("gamer") so `beast`'s
+    // background `resume_all` does not run local model calls for them.
+    let gamer: stitch_records::NodeName = "gamer".parse().unwrap();
+    let spawn_remote = |title: &str| {
+      std::thread::sleep(std::time::Duration::from_millis(3));
+      let id = root
+        .publish(
+          &gamer,
+          Draft::new(kinds::THREAD, Author::node(gamer.clone()))
+            .unwrap()
+            .field("title", title)
+            .unwrap()
+            .field("detached", true)
+            .unwrap()
+            .reference("spawned-by", Ref::to(parent.clone()))
+            .unwrap()
+            .reference("reports-to", Ref::to(parent.clone()))
+            .unwrap(),
+        )
+        .unwrap()
+        .id;
+      s.state().index.lock().unwrap().refresh(&root).unwrap();
+      id
+    };
+    let a = spawn_remote("Child A");
+    let b = spawn_remote("Child B");
+    let steer = chat::Steer::open();
+    s.detached
+      .steers
+      .lock()
+      .unwrap()
+      .insert(parent.to_string(), steer.clone());
+
+    let (s_wait, parent_wait, a_wait) = (s.clone(), parent.clone(), a.clone());
+    let handle = tokio::spawn(async move { wait(&s_wait, &parent_wait, vec![a_wait], None).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+      if !s.detached.waiting.lock().unwrap().is_empty() {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+      !s.detached.waiting.lock().unwrap().is_empty(),
+      "wait should be registered in waiting"
+    );
+
+    // Child B (NOT in `wait`'s target set) reports: must NOT be held!
+    let _report_b = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::REPORT, Author::node(me.clone()))
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(b.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap()
+        .body("B finished while A is running."),
+    );
+    deliver(&s);
+
+    let waited = tokio::time::timeout(Duration::from_secs(2), handle)
+      .await
+      .expect("targeted wait must be cut short by report from non-waited thread B")
+      .unwrap();
+    assert!(
+      waited.text.starts_with("Cut short:"),
+      "expected Cut short: {}",
+      waited.text
+    );
+    assert!(
+      waited.text.contains(a.as_str()) && waited.text.contains("still working"),
+      "expected A still working: {}",
+      waited.text
+    );
+    assert!(
+      steer.has_queued(),
+      "report from non-waited thread B must be woven into parent's steer"
+    );
+    // Replace steer with a fresh one, then verify a report from a compacted
+    // successor of waited thread A IS taken by `wait` directly (not cut short
+    // via steer).
+    let steer = chat::Steer::open();
+    s.detached
+      .steers
+      .lock()
+      .unwrap()
+      .insert(parent.to_string(), steer.clone());
+    let (s_wait2, parent_wait2, a_wait2) = (s.clone(), parent.clone(), a.clone());
+    let handle2 =
+      tokio::spawn(async move { wait(&s_wait2, &parent_wait2, vec![a_wait2], None).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+      if !s.detached.waiting.lock().unwrap().is_empty() {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let a2 = {
+      std::thread::sleep(std::time::Duration::from_millis(3));
+      let id = root
+        .publish(
+          &gamer,
+          Draft::new(kinds::THREAD, Author::node(gamer.clone()))
+            .unwrap()
+            .field("title", "✂ Child A")
+            .unwrap()
+            .field("detached", true)
+            .unwrap()
+            .field("compacted", true)
+            .unwrap()
+            .reference("continues", Ref::to(a.clone()))
+            .unwrap()
+            .reference("spawned-by", Ref::to(parent.clone()))
+            .unwrap()
+            .reference("reports-to", Ref::to(parent.clone()))
+            .unwrap(),
+        )
+        .unwrap()
+        .id;
+      s.state().index.lock().unwrap().refresh(&root).unwrap();
+      id
+    };
+    let report_a2 = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::REPORT, Author::node(gamer.clone()))
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(a2.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap()
+        .body("A2 finished after compaction."),
+    );
+    deliver(&s);
+    let waited2 = tokio::time::timeout(Duration::from_secs(2), handle2)
+      .await
+      .expect("wait on A must receive report from compacted successor A2")
+      .unwrap();
+    assert!(
+      waited2.text.contains(report_a2.as_str())
+        && waited2.text.contains("A2 finished after compaction."),
+      "expected A2's report directly from wait: {}",
+      waited2.text
+    );
+    assert!(
+      !waited2.text.starts_with("Cut short:"),
+      "A2 is waited on, must not cut short: {}",
+      waited2.text
+    );
+    assert!(
+      !steer.has_queued(),
+      "A2's report must be taken by wait, not woven into steer"
+    );
+    s.detached.steers.lock().unwrap().remove(parent.as_str());
+    node.stop().await.unwrap();
+  }
+
+  /// Issue 2026-12-25T031136Z-gamer-gu3r: during `wait {}`, once the only
+  /// actually running child reports (and any other outstanding child is
+  /// already idle with no report to `parent`), `wait {}` returns promptly with
+  /// the arriving report instead of holding it.
+  #[tokio::test]
+  async fn wait_all_returns_promptly_when_nothing_out_has_a_running_turn() {
+    use stitch_records::{Author, Ref};
+    let (_dir, node, s, root) = test_wait_node().await;
+    let me = s.state().node.clone();
+    let parent = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::user(me.clone()))
+        .unwrap()
+        .field("title", "Parent")
+        .unwrap(),
+    );
+    let other = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::user(me.clone()))
+        .unwrap()
+        .field("title", "Other")
+        .unwrap(),
+    );
+    // Publish `running` as owned by a remote node ("gamer") so `beast`'s
+    // background `resume_all` does not start a local turn on it; we publish
+    // its report directly in the test.
+    let gamer: stitch_records::NodeName = "gamer".parse().unwrap();
+    let running = {
+      std::thread::sleep(std::time::Duration::from_millis(3));
+      let id = root
+        .publish(
+          &gamer,
+          Draft::new(kinds::THREAD, Author::node(gamer.clone()))
+            .unwrap()
+            .field("title", "Running Child")
+            .unwrap()
+            .field("detached", true)
+            .unwrap()
+            .reference("spawned-by", Ref::to(parent.clone()))
+            .unwrap()
+            .reference("reports-to", Ref::to(parent.clone()))
+            .unwrap(),
+        )
+        .unwrap()
+        .id;
+      s.state().index.lock().unwrap().refresh(&root).unwrap();
+      id
+    };
+    let idle_b = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("title", "Idle Child")
+        .unwrap()
+        .field("detached", true)
+        .unwrap()
+        .reference("spawned-by", Ref::to(parent.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+    );
+    publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::REPORT, Author::node(me.clone()))
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(idle_b.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(other.clone()))
+        .unwrap()
+        .body("Reported to other."),
+    );
+
+    let (s_wait, parent_wait) = (s.clone(), parent.clone());
+    let handle = tokio::spawn(async move { wait(&s_wait, &parent_wait, Vec::new(), None).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+      if !s.detached.waiting.lock().unwrap().is_empty() {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let report_a = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::REPORT, Author::node(me.clone()))
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(running.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap()
+        .body("Running child finished."),
+    );
+    deliver(&s);
+
+    let waited = tokio::time::timeout(Duration::from_secs(2), handle)
+      .await
+      .expect("wait {} must return promptly once nothing out is running")
+      .unwrap();
+    assert!(
+      waited.text.contains(report_a.as_str()) && waited.text.contains("Running child finished."),
+      "expected running child's report: {}",
+      waited.text
+    );
+    assert!(
+      waited.text.contains(idle_b.as_str()) && waited.text.contains("idle"),
+      "expected idle child status: {}",
+      waited.text
+    );
+    s.detached.steers.lock().unwrap().remove(running.as_str());
     node.stop().await.unwrap();
   }
 }

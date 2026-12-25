@@ -665,8 +665,18 @@ impl Shared {
         .filter(|(_, steer)| !steer.held())
         .map(|(t, _)| t)
         .filter(|t| {
-          let resumes = (waiting.contains(*t) || asking.contains_key(*t))
-            && t.parse::<RecordId>().ok().is_some_and(|id| {
+          let id = t.parse::<RecordId>().ok();
+          let in_wait = waiting.contains_key(*t)
+            || id.as_ref().is_some_and(|id| {
+              let root = index
+                .compaction_lineage(id)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| id.clone());
+              waiting.contains_key(root.as_str())
+            });
+          let resumes = (in_wait || asking.contains_key(*t))
+            && id.is_some_and(|id| {
               index.record(&id).ok().flatten().is_some_and(|r| {
                 r.fields
                   .get("detached")

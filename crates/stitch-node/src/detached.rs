@@ -47,6 +47,10 @@ impl ThreadLocks {
   }
 }
 
+/// Active `wait` calls on one parent thread: each entry is `(wait_id, target
+/// compaction-chain roots)`.
+pub(crate) type WaitedTargets = Vec<(u64, std::collections::HashSet<RecordId>)>;
+
 #[derive(Default)]
 pub(crate) struct Detachments {
   pub(crate) locks: ThreadLocks,
@@ -83,8 +87,12 @@ pub(crate) struct Detachments {
   /// The threads each thread spawned or sent to, and when: what `wait`
   /// waits for.
   pub(crate) outstanding: Mutex<HashMap<String, Vec<(String, jiff::Timestamp)>>>,
-  /// Threads in `wait`: their reports are not woken with.
-  pub(crate) waiting: Mutex<std::collections::HashSet<String>>,
+  /// Threads in `wait`, mapped by their compaction-chain root to each active
+  /// wait's `(wait_id, target compaction-chain roots)`: reports from those
+  /// target chains are taken by `wait` rather than waking/weaving; reports
+  /// from other threads are delivered at once (cutting `wait` short).
+  pub(crate) waiting: Mutex<HashMap<String, WaitedTargets>>,
+  pub(crate) next_wait: std::sync::atomic::AtomicU64,
   /// The loops running here or waiting for their turn, by thread: what
   /// `cancel` stops.
   running: Mutex<HashMap<String, Vec<Loop>>>,
