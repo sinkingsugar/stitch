@@ -98,9 +98,11 @@ pub fn socket_path(data: &Path) -> Result<PathBuf> {
 
 /// The longest a stop or restart someone asked for waits for the node to
 /// be idle (docs/self-improve.md §2.1, the drain): then it stops what
-/// runs. 30 minutes; `STITCH_DRAIN_SECS` for tests. A restart nobody asked
-/// for (a new build installed, a newer client) is never cut: it waits for
-/// idle, until turns can be held at a step boundary.
+/// runs. 30 minutes; `STITCH_DRAIN_SECS` for tests. For a new build's
+/// restart, which nobody asked for, it bounds two things: how long
+/// commands in shells hold it, and, past [`restart_notice`], how long
+/// threads are held at a step boundary before what still runs is cut. A
+/// newer client's waits for idle.
 pub(crate) fn drain() -> Duration {
   let secs = std::env::var("STITCH_DRAIN_SECS")
     .ok()
@@ -109,9 +111,11 @@ pub(crate) fn drain() -> Duration {
   Duration::from_secs(secs)
 }
 
-/// How long a new build's restart waits for idle before the user is told
-/// (once: which build, what keeps the node busy, how to restart now). It
-/// is never cut for it. 60 minutes; `STITCH_RESTART_NOTICE_SECS` for tests.
+/// How long a new build's restart waits for idle. Then the user is told
+/// (once: which build, what keeps the node busy, how to restart now), and
+/// detached threads are held at their next step boundary, for the node to
+/// come to idle, at most [`drain`]: then it stops what runs. 60 minutes;
+/// `STITCH_RESTART_NOTICE_SECS` for tests.
 pub fn restart_notice() -> Duration {
   let secs = std::env::var("STITCH_RESTART_NOTICE_SECS")
     .ok()
@@ -332,29 +336,30 @@ impl NodeHandle {
   /// What restarts the node once nothing runs, for the reason it is
   /// given: its process then starts its successor (`wait_restart`), as
   /// when its binary was replaced by another build.
-  /// Threads at work, chats and calls for other nodes hold it as long as
-  /// they run; commands left in shells (a server, a watch) at most
+  /// Commands left in shells (a server, a watch) hold it at most
   /// [`drain`], then they are cut (issue ubbm: a dev server kept a node
-  /// on its old build for hours).
-  /// Still waiting past [`restart_notice`], the user is told once.
+  /// on its old build for hours). Threads at work, chats and calls for
+  /// other nodes hold it until [`restart_notice`]; then the user is told
+  /// once, and detached threads are held at their next step (they resume
+  /// from it in the new build). What still runs [`drain`] later is cut
+  /// (issue 3nsr: threads never all idle kept a node on its old build for
+  /// half a day).
   pub fn restart_when_idle_fn(&self) -> impl Fn(String) + Send + Sync + 'static {
     self.restart_when_idle_noticing(drain(), restart_notice())
   }
 
-  /// `restart_when_idle_fn`, commands in shells holding it at most
-  /// `shells`.
+  /// `restart_when_idle_fn`, with `drain` for [`drain`].
   pub fn restart_when_idle_within(
     &self,
-    shells: Duration,
+    drain: Duration,
   ) -> impl Fn(String) + Send + Sync + 'static {
-    self.restart_when_idle_noticing(shells, restart_notice())
+    self.restart_when_idle_noticing(drain, restart_notice())
   }
 
-  /// `restart_when_idle_within`, the user told once when it still waits
-  /// after `notice`.
+  /// `restart_when_idle_within`, with `notice` for [`restart_notice`].
   pub fn restart_when_idle_noticing(
     &self,
-    shells: Duration,
+    drain: Duration,
     notice: Duration,
   ) -> impl Fn(String) + Send + Sync + 'static {
     let s = self.shared.clone();
@@ -363,11 +368,11 @@ impl NodeHandle {
       s.shells_hold
         .lock()
         .expect("shells hold lock")
-        .get_or_insert_with(|| std::time::Instant::now() + shells);
+        .get_or_insert_with(|| std::time::Instant::now() + drain);
       s.restart_notice
         .lock()
         .expect("restart notice lock")
-        .get_or_insert(notice);
+        .get_or_insert((notice, drain));
       s.stop_when_idle(why, Some(r), false);
     }
   }
@@ -516,9 +521,13 @@ pub(crate) struct Shared {
   /// Since when it waits to stop (the stop's first `stop_when_idle`).
   pending_since: Mutex<Option<jiff::Timestamp>>,
   /// After how long a new build's restart still waiting for idle is told
-  /// to the user, once ([`restart_notice`]); `None`: never (a restart
-  /// for a newer client, a stop asked).
-  restart_notice: Mutex<Option<Duration>>,
+  /// to the user, once ([`restart_notice`]), and threads are held; and for
+  /// how long at most ([`drain`]). `None`: never (a restart for a newer
+  /// client, a stop asked).
+  restart_notice: Mutex<Option<(Duration, Duration)>>,
+  /// Threads are held at their next step (`Detachments::holding`): when
+  /// the node stops at the latest.
+  held_until: Mutex<Option<std::time::Instant>>,
   /// Since when a stop someone asked for waits: past [`drain`], it cuts
   /// what runs.
   cut: Mutex<Option<std::time::Instant>>,
@@ -623,8 +632,9 @@ impl Shared {
   }
 
   /// What runs that stopping the node would cut short: chats, loops at
-  /// work, commands in shells, tool calls run for other nodes. A detached thread waiting on an approval
-  /// or on `wait` is not: it resumes when the node starts again.
+  /// work, commands in shells, tool calls run for other nodes. A detached
+  /// thread waiting on an approval or on `wait`, or held at a step
+  /// boundary, is not: it resumes when the node starts again.
   pub(crate) async fn busy(&self) -> Vec<String> {
     let (mut out, shells) = self.busy_parts().await;
     out.extend(shells);
@@ -635,13 +645,25 @@ impl Shared {
   /// commands running in shells.
   async fn busy_parts(&self) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::new();
+    // Chats waiting on a held loop that has their message: written, and
+    // answered once the loop resumes. They would wait for nothing.
+    let followers = {
+      let following = self.detached.following.lock().expect("following lock");
+      following
+        .iter()
+        .filter(|c| c.relayed_first() && c.relaying_to().is_some_and(|to| to.held()))
+        .count()
+    };
     let loops: Vec<String> = {
       let steers = self.detached.steers.lock().expect("steers lock");
       let waiting = self.detached.waiting.lock().expect("waiting lock");
       let asking = self.detached.asking.lock().expect("asking lock");
       let index = self.state().index.lock().expect("index lock");
       steers
-        .keys()
+        .iter()
+        // Held only when it resumes (`detached::Steering::holdable`).
+        .filter(|(_, steer)| !steer.held())
+        .map(|(t, _)| t)
         .filter(|t| {
           let resumes = (waiting.contains(*t) || asking.contains_key(*t))
             && t.parse::<RecordId>().ok().is_some_and(|id| {
@@ -658,7 +680,7 @@ impl Shared {
         .collect()
     };
     match loops.len() {
-      0 if self.chats.load(Ordering::SeqCst) > 0 => out.push("a chat starting".into()),
+      0 if self.chats.load(Ordering::SeqCst) > followers => out.push("a chat starting".into()),
       0 => {}
       1 => out.push(format!("thread {} working", loops[0])),
       n => out.push(format!("{n} threads working")),
@@ -686,6 +708,16 @@ impl Shared {
     Some(until.saturating_duration_since(std::time::Instant::now()))
   }
 
+  /// While threads are held for a new build: how many wait at a step
+  /// boundary, and in how many minutes the node restarts at the latest.
+  fn holding(&self) -> Option<(usize, u64)> {
+    let until = (*self.held_until.lock().expect("held lock"))?;
+    let left = until.saturating_duration_since(std::time::Instant::now());
+    let steers = self.detached.steers.lock().expect("steers lock");
+    let held = steers.values().filter(|s| s.held()).count();
+    Some((held, left.as_secs().div_ceil(60)))
+  }
+
   /// Stops the node now. When its process is to start it again (a
   /// restart), clients are told to wait for the successor first
   /// (`<data>/restarting`), before the lock is let go.
@@ -702,9 +734,12 @@ impl Shared {
   /// Stops the node once nothing runs, for `why`; with `restart`, its
   /// process then starts its successor (`NodeHandle::restart`). With
   /// `cut` (a stop or restart someone asked for), it waits at most
-  /// [`drain`], then stops what runs; without, it waits for idle. A second
-  /// call while one waits changes only what follows the stop (a restart
-  /// asked wins over a plain stop) and whether it may cut.
+  /// [`drain`], then stops what runs; without, it waits for idle: a newer
+  /// client's as long as it takes, a new build's until its notice, then
+  /// with detached threads held at their next step, at most [`drain`]
+  /// more ([`restart_notice`]). A second call while one waits changes only
+  /// what follows the stop (a restart asked wins over a plain stop) and
+  /// whether it may cut.
   pub(crate) fn stop_when_idle(self: &Arc<Self>, why: String, restart: Option<Restart>, cut: bool) {
     if let Some(r) = restart {
       self.restart.lock().expect("restart lock").get_or_insert(r);
@@ -763,18 +798,47 @@ impl Shared {
           s.shut_down();
           return;
         }
-        // A new build's restart is never cut, but not waited for in
-        // silence either: past its notice, the user is told once.
+        // Threads held long enough: what still runs (a long command) is
+        // cut. A call cut is not run again, its thread is told.
+        let held_until = *s.held_until.lock().expect("held lock");
+        if held_until.is_some_and(|t| std::time::Instant::now() >= t) {
+          eprintln!(
+            "{why}: threads were held for it long enough: stopping now, cutting {}",
+            busy.join("; ")
+          );
+          crate::detached::suspend_unresumed(&s).await;
+          // Their clients hear how they ended before the connection goes:
+          // else they give the message back, which its thread has.
+          for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if s.chats.load(Ordering::SeqCst) == 0 {
+              break;
+            }
+          }
+          s.shut_down();
+          return;
+        }
+        // A new build's restart past its notice: the user is told once,
+        // and detached threads are held at their next step, so the node
+        // comes to idle however many work (issue 3nsr).
         let notice = *s.restart_notice.lock().expect("restart notice lock");
-        if !told && since.is_none() && notice.is_some_and(|n| started.elapsed() >= n) {
+        if !told
+          && since.is_none()
+          && let Some((_, hold)) = notice.filter(|(n, _)| started.elapsed() >= *n)
+        {
           told = true;
+          *s.held_until.lock().expect("held lock") = Some(std::time::Instant::now() + hold);
+          s.detached.holding.store(true, Ordering::SeqCst);
           let restart = s.restart.lock().expect("restart lock").clone();
           let what = restart.map_or_else(|| why.clone(), |r| r.why);
           let body = format!(
-            "{what}: the node waits to restart into it since {}, busy: {}. It restarts once \
-             idle; `stitch node restart --now` restarts it now (running turns resume).",
+            "{what}: the node waits to restart into it since {}, busy: {}. Threads are now held \
+             at their next step, and it restarts once nothing else runs, at the latest in {} min \
+             (what still runs then is cut); running turns resume. `stitch node restart --now` \
+             restarts it now.",
             s.pending_since().unwrap_or_default(),
-            busy.join("; ")
+            busy.join("; "),
+            hold.as_secs().div_ceil(60)
           );
           eprintln!("{what}: still waiting, told the user ({})", busy.join("; "));
           let s2 = s.clone();
@@ -3385,6 +3449,7 @@ async fn start_inner(
     pending: Mutex::new(None),
     pending_since: Mutex::new(None),
     restart_notice: Mutex::new(None),
+    held_until: Mutex::new(None),
     cut: Mutex::new(None),
     shells_hold: Mutex::new(None),
     restart: Mutex::new(None),
@@ -3552,6 +3617,8 @@ async fn start_inner(
     let s = shared.clone();
     tokio::spawn(async move {
       crate::detached::resume_all(&s).await;
+      // The turns that waited behind a loop as the last run stopped.
+      crate::detached::start_kept(&s).await;
       // Threads whose shells the last stop cut are told.
       tell_cut_shells(&s);
       // Questions an earlier run left open that no resumed thread takes up.
@@ -3719,7 +3786,7 @@ async fn start_inner(
     if let Some(sock) = &sock {
       let _ = std::fs::remove_file(sock);
     }
-    shared.detached.abort_all();
+    shared.detached.abort_all().await;
     // What the loops stopped had written, sealed.
     for root in shared.state().roots() {
       let mut index = shared.state().index.lock().expect("index lock");
@@ -5291,6 +5358,20 @@ async fn chat_steered(
             let _ = tx.send(Reply::Woven(vec![id.unwrap_or(0)]));
           }
         };
+        /// Listed while it waits (`Detachments::following`).
+        struct Following<'a>(&'a Shared, chat::Steer);
+        impl Drop for Following<'_> {
+          fn drop(&mut self) {
+            let mut following = self.0.detached.following.lock().expect("following lock");
+            following.retain(|c| !c.same(&self.1));
+          }
+        }
+        s.detached
+          .following
+          .lock()
+          .expect("following lock")
+          .push(steer.clone());
+        let _following = Following(s, steer.clone());
         let mut relaying = false;
         let mut look = tokio::time::interval(Duration::from_millis(250));
         let held = loop {
@@ -7950,6 +8031,16 @@ where
                 d.as_secs().div_ceil(60)
               ),
               _ => String::new(),
+            };
+            // Past its notice, the last bound is the one that counts.
+            let hold = match s.holding() {
+              Some((n, min)) => format!(
+                "; {n} thread{} held at {} next step, it restarts at the latest in {min} min, \
+                 running turns resume",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "its" } else { "their" },
+              ),
+              None => hold,
             };
             let busy: Vec<String> = others.into_iter().chain(shells).collect();
             let since = s

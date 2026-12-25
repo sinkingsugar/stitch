@@ -203,7 +203,7 @@ impl Interjection {
 }
 
 /// Who sent a message woven into a loop, and how its reply goes back.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Asker {
   /// The thread the reply is reported to; `None`: the user, who reads it
   /// in the thread.
@@ -250,9 +250,44 @@ struct SteerInner {
   arrived: tokio::sync::Notify,
   /// Waiting for another loop on the thread: what comes goes to it.
   relay: Mutex<Option<Relay>>,
+  /// Whether the loop is to stop at its next step boundary, the node
+  /// about to restart into a new build (`hold_when`).
+  hold: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+  /// The loop waits at a step boundary, all it has on disk.
+  held: AtomicBool,
+}
+
+/// A loop held at a step boundary (`Steer::held`) until dropped.
+struct Held(Steer);
+
+impl Drop for Held {
+  fn drop(&mut self) {
+    self.0.0.held.store(false, Ordering::SeqCst);
+  }
 }
 
 impl Steer {
+  /// The loop is held at its next step boundary once `when` says so,
+  /// asked at each (`Run::hold`). A steer never given one is never held.
+  pub(crate) fn hold_when(&self, when: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = self.0.hold.set(Box::new(when));
+  }
+
+  fn to_hold(&self) -> bool {
+    !self.interrupted() && self.0.hold.get().is_some_and(|when| when())
+  }
+
+  /// Whether its loop is held, with nothing in memory a stop of the node
+  /// would lose: what comes for it meanwhile is written first.
+  pub(crate) fn held(&self) -> bool {
+    self.0.held.load(Ordering::SeqCst) && !self.has_queued()
+  }
+
+  /// Adds senders an earlier run of the loop took messages from.
+  pub(crate) fn owe(&self, askers: Vec<Asker>) {
+    self.0.askers.lock().expect("steer lock").extend(askers);
+  }
+
   /// One for a loop about to run.
   pub fn open() -> Self {
     let s = Steer::default();
@@ -726,7 +761,8 @@ impl Continues {
 }
 
 /// Limits on a loop: a detached thread's budget.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
   pub usd: Option<f64>,
   pub tokens: Option<u64>,
@@ -3814,6 +3850,85 @@ impl Run<'_> {
     Ok((Message::user(content), Event::Msg(msg)))
   }
 
+  /// What came for the loop since it last looked, into the conversation
+  /// and `events`: one message per run of the same sender.
+  fn weave_in(
+    &mut self,
+    messages: &mut Vec<Message>,
+    events: &mut Vec<Event>,
+    on_event: &mut (dyn FnMut(ChatEvent) + Send),
+  ) -> Result<()> {
+    let sent = self.steer.as_ref().map(Steer::take).unwrap_or_default();
+    let mut ids = Vec::new();
+    let mut runs: Vec<(String, Vec<Part>)> = Vec::new();
+    for i in sent {
+      let from = i.from.unwrap_or_else(|| format!("user@{}", self.ctx.node));
+      match i.id {
+        Some(id) => ids.push(id),
+        // Another client's, relayed by its waiting chat: that client
+        // hears it went.
+        None if i.relayed.is_some() => {}
+        None => on_event(ChatEvent::Note(i.text.clone())),
+      }
+      let mut parts = Vec::new();
+      if !i.text.is_empty() {
+        parts.push(Part::Text { text: i.text });
+      }
+      if let Some(sc) = &i.scope {
+        parts.push(sc.part());
+      }
+      parts.extend(
+        i.attachments
+          .into_iter()
+          .map(|att| Part::Attachment { att }),
+      );
+      match runs.last_mut() {
+        Some((f, p)) if *f == from => p.extend(parts),
+        _ => runs.push((from, parts)),
+      }
+    }
+    for (from, parts) in runs {
+      let (message, event) = self.user_msg(from, parts)?;
+      messages.push(message);
+      events.push(event);
+    }
+    if !ids.is_empty() {
+      on_event(ChatEvent::Woven(ids));
+    }
+    Ok(())
+  }
+
+  /// At a step boundary, while the node waits to restart into a new build
+  /// past its notice (`Steer::hold_when`; docs/self-improve.md §3, 5): the
+  /// loop waits here, all it has written, until the node stops it (it
+  /// resumes at the next start) or a stop of its own ends the turn. What
+  /// comes for it meanwhile is woven in and written at once. Nothing opens
+  /// the gate again, so the node may stop once every loop is here.
+  async fn hold(
+    &mut self,
+    messages: &mut Vec<Message>,
+    events: &mut Vec<Event>,
+    on_event: &mut (dyn FnMut(ChatEvent) + Send),
+  ) -> Result<()> {
+    let Some(steer) = self.steer.clone().filter(Steer::to_hold) else {
+      return Ok(());
+    };
+    loop {
+      // Enabled before the queue is taken: what comes after wakes it.
+      let arrival = steer.arrival();
+      tokio::pin!(arrival);
+      arrival.as_mut().enable();
+      self.weave_in(messages, events, on_event)?;
+      self.write_step(std::mem::take(events))?;
+      steer.0.held.store(true, Ordering::SeqCst);
+      let _held = Held(steer.clone());
+      tokio::select! {
+        () = arrival => {}
+        () = steer.stopped() => return Ok(()),
+      }
+    }
+  }
+
   async fn run_steps(
     mut self,
     mut messages: Vec<Message>,
@@ -3839,6 +3954,12 @@ impl Run<'_> {
       .tools
       .set_unmetered(self.provider.is_subscription() || !self.provider.metered());
     let (model, stop, text) = loop {
+      // A step boundary, where a restart into a new build holds the loop.
+      // Not before a step to replay, nor a turn's first step: its message
+      // is written with it.
+      if self.replay.is_none() && (steps > 0 || events.is_empty()) {
+        self.hold(&mut messages, &mut events, on_event).await?;
+      }
       steps += 1;
       // The tools may stop the loop before any model call (an app's
       // thread past its grant or its family's money, design §2.22).
@@ -4439,45 +4560,8 @@ impl Run<'_> {
         end = End::OverBudget(why);
         break (response.model, response.stop, text);
       }
-      // What came meanwhile goes in before the next step: one message per
-      // run of the same sender.
-      let sent = self.steer.as_ref().map(Steer::take).unwrap_or_default();
-      let mut ids = Vec::new();
-      let mut runs: Vec<(String, Vec<Part>)> = Vec::new();
-      for i in sent {
-        let from = i.from.unwrap_or_else(|| format!("user@{}", ctx.node));
-        match i.id {
-          Some(id) => ids.push(id),
-          // Another client's, relayed by its waiting chat: that client
-          // hears it went.
-          None if i.relayed.is_some() => {}
-          None => on_event(ChatEvent::Note(i.text.clone())),
-        }
-        let mut parts = Vec::new();
-        if !i.text.is_empty() {
-          parts.push(Part::Text { text: i.text });
-        }
-        if let Some(sc) = &i.scope {
-          parts.push(sc.part());
-        }
-        parts.extend(
-          i.attachments
-            .into_iter()
-            .map(|att| Part::Attachment { att }),
-        );
-        match runs.last_mut() {
-          Some((f, p)) if *f == from => p.extend(parts),
-          _ => runs.push((from, parts)),
-        }
-      }
-      for (from, parts) in runs {
-        let (message, event) = self.user_msg(from, parts)?;
-        messages.push(message);
-        events.push(event);
-      }
-      if !ids.is_empty() {
-        on_event(ChatEvent::Woven(ids));
-      }
+      // What came meanwhile goes in before the next step.
+      self.weave_in(&mut messages, &mut events, on_event)?;
       // Last, so it is what the model reads before its last step.
       if wrapping {
         let parts = vec![Part::Text {

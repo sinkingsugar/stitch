@@ -20,7 +20,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// Serves `responses` in order, one per connection; records request bodies.
-async fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
+async fn serve<R>(responses: R) -> (String, Arc<Mutex<Vec<Value>>>)
+where
+  R: IntoIterator<Item = String>,
+  R::IntoIter: Send + 'static,
+{
+  let responses = responses.into_iter();
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let base = format!("http://{}", listener.local_addr().unwrap());
   let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1159,6 +1164,600 @@ async fn a_command_the_node_stops_in_is_not_run_again() {
   assert!(last.contains("not run again"), "{last}");
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
+}
+
+/// `setup`, with commands run unasked.
+fn setup_allowing(data: &Path, home: &Path, anthropic: &str) {
+  setup(data, home, anthropic);
+  let mut c = Config::load(data).unwrap();
+  c.shell.as_mut().unwrap().approval = Some("allow".into());
+  c.save(data).unwrap();
+}
+
+/// A model that never ends its turn: every answer is another short command,
+/// the `i`-th writing its number to `runs`, until `done` (a second each, so
+/// no test comes to a turn's step limit, where it would ask the user).
+fn never_idle(
+  runs: &Path,
+  done: &Arc<std::sync::atomic::AtomicBool>,
+) -> impl Iterator<Item = String> + Send + 'static {
+  let (runs, done) = (runs.to_owned(), done.clone());
+  (0..).map(move |i| {
+    if done.load(std::sync::atomic::Ordering::SeqCst) {
+      answer("Done at last.")
+    } else {
+      tool_use(
+        &format!("n{i}"),
+        &format!("echo {i} >> '{}'; sleep 1", runs.display()),
+      )
+    }
+  })
+}
+
+fn lines_of(file: &Path) -> Vec<String> {
+  std::fs::read_to_string(file)
+    .map(|t| t.lines().map(str::to_owned).collect())
+    .unwrap_or_default()
+}
+
+async fn pending_stop(c: &mut Client) -> String {
+  let Reply::Status { pending, .. } = c.request(&Request::Status).await.unwrap() else {
+    panic!()
+  };
+  pending.unwrap_or_default()
+}
+
+/// Issue 3nsr: a new build waited 9 to 13 hours for a node whose detached
+/// threads were never all idle. Past its notice the threads are held at
+/// their next step, the node restarts, and they go on from there: no model
+/// call or command cut or run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_never_idle_is_held_at_a_step_for_a_new_build() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let runs = d.join("runs.txt");
+  let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let (base, sent) = serve(never_idle(&runs, &done)).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup_allowing(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::Detached(t) = c.request(&detach("Never idle", None, None)).await.unwrap() else {
+    panic!()
+  };
+  until("its first commands", || {
+    (lines_of(&runs).len() >= 2).then_some(())
+  })
+  .await;
+  // The bound is far: what stops the node is the hold.
+  let restart_it =
+    node.restart_when_idle_noticing(Duration::from_secs(600), Duration::from_secs(4));
+  restart_it("build new installed".into());
+  // Until the notice it only waits: the thread works on.
+  let before = lines_of(&runs).len();
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  assert!(lines_of(&runs).len() > before, "held before the notice");
+  let why = tokio::time::timeout(Duration::from_secs(20), node.wait_restart())
+    .await
+    .expect("a thread that is never idle kept the restart waiting past its notice")
+    .unwrap()
+    .expect("a restart");
+  assert_eq!(why.why, "build new installed");
+  let ran = lines_of(&runs);
+  assert_eq!(
+    sent.lock().unwrap().len(),
+    ran.len(),
+    "every model call was answered and its command run"
+  );
+  let reports = || {
+    records(&home, "report")
+      .into_iter()
+      .filter(|r| refs(&home, r, "thread").as_deref() == Some(t.as_str()))
+      .collect::<Vec<_>>()
+  };
+  assert!(reports().is_empty(), "held, not ended");
+
+  done.store(true, std::sync::atomic::Ordering::SeqCst);
+  let node = restart(&data).await;
+  let mut c = Client::connect(&data).await.unwrap();
+  let report = until("the report", || reports().pop()).await;
+  assert_eq!(report.fields["outcome"], "done");
+  // Each command once, in order.
+  let ran_after = lines_of(&runs);
+  let want: Vec<String> = (0..ran_after.len()).map(|i| i.to_string()).collect();
+  assert_eq!(ran_after, want);
+  assert!(ran_after.len() >= ran.len());
+  let calls = sent.lock().unwrap().clone();
+  // The next call after the restart has the last step before it, whole.
+  let next = calls[ran.len()].to_string();
+  assert!(next.contains(&format!("\"n{}\"", ran.len() - 1)), "{next}");
+  assert!(
+    calls
+      .iter()
+      .all(|c| !c.to_string().contains("interrupted: the node")),
+    "nothing was cut"
+  );
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// A chat's message, typed into `thread` or a new one.
+fn typed(thread: Option<&str>, text: &str) -> Request {
+  Request::Chat {
+    thread: thread.map(str::to_owned),
+    text: text.into(),
+    attachments: vec![],
+    model: None,
+    repo: None,
+    cwd: None,
+    global: false,
+    env: Vec::new(),
+    tools: Vec::new(),
+    skills: Vec::new(),
+    place: None,
+    memory: None,
+    end_user: None,
+    node: None,
+    spoken: false,
+    scopes: Vec::new(),
+  }
+}
+
+/// A node whose thread `thread` is held for a new build, a command that
+/// `asker` (a chat) left in a shell keeping it from stopping for 12 s.
+struct HeldThread {
+  data: std::path::PathBuf,
+  home: std::path::PathBuf,
+  sent: Arc<Mutex<Vec<Value>>>,
+  node: stitch_node::NodeHandle,
+  c: Client,
+  asker: String,
+  thread: String,
+  _dir: tempfile::TempDir,
+}
+
+async fn held_thread(done: &Arc<std::sync::atomic::AtomicBool>) -> HeldThread {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let runs = d.join("runs.txt");
+  // First a thread that leaves a command running: it holds the node a while
+  // once the other is held.
+  let first = vec![
+    call_in(
+      "s1",
+      "shell_run",
+      json!({"command": "sleep 600", "background": true}),
+      50,
+    ),
+    answer("Serving."),
+  ];
+  let (base, sent) = serve(first.into_iter().chain(never_idle(&runs, done))).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup_allowing(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let chat = typed(None, "Serve it");
+  let Reply::ChatDone { thread: asker, .. } = c.chat(&chat, |_| None).await.unwrap() else {
+    panic!()
+  };
+  let Reply::Detached(t) = c.request(&detach("Never idle", None, None)).await.unwrap() else {
+    panic!()
+  };
+  until("its first command", || {
+    (!lines_of(&runs).is_empty()).then_some(())
+  })
+  .await;
+  let restart_it = node.restart_when_idle_noticing(Duration::from_secs(12), Duration::from_secs(1));
+  restart_it("build new installed".into());
+  let mut said = String::new();
+  for _ in 0..100 {
+    said = pending_stop(&mut c).await;
+    if said.contains("1 thread held at its next step") {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  assert!(
+    said.contains("1 thread held at its next step") && !said.contains(" working"),
+    "{said}"
+  );
+  HeldThread {
+    data,
+    home,
+    sent,
+    node,
+    c,
+    asker,
+    thread: t,
+    _dir: dir,
+  }
+}
+
+/// What is said to a thread held for a restart (woven in, or sent for a
+/// turn of its own) reaches its model after it, once, and the thread that
+/// sent it still hears the reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_a_held_thread_survives_the_restart() {
+  let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let HeldThread {
+    data,
+    home,
+    sent,
+    node,
+    mut c,
+    asker,
+    thread: t,
+    _dir,
+  } = held_thread(&done).await;
+  let before = sent.lock().unwrap().len();
+  // Woven in, from a thread that waits for the reply; and for a turn of its
+  // own, behind the held one, from the user (so a reply to `asker` can only
+  // be to the first).
+  for (text, from, interject) in [
+    ("NOTE-WOVEN", Some(asker.clone()), true),
+    ("NOTE-QUEUED", None, false),
+  ] {
+    c.request(&Request::Send {
+      thread: t.clone(),
+      text: text.into(),
+      from,
+      keep: false,
+      interject,
+      scopes: Vec::new(),
+    })
+    .await
+    .unwrap();
+  }
+  // The one woven in is written while it is held, and it stays held.
+  until("the note written", || {
+    let steps = home.join("threads").join(&t);
+    let mut dirs = vec![steps];
+    while let Some(dir) = dirs.pop() {
+      for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+          dirs.push(p);
+        } else if std::fs::read(&p)
+          .is_ok_and(|b| String::from_utf8_lossy(&b).contains("NOTE-WOVEN"))
+        {
+          return Some(());
+        }
+      }
+    }
+    None
+  })
+  .await;
+  assert_eq!(sent.lock().unwrap().len(), before, "no model call for it");
+  tokio::time::timeout(Duration::from_secs(20), node.wait_restart())
+    .await
+    .expect("it stopped")
+    .unwrap()
+    .expect("a restart");
+  assert_eq!(sent.lock().unwrap().len(), before, "held till the end");
+
+  done.store(true, std::sync::atomic::Ordering::SeqCst);
+  let node = restart(&data).await;
+  let mut c = Client::connect(&data).await.unwrap();
+  until("both read by the model", || {
+    let calls = sent.lock().unwrap().clone();
+    calls[before..]
+      .iter()
+      .any(|r| {
+        let r = r.to_string();
+        r.matches("NOTE-WOVEN").count() == 1 && r.matches("NOTE-QUEUED").count() == 1
+      })
+      .then_some(())
+  })
+  .await;
+  until("the reply to who sent them", || {
+    records(&home, "report").into_iter().find(|r| {
+      refs(&home, r, "thread").as_deref() == Some(t.as_str())
+        && refs(&home, r, "reports-to").as_deref() == Some(asker.as_str())
+    })
+  })
+  .await;
+  // Once each: neither comes again, in this turn or one of its own.
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  let read = |note: &str| {
+    let calls = sent.lock().unwrap().clone();
+    calls
+      .iter()
+      .map(|r| r["messages"].to_string().matches(note).count())
+      .max()
+  };
+  assert_eq!(read("NOTE-QUEUED"), Some(1));
+  let replies = records(&home, "report")
+    .into_iter()
+    .filter(|r| refs(&home, r, "reports-to").as_deref() == Some(asker.as_str()))
+    .count();
+  assert_eq!(replies, 1, "one reply to who sent it");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// A message typed into a held thread is taken by it, and the chat that
+/// waits on it holds the restart no longer; its interrupt ends the turn,
+/// held as it is, with no model call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_thread_takes_what_is_typed_and_a_stop() {
+  let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let HeldThread {
+    data,
+    home,
+    sent,
+    node,
+    mut c,
+    thread,
+    _dir,
+    ..
+  } = held_thread(&done).await;
+  let before = sent.lock().unwrap().len();
+  let mut typing = Client::connect(&data).await.unwrap();
+  let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
+  let (woven, mut taken) = tokio::sync::mpsc::unbounded_channel();
+  let message = typed(Some(&thread), "NOTE-TYPED");
+  let chatting = tokio::spawn(async move {
+    typing
+      .chat_with(&message, Some(outgoing), |r| {
+        if let Reply::Woven(_) = r {
+          let _ = woven.send(());
+        }
+        None
+      })
+      .await
+  });
+  tokio::time::timeout(Duration::from_secs(5), taken.recv())
+    .await
+    .expect("taken by the held loop");
+  tokio::time::sleep(Duration::from_millis(300)).await;
+  let said = pending_stop(&mut c).await;
+  assert!(
+    said.contains("1 thread held") && !said.contains("a chat") && !said.contains(" working"),
+    "{said}"
+  );
+  to_chat.send(Request::Interrupt).unwrap();
+  let ended = tokio::time::timeout(Duration::from_secs(5), chatting)
+    .await
+    .expect("the interrupt ended the held turn")
+    .unwrap()
+    .unwrap();
+  assert!(matches!(ended, Reply::ChatDone { .. }), "{ended:?}");
+  until("the turn's report", || {
+    records(&home, "report")
+      .into_iter()
+      .find(|r| refs(&home, r, "thread").as_deref() == Some(thread.as_str()))
+  })
+  .await;
+  assert_eq!(sent.lock().unwrap().len(), before, "no model call");
+  assert!(pending_stop(&mut c).await.contains("0 threads held"));
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// The hold is bounded: a long command is cut at its end, told as
+/// interrupted once the node is back, and not run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_command_holds_a_new_build_only_so_long() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let runs = d.join("runs.txt");
+  let command = format!("echo run >> '{}'; sleep 600", runs.display());
+  let (base, sent) = serve(vec![tool_use("t1", &command), answer("Done.")]).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup_allowing(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::Detached(t) = c.request(&detach("Take long", None, None)).await.unwrap() else {
+    panic!()
+  };
+  until("its run", || (lines_of(&runs).len() == 1).then_some(())).await;
+  let started = std::time::Instant::now();
+  let restart_it = node.restart_when_idle_noticing(Duration::from_secs(5), Duration::from_secs(1));
+  restart_it("build new installed".into());
+  tokio::time::sleep(Duration::from_secs(4)).await;
+  let said = pending_stop(&mut c).await;
+  assert!(
+    said.contains("thread") && said.contains("at the latest in 1 min"),
+    "{said}"
+  );
+  tokio::time::timeout(Duration::from_secs(20), node.wait_restart())
+    .await
+    .expect("it stopped, cutting the command")
+    .unwrap()
+    .expect("a restart");
+  assert!(started.elapsed() >= Duration::from_secs(6), "cut too early");
+  let node = restart(&data).await;
+  let mut c = Client::connect(&data).await.unwrap();
+  until("the report", || {
+    records(&home, "report")
+      .into_iter()
+      .find(|r| refs(&home, r, "thread").as_deref() == Some(t.as_str()))
+  })
+  .await;
+  assert_eq!(lines_of(&runs).len(), 1, "not run again");
+  let told = sent.lock().unwrap()[1].to_string();
+  assert!(told.contains("interrupted: the node"), "{told}");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// A plain chat cut at the bound in its first step keeps the message typed,
+/// marked as interrupted, and its client is told so. A turn queued behind
+/// it runs once after the restart, with that history.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_chat_cut_at_the_bound_keeps_its_message_and_the_turn_behind_it() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, sent) = serve(vec![
+    answer("Hello."),
+    HANG.into(),
+    answer("Both read."),
+    answer("Still here."),
+  ])
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup_allowing(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::ChatDone { thread, .. } = c.chat(&typed(None, "Hi"), |_| None).await.unwrap() else {
+    panic!()
+  };
+  let message = typed(Some(&thread), "TYPED-CUT");
+  let chatting = tokio::spawn(async move { c.chat(&message, |_| None).await });
+  until("its model call", || {
+    (sent.lock().unwrap().len() == 2).then_some(())
+  })
+  .await;
+  let mut c = Client::connect(&data).await.unwrap();
+  c.request(&Request::Send {
+    thread: thread.clone(),
+    text: "NOTE-BEHIND".into(),
+    from: None,
+    keep: false,
+    interject: false,
+    scopes: Vec::new(),
+  })
+  .await
+  .unwrap();
+  let restart_it = node.restart_when_idle_noticing(Duration::from_secs(3), Duration::from_secs(1));
+  restart_it("build new installed".into());
+  tokio::time::timeout(Duration::from_secs(20), node.wait_restart())
+    .await
+    .expect("it stopped, cutting the chat")
+    .unwrap()
+    .expect("a restart");
+  match chatting.await.unwrap() {
+    Ok(Reply::ChatDone { stop, .. }) => assert_eq!(stop, "suspended"),
+    other => panic!("{other:?}"),
+  }
+  assert_eq!(sent.lock().unwrap().len(), 2, "the turn behind it waits");
+  {
+    let me: stitch_records::NodeName = "mbp".parse().unwrap();
+    let index = Mutex::new(Index::open(&data.join("index.sqlite")).unwrap());
+    let ctx = stitch_node::chat::ChatContext {
+      node: &me,
+      root: &RecordRoot::open(&home).unwrap(),
+      index: &index,
+      blobs: &stitch_store::BlobStore::open(&data.join("blobs")).unwrap(),
+    };
+    let turn = stitch_node::chat::unfinished(&ctx, &thread.parse().unwrap()).unwrap();
+    assert_eq!(turn.expect("interrupted").why, "suspended");
+  }
+
+  let node = restart(&data).await;
+  let mut c = Client::connect(&data).await.unwrap();
+  until("the turn behind it", || {
+    (sent.lock().unwrap().len() >= 3).then_some(())
+  })
+  .await;
+  let Reply::ChatDone { .. } = c
+    .chat(&typed(Some(&thread), "And now?"), |_| None)
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let calls = sent.lock().unwrap().clone();
+  assert_eq!(calls.len(), 4, "the cut turn does not go on by itself");
+  let next = calls[3]["messages"].to_string();
+  for said in ["TYPED-CUT", "NOTE-BEHIND", "Both read.", "And now?"] {
+    assert_eq!(next.matches(said).count(), 1, "{said}: {next}");
+  }
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// The same with a command running in its first step: it is stopped, its
+/// call told so, all in the thread, which waits for the user.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_chat_cut_in_a_command_keeps_the_step() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let runs = d.join("runs.txt");
+  let command = format!("echo run >> '{}'; sleep 600", runs.display());
+  let (base, sent) = serve(vec![tool_use("t1", &command), answer("Going on.")]).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup_allowing(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let chatting = tokio::spawn(async move { c.chat(&typed(None, "TYPED-CUT"), |_| None).await });
+  until("its run", || (lines_of(&runs).len() == 1).then_some(())).await;
+  let restart_it = node.restart_when_idle_noticing(Duration::from_secs(3), Duration::from_secs(1));
+  restart_it("build new installed".into());
+  tokio::time::timeout(Duration::from_secs(20), node.wait_restart())
+    .await
+    .expect("it stopped, cutting the chat")
+    .unwrap()
+    .expect("a restart");
+  let Reply::ChatDone { thread, stop, .. } = chatting.await.unwrap().unwrap() else {
+    panic!()
+  };
+  assert_eq!(stop, "suspended");
+  let node = restart(&data).await;
+  let mut c = Client::connect(&data).await.unwrap();
+  tokio::time::sleep(Duration::from_secs(3)).await;
+  assert_eq!(sent.lock().unwrap().len(), 1, "it waits for the user");
+  c.chat(&typed(Some(&thread), "Go on"), |_| None)
+    .await
+    .unwrap();
+  let next = sent.lock().unwrap()[1]["messages"].to_string();
+  assert_eq!(next.matches("TYPED-CUT").count(), 1, "{next}");
+  assert!(
+    next.contains("the app running this node was suspended"),
+    "{next}"
+  );
+  assert_eq!(lines_of(&runs).len(), 1, "not run again");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// A plain chat would not be resumed by the next node: it is not held, and
+/// the restart waits for its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_chat_is_not_held_for_a_new_build() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let runs = d.join("runs.txt");
+  let steps = 8;
+  let mut responses: Vec<String> = (0..steps)
+    .map(|i| {
+      tool_use(
+        &format!("p{i}"),
+        &format!("echo {i} >> '{}'; sleep 1", runs.display()),
+      )
+    })
+    .collect();
+  responses.push(answer("All said."));
+  let (base, sent) = serve(responses).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup_allowing(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let restart_it =
+    node.restart_when_idle_noticing(Duration::from_secs(600), Duration::from_secs(1));
+  let chat = typed(None, "Say it all");
+  let chatting = tokio::spawn(async move { c.chat(&chat, |_| None).await });
+  until("its first command", || {
+    (!lines_of(&runs).is_empty()).then_some(())
+  })
+  .await;
+  restart_it("build new installed".into());
+  let done = tokio::time::timeout(Duration::from_secs(40), chatting)
+    .await
+    .expect("the chat went on")
+    .unwrap()
+    .unwrap();
+  let Reply::ChatDone { stop, .. } = done else {
+    panic!("{done:?}")
+  };
+  assert_eq!(stop, "end_turn");
+  assert_eq!(lines_of(&runs).len(), steps);
+  assert_eq!(sent.lock().unwrap().len(), steps + 1);
+  tokio::time::timeout(Duration::from_secs(20), node.wait_restart())
+    .await
+    .expect("it restarts after it")
+    .unwrap()
+    .expect("a restart");
 }
 
 /// A script whose first command ran and whose second waits on an approval

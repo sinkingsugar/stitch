@@ -109,6 +109,13 @@ pub(crate) struct Detachments {
   /// The node is stopping its loops: nothing starts a new one (a loop
   /// aborted then leaves notes behind, which would wake its thread).
   pub(crate) stopping: std::sync::atomic::AtomicBool,
+  /// A new build's restart waited past its notice: the loops the next
+  /// start resumes are held at their next step (`Steering::holdable`).
+  /// Never unset.
+  pub(crate) holding: std::sync::atomic::AtomicBool,
+  /// The chats waiting for another loop on their thread, their messages
+  /// relayed to it.
+  pub(crate) following: Mutex<Vec<chat::Steer>>,
   /// Reports for idle threads, gathered before they wake them once.
   gathering: Mutex<HashMap<String, Gathered>>,
   /// The user's own turns running here, by thread: an untrusted ask woven
@@ -564,6 +571,217 @@ impl Steering {
       steer,
     }
   }
+
+  /// Its loop, one of the node's own (not a client's chat), is held at a
+  /// step boundary while a new build's restart is due (`chat::Run::hold`),
+  /// if the next start resumes it.
+  fn holdable(self) -> Self {
+    let (s, thread) = (self.s.clone(), self.thread.clone());
+    self.steer.hold_when(move || {
+      s.detached.holding.load(std::sync::atomic::Ordering::SeqCst) && resumes(&s, &thread)
+    });
+    self
+  }
+}
+
+/// A message for a thread's loop that it had not taken when the node
+/// stopped.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct CarriedMessage {
+  from: Option<String>,
+  text: String,
+  attachments: Vec<stitch_records::Attachment>,
+  scope: Option<crate::scopes::Scoped>,
+  asker: Option<chat::Asker>,
+}
+
+/// What a loop had in memory alone when the node stopped, kept for the
+/// loop that resumes it (`resume_all`): the messages it had not taken, and
+/// who waits for its reply. In the index's local values.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Carried {
+  askers: Vec<chat::Asker>,
+  left: Vec<CarriedMessage>,
+}
+
+fn carried_key(thread: &RecordId) -> String {
+  format!("carried:{thread}")
+}
+
+/// Keeps `more` for `thread`'s loop at the next start, after what is kept
+/// already. `false` when the node is not stopping, or will not resume it.
+fn carry(s: &Shared, thread: &RecordId, more: Carried) -> bool {
+  if !s.detached.is_stopping() || !resumes(s, thread) {
+    return false;
+  }
+  if more.askers.is_empty() && more.left.is_empty() {
+    return true;
+  }
+  let index = s.state().index.lock().expect("index lock");
+  let key = carried_key(thread);
+  let mut all: Carried = index
+    .local(&key)
+    .ok()
+    .flatten()
+    .and_then(|t| serde_json::from_str(&t).ok())
+    .unwrap_or_default();
+  all.askers.extend(more.askers);
+  all.left.extend(more.left);
+  let kept = serde_json::to_string(&all)
+    .map_err(|e| e.to_string())
+    .and_then(|t| index.set_local(&key, Some(&t)).map_err(|e| e.to_string()));
+  if let Err(e) = kept {
+    eprintln!("thread {thread}: what came for it not kept for the next start: {e}");
+    return false;
+  }
+  true
+}
+
+/// What `carry` kept for `thread`, once.
+fn take_carried(s: &Shared, thread: &RecordId) -> Carried {
+  let index = s.state().index.lock().expect("index lock");
+  let key = carried_key(thread);
+  let Some(text) = index.local(&key).ok().flatten() else {
+    return Carried::default();
+  };
+  // Not removed, the next start would give it again: left for that one.
+  if let Err(e) = index.set_local(&key, None) {
+    eprintln!("thread {thread}: what was kept for it left for the next start: {e}");
+    return Carried::default();
+  }
+  serde_json::from_str(&text).unwrap_or_else(|e| {
+    eprintln!("thread {thread}: what was kept for it is not read: {e}");
+    Carried::default()
+  })
+}
+
+/// A turn accepted and not begun when the node stopped, as `turn_with`
+/// takes it: the next start starts it (`start_kept`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptTurn {
+  /// Its place among those of its node's run (they are kept as they end).
+  n: u64,
+  thread: RecordId,
+  message: String,
+  from: String,
+  report_to: Option<RecordId>,
+  keep: bool,
+  opts: TurnOpts,
+}
+
+impl KeptTurn {
+  /// As it was written, or nothing: a budget or a profile that is not
+  /// there is not read as none.
+  fn read(v: &Value) -> Option<Self> {
+    let opts = v.get("opts")?;
+    opts.get("budget")?;
+    opts.get("profile")?;
+    serde_json::from_value(v.clone()).ok()
+  }
+}
+
+/// The turns kept (`KeptTurn`), in the index's local values.
+const KEPT_TURNS: &str = "kept-turns";
+
+/// Held by a turn until it begins: the node stopping before, it is kept
+/// for the next start. Not one woken by reports, which that delivers.
+struct Behind {
+  s: Arc<Shared>,
+  turn: Option<KeptTurn>,
+}
+
+impl Behind {
+  /// It begins, or went elsewhere: not kept.
+  fn begun(&mut self) {
+    self.turn = None;
+  }
+}
+
+impl Drop for Behind {
+  fn drop(&mut self) {
+    let Some(turn) = self.turn.take().filter(|_| self.s.detached.is_stopping()) else {
+      return;
+    };
+    let thread = turn.thread.clone();
+    let index = self.s.state().index.lock().expect("index lock");
+    let kept = index
+      .local(KEPT_TURNS)
+      .map_err(|e| e.to_string())
+      .and_then(|t| match t {
+        Some(t) => serde_json::from_str::<Vec<Value>>(&t).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+      })
+      .and_then(|mut all| {
+        all.push(serde_json::to_value(&turn).map_err(|e| e.to_string())?);
+        index
+          .set_local(KEPT_TURNS, Some(&Value::from(all).to_string()))
+          .map_err(|e| e.to_string())
+      });
+    match kept {
+      Ok(()) => eprintln!("thread {thread}: a turn not begun is kept for the next start"),
+      Err(e) => eprintln!("thread {thread}: a turn not begun was lost as the node stopped: {e}"),
+    }
+  }
+}
+
+/// At start, once the threads that resume have their locks (`resume_all`):
+/// the turns the last stop kept, each once, in order, behind those loops.
+/// One that cannot be read as it was written is not started, and the user
+/// is told.
+pub(crate) async fn start_kept(s: &Arc<Shared>) {
+  let text = {
+    let index = s.state().index.lock().expect("index lock");
+    let text = index.local(KEPT_TURNS).ok().flatten();
+    // Removed first: never started twice. Not removed, left as it is.
+    match text.is_some().then(|| index.set_local(KEPT_TURNS, None)) {
+      Some(Err(e)) => {
+        eprintln!("turns kept over the restart left for the next start: {e}");
+        return;
+      }
+      _ => text,
+    }
+  };
+  let Some(text) = text else { return };
+  let all: Vec<Value> =
+    serde_json::from_str(&text).unwrap_or_else(|_| vec![Value::String(text.clone())]);
+  let (mut turns, mut unread) = (Vec::new(), Vec::new());
+  for v in all {
+    match KeptTurn::read(&v) {
+      Some(t) => turns.push(t),
+      None => unread.push(v),
+    }
+  }
+  turns.sort_by_key(|t| t.n);
+  for t in turns {
+    eprintln!("thread {}: starts a turn kept over the restart", t.thread);
+    turn_with(
+      s.clone(),
+      t.thread,
+      t.message,
+      t.from,
+      t.report_to,
+      Vec::new(),
+      t.keep,
+      t.opts,
+    );
+  }
+  for v in unread {
+    let said = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("?").to_owned();
+    let start: String = said("message").chars().take(300).collect();
+    let body = format!(
+      "A turn waiting on thread {} as the node restarted (from {}) could not be read back with \
+       its limits, and was not started. Send it again if it is still wanted: {start}",
+      said("thread"),
+      said("from")
+    );
+    eprintln!("{body}");
+    if let Err(e) =
+      crate::notices::send(s, None, Some("A queued turn was not started"), &body).await
+    {
+      eprintln!("notice not sent: {e}");
+    }
+  }
 }
 
 impl Drop for Steering {
@@ -586,12 +804,33 @@ impl Drop for Steering {
     }
     self.s.live.end(self.thread.as_str());
     // The client's own messages are the client's to send again.
-    let left: Vec<chat::Interjection> = self
+    let mut left: Vec<chat::Interjection> = self
       .steer
       .close()
       .into_iter()
       .filter(|i| i.id.is_none())
       .collect();
+    // The node stops it, to be resumed: the loop that resumes it takes
+    // them, and answers who waits for this one. Not the reports, which
+    // the next start delivers, nor what is given back.
+    let theirs = |i: &chat::Interjection| i.reports.is_empty() && i.untold.is_none();
+    let carried = Carried {
+      askers: self.steer.askers(),
+      left: left
+        .iter()
+        .filter(|i| theirs(i))
+        .map(|i| CarriedMessage {
+          from: i.from.clone(),
+          text: i.text.clone(),
+          attachments: i.attachments.clone(),
+          scope: i.scope.clone(),
+          asker: i.asker.clone(),
+        })
+        .collect(),
+    };
+    if carry(&self.s, &self.thread, carried) {
+      left.retain(|i| !theirs(i));
+    }
     let mut notes = Vec::new();
     // Reports left untaken wake it once, together (one turn, not one each).
     let mut reports: Vec<RecordId> = Vec::new();
@@ -825,28 +1064,7 @@ pub(crate) fn interject_with(
     .expect("steers lock")
     .get(thread.as_str())
     .cloned();
-  // The model reads who it is from, and that its reply goes back to it.
-  let text = match &asker.thread {
-    Some(t) => {
-      let title = s
-        .state()
-        .index
-        .lock()
-        .expect("index lock")
-        .record(t)
-        .ok()
-        .flatten()
-        .and_then(|r| r.title);
-      let who = match title {
-        Some(title) => format!("thread {t} \"{title}\""),
-        None => format!("thread {t}"),
-      };
-      format!(
-        "[Message from {who}: your last reply of this turn goes back to it as a report]\n{text}"
-      )
-    }
-    None => text.to_owned(),
-  };
+  let text = said_to_loop(s, text, &asker);
   steer.is_some_and(|st| {
     st.push(chat::Interjection {
       id: None,
@@ -860,6 +1078,28 @@ pub(crate) fn interject_with(
       scope,
     })
   })
+}
+
+/// A message woven into a loop as its model reads it: who it is from, and
+/// that its reply goes back to it.
+fn said_to_loop(s: &Shared, text: &str, asker: &chat::Asker) -> String {
+  let Some(t) = &asker.thread else {
+    return text.to_owned();
+  };
+  let title = s
+    .state()
+    .index
+    .lock()
+    .expect("index lock")
+    .record(t)
+    .ok()
+    .flatten()
+    .and_then(|r| r.title);
+  let who = match title {
+    Some(title) => format!("thread {t} \"{title}\""),
+    None => format!("thread {t}"),
+  };
+  format!("[Message from {who}: your last reply of this turn goes back to it as a report]\n{text}")
 }
 
 /// A loop ended that took messages sent to its thread (`interject`): each
@@ -1934,8 +2174,14 @@ pub(crate) fn answer(s: &Shared, question: &RecordId, decision: Decision) -> Res
 }
 
 impl Detachments {
+  fn is_stopping(&self) -> bool {
+    self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+  }
+
   /// Stops every loop (the node is stopping); they resume at next start.
-  pub(crate) fn abort_all(&self) {
+  /// Waits a moment for them to be gone: what one had in memory is kept as
+  /// it goes (`carry`), before the next node may start.
+  pub(crate) async fn abort_all(&self) {
     self
       .stopping
       .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1946,8 +2192,12 @@ impl Detachments {
       .drain()
       .flat_map(|(_, loops)| loops)
       .collect();
-    for l in all {
+    for l in &all {
       l.task.abort();
+    }
+    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    while all.iter().any(|l| !l.task.is_finished()) && tokio::time::Instant::now() < until {
+      tokio::time::sleep(Duration::from_millis(5)).await;
     }
   }
 }
@@ -2112,7 +2362,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       return;
     }
     let steer = chat::Steer::open();
-    let _steering = Steering::new(&s2, &id, steer.clone());
+    let _steering = Steering::new(&s2, &id, steer.clone()).holdable();
     if spec.fixer {
       s2.detached
         .fixers
@@ -3202,16 +3452,22 @@ struct Served {
   s: Arc<Shared>,
   thread: String,
   assignment: RecordId,
+  begun: bool,
 }
 
 impl Drop for Served {
   fn drop(&mut self) {
+    // Kept for the next start (`Behind`): not over, it runs then.
+    if !self.begun && self.s.detached.is_stopping() {
+      return;
+    }
     self.s.live.done(&self.thread, self.assignment.as_str());
   }
 }
 
 /// How a turn nobody typed here runs (`turn_with`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TurnOpts {
   /// A budget of its own (a schedule's firing, design §2.3) instead of
   /// what is left of the thread's.
@@ -3275,6 +3531,21 @@ pub(crate) fn turn_with(
   keep: bool,
   opts: TurnOpts,
 ) {
+  let mut behind = Behind {
+    s: s.clone(),
+    turn: reports.is_empty().then(|| KeptTurn {
+      n: s
+        .detached
+        .last_loop
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+      thread: thread.clone(),
+      message: message.clone(),
+      from: from.clone(),
+      report_to: report_to.clone(),
+      keep,
+      opts: opts.clone(),
+    }),
+  };
   let TurnOpts {
     budget,
     chat,
@@ -3306,22 +3577,24 @@ pub(crate) fn turn_with(
     s: s.clone(),
     thread: thread.to_string(),
     assignment: a,
+    begun: false,
   });
   // Not while the runtime goes away, nor once the node stops its loops
   // (the node stopping drops what it ran; they resume at its next start).
   let Ok(rt) = tokio::runtime::Handle::try_current() else {
     return;
   };
-  if s
-    .detached
-    .stopping
-    .load(std::sync::atomic::Ordering::SeqCst)
-  {
+  if s.detached.is_stopping() {
     eprintln!("thread {thread}: not woken: the node is stopping");
     return;
   }
   // A thread compacted into another is that one now.
   let thread = crate::fork::current(&s, &thread);
+  // In line for its thread's lock from here, not from when its task first
+  // runs: turns run in the order they came.
+  let mut lock = Box::pin(s.detached.locks.of(&thread).lock_owned());
+  let mut at_once = std::task::Context::from_waker(std::task::Waker::noop());
+  let held = std::future::Future::poll(lock.as_mut(), &mut at_once);
   let (serial, registered, listed) = registration(&s, &thread);
   // Followers read it as queued from now until its loop begins (or it
   // runs none): its preamble and the loop before it may take a while.
@@ -3330,14 +3603,20 @@ pub(crate) fn turn_with(
   let task = rt.spawn(async move {
     let s = s2;
     let registered = registered;
-    let served = served;
+    let mut served = served;
     // Nothing else runs on it meanwhile: a turn running on it now is
     // waited for before it may be compacted, or two turns would run on its
     // goal at once, the compacted thread's beside the original's (issue
     // 2026-11-04T102014Z-gamer-mfnh). Locks are taken oldest first along
     // its compactions, never the other way, so they cannot deadlock.
-    let lock = s.detached.locks.of(&thread);
-    let _held = lock.lock_owned().await;
+    let _held = match held {
+      std::task::Poll::Ready(held) => held,
+      std::task::Poll::Pending => lock.await,
+    };
+    // The loop before it ended as the node stops: kept, not begun.
+    if s.detached.is_stopping() {
+      return;
+    }
     // A turn before this one may have compacted it meanwhile: held too
     // (whatever runs the newest waits for it, or it for that).
     let mut _newer = Vec::new();
@@ -3417,6 +3696,7 @@ pub(crate) fn turn_with(
     if let Some(started_on) = started_on {
       let runner = crate::weave::runner(&s, &thread, &started_on);
       if runner != s.state().node.as_str() && from != "stitch" {
+        behind.begun();
         // A message: sent on to it, its reply still to `report_to`.
         let handed = s.thread_place(&thread).and_then(|(root, _)| {
           crate::weave::forward(
@@ -3485,6 +3765,11 @@ pub(crate) fn turn_with(
       } else {
         limits
       };
+      // Set up: from here it is a turn that runs, not one kept.
+      behind.begun();
+      if let Some(sv) = &mut served {
+        sv.begun = true;
+      }
       if detached && let Some(why) = limits.spent() {
         // Kept in the thread too, not only in the report to its spawner:
         // the thread may be the one the user talks to.
@@ -3715,7 +4000,7 @@ pub(crate) fn turn_with(
               asks_more_steps,
             );
             let steer = chat::Steer::open();
-            let steering = Steering::new(&s, &thread, steer.clone());
+            let steering = Steering::new(&s, &thread, steer.clone()).holdable();
             // Running from here (the first try): no longer queued.
             if let Some(q) = queued.take() {
               drop(q);
@@ -3954,6 +4239,83 @@ fn reopened(
   })
 }
 
+/// The turn of a detached thread the node resumes at its start.
+enum Unreported {
+  /// Its first: the thread never reported.
+  First,
+  /// One started since it reported.
+  Again(Reopened),
+}
+
+/// Which turn of `t` this node (`me`) resumes at its start, if any.
+fn to_resume(
+  index: &stitch_store::Index,
+  me: &str,
+  t: &stitch_store::IndexedRecord,
+) -> Option<Unreported> {
+  if t.fields.get("detached").and_then(Value::as_bool) != Some(true) {
+    return None;
+  }
+  let reports = index.sources(kinds::REPORT, "thread", &t.id, None).ok()?;
+  // Compacted into another thread: that one resumes, not this.
+  let compacted = index
+    .sources(kinds::THREAD, "continues", &t.id, None)
+    .is_ok_and(|c| {
+      c.iter()
+        .any(|c| c.fields.get("compacted").and_then(Value::as_bool) == Some(true))
+    });
+  if compacted {
+    return None;
+  }
+  let reported = reports.iter().any(|r| !chat::is_woven_reply(r));
+  if t.node == me && !reported {
+    return Some(Unreported::First);
+  }
+  reopened(index, me, &t.id, &reports).map(Unreported::Again)
+}
+
+/// Whether the node, started again now, would resume `thread`'s turn
+/// (`resume_all`).
+fn resumes(s: &Shared, thread: &RecordId) -> bool {
+  let state = s.state();
+  let index = state.index.lock().expect("index lock");
+  index
+    .record(thread)
+    .ok()
+    .flatten()
+    .is_some_and(|t| to_resume(&index, state.node.as_str(), &t).is_some())
+}
+
+/// The node is about to stop, cutting what runs: the loops its next start
+/// will not resume (clients' chats, turns on their threads) are suspended,
+/// and given a few seconds to write their step. The message typed is
+/// written with a turn's first step: cut in it, it was in no transcript.
+/// Turns not begun are kept from here (`Behind`).
+pub(crate) async fn suspend_unresumed(s: &Shared) {
+  s.detached
+    .stopping
+    .store(true, std::sync::atomic::Ordering::SeqCst);
+  let until = tokio::time::Instant::now() + Duration::from_secs(5);
+  while tokio::time::Instant::now() < until {
+    // Looked at anew each time: a chat may just have begun.
+    let mut ending: Vec<(String, chat::Steer)> = {
+      let steers = s.detached.steers.lock().expect("steers lock");
+      steers
+        .iter()
+        .map(|(t, st)| (t.clone(), st.clone()))
+        .collect()
+    };
+    ending.retain(|(t, _)| t.parse::<RecordId>().is_ok_and(|t| !resumes(s, &t)));
+    if ending.is_empty() {
+      return;
+    }
+    for (_, steer) in ending.iter().filter(|(_, st)| !st.suspended()) {
+      steer.suspend();
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+}
+
 /// Resumes the detached threads this node started and that have no report,
 /// and the turns this node started on threads that had reported and that
 /// it stopped before their report (`Reopened`): every thread read as
@@ -3967,27 +4329,10 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
       return;
     };
     for t in threads {
-      let detached = t.fields.get("detached").and_then(Value::as_bool) == Some(true);
-      let ours = t.node == state.node.as_str();
-      let Ok(reports) = index.sources(kinds::REPORT, "thread", &t.id, None) else {
-        continue;
-      };
-      let reported = reports.iter().any(|r| !chat::is_woven_reply(r));
-      // Compacted into another thread: that one resumes, not this.
-      let compacted = index
-        .sources(kinds::THREAD, "continues", &t.id, None)
-        .map(|c| {
-          c.iter()
-            .any(|c| c.fields.get("compacted").and_then(Value::as_bool) == Some(true))
-        })
-        .unwrap_or(false);
-      if !detached || compacted {
-        continue;
-      }
-      if ours && !reported {
-        pending.push((t, None));
-      } else if let Some(r) = reopened(&index, state.node.as_str(), &t.id, &reports) {
-        pending.push((t, Some(r)));
+      match to_resume(&index, state.node.as_str(), &t) {
+        Some(Unreported::First) => pending.push((t, None)),
+        Some(Unreported::Again(r)) => pending.push((t, Some(r))),
+        None => {}
       }
     }
   }
@@ -4002,12 +4347,33 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
     // replayed and an interrupted one never told (issue svf3). Notes it
     // does not take wake it after.
     let steer = chat::Steer::open();
-    let steering = Steering::new(s, &id, steer.clone());
+    let steering = Steering::new(s, &id, steer.clone()).holdable();
+    // What the loop before the stop had in memory.
+    let carried = take_carried(s, &id);
+    steer.owe(carried.askers);
+    for m in carried.left {
+      steer.push(chat::Interjection {
+        id: None,
+        from: m.from,
+        text: m.text,
+        attachments: m.attachments,
+        reports: Vec::new(),
+        untold: None,
+        asker: m.asker,
+        relayed: None,
+        scope: m.scope,
+      });
+    }
+    // Its lock now, before a turn kept for it (`start_kept`) asks for it.
+    let lock = s.detached.locks.of(&id);
+    let held = lock.clone().try_lock_owned().ok();
     let s = s.clone();
     let task = tokio::spawn(async move {
       let _registered = registered;
-      let lock = s.detached.locks.of(&t.id);
-      let _held = lock.lock().await;
+      let _held = match held {
+        Some(held) => held,
+        None => lock.lock_owned().await,
+      };
       // A node just started has not synced yet: what was written elsewhere
       // meanwhile first, so it does not continue from an older step.
       crate::weave::catch_up_at_start(&s, &t.id).await;
@@ -4772,6 +5138,197 @@ mod tests {
       l.pending = Some(during);
     });
     assert!(!wakes("done", began).await, "one fires after it: kept");
+    node.stop().await.unwrap();
+  }
+
+  /// Turns queued behind a loop as the node stops run once each after its
+  /// next start, in order, behind the loop that resumes: a schedule's
+  /// firing under its own profile and budget. One whose profile cannot be
+  /// read back is not started, and the user is told.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn turns_queued_as_the_node_stops_run_as_they_were_after_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // A model that calls a tool for the firing, and else answers; 100
+    // tokens each.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let log = sent.clone();
+    tokio::spawn(async move {
+      loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (mut buf, mut chunk) = (Vec::new(), [0u8; 65536]);
+        let body: Value = loop {
+          let n = sock.read(&mut chunk).await.unwrap();
+          buf.extend_from_slice(&chunk[..n]);
+          let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+          };
+          if let Ok(v) = serde_json::from_slice(&buf[at + 4..]) {
+            break v;
+          }
+        };
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let (block, stop) = if last.to_string().contains("FIRING") {
+          let call =
+            serde_json::json!({"type": "tool_use", "id": "f1", "name": "notify", "input": {}});
+          (call, "tool_use")
+        } else {
+          (
+            serde_json::json!({"type": "text", "text": "Fine."}),
+            "end_turn",
+          )
+        };
+        log.lock().unwrap().push(body);
+        let events = [
+          serde_json::json!({"type": "message_start", "message": {"model": "claude-opus-5-5",
+            "usage": {"input_tokens": 100}}}),
+          serde_json::json!({"type": "content_block_start", "index": 0, "content_block": block}),
+          serde_json::json!({"type": "content_block_stop", "index": 0}),
+          serde_json::json!({"type": "message_delta", "delta": {"stop_reason": stop},
+            "usage": {"output_tokens": 1}}),
+          serde_json::json!({"type": "message_stop"}),
+        ];
+        let mut out = String::from(
+          "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+        );
+        for e in events {
+          out.push_str(&format!(
+            "event: {}\ndata: {e}\n\n",
+            e["type"].as_str().unwrap()
+          ));
+        }
+        sock.write_all(out.as_bytes()).await.unwrap();
+        let _ = sock.shutdown().await;
+      }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+    let mut config = crate::config::Config {
+      node: Some("mbp".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      threads: Some(crate::config::ThreadSettings {
+        titles: Some(false),
+        ..Default::default()
+      }),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    config.providers.insert(
+      "anthropic".into(),
+      crate::config::ProviderConfig {
+        kind: "anthropic".into(),
+        base_url: Some(base),
+        ..Default::default()
+      },
+    );
+    config.save(&data).unwrap();
+    crate::keys::set(&data, "anthropic", "sk-test", crate::keys::Store::File).unwrap();
+    let root = RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home).unwrap();
+    let index = || stitch_store::Index::open(&data.join("index.sqlite")).unwrap();
+    index().refresh(&root).unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    let draft = Draft::new(kinds::THREAD, Author::node(me.clone()))
+      .unwrap()
+      .field("title", "Held")
+      .unwrap()
+      .field("detached", true)
+      .unwrap()
+      .field("goal", "THE-GOAL")
+      .unwrap();
+    let thread = root.publish(&me, draft).unwrap().id;
+    s.state().index.lock().unwrap().refresh(&root).unwrap();
+    // The loop before them: whoever has the thread's lock.
+    let _before = s.detached.locks.of(&thread).lock_owned().await;
+    let profile = crate::profile::Profile {
+      from: Some("schedule x".into()),
+      tools: vec!["notify".into()],
+      shards: vec!["-FS.*".into()],
+      effects: Vec::new(),
+      trusted: true,
+    };
+    let budget = Limits {
+      tokens: Some(50),
+      ..Default::default()
+    };
+    let queue = |message: &str, from: &str, opts: TurnOpts| {
+      let (thread, message) = (thread.clone(), message.to_owned());
+      turn_with(
+        s.clone(),
+        thread,
+        message,
+        from.into(),
+        None,
+        Vec::new(),
+        false,
+        opts,
+      );
+    };
+    let opts = TurnOpts {
+      budget: Some(budget),
+      profile: Some(profile.clone()),
+      ..Default::default()
+    };
+    queue("FIRING", "schedule x", opts);
+    queue("AFTER-IT", "user", TurnOpts::default());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    node.stop().await.unwrap();
+    assert!(sent.lock().unwrap().is_empty());
+
+    let mut kept: Vec<Value> =
+      serde_json::from_str(&index().local(KEPT_TURNS).unwrap().unwrap()).unwrap();
+    assert_eq!(kept.len(), 2);
+    let firing = kept.iter().find(|t| t["message"] == "FIRING").unwrap();
+    let read = KeptTurn::read(firing).unwrap();
+    assert_eq!(read.opts.profile, Some(profile));
+    assert_eq!(read.opts.budget, Some(budget));
+    // Two that lost their limits: one unreadable, one not there.
+    let (mut torn, mut gone) = (firing.clone(), firing.clone());
+    torn["message"] = "TORN".into();
+    torn["opts"]["profile"]["shards"] = 5.into();
+    gone["message"] = "GONE".into();
+    gone["opts"].as_object_mut().unwrap().remove("profile");
+    kept.extend([torn, gone]);
+    index()
+      .set_local(KEPT_TURNS, Some(&Value::from(kept).to_string()))
+      .unwrap();
+
+    let node = crate::start(&data).await.unwrap();
+    for _ in 0..100 {
+      if sent.lock().unwrap().len() >= 3 {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let calls = sent.lock().unwrap().clone();
+    let last = |i: usize| {
+      let messages = calls[i]["messages"].as_array().unwrap().clone();
+      messages.last().unwrap().to_string()
+    };
+    // The firing's second step never came: past its own budget.
+    assert_eq!(calls.len(), 3, "{calls:#?}");
+    assert!(last(0).contains("THE-GOAL"), "{}", last(0));
+    assert!(last(1).contains("FIRING"), "{}", last(1));
+    assert!(last(2).contains("AFTER-IT"), "{}", last(2));
+    let tools = |i: usize| {
+      let tools = calls[i]["tools"].as_array().unwrap();
+      let names = tools.iter().filter_map(|t| t["name"].as_str());
+      names.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert!(!tools(1).iter().any(|t| t == "shell_run"), "{:?}", tools(1));
+    assert!(tools(2).iter().any(|t| t == "shell_run"), "{:?}", tools(2));
+    let told: Vec<String> = node.take_notices().into_iter().map(|n| n.body).collect();
+    for lost in ["TORN", "GONE"] {
+      assert!(told.iter().any(|b| b.contains(lost)), "{told:?}");
+    }
+    assert_eq!(index().local(KEPT_TURNS).unwrap(), None);
     node.stop().await.unwrap();
   }
 

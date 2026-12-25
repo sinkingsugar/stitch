@@ -127,7 +127,7 @@ pub(crate) async fn of_record(s: &Arc<Shared>, record: &stitch_records::Record) 
 }
 
 /// A message's scopes, resolved and rendered (`Part::Scope`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct Scoped {
   /// As asked, for a node that writes the message elsewhere.
   pub targets: Vec<ScopeTarget>,

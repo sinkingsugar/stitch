@@ -173,7 +173,8 @@ there (`just install`, `cargo install`; the binary and its helper unchanged
 over two looks, so never half-written) whose contents differ from the
 running one's (a build is known by the hash of its binary; the commits
 `--version` says are for people), and it runs, the node restarts into it
-once idle, never cutting what runs. A newer client (another protocol) is
+once idle (a node never idle, within 90 minutes: see "A stop or restart"
+below). A newer client (another protocol) is
 handed over to the same way when such a build is installed; otherwise a node
 outside a service stops once idle for the client to start its own, and one
 under a service stays (the service starts only its own binary). A binary
@@ -284,8 +285,13 @@ kept as `state.json.bad` and said).
   keeps trying the new build and says it needs you.
 - A stop or restart someone asked for that waits for the node to be idle
   waits at most 30 minutes (`STITCH_DRAIN_SECS`), then stops what runs;
-  detached threads resume where they were. A restart nobody asked for (a
-  new build installed, a newer client) waits for idle however long it takes.
+  detached threads resume where they were. A new build's restart, which
+  nobody asked for, waits for idle for 60 minutes
+  (`STITCH_RESTART_NOTICE_SECS`); then you are told, detached threads are
+  held at their next step, and the node restarts once nothing else runs, at
+  most 30 minutes later (`STITCH_DRAIN_SECS`), cutting what still runs. The
+  threads go on from that step in the new build. A newer client's restart
+  waits for idle however long it takes.
 - Not covered: under a service, a build that fails before its own start
   code runs (it cannot be loaded at all) is restarted by the service until
   its start limit, not rolled back.
