@@ -325,30 +325,6 @@ fn due_under_index(index: &Index, head: &RecordId, me: &str, now: jiff::Timestam
   true
 }
 
-/// All threads belonging to the same compacted conversation as `head`,
-/// including concurrent double-compaction siblings (`compacted = true`
-/// continuations branching off any member) so they are reaped together and
-/// never mistake each other for user forks.
-fn compaction_conversation(index: &Index, head: &RecordId) -> Vec<RecordId> {
-  let mut members = index.compaction_lineage(head);
-  let mut i = 0;
-  while i < members.len() && members.len() < 128 {
-    let cur = members[i].clone();
-    i += 1;
-    for src in index
-      .sources(kinds::THREAD, "continues", &cur, None)
-      .unwrap_or_default()
-    {
-      if src.fields.get("compacted").and_then(Value::as_bool) == Some(true)
-        && !members.contains(&src.id)
-      {
-        members.push(src.id);
-      }
-    }
-  }
-  members
-}
-
 fn has_open_journal(roots: &[stitch_store::RecordRoot], members: &[RecordId]) -> bool {
   members.iter().any(|t| {
     roots
@@ -357,19 +333,17 @@ fn has_open_journal(roots: &[stitch_store::RecordRoot], members: &[RecordId]) ->
   })
 }
 
-/// Whether a surviving (non-deleted) non-compaction thread forks or inherits
-/// context from any member of `members` via a `continues` edge.
+/// Whether any surviving (non-deleted) thread outside `members` continues from
+/// any member of `members` via a `continues` edge — covering user forks,
+/// context-inheriting spawns, and concurrent double-compaction siblings (which
+/// may have their own activity, pin, or Keep).
 fn has_surviving_fork(index: &Index, members: &[RecordId]) -> bool {
   members.iter().any(|t| {
     index
       .sources(kinds::THREAD, "continues", t, None)
       .unwrap_or_default()
       .into_iter()
-      .any(|src| {
-        src.fields.get("compacted").and_then(Value::as_bool) != Some(true)
-          && !members.contains(&src.id)
-          && !index.is_deleted(&src.id).unwrap_or(false)
-      })
+      .any(|src| !members.contains(&src.id) && !index.is_deleted(&src.id).unwrap_or(false))
   })
 }
 
@@ -488,7 +462,7 @@ async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) 
   for head in initial {
     let members = {
       let index = state.index.lock().expect("index lock");
-      compaction_conversation(&index, &head)
+      index.compaction_lineage(&head)
     };
     if !chain_protected_locally(s, &members).await {
       actionable.push(head);
@@ -512,9 +486,6 @@ async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) 
       }
       return 0;
     }
-    if use_backoff {
-      *s.expire_backoff_until.lock().expect("backoff lock") = None;
-    }
     (
       select_due_heads(state.clone(), me.clone(), now).await,
       Some(fresh),
@@ -523,11 +494,15 @@ async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) 
     (actionable, None)
   };
   if heads.is_empty() {
+    if use_backoff {
+      *s.expire_backoff_until.lock().expect("backoff lock") = None;
+    }
     return 0;
   }
 
   let mut doomed_chains = 0usize;
   let mut any_written = false;
+  let mut any_candidate_fresh = false;
   for head in heads {
     if let Some(fresh) = fresh_repos.as_ref() {
       let Ok((root, _)) = s.thread_place(&head) else {
@@ -536,10 +511,11 @@ async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) 
       if !fresh.contains(root.repo()) {
         continue;
       }
+      any_candidate_fresh = true;
     }
     let members = {
       let index = state.index.lock().expect("index lock");
-      compaction_conversation(&index, &head)
+      index.compaction_lineage(&head)
     };
     if chain_protected_locally(s, &members).await {
       continue;
@@ -564,7 +540,7 @@ async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) 
         let index = state.index.lock().expect("index lock");
         let roots = state.roots();
         index.compaction_newest(&head) == head
-          && compaction_conversation(&index, &head) == members
+          && index.compaction_lineage(&head) == members
           && due_under_index(&index, &head, &me, now)
           && !has_open_journal(&roots, &members)
           && !has_surviving_fork(&index, &members)
@@ -588,6 +564,14 @@ async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) 
       }
       (false, None) => {}
     }
+  }
+
+  if use_backoff && fresh_repos.is_some() {
+    *s.expire_backoff_until.lock().expect("backoff lock") = if any_candidate_fresh {
+      None
+    } else {
+      Some(std::time::Instant::now() + OFFLINE_EXPIRE_BACKOFF)
+    };
   }
 
   if any_written {

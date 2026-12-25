@@ -500,8 +500,9 @@ pub(crate) struct Shared {
   /// Serialises ephemeral-thread expiry checks + tombstone publishing against
   /// turn admission (`Steering::new`, `QueuedTurn::new`, room runs, claims),
   /// `SetExpiry` and `Pin` so a concurrent Keep, pin or message is never
-  /// acknowledged and then purged. Always acquired outside `index` and never
-  /// held across `.await`.
+  /// acknowledged and then purged. Lock order: always acquired outermost
+  /// (before `index`, `moves`, `runs`, `steers`, `claiming`), never held across
+  /// `.await`; `rooms.runs` and `index` are never held together.
   pub(crate) expiry_gate: Mutex<()>,
   /// Backoff deadline for the 60 s expiry tick after an offline peer sync
   /// reached no fresh repositories, so isolated nodes do not retry every minute.
@@ -9140,45 +9141,136 @@ mod inline_approval_tests {
     assert_eq!(crate::delete::expire_at(&s, future).await, 1);
     assert!(!exists(&t_claim));
 
-    // 13. Double compaction siblings (`compacted = true`) are reaped together,
-    // not mistaken for user forks.
-    let dc0 = eph(3600);
-    let dc1a = publish(
+    // 13. Concurrent double-compaction siblings outside `compaction_lineage`
+    // are safely protected (never deleted underneath recent activity, a pin,
+    // or a Keep on the older sibling).
+    // (a) Older sibling with recent activity (continue assignment).
+    let dc_act0 = eph(3600);
+    let dc_act_old = publish(
       Draft::new(kinds::THREAD, Author::node(me.clone()))
         .unwrap()
         .field("compacted", true)
         .unwrap()
         .field("ttl_secs", 3600i64)
         .unwrap()
-        .reference("continues", Ref::to(dc0.clone()))
+        .reference("continues", Ref::to(dc_act0.clone()))
         .unwrap(),
     );
-    let dc1b = publish(
+    let dc_act_new = publish(
       Draft::new(kinds::THREAD, Author::node(me.clone()))
         .unwrap()
         .field("compacted", true)
         .unwrap()
         .field("ttl_secs", 3600i64)
         .unwrap()
-        .reference("continues", Ref::to(dc0.clone()))
+        .reference("continues", Ref::to(dc_act0.clone()))
         .unwrap(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
-    assert!(!exists(&dc0));
-    assert!(!exists(&dc1a));
-    assert!(!exists(&dc1b));
+    publish(
+      Draft::new(kinds::ASSIGNMENT, Author::user(me.clone()))
+        .unwrap()
+        .field("node", me.as_str())
+        .unwrap()
+        .field("thread", dc_act_old.as_str())
+        .unwrap()
+        .field("continue", true)
+        .unwrap()
+        .reference("thread", Ref::to(dc_act_old.clone()))
+        .unwrap(),
+    );
+    // (b) Older sibling pinned by the user.
+    let dc_pin0 = eph(3600);
+    let dc_pin_old = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("compacted", true)
+        .unwrap()
+        .field("ttl_secs", 3600i64)
+        .unwrap()
+        .reference("continues", Ref::to(dc_pin0.clone()))
+        .unwrap(),
+    );
+    let dc_pin_new = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("compacted", true)
+        .unwrap()
+        .field("ttl_secs", 3600i64)
+        .unwrap()
+        .reference("continues", Ref::to(dc_pin0.clone()))
+        .unwrap(),
+    );
+    publish(
+      Draft::new(kinds::SET, Author::user(me.clone()))
+        .unwrap()
+        .field("field", "pinned")
+        .unwrap()
+        .field("value", true)
+        .unwrap()
+        .reference("target", Ref::to(dc_pin_old.clone()))
+        .unwrap(),
+    );
+    // (c) Older sibling kept permanently via `ttl_secs = 0`.
+    let dc_keep0 = eph(3600);
+    let dc_keep_old = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("compacted", true)
+        .unwrap()
+        .field("ttl_secs", 3600i64)
+        .unwrap()
+        .reference("continues", Ref::to(dc_keep0.clone()))
+        .unwrap(),
+    );
+    let dc_keep_new = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("compacted", true)
+        .unwrap()
+        .field("ttl_secs", 3600i64)
+        .unwrap()
+        .reference("continues", Ref::to(dc_keep0.clone()))
+        .unwrap(),
+    );
+    publish(
+      Draft::new(kinds::SET, Author::user(me.clone()))
+        .unwrap()
+        .field("field", "ttl_secs")
+        .unwrap()
+        .field("value", 0i64)
+        .unwrap()
+        .reference("target", Ref::to(dc_keep_old.clone()))
+        .unwrap(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    for id in [
+      &dc_act0,
+      &dc_act_old,
+      &dc_act_new,
+      &dc_pin0,
+      &dc_pin_old,
+      &dc_pin_new,
+      &dc_keep0,
+      &dc_keep_old,
+      &dc_keep_new,
+    ] {
+      assert!(exists(id), "double-compaction sibling {id} must survive");
+    }
 
-    // 14. `try_turn_with` rejects a thread that has already been deleted.
-    assert!(!crate::detached::try_turn_with(
-      s.clone(),
-      dc1b.clone(),
-      "too late".into(),
-      "user@laptop".into(),
-      None,
-      Vec::new(),
-      false,
-      crate::detached::TurnOpts::default(),
-    ));
+    // 14. `try_turn_with` returns `TurnAdmit::Deleted` for an already-deleted thread.
+    assert_eq!(
+      crate::detached::try_turn_with(
+        s.clone(),
+        t_claim.clone(),
+        "too late".into(),
+        "user@laptop".into(),
+        None,
+        Vec::new(),
+        false,
+        crate::detached::TurnOpts::default(),
+      ),
+      crate::detached::TurnAdmit::Deleted
+    );
 
     node.stop().await.unwrap();
   }

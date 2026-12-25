@@ -988,12 +988,6 @@ pub(crate) async fn chat(
   let hosted = said.round.is_some();
   let joined = {
     let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
-    let _moves = s.rooms.moves.lock().expect("moves lock");
-    let moved = said
-      .stand
-      .as_ref()
-      .is_some_and(|stand| !stand.holds(s, room, None));
-    let mut runs = s.rooms.runs.lock().expect("rooms lock");
     if s
       .state()
       .index
@@ -1004,6 +998,12 @@ pub(crate) async fn chat(
     {
       return Err(Error::Config("that thread was deleted".into()));
     }
+    let _moves = s.rooms.moves.lock().expect("moves lock");
+    let moved = said
+      .stand
+      .as_ref()
+      .is_some_and(|stand| !stand.holds(s, room, None));
+    let mut runs = s.rooms.runs.lock().expect("rooms lock");
     match runs.get(room.as_str()) {
       Some(run) => match &said.round {
         Some(a) if !s.rooms.belongs(a.as_str(), run) => Err(STOPPED),
@@ -1095,7 +1095,6 @@ async fn write_unanswered(s: &Arc<Shared>, room: &RecordId, said: Said) -> Resul
   let run = Arc::new(Run::new(chat::Steer::open(), None));
   {
     let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
-    let mut runs = s.rooms.runs.lock().expect("rooms lock");
     if s
       .state()
       .index
@@ -1106,6 +1105,7 @@ async fn write_unanswered(s: &Arc<Shared>, room: &RecordId, said: Said) -> Resul
     {
       return Err(Error::Config("that thread was deleted".into()));
     }
+    let mut runs = s.rooms.runs.lock().expect("rooms lock");
     if runs.contains_key(room.as_str()) {
       return Ok(false);
     }
@@ -2212,7 +2212,6 @@ pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg])
 fn handoff_from_reply(s: &Arc<Shared>, room: &RecordId, targets: Vec<String>, msg_id: String) {
   let run = {
     let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
-    let mut runs = s.rooms.runs.lock().expect("rooms lock");
     if s
       .state()
       .index
@@ -2223,6 +2222,7 @@ fn handoff_from_reply(s: &Arc<Shared>, room: &RecordId, targets: Vec<String>, ms
     {
       return;
     }
+    let mut runs = s.rooms.runs.lock().expect("rooms lock");
     if let Some(run) = runs.get(room.as_str()) {
       run.queue_handoffs(targets, &msg_id);
       return;
@@ -4720,6 +4720,8 @@ pub(crate) fn clone_room_state(
 
 /// What a room is: its title, place, policy and participants.
 pub(crate) fn info(s: &Arc<Shared>, room: &RecordId) -> Result<Value> {
+  // Read `runs` before taking `index`: `runs` and `index` are never held together.
+  let running = s.rooms.running(room);
   let index = s.state().index.lock().expect("index lock");
   if !is_room(&index, room) {
     return Err(Error::Config(format!("{room} is not a room")));
@@ -4737,7 +4739,7 @@ pub(crate) fn info(s: &Arc<Shared>, room: &RecordId) -> Result<Value> {
     "mode": p.mode,
     "hop_cap": p.hop_cap,
     "participants": members,
-    "running": s.rooms.running(room),
+    "running": running,
   }))
 }
 

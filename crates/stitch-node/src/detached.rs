@@ -3617,6 +3617,14 @@ pub(crate) fn is_running(s: &Shared, thread: &RecordId) -> bool {
 }
 
 /// `turn`, as `opts` says.
+/// Outcome of admitting a detached turn (`try_turn_with`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnAdmit {
+  Queued,
+  Stopping,
+  Deleted,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn turn_with(
   s: Arc<Shared>,
@@ -3641,7 +3649,7 @@ pub(crate) fn try_turn_with(
   reports: Vec<RecordId>,
   keep: bool,
   opts: TurnOpts,
-) -> bool {
+) -> TurnAdmit {
   let mut behind = Behind {
     s: s.clone(),
     turn: reports.is_empty().then(|| KeptTurn {
@@ -3693,11 +3701,11 @@ pub(crate) fn try_turn_with(
   // Not while the runtime goes away, nor once the node stops its loops
   // (the node stopping drops what it ran; they resume at its next start).
   let Ok(rt) = tokio::runtime::Handle::try_current() else {
-    return false;
+    return TurnAdmit::Stopping;
   };
   if s.detached.is_stopping() {
     eprintln!("thread {thread}: not woken: the node is stopping");
-    return false;
+    return TurnAdmit::Stopping;
   }
   // A thread compacted into another is that one now.
   let thread = crate::fork::current(&s, &thread);
@@ -3726,7 +3734,7 @@ pub(crate) fn try_turn_with(
     );
     drop(served);
     eprintln!("thread {thread}: not woken: thread was deleted");
-    return false;
+    return TurnAdmit::Deleted;
   }
   let s2 = s.clone();
   let task = rt.spawn(async move {
@@ -4329,7 +4337,7 @@ pub(crate) fn try_turn_with(
     }
   });
   register(&s, &listed, serial, task.abort_handle());
-  true
+  TurnAdmit::Queued
 }
 
 /// A turn of a thread that had reported, started here and cut off before

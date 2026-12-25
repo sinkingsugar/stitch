@@ -2018,7 +2018,7 @@ pub(crate) async fn send_as(
   {
     return Ok((owner, Sent::Woven));
   }
-  if !crate::detached::try_turn_with(
+  if crate::detached::try_turn_with(
     s.clone(),
     thread.clone(),
     message.to_owned(),
@@ -2031,7 +2031,8 @@ pub(crate) async fn send_as(
       typed,
       ..Default::default()
     },
-  ) {
+  ) == crate::detached::TurnAdmit::Deleted
+  {
     return Err(Error::Config("that thread was deleted".into()));
   }
   Ok((owner, Sent::Turn))
