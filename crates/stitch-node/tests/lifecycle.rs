@@ -324,6 +324,7 @@ fn detach(goal: &str, tokens: Option<u64>, max_steps: Option<u64>) -> Request {
     memory: false,
     read_only: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -408,6 +409,7 @@ async fn a_wait_cut_short_leaves_reports_to_wake_the_thread() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let done = c
     .chat_with(&chat, Some(outgoing), |r| {
@@ -717,6 +719,7 @@ async fn an_interrupted_background_start_stops_its_own_command() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let done = c
     .chat_with(&chat, Some(outgoing), |r| {
@@ -860,6 +863,7 @@ async fn a_turn_with_nothing_new_sends_no_report() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   c.chat_with(&chat, None, |_| None).await.unwrap();
 
@@ -971,6 +975,7 @@ async fn a_background_command_s_own_session_closes_when_it_ends() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   c.chat_with(&chat, None, |_| None).await.unwrap();
   // Its end wakes the thread, saying the session closed with it.
@@ -1010,6 +1015,7 @@ fn chat_request(text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -1143,6 +1149,7 @@ async fn a_report_kept_for_the_user_wakes_nothing() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   c.chat_with(&chat, None, |r| {
     if let Reply::ToolResult { output, .. } = r {
@@ -1318,6 +1325,7 @@ async fn a_chats_turn_is_cancelled_from_another_client() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let thread: Arc<Mutex<Option<String>>> = Arc::default();
   let cancelled: Arc<Mutex<Option<String>>> = Arc::default();

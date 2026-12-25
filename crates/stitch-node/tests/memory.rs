@@ -210,6 +210,7 @@ fn chat(thread: Option<&str>, text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -566,6 +567,7 @@ async fn a_spawned_thread_recalls_though_it_is_not_remembered() {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()
@@ -866,6 +868,7 @@ async fn a_place_out_of_memory_says_so_before_any_turn() {
         node: None,
         spoken: false,
         scopes: Vec::new(),
+        ttl_secs: None,
       },
       |_| None,
     )
@@ -976,6 +979,7 @@ async fn a_place_out_of_memory_says_so_before_any_turn() {
         node: None,
         spoken: false,
         scopes: Vec::new(),
+        ttl_secs: None,
       },
       |_| None,
     )

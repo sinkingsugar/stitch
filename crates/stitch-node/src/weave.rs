@@ -136,7 +136,8 @@ pub(crate) fn definitions(peers: &[String], me: &str, model: &str) -> Vec<ToolDe
           "remember": {"type": "boolean", "description": "Keep this thread's conversation in memory, for you and for later threads. Its report reaches the parent either way; this adds the path: approaches that failed, why a choice was made, gotchas found. True for investigation, debugging and design work whose lessons a later thread would otherwise rediscover; false (the default) for mechanical runs (builds, polling, scripted steps), quick lookups, and work handling secrets. A place whose settings say `memory = false` keeps it out all the same (the result says so)."},
           "guest": {"type": "boolean", "description": "Give it this thread's Linux sandbox (the shell tools' `linux` host, on a computer), which the user turned on for this thread: a thread without it cannot give it (default false)."},
           "read_only": {"type": "boolean", "description": "Read-only (default false): commands and calls the rules do not allow are refused at once instead of waiting for the user's approval. Use it for looking and reporting (surveys, inventories, reviews), so the thread never blocks on the user. Its shells write only temporary directories; in that sandbox anything runs but what acts beyond it (pushing, uploads, agents, git but its reading subcommands), and unsandboxed only the built-in read-only commands run. A read-only thread's own spawns are read-only (in a room, the user is asked whether one may be writable); only the user can switch a thread's mode."},
-          "scopes": {"type": "array", "items": {"type": "string"}, "description": "Threads or efforts to brief it on with its goal: `effort:<id>` (a conversation and every thread spawned under it), `thread:<id>` or a thread's ID. It gets their digests, state and artefacts, and reads further with read_thread."}
+          "scopes": {"type": "array", "items": {"type": "string"}, "description": "Threads or efforts to brief it on with its goal: `effort:<id>` (a conversation and every thread spawned under it), `thread:<id>` or a thread's ID. It gets their digests, state and artefacts, and reads further with read_thread."},
+          "ttl": {"type": "string", "description": "Self-destruct after being idle this long (e.g. `24h`, `6h`, `7d`; omit for permanent). Use e.g. `24h` for throwaway lookups, checks, or one-off tasks that do not need to clutter history; the user can override to keep it permanently (or pin it)."}
         },
         "required": ["goal"]
       }),
@@ -270,6 +271,8 @@ struct SpawnInput {
   scopes: Vec<String>,
   #[serde(default)]
   guest: bool,
+  #[serde(default)]
+  ttl: Option<String>,
 }
 
 impl SpawnInput {
@@ -434,6 +437,12 @@ pub(crate) async fn tool(
               .into(),
           ));
         }
+        let ttl_secs = i
+          .ttl
+          .as_deref()
+          .map(crate::meta::parse_ttl)
+          .transpose()?
+          .flatten();
         let spec = Spawn {
           goal: i.goal,
           node: i.node,
@@ -548,8 +557,13 @@ pub(crate) async fn tool(
           guest,
           writable,
           Some(&chosen),
+          ttl_secs,
         )
         .await?;
+        let ttl_said = ttl_secs
+          .map(|secs| format!(", ephemeral ({} idle)", crate::meta::format_ttl(secs)))
+          .unwrap_or_default();
+        let mode = format!("{mode}{ttl_said}");
         let busy = format!("{not_inherited}{}", busy_said(&busy));
         let own = if same_place && here {
           own_place_said(&s, &thread, &id)
@@ -859,7 +873,19 @@ pub(crate) async fn spawn_scoped(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
 ) -> Result<Spawned> {
-  spawn_with(s, parent, call, spec, scopes, false, false, None).await
+  spawn_with(s, parent, call, spec, scopes, false, false, None, None).await
+}
+
+/// `spawn_scoped`, with an optional idle TTL in seconds (`ttl_secs`).
+pub(crate) async fn spawn_scoped_ttl(
+  s: &Arc<Shared>,
+  parent: Option<&RecordId>,
+  call: Option<&str>,
+  spec: Spawn,
+  scopes: &[crate::api::ScopeTarget],
+  ttl_secs: Option<u64>,
+) -> Result<Spawned> {
+  spawn_with(s, parent, call, spec, scopes, false, false, None, ttl_secs).await
 }
 
 /// `spawn_scoped`, given the spawner's Linux sandbox (`guest`: written as
@@ -879,10 +905,15 @@ pub(crate) async fn spawn_with(
   guest: bool,
   writable: bool,
   chosen: Option<&Chosen>,
+  ttl_secs: Option<u64>,
 ) -> Result<Spawned> {
   if spec.goal.trim().is_empty() {
     return Err(Error::Config("goal must say what to do".into()));
   }
+  let ttl_secs = ttl_secs
+    .filter(|&n| n > 0)
+    .map(crate::meta::validate_ttl_secs)
+    .transpose()?;
   let scope = crate::scopes::scoped(s, scopes).await?;
   let me = s.state().node.to_string();
   let node = spec.node.clone().unwrap_or_else(|| me.clone());
@@ -1069,6 +1100,7 @@ pub(crate) async fn spawn_with(
       scope,
       profile: None,
       chosen: chosen.cloned(),
+      ttl_secs,
     };
     kept_out = crate::detached::place_keeps_out(s, &detached);
     if waits_for_step {
@@ -1166,6 +1198,9 @@ pub(crate) async fn spawn_with(
     }
     if guest {
       draft = draft.field("guest", true)?;
+    }
+    if let Some(ttl) = ttl_secs {
+      draft = draft.field("ttl_secs", ttl as i64)?;
     }
     if let Some(t) = &fix {
       draft = t.write(draft)?;
@@ -3278,6 +3313,12 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     attachments: Vec::new(),
     scope: crate::scopes::of_record(s, &record).await,
     profile: None,
+    ttl_secs: record
+      .fields
+      .get("ttl_secs")
+      .and_then(|v| v.as_integer())
+      .and_then(|n| u64::try_from(n).ok())
+      .filter(|&n| n > 0),
   };
   // A fixer of Stitch: admitted here, the node that runs it (its daily
   // cap, one at a time, the issue's attempts), or not started at all.
@@ -4127,6 +4168,9 @@ pub(crate) struct Row {
   /// `detached::steps_of`), and its model's window where known.
   pub(crate) context: Option<u64>,
   pub(crate) window: Option<u64>,
+  /// Idle TTL in seconds (`None` when permanent) and effective expiry time.
+  pub(crate) ttl_secs: Option<u64>,
+  pub(crate) expires_at: Option<Timestamp>,
 }
 
 /// What reading a thread's transcript gives a `Row` (its model calls,
@@ -4257,6 +4301,8 @@ pub(crate) fn row_in(
     last_words: None,
     context: None,
     window: None,
+    ttl_secs: None,
+    expires_at: None,
   };
   let Some(record) = record else {
     // Not here yet (starting on another node, or never started there): what
@@ -4349,6 +4395,11 @@ pub(crate) fn row_in(
     };
     row.window = written.or_else(|| model.and_then(|m| crate::window::known(s, &m)));
   }
+  {
+    let index = s.state().index.lock().expect("index lock");
+    row.ttl_secs = crate::meta::thread_ttl(&index, id);
+    row.expires_at = crate::meta::thread_expires_at(&index, id);
+  }
   row
 }
 
@@ -4404,6 +4455,13 @@ pub(crate) fn threads_text(
       line.push_str(&format!(
         "; context {}",
         crate::window::context_said(t, r.window)
+      ));
+    }
+    if let (Some(ttl), Some(exp)) = (r.ttl_secs, r.expires_at) {
+      line.push_str(&format!(
+        "; ephemeral ({} idle, expires {})",
+        crate::meta::format_ttl(ttl),
+        crate::meta::format_remaining(exp, Timestamp::now())
       ));
     }
     if let Some(said) = &r.last_words {

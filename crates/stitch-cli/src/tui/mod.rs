@@ -174,6 +174,7 @@ impl Store {
           .map(|g| g.chars().take(200).collect()),
         id: r.id.to_string(),
         at,
+        ttl_secs: stitch_node::meta::thread_ttl(&index, &r.id),
       })
       .collect()
   }
@@ -1543,6 +1544,7 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
               memory: false,
               read_only: false,
               scopes: Vec::new(),
+              ttl_secs: None,
             };
             side_request(&tx, &store, &exe, req);
           }
@@ -1665,6 +1667,18 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
           }
           Action::Pin { thread, on } => {
             side_request(&tx, &store, &exe, Request::Pin { thread, on });
+          }
+          Action::SetExpiry { thread, ttl_secs } => {
+            side_request(
+              &tx,
+              &store,
+              &exe,
+              Request::SetExpiry {
+                thread,
+                ttl_secs,
+                from_thread: None,
+              },
+            );
           }
           Action::Press { thread, set, item } => {
             let req = Request::Press { thread, set, item };
@@ -1932,9 +1946,9 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
             app.out.push(Printed::Notice(text));
             app.set_threads(store.threads(app.scope));
           }
-          Action::Send { thread, text, attachments, model, global, tools, skills, memory } => {
+          Action::Send { thread, text, attachments, model, global, tools, skills, memory, ttl_secs } => {
             chat_no += 1;
-            let (c, t) = start_chat(&tx, &store, &exe, chat_no, thread, text, attachments, model, global, tools, skills, memory);
+            let (c, t) = start_chat(&tx, &store, &exe, chat_no, thread, text, attachments, model, global, tools, skills, memory, ttl_secs);
             (to_chat, chat_task) = (Some(c), Some(t));
           }
           Action::Interject { id, text, attachments } => {
@@ -2101,9 +2115,9 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
             {
               app.input = text;
               app.cursor = None;
-              if let Action::Send { thread, text, attachments, model, global, tools, skills, memory } = app.submit() {
+              if let Action::Send { thread, text, attachments, model, global, tools, skills, memory, ttl_secs } = app.submit() {
                 chat_no += 1;
-                let (c, t) = start_chat(&tx, &store, &exe, chat_no, thread, text, attachments, model, global, tools, skills, memory);
+                let (c, t) = start_chat(&tx, &store, &exe, chat_no, thread, text, attachments, model, global, tools, skills, memory, ttl_secs);
                 (to_chat, chat_task) = (Some(c), Some(t));
               }
             }
@@ -2171,9 +2185,9 @@ async fn event_loop(mut store: Store, default_model: String) -> Result<()> {
           if answered {
             remember(&store, &app);
             // What was typed while it worked goes now.
-            if let Some(Action::Send { thread, text, attachments, model, global, tools, skills, memory }) = app.send_queued() {
+            if let Some(Action::Send { thread, text, attachments, model, global, tools, skills, memory, ttl_secs }) = app.send_queued() {
               chat_no += 1;
-              let (c, t) = start_chat(&tx, &store, &exe, chat_no, thread, text, attachments, model, global, tools, skills, memory);
+              let (c, t) = start_chat(&tx, &store, &exe, chat_no, thread, text, attachments, model, global, tools, skills, memory, ttl_secs);
               (to_chat, chat_task) = (Some(c), Some(t));
             }
           }
@@ -2217,6 +2231,7 @@ fn start_chat(
   tools: Vec<String>,
   skills: Vec<String>,
   memory: Option<bool>,
+  ttl_secs: Option<u64>,
 ) -> (mpsc::UnboundedSender<Request>, tokio::task::JoinHandle<()>) {
   let (to_chat, outgoing) = mpsc::unbounded_channel();
   let cwd = std::env::current_dir()
@@ -2239,6 +2254,7 @@ fn start_chat(
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs,
   };
   let (tx, data, exe) = (tx.clone(), store.data.clone(), exe.to_owned());
   let task = tokio::spawn(async move {

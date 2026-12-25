@@ -61,13 +61,16 @@ pub struct Purged {
 }
 
 impl Index {
-  /// The threads the user deleted: what `deletes` names in `deletion`
-  /// records the user wrote (one a node or an agent's run wrote counts
-  /// for nothing).
+  /// The threads deleted: what `deletes` names in `deletion` records the
+  /// user wrote, or a node's expiry tombstone (`reason = "expired"`, not an
+  /// agent's run). Any other node- or agent-written `deletion` counts for
+  /// nothing.
   pub fn deleted_threads(&self) -> Result<BTreeSet<RecordId>> {
     let mut st = self.conn.prepare(
       "SELECT DISTINCT e.dst FROM edges e JOIN records r ON r.id = e.src
-       WHERE r.kind = ?1 AND r.by_user = 1 AND e.rel = 'deletes' AND e.derived = 0",
+       WHERE r.kind = ?1
+         AND (r.by_user = 1 OR (r.run IS NULL AND json_extract(r.fields, '$.reason') = 'expired'))
+         AND e.rel = 'deletes' AND e.derived = 0",
     )?;
     let rows = st.query_map([kinds::DELETION], |r| r.get::<_, String>(0))?;
     Ok(
@@ -79,12 +82,13 @@ impl Index {
     )
   }
 
-  /// Whether the user deleted this thread.
+  /// Whether this thread was deleted (by the user or by an expiry tombstone).
   pub fn is_deleted(&self, thread: &RecordId) -> Result<bool> {
     let n: i64 = self.conn.query_row(
       "SELECT COUNT(*) FROM edges e JOIN records r ON r.id = e.src
        WHERE e.dst = ?1 AND e.rel = 'deletes' AND e.derived = 0
-         AND r.kind = ?2 AND r.by_user = 1",
+         AND r.kind = ?2
+         AND (r.by_user = 1 OR (r.run IS NULL AND json_extract(r.fields, '$.reason') = 'expired'))",
       params![thread.as_str(), kinds::DELETION],
       |r| r.get(0),
     )?;
@@ -289,4 +293,84 @@ pub fn purge(
     }
   }
   Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::Role;
+  use stitch_records::{Author, Draft, NodeName, Ref};
+
+  #[test]
+  fn expired_node_tombstone_honoured_while_plain_node_or_agent_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), Role::Home).unwrap();
+    let node: NodeName = "gamer".parse().unwrap();
+    let t_plain = root
+      .publish(
+        &node,
+        Draft::new(kinds::THREAD, Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+    let t_agent = root
+      .publish(
+        &node,
+        Draft::new(kinds::THREAD, Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+    let t_expired = root
+      .publish(
+        &node,
+        Draft::new(kinds::THREAD, Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+
+    // Plain node deletion without reason="expired": ignored.
+    root
+      .publish(
+        &node,
+        Draft::new(kinds::DELETION, Author::node(node.clone()))
+          .unwrap()
+          .reference("deletes", Ref::to(t_plain.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    // Agent run deletion even with reason="expired": ignored.
+    root
+      .publish(
+        &node,
+        Draft::new(kinds::DELETION, Author::run(node.clone(), t_agent.clone()))
+          .unwrap()
+          .field("reason", "expired")
+          .unwrap()
+          .reference("deletes", Ref::to(t_agent.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    // Node-authored expiry deletion with reason="expired": honoured.
+    root
+      .publish(
+        &node,
+        Draft::new(kinds::DELETION, Author::node(node.clone()))
+          .unwrap()
+          .field("reason", "expired")
+          .unwrap()
+          .reference("deletes", Ref::to(t_expired.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+
+    let mut index = Index::open_in_memory().unwrap();
+    index.refresh(&root).unwrap();
+    assert!(!index.is_deleted(&t_plain).unwrap());
+    assert!(!index.is_deleted(&t_agent).unwrap());
+    assert!(index.is_deleted(&t_expired).unwrap());
+    let all = index.deleted_threads().unwrap();
+    assert!(!all.contains(&t_plain));
+    assert!(!all.contains(&t_agent));
+    assert!(all.contains(&t_expired));
+  }
 }

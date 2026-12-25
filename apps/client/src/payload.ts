@@ -65,6 +65,10 @@ export interface ThreadRow {
   imported_signed?: boolean;
   /** Signed by your own key (the importing node's). */
   imported_own?: boolean;
+  /** Idle TTL in seconds for an ephemeral thread (absent when permanent). */
+  ttl_secs?: number;
+  /** Effective expiry instant (RFC 3339) when idle (absent when permanent). */
+  expires_at?: string;
 }
 
 /** One of a room's participants (`rooms::participants`): its `@slug`, how

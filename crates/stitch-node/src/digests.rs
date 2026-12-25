@@ -1470,7 +1470,10 @@ pub(crate) fn survey(s: &Shared, now: Timestamp) -> (Vec<(Standing, bool)>, Vec<
   let mut counts = Vec::new();
   let mut due = Vec::new();
   for (r, _) in index.listed_threads().unwrap_or_default() {
-    if is_app_thread(&r) || index.is_deleted(&r.id).unwrap_or(false) {
+    if is_app_thread(&r)
+      || index.is_deleted(&r.id).unwrap_or(false)
+      || crate::meta::thread_ttl(&index, &r.id).is_some()
+    {
       continue;
     }
     let Some(last) = index.last_segment_at(&r.id).ok().flatten() else {

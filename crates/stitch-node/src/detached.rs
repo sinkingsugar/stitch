@@ -1207,6 +1207,9 @@ pub(crate) struct Spec {
   /// The capability profile of the schedule that starts it
   /// (docs/events.md): the ceiling of its first turn.
   pub profile: Option<crate::profile::Profile>,
+  /// Idle TTL in seconds (`ttl_secs`): self-destructs once idle that long
+  /// unless the user overrides it permanent.
+  pub ttl_secs: Option<u64>,
 }
 
 /// A thread a schedule starts.
@@ -2313,6 +2316,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
     scheduled_by: spec.scheduled.as_ref().map(|sc| sc.schedule.clone()),
     reports_to: spec.scheduled.as_ref().and_then(|sc| sc.reports_to.clone()),
     app: spec.app.clone(),
+    ttl_secs: spec.ttl_secs,
   };
   let initial_system = if spec.no_tools {
     spec.system.clone()
@@ -2487,6 +2491,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       scope: spec.scope.clone(),
       room_turn: None,
       window,
+      ttl_secs: spec.ttl_secs,
     };
     let mut thread: Option<RecordId> = pre_published.then(|| id.clone());
     let result = {
@@ -4059,6 +4064,7 @@ pub(crate) fn turn_with(
               scope,
               room_turn: room_turn.clone(),
               window: crate::window::known(&s, &full_model),
+              ttl_secs: None,
             };
             let key = thread.to_string();
             let head = chat::line_head(&ctx, &thread).ok().flatten();
@@ -4604,6 +4610,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
               scope: None,
               room_turn: None,
               window,
+              ttl_secs: None,
             };
             let key = t.id.to_string();
             let result = chat::send(&ctx, input, &*tools, &mut |e| s.live.event(&key, &e)).await;

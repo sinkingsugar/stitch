@@ -266,6 +266,7 @@ fn detach(goal: &str, parent: Option<&str>, tokens: Option<u64>) -> Request {
     memory: false,
     read_only: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -303,6 +304,7 @@ async fn a_detached_thread_asks_works_reports_and_wakes_its_parent() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let Reply::ChatDone { thread: parent, .. } = c.chat(&parent_chat, |_| None).await.unwrap() else {
     panic!()
@@ -425,6 +427,7 @@ async fn only_a_threads_turn_with_no_wake_up_to_come_wakes_its_parent() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let Reply::ChatDone { thread: parent, .. } = c.chat(&parent_chat, |_| None).await.unwrap() else {
     panic!()
@@ -714,6 +717,7 @@ async fn a_chat_waiting_for_another_turn_can_be_interrupted_unsent() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
   let mut waited = false;
@@ -790,6 +794,7 @@ async fn a_chat_waiting_for_another_turn_is_woven_into_it_with_what_was_queued()
         node: None,
         spoken: false,
         scopes: Vec::new(),
+        ttl_secs: None,
       };
       let mut woven = Vec::new();
       let done = chat
@@ -903,6 +908,7 @@ async fn a_chat_waiting_for_another_turn_is_unsent_when_its_client_leaves() {
         node: None,
         spoken: false,
         scopes: Vec::new(),
+        ttl_secs: None,
       };
       let _ = chat
         .chat_with(&req, None, |r| {
@@ -1300,6 +1306,7 @@ fn typed(thread: Option<&str>, text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -2255,6 +2262,7 @@ async fn the_user_writing_in_a_spawned_thread_lifts_its_budget() {
         node: None,
         spoken: false,
         scopes: Vec::new(),
+        ttl_secs: None,
       },
       |_| None,
     )
@@ -2521,6 +2529,7 @@ async fn a_message_to_a_running_thread_compacts_it_only_after_its_turn() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
   let done = tokio::time::timeout(

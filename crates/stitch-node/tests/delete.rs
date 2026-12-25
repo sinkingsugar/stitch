@@ -101,15 +101,6 @@ fn answer(text: &str) -> String {
   ])
 }
 
-/// A free UDP port on localhost, for a node to bind again.
-fn free_port() -> u16 {
-  std::net::UdpSocket::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
-}
-
 fn config(data: &Path, name: &str, port: u16, anthropic: &str) {
   let mut c = Config {
     node: Some(name.into()),
@@ -205,7 +196,13 @@ async fn pair(
   let (phone_api, phone_sent) = serve(phone_says).await;
   let (mac_api, mac_sent) = serve(mac_says).await;
   let (phone, mac) = (d.join("phone"), d.join("mac"));
-  let (phone_port, mac_port) = (free_port(), free_port());
+  let s1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+  let s2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+  let (phone_port, mac_port) = (
+    s1.local_addr().unwrap().port(),
+    s2.local_addr().unwrap().port(),
+  );
+  drop((s1, s2));
   config(&phone, "phone", phone_port, &phone_api);
   config(&mac, "mac", mac_port, &mac_api);
   let home = RecordRoot::init(&d.join("phone-home"), "home".parse().unwrap(), Role::Home).unwrap();
@@ -242,6 +239,7 @@ fn global_chat(thread: Option<String>, text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 async fn chat_thread(c: &mut Client, text: &str) -> String {
@@ -388,6 +386,264 @@ async fn a_thread_deleted_while_a_node_is_offline_stays_deleted() {
   p.request(&Request::Sync { peer: None }).await.unwrap();
   assert!(!has(&phone, &thread));
   assert!(!d.path().join("phone-home/threads").join(&thread).exists());
+  mac_node.stop().await.unwrap();
+  phone_node.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ephemeral_threads_expire_after_idle_unless_kept_or_pinned_and_sync_purge() {
+  let d = tempfile::tempdir().unwrap();
+  let spawn_call = sse(vec![
+    (
+      "message_start",
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 80}}}),
+    ),
+    (
+      "content_block_start",
+      json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "spawn", "input": {}}}),
+    ),
+    (
+      "content_block_delta",
+      json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": r#"{"goal":"quick throwaway check","tools":false,"ttl":"24h","wake":false}"#}}),
+    ),
+    (
+      "content_block_stop",
+      json!({"type": "content_block_stop", "index": 0}),
+    ),
+    (
+      "message_delta",
+      json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}),
+    ),
+    ("message_stop", json!({"type": "message_stop"})),
+  ]);
+  let (phone_node, mac_node, _p, mut c, _, _) = pair(
+    d.path(),
+    vec![],
+    vec![
+      answer("throwaway answer"),
+      answer("saved via keep"),
+      answer("saved via pin"),
+      answer("permanent chat"),
+      spawn_call,
+      answer("spawned throwaway child"),
+      answer("child finished"),
+    ],
+  )
+  .await;
+  let (phone, mac) = (d.path().join("phone"), d.path().join("mac"));
+
+  let send_chat = |text: &str, ttl_secs: Option<u64>| {
+    let mut r = global_chat(None, text);
+    if let Request::Chat { ttl_secs: t, .. } = &mut r {
+      *t = ttl_secs;
+    }
+    r
+  };
+
+  // 1. Ephemeral thread (1h idle) that will expire.
+  let Reply::ChatDone { thread: doomed, .. } = c
+    .chat(&send_chat("ephemeral one", Some(3600)), |_| None)
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  // 2. Ephemeral thread that the user explicitly keeps permanently.
+  let Reply::ChatDone { thread: kept, .. } = c
+    .chat(&send_chat("ephemeral kept", Some(3600)), |_| None)
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  // 3. Ephemeral thread that the user pins (auto-permanent, even after unpin).
+  let Reply::ChatDone { thread: pinned, .. } = c
+    .chat(&send_chat("ephemeral pinned", Some(3600)), |_| None)
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  // 4. Normal permanent thread.
+  let Reply::ChatDone { thread: perm, .. } = c
+    .chat(&send_chat("permanent one", None), |_| None)
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  // 5. Model spawns an ephemeral child thread (`ttl: "24h"`).
+  let Reply::ChatDone {
+    thread: spawner, ..
+  } = c
+    .chat(&send_chat("spawn a quick throwaway check", None), |_| None)
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+
+  // Verify web client thread list exposes ttl_secs & expires_at for ephemeral threads only.
+  async fn rows(c: &mut Client) -> Vec<Value> {
+    let Reply::Lines(lines) = c
+      .request(&Request::Threads {
+        status: None,
+        since: None,
+        limit: None,
+        thread: None,
+        place: None,
+        forest: None,
+      })
+      .await
+      .unwrap()
+    else {
+      panic!()
+    };
+    let v: Value = serde_json::from_str(&lines[0]).unwrap();
+    v["threads"].as_array().unwrap().clone()
+  }
+  let find = |list: &[Value], id: &str| list.iter().find(|r| r["id"].as_str() == Some(id)).cloned();
+
+  // Wait for the spawned ephemeral child to finish its turn and appear idle.
+  until("spawned ephemeral child idle", || {
+    let idx = Index::open(&mac.join("index.sqlite")).unwrap();
+    idx
+      .sources(
+        stitch_records::kinds::THREAD,
+        "spawned-by",
+        &spawner.parse().unwrap(),
+        None,
+      )
+      .unwrap_or_default()
+      .into_iter()
+      .any(|r| {
+        stitch_node::meta::thread_ttl(&idx, &r.id) == Some(86_400)
+          && stitch_node::chat::detached_state(&idx, &r)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s != "running" && s != "waiting")
+      })
+  })
+  .await;
+  let child: String = {
+    let idx = Index::open(&mac.join("index.sqlite")).unwrap();
+    idx
+      .sources(
+        stitch_records::kinds::THREAD,
+        "spawned-by",
+        &spawner.parse().unwrap(),
+        None,
+      )
+      .unwrap()[0]
+      .id
+      .to_string()
+  };
+
+  let list = rows(&mut c).await;
+  assert_eq!(find(&list, &doomed).unwrap()["ttl_secs"], 3600);
+  assert!(find(&list, &doomed).unwrap()["expires_at"].is_string());
+  assert_eq!(find(&list, &child).unwrap()["ttl_secs"], 86_400);
+  assert!(find(&list, &child).unwrap()["expires_at"].is_string());
+  assert!(find(&list, &perm).unwrap().get("ttl_secs").is_none());
+
+  // SetExpiry from a thread's shell is refused.
+  assert!(matches!(
+    c.request(&Request::SetExpiry {
+      thread: doomed.clone(),
+      ttl_secs: None,
+      from_thread: Some(perm.clone()),
+    })
+    .await,
+    Err(_) | Ok(Reply::Error(_))
+  ));
+
+  // User makes `kept` permanent via SetExpiry.
+  let Reply::Lines(kept_lines) = c
+    .request(&Request::SetExpiry {
+      thread: kept.clone(),
+      ttl_secs: None,
+      from_thread: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert_eq!(kept_lines, vec!["permanent"]);
+
+  // User pins then unpins `pinned`: pinning cleared its TTL permanently.
+  c.request(&Request::Pin {
+    thread: pinned.clone(),
+    on: true,
+  })
+  .await
+  .unwrap();
+  c.request(&Request::Pin {
+    thread: pinned.clone(),
+    on: false,
+  })
+  .await
+  .unwrap();
+
+  let list = rows(&mut c).await;
+  assert!(find(&list, &kept).unwrap().get("ttl_secs").is_none());
+  assert!(find(&list, &pinned).unwrap().get("ttl_secs").is_none());
+  assert_eq!(find(&list, &doomed).unwrap()["ttl_secs"], 3600);
+
+  // Sync to phone before expiry so both nodes hold all threads.
+  c.request(&Request::Sync { peer: None }).await.unwrap();
+  until("phone has all threads", || {
+    has(&phone, &doomed)
+      && has(&phone, &kept)
+      && has(&phone, &pinned)
+      && has(&phone, &perm)
+      && has(&phone, &child)
+  })
+  .await;
+
+  // Before TTL elapses (now + 30m): nothing expires.
+  let now = jiff::Timestamp::now();
+  let half_hour = now
+    .checked_add(jiff::SignedDuration::from_mins(30))
+    .unwrap();
+  assert_eq!(mac_node.expire_at(half_hour).await, 0);
+  assert!(has(&mac, &doomed));
+  assert!(has(&mac, &child));
+
+  // Non-owner node (phone) waits 1h grace period past expires_at.
+  let just_past = now
+    .checked_add(jiff::SignedDuration::from_mins(65))
+    .unwrap();
+  assert_eq!(phone_node.expire_at(just_past).await, 0);
+  assert!(has(&phone, &doomed));
+
+  // Owner node (mac) reaps `doomed` (1h TTL), leaving 24h child, kept, pinned, and perm.
+  assert_eq!(mac_node.expire_at(just_past).await, 1);
+  assert!(!has(&mac, &doomed), "expired 1h thread purged on owner");
+  assert!(has(&mac, &child), "24h spawned child still alive at 65m");
+  assert!(has(&mac, &kept), "explicitly kept thread stays");
+  assert!(has(&mac, &pinned), "pinned-then-unpinned thread stays");
+  assert!(has(&mac, &perm), "permanent thread stays");
+
+  // Past 24h: spawned ephemeral child expires too, leaving parent spawner intact.
+  let past_day = now
+    .checked_add(jiff::SignedDuration::from_hours(25))
+    .unwrap();
+  assert_eq!(mac_node.expire_at(past_day).await, 1);
+  assert!(!has(&mac, &child), "24h spawned child purged after 25h");
+  assert!(has(&mac, &spawner), "parent thread stays intact");
+
+  // Expiry tombstones sync to phone and purge both expired threads there too.
+  c.request(&Request::Sync { peer: None }).await.unwrap();
+  until("phone purges expired threads", || {
+    !has(&phone, &doomed) && !has(&phone, &child)
+  })
+  .await;
+  assert!(has(&phone, &kept));
+  assert!(has(&phone, &pinned));
+  assert!(has(&phone, &perm));
+  assert!(has(&phone, &spawner));
+
   mac_node.stop().await.unwrap();
   phone_node.stop().await.unwrap();
 }

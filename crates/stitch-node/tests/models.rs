@@ -300,6 +300,7 @@ async fn a_node_asks_another_for_its_models() {
     memory: false,
     read_only: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let err = b
     .request(&delegate("anthropic/claude-nope"))

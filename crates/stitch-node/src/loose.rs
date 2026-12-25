@@ -378,6 +378,9 @@ pub(crate) fn conversations(s: &Arc<Shared>) -> Vec<Convo> {
   for r in records {
     let (last, title, opened, judged, dismissed, runner, auto) = {
       let index = s.state().index.lock().expect("index lock");
+      if crate::meta::thread_ttl(&index, &r.id).is_some() {
+        continue;
+      }
       let Some(last) = index.last_segment_at(&r.id).ok().flatten() else {
         continue;
       };

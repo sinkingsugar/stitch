@@ -34,6 +34,8 @@ list when given no argument.
 | `/attach <file>` | Attach a file to the next message |
 | `/drop` | Drop the attached files |
 | `/memory [on\|off]` | This thread in memory or out of it |
+| `/ephemeral [dur\|off]` | Self-destruct after idle (`24h`, `6h`, `7d`, or `off`; bare toggles 24h) |
+| `/keep` | Make this ephemeral thread permanent |
 | `/read-only [on\|off]` | This thread read-only (shells write only temp) or writable |
 | `/run-on <node\|here>` | Run this thread's turns on another node, streaming here; `here` brings it back |
 | `/tools`, `/skills` | This thread's tools and skills; Enter toggles one |

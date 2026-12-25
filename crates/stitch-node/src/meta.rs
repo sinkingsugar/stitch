@@ -348,12 +348,207 @@ pub(crate) fn rename(s: &Shared, thread: &RecordId, title: &str) -> Result<()> {
 /// Written on the newest thread of its compaction chain: lists read a
 /// chain's pin as its latest `set` on any of its threads
 /// (`Index::lineage_pinned`, design §2.15), so this one wins.
+/// Pinning an ephemeral thread also makes it permanent (`ttl_secs = 0`).
 pub(crate) fn pin(s: &Shared, thread: &RecordId, on: bool) -> Result<()> {
+  let newest = crate::fork::current(s, thread);
+  let was_ephemeral =
+    on && thread_ttl(&s.state().index.lock().expect("index lock"), &newest).is_some();
   set(
     s,
-    &crate::fork::current(s, thread),
+    &newest,
     "pinned",
     on.into(),
+    Author::user(s.state().node.clone()),
+  )?;
+  if was_ephemeral {
+    set(
+      s,
+      &newest,
+      "ttl_secs",
+      0i64.into(),
+      Author::user(s.state().node.clone()),
+    )?;
+  }
+  Ok(())
+}
+
+/// Default idle TTL for ephemeral threads: 24 hours.
+pub const DEFAULT_EPHEMERAL_TTL_SECS: u64 = 86_400;
+/// Shortest allowed idle TTL: 1 minute.
+pub const MIN_TTL_SECS: u64 = 60;
+/// Longest allowed idle TTL: 365 days.
+pub const MAX_TTL_SECS: u64 = 365 * 86_400;
+
+/// Parses a human-friendly TTL string: `30m`, `24h`, `7d`, `2w`, `90s`,
+/// `on`/`default` (24h), or `off`/`none`/`permanent`/`keep`/`0` (`None`,
+/// permanent).
+pub fn parse_ttl(s: &str) -> Result<Option<u64>> {
+  let raw = s.trim();
+  let lower = raw.to_ascii_lowercase();
+  match lower.as_str() {
+    "" | "off" | "none" | "permanent" | "keep" | "0" => return Ok(None),
+    "on" | "default" | "ephemeral" => return Ok(Some(DEFAULT_EPHEMERAL_TTL_SECS)),
+    _ => {}
+  }
+  let split = lower
+    .find(|c: char| !c.is_ascii_digit())
+    .unwrap_or(lower.len());
+  let (digits, unit) = lower.split_at(split);
+  let n: u64 = digits.parse().map_err(|_| {
+    Error::Config(format!(
+      "`{raw}`: use a number and unit like 30m, 24h, 7d, or `off` to keep permanently"
+    ))
+  })?;
+  let mult: u64 = match unit.trim() {
+    "s" | "sec" | "secs" => 1,
+    "m" | "min" | "mins" => 60,
+    "h" | "hour" | "hours" => 3600,
+    "d" | "day" | "days" => 86_400,
+    "w" | "week" | "weeks" => 7 * 86_400,
+    "" => {
+      return Err(Error::Config(format!(
+        "`{raw}`: include a unit (s, m, h, d, w), e.g. `24h` or `7d`"
+      )));
+    }
+    u => {
+      return Err(Error::Config(format!(
+        "`{u}`: unknown unit (use s, m, h, d, or w)"
+      )));
+    }
+  };
+  let secs = n
+    .checked_mul(mult)
+    .ok_or_else(|| Error::Config(format!("`{raw}`: TTL is too large")))?;
+  if secs == 0 {
+    return Ok(None);
+  }
+  validate_ttl_secs(secs)?;
+  Ok(Some(secs))
+}
+
+/// Validates a positive TTL in seconds against the allowed bounds.
+pub fn validate_ttl_secs(secs: u64) -> Result<u64> {
+  if secs < MIN_TTL_SECS {
+    return Err(Error::Config(format!(
+      "TTL must be at least {}s (1m)",
+      MIN_TTL_SECS
+    )));
+  }
+  if secs > MAX_TTL_SECS {
+    return Err(Error::Config(format!(
+      "TTL must be at most {} days",
+      MAX_TTL_SECS / 86_400
+    )));
+  }
+  Ok(secs)
+}
+
+/// Compact human-readable duration for a TTL in seconds (`24h`, `7d`, `30m`).
+pub fn format_ttl(secs: u64) -> String {
+  if secs.is_multiple_of(86_400) {
+    let d = secs / 86_400;
+    if d == 1 {
+      return "24h".into();
+    }
+    return format!("{d}d");
+  }
+  if secs.is_multiple_of(3600) {
+    return format!("{}h", secs / 3600);
+  }
+  if secs.is_multiple_of(60) {
+    return format!("{}m", secs / 60);
+  }
+  format!("{secs}s")
+}
+
+/// Compact remaining time until `expires_at` relative to `now` (`23h`, `45m`,
+/// `<1m`, `soon`).
+pub fn format_remaining(expires_at: jiff::Timestamp, now: jiff::Timestamp) -> String {
+  let secs = expires_at.as_second() - now.as_second();
+  if secs <= 0 {
+    return "soon".into();
+  }
+  if secs < 60 {
+    return "<1m".into();
+  }
+  if secs < 3600 {
+    return format!("{}m", secs / 60);
+  }
+  if secs < 86_400 * 2 {
+    return format!("{}h", (secs + 1800) / 3600);
+  }
+  format!("{}d", (secs + 43_200) / 86_400)
+}
+
+/// Extracts a positive TTL in seconds from a JSON field value.
+fn ttl_field(v: &serde_json::Value) -> Option<u64> {
+  v.as_u64()
+    .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+    .filter(|&n| n > 0)
+}
+
+/// The thread's effective idle TTL in seconds (over its compaction chain), or
+/// `None` when permanent. A user `set` of `ttl_secs` (`0` = permanent,
+/// positive = ephemeral) wins over the thread record's creation `ttl_secs`.
+pub fn thread_ttl(index: &stitch_store::Index, thread: &RecordId) -> Option<u64> {
+  if let Some(v) = index.lineage_user_value(thread, "ttl_secs") {
+    return ttl_field(&v.value);
+  }
+  index.compaction_lineage(thread).iter().rev().find_map(|t| {
+    index
+      .record(t)
+      .ok()
+      .flatten()
+      .and_then(|r| r.fields.get("ttl_secs").and_then(ttl_field))
+  })
+}
+
+/// When an ephemeral thread will self-destruct if left idle (`last_activity +
+/// ttl`), or `None` when permanent. Setting a TTL on an older thread resets
+/// the clock to at least when that `set` record was written.
+pub fn thread_expires_at(
+  index: &stitch_store::Index,
+  thread: &RecordId,
+) -> Option<jiff::Timestamp> {
+  let ttl = thread_ttl(index, thread)?;
+  let mut base: Option<jiff::Timestamp> = None;
+  let bump = |base: &mut Option<jiff::Timestamp>, t: jiff::Timestamp| {
+    if base.is_none_or(|b| t > b) {
+      *base = Some(t);
+    }
+  };
+  for t in index.compaction_lineage(thread) {
+    if let Ok(Some(r)) = index.record(&t) {
+      bump(&mut base, r.created);
+    }
+    if let Ok(Some(last)) = index.last_segment_at(&t) {
+      bump(&mut base, last);
+    }
+  }
+  if let Some(v) = index.lineage_user_value(thread, "ttl_secs")
+    && let Ok(Some(r)) = index.record(&v.record)
+  {
+    bump(&mut base, r.created);
+  }
+  let base = base?;
+  base
+    .checked_add(jiff::SignedDuration::from_secs(ttl as i64))
+    .ok()
+}
+
+/// Sets or clears (`None` / `Some(0)`) a thread's idle TTL (user-only).
+/// Written on the newest thread of its compaction chain.
+pub(crate) fn set_ttl(s: &Shared, thread: &RecordId, ttl_secs: Option<u64>) -> Result<()> {
+  let ttl = match ttl_secs {
+    None | Some(0) => 0,
+    Some(n) => validate_ttl_secs(n)?,
+  };
+  let newest = crate::fork::current(s, thread);
+  set(
+    s,
+    &newest,
+    "ttl_secs",
+    (ttl as i64).into(),
     Author::user(s.state().node.clone()),
   )
 }
@@ -809,5 +1004,133 @@ mod tests {
     assert!(!super::read_only(&index, &thread));
     set(Author::user(node.clone()), "read-only", &mut index);
     assert!(super::read_only(&index, &thread));
+  }
+
+  #[test]
+  fn parse_and_format_ttl() {
+    assert_eq!(super::parse_ttl("off").unwrap(), None);
+    assert_eq!(super::parse_ttl("permanent").unwrap(), None);
+    assert_eq!(super::parse_ttl("keep").unwrap(), None);
+    assert_eq!(super::parse_ttl("0").unwrap(), None);
+    assert_eq!(super::parse_ttl("on").unwrap(), Some(86_400));
+    assert_eq!(super::parse_ttl("60s").unwrap(), Some(60));
+    assert_eq!(super::parse_ttl("30m").unwrap(), Some(1800));
+    assert_eq!(super::parse_ttl("24h").unwrap(), Some(86_400));
+    assert_eq!(super::parse_ttl("7d").unwrap(), Some(7 * 86_400));
+    assert_eq!(super::parse_ttl("2w").unwrap(), Some(14 * 86_400));
+    assert!(super::parse_ttl("30s").is_err(), "below 60s minimum");
+    assert!(super::parse_ttl("400d").is_err(), "above 365d maximum");
+    assert!(super::parse_ttl("24").is_err(), "missing unit");
+    assert!(super::parse_ttl("5y").is_err(), "unknown unit");
+
+    assert_eq!(super::format_ttl(86_400), "24h");
+    assert_eq!(super::format_ttl(7 * 86_400), "7d");
+    assert_eq!(super::format_ttl(6 * 3600), "6h");
+    assert_eq!(super::format_ttl(30 * 60), "30m");
+    assert_eq!(super::format_ttl(90), "90s");
+  }
+
+  #[test]
+  fn thread_ttl_and_expiry_respect_user_override_and_compaction() {
+    use stitch_records::RecordId;
+    let dir = tempfile::tempdir().unwrap();
+    let node: NodeName = "gamer".parse().unwrap();
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+
+    let t0 = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+    let rec1 = Draft::new("thread", Author::user(node.clone()))
+      .unwrap()
+      .field("ttl_secs", 86_400i64)
+      .unwrap()
+      .into_record(RecordId::random(t0, &node), t0);
+    let t1 = rec1.id.clone();
+    root.publish_record(&rec1).unwrap();
+    index.refresh(&root).unwrap();
+
+    assert_eq!(super::thread_ttl(&index, &t1), Some(86_400));
+    assert_eq!(
+      super::thread_expires_at(&index, &t1),
+      Some(jiff::Timestamp::from_second(1_700_086_400).unwrap())
+    );
+
+    // Compacted continuation inherits TTL even without its own field.
+    let t1_at = jiff::Timestamp::from_second(1_700_010_000).unwrap();
+    let rec2 = Draft::new("thread", Author::user(node.clone()))
+      .unwrap()
+      .field("compacted", true)
+      .unwrap()
+      .reference("continues", Ref::to(t1.clone()))
+      .unwrap()
+      .into_record(RecordId::random(t1_at, &node), t1_at);
+    let t2 = rec2.id.clone();
+    root.publish_record(&rec2).unwrap();
+    index.refresh(&root).unwrap();
+    assert_eq!(super::thread_ttl(&index, &t2), Some(86_400));
+    assert_eq!(
+      super::thread_expires_at(&index, &t2),
+      Some(jiff::Timestamp::from_second(1_700_096_400).unwrap())
+    );
+
+    // Agent run cannot override TTL.
+    let agent_set = Draft::new("set", Author::run(node.clone(), t2.clone()))
+      .unwrap()
+      .field("field", "ttl_secs")
+      .unwrap()
+      .field("value", 0i64)
+      .unwrap()
+      .reference("target", Ref::to(t2.clone()))
+      .unwrap()
+      .reference("supersedes", Ref::to(t2.clone()))
+      .unwrap()
+      .into_record(
+        RecordId::random(jiff::Timestamp::from_second(1_700_020_000).unwrap(), &node),
+        jiff::Timestamp::from_second(1_700_020_000).unwrap(),
+      );
+    root.publish_record(&agent_set).unwrap();
+    index.refresh(&root).unwrap();
+    assert_eq!(super::thread_ttl(&index, &t2), Some(86_400));
+
+    // User setting ttl_secs = 0 makes the entire compaction chain permanent.
+    let user_keep = Draft::new("set", Author::user(node.clone()))
+      .unwrap()
+      .field("field", "ttl_secs")
+      .unwrap()
+      .field("value", 0i64)
+      .unwrap()
+      .reference("target", Ref::to(t2.clone()))
+      .unwrap()
+      .reference("supersedes", Ref::to(agent_set.id.clone()))
+      .unwrap()
+      .into_record(
+        RecordId::random(jiff::Timestamp::from_second(1_700_030_000).unwrap(), &node),
+        jiff::Timestamp::from_second(1_700_030_000).unwrap(),
+      );
+    root.publish_record(&user_keep).unwrap();
+    index.refresh(&root).unwrap();
+    assert_eq!(super::thread_ttl(&index, &t1), None);
+    assert_eq!(super::thread_ttl(&index, &t2), None);
+    assert_eq!(super::thread_expires_at(&index, &t2), None);
+
+    // Re-enabling TTL on an older thread starts the clock from when the set was written.
+    let later = jiff::Timestamp::from_second(1_700_500_000).unwrap();
+    let user_expire = Draft::new("set", Author::user(node.clone()))
+      .unwrap()
+      .field("field", "ttl_secs")
+      .unwrap()
+      .field("value", 3600i64)
+      .unwrap()
+      .reference("target", Ref::to(t2.clone()))
+      .unwrap()
+      .reference("supersedes", Ref::to(user_keep.id.clone()))
+      .unwrap()
+      .into_record(RecordId::random(later, &node), later);
+    root.publish_record(&user_expire).unwrap();
+    index.refresh(&root).unwrap();
+    assert_eq!(super::thread_ttl(&index, &t2), Some(3600));
+    assert_eq!(
+      super::thread_expires_at(&index, &t2),
+      Some(jiff::Timestamp::from_second(1_700_503_600).unwrap())
+    );
   }
 }

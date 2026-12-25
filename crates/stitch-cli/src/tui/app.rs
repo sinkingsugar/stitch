@@ -32,6 +32,8 @@ pub struct ThreadItem {
   pub parent: Option<String>,
   /// A spawned thread's goal, its first line.
   pub goal: Option<String>,
+  /// Idle TTL in seconds when ephemeral (`None`: permanent).
+  pub ttl_secs: Option<u64>,
 }
 
 /// A thread's place in the tree, read from the store whatever place it
@@ -692,6 +694,12 @@ const COMMANDS: &[(&str, &str, bool)] = &[
   ("/drop", "drop the attached files", false),
   ("/memory", "this thread in memory, or out of it", false),
   (
+    "/ephemeral",
+    "self-destruct after idle (`24h`, `6h`, `7d`, or `off`)",
+    true,
+  ),
+  ("/keep", "make this ephemeral thread permanent", false),
+  (
     "/run-on",
     "run this thread on another node, its turns streaming here (`here`: back)",
     true,
@@ -870,6 +878,11 @@ pub enum Action {
     thread: String,
     on: bool,
   },
+  /// Set or clear a thread's idle TTL (`None`: permanent).
+  SetExpiry {
+    thread: String,
+    ttl_secs: Option<u64>,
+  },
   /// Press an action button (design §2.30, step 2): the node runs its
   /// call; its line comes with the transcript.
   Press {
@@ -953,6 +966,8 @@ pub enum Action {
     skills: Vec<String>,
     /// A new thread's memory, when `/memory` chose it.
     memory: Option<bool>,
+    /// A new thread's idle TTL in seconds, when `/ephemeral` chose it.
+    ttl_secs: Option<u64>,
   },
   /// A message for the reply that runs, woven in between its steps.
   Interject {
@@ -1174,6 +1189,9 @@ pub struct App {
   /// A new thread's memory as `/memory` chose it, sent with its first
   /// message (there is no thread yet to switch).
   pub new_memory: Option<bool>,
+  /// A new thread's idle TTL in seconds as `/ephemeral` chose it, sent with
+  /// its first message.
+  pub new_ttl: Option<u64>,
   /// The open thread's transcript as last read (the message picker's).
   pub entries: Vec<Entry>,
   /// The entry of `entries` whose preset answers were last said in the
@@ -1253,6 +1271,7 @@ impl App {
       new_tools: Vec::new(),
       new_skills: Vec::new(),
       new_memory: None,
+      new_ttl: None,
       entries: Vec::new(),
       replies_said: None,
       actions_said: None,
@@ -1376,6 +1395,7 @@ impl App {
     self.new_tools.clear();
     self.new_skills.clear();
     self.new_memory = None;
+    self.new_ttl = None;
     self.thread = thread;
     self.shown = (0, self.activity());
     self.echo = None;
@@ -2951,6 +2971,49 @@ impl App {
         }
         "parent" => return self.open_parent(),
         "children" => return self.open_children(),
+        "ephemeral" | "keep" => {
+          let ttl_secs = if name == "keep" {
+            None
+          } else {
+            let arg = arg.trim();
+            if arg.is_empty() {
+              // Bare `/ephemeral`: toggle on (24h) or off if already ephemeral.
+              let current = match &self.thread {
+                Some(id) => self
+                  .threads
+                  .iter()
+                  .find(|t| t.id == *id)
+                  .and_then(|t| t.ttl_secs),
+                None => self.new_ttl,
+              };
+              if current.is_some() {
+                None
+              } else {
+                Some(stitch_node::meta::DEFAULT_EPHEMERAL_TTL_SECS)
+              }
+            } else {
+              match stitch_node::meta::parse_ttl(arg) {
+                Ok(v) => v,
+                Err(e) => {
+                  self.status = e.to_string();
+                  return Action::None;
+                }
+              }
+            }
+          };
+          if let Some(thread) = self.thread.clone() {
+            return Action::SetExpiry { thread, ttl_secs };
+          }
+          self.new_ttl = ttl_secs;
+          self.status = match ttl_secs {
+            Some(secs) => format!(
+              "the new thread will self-destruct after {} idle",
+              stitch_node::meta::format_ttl(secs)
+            ),
+            None => "the new thread will be permanent".into(),
+          };
+          return Action::None;
+        }
         "rename" | "pin" | "quote" => {
           let Some(thread) = self.thread.clone() else {
             self.status = "no thread yet".into();
@@ -3386,6 +3449,7 @@ impl App {
       // Kept until another thread opens: the status line goes on showing
       // it, and a first message that failed is sent with it again.
       memory: if new { self.new_memory } else { None },
+      ttl_secs: if new { self.new_ttl } else { None },
     }
   }
 
@@ -4338,7 +4402,7 @@ impl App {
       Span::styled(format!(" {} ", self.node), Style::new().reversed()),
       needs,
       Span::raw(format!(
-        " {} · {} · {}{attached}{}{}{}{}",
+        " {} · {} · {}{attached}{}{}{}{}{}",
         self.model_name(),
         thread,
         clip_start(&self.place(), 30),
@@ -4347,6 +4411,24 @@ impl App {
           (Some(n), false) => format!(" · runs on {n}"),
           (None, true) => " · read-only".into(),
           (None, false) => String::new(),
+        },
+        match self
+          .thread
+          .as_deref()
+          .and_then(|id| {
+            self
+              .threads
+              .iter()
+              .find(|t| t.id == id)
+              .and_then(|t| t.ttl_secs)
+          })
+          .or_else(|| if self.thread.is_none() {
+            self.new_ttl
+          } else {
+            None
+          }) {
+          Some(secs) => format!(" · ephemeral {}", stitch_node::meta::format_ttl(secs)),
+          None => String::new(),
         },
         match self.memory {
           Some(true) => " · memory on",
@@ -5005,6 +5087,7 @@ mod tests {
         pinned: false,
         parent: None,
         goal: None,
+        ttl_secs: None,
       },
       ThreadItem {
         id: "t1".into(),
@@ -5017,6 +5100,7 @@ mod tests {
         pinned: false,
         parent: None,
         goal: None,
+        ttl_secs: None,
       },
     ]
   }
@@ -5036,6 +5120,7 @@ mod tests {
         tools: vec![],
         skills: vec![],
         memory: None,
+        ttl_secs: None,
       }
     );
     assert_eq!(app.out, vec![Printed::You("hello there".into())]);
@@ -5986,6 +6071,7 @@ mod tests {
       pinned: false,
       parent: parent.map(Into::into),
       goal: None,
+      ttl_secs: None,
     };
     app.threads = vec![
       item("c1", "Run just check", Some("p"), 30, Some("done")),
@@ -7386,5 +7472,37 @@ mod tests {
       Action::Interject { attachments, .. } => assert_eq!(attachments, vec![main]),
       other => panic!("{other:?}"),
     }
+  }
+
+  #[test]
+  fn ephemeral_and_keep_commands() {
+    let mut app = App::new("mbp", "anthropic/claude-opus-5-5");
+    // Before first message: `/ephemeral` toggles 24h, `/ephemeral 6h` sets 6h.
+    typed(&mut app, "/ephemeral");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    assert_eq!(app.new_ttl, Some(86_400));
+    assert!(screen(&app).contains("ephemeral 24h"));
+
+    typed(&mut app, "/ephemeral 6h");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    assert_eq!(app.new_ttl, Some(6 * 3600));
+    assert!(screen(&app).contains("ephemeral 6h"));
+
+    typed(&mut app, "quick question");
+    match app.on_key(key(KeyCode::Enter)) {
+      Action::Send { ttl_secs, .. } => assert_eq!(ttl_secs, Some(6 * 3600)),
+      other => panic!("{other:?}"),
+    }
+
+    // On an open thread: `/keep` emits SetExpiry { ttl_secs: None }.
+    app.thread = Some("2026-12-25T180000Z-mbp-abcd".into());
+    typed(&mut app, "/keep");
+    assert_eq!(
+      app.on_key(key(KeyCode::Enter)),
+      Action::SetExpiry {
+        thread: "2026-12-25T180000Z-mbp-abcd".into(),
+        ttl_secs: None,
+      }
+    );
   }
 }

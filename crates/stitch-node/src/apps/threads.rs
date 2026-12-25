@@ -2109,6 +2109,7 @@ async fn create(s: &Arc<Shared>, owner: &Owner, n: &ThreadNeeds, body: &[u8]) ->
     attachments,
     scope: None,
     profile: None,
+    ttl_secs: None,
   };
   let started = crate::detached::start(s, spec).await;
   unclaim();

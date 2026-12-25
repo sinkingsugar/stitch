@@ -698,6 +698,7 @@ pub(crate) struct NewThread<'a> {
   pub(crate) tools: &'a [crate::toolset::Entry],
   pub(crate) skills: &'a [crate::toolset::Entry],
   pub(crate) memory: Option<bool>,
+  pub(crate) ttl_secs: Option<u64>,
 }
 
 /// A new chat whose first turn runs on `node`, another of the user's nodes
@@ -727,6 +728,10 @@ pub(crate) async fn new_thread_on(
     Some(on) => {
       s.memory.remember(state, root, &id, on)?;
     }
+    None if new.ttl_secs.is_some_and(|n| n > 0) && s.memory.available() => {
+      s.memory
+        .switch(state, root, &id, false, !s.place_memory_off(place))?;
+    }
     None => s.place_memory(place, root, &id)?,
   }
   // This node's prompt with no context of its own: the node that runs the
@@ -740,6 +745,9 @@ pub(crate) async fn new_thread_on(
   )?
   .body(format!("# {}\n", chat::title_of(new.text)));
   draft = chat::with_system(&state.blobs, draft, &system)?;
+  if let Some(ttl) = new.ttl_secs.filter(|&n| n > 0) {
+    draft = draft.field("ttl_secs", ttl as i64)?;
+  }
   if let Some((n, path)) = new.folder {
     let mut f = toml::Table::new();
     f.insert("node".into(), n.as_str().into());

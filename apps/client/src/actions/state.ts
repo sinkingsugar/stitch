@@ -95,6 +95,22 @@ export const readOnly = (thread: string, on: boolean) =>
     await S.refresh();
   });
 
+export const setExpiry = (thread: string, ttl_secs: number | null) =>
+  run(ttl_secs ? "setting expiry" : "making permanent", async () => {
+    await S.rpc({ SetExpiry: { thread, ttl_secs, from_thread: null } });
+    await S.refresh();
+  });
+
+/** Compact remaining time until an RFC 3339 expiry timestamp (`23h`, `45m`, `<1m`, `soon`). */
+export function expiresIn(iso: string): string {
+  const secs = Math.floor((Date.parse(iso) - Date.now()) / 1000);
+  if (!Number.isFinite(secs) || secs <= 0) return "soon";
+  if (secs < 60) return "<1m";
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  if (secs < 86400 * 2) return `${Math.round(secs / 3600)}h`;
+  return `${Math.round(secs / 86400)}d`;
+}
+
 /** Threads' Linux sandbox (design §2.32): the user's switch, read when a
  * thread's header shows (`Request::Guest`). */
 export const sandbox = signal<Record<string, boolean>>({});

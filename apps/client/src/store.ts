@@ -116,6 +116,8 @@ export const newPlace = signal<string | null>(typeof localStorage !== "undefined
 export const places = signal<{ key: string; label: string }[]>([]);
 /** The node the next new thread's turns run on (`Chat.node`); none: this one. */
 export const newNode = signal<string | null>(null);
+/** Idle TTL in seconds for the next new thread (`Chat.ttl_secs`); null: permanent. */
+export const newTtl = signal<number | null>(null);
 
 /** Opens the "new thread" form's data: the places, and the default one
  * (the open thread's, else the last used). */
@@ -691,6 +693,7 @@ const chatRequest = (thread: string | null, text: string, attachments: Staged[],
     thread, text, attachments: attachments.map(attachmentArg), model: picks.value[thread ?? NEW] || null, repo: null, cwd: null, global: true, env: [],
     tools: [], skills: [], place: thread ? null : newPlace.value, memory: null, end_user: null,
     node: thread ? null : newNode.value, spoken: false, scopes: scopeTargets(scopes),
+    ttl_secs: thread ? null : newTtl.value,
   },
 });
 
@@ -815,6 +818,7 @@ const provisional = new Map<string, ThreadItem>();
 
 const provisionalRow = (id: string, text: string): ThreadItem => {
   const now = new Date().toISOString();
+  const ttl = newTtl.value;
   const line = text.split("\n").find((l) => l.trim())?.trim() ?? "Chat";
   return {
     id, title: line.length > 80 ? line.slice(0, 80) + "…" : line, goal: text,
@@ -822,6 +826,7 @@ const provisionalRow = (id: string, text: string): ThreadItem => {
     parent: null, parent_title: null, detached: false, read_only: false, app: null,
     state: "working", outcome: null, said: "working", question: null, started: now, last_step: now,
     model_calls: 0, cost: null, last_words: null, in_flight: null,
+    ...(ttl ? { ttl_secs: ttl, expires_at: new Date(Date.now() + ttl * 1000).toISOString() } : {}),
   };
 };
 
@@ -870,6 +875,7 @@ export const newThread = (text: string, files: Staged[] = [], scopes: StagedScop
         if (extra.value[named]?.state === "working" && selected.value === named) void readExtra(named);
       }
       newNode.value = null;
+      newTtl.value = null;
       const clearNamed = named && ok && !queued && sentPick && picks.value[named] === sentPick;
       if (picks.value[NEW] || clearNamed) {
         const m = { ...picks.value };

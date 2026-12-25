@@ -241,6 +241,7 @@ fn global_chat(thread: Option<String>, text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 async fn chat_thread(c: &mut Client, text: &str) -> String {

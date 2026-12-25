@@ -213,6 +213,7 @@ fn chat(text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -648,6 +649,7 @@ fn detach(goal: &str) -> Request {
     memory: false,
     read_only: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -1984,6 +1986,7 @@ fn chat_in(thread: &str, text: &str) -> Request {
     node,
     spoken,
     scopes,
+    ttl_secs,
   } = chat(text)
   else {
     unreachable!()
@@ -2005,6 +2008,7 @@ fn chat_in(thread: &str, text: &str) -> Request {
     node,
     spoken,
     scopes,
+    ttl_secs,
   }
 }
 

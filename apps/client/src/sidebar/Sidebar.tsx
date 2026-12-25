@@ -65,6 +65,7 @@ function Card() {
       {!d && t.last_words && <div class="hc-head">{t.last_words}</div>}
       <div class="hc-meta">
         {t.place} · {t.node} · {t.state}{t.cost != null ? ` · ${money(t.cost)}` : ""}
+        {t.expires_at && <><br />⏳ ephemeral · expires in {A.expiresIn(t.expires_at)}</>}
         {contextSaid(t) && <><br /><span class={overWindow(t) ? "over" : undefined}>context {contextSaid(t)}</span></>}
         <br />started {ago(t.started)} · last step {ago(t.last_step)}
       </div>
@@ -126,7 +127,7 @@ function Row({ n, depth, tree, place }: { n: H.TreeNode; depth: number; tree: bo
         <button class="rbtn" data-tid={t.id} onPointerEnter={(e) => enter(t, e)} onPointerLeave={leave} onFocus={(e) => focused(t, e)} onBlur={hideNow} onClick={() => void S.select(t.id)}>
           <span class={"dot " + dotOf(t)} />
           <span class="rt">
-            <span class="title">{t.pinned ? "📌 " : ""}{t.detached ? titleOf(t) : t.title}{t.room && <RoomBadge t={t} />}{t.unread && <span class="unr" title="Unread" />}{(t.digest?.asks ?? 0) > 0 && <span class="asks" title={asksTitle(t.digest!.asks)}>asks</span>}</span>
+            <span class="title">{t.pinned ? "📌 " : ""}{t.expires_at ? "⏳ " : ""}{t.detached ? titleOf(t) : t.title}{t.room && <RoomBadge t={t} />}{t.unread && <span class="unr" title="Unread" />}{(t.digest?.asks ?? 0) > 0 && <span class="asks" title={asksTitle(t.digest!.asks)}>asks</span>}</span>
             <span class="meta">
               {n.under ? `in ${n.under} · ` : ""}{place || t.place !== n.t.place ? `${t.place} · ` : ""}{t.node} · {short(t.last_step)}
               {total ? ` · ${money(total)}` : ""}{kids.length ? ` · ${kids.length} spawned` : ""}{hiddenHot ? " · ●" : ""}

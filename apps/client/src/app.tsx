@@ -61,6 +61,28 @@ function PlacePicker() {
   );
 }
 
+/** Whether the new thread self-destructs after being idle. */
+function EphemeralPicker() {
+  return (
+    <label class="placepick" title="Self-destruct after being idle (can be made permanent any time)">
+      <span class="meta">⏳</span>
+      <select
+        value={S.newTtl.value == null ? "" : String(S.newTtl.value)}
+        onChange={(e) => {
+          const v = e.currentTarget.value;
+          S.newTtl.value = v ? Number(v) : null;
+        }}
+      >
+        <option value="">permanent</option>
+        <option value="86400">ephemeral (24h idle)</option>
+        <option value="3600">ephemeral (1h idle)</option>
+        <option value="21600">ephemeral (6h idle)</option>
+        <option value="604800">ephemeral (7d idle)</option>
+      </select>
+    </label>
+  );
+}
+
 /** Where the new thread's turns run: this node, or another that runs
  * programs (design §2.7, "A new chat on another node"). */
 function NodePicker() {
@@ -347,6 +369,7 @@ function ThreadView() {
           <h1>New thread</h1>
           <PlacePicker />
           <NodePicker />
+          <EphemeralPicker />
         </header>
         {S.creating.value ? (
           <div class="transcript">

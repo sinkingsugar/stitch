@@ -254,6 +254,7 @@ fn chat(thread: Option<&str>, text: &str, tools: &[&str], skills: &[&str]) -> Re
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -435,6 +436,7 @@ async fn a_threads_sets_change_from_its_next_turn() {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()
@@ -657,6 +659,7 @@ async fn a_places_settings_and_skills_reach_a_node_without_its_checkout() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
 
   // On the Mac, in the checkout: its settings and its skill.
@@ -733,6 +736,7 @@ async fn a_places_settings_and_skills_reach_a_node_without_its_checkout() {
         node: None,
         spoken: false,
         scopes: Vec::new(),
+        ttl_secs: None,
       },
       |r| {
         if let Reply::ToolResult { output, .. } = r {

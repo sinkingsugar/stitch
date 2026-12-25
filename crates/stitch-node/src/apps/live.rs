@@ -637,6 +637,11 @@ pub(crate) fn threads(
     if let Some(d) = digest {
       row["digest"] = d;
     }
+    // Ephemeral thread (idle TTL): absent when permanent.
+    if let (Some(ttl), Some(exp)) = (r.ttl_secs, r.expires_at) {
+      row["ttl_secs"] = json!(ttl);
+      row["expires_at"] = json!(exp.to_string());
+    }
     // A room (design §2.27): its participants and mode; absent on other
     // rows, so the list stays lean.
     {

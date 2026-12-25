@@ -38,6 +38,15 @@ export function HeaderExtras({ t }: { t: ThreadItem }) {
   return (
     <>
       {t.pinned && <span title="Pinned">📌</span>}
+      {t.expires_at && (
+        <button
+          class="chip"
+          title={`Ephemeral: self-destructs ${new Date(t.expires_at).toLocaleString()} if idle. Click to keep permanently.`}
+          onClick={() => void A.setExpiry(t.id, null)}
+        >
+          ⏳ {A.expiresIn(t.expires_at)} · Keep
+        </button>
+      )}
       {t.read_only && <span class="chip" title="Read-only: it may not change files">read-only</span>}
       {sandbox && <span class="chip" title="Linux sandbox: its shell tools offer the host `linux`, a Linux VM with only its folder">linux</span>}
       {!t.room && <button class="pullin" title="Pull in model…: a second opinion, in a room with this chat" aria-label="Pull in model" onClick={() => pullIn(t)}>⇄＋</button>}
@@ -49,6 +58,9 @@ export function HeaderExtras({ t }: { t: ThreadItem }) {
             <div class="mlist">
               {item("Rename…", () => (A.dialog.value = { k: "rename" }))}
               {item(t.pinned ? "Unpin" : "Pin", () => void A.pin(t.id, !t.pinned))}
+              {t.expires_at
+                ? item("Keep permanently", () => void A.setExpiry(t.id, null))
+                : item("Auto-delete after 24h idle", () => void A.setExpiry(t.id, 86400))}
               {item("Fork…", () => (A.dialog.value = { k: "fork", upto: null, preset: "fork" }))}
               {item("Compact… (summary + last 10)", () => (A.dialog.value = { k: "fork", upto: null, preset: "compact" }))}
               {item("Summarize & continue", () => (A.dialog.value = { k: "fork", upto: null, preset: "summarize" }))}

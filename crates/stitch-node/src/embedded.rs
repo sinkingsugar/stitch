@@ -318,6 +318,7 @@ pub(crate) fn refuses(s: &Shared, req: &Request) -> Option<String> {
       | Request::Fork { .. }
       | Request::Rename { .. }
       | Request::Pin { .. }
+      | Request::SetExpiry { .. }
       | Request::Read { .. }
       | Request::ReadAll { .. }
       | Request::Opened { .. }

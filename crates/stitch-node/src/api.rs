@@ -81,6 +81,11 @@ pub enum Request {
     /// with it (`Part::Scope`).
     #[serde(default)]
     scopes: Vec<ScopeTarget>,
+    /// Idle TTL in seconds for a new ephemeral thread; `None` for permanent.
+    /// Ignored for an existing thread (`SetExpiry` changes one).
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    ttl_secs: Option<u64>,
   },
   /// Shell commands run without asking (`on`), or ask again; `None` only
   /// says which. `Mode` says more (`auto`).
@@ -370,6 +375,10 @@ pub enum Request {
     /// §2.27), as the `spawn` tool's `scopes`.
     #[serde(default)]
     scopes: Vec<ScopeTarget>,
+    /// Idle TTL in seconds (`--ttl` / `--ephemeral`); `None` for permanent.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    ttl_secs: Option<u64>,
   },
   /// A thread's tool and skill sets (design §2.14): the changes given are
   /// written first. Without a thread, the sets a new one in the place of
@@ -560,6 +569,18 @@ pub enum Request {
   ReadOnly {
     thread: String,
     on: Option<bool>,
+  },
+  /// Sets or clears (`None` / `Some(0)`) a thread's idle TTL (ephemeral
+  /// self-destruction), user-only (`from_thread` refused). `Reply::Lines`:
+  /// one line (`permanent`, or `ephemeral (<ttl>, expires <rfc3339>)`).
+  SetExpiry {
+    thread: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    from_thread: Option<String>,
   },
   /// A thread's transcript as a Markdown file framed as quoted material,
   /// to attach to another conversation; the reply is its path.
@@ -2210,6 +2231,7 @@ mod wire_tests {
             id: s("u"),
           },
         ],
+        ttl_secs: Some(86_400),
       },
       Yolo { on: Some(true) },
       Sync { peer: some("p") },
@@ -2332,6 +2354,7 @@ mod wire_tests {
         memory: true,
         read_only: true,
         scopes: Vec::new(),
+        ttl_secs: Some(86_400),
       },
       Toolset {
         thread: some("t"),
@@ -2415,6 +2438,11 @@ mod wire_tests {
       ReadOnly {
         thread: s("t"),
         on: Some(true),
+      },
+      SetExpiry {
+        thread: s("t"),
+        ttl_secs: Some(86_400),
+        from_thread: None,
       },
       Quote { thread: s("t") },
       Search {

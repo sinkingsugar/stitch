@@ -275,6 +275,12 @@ impl NodeHandle {
     &self.shared
   }
 
+  /// Runs the ephemeral-thread expiry sweep as of `now` (for tests).
+  #[doc(hidden)]
+  pub async fn expire_at(&self, now: jiff::Timestamp) -> usize {
+    crate::delete::expire_at(&self.shared, now).await
+  }
+
   /// A client connected in process (the app), served as one on the
   /// socket is. Run on the node's runtime: the connection's task goes
   /// there.
@@ -3677,16 +3683,27 @@ async fn start_inner(
             if n > 0 {
               eprintln!("approvals: {n} nothing asked any more withdrawn");
             }
+            let expired = crate::delete::expire(&s).await;
+            if expired > 0 {
+              eprintln!("ephemeral: {expired} expired conversation(s) deleted");
+            }
           }
           _ = stop.changed() => break,
         }
       }
     });
   }
-  // Deletions that arrived while it was stopped, carried out.
+  // Deletions that arrived while it was stopped, carried out; expired
+  // ephemeral threads reaped.
   {
     let s = shared.clone();
-    tokio::spawn(async move { crate::delete::honour(&s).await });
+    tokio::spawn(async move {
+      crate::delete::honour(&s).await;
+      let expired = crate::delete::expire(&s).await;
+      if expired > 0 {
+        eprintln!("ephemeral: {expired} expired conversation(s) deleted");
+      }
+    });
   }
   // The schedules pinned here fire as they come due (design §2.3); on an
   // embedded node, when its options name them.
@@ -4981,6 +4998,7 @@ async fn chat_steered(
         node: None,
         spoken: false,
         scopes: Vec::new(),
+        ttl_secs: None,
       },
     ),
     req => (false, req),
@@ -5002,6 +5020,7 @@ async fn chat_steered(
     node: target,
     spoken,
     scopes,
+    ttl_secs,
   } = req
   else {
     unreachable!("only chats come here")
@@ -5067,6 +5086,11 @@ async fn chat_steered(
   if place == here.0 {
     s.saw(&here);
   }
+  // A new chat's idle TTL (ignored for an existing thread: `SetExpiry` changes one).
+  let ttl_secs = ttl_secs
+    .filter(|&n| n > 0 && thread.is_none())
+    .map(crate::meta::validate_ttl_secs)
+    .transpose()?;
   // A new chat the client put on another node (design §2.7, "A new chat
   // on another node"): the thread is written here, set to run there, and
   // its first message goes there as below.
@@ -5080,6 +5104,7 @@ async fn chat_steered(
       tools: &crate::toolset::parse_all(&tool_changes)?,
       skills: &crate::toolset::parse_all(&skill_changes)?,
       memory: chosen_memory,
+      ttl_secs,
     };
     thread = Some(crate::elsewhere::new_thread_on(s, n, &root, &place, new).await?);
   }
@@ -5278,10 +5303,15 @@ async fn chat_steered(
     crate::meta::keep_selection(s, &root, this, role.unwrap_or("explicit"), &full_model);
   }
   // A new thread's memory, as `/memory` chose before it started, wins
-  // over its place's.
+  // over its place's. Ephemeral threads stay out of memory by default
+  // (still able to recall unless their place forbids memory).
   match chosen_memory.filter(|_| new_id.is_some() && s.memory.available()) {
     Some(on) => {
       s.memory.remember(state, &root, this, on)?;
+    }
+    None if new_id.is_some() && ttl_secs.is_some() && s.memory.available() => {
+      s.memory
+        .switch(state, &root, this, false, !s.place_memory_off(&place))?;
     }
     None => s.place_memory(&place, &root, this)?,
   }
@@ -5537,6 +5567,7 @@ async fn chat_steered(
       scope: scope.clone(),
       room_turn: None,
       window: crate::window::known(s, &full_model),
+      ttl_secs,
     };
     let mut on_event = |e: ChatEvent| {
       // Followed from other nodes too (a phone that has it run here).
@@ -5819,6 +5850,7 @@ async fn follow_up(
     scope: None,
     room_turn: None,
     window: turn.window,
+    ttl_secs: None,
   };
   let mut on_event = |e: ChatEvent| {
     let _ = match e {
@@ -6666,6 +6698,7 @@ where
         memory,
         read_only,
         scopes,
+        ttl_secs,
       } => {
         async {
           let parent: Option<RecordId> = parent.map(|p| p.parse()).transpose()?;
@@ -6697,7 +6730,7 @@ where
             fix: None,
             own_budget: false,
           };
-          crate::weave::spawn_scoped(s, parent.as_ref(), None, spec, &scopes)
+          crate::weave::spawn_scoped_ttl(s, parent.as_ref(), None, spec, &scopes, ttl_secs)
             .await
             .map(|spawned| Reply::Detached(spawned.id.to_string()))
         }
@@ -6933,7 +6966,15 @@ where
       Request::Pin { thread, on } => thread
         .parse()
         .map_err(Error::from)
-        .and_then(|t| crate::meta::pin(s, &t, on))
+        .and_then(|t| {
+          crate::meta::pin(s, &t, on)?;
+          s.apps.live.bump(&["threads"]);
+          if let Ok((root, _)) = s.thread_place(&t) {
+            let (s, repo) = (s.clone(), root.repo().clone());
+            tokio::spawn(async move { sync_one(&s, &repo).await });
+          }
+          Ok(())
+        })
         .map(|()| Reply::Ok),
       Request::Press { thread, set, item } => {
         let t: RecordId = thread.parse()?;
@@ -7022,6 +7063,50 @@ where
         }
         Err(e) => Err(e.into()),
       },
+      Request::SetExpiry {
+        thread,
+        ttl_secs,
+        from_thread,
+      } => {
+        async {
+          if from_thread.is_some() {
+            return Err(Error::Config(
+              "changing thread expiry is the user's: run `stitch thread keep` or `stitch thread \
+               expire` in your own terminal, not from a thread's shell"
+                .into(),
+            ));
+          }
+          if let Err(why) = crate::peer::the_user_alone(s, peer).await {
+            return Err(Error::Config(why.replace(
+              "answers this question",
+              "changes a thread's expiry",
+            )));
+          }
+          let t: RecordId = thread.parse()?;
+          crate::meta::set_ttl(s, &t, ttl_secs)?;
+          s.apps.live.bump(&["threads"]);
+          if let Ok((root, _)) = s.thread_place(&t) {
+            let (s, repo) = (s.clone(), root.repo().clone());
+            tokio::spawn(async move { sync_one(&s, &repo).await });
+          }
+          let line = {
+            let index = s.state().index.lock().expect("index lock");
+            match (
+              crate::meta::thread_ttl(&index, &t),
+              crate::meta::thread_expires_at(&index, &t),
+            ) {
+              (Some(ttl), Some(exp)) => format!(
+                "ephemeral ({} idle, expires {})",
+                crate::meta::format_ttl(ttl),
+                exp
+              ),
+              _ => "permanent".to_owned(),
+            }
+          };
+          Ok(Reply::Lines(vec![line]))
+        }
+        .await
+      }
       Request::Share {
         thread,
         effort,

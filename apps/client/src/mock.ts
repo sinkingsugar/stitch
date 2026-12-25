@@ -417,7 +417,25 @@ export class MockConn implements Api {
       return { Lines: [JSON.stringify({ ok: true, output: `root: "docked at ${w.label}"` })] };
     } else if (typeof req === "object" && "Pin" in req) {
       const th = threads.find((x) => x.id === req.Pin.thread);
-      if (th) { th.pinned = req.Pin.on; this.changed.forEach((f) => f()); }
+      if (th) {
+        th.pinned = req.Pin.on;
+        if (req.Pin.on) { delete th.ttl_secs; delete th.expires_at; }
+        this.changed.forEach((f) => f());
+      }
+    } else if (typeof req === "object" && "SetExpiry" in req) {
+      const th = threads.find((x) => x.id === req.SetExpiry.thread);
+      const ttl = req.SetExpiry.ttl_secs ?? null;
+      if (th) {
+        if (ttl && ttl > 0) {
+          th.ttl_secs = ttl;
+          th.expires_at = new Date(Date.now() + ttl * 1000).toISOString();
+        } else {
+          delete th.ttl_secs;
+          delete th.expires_at;
+        }
+        this.changed.forEach((f) => f());
+      }
+      return { Lines: [ttl && ttl > 0 ? `ephemeral (${ttl}s idle)` : "permanent"] };
     } else if (typeof req === "object" && "ReadOnly" in req) {
       const th = threads.find((x) => x.id === req.ReadOnly.thread);
       if (th) { th.read_only = !!req.ReadOnly.on; this.changed.forEach((f) => f()); }

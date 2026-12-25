@@ -619,6 +619,8 @@ pub struct ChatInput {
   /// on each step's usage so every client shows the window this node
   /// measures the thread against.
   pub window: Option<u64>,
+  /// Idle TTL in seconds for a new ephemeral thread; `None` for permanent.
+  pub ttl_secs: Option<u64>,
 }
 
 /// What a new detached thread records about itself.
@@ -657,6 +659,9 @@ pub struct Detached {
   /// The app whose thread it is (`app`, `app_name`: its conversation and
   /// name, design §2.22).
   pub app: Option<(RecordId, String)>,
+  /// Idle TTL in seconds (`ttl_secs`): self-destructs once idle that long
+  /// unless the user overrides it permanent.
+  pub ttl_secs: Option<u64>,
 }
 
 /// Where a spawned thread picks up a conversation: the thread, up to a
@@ -2870,6 +2875,7 @@ pub(crate) fn build_thread_record(
   system: Option<&str>,
   folder: Option<&FolderAt>,
   detached: Option<&Detached>,
+  ttl_secs: Option<u64>,
 ) -> Result<stitch_records::Record> {
   let mut draft = Draft::new(kinds::THREAD, Author::user(ctx.node.clone()))?
     .body(format!("# {}\n", title_of(text)));
@@ -2881,6 +2887,12 @@ pub(crate) fn build_thread_record(
     f.insert("node".into(), node.as_str().into());
     f.insert("path".into(), path.as_str().into());
     draft = draft.field("folder", toml::Value::Table(f))?;
+  }
+  if let Some(ttl) = ttl_secs
+    .or_else(|| detached.and_then(|d| d.ttl_secs))
+    .filter(|&n| n > 0)
+  {
+    draft = draft.field("ttl_secs", ttl as i64)?;
   }
   if let Some(d) = detached {
     draft = draft.field("detached", true)?.field("goal", text)?;
@@ -2947,7 +2959,15 @@ pub fn publish_detached_thread(
   folder: Option<&FolderAt>,
   detached: &Detached,
 ) -> Result<()> {
-  let record = build_thread_record(ctx, thread, text, system, folder, Some(detached))?;
+  let record = build_thread_record(
+    ctx,
+    thread,
+    text,
+    system,
+    folder,
+    Some(detached),
+    detached.ttl_secs,
+  )?;
   ctx.root.publish_record(&record)?;
   ctx.index.lock().expect("index lock").refresh(ctx.root)?;
   Ok(())
@@ -3184,6 +3204,7 @@ pub async fn send(
       system.as_deref(),
       input.folder.as_ref(),
       input.detached.as_ref(),
+      input.ttl_secs,
     )?;
     if input.detached.is_some() {
       // A detached thread exists from the start, so a failure before its
@@ -6221,6 +6242,7 @@ mod tests {
       scope: None,
       room_turn: None,
       window: None,
+      ttl_secs: None,
     };
     let mut quiet = |_: ChatEvent| {};
     send(
@@ -6476,6 +6498,7 @@ mod tests {
       scope: None,
       room_turn: None,
       window: None,
+      ttl_secs: None,
     };
     let stopped = || {
       if let Stop::Crash = stop {

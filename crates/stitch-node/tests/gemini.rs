@@ -192,6 +192,7 @@ fn chat(thread: Option<&str>, text: &str, attachments: Vec<String>) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 

@@ -101,6 +101,13 @@ pub struct ThreadInfo {
   /// `context_tokens` is. Past it, the thread is over its window.
   #[uniffi(default = None)]
   pub context_window: Option<u64>,
+  /// Idle TTL in seconds when the thread is ephemeral (`None`: permanent).
+  #[uniffi(default = None)]
+  pub ttl_secs: Option<u64>,
+  /// When an ephemeral thread will self-destruct if left idle, in seconds
+  /// since the epoch (`None`: permanent).
+  #[uniffi(default = None)]
+  pub expires_at: Option<i64>,
 }
 
 /// A thread's context size (`Stitch::thread_context`): its conversation
@@ -240,6 +247,8 @@ struct RowFacts {
   model: Option<String>,
   /// The window its latest step wrote (`Usage::context_window`).
   window: Option<u64>,
+  ttl_secs: Option<u64>,
+  expires_at: Option<i64>,
 }
 
 impl RowFacts {
@@ -261,6 +270,8 @@ impl RowFacts {
       context: None,
       model: None,
       window: None,
+      ttl_secs: stitch_node::meta::thread_ttl(index, &r.id),
+      expires_at: stitch_node::meta::thread_expires_at(index, &r.id).map(|t| t.as_second()),
     }
     .with_context(index, &r.id)
   }
@@ -1906,6 +1917,45 @@ impl Stitch {
       node,
       spoken,
       scopes: scope_targets(scopes)?,
+      ttl_secs: None,
+    };
+    self.run_chat(req, thread, listener).await
+  }
+
+  /// Like `chat`, with an optional idle TTL in seconds (`ttl_secs`) for a
+  /// new ephemeral thread (`None`: permanent).
+  #[allow(clippy::too_many_arguments)]
+  pub async fn chat_with_ttl(
+    &self,
+    thread: Option<String>,
+    place: Option<String>,
+    node: Option<String>,
+    text: String,
+    attachments: Vec<String>,
+    model: Option<String>,
+    spoken: bool,
+    scopes: Vec<ScopeRef>,
+    ttl_secs: Option<u64>,
+    listener: Arc<dyn ChatListener>,
+  ) -> Result<ChatOutcome> {
+    let req = Request::Chat {
+      thread: thread.clone(),
+      text,
+      attachments,
+      model,
+      repo: None,
+      cwd: None,
+      global: true,
+      env: Vec::new(),
+      tools: Vec::new(),
+      skills: Vec::new(),
+      place,
+      memory: None,
+      end_user: None,
+      node,
+      spoken,
+      scopes: scope_targets(scopes)?,
+      ttl_secs,
     };
     self.run_chat(req, thread, listener).await
   }
@@ -2300,6 +2350,23 @@ impl Stitch {
   /// Pins a thread (first in lists), or unpins it, on every node.
   pub async fn pin(&self, thread: String, on: bool) -> Result<()> {
     self.done(Request::Pin { thread, on }).await
+  }
+
+  /// Sets or clears (`None` / `Some(0)`) a thread's idle TTL on every node.
+  /// Returns the new state line (`permanent` or `ephemeral (…)`).
+  pub async fn set_thread_expiry(&self, thread: String, ttl_secs: Option<u64>) -> Result<String> {
+    match self
+      .request(Request::SetExpiry {
+        thread,
+        ttl_secs,
+        from_thread: None,
+      })
+      .await?
+    {
+      Reply::Lines(l) => Ok(l.into_iter().next().unwrap_or_default()),
+      Reply::Error(e) => Err(StitchError::of(e)),
+      other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    }
   }
 
   /// Presses button `item` of action set `set` (its entry's `call`) in
@@ -4354,6 +4421,8 @@ impl Stitch {
           ThreadInfo {
             context_tokens: facts.context,
             context_window,
+            ttl_secs: facts.ttl_secs,
+            expires_at: facts.expires_at,
             imported_from: origin.as_ref().map(|o| o.from.clone()),
             imported_source: origin.as_ref().map(|o| o.source.clone()),
             imported_signed: origin.as_ref().is_some_and(|o| o.signed),

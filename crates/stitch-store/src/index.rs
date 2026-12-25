@@ -1526,6 +1526,19 @@ impl Index {
       })
   }
 
+  /// Like `lineage_value`, counting only `set` records written by the user
+  /// (`current_user_value`): for user-only overrides such as `ttl_secs`.
+  pub fn lineage_user_value(&self, thread: &RecordId, field: &str) -> Option<SetValue> {
+    self
+      .compaction_lineage(thread)
+      .iter()
+      .filter_map(|t| self.current_user_value(t, field).ok().flatten())
+      .max_by_key(|v| {
+        let at = self.record(&v.record).ok().flatten().map(|r| r.created);
+        (at, v.record.clone())
+      })
+  }
+
   /// Whether a compaction chain is pinned (`lineage_value` of `pinned`).
   pub fn lineage_pinned(&self, thread: &RecordId) -> bool {
     self

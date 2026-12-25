@@ -1291,6 +1291,7 @@ async fn compact_as(
   // one it was spawned on.
   // (else the one it last ran on: the continuation keeps it).
   let model = crate::modelset::thread_own(s, thread).await;
+  let effective_ttl = crate::meta::thread_ttl(&s.state().index.lock().expect("index lock"), thread);
   let carry = |mut draft: Draft| -> Result<Draft> {
     draft = draft.field("compacted", true)?;
     draft = draft.field("compacted_model", compacted_model)?;
@@ -1300,6 +1301,9 @@ async fn compact_as(
     }
     if let Some(t) = tokens {
       draft = draft.field("compacted_tokens", t as i64)?;
+    }
+    if let Some(ttl) = effective_ttl {
+      draft = draft.field("ttl_secs", ttl as i64)?;
     }
     for key in [
       "detached",

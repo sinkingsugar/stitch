@@ -220,6 +220,7 @@ fn chat(thread: Option<&str>, text: &str, cwd: &Path, global: bool) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -465,6 +466,7 @@ fn chat_in(place: &str, text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -583,6 +585,7 @@ fn chat_on(thread: &str, text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -1308,6 +1311,7 @@ async fn a_detached_thread_without_checkout_asks_to_clone_and_runs() {
     memory: false,
     read_only: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
 
   // 1) Detach a thread in `widget` and decline the clone -> reports failure.

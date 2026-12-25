@@ -2968,6 +2968,7 @@ async fn turn_here(
       scope: d.scope.clone(),
       room_turn: Some(part.clone()),
       window: crate::window::known(s, &format!("{provider_name}/{model}")),
+      ttl_secs: None,
     };
     let key = thread.to_string();
     let ctx = ctx_of(s, &root);

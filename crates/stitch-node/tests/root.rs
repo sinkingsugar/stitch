@@ -222,6 +222,7 @@ fn chat(thread: Option<&str>, text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -645,6 +646,7 @@ async fn shells_take_the_clients_environment_and_yolo_asks_nothing() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   c.chat(&req, |r| {
     if let Reply::ToolResult { output, .. } = r {
@@ -1622,6 +1624,7 @@ async fn a_detached_loop_at_work_is_resumed_only_in_a_fork() {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()
@@ -3317,6 +3320,7 @@ async fn a_read_only_thread_is_refused_never_asked_and_so_are_its_spawns() {
       memory: false,
       read_only: true,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()
@@ -3370,6 +3374,7 @@ async fn a_read_only_thread_is_refused_never_asked_and_so_are_its_spawns() {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()
@@ -3518,6 +3523,7 @@ async fn a_thread_switched_to_writable_spawns_writable_threads() {
     memory: false,
     read_only,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let Reply::Detached(thread) = c.request(&detach(None, true)).await.unwrap() else {
     panic!()
@@ -4677,6 +4683,7 @@ async fn detached_at_work(c: &mut Client, sent: &Arc<Mutex<Vec<Value>>>) -> Stri
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()

@@ -525,6 +525,7 @@ async fn an_agents_schedule_asks_the_user() {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()
@@ -605,6 +606,7 @@ async fn an_agents_schedule_under_yolo_says_it_did_not_ask() {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()
@@ -670,6 +672,7 @@ async fn a_thread_wakes_itself() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let Reply::ChatDone { .. } = c.chat(&chat, |_| None).await.unwrap() else {
     panic!()
@@ -756,6 +759,7 @@ async fn wake_ups_survive_a_restart() {
       node: None,
       spoken: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     };
     let Reply::ChatDone { .. } = c.chat(&chat, |_| None).await.unwrap() else {
       panic!()
@@ -853,6 +857,7 @@ fn chat_in(cwd: &Path, text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 

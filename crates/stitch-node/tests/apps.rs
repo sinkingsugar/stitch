@@ -183,6 +183,7 @@ fn chat(thread: Option<&str>, text: &str, cwd: &Path) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -754,6 +755,7 @@ async fn an_app_report_wakes_a_spawned_thread_that_reported() {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()
@@ -1049,6 +1051,7 @@ async fn an_app_reads_live_state_once_the_user_lets_it() {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()

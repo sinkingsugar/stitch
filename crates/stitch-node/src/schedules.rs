@@ -1074,6 +1074,7 @@ pub(crate) async fn wake(
     attachments: Vec::new(),
     scope: None,
     profile: profile.clone(),
+    ttl_secs: None,
   };
   let t = crate::detached::start(s, spec).await?;
   if let Some(p) = &profile {

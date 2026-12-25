@@ -305,6 +305,7 @@ async fn in_auto_the_guard_runs_what_it_clears_and_asks_what_it_flags() {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()

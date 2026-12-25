@@ -389,6 +389,7 @@ async fn threads_weave_between_the_phone_and_the_mac() {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   };
   let Reply::ChatDone { thread, .. } = p
     .chat(&chat(None, "What goes into the v2 release?"), |_| None)
@@ -565,6 +566,7 @@ async fn threads_weave_between_the_phone_and_the_mac() {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()
@@ -923,6 +925,7 @@ fn global_chat(thread: Option<String>, text: &str) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -1372,6 +1375,7 @@ fn detach_global(goal: &str, parent: &str) -> Request {
     memory: false,
     read_only: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 

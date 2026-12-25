@@ -166,6 +166,14 @@ enum Command {
     /// `--detach`, attached to its goal (as the `spawn` tool's `scopes`).
     #[arg(long = "scope")]
     scopes: Vec<String>,
+    /// Start an ephemeral thread that self-destructs after 24h idle
+    /// (use `--ttl` for another duration; `stitch thread keep` saves it).
+    #[arg(long, conflicts_with_all = ["thread", "ttl"])]
+    ephemeral: bool,
+    /// Idle TTL for a new ephemeral thread (e.g. `24h`, `6h`, `7d`);
+    /// self-destructs once idle that long unless made permanent.
+    #[arg(long, conflicts_with = "thread")]
+    ttl: Option<String>,
   },
   /// What attaching threads or efforts to a message tells the model (the
   /// briefing `--scope` writes with it), and with `--search`, what `recall`
@@ -1286,6 +1294,18 @@ enum ThreadCommand {
     /// Do not ask.
     #[arg(long, short)]
     yes: bool,
+  },
+  /// Make an ephemeral thread permanent (clears its idle TTL).
+  Keep {
+    /// A thread ID, or `last`.
+    id: String,
+  },
+  /// Set or clear a thread's idle TTL (`24h`, `6h`, `7d`, or `off`).
+  Expire {
+    /// A thread ID, or `last`.
+    id: String,
+    /// Idle TTL duration (`24h`, `6h`, `7d`) or `off` to keep permanently.
+    ttl: String,
   },
 }
 
@@ -3859,7 +3879,18 @@ fn run(cli: Cli) -> Result<()> {
       tools,
       skills,
       scopes,
+      ephemeral,
+      ttl,
     } => {
+      let ttl_secs = if *ephemeral {
+        Some(stitch_node::meta::DEFAULT_EPHEMERAL_TTL_SECS)
+      } else {
+        ttl
+          .as_deref()
+          .map(stitch_node::meta::parse_ttl)
+          .transpose()?
+          .flatten()
+      };
       let scopes = scopes
         .iter()
         .map(|t| stitch_node::scopes::parse_target(t))
@@ -3901,6 +3932,7 @@ fn run(cli: Cli) -> Result<()> {
           memory: *memory,
           read_only: *read_only,
           scopes: scopes.clone(),
+          ttl_secs,
         };
         runtime()?.block_on(async {
           let mut c = client(&cli).await?;
@@ -3939,6 +3971,7 @@ fn run(cli: Cli) -> Result<()> {
         node: None,
         spoken: false,
         scopes,
+        ttl_secs,
       };
       let dim = std::io::stderr().is_terminal();
       runtime()?.block_on(async {
@@ -4097,8 +4130,16 @@ fn run(cli: Cli) -> Result<()> {
         } else {
           format!("  · {}", p.label(node.as_str(), &places))
         };
+        let expiry = stitch_node::meta::thread_expires_at(&index, &r.id)
+          .map(|exp| {
+            format!(
+              "  · ephemeral (expires {})",
+              stitch_node::meta::format_remaining(exp, jiff::Timestamp::now())
+            )
+          })
+          .unwrap_or_default();
         println!(
-          "{}  {when}  {state}{}{place}{context}",
+          "{}  {when}  {state}{}{place}{context}{expiry}",
           r.id,
           index.lineage_title(&r.id).unwrap_or_default()
         );
@@ -5142,6 +5183,65 @@ fn run(cli: Cli) -> Result<()> {
       })?;
     }
     Command::Thread {
+      action: Some(ThreadCommand::Keep { id }),
+      ..
+    } => {
+      let thread = match id.as_str() {
+        "last" => last_thread(&cli)?.to_string(),
+        _ => id.clone(),
+      };
+      let req = Request::SetExpiry {
+        thread,
+        ttl_secs: None,
+        from_thread: std::env::var("STITCH_THREAD")
+          .ok()
+          .filter(|t| !t.is_empty()),
+      };
+      runtime()?.block_on(async {
+        let mut c = client(&cli).await?;
+        match c.request(&req).await? {
+          Reply::Lines(lines) => {
+            for l in lines {
+              println!("{l}");
+            }
+          }
+          Reply::Error(e) => return Err(e.into()),
+          other => return Err(format!("unexpected reply: {other:?}").into()),
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Thread {
+      action: Some(ThreadCommand::Expire { id, ttl }),
+      ..
+    } => {
+      let thread = match id.as_str() {
+        "last" => last_thread(&cli)?.to_string(),
+        _ => id.clone(),
+      };
+      let ttl_secs = stitch_node::meta::parse_ttl(ttl)?;
+      let req = Request::SetExpiry {
+        thread,
+        ttl_secs,
+        from_thread: std::env::var("STITCH_THREAD")
+          .ok()
+          .filter(|t| !t.is_empty()),
+      };
+      runtime()?.block_on(async {
+        let mut c = client(&cli).await?;
+        match c.request(&req).await? {
+          Reply::Lines(lines) => {
+            for l in lines {
+              println!("{l}");
+            }
+          }
+          Reply::Error(e) => return Err(e.into()),
+          other => return Err(format!("unexpected reply: {other:?}").into()),
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Thread {
       action:
         Some(ThreadCommand::Share {
           id,
@@ -5334,7 +5434,9 @@ fn run(cli: Cli) -> Result<()> {
         ThreadCommand::Rm { .. }
         | ThreadCommand::Share { .. }
         | ThreadCommand::Import { .. }
-        | ThreadCommand::Guest { .. } => {
+        | ThreadCommand::Guest { .. }
+        | ThreadCommand::Keep { .. }
+        | ThreadCommand::Expire { .. } => {
           unreachable!("matched above")
         }
       };

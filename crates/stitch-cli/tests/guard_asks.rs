@@ -286,6 +286,7 @@ async fn detach(c: &mut Client, goal: &str, cwd: &Path) -> String {
       memory: false,
       read_only: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()

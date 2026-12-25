@@ -286,6 +286,7 @@ mod tests {
       pinned: false,
       parent: parent.map(Into::into),
       goal: None,
+      ttl_secs: None,
     }
   }
 

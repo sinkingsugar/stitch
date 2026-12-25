@@ -181,6 +181,7 @@ fn chat(thread: Option<&str>, text: &str, scopes: Vec<ScopeTarget>) -> Request {
     node: None,
     spoken: false,
     scopes,
+    ttl_secs: None,
   }
 }
 
@@ -818,6 +819,7 @@ async fn read_thread_reads_around_an_anchor_in_a_read_only_thread() {
       read_only: true,
       // Attached as `stitch chat --detach --scope` does (the meeting bot).
       scopes: vec![stitch_node::scopes::parse_target(&target_thread.to_string()).unwrap()],
+      ttl_secs: None,
     })
     .await
     .unwrap();
@@ -1002,6 +1004,7 @@ async fn read_thread_lists_attachments_and_sends_them_as_media() {
       memory: false,
       read_only: true,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap();

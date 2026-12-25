@@ -191,6 +191,7 @@ mod t {
       node: None,
       spoken: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     }
   }
 

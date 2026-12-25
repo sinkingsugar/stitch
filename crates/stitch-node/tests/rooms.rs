@@ -355,6 +355,7 @@ fn chat(thread: Option<&str>, text: &str, model: Option<&str>) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 
@@ -1811,6 +1812,7 @@ async fn a_read_only_thread_out_of_a_room_is_refused_without_asking() {
       memory: false,
       read_only: true,
       scopes: Vec::new(),
+      ttl_secs: None,
     })
     .await
     .unwrap()

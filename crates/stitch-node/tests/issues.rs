@@ -480,6 +480,7 @@ fn chat(text: &str, tools: Vec<String>, end_user: Option<&str>) -> Request {
     node: None,
     spoken: false,
     scopes: Vec::new(),
+    ttl_secs: None,
   }
 }
 

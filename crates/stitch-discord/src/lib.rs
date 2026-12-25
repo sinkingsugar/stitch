@@ -101,6 +101,7 @@ impl Node for LocalNode {
       node: None,
       spoken: false,
       scopes: Vec::new(),
+      ttl_secs: None,
     };
     let mut text = String::new();
     let mut declined = Vec::new();

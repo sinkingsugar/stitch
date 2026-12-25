@@ -82,7 +82,12 @@ spoken: boolean,
  * docs/rooms.md §3): the node resolves them and writes their briefing
  * with it (`Part::Scope`).
  */
-scopes: Array<ScopeTarget>, } } | { "Yolo": { on: boolean | null, } } | { "Mode": { mode: string | null, cwd: string | null, } } | { "Sync": { peer: string | null, } } | { "FetchBlobs": { hashes: Array<string>, } } | { "FolderSync": { key: string, } } | { "ProjectFetch": { repo: string, } } | { "ProjectCloneQuestion": { repo: string, again: boolean, } } | { "ProjectClone": { repo: string, allow: boolean, } } | { "ProjectSwitch": { repo: string, branch: string, } } | { "ProjectDiscard": { repo: string, path: string | null, } } | { "ProjectCommit": { repo: string, message: string, new_branch: string | null, pull_request: boolean, } } | { "RegisterDevice": { token: string, env: string, 
+scopes: Array<ScopeTarget>, 
+/**
+ * Idle TTL in seconds for a new ephemeral thread; `None` for permanent.
+ * Ignored for an existing thread (`SetExpiry` changes one).
+ */
+ttl_secs?: number | null, } } | { "Yolo": { on: boolean | null, } } | { "Mode": { mode: string | null, cwd: string | null, } } | { "Sync": { peer: string | null, } } | { "FetchBlobs": { hashes: Array<string>, } } | { "FolderSync": { key: string, } } | { "ProjectFetch": { repo: string, } } | { "ProjectCloneQuestion": { repo: string, again: boolean, } } | { "ProjectClone": { repo: string, allow: boolean, } } | { "ProjectSwitch": { repo: string, branch: string, } } | { "ProjectDiscard": { repo: string, path: string | null, } } | { "ProjectCommit": { repo: string, message: string, new_branch: string | null, pull_request: boolean, } } | { "RegisterDevice": { token: string, env: string, 
 /**
  * The public half of the phone's X25519 key, base64: pushes are
  * sealed for it.
@@ -137,7 +142,11 @@ read_only: boolean,
  * Threads and efforts attached to its goal (`--scope`, design
  * §2.27), as the `spawn` tool's `scopes`.
  */
-scopes: Array<ScopeTarget>, } } | { "Toolset": { thread: string | null, cwd: string | null, 
+scopes: Array<ScopeTarget>, 
+/**
+ * Idle TTL in seconds (`--ttl` / `--ephemeral`); `None` for permanent.
+ */
+ttl_secs?: number | null, } } | { "Toolset": { thread: string | null, cwd: string | null, 
 /**
  * A new thread that belongs to no folder (`thread` is `None`).
  */
@@ -168,7 +177,7 @@ upto: string | null, last: number | null, no_attachments: boolean, no_tools: boo
  * On a room: distill into a 1:1 chat instead of keeping the room
  * (default false: stays a room). Ignored on a 1:1 thread.
  */
-as_chat: boolean, } } | { "Rename": { thread: string, title: string, } } | { "Pin": { thread: string, on: boolean, } } | { "Press": { thread: string, set: string, item: number, } } | { "Read": { thread: string, upto?: string | null, } } | { "Artefacts": { thread: string, } } | { "Touched": { kind: string, value: string, } } | { "Digest": { thread: string, update?: boolean | null, } } | { "DigestStatus": { sweep?: boolean | null, } } | { "ReadAll": { place?: string | null, } } | { "Opened": { thread: string, } } | { "LooseEnds": { check: boolean, dismiss: string | null, } } | { "LooseEndsAuto": { mode?: string | null, rules?: string | null, } } | { "ReadOnly": { thread: string, on: boolean | null, } } | { "Quote": { thread: string, } } | { "Search": { query: string, here: boolean, cwd: string | null, limit: number, } } | { "SearchWords": { query: string, limit: number, } } | { "Split": { cwd: string, } } | { "Rebind": { cwd: string, project: string | null, } } | { "DeleteThreads": { threads: Array<string>, spawned_by: string | null, dry_run: boolean, from_thread: string | null, } } | { "Rewind": { thread: string, upto: string | null, } } | { "Cancel": { thread: string, } } | { "Interject": { id: number, text: string, 
+as_chat: boolean, } } | { "Rename": { thread: string, title: string, } } | { "Pin": { thread: string, on: boolean, } } | { "Press": { thread: string, set: string, item: number, } } | { "Read": { thread: string, upto?: string | null, } } | { "Artefacts": { thread: string, } } | { "Touched": { kind: string, value: string, } } | { "Digest": { thread: string, update?: boolean | null, } } | { "DigestStatus": { sweep?: boolean | null, } } | { "ReadAll": { place?: string | null, } } | { "Opened": { thread: string, } } | { "LooseEnds": { check: boolean, dismiss: string | null, } } | { "LooseEndsAuto": { mode?: string | null, rules?: string | null, } } | { "ReadOnly": { thread: string, on: boolean | null, } } | { "SetExpiry": { thread: string, ttl_secs?: number | null, from_thread?: string | null, } } | { "Quote": { thread: string, } } | { "Search": { query: string, here: boolean, cwd: string | null, limit: number, } } | { "SearchWords": { query: string, limit: number, } } | { "Split": { cwd: string, } } | { "Rebind": { cwd: string, project: string | null, } } | { "DeleteThreads": { threads: Array<string>, spawned_by: string | null, dry_run: boolean, from_thread: string | null, } } | { "Rewind": { thread: string, upto: string | null, } } | { "Cancel": { thread: string, } } | { "Interject": { id: number, text: string, 
 /**
  * Files on this machine, read by the node, or images in its blob store (`blake3:…`).
  */
