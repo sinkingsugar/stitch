@@ -542,6 +542,22 @@ enum Command {
   },
   /// Sync with every known node now, or with one.
   Sync { peer: Option<String> },
+  /// Copy a file or directory directly between Stitch nodes (independent of
+  /// git and synced folders). Either side may be a local path or
+  /// `<node>:<path>`.
+  #[command(visible_alias = "transfer")]
+  Cp {
+    /// Source file or directory (`path` or `<node>:<path>`).
+    from: String,
+    /// Destination path or directory (`path` or `<node>:<path>`).
+    to: String,
+    /// Overwrite existing destination files.
+    #[arg(short = 'f', long = "force", visible_alias = "overwrite")]
+    force: bool,
+    /// Accepted for familiarity (directories are transferred recursively by default).
+    #[arg(short = 'r', long = "recursive", hide = true)]
+    recursive: bool,
+  },
   /// Print this node's endpoint ID.
   Id,
   /// This node's v2 identity (Peer identity v2): its node ID and bundle
@@ -6027,6 +6043,42 @@ fn run(cli: Cli) -> Result<()> {
           for l in lines {
             println!("{l}");
           }
+        }
+        Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Cp {
+      from,
+      to,
+      force,
+      recursive: _,
+    } => {
+      let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string());
+      runtime()?.block_on(async {
+        let mut c = client(&cli).await?;
+        match c
+          .request(&Request::Transfer {
+            from: from.clone(),
+            to: to.clone(),
+            cwd,
+            overwrite: *force,
+          })
+          .await?
+        {
+          Reply::Lines(lines) => {
+            if let Some(raw) = lines.first()
+              && let Ok(res) = serde_json::from_str::<stitch_node::transfer::TransferResult>(raw)
+            {
+              println!("{}", res.summary());
+            } else {
+              for l in lines {
+                println!("{l}");
+              }
+            }
+          }
+          other => return Err(format!("unexpected reply: {other:?}").into()),
         }
         Ok::<_, Box<dyn Error>>(())
       })?;

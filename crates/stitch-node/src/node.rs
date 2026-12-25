@@ -6011,6 +6011,19 @@ pub(crate) enum Question {
     role: String,
     place: Option<String>,
   },
+  /// Stage a file or directory on this node into its blob store for a direct
+  /// transfer (`transfer::answer_stage`): `Reply::Lines` with
+  /// `transfer::TransferManifest` as JSON.
+  TransferStage { path: String },
+  /// Pull a staged transfer's blobs from `from_peer` (else the asking peer)
+  /// and materialize them at `dest` (`transfer::answer_receive`):
+  /// `Reply::Lines` with `transfer::TransferResult` as JSON.
+  TransferReceive {
+    manifest: String,
+    dest: String,
+    overwrite: bool,
+    from_peer: Option<String>,
+  },
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -6059,6 +6072,16 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
       role,
       place,
     }) => crate::elsewhere::answer_model_role(s, &action, &role, place.as_deref()).await,
+    Ok(Question::TransferStage { path }) => crate::transfer::answer_stage(s, &path).await,
+    Ok(Question::TransferReceive {
+      manifest,
+      dest,
+      overwrite,
+      from_peer,
+    }) => {
+      crate::transfer::answer_receive(s, peer, &manifest, &dest, overwrite, from_peer.as_deref())
+        .await
+    }
     Err(e) => Reply::Error(format!("a question this node does not know: {e}")),
   };
   postcard::to_stdvec(&reply).unwrap_or_default()
@@ -7660,6 +7683,17 @@ where
           conflicts: p.conflicts,
           skipped: p.skipped,
         })
+      }
+      Request::Transfer {
+        from,
+        to,
+        cwd,
+        overwrite,
+      } => {
+        let res = crate::transfer::run(s, &from, &to, cwd.as_deref().map(Path::new), overwrite)
+          .await?;
+        let json = serde_json::to_string(&res).map_err(|e| Error::Protocol(e.to_string()))?;
+        Ok(Reply::Lines(vec![json]))
       }
       Request::FetchBlobs { hashes } => {
         let mut wanted = Vec::new();

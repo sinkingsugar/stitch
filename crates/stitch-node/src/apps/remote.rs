@@ -164,6 +164,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::Sync { .. }
     | Request::FetchBlobs { .. }
     | Request::FolderSync { .. }
+    | Request::Transfer { .. }
     | Request::ProjectFetch { .. }
     | Request::ProjectCloneQuestion { .. }
     | Request::ProjectClone { .. }
@@ -288,6 +289,7 @@ pub fn remote_allows(r: &Request) -> bool {
       | Request::BrowserProfiles { .. }
       | Request::Share { .. }
       | Request::Import { .. }
+      | Request::Transfer { .. }
       | Request::Yolo { .. }
       | Request::Restart { .. }
       | Request::Stop

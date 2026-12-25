@@ -635,6 +635,20 @@ impl NodeTools {
           .clone()
           .zip(self.shell.approver.clone()),
       )),
+      "transfer" => {
+        let (shared, thread, input) = (self.shared.upgrade(), thread.clone(), input.clone());
+        let asker = self.shell.asker();
+        let fixer = self.shell.rules.fixer;
+        let cwd = self.shell.cwd.clone();
+        Box::pin(async move {
+          let Some(s) = shared else {
+            return ToolOutcome::err("the node is stopping");
+          };
+          crate::weave::outcome(
+            crate::transfer::tool(&s, &thread, &asker, fixer, Some(&cwd), input).await,
+          )
+        })
+      }
       "schedule" | "wake_at" => {
         let (shared, thread, input) = (self.shared.upgrade(), thread.clone(), input.clone());
         let asker = self.shell.asker();
@@ -1047,6 +1061,12 @@ impl NodeTools {
       out.push(crate::replies::definition());
       out.push(crate::actions::definition());
       out.push(crate::issues::definition());
+      if !self.shell.rules.fixer {
+        out.push(crate::transfer::definition(
+          &self.peers,
+          self.state.node.as_str(),
+        ));
+      }
     }
     if self.on("self_improve") {
       let places = self

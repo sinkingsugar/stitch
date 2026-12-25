@@ -2591,7 +2591,7 @@ fn beyond(words: &[String], rules: &Rules) -> bool {
       let what = words.get(2).map(String::as_str).unwrap_or("");
       match sub {
         "answer" | "yolo" | "mode" | "key" | "auth" | "apns" | "join" | "invite" | "setup"
-        | "shell" | "sync-local" | "reindex" => true,
+        | "shell" | "sync-local" | "reindex" | "cp" | "transfer" => true,
         // Listing secrets shows no value; anything else is the user's.
         "peer" | "folder" | "project" | "secret" | "var" => !matches!(what, "ls" | ""),
         // Looking at the node and its builds' health reads; the rest
@@ -3555,6 +3555,8 @@ mod tests {
       "cat <<EOF\nhi\nEOF",
       "stitch yolo on",
       "stitch answer q1 y",
+      "stitch cp ./a.bin gamer:~/a.bin",
+      "stitch transfer gamer:~/a.bin ./a.bin",
       "stitch app allow-live Dashboard",
       "stitch app allow-threads Atelier",
       "stitch app allow-container Atelier --build abc",
@@ -3783,6 +3785,8 @@ mod tests {
       "launchctl unload x.plist",
       "stitch yolo on",
       "stitch answer q1 y",
+      "stitch cp ./a.bin gamer:~/a.bin",
+      "stitch transfer gamer:~/a.bin ./a.bin",
       "stitch app allow-live Dashboard",
       "stitch event subscribe 'game/**' --thread t1",
       "stitch event subscribe game/x --schedule s1 --max-per-hour 2",

@@ -61,6 +61,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
       "suggest_replies",
       "offer_actions",
       "report_issue",
+      "transfer",
     ],
   ),
   // Off unless turned on (`OFF_BY_DEFAULT`): it starts fixers that change

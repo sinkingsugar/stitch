@@ -1174,6 +1174,18 @@ pub enum Request {
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     grant: Option<String>,
   },
+  /// Direct file or directory transfer between Stitch nodes (independent of
+  /// git and synced folders): `from` and `to` are local paths or
+  /// `<node>:<path>`. `Reply::Lines` with `transfer::TransferResult` as JSON.
+  Transfer {
+    from: String,
+    to: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    cwd: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+  },
 }
 
 /// An event's question (docs/events.md §3): answered by a thread's
@@ -2439,6 +2451,12 @@ mod wire_tests {
         thread: some("t"),
         deny: false,
         grant: some("h"),
+      },
+      Transfer {
+        from: s("a"),
+        to: s("peer:b"),
+        cwd: some("/tmp"),
+        overwrite: false,
       },
       Jobs,
       StopJob { id: s("job:1") },
