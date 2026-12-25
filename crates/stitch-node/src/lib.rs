@@ -164,7 +164,10 @@ const API_SHAPE: &str = "0766866c0640eb56";
 // ignores, so it stays again. `Usage::context_window` (2026-12-13):
 // likewise. `RecordRoot::seal_all_segments` (2026-12-16): says what
 // `seal_all` sealed; nothing written changes, so it stays again.
-const STORE_SHAPE: &str = "fe0f9ea52287e2f4";
+// `BlobStore::open_private` / `remove` (2026-12-25): only used for the
+// transient transfer store; the main store's format and permissions are
+// unchanged, so STORE_FORMAT stays.
+const STORE_SHAPE: &str = "4d5f2612cda2edfa";
 
 #[cfg(test)]
 mod store_format {
