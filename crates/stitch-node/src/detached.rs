@@ -537,7 +537,9 @@ struct QueuedTurn {
 
 impl QueuedTurn {
   fn new(s: &Arc<Shared>, thread: &RecordId) -> Self {
+    let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
     s.live.queue(thread.as_str());
+    drop(_gate);
     s.apps.live.bump(&["threads"]);
     QueuedTurn {
       s: s.clone(),
@@ -563,6 +565,7 @@ pub(crate) struct Steering {
 
 impl Steering {
   pub(crate) fn new(s: &Arc<Shared>, thread: &RecordId, steer: chat::Steer) -> Self {
+    let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
     s.detached
       .steers
       .lock()
@@ -574,6 +577,7 @@ impl Steering {
       .expect("started lock")
       .insert(thread.to_string(), jiff::Timestamp::now());
     s.live.begin(thread.as_str());
+    drop(_gate);
     Steering {
       s: s.clone(),
       thread: thread.clone(),

@@ -60,7 +60,7 @@ export function HeaderExtras({ t }: { t: ThreadItem }) {
               {item(t.pinned ? "Unpin" : "Pin", () => void A.pin(t.id, !t.pinned))}
               {t.expires_at
                 ? item("Keep permanently", () => void A.setExpiry(t.id, null))
-                : item("Auto-delete after 24h idle", () => void A.setExpiry(t.id, 86400))}
+                : !t.pinned && item("Auto-delete after 24h idle", () => void A.setExpiry(t.id, 86400))}
               {item("Fork…", () => (A.dialog.value = { k: "fork", upto: null, preset: "fork" }))}
               {item("Compact… (summary + last 10)", () => (A.dialog.value = { k: "fork", upto: null, preset: "compact" }))}
               {item("Summarize & continue", () => (A.dialog.value = { k: "fork", upto: null, preset: "summarize" }))}

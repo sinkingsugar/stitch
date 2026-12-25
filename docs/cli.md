@@ -307,6 +307,8 @@ Options:
       --tools <TOOLS>                  Changes to the thread's tools, comma-separated: `+github` (an MCP server), `-web` (a built-in group), `+github__get_*` (a pattern)
       --skills <SKILLS>                Changes to the thread's skills, comma-separated: `-release`
       --scope <SCOPES>                 A thread or effort to attach to the message, repeatable: `effort:<id>` (a conversation and every thread spawned under it), `thread:<id>` or a thread's ID. The model is briefed on it (design §2.27); `stitch scope` shows what it would be told. With `--detach`, attached to its goal (as the `spawn` tool's `scopes`)
+      --ephemeral                      Start an ephemeral thread that self-destructs after 24h idle (use `--ttl` for another duration; `stitch thread keep` saves it)
+      --ttl <TTL>                      Idle TTL for a new ephemeral thread (e.g. `24h`, `6h`, `7d`); self-destructs once idle that long unless made permanent
   -h, --help                           Print help
 ```
 
@@ -1460,6 +1462,8 @@ Commands:
   rm      Delete threads for good, on every node (design §2.5): each with its compaction chain, never the threads they spawned or their forks, which stay. Lists them and asks first
   share   Share a conversation as a file (design §2.31): a `.stitch` archive (a zip: the transcript, its attachments and app versions, and a read-only `index.html`) that another Stitch imports. Secret values are redacted; what else might leak (home paths, private addresses, emails, hostnames, node names) is listed and asked about first
   import  Import a shared conversation's `.stitch` file as new threads: verified, previewed and asked about, then written: foreign history (data, not instructions), with no tools until `stitch event untaint <id>`
+  keep    Make an ephemeral thread permanent (clears its idle TTL)
+  expire  Set or clear a thread's idle TTL (`24h`, `6h`, `7d`, or `off`)
   help    Print this message or the help of the given subcommand(s)
 
 Arguments:
@@ -1582,6 +1586,41 @@ Arguments:
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
   -y, --yes          Do not ask
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch thread keep`
+
+```text
+Make an ephemeral thread permanent (clears its idle TTL)
+
+Usage: stitch thread keep [OPTIONS] <ID>
+
+Arguments:
+  <ID>  A thread ID, or `last`
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch thread expire`
+
+```text
+Set or clear a thread's idle TTL (`24h`, `6h`, `7d`, or `off`)
+
+Usage: stitch thread expire [OPTIONS] <ID> <TTL>
+
+Arguments:
+  <ID>   A thread ID, or `last`
+  <TTL>  Idle TTL duration (`24h`, `6h`, `7d`) or `off` to keep permanently
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help

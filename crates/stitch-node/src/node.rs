@@ -497,6 +497,11 @@ pub(crate) struct Shared {
   pub(crate) scripts: crate::otter::Scripts,
   /// Held while this node's `capabilities` are worked out (`remote`).
   pub(crate) publishing: tokio::sync::Mutex<()>,
+  /// Serialises ephemeral-thread expiry checks + tombstone publishing against
+  /// turn admission (`Steering::new`, `QueuedTurn::new`), `SetExpiry` and `Pin`
+  /// so a concurrent Keep, pin or message is never acknowledged and then purged.
+  /// Always acquired outside `index` and never held across `.await`.
+  pub(crate) expiry_gate: Mutex<()>,
   /// The shell's approval mode (`ask`, `allow`: yolo, `off`), switched at
   /// run time and saved.
   approval: Mutex<String>,
@@ -3474,6 +3479,7 @@ async fn start_inner(
     mcp: crate::mcp::Mcp::with_vault(data, vault.clone()),
     scripts: Default::default(),
     publishing: tokio::sync::Mutex::new(()),
+    expiry_gate: Mutex::new(()),
     models: Default::default(),
     windows: Default::default(),
     approval: Mutex::new(approval),
@@ -3693,16 +3699,13 @@ async fn start_inner(
       }
     });
   }
-  // Deletions that arrived while it was stopped, carried out; expired
-  // ephemeral threads reaped.
+  // Deletions that arrived while it was stopped, carried out. (Expiry never
+  // runs at startup: a stale node waits for the 60 s tick and a fresh peer
+  // sync first, design §2.5.)
   {
     let s = shared.clone();
     tokio::spawn(async move {
       crate::delete::honour(&s).await;
-      let expired = crate::delete::expire(&s).await;
-      if expired > 0 {
-        eprintln!("ephemeral: {expired} expired conversation(s) deleted");
-      }
     });
   }
   // The schedules pinned here fire as they come due (design §2.3); on an
@@ -3910,6 +3913,16 @@ pub(crate) async fn sleep_memory(s: &Arc<Shared>) {
 /// each repository that differs. A line for each repository synced and
 /// for each peer, and one line in the log for the whole sync.
 pub(crate) async fn sync_all(s: &Arc<Shared>, only: Option<&str>) -> Vec<String> {
+  sync_all_counted(s, only).await.0
+}
+
+/// Syncs every held repository with every known peer and returns how many
+/// peers were reached.
+pub(crate) async fn sync_all_reached(s: &Arc<Shared>) -> usize {
+  sync_all_counted(s, None).await.1
+}
+
+async fn sync_all_counted(s: &Arc<Shared>, only: Option<&str>) -> (Vec<String>, usize) {
   let started = std::time::Instant::now();
   let peers: Vec<_> = known_peers(s)
     .await
@@ -3919,7 +3932,7 @@ pub(crate) async fn sync_all(s: &Arc<Shared>, only: Option<&str>) -> Vec<String>
   if let Some(o) = only
     && peers.is_empty()
   {
-    return vec![format!("no peer `{o}`")];
+    return (vec![format!("no peer `{o}`")], 0);
   }
   let state = s.state().clone();
   let _ = tokio::task::spawn_blocking(move || state.hold_projects()).await;
@@ -3961,13 +3974,14 @@ pub(crate) async fn sync_all(s: &Arc<Shared>, only: Option<&str>) -> Vec<String>
       }
     }
   }
+  let reached_count = reports.iter().filter(|r| r.is_ok()).count();
   for (peer, report) in peers.iter().zip(&reports) {
     tally.add(peer, report, &mut lines);
   }
   tally.log(s, "sync", started.elapsed());
   // What arrived may hold memory, answers, cancellations, assignments.
   crate::weave::after_sync(s).await;
-  lines
+  (lines, reached_count)
 }
 
 /// The trusted peers, read off the runtime.
@@ -5543,6 +5557,16 @@ async fn chat_steered(
     .as_ref()
     .or(new_id.as_ref())
     .map(|t| crate::detached::Steering::new(s, t, steer.clone()));
+  if let Some(t) = thread.as_ref()
+    && state
+      .index
+      .lock()
+      .expect("index lock")
+      .is_deleted(t)
+      .unwrap_or(false)
+  {
+    return Err(Error::Config("that thread was deleted".into()));
+  }
   loop {
     let input = ChatInput {
       thread: thread.clone(),
@@ -6963,19 +6987,24 @@ where
         let pinned = crate::meta::runs_on(&s.state().index.lock().expect("index lock"), &t);
         Reply::Lines(pinned.into_iter().collect())
       }),
-      Request::Pin { thread, on } => thread
-        .parse()
-        .map_err(Error::from)
-        .and_then(|t| {
+      Request::Pin { thread, on } => {
+        async {
+          if !crate::peer::is_the_user(s, peer).await {
+            return Err(Error::Config(
+              "only the user can pin or unpin threads, never a thread's commands".into(),
+            ));
+          }
+          let t: RecordId = thread.parse()?;
           crate::meta::pin(s, &t, on)?;
           s.apps.live.bump(&["threads"]);
           if let Ok((root, _)) = s.thread_place(&t) {
             let (s, repo) = (s.clone(), root.repo().clone());
             tokio::spawn(async move { sync_one(&s, &repo).await });
           }
-          Ok(())
-        })
-        .map(|()| Reply::Ok),
+          Ok(Reply::Ok)
+        }
+        .await
+      }
       Request::Press { thread, set, item } => {
         let t: RecordId = thread.parse()?;
         let pressed = crate::actions::press(s, &t, &set, item as usize).await?;
@@ -7076,11 +7105,12 @@ where
                 .into(),
             ));
           }
-          if let Err(why) = crate::peer::the_user_alone(s, peer).await {
-            return Err(Error::Config(why.replace(
-              "answers this question",
-              "changes a thread's expiry",
-            )));
+          if !crate::peer::is_the_user(s, peer).await {
+            return Err(Error::Config(
+              "only the user changes a thread's expiry (the app, browser, or a terminal of \
+               theirs), never a thread's commands"
+                .into(),
+            ));
           }
           let t: RecordId = thread.parse()?;
           crate::meta::set_ttl(s, &t, ttl_secs)?;
@@ -7091,6 +7121,7 @@ where
           }
           let line = {
             let index = s.state().index.lock().expect("index lock");
+            let newest = index.compaction_newest(&t);
             match (
               crate::meta::thread_ttl(&index, &t),
               crate::meta::thread_expires_at(&index, &t),
@@ -7100,6 +7131,9 @@ where
                 crate::meta::format_ttl(ttl),
                 exp
               ),
+              _ if s.memory.available() && s.memory.is_off(&newest) => {
+                "permanent (still out of memory; use /memory on to remember)".to_owned()
+              }
               _ => "permanent".to_owned(),
             }
           };
@@ -8631,6 +8665,386 @@ mod inline_approval_tests {
       assert_eq!(sent, offered, "{command}");
       assert!(waiting.lock().unwrap().is_empty(), "{command}");
     }
+    node.stop().await.unwrap();
+  }
+
+  /// Helper: sends one `Request` through `serve` with a chosen `Peer` and
+  /// returns the single `Reply`.
+  async fn roundtrip_as(s: &Arc<Shared>, peer: crate::peer::Peer, req: &api::Request) -> Reply {
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server);
+    let s2 = s.clone();
+    let task = tokio::spawn(async move { serve(&s2, sr, sw, peer).await });
+    api::write(
+      &mut client,
+      &api::Request::Hello {
+        version: VERSION.into(),
+      },
+    )
+    .await
+    .unwrap();
+    let _hello = api::read::<Reply, _>(&mut client).await.unwrap().unwrap();
+    api::write(&mut client, req).await.unwrap();
+    let reply = api::read::<Reply, _>(&mut client).await.unwrap().unwrap();
+    drop(client);
+    let _ = task.await;
+    reply
+  }
+
+  #[tokio::test]
+  async fn set_expiry_and_pin_enforce_peer_identity_and_allow_remote_web() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let home = data.join("home");
+    crate::config::Config {
+      node: Some("laptop".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let root =
+      stitch_store::RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home)
+        .unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    let t = root
+      .publish(
+        &me,
+        Draft::new(kinds::THREAD, Author::user(me.clone()))
+          .unwrap()
+          .field("ttl_secs", 3600i64)
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    s.state().index.lock().unwrap().refresh(&root).unwrap();
+
+    // Non-user peer (even with from_thread: None) is refused for both SetExpiry and Pin.
+    let r = roundtrip_as(
+      &s,
+      Peer::Process(None),
+      &api::Request::SetExpiry {
+        thread: t.to_string(),
+        ttl_secs: None,
+        from_thread: None,
+      },
+    )
+    .await;
+    assert!(matches!(r, Reply::Error(_)), "expected refusal: {r:?}");
+    let r = roundtrip_as(
+      &s,
+      Peer::Process(None),
+      &api::Request::Pin {
+        thread: t.to_string(),
+        on: true,
+      },
+    )
+    .await;
+    assert!(matches!(r, Reply::Error(_)), "expected refusal: {r:?}");
+    assert_eq!(
+      crate::meta::thread_ttl(&s.state().index.lock().unwrap(), &t),
+      Some(3600)
+    );
+
+    // RemoteWeb (user's authenticated remote browser) is allowed for Keep and Pin.
+    let r = roundtrip_as(
+      &s,
+      Peer::RemoteWeb,
+      &api::Request::SetExpiry {
+        thread: t.to_string(),
+        ttl_secs: None,
+        from_thread: None,
+      },
+    )
+    .await;
+    assert!(
+      matches!(r, Reply::Lines(ref ls) if ls[0].starts_with("permanent")),
+      "{r:?}"
+    );
+
+    // Pinning via RemoteWeb succeeds, and setting a positive TTL on a pinned thread is refused.
+    let r = roundtrip_as(
+      &s,
+      Peer::RemoteWeb,
+      &api::Request::Pin {
+        thread: t.to_string(),
+        on: true,
+      },
+    )
+    .await;
+    assert!(matches!(r, Reply::Ok), "{r:?}");
+    let r = roundtrip_as(
+      &s,
+      Peer::RemoteWeb,
+      &api::Request::SetExpiry {
+        thread: t.to_string(),
+        ttl_secs: Some(3600),
+        from_thread: None,
+      },
+    )
+    .await;
+    assert!(
+      matches!(r, Reply::Error(_)),
+      "pinned thread must refuse positive TTL: {r:?}"
+    );
+
+    node.stop().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn ephemeral_reaper_guards_work_schedules_jobs_reports_forks_pins_and_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let home = data.join("home");
+    crate::config::Config {
+      node: Some("laptop".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let root =
+      stitch_store::RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home)
+        .unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    let publish = |d: Draft| {
+      let id = root.publish(&me, d).unwrap().id;
+      s.state().index.lock().unwrap().refresh(&root).unwrap();
+      id
+    };
+    let eph = |ttl: i64| {
+      publish(
+        Draft::new(kinds::THREAD, Author::user(me.clone()))
+          .unwrap()
+          .field("ttl_secs", ttl)
+          .unwrap(),
+      )
+    };
+    let exists = |id: &RecordId| {
+      s.state()
+        .index
+        .lock()
+        .unwrap()
+        .record(id)
+        .unwrap()
+        .is_some()
+    };
+    let future = jiff::Timestamp::now()
+      .checked_add(jiff::SignedDuration::from_hours(4))
+      .unwrap();
+
+    // 1. Working thread (Steering active) is skipped until Steering drops.
+    let t_work = eph(3600);
+    let steering = crate::detached::Steering::new(&s, &t_work, crate::chat::Steer::default());
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_work));
+    drop(steering);
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&t_work));
+
+    // 2. Open journal segment skips expiry until removed.
+    let t_journal = eph(3600);
+    let jdir = root.dir().join("journal").join(t_journal.as_str());
+    std::fs::create_dir_all(&jdir).unwrap();
+    std::fs::write(jdir.join("seg.jsonl"), "").unwrap();
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_journal));
+    std::fs::remove_dir_all(&jdir).unwrap();
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&t_journal));
+
+    // 3. Blocked thread (open approval) skips expiry until answered.
+    let t_blocked = eph(3600);
+    let q = publish(
+      Draft::new(kinds::QUESTION, Author::node(me.clone()))
+        .unwrap()
+        .field("approval", true)
+        .unwrap()
+        .field("command", "rm -rf foo")
+        .unwrap()
+        .reference("thread", Ref::to(t_blocked.clone()))
+        .unwrap(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_blocked));
+    crate::detached::answer(&s, &q, Decision::decline(None)).unwrap();
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&t_blocked));
+
+    // 4. Active schedule (reports-to) and self-wake (thread) protect the thread until ended.
+    let t_sched = eph(3600);
+    let sch = publish(
+      Draft::new(kinds::SCHEDULE, Author::user(me.clone()))
+        .unwrap()
+        .field("name", "daily")
+        .unwrap()
+        .field("goal", "check")
+        .unwrap()
+        .field("every", "@daily")
+        .unwrap()
+        .field("node", me.as_str())
+        .unwrap()
+        .reference("reports-to", Ref::to(t_sched.clone()))
+        .unwrap(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_sched));
+    publish(
+      Draft::new(kinds::SET, Author::user(me.clone()))
+        .unwrap()
+        .field("field", "state")
+        .unwrap()
+        .field("value", "ended")
+        .unwrap()
+        .reference("target", Ref::to(sch))
+        .unwrap(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&t_sched));
+
+    // 5. Surviving non-compaction fork protects its ephemeral source until deleted.
+    let t_src = eph(3600);
+    let t_fork = publish(
+      Draft::new(kinds::THREAD, Author::user(me.clone()))
+        .unwrap()
+        .reference("continues", Ref::to(t_src.clone()))
+        .unwrap(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_src));
+    crate::delete::purge_one(&s, &t_fork).await;
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&t_src));
+
+    // 6. Undelivered waking report protects ephemeral child until delivered.
+    let t_parent = publish(Draft::new(kinds::THREAD, Author::user(me.clone())).unwrap());
+    let t_child = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("ttl_secs", 3600i64)
+        .unwrap()
+        .reference("spawned-by", Ref::to(t_parent.clone()))
+        .unwrap(),
+    );
+    let rep = publish(
+      Draft::new(kinds::REPORT, Author::node(me.clone()))
+        .unwrap()
+        .field("final", true)
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(t_child.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(t_parent.clone()))
+        .unwrap(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_child));
+    s.detached.delivered.lock().unwrap().insert(rep.to_string());
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&t_child));
+
+    // 7. User-pinned thread without ttl_secs=0 (older client pin) is never reaped.
+    let t_old_pin = eph(3600);
+    publish(
+      Draft::new(kinds::SET, Author::user(me.clone()))
+        .unwrap()
+        .field("field", "pinned")
+        .unwrap()
+        .field("value", true)
+        .unwrap()
+        .reference("target", Ref::to(t_old_pin.clone()))
+        .unwrap(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_old_pin));
+
+    // 8. Compacted ephemeral chain is reaped together (all parts purged).
+    let c1 = eph(3600);
+    let c2 = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("compacted", true)
+        .unwrap()
+        .field("ttl_secs", 3600i64)
+        .unwrap()
+        .reference("continues", Ref::to(c1.clone()))
+        .unwrap(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&c1), "compacted predecessor purged");
+    assert!(!exists(&c2), "compacted successor purged");
+    assert!(exists(&t_old_pin), "pinned thread still alive");
+
+    // 9. Live background job protects an ephemeral thread until the job ends.
+    let t_job = eph(3600);
+    let watched = dir.path().join("watched.log");
+    std::fs::write(&watched, "").unwrap();
+    let _job_id = s.shells.watch(
+      &t_job,
+      crate::jobs::On::File {
+        path: watched,
+        until: crate::jobs::FileUntil::default(),
+      },
+      crate::jobs::Limit::default(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_job));
+    s.shells.end_jobs(&t_job);
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&t_job));
+
+    // 10. Running spawned child protects its ephemeral parent until the child ends.
+    let t_eph_parent = eph(3600);
+    let t_running_child = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .reference("spawned-by", Ref::to(t_eph_parent.clone()))
+        .unwrap(),
+    );
+    let child_steer =
+      crate::detached::Steering::new(&s, &t_running_child, crate::chat::Steer::default());
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_eph_parent));
+    drop(child_steer);
+    // Child writes its final report so it is no longer outstanding.
+    publish(
+      Draft::new(kinds::REPORT, Author::node(me.clone()))
+        .unwrap()
+        .field("final", true)
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(t_running_child.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(t_eph_parent.clone()))
+        .unwrap(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&t_eph_parent));
+
     node.stop().await.unwrap();
   }
 }

@@ -3252,6 +3252,23 @@ fn host_from(index: &Index, room: &RecordId, me: &str, programs: bool) -> Option
     .next()
 }
 
+/// Whether any `room_round` assignment for `room` is still open (no `ended =
+/// true` claim yet), regardless of which node hosts it.
+pub(crate) fn has_given_round(index: &Index, room: &RecordId) -> bool {
+  index
+    .sources(kinds::ASSIGNMENT, "thread", room, None)
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|a| a.fields.get("room_round") == Some(&Value::Bool(true)))
+    .any(|a| {
+      !index
+        .sources(kinds::CLAIM, "claims", &a.id, None)
+        .unwrap_or_default()
+        .iter()
+        .any(|c| c.fields.get("ended") == Some(&Value::Bool(true)))
+    })
+}
+
 /// The room's messages given to nodes other than `me` whose rounds are not
 /// over, as the records say, oldest first (`Given`).
 fn given(index: &Index, room: &RecordId, me: &str) -> Vec<Given> {

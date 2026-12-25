@@ -1913,7 +1913,9 @@ fn writes(words: &[String]) -> bool {
             .iter()
             .skip(3)
             .any(|w| matches!(w.as_str(), "on" | "off")))
-          || words.get(2).is_some_and(|w| w == "rm" || w == "import")
+          || words
+            .get(2)
+            .is_some_and(|w| matches!(w.as_str(), "rm" | "import" | "keep" | "expire"))
           || words.get(2).is_some_and(|w| w != "share")
             && words.iter().skip(2).any(|w| {
               w.starts_with('+')
@@ -3565,6 +3567,8 @@ mod tests {
       "stitch thread tools t1 +web",
       "stitch thread rm t1",
       "stitch thread rm --spawned-by t1 -y",
+      "stitch thread keep t1",
+      "stitch thread expire t1 24h",
       "stitch thread import chat.stitch",
       "stitch key set anthropic",
       "stitch secret get openai --reveal",

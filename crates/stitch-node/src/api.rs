@@ -572,7 +572,7 @@ pub enum Request {
   },
   /// Sets or clears (`None` / `Some(0)`) a thread's idle TTL (ephemeral
   /// self-destruction), user-only (`from_thread` refused). `Reply::Lines`:
-  /// one line (`permanent`, or `ephemeral (<ttl>, expires <rfc3339>)`).
+  /// one line (`permanent`, or `ephemeral (<ttl> idle, expires <rfc3339>)`).
   SetExpiry {
     thread: String,
     #[serde(default)]

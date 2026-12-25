@@ -893,6 +893,15 @@ that thread's immediate children, not all descendants. `--yes` skips the CLI
 confirmation: use it deliberately. Thread deletion is not a command for wiping
 all copies of attachments or external provider data.
 
+Ephemeral threads self-destruct automatically after an idle TTL: start one with
+`stitch chat --ephemeral` or `--ttl <dur>` (also in the TUI with `/ephemeral`,
+in the web client's new-thread picker, or from a model via `spawn`'s `ttl`),
+and override or remove expiry with `stitch thread keep <id>`, `stitch thread
+expire <id> <dur|off>`, TUI `/keep`, or pinning (which keeps a thread
+permanently). Ephemeral threads stay out of memory by default and are not
+reaped while working, blocked, holding active schedules/jobs/children, or while
+a surviving fork or undelivered report depends on them.
+
 ```sh
 stitch notify "The build passed" --title "Build"
 stitch apns status

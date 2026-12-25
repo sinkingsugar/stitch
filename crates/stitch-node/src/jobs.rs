@@ -1181,6 +1181,32 @@ impl Shells {
       .collect()
   }
 
+  /// Whether any thread in `threads` has a registered background job or watch
+  /// running now (synchronous check for atomic expiry gating).
+  pub(crate) fn has_registered_jobs(&self, threads: &[RecordId]) -> bool {
+    self
+      .jobs
+      .lock()
+      .expect("jobs lock")
+      .iter()
+      .any(|j| threads.contains(&j.thread))
+  }
+
+  /// Whether any thread in `threads` has a running background job, watch, or
+  /// command currently executing in a shell session.
+  pub(crate) async fn has_live_jobs(&self, threads: &[RecordId]) -> bool {
+    if self.has_registered_jobs(threads) {
+      return true;
+    }
+    let sessions = self.sessions.lock().await;
+    sessions.iter().any(|(key, s)| {
+      let Some((t, _)) = key.split_once(':') else {
+        return false;
+      };
+      threads.iter().any(|id| id.as_str() == t) && s.command().is_some_and(|c| c.running)
+    })
+  }
+
   /// `jobs`: the jobs of `thread` (every thread's when `None`), running,
   /// then ended within the hour, and the commands its sessions run with
   /// no job on them.

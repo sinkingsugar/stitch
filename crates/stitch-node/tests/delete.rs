@@ -610,11 +610,15 @@ async fn ephemeral_threads_expire_after_idle_unless_kept_or_pinned_and_sync_purg
   assert!(has(&mac, &doomed));
   assert!(has(&mac, &child));
 
-  // Non-owner node (phone) waits 1h grace period past expires_at.
+  // Non-owner node (phone) waits the 7-day fallback grace period past expires_at.
   let just_past = now
     .checked_add(jiff::SignedDuration::from_mins(65))
     .unwrap();
+  let six_days = now
+    .checked_add(jiff::SignedDuration::from_hours(24 * 6))
+    .unwrap();
   assert_eq!(phone_node.expire_at(just_past).await, 0);
+  assert_eq!(phone_node.expire_at(six_days).await, 0);
   assert!(has(&phone, &doomed));
 
   // Owner node (mac) reaps `doomed` (1h TTL), leaving 24h child, kept, pinned, and perm.
@@ -625,24 +629,148 @@ async fn ephemeral_threads_expire_after_idle_unless_kept_or_pinned_and_sync_purg
   assert!(has(&mac, &pinned), "pinned-then-unpinned thread stays");
   assert!(has(&mac, &perm), "permanent thread stays");
 
-  // Past 24h: spawned ephemeral child expires too, leaving parent spawner intact.
-  let past_day = now
-    .checked_add(jiff::SignedDuration::from_hours(25))
+  // Past 24h + 7d fallback grace: non-owner (phone) can reap `child` too, leaving parent intact.
+  let past_grace = now
+    .checked_add(jiff::SignedDuration::from_hours(24 * 9))
     .unwrap();
-  assert_eq!(mac_node.expire_at(past_day).await, 1);
-  assert!(!has(&mac, &child), "24h spawned child purged after 25h");
-  assert!(has(&mac, &spawner), "parent thread stays intact");
+  assert_eq!(phone_node.expire_at(past_grace).await, 1);
+  assert!(!has(&phone, &child), "non-owner reaps after 7d grace");
+  assert!(has(&phone, &spawner), "parent thread stays intact");
 
-  // Expiry tombstones sync to phone and purge both expired threads there too.
+  // Expiry tombstones sync between phone and mac and purge both expired threads on both nodes.
   c.request(&Request::Sync { peer: None }).await.unwrap();
-  until("phone purges expired threads", || {
-    !has(&phone, &doomed) && !has(&phone, &child)
+  until("both nodes purge expired threads", || {
+    !has(&phone, &doomed) && !has(&phone, &child) && !has(&mac, &child)
   })
   .await;
   assert!(has(&phone, &kept));
   assert!(has(&phone, &pinned));
   assert!(has(&phone, &perm));
   assert!(has(&phone, &spawner));
+
+  mac_node.stop().await.unwrap();
+  phone_node.stop().await.unwrap();
+}
+
+/// A stale or offline node never deletes an ephemeral thread that was kept
+/// elsewhere (it refuses to reap when isolated from peers, never reaps at
+/// startup, and syncs first before reaping). Also verifies a remote spawn
+/// carries `ttl_secs` to the target node.
+#[tokio::test]
+async fn ephemeral_stale_offline_node_never_deletes_and_remote_spawn_carries_ttl() {
+  let d = tempfile::tempdir().unwrap();
+  let (phone_node, mac_node, p, mut m, _, _) = pair(
+    d.path(),
+    vec![answer("phone ok")],
+    vec![answer("mac ok"), answer("remote child done")],
+  )
+  .await;
+  let (phone, mac) = (d.path().join("phone"), d.path().join("mac"));
+
+  // Create an ephemeral thread on mac (1h TTL) and sync it to phone.
+  let mut req = global_chat(None, "keep me later");
+  if let Request::Chat {
+    ref mut ttl_secs, ..
+  } = req
+  {
+    *ttl_secs = Some(3600);
+  }
+  let Reply::ChatDone { thread: t, .. } = m.chat(&req, |_| None).await.unwrap() else {
+    panic!()
+  };
+  m.request(&Request::Sync { peer: None }).await.unwrap();
+  until("phone has ephemeral thread", || has(&phone, &t)).await;
+
+  // Stop mac: phone is now isolated from its only peer.
+  drop(m);
+  mac_node.stop().await.unwrap();
+
+  let way_future = jiff::Timestamp::now()
+    .checked_add(jiff::SignedDuration::from_hours(24 * 10))
+    .unwrap();
+  // Isolated phone must refuse to reap even far past the 7-day grace.
+  assert_eq!(phone_node.expire_at(way_future).await, 0);
+  assert!(has(&phone, &t), "isolated node must not reap");
+
+  // Stop phone, restart mac, and click Keep on mac while phone is offline.
+  drop(p);
+  phone_node.stop().await.unwrap();
+  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mut m = Client::connect(&mac).await.unwrap();
+  let Reply::Lines(kept) = m
+    .request(&Request::SetExpiry {
+      thread: t.clone(),
+      ttl_secs: None,
+      from_thread: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert_eq!(kept, vec!["permanent"]);
+
+  // Restart stale phone: startup must NOT reap, and expire_at syncs with mac
+  // first, sees the Keep, and leaves the thread alive on both nodes.
+  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let mut p = Client::connect(&phone).await.unwrap();
+  assert_eq!(phone_node.expire_at(way_future).await, 0);
+  assert!(has(&phone, &t), "stale phone synced Keep and did not reap");
+  assert!(has(&mac, &t), "mac still has kept thread");
+
+  // Remote spawn from phone onto mac with a 2h TTL carries ttl_secs across the assignment.
+  let Reply::Detached(remote_child) = p
+    .request(&Request::Detach {
+      goal: "remote ephemeral work".into(),
+      model: None,
+      repo: None,
+      cwd: None,
+      parent: Some(t.clone()),
+      budget_usd: None,
+      budget_tokens: None,
+      budget_minutes: None,
+      max_steps: None,
+      global: true,
+      node: Some("mac".into()),
+      context: None,
+      no_tools: false,
+      tools: Vec::new(),
+      skills: Vec::new(),
+      keep: true,
+      memory: false,
+      read_only: false,
+      scopes: Vec::new(),
+      ttl_secs: Some(7200),
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  p.request(&Request::Sync { peer: None }).await.unwrap();
+  until("mac runs remote ephemeral child", || {
+    let idx = Index::open(&mac.join("index.sqlite")).unwrap();
+    let Ok(id) = remote_child.parse() else {
+      return false;
+    };
+    idx.record(&id).ok().flatten().is_some_and(|r| {
+      stitch_node::meta::thread_ttl(&idx, &id) == Some(7200)
+        && stitch_node::chat::detached_state(&idx, &r)
+          .ok()
+          .flatten()
+          .is_some_and(|s| s != "running" && s != "waiting")
+    })
+  })
+  .await;
+
+  let three_hours = jiff::Timestamp::now()
+    .checked_add(jiff::SignedDuration::from_hours(3))
+    .unwrap();
+  assert_eq!(mac_node.expire_at(three_hours).await, 1);
+  assert!(
+    !has(&mac, &remote_child),
+    "remote ephemeral child reaped after 3h"
+  );
 
   mac_node.stop().await.unwrap();
   phone_node.stop().await.unwrap();

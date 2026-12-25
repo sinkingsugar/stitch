@@ -1900,26 +1900,20 @@ impl Stitch {
     scopes: Vec<ScopeRef>,
     listener: Arc<dyn ChatListener>,
   ) -> Result<ChatOutcome> {
-    let req = Request::Chat {
-      thread: thread.clone(),
-      text,
-      attachments,
-      model,
-      repo: None,
-      cwd: None,
-      global: true,
-      env: Vec::new(),
-      tools: Vec::new(),
-      skills: Vec::new(),
-      place,
-      memory: None,
-      end_user: None,
-      node,
-      spoken,
-      scopes: scope_targets(scopes)?,
-      ttl_secs: None,
-    };
-    self.run_chat(req, thread, listener).await
+    self
+      .chat_with_ttl(
+        thread,
+        place,
+        node,
+        text,
+        attachments,
+        model,
+        spoken,
+        scopes,
+        None,
+        listener,
+      )
+      .await
   }
 
   /// Like `chat`, with an optional idle TTL in seconds (`ttl_secs`) for a

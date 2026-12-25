@@ -1,5 +1,7 @@
-//! Deleting threads (design §2.5, "Deleting a thread"; docs/records.md §4,
-//! `deletion`): the user's `deletion` record names threads; every node
+//! Deleting threads (design §2.5, "Deleting a thread" and "Ephemeral
+//! threads"; docs/records.md §4, `deletion`): the user's `deletion` record
+//! (or a node-authored `deletion` with `reason = "expired"` for an idle
+//! ephemeral thread, never an agent's run) names threads; every node
 //! removes each thread's record and segments, and the records that exist
 //! only for it, and no sync brings them back.
 //!

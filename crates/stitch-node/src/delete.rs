@@ -1,11 +1,13 @@
-//! Deleting threads (design §2.5, "Deleting a thread"): the user's
-//! `deletion` record names them, and every node purges them when it has
-//! it (`stitch_store::purge`): their records and segments, what exists
-//! only for them, the blobs nothing else references, what memory observed
-//! of them. Nothing else goes: the threads they spawned, their forks and
-//! the threads that report to them stay, their parent or source reading as
-//! deleted. Only the user deletes: there is no tool for it, and a request
-//! from a thread's shell is refused.
+//! Deleting threads (design §2.5, "Deleting a thread" and "Ephemeral
+//! threads"): the user's `deletion` record (or a node-authored `deletion`
+//! with `reason = "expired"` for an idle ephemeral thread, never an agent's
+//! run) names them, and every node purges them when it has it
+//! (`stitch_store::purge`): their records and segments, what exists only for
+//! them, the blobs nothing else references, what memory observed of them.
+//! Nothing else goes: the threads they spawned, their forks and the threads
+//! that report to them stay, their parent or source reading as deleted. Only
+//! the user deletes manually: there is no tool for it, and a request from a
+//! thread's shell is refused.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -259,111 +261,247 @@ pub(crate) async fn honour(s: &Arc<Shared>) {
 }
 
 /// Extra grace period a non-owner node waits after `expires_at` before
-/// reaping an ephemeral thread, so the owning node normally reaps it first
-/// (and a recent offline "Keep" on the owner has a chance to sync).
-const NON_OWNER_EXPIRE_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
+/// reaping an ephemeral thread as a fallback (e.g. for a lost or older owner),
+/// so the owning node always reaps first when online.
+const NON_OWNER_EXPIRE_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 7);
 
-/// Reaps ephemeral threads whose idle TTL has elapsed (and are not working
-/// or blocked on an approval): writes node-authored `deletion` tombstones
-/// with `reason = "expired"`, honours them locally, and syncs to peers.
-/// Returns the number of conversations reaped.
+/// Reaps ephemeral threads whose idle TTL has elapsed and that are safe to
+/// remove: writes node-authored `deletion` tombstones with `reason = "expired"`,
+/// honours them locally, and syncs to peers. Returns the number of
+/// conversations reaped.
 pub(crate) async fn expire(s: &Arc<Shared>) -> usize {
   expire_at(s, jiff::Timestamp::now()).await
+}
+
+fn thread_owner(index: &Index, head: &RecordId, me: &str) -> String {
+  if crate::rooms::is_room(index, head)
+    && let Some(host) = crate::rooms::host_in(index, head, me)
+  {
+    return host;
+  }
+  let head_node = index
+    .record(head)
+    .ok()
+    .flatten()
+    .map(|rec| rec.node)
+    .unwrap_or_default();
+  crate::weave::runner_in(index, head, head_node.as_str())
+}
+
+fn due_under_index(index: &Index, head: &RecordId, me: &str, now: jiff::Timestamp) -> bool {
+  if index.is_deleted(head).unwrap_or(false) {
+    return false;
+  }
+  if index.lineage_user_pinned(head) {
+    return false;
+  }
+  let Some(expires_at) = crate::meta::thread_expires_at(index, head) else {
+    return false;
+  };
+  if now < expires_at {
+    return false;
+  }
+  let owner = thread_owner(index, head, me);
+  if owner != me
+    && expires_at
+      .checked_add(NON_OWNER_EXPIRE_GRACE)
+      .ok()
+      .is_none_or(|deadline| now < deadline)
+  {
+    return false;
+  }
+  if crate::rooms::is_room(index, head) && crate::rooms::has_given_round(index, head) {
+    return false;
+  }
+  true
+}
+
+fn has_open_journal(roots: &[stitch_store::RecordRoot], members: &[RecordId]) -> bool {
+  members.iter().any(|t| {
+    roots
+      .iter()
+      .any(|root| root.dir().join("journal").join(t.as_str()).exists())
+  })
+}
+
+/// Whether a surviving (non-deleted) non-compaction thread forks or inherits
+/// context from any member of `members` via a `continues` edge.
+fn has_surviving_fork(index: &Index, members: &[RecordId]) -> bool {
+  members.iter().any(|t| {
+    index
+      .sources(kinds::THREAD, "continues", t, None)
+      .unwrap_or_default()
+      .into_iter()
+      .any(|src| !members.contains(&src.id) && !index.is_deleted(&src.id).unwrap_or(false))
+  })
+}
+
+/// Whether any member of `members` has a waking `REPORT` addressed to an
+/// existing, non-deleted parent that has not been delivered yet.
+fn has_undelivered_report(s: &Shared, members: &[RecordId]) -> bool {
+  let reports: Vec<(RecordId, RecordId, RecordId)> = {
+    let index = s.state().index.lock().expect("index lock");
+    let mut out = Vec::new();
+    for m in members {
+      for rep in index
+        .sources(kinds::REPORT, "thread", m, None)
+        .unwrap_or_default()
+      {
+        if rep.fields.get("wake").and_then(Value::as_bool) == Some(false)
+          || rep.fields.get("news").and_then(Value::as_bool) == Some(false)
+        {
+          continue;
+        }
+        let parent = index
+          .edges_from(&rep.id)
+          .unwrap_or_default()
+          .into_iter()
+          .find(|e| e.rel == "reports-to")
+          .map(|e| e.dst.id);
+        if let Some(parent) = parent
+          && index.record(&parent).ok().flatten().is_some()
+          && !index.is_deleted(&parent).unwrap_or(false)
+        {
+          out.push((rep.id, m.clone(), parent));
+        }
+      }
+    }
+    out
+  };
+  reports
+    .into_iter()
+    .any(|(rep, child, parent)| !crate::weave::report_delivered(s, &parent, &rep, Some(&child)))
+}
+
+async fn select_due_heads(
+  state: Arc<stitch_net::NodeState>,
+  me: String,
+  now: jiff::Timestamp,
+) -> Vec<RecordId> {
+  tokio::task::spawn_blocking(move || {
+    let raw = {
+      let index = state.index.lock().expect("index lock");
+      index.ephemeral_candidate_threads().unwrap_or_default()
+    };
+    let mut seen_heads = BTreeSet::new();
+    let mut heads = Vec::new();
+    for id in raw {
+      let index = state.index.lock().expect("index lock");
+      let head = index.compaction_newest(&id);
+      if !seen_heads.insert(head.clone()) {
+        continue;
+      }
+      if due_under_index(&index, &head, &me, now) {
+        heads.push(head);
+      }
+    }
+    heads
+  })
+  .await
+  .unwrap_or_default()
 }
 
 /// `expire` evaluated against `now` (factored out for deterministic tests).
 pub(crate) async fn expire_at(s: &Arc<Shared>, now: jiff::Timestamp) -> usize {
   let state = s.state().clone();
   let me = state.node.to_string();
-  let candidates: Vec<(RecordId, Vec<RecordId>)> = {
-    let state = state.clone();
-    let me = me.clone();
-    tokio::task::spawn_blocking(move || {
-      let index = state.index.lock().expect("index lock");
-      let roots = state.roots();
-      let mut seen_heads = BTreeSet::new();
-      let mut out = Vec::new();
-      for r in index.records(Some(kinds::THREAD)).unwrap_or_default() {
-        let head = index.compaction_newest(&r.id);
-        if !seen_heads.insert(head.clone()) {
-          continue;
-        }
-        if index.is_deleted(&head).unwrap_or(false) {
-          continue;
-        }
-        let Some(expires_at) = crate::meta::thread_expires_at(&index, &head) else {
-          continue;
-        };
-        if now < expires_at {
-          continue;
-        }
-        let head_node = index
-          .record(&head)
-          .ok()
-          .flatten()
-          .map(|rec| rec.node)
-          .unwrap_or_else(|| r.node.clone());
-        let runner = crate::weave::runner_in(&index, &head, head_node.as_str());
-        if runner != me
-          && expires_at
-            .checked_add(NON_OWNER_EXPIRE_GRACE)
-            .ok()
-            .is_none_or(|deadline| now < deadline)
-        {
-          continue;
-        }
-        let members = index.compaction_lineage(&head);
-        // Never reap a conversation with an open journal segment mid-turn.
-        let has_open_journal = members.iter().any(|t| {
-          roots
-            .iter()
-            .any(|root| root.dir().join("journal").join(t.as_str()).exists())
-        });
-        if has_open_journal {
-          continue;
-        }
-        out.push((head, members));
-      }
-      out
-    })
-    .await
-    .unwrap_or_default()
-  };
+  let initial = select_due_heads(state.clone(), me.clone(), now).await;
+  if initial.is_empty() {
+    return 0;
+  }
 
-  if candidates.is_empty() {
+  // If this node has known peers, sync first so a stale or offline node never
+  // reaps a thread that was continued, kept or pinned elsewhere.
+  let peers = crate::node::known_peers(s).await;
+  let heads = if !peers.is_empty() {
+    if crate::node::sync_all_reached(s).await == 0 {
+      return 0;
+    }
+    select_due_heads(state.clone(), me.clone(), now).await
+  } else {
+    initial
+  };
+  if heads.is_empty() {
     return 0;
   }
 
   let mut doomed_chains = 0usize;
-  let mut doomed_threads: Vec<RecordId> = Vec::new();
-  for (_head, members) in candidates {
-    let active = members
-      .iter()
-      .any(|t| matches!(crate::weave::state_of(s, t).1, "working" | "blocked"));
-    if active {
+  let mut any_written = false;
+  for head in heads {
+    let members = {
+      let index = state.index.lock().expect("index lock");
+      index.compaction_lineage(&head)
+    };
+    if crate::schedules::thread_has_schedule(s, &members) {
       continue;
     }
-    doomed_chains += 1;
-    doomed_threads.extend(members);
+    if s.shells.has_live_jobs(&members).await {
+      continue;
+    }
+    if has_undelivered_report(s, &members) {
+      continue;
+    }
+    if crate::weave::has_outstanding_children(s, &members) {
+      continue;
+    }
+
+    // Recheck all invariants and publish the expiry tombstone atomically under
+    // `expiry_gate` so a concurrent Keep, pin or message cannot race with us.
+    let result = {
+      let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
+      if s.shells.has_registered_jobs(&members) {
+        continue;
+      }
+      if members
+        .iter()
+        .any(|t| matches!(crate::weave::state_of(s, t).1, "working" | "blocked"))
+      {
+        continue;
+      }
+      let still_doomed = {
+        let index = state.index.lock().expect("index lock");
+        let roots = state.roots();
+        index.compaction_newest(&head) == head
+          && index.compaction_lineage(&head) == members
+          && due_under_index(&index, &head, &me, now)
+          && !has_open_journal(&roots, &members)
+          && !has_surviving_fork(&index, &members)
+      };
+      if !still_doomed {
+        continue;
+      }
+      delete_expired_chain(s, &members)
+    };
+    match result {
+      (true, None) => {
+        any_written = true;
+        doomed_chains += 1;
+      }
+      (true, Some(e)) => {
+        any_written = true;
+        eprintln!("expiring ephemeral thread {head}: {e}");
+      }
+      (false, Some(e)) => {
+        eprintln!("expiring ephemeral thread {head}: {e}");
+      }
+      (false, None) => {}
+    }
   }
-  if doomed_threads.is_empty() {
-    return 0;
+
+  if any_written {
+    honour(s).await;
+    let s = s.clone();
+    tokio::spawn(async move {
+      crate::node::sync_all(&s, None).await;
+    });
   }
-  if let Err(e) = delete_expired(s, &doomed_threads) {
-    eprintln!("expiring ephemeral threads: {e}");
-    return 0;
-  }
-  honour(s).await;
-  let s = s.clone();
-  tokio::spawn(async move {
-    crate::node::sync_all(&s, None).await;
-  });
   doomed_chains
 }
 
 /// Writes node-authored `deletion` tombstones with `reason = "expired"` for
-/// expired ephemeral threads.
-fn delete_expired(s: &Shared, threads: &[RecordId]) -> Result<()> {
+/// one expired ephemeral compaction chain. Returns `(any_written, error)` so
+/// partial writes are still honoured.
+fn delete_expired_chain(s: &Shared, threads: &[RecordId]) -> (bool, Option<Error>) {
   let mut by_root: Vec<(stitch_store::RecordRoot, Vec<RecordId>)> = Vec::new();
   for t in threads {
     let Ok((root, _)) = s.thread_place(t) else {
@@ -374,17 +512,28 @@ fn delete_expired(s: &Shared, threads: &[RecordId]) -> Result<()> {
       None => by_root.push((root, vec![t.clone()])),
     }
   }
-  let state = s.state();
-  for (root, ts) in by_root {
-    let mut draft =
-      Draft::new(kinds::DELETION, Author::node(state.node.clone()))?.field("reason", "expired")?;
-    for t in ts {
-      draft = draft.reference("deletes", Ref::to(t))?;
-    }
-    root.publish(&state.node, draft)?;
-    state.index.lock().expect("index lock").refresh(&root)?;
+  if by_root.is_empty() {
+    return (false, None);
   }
-  Ok(())
+  let state = s.state();
+  let mut wrote = false;
+  for (root, ts) in by_root {
+    let res = (|| -> Result<()> {
+      let mut draft = Draft::new(kinds::DELETION, Author::node(state.node.clone()))?
+        .field("reason", "expired")?;
+      for t in ts {
+        draft = draft.reference("deletes", Ref::to(t))?;
+      }
+      root.publish(&state.node, draft)?;
+      state.index.lock().expect("index lock").refresh(&root)?;
+      Ok(())
+    })();
+    match res {
+      Ok(()) => wrote = true,
+      Err(e) => return (wrote, Some(e)),
+    }
+  }
+  (wrote, None)
 }
 
 #[cfg(test)]

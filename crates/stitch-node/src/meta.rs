@@ -350,9 +350,15 @@ pub(crate) fn rename(s: &Shared, thread: &RecordId, title: &str) -> Result<()> {
 /// (`Index::lineage_pinned`, design §2.15), so this one wins.
 /// Pinning an ephemeral thread also makes it permanent (`ttl_secs = 0`).
 pub(crate) fn pin(s: &Shared, thread: &RecordId, on: bool) -> Result<()> {
+  let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
   let newest = crate::fork::current(s, thread);
-  let was_ephemeral =
-    on && thread_ttl(&s.state().index.lock().expect("index lock"), &newest).is_some();
+  let was_ephemeral = {
+    let index = s.state().index.lock().expect("index lock");
+    if index.is_deleted(&newest).unwrap_or(false) {
+      return Err(Error::Config("that thread was deleted".into()));
+    }
+    on && thread_ttl(&index, &newest).is_some()
+  };
   set(
     s,
     &newest,
@@ -543,7 +549,19 @@ pub(crate) fn set_ttl(s: &Shared, thread: &RecordId, ttl_secs: Option<u64>) -> R
     None | Some(0) => 0,
     Some(n) => validate_ttl_secs(n)?,
   };
+  let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
   let newest = crate::fork::current(s, thread);
+  {
+    let index = s.state().index.lock().expect("index lock");
+    if index.is_deleted(&newest).unwrap_or(false) {
+      return Err(Error::Config("that thread was deleted".into()));
+    }
+    if ttl > 0 && index.lineage_user_pinned(&newest) {
+      return Err(Error::Config(
+        "unpin this thread before setting an expiry (pinned threads are kept permanently)".into(),
+      ));
+    }
+  }
   set(
     s,
     &newest,

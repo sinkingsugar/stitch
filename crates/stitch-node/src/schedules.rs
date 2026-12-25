@@ -385,6 +385,22 @@ pub(crate) fn wake_up_to_come(s: &Shared, thread: &RecordId, after: Option<Times
   })
 }
 
+/// Whether any non-ended schedule, self-wake (`wake_at`) or event subscription
+/// belongs to or reports to any thread in `chain` (so reaping `chain` would
+/// destroy it via `goes_with`).
+pub(crate) fn thread_has_schedule(s: &Shared, chain: &[RecordId]) -> bool {
+  let matches = |t: &RecordId| {
+    chain.contains(t) || {
+      let cur = crate::fork::current(s, t);
+      chain.contains(&cur)
+    }
+  };
+  all(s).iter().any(|sch| {
+    sch.state != "ended"
+      && (sch.thread.as_ref().is_some_and(matches) || sch.reports_to.as_ref().is_some_and(matches))
+  })
+}
+
 /// The pinned node's own state of a schedule.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Local {

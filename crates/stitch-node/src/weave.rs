@@ -4915,6 +4915,81 @@ fn report_thread(s: &Shared, report: &RecordId) -> Option<RecordId> {
     .map(|e| e.dst.id)
 }
 
+/// Whether `report` has already been delivered to `parent` (either recorded in
+/// this node's in-memory set or written into `parent`'s compaction chain).
+pub(crate) fn report_delivered(
+  s: &Shared,
+  parent: &RecordId,
+  report: &RecordId,
+  child: Option<&RecordId>,
+) -> bool {
+  s.detached
+    .delivered
+    .lock()
+    .expect("delivered lock")
+    .contains(report.as_str())
+    || parent_has_report(s, parent, report, child)
+}
+
+/// Whether any thread in `chain` has spawned children still working, blocked,
+/// or awaiting a report (excluding cancelled, failed, or deleted children).
+pub(crate) fn has_outstanding_children(s: &Arc<Shared>, chain: &[RecordId]) -> bool {
+  let (direct_children, asked_records) = {
+    let index = s.state().index.lock().expect("index lock");
+    let mut direct = Vec::new();
+    let mut asked = Vec::new();
+    for parent in chain {
+      for child in index
+        .sources(kinds::THREAD, "spawned-by", parent, None)
+        .unwrap_or_default()
+      {
+        if !index.is_deleted(&child.id).unwrap_or(false) {
+          direct.push(index.compaction_newest(&child.id));
+        }
+      }
+      for (t, at) in asked_threads_in_records(&index, parent) {
+        if index.is_deleted(&t).unwrap_or(false) {
+          continue;
+        }
+        let lineage = index.compaction_lineage(&t);
+        if !lineage.iter().any(|m| index.is_deleted(m).unwrap_or(false)) {
+          asked.push((parent.clone(), t, lineage, at));
+        }
+      }
+    }
+    (direct, asked)
+  };
+  for child in direct_children {
+    let members = compaction_chain(s, &child);
+    if members
+      .iter()
+      .any(|m| matches!(state_of(s, m).1, "working" | "blocked"))
+    {
+      return true;
+    }
+  }
+  for (parent, t, lineage, at) in asked_records {
+    let still_out = {
+      let index = s.state().index.lock().expect("index lock");
+      !still_out_in_records(&index, &parent, vec![(t.clone(), lineage, at)]).is_empty()
+    };
+    if !still_out {
+      continue;
+    }
+    if matches!(
+      start_outcome(s, &t).as_deref(),
+      Some("cancelled" | "failed")
+    ) {
+      continue;
+    }
+    if idle_outcome(s, &t).is_some() {
+      continue;
+    }
+    return true;
+  }
+  false
+}
+
 /// Whether `report` is already in `parent`'s transcript (checked across
 /// `parent`'s full compaction chain: predecessors and successors).
 fn parent_has_report(

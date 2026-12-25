@@ -1546,6 +1546,41 @@ impl Index {
       .is_some_and(|v| v.value.as_bool() == Some(true))
   }
 
+  /// Whether a compaction chain is pinned by the user (`lineage_user_value`
+  /// of `pinned`).
+  pub fn lineage_user_pinned(&self, thread: &RecordId) -> bool {
+    self
+      .lineage_user_value(thread, "pinned")
+      .is_some_and(|v| v.value.as_bool() == Some(true))
+  }
+
+  /// Thread IDs that carry a positive `ttl_secs` on their record or have a
+  /// user `set` with a positive `ttl_secs`: the only threads that can ever
+  /// expire, so the reaper never scans permanent conversations.
+  pub fn ephemeral_candidate_threads(&self) -> Result<Vec<RecordId>> {
+    let mut st = self.conn.prepare(
+      "SELECT id FROM records
+       WHERE kind = ?1
+         AND CAST(json_extract(fields, '$.ttl_secs') AS INTEGER) > 0
+       UNION
+       SELECT e.dst FROM edges e JOIN records r ON r.id = e.src
+       WHERE r.kind = ?2 AND r.by_user = 1
+         AND e.rel = 'target' AND e.derived = 0
+         AND json_extract(r.fields, '$.field') = 'ttl_secs'
+         AND CAST(json_extract(r.fields, '$.value') AS INTEGER) > 0",
+    )?;
+    let rows = st.query_map(params![kinds::THREAD, kinds::SET], |r| {
+      r.get::<_, String>(0)
+    })?;
+    Ok(
+      rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|s| s.parse().ok())
+        .collect(),
+    )
+  }
+
   /// A compaction chain's title: the latest `title` set on any of its
   /// threads (`rename`, or the one generated for its first exchange),
   /// else its newest thread's own, without the ✂ a compaction's carries
@@ -2501,5 +2536,114 @@ mod scanned {
     // What a refresh then finds is the same.
     let r = index.refresh(&root).unwrap();
     assert_eq!((r.segments, r.removed), (0, 0));
+  }
+
+  #[test]
+  fn ephemeral_candidates_and_user_pinned_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+      RecordRoot::init(&dir.path().join("r"), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let node: NodeName = "beast".parse().unwrap();
+
+    let perm = root
+      .publish(
+        &node,
+        Draft::new(kinds::THREAD, Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+    let eph = root
+      .publish(
+        &node,
+        Draft::new(kinds::THREAD, Author::user(node.clone()))
+          .unwrap()
+          .field("ttl_secs", 3600i64)
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    let set_by_user = root
+      .publish(
+        &node,
+        Draft::new(kinds::THREAD, Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+    let set_by_agent = root
+      .publish(
+        &node,
+        Draft::new(kinds::THREAD, Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+
+    // User sets positive ttl_secs on `set_by_user`.
+    root
+      .publish(
+        &node,
+        Draft::new(kinds::SET, Author::user(node.clone()))
+          .unwrap()
+          .field("field", "ttl_secs")
+          .unwrap()
+          .field("value", 7200i64)
+          .unwrap()
+          .reference("target", Ref::to(set_by_user.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    // Agent tries to set ttl_secs and pinned on `set_by_agent`: both ignored.
+    let agent_run = RecordId::random(Timestamp::now(), &node);
+    root
+      .publish(
+        &node,
+        Draft::new(kinds::SET, Author::run(node.clone(), agent_run.clone()))
+          .unwrap()
+          .field("field", "ttl_secs")
+          .unwrap()
+          .field("value", 3600i64)
+          .unwrap()
+          .reference("target", Ref::to(set_by_agent.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    root
+      .publish(
+        &node,
+        Draft::new(kinds::SET, Author::run(node.clone(), agent_run))
+          .unwrap()
+          .field("field", "pinned")
+          .unwrap()
+          .field("value", true)
+          .unwrap()
+          .reference("target", Ref::to(set_by_agent.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    // User pins `eph`.
+    root
+      .publish(
+        &node,
+        Draft::new(kinds::SET, Author::user(node.clone()))
+          .unwrap()
+          .field("field", "pinned")
+          .unwrap()
+          .field("value", true)
+          .unwrap()
+          .reference("target", Ref::to(eph.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+
+    index.refresh(&root).unwrap();
+    let cands = index.ephemeral_candidate_threads().unwrap();
+    assert!(cands.contains(&eph));
+    assert!(cands.contains(&set_by_user));
+    assert!(!cands.contains(&perm));
+    assert!(!cands.contains(&set_by_agent));
+
+    assert!(index.lineage_user_pinned(&eph));
+    assert!(!index.lineage_user_pinned(&set_by_agent));
+    assert!(!index.lineage_user_pinned(&perm));
   }
 }
