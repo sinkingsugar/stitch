@@ -5092,6 +5092,7 @@ async fn chat_steered(
       // Its turn there is the user's only when this one is (the node
       // there cannot tell who typed it).
       not_user: !user || end_user.is_some(),
+      patience: None,
     };
     return crate::elsewhere::chat(s, t, &root, &node, typed, tx, steer).await;
   }

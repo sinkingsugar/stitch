@@ -860,6 +860,50 @@ pub(crate) struct Typed<'a> {
   /// tell is the user): its turn there stays held by the thread's taint
   /// (`not_user` on the assignment, docs/events.md).
   pub(crate) not_user: bool,
+  /// How long that node is waited for while it is out of touch (a room's
+  /// turn); `None`: said to be out of reach at once.
+  pub(crate) patience: Option<Patience<'a>>,
+}
+
+/// How a chat waits for a node out of touch: a phone back from
+/// suspension, or on a poor network, may take longer than `CONNECT` to
+/// reach a node that is up, and its message may get there meanwhile
+/// through another node.
+#[derive(Clone, Copy)]
+pub(crate) struct Patience<'a> {
+  /// Out of touch for this long: given up.
+  pub(crate) within: Duration,
+  /// Asked about every second while out of touch: whether to wait no more
+  /// (the turn's end came through another node, the user said something).
+  pub(crate) enough: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+/// How often a node out of touch is asked again, and `enough` meanwhile.
+const AGAIN: Duration = Duration::from_secs(1);
+
+/// `asked`, a follower's question; waited for with patience, a node that
+/// says nothing well past its `HOLD` (a connection dead at the other end,
+/// not known here yet) is out of reach.
+async fn answered(
+  patience: Option<Patience<'_>>,
+  asked: impl Future<Output = std::result::Result<Followed, Unasked>>,
+) -> std::result::Result<Followed, Unasked> {
+  if patience.is_none() {
+    return asked.await;
+  }
+  tokio::time::timeout(CONNECT + HOLD + CONNECT, asked)
+    .await
+    .unwrap_or(Err(Unasked::Unreachable))
+}
+
+/// Checks every `AGAIN` until `enough`.
+async fn until_enough(p: Option<Patience<'_>>) {
+  let Some(p) = p else {
+    return std::future::pending().await;
+  };
+  while !(p.enough)() {
+    tokio::time::sleep(AGAIN).await;
+  }
 }
 
 /// A chat on `thread`, which runs on `node` (another): passed on there
@@ -887,7 +931,7 @@ pub(crate) async fn chat(
   }
   let _ = tx.send(Reply::Thread(thread.to_string()));
   // Where its feed stands there, before the message goes.
-  let start = follow(s, node, thread, None, None).await;
+  let start = answered(typed.patience, follow(s, node, thread, None, None)).await;
   let assignment = crate::weave::forward(
     s,
     root,
@@ -896,7 +940,9 @@ pub(crate) async fn chat(
     text,
     None,
     false,
-    true,
+    // A room's relay is a turn of its own there: woven into a running one
+    // it would lose which relay it answers (design §2.27).
+    typed.room_turn.is_none(),
     Some(crate::weave::AsChat {
       attachments: typed.attachments,
       model: typed.model,
@@ -909,8 +955,22 @@ pub(crate) async fn chat(
     // A chat's already (`chat`).
     false,
   )?;
+  let reaching = || {
+    let _ = tx.send(Reply::Note(format!(
+      "[Reaching {node}: this turn waits for it.]"
+    )));
+  };
+  let mut here_stops = s.stopping();
+  // Since when it is out of touch, when it is.
+  let mut lost = None;
+  // `None`: not reached yet, so where its feed stands is not known.
   let mut after = match start {
-    Ok(f) => f.next,
+    Ok(f) => Some(f.next),
+    Err(Unasked::Unreachable) if typed.patience.is_some() => {
+      reaching();
+      lost = Some(tokio::time::Instant::now());
+      None
+    }
     Err(Unasked::Unreachable) => {
       let _ = tx.send(Reply::Note(format!(
         "[{node} is not reachable now: this thread runs there, so your message waits for it \
@@ -929,10 +989,14 @@ pub(crate) async fn chat(
     }
     Err(Unasked::Failed(e)) => {
       eprintln!("thread {thread}: following it on {node}: {e}");
-      0
+      Some(0)
     }
   };
-  let started = tokio::time::Instant::now();
+  let begun = tokio::time::Instant::now();
+  // Since when it is in touch without having taken the message.
+  let mut started = tokio::time::Instant::now();
+  let untaken = typed.patience.map_or(UNTAKEN, |p| p.within.max(UNTAKEN));
+  let mut taken = false;
   let mut failures = 0;
   let mut stopping = false;
   loop {
@@ -974,7 +1038,15 @@ pub(crate) async fn chat(
       }
     }
     let asked = tokio::select! {
-      f = follow(s, node, thread, Some(after), Some(&assignment)) => f,
+      f = answered(typed.patience, follow(s, node, thread, after, Some(&assignment))) => f,
+      // The node here stops: what it waited for is said where it stands.
+      () = async { let _ = here_stops.wait_for(|stops| *stops).await; }, if typed.patience.is_some() => {
+        return done(s, thread, node, if taken { "elsewhere" } else { "queued" }, false).await;
+      }
+      // Out of touch, or in touch and slow to take it.
+      () = until_enough(typed.patience), if lost.is_some() || (!taken && begun.elapsed() > CONNECT) => {
+        return done(s, thread, node, if taken { "elsewhere" } else { "queued" }, false).await;
+      }
       () = steer.stopped(), if !stopping => {
         stopping = true;
         if steer.suspended() {
@@ -990,6 +1062,9 @@ pub(crate) async fn chat(
     let f = match asked {
       Ok(f) => {
         failures = 0;
+        if lost.take().is_some() {
+          started = tokio::time::Instant::now();
+        }
         f
       }
       Err(Unasked::Failed(e)) if failures + 1 < TRIES => {
@@ -998,9 +1073,35 @@ pub(crate) async fn chat(
         tokio::time::sleep(Duration::from_secs(1)).await;
         continue;
       }
-      Err(Unasked::Unreachable) if failures + 1 < TRIES => {
+      Err(Unasked::Unreachable)
+        if failures + 1 < TRIES
+          // Never reached, and waited for in vain before: no more tries.
+          && !(after.is_none() && typed.patience.is_some_and(|p| p.within.is_zero())) =>
+      {
         failures += 1;
         continue;
+      }
+      // Out of touch: tried again for as long as it is waited for.
+      Err(Unasked::Unreachable | Unasked::Failed(_))
+        if !stopping
+          && typed.patience.is_some_and(|p| {
+            lost.is_none_or(|l: tokio::time::Instant| l.elapsed() < p.within)
+              && (taken || begun.elapsed() < p.within + UNTAKEN)
+          }) =>
+      {
+        if lost.is_none() {
+          reaching();
+          lost = Some(tokio::time::Instant::now());
+        }
+        tokio::select! {
+          () = tokio::time::sleep(AGAIN) => {}
+          () = steer.stopped() => {}
+          () = steer.left() => {}
+        }
+        continue;
+      }
+      Err(_) if !taken && after.is_none() => {
+        return done(s, thread, node, "queued", false).await;
       }
       Err(_) => {
         let _ = tx.send(Reply::Note(format!(
@@ -1032,7 +1133,8 @@ pub(crate) async fn chat(
       };
       let _ = tx.send(r);
     }
-    after = f.next;
+    after = Some(f.next);
+    taken |= f.taken;
     if f.done {
       return done(
         s,
@@ -1043,7 +1145,11 @@ pub(crate) async fn chat(
       )
       .await;
     }
-    if !f.taken && started.elapsed() > UNTAKEN {
+    // In touch by fits and starts, `started` begins anew: a bound to all.
+    let too_long = typed
+      .patience
+      .is_some_and(|p| begun.elapsed() > p.within + UNTAKEN);
+    if !f.taken && (started.elapsed() > untaken || too_long) {
       let _ = tx.send(Reply::Note(format!(
         "[{node} has not taken your message yet: it waits there (an assignment) and runs once \
          {node} has it. Its reply shows here once synced.]"

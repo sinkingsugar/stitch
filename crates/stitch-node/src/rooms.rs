@@ -482,6 +482,9 @@ pub(crate) struct Run {
   done: tokio::sync::watch::Sender<bool>,
   /// The participants speaking now, by thread: their own stop.
   speaking: std::sync::Mutex<HashMap<String, chat::Steer>>,
+  /// Nodes waited for in vain (`PATIENCE`) and not reached since: their
+  /// other participants are not waited for as long again.
+  away: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Run {
@@ -810,6 +813,7 @@ pub(crate) async fn chat(
           handoffs: Default::default(),
           done,
           speaking: Default::default(),
+          away: Default::default(),
         });
         runs.insert(room.to_string(), run.clone());
         Ok(run)
@@ -1643,6 +1647,9 @@ async fn speak_inner(
   // until written into it (or it ended saying nothing), however long
   // that node takes and whatever becomes of this round meanwhile.
   let mut owed = None;
+  // The files of a reply that came through another node: its outcome's
+  // text is the whole of it (`due`), its thread may have gone on since.
+  let mut late = None;
   let outcome = match elsewhere {
     Some(node) => {
       let o = Owed {
@@ -1654,8 +1661,9 @@ async fn speak_inner(
       };
       owe(s, room, &o).await?;
       match turn_there(s, room, run, out, &thread, &node, &d, &part, live).await {
-        Ok(Some(outcome)) => {
+        Ok(Some((outcome, files))) => {
           owed = Some(o);
+          late = files;
           outcome
         }
         Ok(None) => {
@@ -1666,7 +1674,10 @@ async fn speak_inner(
             member.name
           );
           out.note(text.clone());
-          keep_note(s, room, &text).await;
+          // Not when the user's next message or a stop ended the wait.
+          if !run.has_pending() && !run.interrupted() {
+            keep_note(s, room, &text).await;
+          }
           return Ok(Spoke::Nothing);
         }
         Err(e) => {
@@ -1692,7 +1703,10 @@ async fn speak_inner(
   };
   let interrupted = outcome.end == chat::End::Interrupted || run.interrupted();
   // Its reply as written in its own thread: the text and what it made.
-  let (text, attachments) = reply_of(s, &outcome.thread, room, &d.upto, &outcome.text);
+  let (text, attachments) = match late {
+    Some(files) => (outcome.text.clone(), files),
+    None => reply_of(s, &outcome.thread, room, &d.upto, &outcome.text),
+  };
   if interrupted {
     settled("stopped").await;
     out.note(format!("[{} was stopped]", member.name));
@@ -1905,6 +1919,7 @@ fn handoff_from_reply(s: &Arc<Shared>, room: &RecordId, targets: Vec<String>, ms
       handoffs: Default::default(),
       done,
       speaking: Default::default(),
+      away: Default::default(),
     });
     runs.insert(room.to_string(), run.clone());
     run
@@ -2037,11 +2052,26 @@ pub(crate) fn due(events: &[Event], room: &RecordId, upto: &str) -> Due {
     return Due::Running;
   };
   let mut turn = &events[at + 1..];
-  // A message from the user or a room began another turn after it.
+  // A message from the user or a room began another turn after it; one
+  // right after a tool's result, from Stitch or another thread (a report),
+  // was woven into this one, between its steps. Not one the user typed
+  // there: a turn may end on a tool's result (its budget spent), and what
+  // they say to it alone is not the room's.
+  let mut mid_step = false;
   let next = turn.iter().position(|e| {
+    match e {
+      Event::ToolResult(_) => mid_step = true,
+      Event::Msg(m) if m.role == Role::Assistant => mid_step = false,
+      Event::Other(v) if v.get("t").and_then(Value::as_str) == Some("interrupted") => {
+        mid_step = false;
+      }
+      _ => {}
+    }
     matches!(e, Event::Msg(m) if m.role == Role::User
       && !matches!(m.from.as_deref(), Some("tool" | "memory"))
-      && !chat::unshown(m))
+      && !chat::unshown(m)
+      && !(mid_step
+        && m.from.as_deref().is_some_and(|f| f == "stitch" || f.starts_with("thread "))))
   });
   if let Some(n) = next {
     turn = &turn[..n];
@@ -2196,18 +2226,7 @@ pub(crate) async fn settle(s: &Arc<Shared>, room: &RecordId, fetch: bool) {
       let _ = tokio::time::timeout(OWED_FETCH, crate::weave::catch_up(s, &o.thread, true)).await;
     }
     let thread = crate::fork::current(s, &o.thread);
-    let mut chain = crate::fork::lineage(s, &o.thread);
-    if !chain.contains(&thread) {
-      chain.push(thread.clone());
-    }
-    let mut evs = Vec::new();
-    for t in &chain {
-      if let Ok((root, _)) = s.thread_place(t)
-        && let Ok(e) = chat::thread_events(&ctx_of(s, &root), t)
-      {
-        evs.extend(e);
-      }
-    }
+    let evs = chain_events(s, &o.thread);
     let name = members
       .iter()
       .find(|m| m.slug == o.slug)
@@ -2696,6 +2715,8 @@ async fn turn_here(
 /// on as a chat, followed live, its reply read once synced here. `None`
 /// when it was not followed to its end here (that node not reached, its
 /// turn not taken in time, touch lost): its reply is owed (`settle`).
+/// With files: its end came through another node, the outcome's text and
+/// these its whole reply.
 #[allow(clippy::too_many_arguments)]
 async fn turn_there(
   s: &Arc<Shared>,
@@ -2707,7 +2728,7 @@ async fn turn_there(
   d: &Delta,
   part: &Part,
   live: bool,
-) -> Result<Option<ChatOutcome>> {
+) -> Result<Option<(ChatOutcome, Option<Vec<Attachment>>)>> {
   let (root, _) = s.thread_place(thread)?;
   let steer = chat::Steer::open();
   run
@@ -2735,6 +2756,27 @@ async fn turn_there(
     .as_ref()
     .map(|sc| sc.targets.clone())
     .unwrap_or_default();
+  let upto = match part {
+    Part::RoomTurn { upto, .. } => upto.clone(),
+    _ => String::new(),
+  };
+  // While its node is out of touch: its turn's end came through another
+  // node, or the user said something else. Its thread is read again only
+  // once something of it came.
+  let read = std::sync::Mutex::new(None);
+  let enough = || {
+    if run.has_pending() || run.interrupted() {
+      return true;
+    }
+    let newest = newest_segment(s, thread);
+    let mut read = read.lock().expect("read lock");
+    if read.as_ref() == Some(&newest) {
+      return false;
+    }
+    let ended = matches!(due(&chain_events(s, thread), room, &upto), Due::Ended(..));
+    *read = Some(newest);
+    ended
+  };
   let typed = crate::elsewhere::Typed {
     text: &d.text,
     attachments: &d.attachments,
@@ -2744,8 +2786,30 @@ async fn turn_there(
     room_turn: Some(part),
     // A room's turn is held by a taint there all the same (`room_turn`).
     not_user: false,
+    patience: Some(crate::elsewhere::Patience {
+      within: if run.away.lock().expect("away lock").contains(node) {
+        std::time::Duration::ZERO
+      } else {
+        PATIENCE
+      },
+      enough: &enough,
+    }),
   };
-  let done = crate::elsewhere::chat(s, thread, &root, node, typed, &tx, &steer).await;
+  // The round's own stop (its client's, its app going to sleep) is this
+  // turn's too.
+  let stops = async {
+    run.steer.stopped().await;
+    if run.steer.suspended() {
+      steer.suspend();
+    } else {
+      steer.interrupt();
+    }
+    std::future::pending::<()>().await
+  };
+  let done = tokio::select! {
+    done = crate::elsewhere::chat(s, thread, &root, node, typed, &tx, &steer) => done,
+    () = stops => unreachable!("never ends"),
+  };
   drop(tx);
   let _ = forward.await;
   run
@@ -2758,25 +2822,40 @@ async fn turn_there(
     _ => String::new(),
   };
   if stop == "queued" || stop == "elsewhere" {
+    if let Due::Ended(text, atts) = due(&chain_events(s, thread), room, &upto) {
+      // Its end came here through another node.
+      let thread = crate::fork::current(s, thread);
+      let outcome = there(s, thread, chat::End::Answered, text);
+      return Ok(Some((outcome, Some(atts))));
+    }
     // Not followed to its end: its reply is owed (`settle`).
+    if !run.has_pending() && !run.interrupted() {
+      run.away.lock().expect("away lock").insert(node.to_owned());
+    }
     return Ok(None);
   }
+  run.away.lock().expect("away lock").remove(node);
   crate::weave::catch_up(s, thread, true).await;
   let thread = crate::fork::current(s, thread);
   let (root, _) = s.thread_place(&thread)?;
   let msgs = chat::thread_messages(&ctx_of(s, &root), &thread)?;
-  // Its reply: after the message this relay wrote there.
-  let upto = match part {
-    Part::RoomTurn { upto, .. } => upto.clone(),
-    _ => String::new(),
-  };
   // Ended there but not synced here yet: owed too, rather than read as
   // having said nothing.
   let Some(at) = relay_at(&msgs, room, &upto) else {
     return Ok(None);
   };
   let text = reply_from(&msgs[at + 1..]).0;
-  Ok(Some(ChatOutcome {
+  let end = if stop == "interrupted" {
+    chat::End::Interrupted
+  } else {
+    chat::End::Answered
+  };
+  Ok(Some((there(s, thread, end, text), None)))
+}
+
+/// What a turn run by another node came to, its usage counted there.
+fn there(s: &Arc<Shared>, thread: RecordId, end: chat::End, text: String) -> ChatOutcome {
+  ChatOutcome {
     thread: thread.clone(),
     segment: thread.clone(),
     model: crate::meta::thread_model(&s.state().index.lock().expect("index lock"), &thread)
@@ -2786,15 +2865,46 @@ async fn turn_there(
     usd: None,
     steps: 0,
     forked: false,
-    end: if stop == "interrupted" {
-      chat::End::Interrupted
-    } else {
-      chat::End::Answered
-    },
+    end,
     text,
     calls: 0,
     failed_calls: 0,
-  }))
+  }
+}
+
+/// How long a round waits for a participant whose node is out of touch,
+/// before it goes on without its reply (owed then).
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// The events of a participant's thread, its compaction chain's together.
+fn chain_events(s: &Arc<Shared>, thread: &RecordId) -> Vec<Event> {
+  let current = crate::fork::current(s, thread);
+  let mut chain = crate::fork::lineage(s, thread);
+  if !chain.contains(&current) {
+    chain.push(current);
+  }
+  let mut evs = Vec::new();
+  for t in &chain {
+    if let Ok((root, _)) = s.thread_place(t)
+      && let Ok(e) = chat::thread_events(&ctx_of(s, &root), t)
+    {
+      evs.extend(e);
+    }
+  }
+  evs
+}
+
+/// The newest segment here of a participant's thread (its chain's end).
+fn newest_segment(s: &Arc<Shared>, thread: &RecordId) -> Option<RecordId> {
+  let current = crate::fork::current(s, thread);
+  s.state()
+    .index
+    .lock()
+    .expect("index lock")
+    .thread_segments(&current)
+    .ok()?
+    .pop()
+    .map(|(id, _, _)| id)
 }
 
 // ---------------------------------------------------------------------
@@ -3570,6 +3680,34 @@ mod tests {
     next.extend([relay(4, "m7"), said(5, "Round two.")]);
     assert_eq!(due(&next, &room, "m3"), ended("Looking.\n\nResults table."));
     assert_eq!(due(&next, &room, "m7"), ended("Round two."));
+    // A report woven in between its steps is within the turn (live: the
+    // room had a participant's first line, never its answer).
+    let result = Event::ToolResult(stitch_records::ToolResult {
+      id: "c1".into(),
+      at: jiff::Timestamp::now(),
+      ok: true,
+      output: json!({"text": "ok"}),
+    });
+    let mut woven = working.clone();
+    woven.extend([
+      result.clone(),
+      Event::Msg(msg(3, Role::User, "stitch", "[Report]")),
+    ]);
+    assert_eq!(due(&woven, &room, "m3"), Due::Running);
+    woven.push(said(4, "The answer."));
+    assert_eq!(due(&woven, &room, "m3"), ended("Looking.\n\nThe answer."));
+    // What the user typed to it alone, or another relay, is not, even there.
+    let mut alone = working.clone();
+    alone.extend([
+      result.clone(),
+      Event::Msg(msg(3, Role::User, "user@phone", "and you?")),
+      said(4, "Just me."),
+    ]);
+    assert_eq!(due(&alone, &room, "m3"), ended("Looking."));
+    let mut relayed = working.clone();
+    relayed.extend([result, relay(3, "m5"), said(4, "To m5.")]);
+    assert_eq!(due(&relayed, &room, "m3"), ended("Looking."));
+    assert_eq!(due(&relayed, &room, "m5"), ended("To m5."));
   }
 
   #[test]

@@ -2931,7 +2931,11 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
       .filter(|_| chat)
       .map(str::to_owned);
     let scope = crate::scopes::of_record(s, &record).await;
+    // A room's relay never (an older node asks for it): woven, the thread
+    // would not say which relay it answers, and the room would never have
+    // the reply (design §2.27).
     if record.field_bool("interject") == Some(true)
+      && !record.fields.contains_key("room_turn")
       && crate::detached::interject_with(
         s,
         &thread,
