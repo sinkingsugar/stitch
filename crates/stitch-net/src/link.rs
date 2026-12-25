@@ -54,6 +54,9 @@ pub(crate) struct Pool {
   /// Blobs being fetched in the background, so two sessions do not fetch
   /// the same one.
   fetching: HashSet<[u8; 32]>,
+  /// Per-hash locks for resumable transfer fetches, serializing writes to
+  /// `transfers/tmp/partial-<hash>` across concurrent transfers.
+  transfer_locks: HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>,
   /// Blobs a peer did not hold, and when it said so.
   unavailable: HashMap<(EndpointId, [u8; 32]), Instant>,
 }
@@ -832,32 +835,93 @@ impl Net {
     }
   }
 
-  /// Fetches one blob from a peer resumable via `GetBlobAt` (protocol v3),
-  /// continuing from any partial transfer kept in `blobs/tmp/partial-<hash>`,
-  /// and falling back to `GetBlob` if the peer only speaks v2.
-  pub async fn fetch_blob_resumable(&self, peer: EndpointAddr, hash: &BlobHash) -> Result<bool> {
+  /// Fetches one blob into the isolated transient transfer store
+  /// (`state.transfer_blobs`), resumable via `GetBlobAt` (protocol v3) with
+  /// v2 fallback, serialized per hash so concurrent transfers never interleave
+  /// writes to `tmp/partial-<hash>`.
+  pub async fn fetch_transfer_blob(&self, peer: EndpointAddr, hash: &BlobHash) -> Result<bool> {
+    let store = self
+      .state
+      .transfer_blobs
+      .get()
+      .ok_or_else(|| Error::Protocol("transfer blob store is not configured".into()))?;
+    let key = *hash.0.as_bytes();
+    let lock = {
+      let mut pool = self.state.pool.lock().expect("pool lock");
+      pool
+        .transfer_locks
+        .entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+    };
+    let _guard = lock.lock().await;
+    if store.contains(hash) {
+      drop(_guard);
+      self.prune_transfer_lock(key);
+      return Ok(true);
+    }
+    let res = self.fetch_transfer_blob_locked(store, peer, hash).await;
+    drop(_guard);
+    self.prune_transfer_lock(key);
+    res
+  }
+
+  fn prune_transfer_lock(&self, key: [u8; 32]) {
+    let mut pool = self.state.pool.lock().expect("pool lock");
+    if pool
+      .transfer_locks
+      .get(&key)
+      .is_some_and(|m| Arc::strong_count(m) == 1)
+    {
+      pool.transfer_locks.remove(&key);
+    }
+  }
+
+  async fn fetch_transfer_blob_locked(
+    &self,
+    store: &BlobStore,
+    peer: EndpointAddr,
+    hash: &BlobHash,
+  ) -> Result<bool> {
     let link = self.link(&peer, None).await.map_err(|e| match e {
       AskError::Unreachable(why) => Error::Net(why),
       AskError::Failed(e) => e,
     })?;
     let conn = link.conn.clone();
-    match get_blob_at(&self.state, &conn, hash).await {
+    match get_blob_at_into(store, &conn, hash).await {
       Ok(got) => Ok(got),
       Err(_) if !alive(&conn) => {
         self.drop_link(&link.key, &conn);
-        // Retry once on a fresh link, resuming from what was already received.
         let link = self.link(&peer, None).await.map_err(|e| match e {
           AskError::Unreachable(why) => Error::Net(why),
           AskError::Failed(e) => e,
         })?;
-        match get_blob_at(&self.state, &link.conn, hash).await {
+        match get_blob_at_into(store, &link.conn, hash).await {
           Ok(got) => Ok(got),
-          Err(Error::Protocol(_)) => self.fetch_blob(peer, hash).await,
+          Err(Error::Protocol(_)) => self.fetch_blob_into(store, peer, hash).await,
           Err(e2) => Err(refusal(&link.conn, e2)),
         }
       }
-      Err(Error::Protocol(_)) => self.fetch_blob(peer, hash).await,
+      Err(Error::Protocol(_)) => self.fetch_blob_into(store, peer, hash).await,
       Err(e) => Err(refusal(&conn, e)),
+    }
+  }
+
+  async fn fetch_blob_into(
+    &self,
+    store: &BlobStore,
+    peer: EndpointAddr,
+    hash: &BlobHash,
+  ) -> Result<bool> {
+    match self.offer(&peer, hash).await? {
+      Some(mut offer) => {
+        let writer = store.writer()?;
+        receive_blob(writer, &mut offer.recv, hash, offer.size)
+          .await
+          .map_err(|e| refusal(&offer.conn, e))?;
+        Ok(true)
+      }
+      None => Ok(false),
     }
   }
 
@@ -1286,14 +1350,28 @@ async fn serve_stream(
     }
     Frame::GetBlob { hash } => {
       let hash = BlobHash(blake3::Hash::from_bytes(hash));
-      send_blob(&state.blobs, &mut send, &hash, 0).await?;
+      send_blob(
+        &state.blobs,
+        state.transfer_blobs.get(),
+        &mut send,
+        &hash,
+        0,
+      )
+      .await?;
       send.finish().map_err(Error::net)?;
       Ok(None)
     }
     Frame::GetBlobAt { hash, offset } => {
       speaks_v3(state, conn);
       let hash = BlobHash(blake3::Hash::from_bytes(hash));
-      send_blob(&state.blobs, &mut send, &hash, offset).await?;
+      send_blob(
+        &state.blobs,
+        state.transfer_blobs.get(),
+        &mut send,
+        &hash,
+        offset,
+      )
+      .await?;
       send.finish().map_err(Error::net)?;
       Ok(None)
     }
@@ -1594,6 +1672,7 @@ async fn serve_wanted(
   for hash in theirs {
     if send_blob(
       &state.blobs,
+      None,
       send,
       &BlobHash(blake3::Hash::from_bytes(hash)),
       0,
@@ -1720,7 +1799,11 @@ async fn fetch_wanted(state: &Arc<NodeState>, conn: &Connection, repo: &RepoId) 
 /// One blob on its own stream, from where a cut-off transfer stopped;
 /// false if the peer does not hold it.
 async fn get_blob_at(state: &NodeState, conn: &Connection, hash: &BlobHash) -> Result<bool> {
-  let writer = state.blobs.resume(hash)?;
+  get_blob_at_into(&state.blobs, conn, hash).await
+}
+
+async fn get_blob_at_into(store: &BlobStore, conn: &Connection, hash: &BlobHash) -> Result<bool> {
+  let writer = store.resume(hash)?;
   let offset = writer.size();
   let (mut send, mut recv) = conn.open_bi().await.map_err(Error::net)?;
   write_frame(
@@ -1741,7 +1824,7 @@ async fn get_blob_at(state: &NodeState, conn: &Connection, hash: &BlobHash) -> R
       if total < offset {
         // Not the blob what was kept came from: start over next time.
         drop(writer);
-        state.blobs.drop_partial(hash);
+        store.drop_partial(hash);
         return Err(Error::Protocol(format!(
           "blob {hash} is shorter than what came"
         )));
@@ -1756,16 +1839,22 @@ async fn get_blob_at(state: &NodeState, conn: &Connection, hash: &BlobHash) -> R
 const CHUNK: usize = 1 << 16;
 
 /// Writes a `Blob` frame (its whole size) and the content from `offset`;
-/// false if this node lacks it.
+/// false if this node lacks it. Checks `blobs` first, then `fallback` (the
+/// isolated transient transfer store).
 async fn send_blob(
   blobs: &BlobStore,
+  fallback: Option<&BlobStore>,
   send: &mut SendStream,
   hash: &BlobHash,
   offset: u64,
 ) -> Result<bool> {
   use std::io::{Read, Seek, SeekFrom};
   let hash_bytes = *hash.0.as_bytes();
-  let Ok(mut file) = blobs.open_blob(hash) else {
+  let file = blobs
+    .open_blob(hash)
+    .ok()
+    .or_else(|| fallback.and_then(|fb| fb.open_blob(hash).ok()));
+  let Some(mut file) = file else {
     write_frame(
       send,
       &Frame::Blob {

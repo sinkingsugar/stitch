@@ -530,7 +530,10 @@ pub(crate) struct Shared {
   restart: Mutex<Option<Restart>>,
   /// Folder sync's locks and the turns it waits for.
   pub(crate) folder_sync: crate::folders::FolderSync,
-  /// Transient blobs newly staged by `TransferStage`, eligible for cleanup.
+  /// Isolated transient blob store for direct node-to-node transfers
+  /// (`<data>/transfers`, owner-only `0600`, wiped on startup).
+  pub(crate) transfer_blobs: BlobStore,
+  /// Refcounted transient blobs in `transfer_blobs`, eligible for cleanup.
   pub(crate) transfer_staged: crate::transfer::TransferStaged,
   /// A phone's clones of projects, one fetch at a time each.
   pub(crate) clones: crate::clones::Clones,
@@ -3184,6 +3187,9 @@ async fn start_inner(
   } else {
     Peers::default()
   };
+  let transfers_dir = data.join("transfers");
+  let _ = std::fs::remove_dir_all(&transfers_dir);
+  let transfer_blobs = BlobStore::open_private(&transfers_dir)?;
   let mut state = NodeState::new(
     node,
     roots,
@@ -3194,6 +3200,7 @@ async fn start_inner(
     policy,
   )
   .with_projects(data.join("projects"));
+  state.set_transfer_blobs(transfer_blobs.clone());
   if personal {
     // Peer identity v2 only once a fleet is pinned there (design §2.6).
     state = state.with_identity(&data.join("identity"))?;
@@ -3382,6 +3389,7 @@ async fn start_inner(
     shells_hold: Mutex::new(None),
     restart: Mutex::new(None),
     folder_sync: Default::default(),
+    transfer_blobs,
     transfer_staged: Default::default(),
     clones: Default::default(),
     pusher: Default::default(),

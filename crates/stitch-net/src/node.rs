@@ -117,6 +117,9 @@ pub struct NodeState {
   #[cfg(test)]
   pub(crate) scan_hook: Mutex<Option<fn(&NodeState)>>,
   pub blobs: BlobStore,
+  /// Optional transient blob store for direct node-to-node transfers
+  /// (`<data>/transfers`, owner-only `0600`), isolated from durable blobs.
+  pub(crate) transfer_blobs: OnceLock<BlobStore>,
   /// The local allowlist, and where it is saved.
   pub peers: Mutex<Peers>,
   pub peers_path: Option<PathBuf>,
@@ -180,6 +183,7 @@ impl NodeState {
       #[cfg(test)]
       scan_hook: Mutex::new(None),
       blobs,
+      transfer_blobs: OnceLock::new(),
       peers: Mutex::new(peers),
       peers_path,
       policy,
@@ -247,6 +251,16 @@ impl NodeState {
   pub fn set_seen_path(&self, name: &str, kind: Option<crate::seen::PathKind>) {
     let mut seen = self.seen.lock().expect("seen lock");
     seen.peer.entry(name.to_owned()).or_default().path = kind;
+  }
+
+  /// Registers the isolated transient blob store for direct file transfers.
+  pub fn set_transfer_blobs(&self, blobs: BlobStore) {
+    let _ = self.transfer_blobs.set(blobs);
+  }
+
+  /// The isolated transient transfer blob store, when configured.
+  pub fn transfer_blobs(&self) -> Option<&BlobStore> {
+    self.transfer_blobs.get()
   }
 
   /// Records `conn`'s path for `name`; with `reached`, also the reach.

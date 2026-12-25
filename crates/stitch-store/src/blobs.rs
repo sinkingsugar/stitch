@@ -13,14 +13,28 @@ use crate::{Error, Result};
 #[derive(Clone, Debug)]
 pub struct BlobStore {
   dir: PathBuf,
+  /// When true (transient transfer store), temp and finished blobs are created
+  /// `0600` on Unix so private files never become world-readable; false for the
+  /// main store so container builds and exports keep normal umask permissions.
+  private: bool,
 }
 
 impl BlobStore {
   pub fn open(dir: &Path) -> Result<Self> {
+    Self::open_with(dir, false)
+  }
+
+  /// Opens an isolated blob store whose files are owner-only (`0600` on Unix).
+  pub fn open_private(dir: &Path) -> Result<Self> {
+    Self::open_with(dir, true)
+  }
+
+  fn open_with(dir: &Path, private: bool) -> Result<Self> {
     let tmp = dir.join("tmp");
     fs::create_dir_all(&tmp).at(&tmp)?;
     Ok(BlobStore {
       dir: dir.to_owned(),
+      private,
     })
   }
 
@@ -70,7 +84,7 @@ impl BlobStore {
       .dir
       .join("tmp")
       .join(format!("{:016x}", rand::random::<u64>()));
-    let file = open_private(&tmp, false)?;
+    let file = open_writer_file(&tmp, false, self.private)?;
     Ok(BlobWriter {
       store: self.clone(),
       tmp,
@@ -96,7 +110,7 @@ impl BlobStore {
       }
       Err(_) => 0,
     };
-    let file = open_private(&tmp, true)?;
+    let file = open_writer_file(&tmp, true, self.private)?;
     Ok(BlobWriter {
       store: self.clone(),
       tmp,
@@ -132,20 +146,22 @@ impl BlobStore {
   }
 }
 
-/// Opens a blob staging file with owner-only permissions (`0600` on Unix) so
-/// sensitive content hashed into the store is never world-readable.
-fn open_private(path: &Path, append: bool) -> Result<fs::File> {
+fn open_writer_file(path: &Path, append: bool, private: bool) -> Result<fs::File> {
   let mut opts = fs::OpenOptions::new();
   if append {
     opts.create(true).append(true);
-  } else {
+  } else if private {
     opts.create_new(true).write(true);
+  } else {
+    opts.create(true).write(true).truncate(true);
   }
   #[cfg(unix)]
-  {
+  if private {
     use std::os::unix::fs::OpenOptionsExt;
     opts.mode(0o600);
   }
+  #[cfg(not(unix))]
+  let _ = private;
   opts.open(path).at(path)
 }
 

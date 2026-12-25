@@ -248,16 +248,70 @@ async fn push_pull_directory_and_overwrite_between_paired_nodes() {
   }
   assert!(!alpha_out.join("link").exists());
 
-  // 4) Transient blobs staged/fetched only for these transfers were cleaned up
-  // on both nodes (neither blob store holds the transferred payloads).
+  // 4) Durable blobs in `<data>/blobs` are untouched, AND transient blobs in
+  // `<data>/transfers` were refcount-cleaned on both nodes.
   let secret_hash = stitch_records::BlobHash(blake3::hash(b"private-key-material"));
   let payload_hash = stitch_records::BlobHash(blake3::hash(&new_payload));
   let alpha_blobs = BlobStore::open(&alpha_data.join("blobs")).unwrap();
   let beta_blobs = BlobStore::open(&beta_data.join("blobs")).unwrap();
+  let alpha_xfers = BlobStore::open_private(&alpha_data.join("transfers")).unwrap();
+  let beta_xfers = BlobStore::open_private(&beta_data.join("transfers")).unwrap();
   assert!(!alpha_blobs.contains(&secret_hash));
   assert!(!beta_blobs.contains(&secret_hash));
-  assert!(!alpha_blobs.contains(&payload_hash));
-  assert!(!beta_blobs.contains(&payload_hash));
+  assert!(!alpha_xfers.contains(&secret_hash));
+  assert!(!beta_xfers.contains(&secret_hash));
+  assert!(!alpha_xfers.contains(&payload_hash));
+  assert!(!beta_xfers.contains(&payload_hash));
+
+  // 5) Two concurrent pulls of the same large file from beta -> alpha:
+  // per-hash lock prevents interleaved partial writes, both copies match byte
+  // for byte, and refcounted cleanup leaves zero blobs behind in `transfers`.
+  let shared_payload: Vec<u8> = (0..512_000u32).map(|i| ((i * 31) % 251) as u8).collect();
+  let shared_src = d.join("beta_shared.bin");
+  std::fs::write(&shared_src, &shared_payload).unwrap();
+  let dst1 = d.join("alpha_concurrent_1.bin");
+  let dst2 = d.join("alpha_concurrent_2.bin");
+  let mut alpha2 = Client::connect(&alpha_data).await.unwrap();
+  let src_spec = format!("beta:{}", shared_src.display());
+  let (r1, r2) = tokio::join!(
+    transfer(&mut alpha, &src_spec, dst1.to_str().unwrap(), false),
+    transfer(&mut alpha2, &src_spec, dst2.to_str().unwrap(), false),
+  );
+  r1.unwrap();
+  r2.unwrap();
+  assert_eq!(std::fs::read(&dst1).unwrap(), shared_payload);
+  assert_eq!(std::fs::read(&dst2).unwrap(), shared_payload);
+  let shared_hash = stitch_records::BlobHash(blake3::hash(&shared_payload));
+  assert!(!alpha_xfers.contains(&shared_hash));
+  assert!(!beta_xfers.contains(&shared_hash));
+
+  // 6) A durable blob in `<data>/blobs` with the same content as a transferred
+  // file is NEVER removed when the transfer finishes.
+  let durable_bytes = b"shared-with-durable-store";
+  let (durable_hash, _) = beta_blobs
+    .put_bytes(durable_bytes)
+    .map(|h| (h, durable_bytes.len()))
+    .unwrap();
+  let (alpha_durable_hash, _) = alpha_blobs
+    .put_bytes(durable_bytes)
+    .map(|h| (h, durable_bytes.len()))
+    .unwrap();
+  assert_eq!(durable_hash, alpha_durable_hash);
+  let same_src = d.join("beta_same.txt");
+  std::fs::write(&same_src, durable_bytes).unwrap();
+  let same_dst = d.join("alpha_same.txt");
+  transfer(
+    &mut alpha,
+    &format!("beta:{}", same_src.display()),
+    same_dst.to_str().unwrap(),
+    false,
+  )
+  .await
+  .unwrap();
+  assert!(alpha_blobs.contains(&durable_hash));
+  assert!(beta_blobs.contains(&durable_hash));
+  assert!(!alpha_xfers.contains(&durable_hash));
+  assert!(!beta_xfers.contains(&durable_hash));
 
   assert!(matches!(
     alpha.request(&Request::Stop).await.unwrap(),

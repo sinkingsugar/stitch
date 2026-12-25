@@ -3464,10 +3464,14 @@ pub(crate) fn turn_with(
       // A project with no checkout here (a new chat the phone put on this
       // node): found, or cloned once the user says yes; else the turn
       // fails before its model call, saying so (never a silent start in
-      // the home directory).
-      let checkout = crate::checkout::ensure(&s, &place, Some(&thread), Some(&root)).await;
-      let _folder_turn = crate::folders::turn(&s, &place, Some(&thread)).await;
+      // the home directory). A `tools: false` thread needs no checkout.
       let mut record = root.read_record(&thread)?;
+      let checkout = if record.field_bool("tools") == Some(false) {
+        Ok(())
+      } else {
+        crate::checkout::ensure(&s, &place, Some(&thread), Some(&root)).await
+      };
+      let _folder_turn = crate::folders::turn(&s, &place, Some(&thread)).await;
       let detached = record.field_bool("detached") == Some(true);
       let limits = if let Some(b) = budget {
         loop_limits(&s, b)
@@ -4024,11 +4028,21 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
           index: &state.index,
           blobs: &state.blobs,
         };
-        let goal = t
-          .fields
-          .get("goal")
-          .and_then(Value::as_str)
-          .unwrap_or_default();
+        let has_segments = !state
+          .index
+          .lock()
+          .expect("index lock")
+          .thread_segments(&t.id)
+          .map(|s| s.is_empty())
+          .unwrap_or(true);
+        let goal = if has_segments {
+          ""
+        } else {
+          t.fields
+            .get("goal")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        };
         let from = root
           .read_record(&t.id)
           .ok()
