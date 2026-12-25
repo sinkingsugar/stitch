@@ -3187,6 +3187,24 @@ async fn finish_said(
   ) {
     eprintln!("detached {thread}: no report: {e}");
   }
+  if detached && outcome == "stopped" && news && !keep {
+    let summary = crate::weave::first_lines(&text, 3);
+    let body = if summary.is_empty() {
+      format!("Thread {thread} stopped at its step limit.")
+    } else {
+      format!("Thread {thread}: {summary}")
+    };
+    if let Err(e) = crate::notices::send(
+      s,
+      Some(thread),
+      Some("Thread stopped at its step limit"),
+      &body,
+    )
+    .await
+    {
+      eprintln!("detached {thread}: step-limit notice not sent: {e}");
+    }
+  }
   if detached && !keeps_shells(s) {
     s.shells.close_sessions(thread).await;
   }
@@ -5150,6 +5168,139 @@ mod tests {
       l.pending = Some(during);
     });
     assert!(!wakes("done", began).await, "one fires after it: kept");
+    node.stop().await.unwrap();
+  }
+
+  /// Issue 2026-12-25T031136Z-gamer-gu3r: a detached thread stopped at its
+  /// step limit (`outcome == "stopped"`) is never interim (always wakes its
+  /// parent) and queues a user notice when `news && !keep`.
+  #[tokio::test]
+  async fn step_limit_stop_wakes_parent_and_notifies_user() {
+    use stitch_records::{Author, Draft, Ref};
+    let dir = tempfile::tempdir().unwrap();
+    let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+    crate::config::Config {
+      node: Some("mbp".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let root = RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home).unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    let publish = |d: Draft| {
+      let id = root.publish(&me, d).unwrap().id;
+      s.state().index.lock().unwrap().refresh(&root).unwrap();
+      id
+    };
+    let parent = publish(
+      Draft::new(kinds::THREAD, Author::user(me.clone()))
+        .unwrap()
+        .field("title", "Parent")
+        .unwrap(),
+    );
+    let child = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("title", "Child")
+        .unwrap()
+        .field("detached", true)
+        .unwrap()
+        .reference("spawned-by", Ref::to(parent.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+    );
+    // Even with a future self-wake scheduled, `stopped` is never interim.
+    let future = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(60);
+    publish(
+      Draft::new(kinds::SCHEDULE, Author::node(me.clone()))
+        .unwrap()
+        .field("name", "wake-up")
+        .unwrap()
+        .field("goal", "g")
+        .unwrap()
+        .field("node", me.as_str())
+        .unwrap()
+        .field("state", "active")
+        .unwrap()
+        .field("self_wake", true)
+        .unwrap()
+        .field("at", crate::schedules::toml_time(future))
+        .unwrap()
+        .reference("thread", Ref::to(child.clone()))
+        .unwrap(),
+    );
+    let began = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
+    finish_said(
+      &s,
+      &root,
+      &child,
+      (
+        "stopped",
+        "Stopped after its most steps.\n\nHalfway done.".into(),
+        true,
+      ),
+      None,
+      false,
+      began,
+    )
+    .await;
+    let report = s
+      .state()
+      .index
+      .lock()
+      .unwrap()
+      .sources(kinds::REPORT, "thread", &child, None)
+      .unwrap()
+      .into_iter()
+      .max_by_key(|r| (r.created, r.id.clone()))
+      .unwrap();
+    assert_eq!(
+      report.fields.get("outcome").and_then(Value::as_str),
+      Some("stopped")
+    );
+    assert_ne!(
+      report.fields.get("wake").and_then(Value::as_bool),
+      Some(false),
+      "step-limit stop must wake parent"
+    );
+    let notices = node.take_notices();
+    assert_eq!(notices.len(), 1, "expected one user notice: {notices:?}");
+    assert_eq!(notices[0].title, "Thread stopped at its step limit");
+    assert_eq!(notices[0].thread.as_deref(), Some(child.as_str()));
+    assert!(
+      notices[0].body.contains("Stopped after its most steps"),
+      "notice body: {}",
+      notices[0].body
+    );
+
+    // When `keep = true`, no user notice is sent.
+    finish_said(
+      &s,
+      &root,
+      &child,
+      ("stopped", "Stopped after its most steps.".into(), true),
+      None,
+      true,
+      began,
+    )
+    .await;
+    assert!(
+      node.take_notices().is_empty(),
+      "kept step-limit stop must not send a user notice"
+    );
     node.stop().await.unwrap();
   }
 

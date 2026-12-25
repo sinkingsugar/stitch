@@ -164,10 +164,11 @@ pub(crate) fn definitions(peers: &[String], me: &str, model: &str) -> Vec<ToolDe
       name: "wait".into(),
       description: "Wait for threads you spawned or sent to, and get their reports. Without \
         threads: all of them still out. Returns when they are all in, or as soon as \
-        something else comes for this thread (the user writes, a background job ends), or one \
-        of them is blocked on the user's approval (once per approval: tell the user), with \
-        what is in; the rest wake you when they report. No time to guess: give minutes only \
-        when the work is due by then."
+        something else comes for this thread (the user writes, a background job ends, a \
+        report from a thread not in this wait), or one of them is blocked on the user's \
+        approval (once per approval: tell the user) or stops abnormally (step limit, failure, \
+        budget, blocked), with what is in; the rest wake you when they report. No time to \
+        guess: give minutes only when the work is due by then."
         .into(),
       input_schema: json!({
         "type": "object", "additionalProperties": false,
@@ -5161,6 +5162,33 @@ pub(crate) async fn wait(
     if !blocked.is_empty() {
       break;
     }
+    // A thread waited for that stopped abnormally (step limit, failure,
+    // budget, or blocked): return early at once with its report and the
+    // remaining targets' status so the parent can act without waiting on
+    // slower siblings. Checked against `delivered` and `parent_has_report` so
+    // a subsequent `wait` never re-breaks on the same report.
+    let abnormal_stop = targets.iter().any(|(t, at)| {
+      let Some(r) = report_of(t, *at) else {
+        return false;
+      };
+      let outcome = r.fields.get("outcome").and_then(Value::as_str);
+      if !matches!(
+        outcome,
+        Some("stopped" | "failed" | "over-budget" | "blocked")
+      ) {
+        return false;
+      }
+      let already_in_mem = s
+        .detached
+        .delivered
+        .lock()
+        .expect("delivered lock")
+        .contains(r.id.as_str());
+      !already_in_mem && !parent_has_report(s, parent, &r.id, report_thread(s, &r.id).as_ref())
+    });
+    if abnormal_stop {
+      break;
+    }
     let until = async {
       match deadline {
         Some(d) => tokio::time::sleep_until(d).await,
@@ -6700,6 +6728,129 @@ mod tests {
       waited.text
     );
     s.detached.steers.lock().unwrap().remove(running.as_str());
+    node.stop().await.unwrap();
+  }
+
+  /// Issue 2026-12-25T031136Z-gamer-gu3r: while `wait` waits on two children
+  /// and child A stops at its step limit (`outcome == "stopped"`) while child
+  /// B is still working, `wait` returns early at once with A's report and B's
+  /// still-working status; a subsequent `wait` does not break again on the
+  /// same already-delivered report.
+  #[tokio::test]
+  async fn wait_returns_early_when_child_stops_at_step_limit_without_rebreaking() {
+    use stitch_records::{Author, Ref};
+    let (_dir, node, s, root) = test_wait_node().await;
+    let me = s.state().node.clone();
+    let parent = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::user(me.clone()))
+        .unwrap()
+        .field("title", "Parent")
+        .unwrap(),
+    );
+    let gamer: stitch_records::NodeName = "gamer".parse().unwrap();
+    let spawn_remote = |title: &str| {
+      std::thread::sleep(std::time::Duration::from_millis(3));
+      let id = root
+        .publish(
+          &gamer,
+          Draft::new(kinds::THREAD, Author::node(gamer.clone()))
+            .unwrap()
+            .field("title", title)
+            .unwrap()
+            .field("detached", true)
+            .unwrap()
+            .reference("spawned-by", Ref::to(parent.clone()))
+            .unwrap()
+            .reference("reports-to", Ref::to(parent.clone()))
+            .unwrap(),
+        )
+        .unwrap()
+        .id;
+      s.state().index.lock().unwrap().refresh(&root).unwrap();
+      id
+    };
+    let a = spawn_remote("Child A");
+    let b = spawn_remote("Child B");
+
+    let (s_wait, parent_wait) = (s.clone(), parent.clone());
+    let handle = tokio::spawn(async move { wait(&s_wait, &parent_wait, Vec::new(), None).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+      if !s.detached.waiting.lock().unwrap().is_empty() {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Child A hits its step limit while B is still working.
+    let report_a = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::REPORT, Author::node(gamer.clone()))
+        .unwrap()
+        .field("outcome", "stopped")
+        .unwrap()
+        .reference("thread", Ref::to(a.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap()
+        .body("Stopped after its most steps.\n\nPartial progress."),
+    );
+    deliver(&s);
+
+    let waited = tokio::time::timeout(Duration::from_secs(2), handle)
+      .await
+      .expect("wait must return early when child A stops at its step limit")
+      .unwrap();
+    assert!(
+      waited.text.contains(report_a.as_str())
+        && waited.text.contains("Stopped after its most steps."),
+      "expected A's stopped report: {}",
+      waited.text
+    );
+    assert!(
+      waited.text.contains(b.as_str()) && waited.text.contains("still working"),
+      "expected B still working: {}",
+      waited.text
+    );
+
+    // Waiting again explicitly on [A, B] must NOT re-break immediately on the
+    // already-delivered `report_a` while B is still running.
+    let (s_wait2, parent_wait2, a2, b2) = (s.clone(), parent.clone(), a.clone(), b.clone());
+    let handle2 =
+      tokio::spawn(async move { wait(&s_wait2, &parent_wait2, vec![a2, b2], None).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+      !handle2.is_finished(),
+      "subsequent wait must not immediately re-break on the already-delivered stopped report"
+    );
+
+    // Now B finishes: wait2 returns promptly with B's report.
+    let report_b = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::REPORT, Author::node(gamer.clone()))
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(b.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap()
+        .body("B done."),
+    );
+    deliver(&s);
+    let waited2 = tokio::time::timeout(Duration::from_secs(2), handle2)
+      .await
+      .expect("wait2 must finish once B reports")
+      .unwrap();
+    assert!(
+      waited2.text.contains(report_b.as_str()) && waited2.text.contains("B done."),
+      "expected B's report: {}",
+      waited2.text
+    );
     node.stop().await.unwrap();
   }
 }
