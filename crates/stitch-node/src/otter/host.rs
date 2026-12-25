@@ -32,6 +32,7 @@ static CATALOG: LazyLock<Result<Catalog, String>> = LazyLock::new(|| {
     otter_text::CATALOG,
     otter_sqlite::CATALOG,
     otter_shell::CATALOG,
+    super::mail::CATALOG,
     super::calls::CATALOG,
   ])?
   .with_objects(&[otter_shell::OBJECTS])
@@ -46,6 +47,7 @@ static APPROVAL_CATALOG: LazyLock<Result<Catalog, String>> = LazyLock::new(|| {
     otter_text::CATALOG,
     otter_sqlite::CATALOG,
     otter_shell::CATALOG,
+    super::mail::CATALOG,
     super::calls::APPROVAL_CATALOG,
   ])?
   .with_objects(&[otter_shell::OBJECTS])
@@ -69,6 +71,7 @@ static FAMILY_CATALOG: LazyLock<Result<Catalog, String>> = LazyLock::new(|| {
     &IO_NO_NETWORK[..],
     otter_text::CATALOG,
     otter_sqlite::CATALOG,
+    super::mail::CATALOG,
     super::calls::CATALOG,
   ])
 });
@@ -333,6 +336,37 @@ impl Listed {
   fn edge_talk(&self) -> bool {
     self.built_in && self.skill == super::edge_talk::SKILL
   }
+
+  /// One of the built-in `gmail` skill's tools: it receives a short-lived
+  /// Gmail access token in its `env`, and only it may.
+  fn gmail(&self) -> bool {
+    self.built_in && self.skill == crate::gmail::SKILL
+  }
+}
+
+/// Live Gmail access for the built-in `gmail` skill's tools (and only them).
+#[derive(Clone)]
+pub struct GmailHost {
+  pub store: Arc<crate::gmail::GmailStore>,
+  pub vault: Arc<crate::secrets::Vault>,
+  /// Optional override for the Gmail API base URL (tests only; default
+  /// `https://gmail.googleapis.com/gmail/v1`).
+  pub api_base: Option<String>,
+  /// Optional shared node handle for persisting a rotated refresh token.
+  pub(crate) shared: Option<Arc<crate::node::Shared>>,
+}
+
+const DEFAULT_GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1";
+
+fn gmail_is_write(name: &str) -> bool {
+  matches!(
+    name,
+    "gmail_send" | "gmail_reply" | "gmail_draft" | "gmail_modify" | "gmail_trash"
+  )
+}
+
+fn gmail_is_read_api(name: &str) -> bool {
+  matches!(name, "gmail_search" | "gmail_get" | "gmail_labels")
 }
 
 /// What `read_skill` adds to a skill whose tools `defs` are lazy (its
@@ -391,6 +425,11 @@ pub struct OtterTools {
   /// Edge talk's database on this node, which the `edge-talk` skill's
   /// tools (and only they) read.
   pub edge_talk: Option<PathBuf>,
+  /// The node's secret vault, used to redact tool output and logs before
+  /// writing them to `<data>/downloads` or stderr.
+  pub vault: Option<Arc<crate::secrets::Vault>>,
+  /// Live Gmail access for the built-in `gmail` skill's tools (and only them).
+  pub gmail: Option<GmailHost>,
   /// The loop's capability profiles (docs/events.md): its code compiles
   /// without the shards they deny.
   pub ceiling: Option<crate::profile::Ceiling>,
@@ -535,6 +574,16 @@ impl OtterTools {
       || self.listed.iter().any(|l| l.def.name == name)
   }
 
+  /// Whether `approve` would let `name` run without asking the user.
+  fn will_run_unasked(&self, name: &str, effects: Effects, unasked: bool) -> bool {
+    let granted = self.live.get();
+    let yolo = (self.yolo || granted.yolo) && !self.read_only && !granted.read_only;
+    effects == Effects::NONE
+      || yolo
+      || allowed(&self.settings, &granted.otter, name)
+      || (unasked && !asks(&self.settings, name))
+  }
+
   /// Whether a call with `effects` may run: `Ok(true)` when the user just
   /// approved it, `Ok(false)` when it needs no approval (no effects, yolo,
   /// `[otter] allow` or the place's grants, or `unasked`, a tool that runs
@@ -620,9 +669,13 @@ impl OtterTools {
     dispatch: Option<&Dispatch<'_>>,
   ) -> ToolOutcome {
     use super::language;
+    let redact = |t: String| match &self.vault {
+      Some(v) => v.redact(&t),
+      None => t,
+    };
     let outcome = |r: Result<String, String>| match r {
-      Ok(t) => ToolOutcome::ok(crate::mcp::cut(t, &self.scratch)),
-      Err(t) => ToolOutcome::err(crate::mcp::cut(t, &self.scratch)),
+      Ok(t) => ToolOutcome::ok(crate::mcp::cut(redact(t), &self.scratch)),
+      Err(t) => ToolOutcome::err(crate::mcp::cut(redact(t), &self.scratch)),
     };
     let req = match name {
       "otter_search" => return outcome(language::search(input)),
@@ -757,6 +810,39 @@ impl OtterTools {
           .push((super::edge_talk::ENV_KEY, db.display().to_string()));
         extra.read.push(db.clone());
       }
+      // Built-in `gmail` tools: check read-only for writes, resolve account
+      // before approval (so errors fail fast and the prompt names the
+      // account / recipients), then acquire a fresh token AFTER approval.
+      let mut gmail_account: Option<String> = None;
+      let mut approval_cmd = format!("{name} {}", crate::mcp::one_line_json(input));
+      if l.gmail() {
+        let Some(gh) = &self.gmail else {
+          return ToolOutcome::err("Gmail is not available on this node");
+        };
+        if name == "gmail_accounts" {
+          let list = gh.store.list_info(&gh.vault);
+          let encoded = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+          extra.env.push(("gmail-accounts", encoded));
+        } else {
+          let read_only = self.read_only || self.live.get().read_only;
+          if gmail_is_write(name) && read_only {
+            return ToolOutcome::err(format!(
+              "this thread is read-only: {name} writes to Gmail and cannot run"
+            ));
+          }
+          let req_account = input.get("account").and_then(Value::as_str);
+          let (_, acct) = match gh.store.resolve_account(&gh.vault, req_account) {
+            Ok(a) => a,
+            Err(e) => return ToolOutcome::err(e.to_string()),
+          };
+          let needs_ask = !self.will_run_unasked(name, l.tool.effects(), false);
+          match gmail_approval_command(gh, name, input, &acct.email, needs_ask).await {
+            Ok(cmd) => approval_cmd = cmd,
+            Err(why) => return ToolOutcome::err(why),
+          }
+          gmail_account = Some(acct.email);
+        }
+      }
       // Held by a profile (or fixer's `-Process.Env`): its code checked against
       // the shards it allows, before anything of it runs.
       if let Some(rule) = self.shard_rule() {
@@ -773,7 +859,7 @@ impl OtterTools {
           thread,
           name,
           format!("otter:{}", l.skill),
-          format!("{name} {}", crate::mcp::one_line_json(input)),
+          approval_cmd,
           l.tool.effects(),
           l.edge_talk(),
         )
@@ -790,6 +876,89 @@ impl OtterTools {
         format!("otter:{}", l.skill),
         tokio::runtime::Handle::try_current().ok(),
       );
+      let vault_ref = self
+        .vault
+        .as_deref()
+        .or_else(|| self.gmail.as_ref().map(|g| g.vault.as_ref()));
+
+      if let (Some(email), Some(gh)) = (gmail_account, &self.gmail) {
+        let fresh = match gh.store.access_token(&gh.vault, Some(&email)).await {
+          Ok(f) => f,
+          Err(e) => return ToolOutcome::err(e.to_string()),
+        };
+        if let (Some(rot), Some(shared)) = (&fresh.rotated, &gh.shared) {
+          let s = shared.clone();
+          let rot = rot.clone();
+          tokio::spawn(async move { crate::gmail::persist_rotated(&s, &rot).await });
+        }
+        let api_base = gh
+          .api_base
+          .clone()
+          .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned());
+        let build_env = |tok: &str, acct: &crate::gmail::AccountSecret| {
+          let mut e = Extra::default();
+          e.env.push(("gmail-token", tok.to_owned()));
+          e.env.push(("gmail-email", acct.email.clone()));
+          e.env
+            .push(("gmail-alias", acct.alias.clone().unwrap_or_default()));
+          e.env.push(("gmail-api-base", api_base.clone()));
+          e
+        };
+        let mut out = run(
+          l.tool.clone(),
+          input,
+          &self.cwd,
+          read_only,
+          self.settings.timeout(),
+          &self.scratch,
+          build_env(&fresh.access_token, &fresh.account),
+          Some(process),
+          vault_ref,
+        )
+        .await;
+        if !out.ok && out.output.contains("GMAIL_HTTP_401:") {
+          gh.store
+            .invalidate_token(&fresh.account.refresh_token, &fresh.access_token);
+          if gmail_is_read_api(name) {
+            if let Ok(fresh2) = gh.store.access_token(&gh.vault, Some(&email)).await {
+              if let (Some(rot), Some(shared)) = (&fresh2.rotated, &gh.shared) {
+                let s = shared.clone();
+                let rot = rot.clone();
+                tokio::spawn(async move { crate::gmail::persist_rotated(&s, &rot).await });
+              }
+              let process2 = super::process::services(
+                self.process.as_ref(),
+                Some(thread),
+                read_only,
+                format!("otter:{}", l.skill),
+                tokio::runtime::Handle::try_current().ok(),
+              );
+              out = run(
+                l.tool.clone(),
+                input,
+                &self.cwd,
+                read_only,
+                self.settings.timeout(),
+                &self.scratch,
+                build_env(&fresh2.access_token, &fresh2.account),
+                Some(process2),
+                vault_ref,
+              )
+              .await;
+            }
+          } else {
+            out = ToolOutcome::err(
+              "Gmail rejected the access token (HTTP 401); the cached token has been cleared — \
+               retry if you want to run this again",
+            );
+          }
+        }
+        if approved {
+          out.output = format!("(approved by the user)\n{}", out.output);
+        }
+        return out;
+      }
+
       let mut out = run(
         l.tool.clone(),
         input,
@@ -799,6 +968,7 @@ impl OtterTools {
         &self.scratch,
         extra,
         Some(process),
+        vault_ref,
       )
       .await;
       if approved {
@@ -819,6 +989,130 @@ impl Drop for CancelOnDrop {
   }
 }
 
+/// Builds a clear approval summary for a Gmail call, including the resolved
+/// account and (for `gmail_reply` when approval will be asked) the resolved
+/// recipients and subject fetched from the original message.
+async fn gmail_approval_command(
+  gh: &GmailHost,
+  name: &str,
+  input: &Value,
+  email: &str,
+  needs_ask: bool,
+) -> std::result::Result<String, String> {
+  let s = |k: &str| {
+    input
+      .get(k)
+      .and_then(Value::as_str)
+      .unwrap_or("")
+      .trim()
+      .to_owned()
+  };
+  match name {
+    "gmail_send" | "gmail_draft" => {
+      let mut lines = vec![format!("{name} [account: {email}]")];
+      let to = s("to");
+      if !to.is_empty() {
+        lines.push(format!("To: {to}"));
+      }
+      let cc = s("cc");
+      if !cc.is_empty() {
+        lines.push(format!("Cc: {cc}"));
+      }
+      let bcc = s("bcc");
+      if !bcc.is_empty() {
+        lines.push(format!("Bcc: {bcc}"));
+      }
+      let subject = s("subject");
+      if !subject.is_empty() {
+        lines.push(format!("Subject: {subject}"));
+      }
+      let body = input.get("body").and_then(Value::as_str).unwrap_or("");
+      if !body.is_empty() {
+        lines.push(format!("Body:\n{body}"));
+      }
+      Ok(lines.join("\n"))
+    }
+    "gmail_reply" if needs_ask => {
+      let msg_id = s("message-id");
+      if msg_id.is_empty()
+        || !msg_id
+          .bytes()
+          .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+      {
+        return Err("gmail_reply: valid `message-id` is required".into());
+      }
+      // Pre-fetch original message metadata so the approval shows the actual
+      // resolved recipients and subject before asking the user.
+      let fresh = gh
+        .store
+        .access_token(&gh.vault, Some(email))
+        .await
+        .map_err(|e| e.to_string())?;
+      let api_base = gh.api_base.as_deref().unwrap_or(DEFAULT_GMAIL_API_BASE);
+      let url = format!("{api_base}/users/me/messages/{msg_id}?format=metadata");
+      let _ = rustls::crypto::ring::default_provider().install_default();
+      let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP client: {e}"))?;
+      let resp = client
+        .get(&url)
+        .header("authorization", format!("Bearer {}", fresh.access_token))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("gmail_reply: failed to inspect original message: {e}"))?;
+      if !resp.status().is_success() {
+        let status = resp.status();
+        if status.as_u16() == 401 {
+          gh.store
+            .invalidate_token(&fresh.account.refresh_token, &fresh.access_token);
+        }
+        return Err(format!(
+          "gmail_reply: failed to inspect original message {msg_id} (HTTP {status})"
+        ));
+      }
+      let orig: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("gmail_reply: invalid original message JSON: {e}"))?;
+      let parsed = super::mail::parse_gmail_message(&orig)?;
+      let plan = super::mail::compute_reply_plan(&json!({
+        "myEmail": email,
+        "origFrom": parsed["from"],
+        "origTo": parsed["to"],
+        "origCc": parsed["cc"],
+        "origReplyTo": parsed["replyTo"],
+        "origSubject": parsed["subject"],
+        "origMessageId": parsed["messageId"],
+        "origReferences": parsed["references"],
+        "to": s("to"),
+        "cc": s("cc"),
+        "replyAll": input.get("reply-all").and_then(Value::as_bool).unwrap_or(true),
+      }))?;
+      let mut lines = vec![format!("gmail_reply [account: {email}] (message {msg_id})")];
+      lines.push(format!("To: {}", plan["to"].as_str().unwrap_or("")));
+      let cc = plan["cc"].as_str().unwrap_or("");
+      if !cc.is_empty() {
+        lines.push(format!("Cc: {cc}"));
+      }
+      lines.push(format!(
+        "Subject: {}",
+        plan["subject"].as_str().unwrap_or("")
+      ));
+      let body = input.get("body").and_then(Value::as_str).unwrap_or("");
+      if !body.is_empty() {
+        lines.push(format!("Body:\n{body}"));
+      }
+      Ok(lines.join("\n"))
+    }
+    _ => Ok(format!(
+      "{name} [account: {email}] {}",
+      crate::mcp::one_line_json(input)
+    )),
+  }
+}
+
 /// Calls `tool` with the model's arguments, on a blocking thread, its
 /// files confined to `cwd`.
 #[allow(clippy::too_many_arguments)]
@@ -831,6 +1125,7 @@ pub(crate) async fn run(
   scratch: &Path,
   extra: Extra,
   process: Option<(otter_shell::ProcessSandbox, otter_shell::ProcessHostService)>,
+  vault: Option<&crate::secrets::Vault>,
 ) -> ToolOutcome {
   let arguments = if input.is_null() {
     String::new()
@@ -894,9 +1189,13 @@ pub(crate) async fn run(
   };
   let (text, ok) = match result {
     Ok(Ok(out)) => {
-      // The model gets the result; the node's log, what it logged.
+      // The model gets the result; the node's log, what it logged (redacted).
       for line in &out.log {
-        eprintln!("otter: {name}: {line}");
+        let safe = match vault {
+          Some(v) => v.redact(line),
+          None => line.clone(),
+        };
+        eprintln!("otter: {name}: {safe}");
       }
       (out.text, true)
     }
@@ -911,6 +1210,10 @@ pub(crate) async fn run(
       (format!("{e}{log}"), false)
     }
     Err(e) => (format!("the tool's thread failed: {e}"), false),
+  };
+  let text = match vault {
+    Some(v) => v.redact(&text),
+    None => text,
   };
   let mut text = crate::mcp::cut(text, scratch);
   if text.is_empty() {

@@ -1,0 +1,29 @@
+// gmail_accounts: lists the signed-in Gmail accounts on this node.
+// Pure (no HTTP/IO): reads the account summary injected by the host.
+
+@fn(GmailAccounts input: {input: {} env: {} working-dir: String} output: String params: {} {
+  input.env.gmail-accounts | If({IsString} {ExpectString} {"[]"}) | FromJson | ExpectSeq(default: []) = accounts
+  accounts | Count | When({Is(0)} {
+    "No Gmail accounts are signed in. Run `stitch auth login gmail` to connect one." | Return
+  })
+  accounts | Map(a {
+    a.email | ExpectString(default: "") = email
+    a.alias? | If({IsString} {ExpectString} {""}) = alias
+    a.needs_reauth? | ExpectBool(default: false) = reauth
+    alias | If({Is("")} {""} {f" (alias: {alias})"}) = alias-str
+    reauth | If({Is(true)} {" [needs re-auth: run `stitch auth login gmail`]"} {""}) = reauth-str
+    f"- {email}{alias-str}{reauth-str}"
+  }) | String.Join("\n")
+})
+
+{
+  definition: {
+    name: "gmail_accounts"
+    description: "List the signed-in Gmail accounts available on this node (email addresses, optional aliases, and whether any account needs re-authentication)."
+    parameters: {
+      type: "object"
+      properties: {}
+    }
+  }
+  use: "GmailAccounts"
+}

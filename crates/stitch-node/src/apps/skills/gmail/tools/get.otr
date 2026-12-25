@@ -1,0 +1,55 @@
+// gmail_get: fetch the full content, headers, and attachment list of an email.
+
+@include("gmail.otr")
+
+@fn(GmailGetMsg input: {input: {} env: {} working-dir: String} output: String params: {} {
+  = req
+  req | GmailEnv = g
+  g | AccountLabel = acct-label
+  req.input.message-id | If({IsString} {ExpectString} {"message-id is required" | Fail}) | CheckId(field: "message-id") = mid
+
+  f"{g.base}/users/me/messages/{mid}?format=full"
+    | GmailGet(headers: g.headers what: "gmail_get")
+    | ExpectTable
+    | Mail.Parse = p
+
+  p.labels? | ExpectSeq(default: []) | Map({ExpectString(default: "")}) | String.Join(", ") = labels
+  p.attachments? | ExpectSeq(default: []) = atts
+  atts | Count | If({IsMore(0)} {
+    atts | Map(a {
+      a.filename? | ExpectString(default: "") = fname
+      a.mimeType? | ExpectString(default: "") = mime
+      a.size? | ExpectInt(default: 0) = sz
+      f"- {fname} ({mime}, {sz} bytes)"
+    }) | String.Join("\n") = att-lines
+    f"\n\nAttachments:\n{att-lines}"
+  } {""}) = att-block
+
+  p.cc? | ExpectString(default: "") = cc
+  cc | If({Is("")} {""} {f"\nCc: {cc}"}) = cc-line
+
+  f"ID: {p.id}\nThread: {p.threadId}\nLabels: {labels}\nDate: {p.date}\nFrom: {p.from}\nTo: {p.to}{cc-line}\nSubject: {p.subject}\n\n{p.body}{att-block}" = content
+  f"Account: {acct-label}\n\n{content | Fence}"
+})
+
+{
+  definition: {
+    name: "gmail_get"
+    description: "Fetch the full headers, decoded body (plain text preferred, HTML converted to Markdown), labels, and attachment metadata of a Gmail message by ID."
+    parameters: {
+      type: "object"
+      properties: {
+        message-id: {
+          type: "string"
+          description: "The Gmail message ID returned by gmail_search."
+        }
+        account: {
+          type: "string"
+          description: "Gmail account email or alias. Required when more than one account is signed in."
+        }
+      }
+      required: ["message-id"]
+    }
+  }
+  use: "GmailGetMsg"
+}

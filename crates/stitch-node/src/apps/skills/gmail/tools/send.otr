@@ -1,0 +1,72 @@
+// gmail_send: compose and send a new email via Gmail API (never auto-retried).
+
+@include("gmail.otr")
+
+@fn(GmailSend input: {input: {} env: {} working-dir: String} output: String params: {} {
+  = req
+  req | GmailEnv = g
+  g | AccountLabel = acct-label
+
+  req.input.to | If({IsString} {ExpectString} {"to is required" | Fail}) = to
+  req.input.subject | If({IsString} {ExpectString} {"subject is required" | Fail}) = subject
+  req.input.body | If({IsString} {ExpectString} {"body is required" | Fail}) = body
+  req.input.cc? | If({IsString} {ExpectString} {""}) = cc
+  req.input.bcc? | If({IsString} {ExpectString} {""}) = bcc
+
+  {
+    to: to
+    cc: cc
+    bcc: bcc
+    subject: subject
+    body: body
+  } | Mail.Build = raw
+
+  {raw: raw}
+    | ToJson
+    | GmailPost(url: f"{g.base}/users/me/messages/send" headers: g.headers what: "gmail_send" is-send: true) = res
+
+  res.id? | ExpectString(default: "") = sent-id
+  sent-id | If({Is("")} {
+    f"Account: {acct-label}\nEmail sent (no message ID returned)."
+  } {
+    f"Account: {acct-label}\nEmail sent. Message ID: {sent-id}"
+  })
+})
+
+{
+  definition: {
+    name: "gmail_send"
+    description: "Compose and send a new plain-text email via Gmail."
+    parameters: {
+      type: "object"
+      properties: {
+        to: {
+          type: "string"
+          description: "Recipient email address(es), comma-separated."
+        }
+        subject: {
+          type: "string"
+          description: "Email subject line."
+        }
+        body: {
+          type: "string"
+          description: "Plain text body of the email."
+        }
+        cc: {
+          type: "string"
+          description: "Optional CC recipient(s), comma-separated."
+        }
+        bcc: {
+          type: "string"
+          description: "Optional BCC recipient(s), comma-separated."
+        }
+        account: {
+          type: "string"
+          description: "Gmail account email or alias. Required when more than one account is signed in."
+        }
+      }
+      required: ["to" "subject" "body"]
+    }
+  }
+  use: "GmailSend"
+}

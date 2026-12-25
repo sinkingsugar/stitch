@@ -67,6 +67,19 @@ const SEAL_ENTRY: &str = "seal-key@stitch";
 /// Values shorter than this are not redacted: they would match everywhere.
 pub const MIN_REDACTED: usize = 6;
 
+/// Prefix of secrets managed by Stitch itself (never exposed to `secret:`
+/// env mappings or generic `stitch secret set/get/rm`).
+pub const GMAIL_PREFIX: &str = "gmail.";
+
+/// Whether `name` is reserved for a Stitch-managed credential.
+pub fn is_managed(name: &str) -> bool {
+  name.starts_with(GMAIL_PREFIX)
+}
+
+/// JSON keys inside a managed secret whose string values must also be redacted
+/// individually (not just the whole JSON blob).
+const MANAGED_REDACT_KEYS: &[&str] = &["refresh_token", "client_secret", "access_token"];
+
 /// Names looked for among the stored keys when listing, so that keys
 /// stored before secrets existed (or by `stitch key`, `stitch auth login
 /// github`, `stitch apns set`) are listed as secrets.
@@ -221,7 +234,7 @@ fn candidates(data: &Path, config: &Config) -> BTreeSet<String> {
       .into_iter()
       .filter(|e| !e.contains('/') && !e.contains('@')),
   );
-  out.retain(|n| check_name(n).is_ok());
+  out.retain(|n| check_name(n).is_ok() && !is_managed(n));
   out
 }
 
@@ -426,15 +439,52 @@ fn latest_vars(index: &Index) -> BTreeMap<(String, String), VarRecord> {
 #[derive(Default)]
 pub struct Vault {
   snap: RwLock<Snapshot>,
+  /// Ephemeral values (e.g. short-lived OAuth access tokens) that must be
+  /// redacted alongside stored secrets and survive `Vault::reload`.
+  ephemeral: RwLock<Vec<(String, String)>>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct Snapshot {
   /// (scope, name, value).
   secrets: Vec<(String, String, String)>,
+  /// Provider keys read from the environment (value, name), kept so
+  /// rebuilding `redact` after an ephemeral token change retains them.
+  env_redact: Vec<(String, String)>,
   vars: Vec<(String, String, String)>,
   /// What redaction replaces, longest value first: (value, label).
   redact: Arc<Vec<(String, String)>>,
+}
+
+fn build_redact(
+  secrets: &[(String, String, String)],
+  env_redact: &[(String, String)],
+  ephemeral: &[(String, String)],
+) -> Arc<Vec<(String, String)>> {
+  let mut redact: Vec<(String, String)> = Vec::new();
+  for (_, n, v) in secrets {
+    redact.push((v.clone(), n.clone()));
+    if is_managed(n)
+      && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(v)
+    {
+      for key in MANAGED_REDACT_KEYS {
+        if let Some(s) = map.get(*key).and_then(Value::as_str) {
+          redact.push((s.to_owned(), n.clone()));
+        }
+      }
+    }
+  }
+  redact.extend(env_redact.iter().cloned());
+  redact.extend(ephemeral.iter().cloned());
+  redact.retain(|(v, _)| v.chars().count() >= MIN_REDACTED);
+  redact.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+  redact.dedup_by(|a, b| a.0 == b.0);
+  Arc::new(
+    redact
+      .into_iter()
+      .map(|(v, n)| (v, format!("«secret:{n}»")))
+      .collect(),
+  )
 }
 
 impl Vault {
@@ -449,10 +499,7 @@ impl Vault {
         secrets.push((s.scope.clone(), s.name.clone(), v));
       }
     }
-    let mut redact: Vec<(String, String)> = secrets
-      .iter()
-      .map(|(_, n, v)| (v.clone(), n.clone()))
-      .collect();
+    let mut env_redact = Vec::new();
     // Provider keys from the environment are as secret as stored ones.
     for (name, kind) in KNOWN
       .iter()
@@ -465,16 +512,11 @@ impl Vault {
       )
     {
       if let Some(v) = keys::get(data, &name, &kind) {
-        redact.push((v, name));
+        env_redact.push((v, name));
       }
     }
-    redact.retain(|(v, _)| v.chars().count() >= MIN_REDACTED);
-    redact.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
-    redact.dedup_by(|a, b| a.0 == b.0);
-    let redact = redact
-      .into_iter()
-      .map(|(v, n)| (v, format!("«secret:{n}»")))
-      .collect();
+    let ephemeral = self.ephemeral.read().expect("ephemeral lock").clone();
+    let redact = build_redact(&secrets, &env_redact, &ephemeral);
     let vars = index
       .map(|i| {
         latest_vars(i)
@@ -486,9 +528,42 @@ impl Vault {
       .unwrap_or_default();
     *self.snap.write().expect("vault lock") = Snapshot {
       secrets,
+      env_redact,
       vars,
-      redact: Arc::new(redact),
+      redact,
     };
+  }
+
+  /// Registers an ephemeral secret value (such as a short-lived OAuth access
+  /// token) for redaction. Survives `reload`.
+  pub fn add_ephemeral(&self, value: &str, label: &str) {
+    if value.chars().count() < MIN_REDACTED {
+      return;
+    }
+    let ephemeral = {
+      let mut e = self.ephemeral.write().expect("ephemeral lock");
+      if !e.iter().any(|(v, _)| v == value) {
+        e.push((value.to_owned(), label.to_owned()));
+      }
+      e.clone()
+    };
+    let mut snap = self.snap.write().expect("vault lock");
+    snap.redact = build_redact(&snap.secrets, &snap.env_redact, &ephemeral);
+  }
+
+  /// Removes an ephemeral secret value from redaction (e.g. when evicted).
+  pub fn remove_ephemeral(&self, value: &str) {
+    let ephemeral = {
+      let mut e = self.ephemeral.write().expect("ephemeral lock");
+      let before = e.len();
+      e.retain(|(v, _)| v != value);
+      if e.len() == before {
+        return;
+      }
+      e.clone()
+    };
+    let mut snap = self.snap.write().expect("vault lock");
+    snap.redact = build_redact(&snap.secrets, &snap.env_redact, &ephemeral);
   }
 
   /// Reads the variables again (another node may have set some).
@@ -514,8 +589,11 @@ impl Vault {
   }
 
   /// The secret `name` as `place` (a place's key) gets it: the place's own,
-  /// else the global one.
+  /// else the global one. Refuses Stitch-managed secrets (`gmail.*`).
   pub fn secret(&self, place: &str, name: &str) -> Option<String> {
+    if is_managed(name) {
+      return None;
+    }
     let snap = self.snap.read().expect("vault lock");
     let find = |scope: &str| {
       snap
@@ -525,6 +603,28 @@ impl Vault {
         .map(|(_, _, v)| v.clone())
     };
     find(place).or_else(|| find("global"))
+  }
+
+  /// Reads a global Stitch-managed secret (such as `gmail.<id>`). For
+  /// internal Stitch modules only; never exposed to `secret:` env mappings.
+  pub(crate) fn managed_secret(&self, name: &str) -> Option<String> {
+    let snap = self.snap.read().expect("vault lock");
+    snap
+      .secrets
+      .iter()
+      .find(|(s, n, _)| s == "global" && n == name)
+      .map(|(_, _, v)| v.clone())
+  }
+
+  /// Every global Stitch-managed secret whose name starts with `prefix`.
+  pub(crate) fn managed_secrets_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
+    let snap = self.snap.read().expect("vault lock");
+    snap
+      .secrets
+      .iter()
+      .filter(|(s, n, _)| s == "global" && n.starts_with(prefix))
+      .map(|(_, n, v)| (n.clone(), v.clone()))
+      .collect()
   }
 
   /// The variable `name` as `place` gets it.
@@ -544,6 +644,11 @@ impl Vault {
   /// written.
   pub fn resolve(&self, place: &str, value: &str) -> std::result::Result<String, String> {
     if let Some(name) = value.strip_prefix("secret:") {
+      if is_managed(name) {
+        return Err(format!(
+          "secret `{name}` is managed by Stitch and cannot be mapped into an environment"
+        ));
+      }
       self
         .secret(place, name)
         .ok_or_else(|| format!("no secret `{name}` here"))
@@ -1057,6 +1162,7 @@ fn used(
       "brave" | "perplexity" => out.push("web search".into()),
       "github" => out.push("GitHub".into()),
       "apns" => out.push("push notifications".into()),
+      n if n.starts_with(GMAIL_PREFIX) => out.push("Gmail (managed)".into()),
       _ => {}
     }
     for (k, v) in &config.env {
@@ -1360,17 +1466,38 @@ pub(crate) async fn request(s: &Arc<Shared>, op: SecretOp, cwd: Option<String>) 
           value,
           device_only,
           file,
-        } => Reply::Lines(vec![set(
-          cx,
-          &name,
-          &scope,
-          value.as_deref(),
-          device_only,
-          file,
-        )?]),
-        SecretOp::Get { name, scope } => Reply::Secret(get(cx, &name, &scope)?),
+        } => {
+          if is_managed(&name) {
+            return Err(Error::Config(format!(
+              "secret `{name}` is managed by Stitch; use `stitch auth` to manage it"
+            )));
+          }
+          Reply::Lines(vec![set(
+            cx,
+            &name,
+            &scope,
+            value.as_deref(),
+            device_only,
+            file,
+          )?])
+        }
+        SecretOp::Get { name, scope } => {
+          if is_managed(&name) {
+            return Err(Error::Config(format!(
+              "secret `{name}` is managed by Stitch and cannot be read with `stitch secret get`"
+            )));
+          }
+          Reply::Secret(get(cx, &name, &scope)?)
+        }
         SecretOp::List => Reply::Secrets(list(cx, label)),
-        SecretOp::Remove { name, scope } => Reply::Lines(vec![remove(cx, &name, &scope)?]),
+        SecretOp::Remove { name, scope } => {
+          if is_managed(&name) {
+            return Err(Error::Config(format!(
+              "secret `{name}` is managed by Stitch; use `stitch auth logout` to remove it"
+            )));
+          }
+          Reply::Lines(vec![remove(cx, &name, &scope)?])
+        }
         SecretOp::VarSet { name, scope, value } => {
           set_var(cx, &name, &scope, &value)?;
           Reply::Ok
@@ -1393,6 +1520,50 @@ pub(crate) async fn request(s: &Arc<Shared>, op: SecretOp, cwd: Option<String>) 
     });
   }
   Ok(reply)
+}
+
+/// Sets a Stitch-managed synced secret (e.g. `gmail.<id>`) on the running node
+/// and triggers an immediate sync to paired nodes.
+pub(crate) async fn set_managed(
+  s: &Arc<Shared>,
+  name: &str,
+  value: &str,
+  file: bool,
+) -> Result<String> {
+  let s2 = s.clone();
+  let name = name.to_owned();
+  let value = value.to_owned();
+  let msg = tokio::task::spawn_blocking(move || {
+    with_ctx(&s2, |cx, _| {
+      set(cx, &name, "global", Some(&value), Some(false), file)
+    })
+  })
+  .await
+  .map_err(|e| Error::Config(e.to_string()))??;
+  if let Some(home) = s.state().home() {
+    let s = s.clone();
+    tokio::spawn(async move {
+      crate::node::sync_one(&s, home.repo()).await;
+    });
+  }
+  Ok(msg)
+}
+
+/// Removes a Stitch-managed synced secret on the running node and every
+/// paired node.
+pub(crate) async fn remove_managed(s: &Arc<Shared>, name: &str) -> Result<String> {
+  let s2 = s.clone();
+  let name = name.to_owned();
+  let msg = tokio::task::spawn_blocking(move || with_ctx(&s2, |cx, _| remove(cx, &name, "global")))
+    .await
+    .map_err(|e| Error::Config(e.to_string()))??;
+  if let Some(home) = s.state().home() {
+    let s = s.clone();
+    tokio::spawn(async move {
+      crate::node::sync_one(&s, home.repo()).await;
+    });
+  }
+  Ok(msg)
 }
 
 /// After a sync, and when the node starts: `reconcile`, and what it wrote
@@ -1557,6 +1728,7 @@ mod tests {
         ("global".into(), "openai".into(), "sk-global".into()),
         ("project:p-1".into(), "openai".into(), "sk-project".into()),
       ],
+      env_redact: Vec::new(),
       vars: vec![
         ("global".into(), "HF_HOME".into(), "/data/hf".into()),
         ("project:p-1".into(), "REGION".into(), "eu".into()),

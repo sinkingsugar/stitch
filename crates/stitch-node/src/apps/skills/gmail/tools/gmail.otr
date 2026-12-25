@@ -1,0 +1,95 @@
+// Shared helpers for the built-in `gmail` skill's tools.
+// Token, account email, and API base are injected by the host into `input.env`
+// exclusively for this built-in skill.
+
+@fn(GmailEnv input: {input: {} env: {} working-dir: String} output: {token: String email: String alias: String base: String headers: {}} params: {} {
+  = req
+  req.env.gmail-token | If({IsString} {ExpectString} {
+    "Gmail access token was not provided (this tool runs only as Stitch's built-in gmail skill)" | Fail
+  }) = token
+  token | When({Is("")} {"Gmail access token is empty" | Fail})
+  req.env.gmail-email | If({IsString} {ExpectString} {""}) = email
+  req.env.gmail-alias | If({IsString} {ExpectString} {""}) = alias
+  req.env.gmail-api-base | If({IsString} {ExpectString} {"https://gmail.googleapis.com/gmail/v1"}) = base
+  {
+    authorization: f"Bearer {token}"
+    accept: "application/json"
+  } = headers
+  {token: token email: email alias: alias base: base headers: headers}
+})
+
+@fn(AccountLabel input: {token: String email: String alias: String base: String headers: {}} output: String params: {} {
+  = g
+  g.alias | If({Is("")} {g.email} {f"{g.email} ({g.alias})"})
+})
+
+@fn(CheckId input: String output: String params: {field: String} {
+  String.Trim = id
+  id | When({Is("")} {f"{field} is required" | Fail})
+  id | Regex.Match("^[A-Za-z0-9_-]+$") | Count | When({Is(0)} {
+    f"invalid {field}: must match [A-Za-z0-9_-]+" | Fail
+  })
+  id
+})
+
+@fn(Fence input: String output: String params: {} {
+  = text
+  f"<<<UNTRUSTED_EMAIL_DATA>>>\n{text}\n<<<END_UNTRUSTED_EMAIL_DATA>>>"
+})
+
+@fn(GmailError input: {status: Int body: String} output: None params: {what: String} {
+  = resp
+  resp.status | When({Is(401)} {
+    f"GMAIL_HTTP_401: {what} rejected access token (HTTP 401)" | Fail
+  })
+  "" | Var(detail)
+  Maybe({
+    resp.body | FromJson = j
+    j.error.message? | If({IsString} {ExpectString} {""}) | Update(detail)
+  } {} silent: true)
+  detail | If({Is("")} {
+    f"{what} failed (HTTP {resp.status})" | Fail
+  } {
+    f"{what} failed (HTTP {resp.status}): {detail}" | Fail
+  })
+})
+
+@fn(GmailGet input: String output: Any params: {headers: {} what: String} {
+  = url
+  Http.Get(url headers: headers timeout: 30 full-response: true) = resp
+  resp.status | ExpectInt(default: 0) = status
+  resp.body | ExpectString(default: "") = body
+  status | When({IsLess(200)} {{status: status body: body} | GmailError(what: what)})
+  status | When({IsMoreEqual(300)} {{status: status body: body} | GmailError(what: what)})
+  body | If({Is("")} {{}} {body | FromJson})
+})
+
+// POST without retry (sends/writes must never auto-retry).
+@fn(GmailPost input: String output: Any params: {url: String headers: {} what: String is-send: Bool} {
+  = payload
+  {
+    authorization: (headers.authorization | ExpectString)
+    accept: "application/json"
+    content-type: "application/json"
+  } = post-headers
+  "" | Var(net-err)
+  0 | Var(status-var)
+  "" | Var(body-var)
+  Maybe({
+    payload | Http.Post(url headers: post-headers timeout: 45 full-response: true) = raw-resp
+    raw-resp.status | ExpectInt(default: 0) | Update(status-var)
+    raw-resp.body | ExpectString(default: "") | Update(body-var)
+  } {= reason  reason | Update(net-err)} error: true silent: true)
+  net-err | When({IsNot("")} {
+    is-send | If({Is(true)} {
+      f"{what} failed ({net-err}); the email may have been sent — check Sent before retrying" | Fail
+    } {
+      f"{what} failed: {net-err}" | Fail
+    })
+  })
+  status-var = status
+  body-var = body
+  status | When({IsLess(200)} {{status: status body: body} | GmailError(what: what)})
+  status | When({IsMoreEqual(300)} {{status: status body: body} | GmailError(what: what)})
+  body | If({Is("")} {{}} {body | FromJson})
+})

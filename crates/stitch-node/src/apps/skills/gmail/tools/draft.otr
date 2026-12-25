@@ -1,0 +1,77 @@
+// gmail_draft: create a Gmail draft without sending it.
+
+@include("gmail.otr")
+
+@fn(GmailDraft input: {input: {} env: {} working-dir: String} output: String params: {} {
+  = req
+  req | GmailEnv = g
+  g | AccountLabel = acct-label
+
+  req.input.to | If({IsString} {ExpectString} {"to is required" | Fail}) = to
+  req.input.subject | If({IsString} {ExpectString} {"subject is required" | Fail}) = subject
+  req.input.body | If({IsString} {ExpectString} {"body is required" | Fail}) = body
+  req.input.cc? | If({IsString} {ExpectString} {""}) = cc
+  req.input.bcc? | If({IsString} {ExpectString} {""}) = bcc
+  req.input.thread-id? | If({IsString} {ExpectString} {""}) | String.Trim = thread-id
+
+  {
+    to: to
+    cc: cc
+    bcc: bcc
+    subject: subject
+    body: body
+  } | Mail.Build = raw
+
+  thread-id | If({Is("")} {
+    {message: {raw: raw}}
+  } {
+    thread-id | CheckId(field: "thread-id") = tid
+    {message: {raw: raw threadId: tid}}
+  }) | ToJson | GmailPost(url: f"{g.base}/users/me/drafts" headers: g.headers what: "gmail_draft" is-send: false) = res
+
+  res.id? | ExpectString(default: "") = draft-id
+  res.message.id? | ExpectString(default: "") = msg-id
+  f"Account: {acct-label}\nDraft created. Draft ID: {draft-id}, Message ID: {msg-id}"
+})
+
+{
+  definition: {
+    name: "gmail_draft"
+    description: "Create a Gmail draft without sending it. Safer than gmail_send when preparing an email for the user to review."
+    parameters: {
+      type: "object"
+      properties: {
+        to: {
+          type: "string"
+          description: "Recipient email address(es), comma-separated."
+        }
+        subject: {
+          type: "string"
+          description: "Email subject line."
+        }
+        body: {
+          type: "string"
+          description: "Plain text body of the draft."
+        }
+        cc: {
+          type: "string"
+          description: "Optional CC recipient(s), comma-separated."
+        }
+        bcc: {
+          type: "string"
+          description: "Optional BCC recipient(s), comma-separated."
+        }
+        thread-id: {
+          type: "string"
+          description: "Optional Gmail thread ID to attach this draft to."
+        }
+        account: {
+          type: "string"
+          description: "Gmail account email or alias. Required when more than one account is signed in."
+        }
+      }
+      required: ["to" "subject" "body"]
+    }
+  }
+  use: "GmailDraft"
+}

@@ -1,0 +1,39 @@
+// gmail_labels: list system and user labels (IDs and names) in Gmail.
+
+@include("gmail.otr")
+
+@fn(GmailLabels input: {input: {} env: {} working-dir: String} output: String params: {} {
+  = req
+  req | GmailEnv = g
+  g | AccountLabel = acct-label
+
+  f"{g.base}/users/me/labels" | GmailGet(headers: g.headers what: "gmail_labels") = res
+  res.labels? | ExpectSeq(default: []) = labels
+  labels | Count | When({Is(0)} {
+    f"Account: {acct-label}\nNo labels found." | Return
+  })
+  labels | Map(l {
+    l.id? | ExpectString(default: "") = id
+    l.name? | ExpectString(default: "") = name
+    l.type? | ExpectString(default: "") = kind
+    f"- {name} (id: {id}, {kind})"
+  }) | String.Join("\n") = lines
+  f"Account: {acct-label}\nLabels:\n{lines | Fence}"
+})
+
+{
+  definition: {
+    name: "gmail_labels"
+    description: "List Gmail labels (names and label IDs) for an account, for use with gmail_modify."
+    parameters: {
+      type: "object"
+      properties: {
+        account: {
+          type: "string"
+          description: "Gmail account email or alias. Required when more than one account is signed in."
+        }
+      }
+    }
+  }
+  use: "GmailLabels"
+}

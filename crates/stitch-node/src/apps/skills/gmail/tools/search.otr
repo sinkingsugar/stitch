@@ -1,0 +1,59 @@
+// gmail_search: search messages using Gmail query syntax and fetch metadata.
+
+@include("gmail.otr")
+
+@fn(GmailSearch input: {input: {} env: {} working-dir: String} output: String params: {} {
+  = req
+  req | GmailEnv = g
+  g | AccountLabel = acct-label
+  req.input.query | If({IsString} {ExpectString} {"query is required" | Fail}) | String.Trim = query
+  query | When({Is("")} {"query is required" | Fail})
+
+  req.input.limit | ExpectInt(default: 15) = raw-limit
+  raw-limit | If({IsLess(1)} {1} {raw-limit | If({IsMore(25)} {25} {raw-limit})}) = limit
+
+  query | String.EncodeURI = encoded-q
+  f"{g.base}/users/me/messages?maxResults={limit}&q={encoded-q}" | GmailGet(headers: g.headers what: "gmail_search") = listing
+  listing.messages? | ExpectSeq(default: []) = msgs
+  msgs | Count | When({Is(0)} {
+    f"Account: {acct-label}\nNo messages matched query: {query}" | Return
+  })
+
+  msgs | Map(m {
+    m.id | ExpectString(default: "") | CheckId(field: "message-id") = mid
+    f"{g.base}/users/me/messages/{mid}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date"
+      | GmailGet(headers: g.headers what: "gmail_search metadata")
+      | ExpectTable
+      | Mail.Parse = p
+    p.labels? | ExpectSeq(default: []) | Map({ExpectString(default: "")}) | String.Join(", ") = labels
+    f"ID: {p.id}\nThread: {p.threadId}\nDate: {p.date}\nLabels: {labels}\nFrom: {p.from}\nSubject: {p.subject}\nSnippet: {p.snippet}"
+  }) | String.Join("\n\n---\n\n") = body
+
+  f"Account: {acct-label}\nShowing {msgs | Count} result(s) for `{query}`:\n\n{body | Fence}"
+})
+
+{
+  definition: {
+    name: "gmail_search"
+    description: "Search emails in Gmail using Gmail search syntax (e.g. 'is:unread label:inbox newer_than:2d', 'from:alice@example.com'). Returns message IDs, threads, senders, subjects, dates, labels, and snippets."
+    parameters: {
+      type: "object"
+      properties: {
+        query: {
+          type: "string"
+          description: "Gmail search query (e.g. 'is:unread label:inbox newer_than:7d')."
+        }
+        limit: {
+          type: "integer"
+          description: "Maximum messages to return (1–25, default 15)."
+        }
+        account: {
+          type: "string"
+          description: "Gmail account email or alias. Required when more than one account is signed in."
+        }
+      }
+      required: ["query"]
+    }
+  }
+  use: "GmailSearch"
+}

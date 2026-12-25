@@ -67,7 +67,7 @@ pub(crate) const UPLOAD_QUOTA: u64 = 100 * 1024 * 1024;
 const MAX_SIDE: u32 = 8192;
 const MAX_PIXELS: u64 = 40_000_000;
 /// Skills an app may not have: they read the user's conversations.
-const UNDECLARABLE_SKILLS: &[&str] = &[crate::otter::edge_talk::SKILL];
+const UNDECLARABLE_SKILLS: &[&str] = &[crate::otter::edge_talk::SKILL, crate::gmail::SKILL];
 
 /// What an app's manifest declares.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -3350,6 +3350,10 @@ mod tests {
     for k in ["edge-talk", "edge-*", "*"] {
       let e = needs(json!({"threads": {"skills": [k]}})).unwrap_err();
       assert!(e.contains("edge-talk"), "{k}: {e}");
+    }
+    for k in ["gmail", "gm*"] {
+      let e = needs(json!({"threads": {"skills": [k]}})).unwrap_err();
+      assert!(e.contains("gmail"), "{k}: {e}");
     }
     assert!(needs(json!({"threads": {"skills": ["atelier"]}})).is_ok());
   }

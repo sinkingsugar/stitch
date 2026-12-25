@@ -1,0 +1,94 @@
+// gmail_reply: reply (or reply-all by default) to an existing Gmail message,
+// preserving the thread and full References chain (never auto-retried).
+
+@include("gmail.otr")
+
+@fn(GmailReply input: {input: {} env: {} working-dir: String} output: String params: {} {
+  = req
+  req | GmailEnv = g
+  g | AccountLabel = acct-label
+
+  req.input.message-id | If({IsString} {ExpectString} {"message-id is required" | Fail}) | CheckId(field: "message-id") = mid
+  req.input.body | If({IsString} {ExpectString} {"body is required" | Fail}) = body
+  req.input.to? | If({IsString} {ExpectString} {""}) = to-override
+  req.input.cc? | If({IsString} {ExpectString} {""}) = extra-cc
+  req.input.reply-all? | ExpectBool(default: true) = reply-all
+
+  f"{g.base}/users/me/messages/{mid}?format=metadata"
+    | GmailGet(headers: g.headers what: "gmail_reply original message")
+    | ExpectTable
+    | Mail.Parse = orig
+
+  orig.threadId | ExpectString(default: "") = thread-id
+  {
+    myEmail: g.email
+    origFrom: (orig.from? | ExpectString(default: ""))
+    origTo: (orig.to? | ExpectString(default: ""))
+    origCc: (orig.cc? | ExpectString(default: ""))
+    origReplyTo: (orig.replyTo? | ExpectString(default: ""))
+    origSubject: (orig.subject? | ExpectString(default: ""))
+    origMessageId: (orig.messageId? | ExpectString(default: ""))
+    origReferences: (orig.references? | ExpectString(default: ""))
+    to: to-override
+    cc: extra-cc
+    replyAll: reply-all
+  } | Mail.ReplyPlan = plan
+
+  {
+    to: (plan.to | ExpectString)
+    cc: (plan.cc | ExpectString(default: ""))
+    subject: (plan.subject | ExpectString)
+    inReplyTo: (plan.inReplyTo | ExpectString(default: ""))
+    references: (plan.references | ExpectString(default: ""))
+    body: body
+  } | Mail.Build = raw
+
+  thread-id | If({Is("")} {
+    {raw: raw}
+  } {
+    {raw: raw threadId: thread-id}
+  }) | ToJson | GmailPost(url: f"{g.base}/users/me/messages/send" headers: g.headers what: "gmail_reply" is-send: true) = res
+
+  res.id? | ExpectString(default: "") = sent-id
+  plan.cc | ExpectString(default: "") = cc-out
+  cc-out | If({Is("")} {""} {f", Cc: {cc-out}"}) = cc-note
+  f"Account: {acct-label}\nReply sent to {plan.to}{cc-note}. Message ID: {sent-id}"
+})
+
+{
+  definition: {
+    name: "gmail_reply"
+    description: "Reply to an existing Gmail message in the same thread. Defaults to reply-all (excluding your own address) and preserves the full References header chain."
+    parameters: {
+      type: "object"
+      properties: {
+        message-id: {
+          type: "string"
+          description: "The Gmail message ID to reply to."
+        }
+        body: {
+          type: "string"
+          description: "Plain text body of the reply."
+        }
+        to: {
+          type: "string"
+          description: "Optional override for the primary To recipient."
+        }
+        cc: {
+          type: "string"
+          description: "Optional additional CC recipient(s), comma-separated."
+        }
+        reply-all: {
+          type: "boolean"
+          description: "Whether to include all other original To/Cc recipients (default true)."
+        }
+        account: {
+          type: "string"
+          description: "Gmail account email or alias. Required when more than one account is signed in."
+        }
+      }
+      required: ["message-id" "body"]
+    }
+  }
+  use: "GmailReply"
+}

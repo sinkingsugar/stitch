@@ -1,0 +1,68 @@
+// gmail_modify: add or remove Gmail labels on a message (archive, read/unread,
+// star, custom labels). Refuses adding TRASH or SPAM so gmail_trash is not
+// bypassed.
+
+@include("gmail.otr")
+
+@fn(GmailModify input: {input: {} env: {} working-dir: String} output: String params: {} {
+  = req
+  req | GmailEnv = g
+  g | AccountLabel = acct-label
+
+  req.input.message-id | If({IsString} {ExpectString} {"message-id is required" | Fail}) | CheckId(field: "message-id") = mid
+  req.input.add-labels? | ExpectSeq(default: []) | Map({ExpectString(default: "") | String.Trim}) | Filter({IsNot("")}) = add-labels
+  req.input.remove-labels? | ExpectSeq(default: []) | Map({ExpectString(default: "") | String.Trim}) | Filter({IsNot("")}) = remove-labels
+
+  add-labels | Count = n-add
+  remove-labels | Count = n-rem
+  n-add | Math.Add(n-rem) | When({Is(0)} {
+    "at least one of add-labels or remove-labels is required" | Fail
+  })
+
+  // Refuse TRASH and SPAM in add-labels so callers use gmail_trash explicitly.
+  add-labels | ForEach(lbl {
+    lbl | String.ToUpper = up
+    up | When({Is("TRASH")} {"gmail_modify refuses adding TRASH; use gmail_trash instead" | Fail})
+    up | When({Is("SPAM")} {"gmail_modify refuses adding SPAM" | Fail})
+  })
+
+  {addLabelIds: add-labels removeLabelIds: remove-labels}
+    | ToJson
+    | GmailPost(url: f"{g.base}/users/me/messages/{mid}/modify" headers: g.headers what: "gmail_modify" is-send: false) = res
+
+  res.id? | ExpectString(default: mid) = out-id
+  res.labelIds? | ExpectSeq(default: []) | Map({ExpectString(default: "")}) | String.Join(", ") = now-labels
+  f"Account: {acct-label}\nEmail labels updated. Message ID: {out-id}\nLabels now: {now-labels}"
+})
+
+{
+  definition: {
+    name: "gmail_modify"
+    description: "Add or remove Gmail label IDs on a message. Common operations: archive = remove-labels [\"INBOX\"], mark read = remove-labels [\"UNREAD\"], mark unread = add-labels [\"UNREAD\"], star = add-labels [\"STARRED\"]. Refuses adding TRASH or SPAM."
+    parameters: {
+      type: "object"
+      properties: {
+        message-id: {
+          type: "string"
+          description: "The Gmail message ID to modify."
+        }
+        add-labels: {
+          type: "array"
+          items: {type: "string"}
+          description: "Label IDs to add (e.g. [\"UNREAD\", \"STARRED\"] or a custom label ID from gmail_labels)."
+        }
+        remove-labels: {
+          type: "array"
+          items: {type: "string"}
+          description: "Label IDs to remove (e.g. [\"INBOX\", \"UNREAD\"])."
+        }
+        account: {
+          type: "string"
+          description: "Gmail account email or alias. Required when more than one account is signed in."
+        }
+      }
+      required: ["message-id"]
+    }
+  }
+  use: "GmailModify"
+}

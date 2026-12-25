@@ -577,6 +577,8 @@ pub(crate) struct Shared {
   /// The secrets' values this node holds and the variables (design
   /// §2.19): for redaction and for shells' environments.
   pub(crate) vault: Arc<crate::secrets::Vault>,
+  /// Gmail OAuth token cache and account resolver (design §2.17).
+  pub(crate) gmail: Arc<crate::gmail::GmailStore>,
   /// SSH: connections, remote sessions' far ends, this device's key
   /// (design §2.20).
   pub(crate) ssh: crate::ssh::Ssh,
@@ -1211,6 +1213,9 @@ impl Shared {
       // No code of its own (the language's tools).
       otter.language = false;
       otter.edge_talk = None;
+      otter.gmail = None;
+    } else if let Some(g) = &mut otter.gmail {
+      g.shared = Some(self.clone());
     }
     otter.yolo = yolo;
     otter.read_only = rules.read_only;
@@ -1406,6 +1411,15 @@ impl Shared {
     let mut tools = crate::otter::OtterTools::new_for(&self.scripts, &scripts, settings, family);
     tools.language = language;
     tools.edge_talk = crate::otter::edge_talk::db();
+    tools.vault = Some(self.vault.clone());
+    if !family && self.gmail.has_accounts(&self.vault) {
+      tools.gmail = Some(crate::otter::GmailHost {
+        store: self.gmail.clone(),
+        vault: self.vault.clone(),
+        api_base: None,
+        shared: None,
+      });
+    }
     tools
   }
 
@@ -1649,11 +1663,15 @@ impl Shared {
     // desktop is enabled, `phone` only where an iPhone can be reached (their
     // tools are offered then only).
     let edge_talk = crate::otter::edge_talk::db().is_some();
+    let gmail = self.gmail.has_accounts(&self.vault);
     let browser = self.browsers.any_enabled();
     let desktop = self.desktop.enabled();
     let phone = self.phones.offered();
     for b in crate::apps::SKILLS {
       if b.name == crate::otter::edge_talk::SKILL && !edge_talk {
+        continue;
+      }
+      if b.name == crate::gmail::SKILL && !gmail {
         continue;
       }
       if b.name == "browser" && !browser {
@@ -3481,6 +3499,7 @@ async fn start_inner(
     notices: Default::default(),
     rings: Default::default(),
     vault,
+    gmail: Arc::new(crate::gmail::GmailStore::default()),
     ssh: Default::default(),
     live: Default::default(),
   });
@@ -7141,6 +7160,7 @@ where
         Ok(Reply::Lines(text.lines().map(str::to_owned).collect()))
       }
       Request::Secret { op, cwd } => crate::secrets::request(s, op, cwd).await,
+      Request::Gmail { op } => crate::gmail::request(s, op).await,
       Request::Decide { input } => {
         let caller = crate::peer::identify(s, peer).await;
         let input: serde_json::Value =

@@ -230,6 +230,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::BrowserCall { .. }
     | Request::BrowserProfiles { .. }
     | Request::Secret { .. }
+    | Request::Gmail { .. }
     | Request::Ssh { .. }
     | Request::RunOn { .. }
     | Request::ModelSettings { .. }
@@ -267,6 +268,7 @@ pub fn remote_allows(r: &Request) -> bool {
     Request::Invite { .. }
       | Request::FleetInvite { .. }
       | Request::Secret { .. }
+      | Request::Gmail { .. }
       | Request::Ssh { .. }
       | Request::WebLoginInspect { .. }
       | Request::WebLoginApprove { .. }

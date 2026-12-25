@@ -1690,6 +1690,56 @@ pub const SKILLS: &[BuiltInSkill] = &[
     lazy: true,
     group: None,
   },
+  // Its tools are Otter scripts over the Gmail REST API, listed only when at
+  // least one Gmail account is signed in (`crate::gmail`).
+  BuiltInSkill {
+    name: "gmail",
+    description: "Read, search, draft, organize, and send emails in the user's Gmail accounts \
+      (gmail_accounts, gmail_search, gmail_get, gmail_labels, gmail_draft, gmail_modify, \
+      gmail_trash, gmail_send, gmail_reply).",
+    text: include_str!("skills/gmail/SKILL.md"),
+    files: &[
+      (
+        "tools/gmail.otr",
+        include_str!("skills/gmail/tools/gmail.otr"),
+      ),
+      (
+        "tools/accounts.otr",
+        include_str!("skills/gmail/tools/accounts.otr"),
+      ),
+      (
+        "tools/search.otr",
+        include_str!("skills/gmail/tools/search.otr"),
+      ),
+      ("tools/get.otr", include_str!("skills/gmail/tools/get.otr")),
+      (
+        "tools/labels.otr",
+        include_str!("skills/gmail/tools/labels.otr"),
+      ),
+      (
+        "tools/draft.otr",
+        include_str!("skills/gmail/tools/draft.otr"),
+      ),
+      (
+        "tools/modify.otr",
+        include_str!("skills/gmail/tools/modify.otr"),
+      ),
+      (
+        "tools/trash.otr",
+        include_str!("skills/gmail/tools/trash.otr"),
+      ),
+      (
+        "tools/send.otr",
+        include_str!("skills/gmail/tools/send.otr"),
+      ),
+      (
+        "tools/reply.otr",
+        include_str!("skills/gmail/tools/reply.otr"),
+      ),
+    ],
+    lazy: true,
+    group: None,
+  },
   // Its tools are the language's own (`otter_search`, `otter_describe`,
   // `otter_check`, `otter_run`), offered while it is on.
   BuiltInSkill {

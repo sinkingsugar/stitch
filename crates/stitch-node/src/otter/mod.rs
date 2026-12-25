@@ -45,9 +45,10 @@ mod decide;
 pub mod edge_talk;
 mod host;
 pub(crate) mod language;
+pub(crate) mod mail;
 pub(crate) mod process;
 
-pub use host::OtterTools;
+pub use host::{GmailHost, OtterTools};
 pub(crate) use host::{Scripts, lazy_section};
 pub(crate) use process::ProcessConfig;
 

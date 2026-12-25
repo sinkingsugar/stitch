@@ -435,6 +435,15 @@ pub struct SshAuthorizationEntry {
   pub said: Vec<String>,
 }
 
+/// A signed-in Gmail account on this node (`gmail_accounts`).
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct GmailAccountEntry {
+  pub id: String,
+  pub email: String,
+  pub alias: Option<String>,
+  pub needs_reauth: bool,
+}
+
 /// One of the user's other nodes, and whether it runs programs
 /// (`Stitch::runners`).
 #[derive(uniffi::Record)]
@@ -3208,6 +3217,155 @@ impl Stitch {
   /// The GitHub account signed in here, if any.
   pub fn github_account(&self) -> Option<String> {
     stitch_node::github::account(&self.data).map(|a| a.login)
+  }
+
+  /// Whether a BYO Google Cloud Desktop OAuth client is saved (`gmail.client`).
+  pub async fn gmail_has_client(&self) -> Result<bool> {
+    Ok(self.gmail_client_id().await?.is_some())
+  }
+
+  /// The saved BYO Google Cloud Desktop OAuth client ID, if configured (`gmail.client`).
+  pub async fn gmail_client_id(&self) -> Result<Option<String>> {
+    match self
+      .request(Request::Gmail {
+        op: stitch_node::api::GmailOp::GetClient,
+      })
+      .await?
+    {
+      Reply::Lines(lines) => match lines.into_iter().next() {
+        Some(raw) => {
+          let client =
+            stitch_node::gmail::OAuthClient::parse_json(&raw).map_err(StitchError::of)?;
+          Ok(Some(client.client_id))
+        }
+        None => Ok(None),
+      },
+      other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    }
+  }
+
+  /// Saves a BYO Google Cloud Desktop OAuth client from Google's downloaded
+  /// `client_secret_*.json` (synced sealed across paired devices).
+  pub async fn gmail_set_client_json(&self, json: String) -> Result<()> {
+    let client = stitch_node::gmail::OAuthClient::parse_json(&json).map_err(StitchError::of)?;
+    self
+      .gmail_set_client(client.client_id, client.client_secret)
+      .await
+  }
+
+  /// Saves a BYO Google Cloud Desktop OAuth client by ID and optional secret.
+  pub async fn gmail_set_client(
+    &self,
+    client_id: String,
+    client_secret: Option<String>,
+  ) -> Result<()> {
+    match self
+      .request(Request::Gmail {
+        op: stitch_node::api::GmailOp::SetClient {
+          client_id,
+          client_secret,
+          file: false,
+        },
+      })
+      .await?
+    {
+      Reply::Lines(_) | Reply::Ok => Ok(()),
+      other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    }
+  }
+
+  /// Signed-in Gmail accounts on this node (derived live from synced secrets).
+  pub async fn gmail_accounts(&self) -> Result<Vec<GmailAccountEntry>> {
+    match self
+      .request(Request::Gmail {
+        op: stitch_node::api::GmailOp::List,
+      })
+      .await?
+    {
+      Reply::GmailAccounts(list) => Ok(
+        list
+          .into_iter()
+          .map(|a| GmailAccountEntry {
+            id: a.id,
+            email: a.email,
+            alias: a.alias,
+            needs_reauth: a.needs_reauth,
+          })
+          .collect(),
+      ),
+      other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    }
+  }
+
+  /// Signs in to a Gmail account using the saved BYO Desktop OAuth client and
+  /// `browser` (`SFSafariViewController` on iOS). Reuses `cancel_sign_in`.
+  pub async fn gmail_sign_in(
+    &self,
+    alias: Option<String>,
+    browser: Arc<dyn SignInBrowser>,
+  ) -> Result<String> {
+    let raw = match self
+      .request(Request::Gmail {
+        op: stitch_node::api::GmailOp::GetClient,
+      })
+      .await?
+    {
+      Reply::Lines(lines) => lines.into_iter().next().ok_or_else(|| {
+        StitchError::of(
+          "no Gmail OAuth client configured yet; set your Google Cloud Desktop client JSON first",
+        )
+      })?,
+      other => return Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    };
+    let client = stitch_node::gmail::OAuthClient::parse_json(&raw).map_err(StitchError::of)?;
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    *self.signing_in.lock().expect("sign-in lock") = Some(cancel);
+    let done = self
+      .rt
+      .spawn(async move {
+        let login = stitch_node::gmail::login_loopback(client, alias, |url, _port| {
+          browser.show(url.to_owned());
+        });
+        tokio::select! {
+          r = login => r.map_err(StitchError::of),
+          _ = cancelled => Err(StitchError::of("sign-in cancelled")),
+        }
+      })
+      .await;
+    self.signing_in.lock().expect("sign-in lock").take();
+    let signed = done.map_err(StitchError::of)??;
+    let email = signed.account.email.clone();
+    match self
+      .request(Request::Gmail {
+        op: stitch_node::api::GmailOp::SaveAccount {
+          email: signed.account.email,
+          alias: signed.account.alias,
+          client_id: signed.account.client_id,
+          client_secret: signed.account.client_secret,
+          refresh_token: signed.account.refresh_token,
+          access_token: Some(signed.access_token),
+          expires_at: Some(signed.expires_at),
+          file: false,
+        },
+      })
+      .await?
+    {
+      Reply::Lines(_) | Reply::Ok => Ok(email),
+      other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    }
+  }
+
+  /// Signs out a Gmail account here and across synced nodes.
+  pub async fn gmail_sign_out(&self, account: Option<String>, revoke: bool) -> Result<()> {
+    match self
+      .request(Request::Gmail {
+        op: stitch_node::api::GmailOp::RemoveAccount { account, revoke },
+      })
+      .await?
+    {
+      Reply::Lines(_) | Reply::Ok => Ok(()),
+      other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
+    }
   }
 
   pub fn github_sign_out(&self) -> Result<()> {

@@ -1186,6 +1186,11 @@ pub enum Request {
     #[serde(default)]
     overwrite: bool,
   },
+  /// Gmail OAuth accounts and BYO client (design §2.17, §2.19; `stitch auth
+  /// login gmail`).
+  Gmail {
+    op: GmailOp,
+  },
 }
 
 /// An event's question (docs/events.md §3): answered by a thread's
@@ -1671,6 +1676,8 @@ pub enum Reply {
   /// it answers (a local model queued, loading, reading the prompt;
   /// design §2.36). A client shows it until the next text or status.
   ModelStatus(String),
+  /// Signed-in Gmail accounts (design §2.17): never includes tokens.
+  GmailAccounts(Vec<GmailAccountInfo>),
 }
 
 /// A secret as `Reply::Secrets` lists it: never its value.
@@ -1748,6 +1755,69 @@ pub enum SecretOp {
     scope: String,
   },
   VarList,
+}
+
+/// Public summary of a signed-in Gmail account (`Reply::GmailAccounts`).
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GmailAccountInfo {
+  /// Managed secret name (`gmail.<hash>`).
+  pub id: String,
+  pub email: String,
+  #[serde(default)]
+  #[cfg_attr(feature = "ts", ts(optional = nullable))]
+  pub alias: Option<String>,
+  /// True when Google rejected the refresh token (`invalid_grant`) on this node.
+  #[serde(default)]
+  pub needs_reauth: bool,
+}
+
+/// What `Request::Gmail` asks.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum GmailOp {
+  /// Signed-in accounts: `Reply::GmailAccounts`.
+  List,
+  /// Remembered BYO OAuth client JSON (`gmail.client`), if any: `Reply::Lines`.
+  GetClient,
+  /// Stores a remembered BYO OAuth client (`gmail.client`), synced across nodes.
+  SetClient {
+    client_id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    client_secret: Option<String>,
+    #[serde(default)]
+    file: bool,
+  },
+  /// Saves a signed-in Gmail account as a synced managed secret (`gmail.<hash>`).
+  SaveAccount {
+    email: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    alias: Option<String>,
+    client_id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    client_secret: Option<String>,
+    refresh_token: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    access_token: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    expires_at: Option<u64>,
+    #[serde(default)]
+    file: bool,
+  },
+  /// Removes a Gmail account here and across paired nodes, optionally revoking
+  /// the token at Google.
+  RemoveAccount {
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    account: Option<String>,
+    #[serde(default = "on")]
+    revoke: bool,
+  },
 }
 
 pub async fn write<T: Serialize, W: AsyncWrite + Unpin>(w: &mut W, message: &T) -> Result<()> {
@@ -2613,6 +2683,7 @@ mod wire_tests {
         bundle: vec![1, 2, 3],
         preview: true,
       },
+      Gmail { op: GmailOp::List },
     ]
   }
 
@@ -2877,6 +2948,12 @@ mod wire_tests {
         by: some("t"),
         note: None,
       }),
+      GmailAccounts(vec![GmailAccountInfo {
+        id: s("gmail.0123456789abcdef"),
+        email: s("a@example.com"),
+        alias: some("work"),
+        needs_reauth: false,
+      }]),
     ]
   }
 
@@ -3051,6 +3128,32 @@ mod wire_tests {
       SecretOp::VarList,
     ];
     for o in &ops {
+      round_trip(o);
+    }
+    let gmail_ops = [
+      GmailOp::List,
+      GmailOp::GetClient,
+      GmailOp::SetClient {
+        client_id: s("cid"),
+        client_secret: some("csec"),
+        file: false,
+      },
+      GmailOp::SaveAccount {
+        email: s("a@example.com"),
+        alias: some("work"),
+        client_id: s("cid"),
+        client_secret: some("csec"),
+        refresh_token: s("rt"),
+        access_token: some("at"),
+        expires_at: Some(12345),
+        file: false,
+      },
+      GmailOp::RemoveAccount {
+        account: some("a@example.com"),
+        revoke: true,
+      },
+    ];
+    for o in &gmail_ops {
       round_trip(o);
     }
     let ssh = [

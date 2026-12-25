@@ -1,0 +1,37 @@
+// gmail_trash: move an email to Trash (reversible within 30 days).
+
+@include("gmail.otr")
+
+@fn(GmailTrash input: {input: {} env: {} working-dir: String} output: String params: {} {
+  = req
+  req | GmailEnv = g
+  g | AccountLabel = acct-label
+
+  req.input.message-id | If({IsString} {ExpectString} {"message-id is required" | Fail}) | CheckId(field: "message-id") = mid
+
+  "" | GmailPost(url: f"{g.base}/users/me/messages/{mid}/trash" headers: g.headers what: "gmail_trash" is-send: false) = res
+  res.id? | ExpectString(default: mid) = trashed-id
+  f"Account: {acct-label}\nEmail moved to Trash. Message ID: {trashed-id}"
+})
+
+{
+  definition: {
+    name: "gmail_trash"
+    description: "Move a Gmail message to Trash by message ID. Reversible within 30 days."
+    parameters: {
+      type: "object"
+      properties: {
+        message-id: {
+          type: "string"
+          description: "The Gmail message ID to move to Trash."
+        }
+        account: {
+          type: "string"
+          description: "Gmail account email or alias. Required when more than one account is signed in."
+        }
+      }
+      required: ["message-id"]
+    }
+  }
+  use: "GmailTrash"
+}

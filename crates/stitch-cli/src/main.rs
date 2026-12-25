@@ -2060,8 +2060,9 @@ enum AuthCommand {
   /// Sign in: a subscription (`anthropic`, `openai`, `grok`: a browser
   /// sign-in URL, then the local callback; `--remote` on a headless or
   /// remote node), `antigravity` (Google's `agy` signs in: a URL to open
-  /// anywhere, then the code pasted here; works over SSH), or `github` (a
-  /// code to enter at github.com/login/device).
+  /// anywhere, then the code pasted here; works over SSH), `github` (a
+  /// code to enter at github.com/login/device), or `gmail` (BYO Google Cloud
+  /// Desktop OAuth client; synced sealed across your devices).
   Login {
     provider: String,
     /// Store tokens in an owner-only file instead of the keychain.
@@ -2072,10 +2073,30 @@ enum AuthCommand {
     /// expected). For a headless node or over SSH, without port forwarding.
     #[arg(long)]
     remote: bool,
+    /// For `gmail`: path to Google Cloud Console's downloaded Desktop OAuth
+    /// `client_secret_*.json` file (remembered and synced across devices).
+    #[arg(long)]
+    client_json: Option<PathBuf>,
+    /// For `gmail`: optional short alias for this account (e.g. `personal`,
+    /// `work`).
+    #[arg(long)]
+    alias: Option<String>,
   },
   /// Remove the local subscription session (API keys are separate).
   /// `antigravity`: says how (agy's sign-in is agy's: its `/logout`).
-  Logout { provider: String },
+  /// `gmail`: removes the synced account (use `--account` when more than one
+  /// is signed in) and revokes its token at Google unless `--no-revoke`.
+  Logout {
+    provider: String,
+    /// For `gmail`: email address or alias to sign out (required when more
+    /// than one Gmail account is signed in).
+    #[arg(long)]
+    account: Option<String>,
+    /// For `gmail`: remove locally and from synced nodes without calling
+    /// Google's revocation endpoint.
+    #[arg(long)]
+    no_revoke: bool,
+  },
   /// Show local sign-in state without printing or refreshing tokens.
   Status { provider: Option<String> },
 }
@@ -2537,14 +2558,11 @@ enum PeerCommand {
 
 /// `stitch auth login --remote`: the callback URL the browser ended on, from
 /// the terminal, or one line of standard input when it is not one.
-fn read_pasted_callback(service: stitch_providers::oauth::Service) -> stitch_node::Result<String> {
+fn read_pasted_url(redirect_uri: &str) -> stitch_node::Result<String> {
   use std::io::BufRead;
   let terminal = std::io::stdin().is_terminal();
   if terminal {
-    print!(
-      "Paste the URL your browser ended on ({}?code=…&state=…): ",
-      service.redirect_uri()
-    );
+    print!("Paste the URL your browser ended on ({redirect_uri}?code=…&state=…): ");
     let _ = std::io::stdout().flush();
   }
   let mut line = String::new();
@@ -2560,6 +2578,54 @@ fn read_pasted_callback(service: stitch_providers::oauth::Service) -> stitch_nod
     }));
   }
   Ok(line)
+}
+
+fn read_pasted_callback(service: stitch_providers::oauth::Service) -> stitch_node::Result<String> {
+  read_pasted_url(service.redirect_uri())
+}
+
+fn prompt_gmail_client() -> stitch_node::Result<stitch_node::gmail::OAuthClient> {
+  use std::io::BufRead;
+  println!(
+    "Gmail uses your own Google Cloud OAuth \"Desktop app\" client.\n\
+     In Google Cloud Console: enable the Gmail API, create an OAuth client ID (type: Desktop app),\n\
+     and publish the consent screen to Production (Testing mode expires refresh tokens after 7 days)."
+  );
+  if !std::io::stdin().is_terminal() {
+    return Err(stitch_node::Error::Config(
+      "pass `--client-json <path-to-client_secret.json>` when running non-interactively".into(),
+    ));
+  }
+  print!("Path to client_secret_*.json (or press Enter to enter client ID & secret): ");
+  let _ = std::io::stdout().flush();
+  let mut first = String::new();
+  std::io::stdin()
+    .lock()
+    .read_line(&mut first)
+    .map_err(|e| stitch_node::Error::Config(e.to_string()))?;
+  let first = first.trim();
+  if !first.is_empty() {
+    let expanded = if let Some(rest) = first.strip_prefix("~/")
+      && let Some(home) = std::env::var_os("HOME")
+    {
+      PathBuf::from(home).join(rest)
+    } else {
+      PathBuf::from(first)
+    };
+    let text = std::fs::read_to_string(&expanded)
+      .map_err(|e| stitch_node::Error::Config(format!("{}: {e}", expanded.display())))?;
+    return stitch_node::gmail::OAuthClient::parse_json(&text);
+  }
+  print!("Google OAuth client_id: ");
+  let _ = std::io::stdout().flush();
+  let mut cid = String::new();
+  std::io::stdin()
+    .lock()
+    .read_line(&mut cid)
+    .map_err(|e| stitch_node::Error::Config(e.to_string()))?;
+  let cid = cid.trim().to_owned();
+  let csec = read_secret("Google OAuth client_secret (Enter if none): ").ok();
+  stitch_node::gmail::OAuthClient::new(cid, csec)
 }
 
 fn data_dir(cli: &Cli) -> Result<PathBuf> {
@@ -5787,10 +5853,93 @@ fn run(cli: Cli) -> Result<()> {
             let said = tokio::task::spawn_blocking(move || stitch_node::antigravity::login(&data)).await?;
             println!("{}", said.map_err(|e| format!("antigravity: {e}"))?);
           }
-          AuthCommand::Logout {provider} if provider == stitch_node::antigravity::KIND => {
+          AuthCommand::Login {provider,file,remote,client_json,alias} if provider == stitch_node::gmail::SKILL => {
+            use stitch_node::api::GmailOp;
+            use stitch_node::gmail::{self, OAuthClient};
+            let mut c = client(&cli).await?;
+            let oauth_client = if let Some(path) = client_json {
+              let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+              OAuthClient::parse_json(&text)?
+            } else {
+              let saved = match c.request(&Request::Gmail { op: GmailOp::GetClient }).await? {
+                Reply::Lines(lines) => lines.into_iter().next(),
+                _ => None,
+              };
+              if let Some(raw) = saved {
+                OAuthClient::parse_json(&raw)?
+              } else {
+                tokio::task::spawn_blocking(prompt_gmail_client).await??
+              }
+            };
+            let signed = if *remote {
+              gmail::login_pasted(oauth_client, alias.clone(), |url| async move {
+                println!(
+                  "Open this URL in a browser, on any machine, and sign in:\n{url}\n\n\
+                   The browser then ends on a localhost page that does not load: that is expected."
+                );
+                tokio::task::spawn_blocking(|| read_pasted_url("http://127.0.0.1:53698/callback"))
+                  .await
+                  .map_err(|e| stitch_node::Error::Config(e.to_string()))?
+              })
+              .await?
+            } else {
+              let ssh = std::env::var_os("SSH_CONNECTION").is_some();
+              gmail::login_loopback(oauth_client, alias.clone(), |url, port| {
+                println!(
+                  "Open this URL in your browser:\n{url}\n\n\
+                   Waiting for sign-in (10 minutes). For a remote node, forward localhost port {port}."
+                );
+                if ssh {
+                  println!(
+                    "Over SSH without forwarding: stop this and run `stitch auth login gmail --remote`, \
+                     which takes the callback URL pasted instead."
+                  );
+                }
+              })
+              .await?
+            };
+            let reply = c
+              .request(&Request::Gmail {
+                op: GmailOp::SaveAccount {
+                  email: signed.account.email,
+                  alias: signed.account.alias,
+                  client_id: signed.account.client_id,
+                  client_secret: signed.account.client_secret,
+                  refresh_token: signed.account.refresh_token,
+                  access_token: Some(signed.access_token),
+                  expires_at: Some(signed.expires_at),
+                  file: *file,
+                },
+              })
+              .await?;
+            if let Reply::Lines(lines) = reply {
+              for l in lines {
+                println!("{l}");
+              }
+            }
+          }
+          AuthCommand::Logout {provider,..} if provider == stitch_node::antigravity::KIND => {
             println!("{}", stitch_node::antigravity::LOGOUT);
           }
-          AuthCommand::Login {provider,file,remote: true} => {
+          AuthCommand::Logout {provider,account,no_revoke} if provider == stitch_node::gmail::SKILL => {
+            use stitch_node::api::GmailOp;
+            let mut c = client(&cli).await?;
+            let reply = c
+              .request(&Request::Gmail {
+                op: GmailOp::RemoveAccount {
+                  account: account.clone(),
+                  revoke: !*no_revoke,
+                },
+              })
+              .await?;
+            if let Reply::Lines(lines) = reply {
+              for l in lines {
+                println!("{l}");
+              }
+            }
+          }
+          AuthCommand::Login {provider,file,remote: true,..} => {
             let service = Service::parse(provider)?;
             let store = auth::login_pasted(&data,service,if *file { Store::File } else { Store::Keychain }, |url| async move {
               println!("Open this URL in a browser, on any machine, and sign in:\n{url}\n\nThe browser then ends on a localhost page that does not load: that is expected.");
@@ -5811,18 +5960,24 @@ fn run(cli: Cli) -> Result<()> {
             }).await?;
             println!("Signed in to {} ({}). This subscription is used over any API key for {}.",service.name(),if store == Store::File {"private file"} else {"keychain"},service.name());
           }
-          AuthCommand::Logout {provider} if provider == "github" => {
+          AuthCommand::Logout {provider,..} if provider == "github" => {
             stitch_node::github::logout(&data)?;
             println!("Signed out of GitHub here. GitHub keeps the authorization until it is revoked in its settings (Applications).");
           }
-          AuthCommand::Logout {provider} => {
+          AuthCommand::Logout {provider,..} => {
             let service = Service::parse(provider)?;
             auth::logout(&data,service).await?;
             println!("Signed out of {}.",service.name());
           }
           AuthCommand::Status {provider} => {
             let agy = stitch_node::antigravity::KIND;
-            let services = match provider.as_deref() {Some("github") => vec![],Some(p) if p == agy => vec![],Some(p) => vec![Service::parse(p)?],None => vec![Service::Anthropic,Service::OpenAi,Service::Grok]};
+            let gmail = stitch_node::gmail::SKILL;
+            let services = match provider.as_deref() {
+              Some("github") => vec![],
+              Some(p) if p == agy || p == gmail => vec![],
+              Some(p) => vec![Service::parse(p)?],
+              None => vec![Service::Anthropic, Service::OpenAi, Service::Grok],
+            };
             let config = stitch_node::config::Config::load(&data)?;
             for service in services {
               let billing = config.billing(&data, service.name()).await;
@@ -5834,6 +5989,33 @@ fn run(cli: Cli) -> Result<()> {
             }
             if matches!(provider.as_deref(), None | Some("github")) {
               println!("github: {}", stitch_node::github::status(&data));
+            }
+            if provider.as_deref().is_none_or(|p| p == gmail) {
+              use stitch_node::api::GmailOp;
+              match client(&cli).await {
+                Ok(mut c) => match c.request(&Request::Gmail { op: GmailOp::List }).await {
+                  Ok(Reply::GmailAccounts(list)) if list.is_empty() => {
+                    println!("gmail: signed out");
+                  }
+                  Ok(Reply::GmailAccounts(list)) => {
+                    let parts: Vec<String> = list
+                      .into_iter()
+                      .map(|a| {
+                        let alias = a
+                          .alias
+                          .map(|x| format!(" ({x})"))
+                          .unwrap_or_default();
+                        let reauth = if a.needs_reauth { " [needs re-auth]" } else { "" };
+                        format!("{}{alias}{reauth}", a.email)
+                      })
+                      .collect();
+                    println!("gmail: signed in ({})", parts.join(", "));
+                  }
+                  Ok(_) => println!("gmail: unknown status"),
+                  Err(e) => println!("gmail: {e}"),
+                },
+                Err(_) => println!("gmail: (node not running)"),
+              }
             }
           }
         }
