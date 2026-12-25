@@ -1052,6 +1052,12 @@ async fn serve_routed(
             }
           }
         };
+        let response = if let Some(late) = response.strip_prefix(SLOW) {
+          tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+          late.to_owned()
+        } else {
+          response
+        };
         let _ = sock.write_all(response.as_bytes()).await;
         let _ = sock.shutdown().await;
       });
@@ -1066,7 +1072,10 @@ async fn a_question_to_another_model_is_a_thread_waited_for() {
   let (base, sent) = serve_routed(
     r#"{"data": [{"id": "claude-opus-5-5"}, {"id": "claude-haiku-5-5"}]}"#,
     "claude-haiku-5-5",
-    answer("4"),
+    // Answer after the parent enters `wait` rather than racing its step 2
+    // (if the child finishes before `wait`, `notify` delivers the report first
+    // and `wait` no longer duplicates it).
+    format!("{SLOW}{}", answer("4")),
     vec![
       tool_call(
         "a1",

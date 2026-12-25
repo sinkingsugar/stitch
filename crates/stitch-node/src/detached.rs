@@ -265,6 +265,7 @@ fn take_reports(
   if fresh.is_empty() {
     return None;
   }
+  crate::weave::prune_outstanding_for_reports(s, thread, &fresh);
   if fresh.len() == reports.len() {
     return Some((message, fresh));
   }
@@ -990,6 +991,9 @@ pub(crate) fn notify(s: &Arc<Shared>, thread: &RecordId, text: String, reports: 
   };
   if had > 0 && reports.is_empty() {
     return;
+  }
+  if !reports.is_empty() {
+    crate::weave::prune_outstanding_for_reports(s, thread, &reports);
   }
   // Some had meanwhile: the text says only the others.
   let text = if reports.len() < had {

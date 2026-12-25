@@ -3451,19 +3451,20 @@ pub(crate) fn deliver(s: &Arc<Shared>) {
     // user (`wake = false`): not told.
     let quiet = report.fields.get("news").and_then(Value::as_bool) == Some(false)
       || report.fields.get("wake").and_then(Value::as_bool) == Some(false);
-    // Had by the thread or by one compacted from it since (where reports
-    // to it go): not delivered again.
-    let had = || {
-      crate::fork::lineage(s, &thread)
-        .iter()
-        .any(|t| has_report(s, t, &report.id, child.as_ref()))
-    };
-    if quiet || had() {
+    // Had by the thread or anywhere in its compaction chain: not delivered
+    // again.
+    let already_had = parent_has_report(s, &thread, &report.id, child.as_ref());
+    if quiet || already_had {
       s.detached
         .delivered
         .lock()
         .expect("delivered lock")
         .insert(report.id.to_string());
+      if (already_had || report.fields.get("news").and_then(Value::as_bool) == Some(false))
+        && let Some(c) = child.as_ref()
+      {
+        prune_outstanding(s, &thread, c, report.created);
+      }
       continue;
     }
     if s
@@ -4635,6 +4636,85 @@ pub(crate) fn prune_outstanding(s: &Shared, parent: &RecordId, child: &RecordId,
   }
 }
 
+/// Prunes asks on `parent` answered by `reports` (each report's source thread
+/// compaction chain, only asks at or before that report's timestamp).
+pub(crate) fn prune_outstanding_for_reports(s: &Shared, parent: &RecordId, reports: &[RecordId]) {
+  if reports.is_empty() {
+    return;
+  }
+  let pairs: Vec<(RecordId, Timestamp)> = {
+    let index = s.state().index.lock().expect("index lock");
+    reports
+      .iter()
+      .filter_map(|id| {
+        let rec = index.record(id).ok().flatten()?;
+        let child = index
+          .edges_from(id)
+          .ok()?
+          .into_iter()
+          .find(|e| e.rel == "thread")?
+          .dst
+          .id;
+        Some((child, rec.created))
+      })
+      .collect()
+  };
+  for (child, created) in pairs {
+    prune_outstanding(s, parent, &child, created);
+  }
+}
+
+/// The thread a report record is from (its `thread` edge), if any.
+fn report_thread(s: &Shared, report: &RecordId) -> Option<RecordId> {
+  s.state()
+    .index
+    .lock()
+    .expect("index lock")
+    .edges_from(report)
+    .ok()?
+    .into_iter()
+    .find(|e| e.rel == "thread")
+    .map(|e| e.dst.id)
+}
+
+/// Whether `report` is already in `parent`'s transcript (checked across
+/// `parent`'s full compaction chain: predecessors and successors).
+fn parent_has_report(
+  s: &Shared,
+  parent: &RecordId,
+  report: &RecordId,
+  child: Option<&RecordId>,
+) -> bool {
+  compaction_chain(s, parent)
+    .iter()
+    .any(|t| has_report(s, t, report, child))
+}
+
+/// Deduplicates `wait` targets by compaction chain, taking the latest ask
+/// timestamp across all in-memory asks for that chain.
+fn dedup_targets_by_chain(
+  s: &Shared,
+  asked: &[(String, Timestamp)],
+  targets: Vec<(RecordId, Timestamp)>,
+) -> Vec<(RecordId, Timestamp)> {
+  let index = s.state().index.lock().expect("index lock");
+  let mut out: Vec<(RecordId, RecordId, Timestamp)> = Vec::new();
+  for (t, at) in targets {
+    let chain = index.compaction_lineage(&t);
+    let root = chain[0].clone();
+    let best_at = asked
+      .iter()
+      .filter(|(c, _)| chain.iter().any(|m| m.as_str() == c.as_str()))
+      .map(|(_, a)| *a)
+      .fold(at, Timestamp::max);
+    match out.iter_mut().find(|(r, _, _)| *r == root) {
+      Some((_, _, cur_at)) => *cur_at = (*cur_at).max(best_at),
+      None => out.push((root, t, best_at)),
+    }
+  }
+  out.into_iter().map(|(_, t, at)| (t, at)).collect()
+}
+
 /// If `target`'s compaction chain is idle with a final `detached_state`
 /// outcome (not running locally, nothing queued, no open approval, no
 /// undelivered answer, its `THREAD` record present, and `detached_state`
@@ -4835,6 +4915,7 @@ pub(crate) async fn wait(
   threads: Vec<RecordId>,
   max: Option<Duration>,
 ) -> Waited {
+  let explicit = !threads.is_empty();
   let asked: Vec<(String, Timestamp)> = s
     .detached
     .outstanding
@@ -4844,7 +4925,7 @@ pub(crate) async fn wait(
     .cloned()
     .unwrap_or_default();
   let asked = with_out_in_records(s, parent, asked);
-  let targets = wait_targets(&asked, threads);
+  let targets = dedup_targets_by_chain(s, &asked, wait_targets(&asked, threads));
   // Only threads this one spawned or sent to report to it: any other (an
   // ID the model made up, issue 2026-11-30T133603Z-gamer-4w2e) would be
   // waited for with no end, holding the reports that do come.
@@ -4852,11 +4933,61 @@ pub(crate) async fn wait(
   let (targets, strangers): (Vec<_>, Vec<_>) = targets
     .into_iter()
     .partition(|(t, _)| known.contains(t) || known.contains(&crate::fork::origin(s, t)));
+  // Asked since then: what is in memory, or the records' when later (the
+  // node restarted since the ask, or it was asked from another node).
+  let targets: Vec<(RecordId, Timestamp)> = targets
+    .into_iter()
+    .map(|(t, at)| {
+      let index = s.state().index.lock().expect("index lock");
+      let lineage = index.compaction_lineage(&t);
+      let at = asked_since(&index, parent, &lineage, at);
+      (t, at)
+    })
+    .collect();
+  let report_of = |t: &RecordId, since: Timestamp| {
+    // A thread compacted into another reports from anywhere in its compaction
+    // chain.
+    let index = s.state().index.lock().expect("index lock");
+    let lineage = index.compaction_lineage(t);
+    report_since(&index, parent, &lineage, since)
+  };
+  // For `wait {}` (no explicit threads), drop targets whose report since `at`
+  // is already in `parent`'s transcript (before or after a restart) and prune
+  // them from `outstanding`.
+  let targets: Vec<(RecordId, Timestamp)> = if explicit {
+    targets
+  } else {
+    targets
+      .into_iter()
+      .filter(|(t, at)| {
+        if let Some(r) = report_of(t, *at)
+          && parent_has_report(s, parent, &r.id, report_thread(s, &r.id).as_ref())
+        {
+          s.detached
+            .delivered
+            .lock()
+            .expect("delivered lock")
+            .insert(r.id.to_string());
+          prune_outstanding(s, parent, t, (*at).max(r.created));
+          return false;
+        }
+        true
+      })
+      .collect()
+  };
   let strangers = if strangers.is_empty() {
     String::new()
   } else {
-    let out: Vec<String> = wait_targets(&asked, Vec::new())
+    let out: Vec<String> = dedup_targets_by_chain(s, &asked, wait_targets(&asked, Vec::new()))
       .into_iter()
+      .filter(|(t, at)| {
+        let index = s.state().index.lock().expect("index lock");
+        let lineage = index.compaction_lineage(t);
+        let since = asked_since(&index, parent, &lineage, *at);
+        drop(index);
+        report_of(t, since)
+          .is_none_or(|r| !parent_has_report(s, parent, &r.id, report_thread(s, &r.id).as_ref()))
+      })
       .map(|(t, _)| t.to_string())
       .collect();
     format!(
@@ -4909,24 +5040,6 @@ pub(crate) async fn wait(
     .expect("waiting lock")
     .insert(parent.to_string());
   let waiting = Waiting(s, parent.to_string());
-  // Asked since then: what is in memory, or the records' when later (the
-  // node restarted since the ask, or it was asked from another node).
-  let targets: Vec<(RecordId, Timestamp)> = targets
-    .into_iter()
-    .map(|(t, at)| {
-      let index = s.state().index.lock().expect("index lock");
-      let lineage = index.compaction_lineage(&t);
-      let at = asked_since(&index, parent, &lineage, at);
-      (t, at)
-    })
-    .collect();
-  let report_of = |t: &RecordId, since: Timestamp| {
-    // A thread compacted into another reports from anywhere in its compaction
-    // chain.
-    let index = s.state().index.lock().expect("index lock");
-    let lineage = index.compaction_lineage(t);
-    report_since(&index, parent, &lineage, since)
-  };
   let starting = |t: &RecordId| {
     s.detached
       .starting
@@ -5039,23 +5152,48 @@ pub(crate) async fn wait(
     }
   }
   let mut text = String::new();
+  let push_part = |text: &mut String, part: String| {
+    if !text.is_empty() {
+      text.push_str("\n\n");
+    }
+    text.push_str(&part);
+  };
   let mut usage = Usage::default();
   let mut usd: Option<f64> = None;
   let mut any = false;
   let mut done: Vec<(RecordId, Timestamp)> = Vec::new();
+  let mut emitted_reports: std::collections::HashSet<RecordId> = std::collections::HashSet::new();
   for (t, at) in &targets {
-    if !text.is_empty() {
-      text.push_str("\n\n");
-    }
     match report_of(t, *at) {
       Some(r) => {
-        text.push_str(&report_message(s, &r, Some(parent)));
         s.detached
           .delivered
           .lock()
           .expect("delivered lock")
           .insert(r.id.to_string());
         done.push((t.clone(), (*at).max(r.created)));
+        if !emitted_reports.insert(r.id.clone()) {
+          continue;
+        }
+        if parent_has_report(s, parent, &r.id, report_thread(s, &r.id).as_ref()) {
+          if explicit {
+            let outcome = r
+              .fields
+              .get("outcome")
+              .and_then(Value::as_str)
+              .unwrap_or("done");
+            push_part(
+              &mut text,
+              format!(
+                "{t}: already reported ({outcome}, report {}); its report is already in this \
+                 conversation.",
+                r.id
+              ),
+            );
+          }
+          continue;
+        }
+        push_part(&mut text, report_message(s, &r, Some(parent)));
         if let Some((u, d)) = crate::detached::spent_by_chain(s, t, Some(*at)) {
           any = true;
           usage.input_tokens += u.input_tokens;
@@ -5067,24 +5205,31 @@ pub(crate) async fn wait(
           }
         }
       }
-      None if starting(t) => text.push_str(&format!(
-        "{t}: starts once this step is written (it reads this conversation); wait for it in \
-         your next step"
-      )),
+      None if starting(t) => push_part(
+        &mut text,
+        format!(
+          "{t}: starts once this step is written (it reads this conversation); wait for it in \
+           your next step"
+        ),
+      ),
       None if idle_done.iter().any(|(d, _, _)| d == t) => {
         let (_, latest, outcome) = idle_done
           .iter()
           .find(|(d, _, _)| d == t)
           .expect("checked above");
         if latest == t {
-          text.push_str(&format!(
-            "{t}: idle (reported {outcome}), with no report to this thread since the ask"
-          ));
+          push_part(
+            &mut text,
+            format!("{t}: idle (reported {outcome}), with no report to this thread since the ask"),
+          );
         } else {
-          text.push_str(&format!(
-            "{t} (compacted into {latest}): idle (reported {outcome}), with no report to this \
-             thread since the ask"
-          ));
+          push_part(
+            &mut text,
+            format!(
+              "{t} (compacted into {latest}): idle (reported {outcome}), with no report to this \
+               thread since the ask"
+            ),
+          );
         }
         done.push((t.clone(), *at));
       }
@@ -5097,11 +5242,14 @@ pub(crate) async fn wait(
         .map(|(_, what)| what.clone())
         .or_else(|| blocked_on_user(s, t).into_iter().next().map(|(_, w)| w))
       {
-        Some(what) => text.push_str(&format!(
-          "{t}: blocked: {what}. It is on the user's attention list (Ctrl+T in the TUI, \
-           `stitch attention`); only they can answer it. Tell them, then wait again (its report \
-           still wakes you), or cancel it."
-        )),
+        Some(what) => push_part(
+          &mut text,
+          format!(
+            "{t}: blocked: {what}. It is on the user's attention list (Ctrl+T in the TUI, \
+             `stitch attention`); only they can answer it. Tell them, then wait again (its report \
+             still wakes you), or cancel it."
+          ),
+        ),
         None => {
           let (state, _) = state_of(s, t);
           let state = if state == "working" {
@@ -5109,7 +5257,10 @@ pub(crate) async fn wait(
           } else {
             &state
           };
-          text.push_str(&format!("{t}: {state}; its report wakes you when it is in"));
+          push_part(
+            &mut text,
+            format!("{t}: {state}; its report wakes you when it is in"),
+          );
         }
       },
     }
@@ -5118,8 +5269,15 @@ pub(crate) async fn wait(
     prune_outstanding(s, parent, t, *up_to);
   }
   drop(waiting);
+  if text.is_empty() && strangers.is_empty() {
+    text = "Nothing to wait for: no thread this one spawned or sent to is still out.".into();
+  }
   if !strangers.is_empty() {
-    text = format!("{text}\n\n{strangers}");
+    text = if text.is_empty() {
+      strangers
+    } else {
+      format!("{text}\n\n{strangers}")
+    };
   }
   if cut {
     text = format!("Cut short: something came for this thread (it follows this result).\n\n{text}");
@@ -5862,6 +6020,362 @@ mod tests {
     assert!(
       idle_outcome(&s, &child).is_none(),
       "thread with open CLAIM after last report must not be idle"
+    );
+    node.stop().await.unwrap();
+  }
+
+  /// Issue 2026-12-25T031136Z-gamer-gu3r: a report already delivered outside
+  /// `wait` (by wake/weave, or already present in the parent's compaction
+  /// chain transcript before or after a restart) must prune `outstanding` and
+  /// must not be delivered again by `wait {}` or dumped again by explicit
+  /// `wait`.
+  #[tokio::test]
+  async fn wait_does_not_redeliver_already_delivered_report_before_or_after_restart() {
+    use stitch_records::{Author, Ref};
+    let (_dir, node, s, root) = test_wait_node().await;
+    let me = s.state().node.clone();
+    let parent = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::user(me.clone()))
+        .unwrap()
+        .field("title", "Parent")
+        .unwrap(),
+    );
+    let child = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("title", "Child")
+        .unwrap()
+        .field("detached", true)
+        .unwrap()
+        .reference("spawned-by", Ref::to(parent.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+    );
+    let child_created = s
+      .state()
+      .index
+      .lock()
+      .unwrap()
+      .record(&child)
+      .unwrap()
+      .unwrap()
+      .created;
+    s.detached
+      .outstanding
+      .lock()
+      .unwrap()
+      .entry(parent.to_string())
+      .or_default()
+      .push((child.to_string(), child_created));
+    let report = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::REPORT, Author::node(me.clone()))
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(child.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap()
+        .body("Unique report payload 999."),
+    );
+    // Simulate a running loop on `parent`: `deliver` weaves the report into
+    // its steer (not via `wait`). That must prune `outstanding` for asks at
+    // or before `report.created`, while keeping any newer ask.
+    let report_created = s
+      .state()
+      .index
+      .lock()
+      .unwrap()
+      .record(&report)
+      .unwrap()
+      .unwrap()
+      .created;
+    let newer_ask = report_created + jiff::SignedDuration::from_secs(10);
+    s.detached
+      .outstanding
+      .lock()
+      .unwrap()
+      .entry(parent.to_string())
+      .or_default()
+      .push((child.to_string(), newer_ask));
+    let steer = chat::Steer::open();
+    s.detached
+      .steers
+      .lock()
+      .unwrap()
+      .insert(parent.to_string(), steer.clone());
+    deliver(&s);
+    assert!(
+      steer.has_queued(),
+      "deliver should weave report into running parent"
+    );
+    {
+      let out = s.detached.outstanding.lock().unwrap();
+      let asks = out.get(parent.as_str()).cloned().unwrap_or_default();
+      assert_eq!(
+        asks,
+        vec![(child.to_string(), newer_ask)],
+        "delivering a report outside wait must prune old asks and keep newer ones"
+      );
+    }
+    s.detached
+      .outstanding
+      .lock()
+      .unwrap()
+      .remove(parent.as_str());
+    s.detached.steers.lock().unwrap().remove(parent.as_str());
+
+    // Now write the delivered report into `parent`'s transcript (as a loop
+    // would), compact `parent` into `parent2`, clear in-memory `delivered`
+    // (simulating a restart), and put the ask back in `outstanding` to verify
+    // `wait` checks `has_report` across `parent`'s full compaction chain.
+    let report_rec = s
+      .state()
+      .index
+      .lock()
+      .unwrap()
+      .record(&report)
+      .unwrap()
+      .unwrap();
+    let msg_text = report_message(&s, &report_rec, Some(&parent));
+    {
+      let state = s.state();
+      let ctx = ChatContext {
+        node: &state.node,
+        root: &root,
+        index: &state.index,
+        blobs: &state.blobs,
+      };
+      chat::write_unrun(&ctx, &parent, "stitch", &msg_text, "").unwrap();
+    }
+    let parent2 = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::user(me.clone()))
+        .unwrap()
+        .field("title", "✂ Parent")
+        .unwrap()
+        .field("compacted", true)
+        .unwrap()
+        .reference("continues", Ref::to(parent.clone()))
+        .unwrap(),
+    );
+    s.detached.delivered.lock().unwrap().clear();
+    s.detached
+      .outstanding
+      .lock()
+      .unwrap()
+      .entry(parent2.to_string())
+      .or_default()
+      .push((child.to_string(), child_created));
+
+    // `wait {}` on `parent2` must drop the already-delivered report (found in
+    // predecessor `parent`'s transcript) and return "Nothing to wait for...".
+    // Note: `report` has `reports-to = parent`, so also test on `parent` itself
+    // where `report_of` directly matches `reports-to = parent`.
+    s.detached
+      .outstanding
+      .lock()
+      .unwrap()
+      .entry(parent.to_string())
+      .or_default()
+      .push((child.to_string(), child_created));
+    let implicit =
+      tokio::time::timeout(Duration::from_secs(2), wait(&s, &parent, Vec::new(), None))
+        .await
+        .expect("implicit wait must not hang");
+    assert!(
+      implicit.text.starts_with("Nothing to wait for"),
+      "already-delivered report must not be returned by wait {{}}: {}",
+      implicit.text
+    );
+    assert!(
+      !implicit.text.contains("Unique report payload 999."),
+      "body must not be re-dumped: {}",
+      implicit.text
+    );
+    // Also verify `parent_has_report` finds it from compacted successor `parent2`.
+    let report_on_p2 = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::REPORT, Author::node(me.clone()))
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(child.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent2.clone()))
+        .unwrap()
+        .body("Payload on p2."),
+    );
+    // Write `report_on_p2` into `parent` (predecessor of `parent2`) to prove
+    // backward compaction-chain checking works too.
+    let report_p2_rec = s
+      .state()
+      .index
+      .lock()
+      .unwrap()
+      .record(&report_on_p2)
+      .unwrap()
+      .unwrap();
+    let msg_p2 = report_message(&s, &report_p2_rec, Some(&parent2));
+    {
+      let state = s.state();
+      let ctx = ChatContext {
+        node: &state.node,
+        root: &root,
+        index: &state.index,
+        blobs: &state.blobs,
+      };
+      chat::write_unrun(&ctx, &parent, "stitch", &msg_p2, "").unwrap();
+    }
+    s.detached.delivered.lock().unwrap().clear();
+    let implicit_p2 =
+      tokio::time::timeout(Duration::from_secs(2), wait(&s, &parent2, Vec::new(), None))
+        .await
+        .expect("implicit wait on compacted parent must not hang");
+    assert!(
+      implicit_p2.text.starts_with("Nothing to wait for"),
+      "report in predecessor transcript must be recognized as already delivered: {}",
+      implicit_p2.text
+    );
+
+    // Explicit `wait { threads: [child] }` on `parent` must return a concise
+    // one-line note instead of dumping the report body again.
+    let explicit = tokio::time::timeout(
+      Duration::from_secs(2),
+      wait(&s, &parent, vec![child.clone()], None),
+    )
+    .await
+    .expect("explicit wait must not hang");
+    assert!(
+      !explicit.text.contains("Unique report payload 999."),
+      "explicit wait must not re-dump body of already-delivered report: {}",
+      explicit.text
+    );
+    assert!(
+      explicit.text.contains(report.as_str()) && explicit.text.contains("already"),
+      "explicit wait must note the report is already in the conversation: {}",
+      explicit.text
+    );
+    node.stop().await.unwrap();
+  }
+
+  /// Issue 2026-12-25T031136Z-gamer-gu3r: asks on both a predecessor and its
+  /// compacted successor must be deduplicated by compaction chain (and emitted
+  /// report ID) so the same report is never emitted twice.
+  #[tokio::test]
+  async fn wait_deduplicates_asks_across_compaction_chain_and_emitted_reports() {
+    use stitch_records::{Author, Ref};
+    let (_dir, node, s, root) = test_wait_node().await;
+    let me = s.state().node.clone();
+    let parent = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::user(me.clone()))
+        .unwrap()
+        .field("title", "Parent")
+        .unwrap(),
+    );
+    let child1 = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("title", "Child")
+        .unwrap()
+        .field("detached", true)
+        .unwrap()
+        .reference("spawned-by", Ref::to(parent.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+    );
+    let t1 = s
+      .state()
+      .index
+      .lock()
+      .unwrap()
+      .record(&child1)
+      .unwrap()
+      .unwrap()
+      .created;
+    let child2 = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("title", "✂ Child")
+        .unwrap()
+        .field("detached", true)
+        .unwrap()
+        .field("compacted", true)
+        .unwrap()
+        .reference("continues", Ref::to(child1.clone()))
+        .unwrap()
+        .reference("spawned-by", Ref::to(parent.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap(),
+    );
+    let t2 = s
+      .state()
+      .index
+      .lock()
+      .unwrap()
+      .record(&child2)
+      .unwrap()
+      .unwrap()
+      .created;
+    let report = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::REPORT, Author::node(me.clone()))
+        .unwrap()
+        .field("outcome", "done")
+        .unwrap()
+        .reference("thread", Ref::to(child2.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(parent.clone()))
+        .unwrap()
+        .body("Unique compacted result 777."),
+    );
+    s.detached
+      .outstanding
+      .lock()
+      .unwrap()
+      .entry(parent.to_string())
+      .or_default()
+      .extend([(child1.to_string(), t1), (child2.to_string(), t2)]);
+    // Explicit wait passing both predecessor and compacted successor must emit
+    // the report once, never twice.
+    let explicit = tokio::time::timeout(
+      Duration::from_secs(2),
+      wait(&s, &parent, vec![child1.clone(), child2.clone()], None),
+    )
+    .await
+    .expect("explicit wait must not hang");
+    assert_eq!(
+      explicit.text.matches(report.as_str()).count(),
+      1,
+      "report must be emitted at most once across compaction chain: {}",
+      explicit.text
+    );
+    assert_eq!(
+      explicit
+        .text
+        .matches("Unique compacted result 777.")
+        .count(),
+      1,
+      "report body must appear once: {}",
+      explicit.text
     );
     node.stop().await.unwrap();
   }
