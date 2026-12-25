@@ -6217,11 +6217,18 @@ pub(crate) type Waiting = Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<De
 /// A chat's approvals: `question` records, as a detached thread's are,
 /// asked on the client's connection as well. A client that leaves answers
 /// nothing: the question waits on the attention list, so the turn goes on
-/// (design §2.3).
-fn approver(s: Arc<Shared>, tx: mpsc::UnboundedSender<Reply>, waiting: Waiting) -> Approver {
+/// (design §2.3). A question that is the user's alone is asked on the
+/// connection only when its `peer` is the user, as `Request::Answer`.
+fn approver(
+  s: Arc<Shared>,
+  tx: mpsc::UnboundedSender<Reply>,
+  waiting: Waiting,
+  peer: crate::peer::Peer,
+) -> Approver {
   let next = Arc::new(AtomicU64::new(1));
   Arc::new(move |req: ApprovalRequest| {
     let inline = crate::detached::Inline {
+      peer,
       tx: tx.clone(),
       waiting: waiting.clone(),
       id: next.fetch_add(1, Ordering::Relaxed),
@@ -6445,7 +6452,7 @@ where
           let (s, tx, waiting, steer) = (s.clone(), tx.clone(), waiting.clone(), steer.clone());
           s.chats.fetch_add(1, Ordering::SeqCst);
           running = Some(tokio::spawn(async move {
-            let approve = approver(s.clone(), tx.clone(), waiting);
+            let approve = approver(s.clone(), tx.clone(), waiting, peer);
             // Told from the connecting process, never from what it says.
             let user = crate::peer::is_the_user(&s, peer).await;
             let reply = chat(&s, req, &tx, approve, steer, owner_default, user)
@@ -8246,6 +8253,88 @@ mod browser_skill_tests {
 
     s.browsers.disconnect(&link);
     assert!(!has(&s), "disconnected again: not listed");
+    node.stop().await.unwrap();
+  }
+}
+
+/// Inline approvals on a chat's connection: a question that is the user's
+/// alone is offered there only when the peer is the user (issue yrvq).
+#[cfg(test)]
+mod inline_approval_tests {
+  use super::*;
+  use crate::peer::Peer;
+  use stitch_records::{Author, Draft, Ref, kinds};
+
+  #[tokio::test]
+  async fn a_users_alone_question_is_offered_inline_only_to_the_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+    crate::config::Config {
+      node: Some("laptop".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let root =
+      stitch_store::RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home)
+        .unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    let publish = |d: Draft| {
+      let id = root.publish(&me, d).unwrap().id;
+      s.state().index.lock().unwrap().refresh(&root).unwrap();
+      id
+    };
+    let thread = publish(Draft::new(kinds::THREAD, Author::user(me.clone())).unwrap());
+
+    // A socket peer that cannot be told is never the user.
+    let stranger = Peer::Process(None);
+    // (command, peer, user_only on the record, on the request, a review,
+    // offered inline)
+    for (command, peer, recorded, asked, review, offered) in [
+      ("ordinary", stranger, false, false, false, true),
+      ("asked", stranger, false, true, false, false),
+      ("review", stranger, false, false, true, false),
+      ("recorded", stranger, true, false, false, false),
+      ("the user's", Peer::App, true, true, false, true),
+    ] {
+      // The question is there, answered: the asking takes it up and
+      // returns once it has offered it inline, or not.
+      let mut draft = Draft::new(kinds::QUESTION, Author::node(me.clone()))
+        .unwrap()
+        .field("approval", true)
+        .unwrap()
+        .field("command", command)
+        .unwrap()
+        .reference("thread", Ref::to(thread.clone()))
+        .unwrap();
+      if recorded {
+        draft = draft.field("user_only", true).unwrap();
+      }
+      let question = publish(draft);
+      crate::detached::answer(&s, &question, Decision::allow()).unwrap();
+      let (tx, mut replies) = mpsc::unbounded_channel();
+      let waiting = Waiting::default();
+      let approve = approver(s.clone(), tx, waiting.clone(), peer);
+      let mut req = ApprovalRequest::new(thread.clone(), "main".into(), command.into());
+      req.user_only = asked;
+      req.review = review.then(Default::default);
+      assert!(approve(req).await.allow, "{command}");
+      let sent = matches!(replies.try_recv(), Ok(Reply::Approve { .. }));
+      assert_eq!(sent, offered, "{command}");
+      assert!(waiting.lock().unwrap().is_empty(), "{command}");
+    }
     node.stop().await.unwrap();
   }
 }

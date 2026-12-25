@@ -1015,6 +1015,9 @@ pub(crate) struct Inline {
   pub waiting: crate::node::Waiting,
   /// The approval's ID on that connection.
   pub id: u64,
+  /// Who is on that connection: what is the user's alone is asked there
+  /// only of the user (`peer::the_user_alone`).
+  pub peer: crate::peer::Peer,
 }
 
 /// What a question still open says when the loop that asked it stops.
@@ -1206,11 +1209,17 @@ async fn ask_and_wait_inner(
     Some(_) => open_questions(s, root, &req.thread)?,
     None => reusable_questions(s, root, &req.thread)?,
   };
+  // The user's alone by what is asked, or by the record taken up: told
+  // from what is in hand, so no failed lookup opens it.
+  let mut user_only = req.user_only || req.review.is_some();
   let question = match open
     .iter()
     .find(|q| question_matches_request(&q.fields, &req))
   {
-    Some(q) => q.id.clone(),
+    Some(q) => {
+      user_only |= q.fields.get("user_only").and_then(Value::as_bool) == Some(true);
+      q.id.clone()
+    }
     None => {
       // A thread resumed after a restart that asks something else than
       // before: what it asked then is moot.
@@ -1449,7 +1458,9 @@ async fn ask_and_wait_inner(
   // Asked on the client's connection too, while it is there.
   let mut decided = None;
   let mut _prompted = None;
-  if let Some(inline) = inline {
+  if let Some(inline) = inline
+    && (!user_only || crate::peer::the_user_alone(s, inline.peer).await.is_ok())
+  {
     let (answer, rx) = oneshot::channel();
     inline
       .waiting
