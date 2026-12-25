@@ -90,6 +90,8 @@ Each participant is an ordinary Stitch thread:
 - **Crash-safe and multi-node safe:** because `upto` lives in `P`'s own append-only segment, no separate cursor table can drift across syncs or restarts. Versioned `note` numbers (like `Part::Spoken.note`, §2.26) guarantee historical prompt bytes never change if the room instruction wording is refined later.
 - **Memory single-observation rule (edge talk #33):** Engram observes the room thread once. Fresh participant threads have `remember = false`, and on invited remembered threads Engram skips `Part::RoomTurn` exchanges so room messages and replies are never observed twice.
 
+- **Where the round runs** (2026-12-25): on the node it is typed into; on the room's own node when the user set one (Continue on…); and, typed into on a device that runs no programs (a phone), on the node most of its participants run on, so the round does not depend on the phone staying awake and in touch. Details in design §2.27.
+
 ### Turn-taking policies
 
 1. **Targeting (`@slug`):** if the user's message mentions `@slug` (or `@Name`), those participants are scheduled in mention order; otherwise all unmuted participants run in roster order.

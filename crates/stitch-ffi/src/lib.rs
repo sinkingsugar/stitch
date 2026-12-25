@@ -2515,7 +2515,8 @@ impl Stitch {
   /// The node that owns a thread nobody chose a node for, when it is
   /// another than this one: where what is typed here runs by default
   /// (design §2.7, "Continue on another node"), when it runs programs.
-  /// `None`: it is pinned (`runs_on`), or this node's own.
+  /// `None`: it is pinned (`runs_on`), or this node's own. For a room, the
+  /// node that runs a round typed here (§2.27), whoever wrote in it last.
   pub async fn owner_elsewhere(self: Arc<Self>, thread: String) -> Result<Option<String>> {
     let id: RecordId = thread.parse().map_err(StitchError::of)?;
     self

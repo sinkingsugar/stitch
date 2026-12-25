@@ -5016,9 +5016,11 @@ async fn chat_steered(
       attachments: atts,
       scope: crate::scopes::scoped(s, &scopes).await?,
       spoken,
-      from: end_user.map(|u| format!("end user {u}")),
+      from: end_user.as_ref().map(|u| format!("end user {u}")),
+      ..Default::default()
     };
-    return crate::rooms::chat(s, t, said, Some(tx), steer.clone()).await;
+    let not_user = !user || end_user.is_some();
+    return crate::rooms::typed(s, t, said, not_user, tx, steer).await;
   }
   // Typing into a conversation says the user read what was there (design
   // §2.25); an app's end user is not the user.
@@ -5103,6 +5105,7 @@ async fn chat_steered(
       // there cannot tell who typed it).
       not_user: !user || end_user.is_some(),
       patience: None,
+      round: None,
     };
     return crate::elsewhere::chat(s, t, &root, &node, typed, tx, steer).await;
   }
@@ -6044,7 +6047,8 @@ pub(crate) enum Question {
     assignment: Option<String>,
   },
   /// Stops the loop running on a thread here: the user stopped the turn
-  /// on the node that follows it. `Reply::Ok`.
+  /// on the node that follows it. For a room, its round; a message of one
+  /// this node runs (its assignment) may be named instead. `Reply::Ok`.
   Interrupt(String),
   /// Whether this node runs programs (shells): a thread can be set to run
   /// on it (design §2.7, "Continue on another node"). `Reply::Lines`:
@@ -6134,6 +6138,11 @@ pub(crate) enum Question {
   /// Remove transient blobs that `TransferStage` newly added to this node's
   /// blob store (`transfer::answer_cleanup`): `Reply::Ok`.
   TransferCleanup { hashes: Vec<[u8; 32]> },
+  /// Whether this node runs a room's round for another (design §2.27, an
+  /// assignment with `room_round`): `Reply::Lines`, `yes`, or `no` and why
+  /// (it runs no programs). A node from before the question would leave the
+  /// message untaken.
+  RoomRounds,
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -6204,6 +6213,7 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
       .await
     }
     Ok(Question::TransferCleanup { hashes }) => crate::transfer::answer_cleanup(s, &hashes),
+    Ok(Question::RoomRounds) => crate::elsewhere::answer_rounds(s),
     Err(e) => Reply::Error(format!("a question this node does not know: {e}")),
   };
   postcard::to_stdvec(&reply).unwrap_or_default()
@@ -7158,20 +7168,20 @@ where
         .map_err(Error::from)
         .and_then(|t| crate::rewind::rewind(s, &t, upto.as_deref()))
         .map(|()| Reply::Ok),
-      Request::Cancel { thread } => thread
-        .parse::<RecordId>()
-        .map_err(Error::from)
-        .and_then(|t| {
-          // A room's round, or a participant speaking in one, stops here.
-          if s.rooms.cancel(&t) {
-            return Ok(());
-          }
-          if crate::rooms::is_room_here(s, &t) {
-            return Err(Error::Config(format!("no round runs in room {t} here")));
-          }
-          crate::detached::cancel(s, &t, &format!("Cancel from {}", crate::peer::describe(peer)))
-        })
-        .map(|()| Reply::Ok),
+      Request::Cancel { thread } => async {
+        let t: RecordId = thread.parse()?;
+        // A room's round, or a participant speaking in one, stops here, or
+        // on the node that runs the round.
+        if s.rooms.cancel(&t) || crate::rooms::cancel_there(s, &t).await {
+          return Ok(Reply::Ok);
+        }
+        if crate::rooms::is_room_here(s, &t) {
+          return Err(Error::Config(format!("no round runs in room {t} here")));
+        }
+        crate::detached::cancel(s, &t, &format!("Cancel from {}", crate::peer::describe(peer)))
+          .map(|()| Reply::Ok)
+      }
+      .await,
       Request::RoomCreate {
         title,
         place,

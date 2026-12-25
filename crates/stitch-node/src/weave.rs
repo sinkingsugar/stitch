@@ -1891,7 +1891,7 @@ pub(crate) async fn send_as(
     crate::selfimprove::may_send(s, f, thread)?;
   }
   // A room: its participants answer there (design §2.27); a round runs
-  // on it here, or the one running takes it.
+  // on it here, or the one running takes it, or on the node that hosts it.
   if crate::rooms::is_room_here(s, thread) {
     let said = crate::rooms::Said {
       text: message.to_owned(),
@@ -1903,14 +1903,45 @@ pub(crate) async fn send_as(
         (None, Some(f)) => Some(format!("thread {f}")),
         (None, None) => None,
       },
+      ..Default::default()
     };
-    let how = crate::rooms::send(s, thread, said).await?;
-    let sent = if how.starts_with("taken") {
-      Sent::Woven
-    } else {
-      Sent::Turn
-    };
-    return Ok((s.state().node.to_string(), sent));
+    // Decided again when the room is moved or compacted meanwhile.
+    for _ in 0..3 {
+      let thread = &crate::fork::current(s, thread);
+      let (host, stand) = crate::rooms::host(s, thread).await;
+      let Some(host) = host else {
+        let said = crate::rooms::Said {
+          stand: Some(stand),
+          ..said.clone()
+        };
+        match crate::rooms::send(s, thread, said).await? {
+          Some(how) if how.starts_with("taken") => {
+            return Ok((s.state().node.to_string(), Sent::Woven));
+          }
+          Some(_) => return Ok((s.state().node.to_string(), Sent::Turn)),
+          None => continue,
+        }
+      };
+      if said.from.is_none() {
+        crate::meta::read_on_send(s, thread);
+      }
+      if host.reached {
+        crate::rooms::settle_with(s, thread, &host.node).await;
+      }
+      let (root, _) = s.thread_place(thread)?;
+      let round = ForRound {
+        from: said.from.as_deref(),
+        scopes,
+        ..Default::default()
+      };
+      let given = crate::rooms::give(s, thread, &host.node, &stand, || {
+        forward_round(s, &root, &host.node, thread, message, round)
+      })?;
+      if given.is_some() {
+        return Ok((host.node, Sent::Passed));
+      }
+    }
+    return Err(crate::rooms::being_moved(thread));
   }
   // The user typing says they read what was there (design §2.25).
   if from.is_none() && label.is_none() {
@@ -2040,6 +2071,110 @@ pub(crate) fn forward(
   let (s, o) = (s.clone(), owner.to_owned());
   tokio::spawn(async move { nudge(&s, &o, None).await });
   Ok(id)
+}
+
+/// What a message for a room carries beside its text (`forward_round`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ForRound<'a> {
+  /// Who it is from, when not the user (`thread <id>`, `end user <name>`).
+  pub(crate) from: Option<&'a str>,
+  pub(crate) attachments: &'a [stitch_records::Attachment],
+  pub(crate) scopes: &'a [crate::api::ScopeTarget],
+  /// Said in a voice call.
+  pub(crate) spoken: bool,
+  /// Not the user's own. A room lifts no taint for anyone, wherever its
+  /// round runs, so nothing reads it today: it is kept as said, for a node
+  /// that would.
+  pub(crate) not_user: bool,
+}
+
+/// A message for a room whose round runs on another node (`host`, design
+/// §2.27): an assignment of its own form (`room_round`), which that node
+/// takes by running the round (`rooms::take_round`). It has no `node`,
+/// `thread` nor `continue`, which a build from before it reads: a message
+/// to continue a thread would run a model on the room itself, and one
+/// without `continue` would start a thread under the room's ID where the
+/// room is not synced yet. Such a build does not see it is for it.
+pub(crate) fn forward_round(
+  s: &Arc<Shared>,
+  root: &stitch_store::RecordRoot,
+  host: &str,
+  room: &RecordId,
+  message: &str,
+  round: ForRound<'_>,
+) -> Result<RecordId> {
+  let state = s.state();
+  let mut draft = Draft::new(kinds::ASSIGNMENT, Author::user(state.node.clone()))?
+    .body(format!("# {}\n", one_line(message)))
+    .field("room_round", true)?
+    .field("host", host)?
+    .field("room", room.as_str())?
+    .field("goal", message)?
+    // It goes with the room when that is deleted.
+    .reference("thread", Ref::to(room.clone()))?;
+  let ctx = ChatContext {
+    node: &state.node,
+    root,
+    index: &state.index,
+    blobs: &state.blobs,
+  };
+  // The room as it stands here, which the host has first.
+  if let Some(head) = chat::line_head(&ctx, room)? {
+    draft = draft.field("after", head.as_str())?;
+  }
+  if !crate::meta::can_run_programs() {
+    draft = draft.field("by_owner", true)?;
+  }
+  if let Some(f) = round.from {
+    draft = draft.field("from", f)?;
+  }
+  if round.spoken {
+    draft = draft.field("spoken", true)?;
+  }
+  if round.not_user {
+    draft = draft.field("not_user", true)?;
+  }
+  if !round.scopes.is_empty() {
+    draft = draft.field("scopes", crate::scopes::field(round.scopes))?;
+  }
+  for a in round.attachments {
+    draft = draft.attach(a.clone());
+  }
+  let id = publish(s, root, draft)?;
+  let (s, o) = (s.clone(), host.to_owned());
+  tokio::spawn(async move { nudge(&s, &o, None).await });
+  Ok(id)
+}
+
+/// Writes that this node took `assignment`, a message.
+pub(crate) fn taken(
+  s: &Shared,
+  root: &stitch_store::RecordRoot,
+  assignment: &RecordId,
+) -> Result<()> {
+  let node = s.state().node.clone();
+  let claim = Draft::new(kinds::CLAIM, Author::node(node.clone()))?
+    .reference("claims", Ref::to(assignment.clone()))?
+    .body(format!("# taken by {node}\n"));
+  publish(s, root, claim)?;
+  Ok(())
+}
+
+/// Writes that the round this node ran on `assignment`, a room's message,
+/// is over: a second claim on it, `ended`. Written too for a node that is
+/// gone, by the one the user moves the room on (`rooms::move_to`).
+pub(crate) fn ended(
+  s: &Shared,
+  root: &stitch_store::RecordRoot,
+  assignment: &RecordId,
+) -> Result<()> {
+  let node = s.state().node.clone();
+  let claim = Draft::new(kinds::CLAIM, Author::node(node.clone()))?
+    .field("ended", true)?
+    .reference("claims", Ref::to(assignment.clone()))?
+    .body(format!("# ended by {node}\n"));
+  publish(s, root, claim)?;
+  Ok(())
 }
 
 /// A message the user typed into a thread on one node, for the node it
@@ -2634,7 +2769,8 @@ pub(crate) fn owner_elsewhere(s: &Shared, thread: &RecordId) -> Option<String> {
 }
 
 /// `owner_elsewhere` from an index, for the node named `me` (the app reads
-/// it to say where an unpinned thread's turns run).
+/// it to say where an unpinned thread's turns run). For a room: the node
+/// that runs a round typed here (`rooms::host_in`), whoever wrote it last.
 pub fn owner_elsewhere_in(
   index: &stitch_store::Index,
   thread: &RecordId,
@@ -2642,6 +2778,9 @@ pub fn owner_elsewhere_in(
 ) -> Option<String> {
   if run_choice(index, thread).is_some() {
     return None;
+  }
+  if crate::rooms::is_room(index, thread) {
+    return crate::rooms::host_in(index, thread, me);
   }
   let started = index.record(thread).ok().flatten()?.node.to_string();
   let owner = runner_in(index, thread, &started);
@@ -2679,13 +2818,20 @@ pub(crate) async fn run_on(
     }
   }
   let (root, _) = s.thread_place(thread)?;
-  crate::meta::set(
-    s,
-    thread,
-    RUNS_ON,
-    toml::Value::String(node.unwrap_or("").to_owned()),
-    Author::user(s.state().node.clone()),
-  )?;
+  let set = || {
+    crate::meta::set(
+      s,
+      thread,
+      RUNS_ON,
+      toml::Value::String(node.unwrap_or("").to_owned()),
+      Author::user(s.state().node.clone()),
+    )
+  };
+  if crate::rooms::is_room_here(s, thread) {
+    crate::rooms::move_to(s, thread, node, set).await?;
+  } else {
+    set()?;
+  }
   // Every node knows at once, the one named first.
   let repo = root.repo().clone();
   {
@@ -2704,7 +2850,21 @@ pub(crate) async fn run_on(
     ),
     _ => String::new(),
   };
+  let room = crate::rooms::is_room_here(s, thread);
   let said = match node {
+    Some(n) if room && n == me => format!(
+      "Room {thread} runs on {n} (this node): messages typed into it on any node have their \
+       round run here, and those nodes follow it live. Each participant still runs where it is \
+       set to."
+    ),
+    Some(n) if room => format!(
+      "Room {thread} now runs on {n}: what you type into it has its round run there, streamed \
+       here, and goes on without this node. Each participant still runs where it is set to. \
+       `/run-on here` (Continue here) brings it back."
+    ),
+    None if room => {
+      format!("Room {thread} runs here again: a message's round runs on the node it is typed into.")
+    }
     Some(n) if n == me => format!(
       "Thread {thread} runs on {n} (this node): messages typed into it on any node run here, and \
        those nodes follow its turns live. `/run-on here` there (Continue here) takes it back."
@@ -2823,7 +2983,12 @@ pub(crate) async fn claim_all(s: &Arc<Shared>) {
       .records(Some(kinds::ASSIGNMENT))
       .unwrap_or_default()
       .into_iter()
-      .filter(|a| a.fields.get("node").and_then(Value::as_str) == Some(me.as_str()))
+      .filter(|a| {
+        // A room's round names the node that runs it apart (`forward_round`).
+        ["node", "host"]
+          .iter()
+          .any(|k| a.fields.get(*k).and_then(Value::as_str) == Some(me.as_str()))
+      })
       .filter(|a| {
         // Taken: a thread started for it, or a claim on it.
         index
@@ -2862,6 +3027,9 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     return Ok(());
   };
   let record = root.read_record(&a.id)?;
+  if record.field_bool("room_round") == Some(true) {
+    return crate::rooms::take_round(s, &root, &a.id, &record);
+  }
   let to = record.refs.first("reports-to").map(|r| r.id.clone());
   let goal = record.field_str("goal").unwrap_or("").to_owned();
   let Some(thread) = record
@@ -2890,10 +3058,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     {
       return Ok(());
     }
-    let claim = Draft::new(kinds::CLAIM, Author::node(state.node.clone()))?
-      .reference("claims", Ref::to(a.id.clone()))?
-      .body(format!("# taken by {}\n", state.node));
-    publish(s, &root, claim)?;
+    taken(s, &root, &a.id)?;
     let label = match record.field_str("from") {
       Some(f) if f == crate::loose::FROM => f.to_owned(),
       _ => to
@@ -4135,7 +4300,12 @@ pub(crate) fn row_in(
     .or(row.title.clone())
     .unwrap_or_default();
   row.detached = record.fields.get("detached").and_then(Value::as_bool) == Some(true);
-  row.node = runner(s, id, &record.node);
+  // A room's rounds: where one typed here runs.
+  row.node = if record.fields.get("room") == Some(&Value::Bool(true)) {
+    crate::rooms::host_elsewhere(s, id).unwrap_or_else(|| here.clone())
+  } else {
+    runner(s, id, &record.node)
+  };
   row.started_on = record.node.to_string();
   row.started = Some(record.created);
   if let Ok((root, place)) = s.thread_place_in(id, places) {

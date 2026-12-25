@@ -110,6 +110,9 @@ struct Feed {
   queued: usize,
   /// The assignments the running loop took.
   serving: Vec<String>,
+  /// Those taken whose end is told by `done` alone, whatever loop begins
+  /// or ends meanwhile (a room's round: `Live::take`).
+  held: Vec<String>,
   /// Those whose turn ended.
   done: VecDeque<String>,
   last: Option<Instant>,
@@ -159,8 +162,12 @@ impl Live {
       let mut feeds = self.feeds.lock().expect("live lock");
       // Feeds of threads long idle go (they are only for following).
       if feeds.len() > 64 {
-        feeds
-          .retain(|_, f| f.loops > 0 || f.queued > 0 || f.last.is_none_or(|l| l.elapsed() < IDLE));
+        feeds.retain(|_, f| {
+          f.loops > 0
+            || f.queued > 0
+            || !f.held.is_empty()
+            || f.last.is_none_or(|l| l.elapsed() < IDLE)
+        });
       }
       let f = feeds.entry(thread.to_owned()).or_default();
       match &e {
@@ -269,12 +276,28 @@ impl Live {
     self.changed.notify_waiters();
   }
 
+  /// `assignment` (a message for a room, whose round this node runs) was
+  /// taken: `done` ends it, not the end of whatever loop runs on `thread`
+  /// now, which may be the round before it.
+  pub(crate) fn take(&self, thread: &str, assignment: &str) {
+    {
+      let mut feeds = self.feeds.lock().expect("live lock");
+      let f = feeds.entry(thread.to_owned()).or_default();
+      if !f.held.iter().any(|a| a == assignment) {
+        f.held.push(assignment.to_owned());
+      }
+      f.last = Some(Instant::now());
+    }
+    self.changed.notify_waiters();
+  }
+
   /// `assignment` ran no turn, or its turn is over, whatever runs.
   pub(crate) fn done(&self, thread: &str, assignment: &str) {
     {
       let mut feeds = self.feeds.lock().expect("live lock");
       let f = feeds.entry(thread.to_owned()).or_default();
       f.serving.retain(|a| a != assignment);
+      f.held.retain(|a| a != assignment);
       f.finish(assignment.to_owned());
     }
     self.changed.notify_waiters();
@@ -301,14 +324,14 @@ impl Live {
       }
     };
     let done = assignment.is_some_and(|a| f.done.iter().any(|d| d == a));
-    let taken = done || assignment.is_some_and(|a| f.serving.iter().any(|s| s == a));
+    let taken = done || assignment.is_some_and(|a| f.serving.iter().chain(&f.held).any(|s| s == a));
     Followed {
       next,
       events,
       gap,
       taken,
       done,
-      running: f.loops > 0,
+      running: f.loops > 0 || !f.held.is_empty(),
     }
   }
 
@@ -401,6 +424,21 @@ mod tests {
       .follow("t", Some(f.next), None, Duration::from_millis(50))
       .await;
     assert!(f2.events.is_empty() && !f2.gap);
+  }
+
+  /// A room's round is taken before its loop begins, and the end of the
+  /// round before it is not its own.
+  #[tokio::test]
+  async fn an_assignment_taken_ends_when_told_only() {
+    let live = Live::default();
+    live.begin("r");
+    live.take("r", "a1");
+    live.end("r");
+    let f = live.follow("r", None, Some("a1"), Duration::ZERO).await;
+    assert!(f.taken && !f.done && f.running);
+    live.done("r", "a1");
+    let f = live.follow("r", None, Some("a1"), Duration::ZERO).await;
+    assert!(f.taken && f.done && !f.running);
   }
 
   #[tokio::test]

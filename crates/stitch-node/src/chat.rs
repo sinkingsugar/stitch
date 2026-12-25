@@ -2465,17 +2465,8 @@ pub(crate) fn write_unrun(
 
 /// Appends messages to a thread with no model call (a room's, design
 /// §2.27): `build` gets the number of the thread's last message and makes
-/// them; their IDs.
-pub(crate) fn append_messages(
-  ctx: &ChatContext<'_>,
-  thread: &RecordId,
-  build: impl FnOnce(usize) -> Vec<Msg>,
-) -> Result<Vec<String>> {
-  append_messages_and(ctx, thread, build, Vec::new())
-}
-
-/// `append_messages`, with `then` after them in the same step (a room's
-/// owed reply written with the event that settles it, design §2.27).
+/// them; their IDs. With `then` after them in the same step (an owed reply
+/// written with the event that settles it).
 pub(crate) fn append_messages_and(
   ctx: &ChatContext<'_>,
   thread: &RecordId,

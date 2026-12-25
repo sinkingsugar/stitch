@@ -454,7 +454,6 @@ fn unique_slug(base: &str, taken: &[Member]) -> String {
 // What runs.
 
 /// The rounds running here, by room.
-#[derive(Default)]
 pub(crate) struct Rooms {
   runs: std::sync::Mutex<HashMap<String, Arc<Run>>>,
   /// The questions whose note is written in their room (`note_question`):
@@ -463,6 +462,50 @@ pub(crate) struct Rooms {
   /// The rooms owed a reply this node relayed for (`Owed`): settled after
   /// each sync.
   owed: std::sync::Mutex<HashSet<String>>,
+  /// Nodes that said they run no programs, or that are not the user's any
+  /// more: they host no room's round (`host_elsewhere`).
+  unfit: std::sync::Mutex<HashSet<String>>,
+  /// By room, the line its messages from other nodes wait in until a round
+  /// has them, in the order they were taken (`take_round`).
+  lines: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+  /// The messages from other nodes this one took and has not done with, by
+  /// assignment. Locked after `runs`, when both are.
+  hosted: std::sync::Mutex<HashMap<String, Taken>>,
+  /// Held, with nothing waited for, while a round is let begin here, a
+  /// message is given to another node, or the room is moved: each only as
+  /// the room still stands as it was when that was decided (`Stand`).
+  /// Locked before the others.
+  moves: std::sync::Mutex<()>,
+  /// The rooms being compacted here: nothing is begun in them, nor given
+  /// for them (`Compacting`). Changed under `moves`.
+  compacting: std::sync::Mutex<HashSet<String>>,
+  /// This run of the node, among all (`OpenRound::run`).
+  run: String,
+}
+
+/// A message from another node, while this one has it (`Hosted`).
+struct Taken {
+  room: RecordId,
+  /// The run that has it, joined or its own, once one does.
+  run: Option<Arc<Run>>,
+  /// The user stopped it before a run had it: written, not answered.
+  stopped: bool,
+}
+
+impl Default for Rooms {
+  fn default() -> Self {
+    Rooms {
+      runs: Default::default(),
+      noted: Default::default(),
+      owed: Default::default(),
+      unfit: Default::default(),
+      lines: Default::default(),
+      hosted: Default::default(),
+      moves: Default::default(),
+      compacting: Default::default(),
+      run: jiff::Timestamp::now().as_nanosecond().to_string(),
+    }
+  }
 }
 
 /// A room's rounds running here (one coordinator per room).
@@ -485,11 +528,34 @@ pub(crate) struct Run {
   /// Nodes waited for in vain (`PATIENCE`) and not reached since: their
   /// other participants are not waited for as long again.
   away: std::sync::Mutex<HashSet<String>>,
+  /// Run for the node named, which runs no programs (`Said::by_owner`).
+  by_owner: Option<String>,
 }
 
 impl Run {
+  fn new(steer: chat::Steer, by_owner: Option<String>) -> Run {
+    let (done, _) = tokio::sync::watch::channel(false);
+    Run {
+      steer,
+      pending: Default::default(),
+      handoffs: Default::default(),
+      done,
+      speaking: Default::default(),
+      away: Default::default(),
+      by_owner,
+    }
+  }
+
   fn interrupted(&self) -> bool {
     self.steer.interrupted()
+  }
+
+  /// Stops it, and every participant speaking in it.
+  fn stop(&self) {
+    self.steer.interrupt();
+    for st in self.speaking.lock().expect("speaking lock").values() {
+      st.interrupt();
+    }
   }
 
   /// Whether a user message waits for the round to take it.
@@ -525,18 +591,12 @@ async fn take_pending(
   if said.is_empty() && woven.is_empty() {
     return false;
   }
-  let node = s.state().node.clone();
-  let mut drafts = Vec::new();
+  let mut all = Vec::new();
   let mut notes = Vec::new();
   let mut ids = Vec::new();
-  for m in &said {
-    drafts.push(MsgDraft {
-      role: Role::User,
-      from: m.from.clone().unwrap_or_else(|| format!("user@{node}")),
-      model: None,
-      parts: user_parts(m),
-    });
+  for m in said {
     notes.push(m.text.clone());
+    all.push(m);
   }
   for i in woven {
     match i.id {
@@ -544,21 +604,15 @@ async fn take_pending(
       None if i.relayed.is_some() => {}
       None => notes.push(i.text.clone()),
     }
-    let m = Said {
+    all.push(Said {
       text: i.text,
       attachments: i.attachments,
       scope: i.scope,
-      spoken: false,
       from: i.from,
-    };
-    drafts.push(MsgDraft {
-      role: Role::User,
-      from: m.from.clone().unwrap_or_else(|| format!("user@{node}")),
-      model: None,
-      parts: user_parts(&m),
+      ..Said::default()
     });
   }
-  if let Err(e) = write(s, room, drafts).await {
+  if let Err(e) = write_said(s, room, all).await {
     out.note(format!("[The room could not take your message: {e}.]"));
     return false;
   }
@@ -583,18 +637,87 @@ impl Rooms {
       .contains_key(room.as_str())
   }
 
-  /// Stops the room's round (every participant speaking in it), or one
+  /// Whether a round runs on `room` here, or is about to: a message from
+  /// another node is taken and not written yet.
+  pub(crate) fn busy(&self, room: &RecordId) -> bool {
+    let hosted = self.hosted.lock().expect("hosted lock");
+    let taken = hosted.values().any(|t| t.room == *room);
+    drop(hosted);
+    taken || self.running(room)
+  }
+
+  /// Whether this node has `assignment`, a message from another.
+  fn has(&self, assignment: &str) -> bool {
+    let hosted = self.hosted.lock().expect("hosted lock");
+    hosted.contains_key(assignment)
+  }
+
+  /// Whether `assignment` was stopped before a run had it.
+  fn stopped(&self, assignment: &str) -> bool {
+    let hosted = self.hosted.lock().expect("hosted lock");
+    hosted
+      .get(assignment)
+      .is_some_and(|t| t.stopped && t.run.is_none())
+  }
+
+  /// `run` has `assignment` from now; `false`: stopped before, it does not.
+  /// Called with `runs` locked.
+  fn belongs(&self, assignment: &str, run: &Arc<Run>) -> bool {
+    let mut hosted = self.hosted.lock().expect("hosted lock");
+    let Some(t) = hosted.get_mut(assignment) else {
+      return true;
+    };
+    if t.stopped {
+      return false;
+    }
+    t.run = Some(run.clone());
+    true
+  }
+
+  /// The user stopped `assignment`, a message from another node
+  /// (`Question::Interrupt`): the round that has it stops, while it still
+  /// is the room's; one that is over stops nothing, whatever runs since. No
+  /// round has it yet: it alone is written with no answer. Whether this
+  /// node has it.
+  pub(crate) fn stop_message(&self, assignment: &str) -> bool {
+    let (room, run) = {
+      let mut hosted = self.hosted.lock().expect("hosted lock");
+      let Some(t) = hosted.get_mut(assignment) else {
+        return false;
+      };
+      let Some(run) = t.run.clone() else {
+        t.stopped = true;
+        return true;
+      };
+      (t.room.clone(), run)
+    };
+    let runs = self.runs.lock().expect("rooms lock");
+    if runs
+      .get(room.as_str())
+      .is_some_and(|r| Arc::ptr_eq(r, &run))
+    {
+      run.stop();
+    }
+    true
+  }
+
+  /// Stops the room's round (every participant speaking in it), and those
+  /// of messages from other nodes that have not begun; or one
   /// participant's turn in a round; whether anything ran.
   pub(crate) fn cancel(&self, thread: &RecordId) -> bool {
+    let mut waiting = false;
     let runs = self.runs.lock().expect("rooms lock");
-    if let Some(run) = runs.get(thread.as_str()) {
-      run.steer.interrupt();
-      for st in run.speaking.lock().expect("speaking lock").values() {
-        st.interrupt();
+    for t in self.hosted.lock().expect("hosted lock").values_mut() {
+      if t.room == *thread && t.run.is_none() {
+        t.stopped = true;
+        waiting = true;
       }
+    }
+    if let Some(run) = runs.get(thread.as_str()) {
+      run.stop();
       return true;
     }
-    let mut any = false;
+    let mut any = waiting;
     for run in runs.values() {
       if let Some(st) = run
         .speaking
@@ -692,6 +815,14 @@ pub(crate) struct Said {
   pub spoken: bool,
   /// Who it is from (`user@<node>`, `thread <id>`).
   pub from: Option<String>,
+  /// The assignment that brought it, typed on another node (`take_round`).
+  pub round: Option<RecordId>,
+  /// The node it was typed on, when that one runs no programs: each
+  /// participant with no node chosen runs on its owner, as it would from
+  /// there, not where the round does.
+  pub by_owner: Option<String>,
+  /// How the room stood when its round was decided to run here (`host`).
+  pub stand: Option<Stand>,
 }
 
 fn ctx_of<'a>(s: &'a Shared, root: &'a stitch_store::RecordRoot) -> ChatContext<'a> {
@@ -704,13 +835,57 @@ fn ctx_of<'a>(s: &'a Shared, root: &'a stitch_store::RecordRoot) -> ChatContext<
   }
 }
 
+/// Appends the user's messages to a room, each that came from another node
+/// with the event that says so (`ROUND_EVENT`), then its claim.
+async fn write_said(s: &Arc<Shared>, room: &RecordId, said: Vec<Said>) -> Result<()> {
+  let node = s.state().node.clone();
+  let drafts = said
+    .iter()
+    .map(|m| MsgDraft {
+      role: Role::User,
+      from: m.from.clone().unwrap_or_else(|| format!("user@{node}")),
+      model: None,
+      parts: user_parts(m),
+    })
+    .collect();
+  let rounds: Vec<RecordId> = said.into_iter().filter_map(|m| m.round).collect();
+  let events = rounds
+    .iter()
+    .map(|a| {
+      Event::Other(json!({
+        "t": ROUND_EVENT,
+        "at": jiff::Timestamp::now().to_string(),
+        "assignment": a.to_string(),
+      }))
+    })
+    .collect();
+  write_and(s, room, drafts, events).await?;
+  let (root, _) = s.thread_place(room)?;
+  for a in rounds {
+    if let Err(e) = crate::weave::taken(s, &root, &a) {
+      eprintln!("room {room}: {a} not claimed: {e}");
+    }
+  }
+  Ok(())
+}
+
 /// Appends messages to a room, under its lock.
 async fn write(s: &Arc<Shared>, room: &RecordId, msgs: Vec<MsgDraft>) -> Result<Vec<String>> {
+  write_and(s, room, msgs, Vec::new()).await
+}
+
+/// `write`, with `then` after them in the same step.
+async fn write_and(
+  s: &Arc<Shared>,
+  room: &RecordId,
+  msgs: Vec<MsgDraft>,
+  then: Vec<Event>,
+) -> Result<Vec<String>> {
   let lock = s.detached.locks.of(room);
   let _held = lock.lock().await;
   let (root, _) = s.thread_place(room)?;
   let ctx = ctx_of(s, &root);
-  let ids = chat::append_messages(&ctx, room, |n| {
+  let build = |n: usize| {
     msgs
       .into_iter()
       .enumerate()
@@ -724,7 +899,8 @@ async fn write(s: &Arc<Shared>, room: &RecordId, msgs: Vec<MsgDraft>) -> Result<
         native: None,
       })
       .collect()
-  })?;
+  };
+  let ids = chat::append_messages_and(&ctx, room, build, then)?;
   s.apps.live.bump(&["threads"]);
   Ok(ids)
 }
@@ -766,7 +942,11 @@ fn user_parts(said: &Said) -> Vec<Part> {
 /// round runs here, written when it takes it, after the participant
 /// speaking now, and a round of its own runs on it. With `tx`, a
 /// chat: the round's events stream to it and its reply is `ChatDone`; a
-/// message that went into a running round ends with it (`woven`).
+/// message that went into a running round ends with it (`woven`). One from
+/// another node stopped before a round had it is left to `take_round`
+/// (`STOPPED`), not written; one typed here into
+/// a room moved since its round was decided is its caller's to decide again
+/// (`MOVED`).
 pub(crate) async fn chat(
   s: &Arc<Shared>,
   room: &RecordId,
@@ -774,14 +954,7 @@ pub(crate) async fn chat(
   tx: Option<&mpsc::UnboundedSender<Reply>>,
   steer: chat::Steer,
 ) -> Result<Reply> {
-  if said.text.trim().is_empty() && said.attachments.is_empty() && said.scope.is_none() {
-    return Err(Error::Config("message is empty".into()));
-  }
-  if roster(&s.state().index.lock().expect("index lock"), room).is_empty() {
-    return Err(Error::Config(format!(
-      "room {room} has no participants: add one (`stitch room set {room} --add <model>`)"
-    )));
-  }
+  check(s, room, &said)?;
   if let Some(tx) = tx {
     let _ = tx.send(Reply::Thread(room.to_string()));
   }
@@ -796,40 +969,55 @@ pub(crate) async fn chat(
   // A round runs here: it takes the message after the participant
   // speaking now, and writes it then (not now: that participant's reply,
   // which never saw it, would land after it).
-  let parts = user_parts(&said);
   let text = said.text.clone();
+  let hosted = said.round.is_some();
   let joined = {
+    let _moves = s.rooms.moves.lock().expect("moves lock");
+    let moved = said
+      .stand
+      .as_ref()
+      .is_some_and(|stand| !stand.holds(s, room, None));
     let mut runs = s.rooms.runs.lock().expect("rooms lock");
     match runs.get(room.as_str()) {
-      Some(run) => {
-        run.pending.lock().expect("pending lock").push(said);
-        Err(run.done.subscribe())
-      }
+      Some(run) => match &said.round {
+        Some(a) if !s.rooms.belongs(a.as_str(), run) => Err(STOPPED),
+        _ => {
+          run.pending.lock().expect("pending lock").push(said);
+          Ok(Err(run.done.subscribe()))
+        }
+      },
+      None if moved => Err(MOVED),
       None => {
-        let (done, _) = tokio::sync::watch::channel(false);
-        let run = Arc::new(Run {
-          steer,
-          pending: Default::default(),
-          handoffs: Default::default(),
-          done,
-          speaking: Default::default(),
-          away: Default::default(),
-        });
-        runs.insert(room.to_string(), run.clone());
-        Ok(run)
+        let run = Arc::new(Run::new(steer, said.by_owner.clone()));
+        match &said.round {
+          Some(a) if !s.rooms.belongs(a.as_str(), &run) => Err(STOPPED),
+          _ => {
+            runs.insert(room.to_string(), run.clone());
+            Ok(Ok((run, said)))
+          }
+        }
       }
     }
   };
-  let run = match joined {
+  // Said with no lock held: it reads the index.
+  let joined = match joined {
+    Ok(joined) => joined,
+    Err(left) => return Ok(chat_done(s, room, left, &Totals::default())),
+  };
+  let (run, said) = match joined {
     Ok(run) => run,
     Err(mut done) => {
       let Some(tx) = tx else {
         // Sent, not typed: nobody follows it.
         return Ok(chat_done(s, room, "woven", &Totals::default()));
       };
-      let _ = tx.send(Reply::Note(
-        "[The room's round takes your message after the participant speaking now.]".into(),
-      ));
+      let note = "[The room's round takes your message after the participant speaking now.]";
+      let _ = tx.send(Reply::Note(note.into()));
+      if hosted {
+        // Its follower reads the feed.
+        s.live
+          .push(room.as_str(), crate::live::LiveEvent::Note(note.into()));
+      }
       while !*done.borrow() {
         if done.changed().await.is_err() {
           break;
@@ -844,20 +1032,11 @@ pub(crate) async fn chat(
     room: room.to_string(),
     run: run.clone(),
   };
+  catch_up(s, room).await;
   // A reply owed from an earlier round comes before this message, so
   // everyone's relay has it in its place (design §2.27, owed replies).
   settle(s, room, true).await;
-  write(
-    s,
-    room,
-    vec![MsgDraft {
-      role: Role::User,
-      from: from.clone(),
-      model: None,
-      parts,
-    }],
-  )
-  .await?;
+  write_said(s, room, vec![said]).await?;
   let totals = drive(s, room, &run, tx, first.then_some(text), Round::User).await;
   let stop = if run.interrupted() {
     "interrupted"
@@ -866,6 +1045,59 @@ pub(crate) async fn chat(
   };
   drop(listed);
   Ok(chat_done(s, room, stop, &totals))
+}
+
+/// `chat` left a message: stopped before a round had it.
+const STOPPED: &str = "stopped";
+/// `chat` left a message, or none was given to another node: the room does
+/// not stand as it did when where its round runs was decided.
+pub(crate) const MOVED: &str = "moved";
+
+/// Another node wrote in the room last (a round it ran, a participant's
+/// note): its latest first, so what is written here continues the room, not
+/// forks it.
+async fn catch_up(s: &Arc<Shared>, room: &RecordId) {
+  if newest_segment(s, room).is_some_and(|h| h.node() != s.state().node.as_str()) {
+    crate::weave::catch_up(s, room, true).await;
+  }
+}
+
+/// Writes a message no round answers, as the room's only writer: `false`,
+/// not written, while a round runs. One typed meanwhile waits for it, and
+/// has its round after.
+async fn write_unanswered(s: &Arc<Shared>, room: &RecordId, said: Said) -> Result<bool> {
+  let run = Arc::new(Run::new(chat::Steer::open(), None));
+  {
+    let mut runs = s.rooms.runs.lock().expect("rooms lock");
+    if runs.contains_key(room.as_str()) {
+      return Ok(false);
+    }
+    runs.insert(room.to_string(), run.clone());
+  }
+  let _listed = Listed {
+    s: s.clone(),
+    room: room.to_string(),
+    run: run.clone(),
+  };
+  catch_up(s, room).await;
+  write_said(s, room, vec![said]).await?;
+  let more = {
+    let mut runs = s.rooms.runs.lock().expect("rooms lock");
+    let more = run.has_pending();
+    if !more {
+      runs.remove(room.as_str());
+    }
+    more
+  };
+  let out = Out {
+    s: s.clone(),
+    room: room.to_string(),
+    tx: None,
+  };
+  if more && take_pending(s, room, &run, &out, true).await {
+    drive(s, room, &run, None, None, Round::User).await;
+  }
+  Ok(true)
 }
 
 fn has_replies(s: &Shared, room: &RecordId) -> bool {
@@ -945,10 +1177,14 @@ impl Out {
     }
   }
 
-  /// A participant's event, streamed (`live`: to the chat too).
+  /// A participant's event, streamed (`live`; a council's reply comes
+  /// whole, `text`: several at once read as nothing, in the feed too).
   fn event(&self, e: &ChatEvent, live: bool) {
+    if !live {
+      return;
+    }
     self.s.live.event(&self.room, e);
-    let Some(tx) = self.tx.as_ref().filter(|_| live) else {
+    let Some(tx) = &self.tx else {
       return;
     };
     let _ = match e {
@@ -967,6 +1203,10 @@ impl Out {
   }
 
   fn text(&self, t: &str) {
+    self
+      .s
+      .live
+      .push(&self.room, crate::live::LiveEvent::Text(t.to_owned()));
     if let Some(tx) = &self.tx {
       let _ = tx.send(Reply::Text(t.to_owned()));
     }
@@ -975,22 +1215,37 @@ impl Out {
 
 /// A message for the room that waits for no reply (`send`): written, and
 /// a round runs on it in the background (or the running one takes it).
-pub(crate) async fn send(s: &Arc<Shared>, room: &RecordId, said: Said) -> Result<&'static str> {
-  if s.rooms.running(room) {
-    // Taken by the round running (`chat` returns at once).
-    chat(s, room, said, None, chat::Steer::open()).await?;
-    return Ok("taken by the round running in the room");
-  }
-  if said.text.trim().is_empty() && said.attachments.is_empty() && said.scope.is_none() {
-    return Err(Error::Config("message is empty".into()));
-  }
+/// `None`: the room moved since that was decided (`MOVED`).
+pub(crate) async fn send(
+  s: &Arc<Shared>,
+  room: &RecordId,
+  said: Said,
+) -> Result<Option<&'static str>> {
+  check(s, room, &said)?;
+  let running = s.rooms.running(room);
   let (s2, room2) = (s.clone(), room.clone());
-  tokio::spawn(async move {
-    if let Err(e) = chat(&s2, &room2, said, None, chat::Steer::open()).await {
-      eprintln!("room {room2}: {e}");
+  let mut ran = Box::pin(async move { chat(&s2, &room2, said, None, chat::Steer::open()).await });
+  // Its round begins, or the running one has it, before it first waits.
+  match futures_util::poll!(ran.as_mut()) {
+    std::task::Poll::Ready(ran) => {
+      if matches!(ran?, Reply::ChatDone { stop, .. } if stop == MOVED) {
+        return Ok(None);
+      }
     }
-  });
-  Ok("a round runs on it")
+    std::task::Poll::Pending => {
+      let room = room.clone();
+      tokio::spawn(async move {
+        if let Err(e) = ran.await {
+          eprintln!("room {room}: {e}");
+        }
+      });
+    }
+  }
+  Ok(Some(if running {
+    "taken by the round running in the room"
+  } else {
+    "a round runs on it"
+  }))
 }
 
 enum Round {
@@ -1031,8 +1286,19 @@ async fn drive(
     if run.interrupted() {
       // Stopped: what came meanwhile is kept in the room, unanswered (a
       // client's queued messages go back to it, `Steer::close`).
-      run.handoffs.lock().expect("handoffs lock").clear();
-      take_pending(s, room, run, &out, false).await;
+      loop {
+        run.handoffs.lock().expect("handoffs lock").clear();
+        take_pending(s, room, run, &out, false).await;
+        // Off the list once nothing more waits, as below: a message from
+        // now on starts a round of its own.
+        let mut runs = s.rooms.runs.lock().expect("rooms lock");
+        if run.pending.lock().expect("pending lock").is_empty() {
+          if runs.get(room.as_str()).is_some_and(|r| Arc::ptr_eq(r, run)) {
+            runs.remove(room.as_str());
+          }
+          break;
+        }
+      }
       break;
     }
     // Nothing more came: off the list under its lock, so a message from
@@ -1639,9 +1905,10 @@ async fn speak_inner(
     out.note(format!("[{} · {model_said}]", member.name));
   }
   let elsewhere = crate::weave::pinned_elsewhere(s, &thread).or_else(|| {
-    (!crate::meta::can_run_programs())
+    (!crate::meta::can_run_programs() || run.by_owner.is_some())
       .then(|| crate::weave::owner_elsewhere(s, &thread))
       .flatten()
+      .filter(|n| run.by_owner.as_ref() != Some(n))
   });
   // A participant run by another node: its reply is owed to the room
   // until written into it (or it ended saying nothing), however long
@@ -1912,15 +2179,7 @@ fn handoff_from_reply(s: &Arc<Shared>, room: &RecordId, targets: Vec<String>, ms
       run.queue_handoffs(targets, &msg_id);
       return;
     }
-    let (done, _) = tokio::sync::watch::channel(false);
-    let run = Arc::new(Run {
-      steer: chat::Steer::open(),
-      pending: Default::default(),
-      handoffs: Default::default(),
-      done,
-      speaking: Default::default(),
-      away: Default::default(),
-    });
+    let run = Arc::new(Run::new(chat::Steer::open(), None));
     runs.insert(room.to_string(), run.clone());
     run
   };
@@ -2205,7 +2464,9 @@ async fn keep_note(s: &Arc<Shared>, room: &RecordId, text: &str) {
 /// said nothing, passed or was stopped); one still running stays owed,
 /// until `OWED_FOR` has passed (then given up, with a note). With `fetch`,
 /// each participant's thread is caught up from the peers first (not after
-/// a sync, which just did).
+/// a sync, which just did). Nothing is written while the room's round runs
+/// on another node (or that cannot be asked): it would fork the room, so
+/// that is left for the next sync.
 pub(crate) async fn settle(s: &Arc<Shared>, room: &RecordId, fetch: bool) {
   let me = s.state().node.to_string();
   let Ok(events) = s
@@ -2221,6 +2482,8 @@ pub(crate) async fn settle(s: &Arc<Shared>, room: &RecordId, fetch: bool) {
   let members = roster(&s.state().index.lock().expect("index lock"), room);
   let mut left = false;
   let mut wrote = false;
+  // Whether the room may be written here now, asked once something is due.
+  let mut free = s.rooms.running(room).then_some(true);
   for o in owed {
     if fetch {
       let _ = tokio::time::timeout(OWED_FETCH, crate::weave::catch_up(s, &o.thread, true)).await;
@@ -2231,10 +2494,21 @@ pub(crate) async fn settle(s: &Arc<Shared>, room: &RecordId, fetch: bool) {
       .iter()
       .find(|m| m.slug == o.slug)
       .map_or_else(|| capitalized(&o.slug), |m| m.name.clone());
-    let paid = match due(&evs, room, &o.upto) {
+    let waited = jiff::Timestamp::now().as_second() - o.at.as_second();
+    let expired = waited >= OWED_FOR.as_secs() as i64;
+    let due = due(&evs, room, &o.upto);
+    if expired || due != Due::Running {
+      if free.is_none() {
+        free = Some(matches!(round_out(s, room, true).await.0, RoundOut::No));
+      }
+      if free == Some(false) {
+        left = true;
+        continue;
+      }
+    }
+    let paid = match due {
       Due::Running => {
-        let waited = jiff::Timestamp::now().as_second() - o.at.as_second();
-        if waited < OWED_FOR.as_secs() as i64 {
+        if !expired {
           left = true;
           continue;
         }
@@ -2322,6 +2596,7 @@ pub(crate) fn after_sync(s: &Arc<Shared>) {
 /// this node relayed (its round cut short by the node stopping: the app
 /// killed while it waited), settled, or kept for the syncs to come.
 pub(crate) async fn sweep(s: &Arc<Shared>) {
+  tell_cut_rounds(s).await;
   let since = jiff::Timestamp::now().as_second() - OWED_FOR.as_secs() as i64;
   let rooms: Vec<RecordId> = {
     let index = s.state().index.lock().expect("index lock");
@@ -2786,6 +3061,7 @@ async fn turn_there(
     room_turn: Some(part),
     // A room's turn is held by a taint there all the same (`room_turn`).
     not_user: false,
+    round: None,
     patience: Some(crate::elsewhere::Patience {
       within: if run.away.lock().expect("away lock").contains(node) {
         std::time::Duration::ZERO
@@ -2905,6 +3181,967 @@ fn newest_segment(s: &Arc<Shared>, thread: &RecordId) -> Option<RecordId> {
     .ok()?
     .pop()
     .map(|(id, _, _)| id)
+}
+
+// ---------------------------------------------------------------------
+// A round run by another node (design §2.27, 2026-12-25): a room set to
+// run on another node, or typed into on a device that runs no programs (a
+// phone, suspended at will), has its round run there. The message goes as
+// an assignment of a form of its own (`weave::forward_round`), that node
+// writes it and runs the round (`take_round`), and the node it was typed
+// on follows the room's feed (`elsewhere::chat`), and may go away.
+
+/// The event of a message that came from another node with a round to run,
+/// written in the same step as the message: `{t, at, assignment}`. It is
+/// what keeps the message from being written twice.
+pub const ROUND_EVENT: &str = "room-round";
+
+/// The rounds other nodes asked for that run here, in the index's local
+/// values: one a stop of the node cut is told in its room at the next start.
+const OPEN_ROUNDS: &str = "room-rounds";
+
+/// Where a room's round runs, when not here.
+pub(crate) struct Host {
+  pub node: String,
+  /// It said it takes rounds; else it was out of reach.
+  pub reached: bool,
+}
+
+/// The nodes that would run a round typed on node `me` into `room`, the
+/// first choice first: the room's own `runs-on` (another node: that one;
+/// brought back: none); else, when `me` runs no programs (`programs`), those
+/// its unmuted participants run on, the most of them first, ties by name.
+fn hosts(index: &Index, room: &RecordId, me: &str, programs: bool) -> Vec<String> {
+  if let Some(choice) = crate::weave::run_choice(index, room) {
+    return choice.node.filter(|n| n != me).into_iter().collect();
+  }
+  if programs {
+    return Vec::new();
+  }
+  let mut runs: HashMap<String, usize> = HashMap::new();
+  for m in roster(index, room).iter().filter(|m| !m.muted) {
+    let thread = index.compaction_newest(&m.thread);
+    // As `speak_inner` finds it: where the user set it to run, else its
+    // owner; brought back, it runs where the round does.
+    let node = match crate::weave::run_choice(index, &thread) {
+      Some(choice) => choice.node,
+      None => crate::weave::owner_elsewhere_in(index, &thread, me),
+    };
+    if let Some(n) = node.filter(|n| n != me) {
+      *runs.entry(n).or_default() += 1;
+    }
+  }
+  let mut nodes: Vec<(String, usize)> = runs.into_iter().collect();
+  nodes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+  nodes.into_iter().map(|(n, _)| n).collect()
+}
+
+/// The node a round typed into `room` on node `me` runs on, when it is
+/// another, as the records say (what clients show; `host` asks that node).
+pub(crate) fn host_in(index: &Index, room: &RecordId, me: &str) -> Option<String> {
+  host_from(index, room, me, crate::meta::can_run_programs())
+}
+
+/// `host_in`, for a node that runs programs or not.
+fn host_from(index: &Index, room: &RecordId, me: &str, programs: bool) -> Option<String> {
+  given(index, room, me)
+    .into_iter()
+    .map(|g| g.node)
+    .chain(hosts(index, room, me, programs))
+    .next()
+}
+
+/// The room's messages given to nodes other than `me` whose rounds are not
+/// over, as the records say, oldest first (`Given`).
+fn given(index: &Index, room: &RecordId, me: &str) -> Vec<Given> {
+  let mut out: Vec<Given> = index
+    .sources(kinds::ASSIGNMENT, "thread", room, None)
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|a| a.fields.get("room_round") == Some(&Value::Bool(true)))
+    .filter_map(|a| {
+      let node = a.fields.get("host").and_then(Value::as_str)?;
+      let claims = index
+        .sources(kinds::CLAIM, "claims", &a.id, None)
+        .unwrap_or_default();
+      let over = claims
+        .iter()
+        .any(|c| c.fields.get("ended") == Some(&Value::Bool(true)));
+      (node != me && !over).then(|| Given {
+        node: node.to_owned(),
+        taken: !claims.is_empty(),
+        assignment: a.id.clone(),
+        at: a.created,
+      })
+    })
+    .collect();
+  out.sort_by(|a, b| (a.at, &a.assignment).cmp(&(b.at, &b.assignment)));
+  out
+}
+
+/// A message given to another node to run a round on, not over yet as far
+/// as the records here say.
+struct Given {
+  node: String,
+  taken: bool,
+  assignment: RecordId,
+  at: jiff::Timestamp,
+}
+
+/// How a room stood when something about its rounds was decided: where the
+/// user had it run, and what was given to other nodes and is not over.
+#[derive(Clone, Debug)]
+pub(crate) struct Stand {
+  choice: Option<crate::weave::RunsOn>,
+  given: Vec<RecordId>,
+}
+
+impl Stand {
+  /// Whether `room` still stands so, but for messages given to `to` since.
+  /// Asked, and acted on, under `Rooms::moves`.
+  fn holds(&self, s: &Shared, room: &RecordId, to: Option<&str>) -> bool {
+    let compacting = s.rooms.compacting.lock().expect("compacting lock");
+    if compacting.contains(room.as_str()) {
+      return false;
+    }
+    drop(compacting);
+    let index = s.state().index.lock().expect("index lock");
+    // Compacted since, it is another room now: whoever asks looks it up again.
+    index.compaction_newest(room) == *room
+      && crate::weave::run_choice(&index, room) == self.choice
+      && given(&index, room, s.state().node.as_str())
+        .iter()
+        .all(|g| Some(g.node.as_str()) == to || self.given.contains(&g.assignment))
+  }
+}
+
+/// Whether a round of a room is out, on another node.
+enum RoundOut {
+  No,
+  /// A message waits for that node, or it says it runs one.
+  On(String),
+  /// That node took one, or would, and cannot be asked.
+  Unasked(String),
+  /// It cannot be said: something changed each time it was asked.
+  Changing,
+}
+
+/// Whether a round of `room` is out, and how the room stands: a message
+/// given to another node it has not taken, or one it took and does not say
+/// is over (its records, else its feed). While one is, that node alone
+/// writes in the room: it stays the host (`host`), and the room is neither
+/// moved nor compacted, nor written here (`settle`). With `sync`, those
+/// nodes, and the one a round typed here would go to (which may run one
+/// typed there), are synced with first: a sync may bring a node the very
+/// message that waits, so what it answered before counts for nothing. `No`
+/// is said with what they wrote last here, and nothing given to them since.
+/// The stand is the one from before they were asked: what changed while an
+/// answer was on its way makes it no longer hold (`Stand::holds`).
+async fn round_out(s: &Arc<Shared>, room: &RecordId, sync: bool) -> (RoundOut, Stand) {
+  let me = s.state().node.to_string();
+  let now = || {
+    let index = s.state().index.lock().expect("index lock");
+    let mut all = given(&index, room, &me);
+    let stand = Stand {
+      choice: crate::weave::run_choice(&index, room),
+      given: all.iter().map(|g| g.assignment.clone()).collect(),
+    };
+    drop(index);
+    // Nothing is out on a node that is not the user's any more.
+    all.retain(|g| crate::weave::known(s, &g.node).is_ok());
+    (all, stand)
+  };
+  let nodes = |given: &[Given]| {
+    let mut nodes: Vec<String> = Vec::new();
+    let elected = sync.then(|| elected(s, room)).flatten();
+    for n in given.iter().map(|g| g.node.clone()).chain(elected) {
+      if !nodes.contains(&n) {
+        nodes.push(n);
+      }
+    }
+    nodes
+  };
+  let Ok((root, _)) = s.thread_place(room) else {
+    return (RoundOut::No, now().1);
+  };
+  let reach = async |node: &str| {
+    let reached = crate::weave::reach(s, node, root.repo()).await;
+    let _ = s.state().index.lock().expect("index lock").refresh(&root);
+    reached
+  };
+  let mut last = None;
+  for _ in 0..3 {
+    let mut away = HashSet::new();
+    if sync {
+      for n in nodes(&now().0) {
+        if !reach(&n).await {
+          away.insert(n);
+        }
+      }
+    }
+    let (out, stand) = now();
+    if let Some(g) = out.iter().find(|g| !g.taken) {
+      return (RoundOut::On(g.node.clone()), stand);
+    }
+    let mut said = RoundOut::No;
+    for n in nodes(&out) {
+      let runs = if away.contains(&n) {
+        None
+      } else {
+        crate::elsewhere::feed_runs(s, &n, room).await
+      };
+      match runs {
+        Some(true) => return (RoundOut::On(n), stand),
+        // Over: what it wrote last, and what was given it meanwhile.
+        Some(false) if reach(&n).await => {}
+        _ => said = RoundOut::Unasked(n),
+      }
+    }
+    let after = now().1;
+    if after.choice == stand.choice && after.given.iter().all(|a| stand.given.contains(a)) {
+      return (said, stand);
+    }
+    last = Some(stand);
+  }
+  (RoundOut::Changing, last.unwrap_or_else(|| now().1))
+}
+
+/// The node a round typed here into `room` goes to when none is out, as the
+/// records say, leaving out a node that said it runs no programs.
+fn elected(s: &Shared, room: &RecordId) -> Option<String> {
+  let state = s.state();
+  let index = state.index.lock().expect("index lock");
+  let chosen = crate::weave::run_choice(&index, room).is_some();
+  let unfit = s.rooms.unfit.lock().expect("unfit lock");
+  hosts(
+    &index,
+    room,
+    state.node.as_str(),
+    crate::meta::can_run_programs(),
+  )
+  .into_iter()
+  .find(|n| chosen || !unfit.contains(n))
+}
+
+/// The node a round typed here into `room` goes to, as the records say: the
+/// one a round is out on, else the one `elected`.
+pub(crate) fn host_elsewhere(s: &Shared, room: &RecordId) -> Option<String> {
+  let me = s.state().node.as_str();
+  let out = given(&s.state().index.lock().expect("index lock"), room, me)
+    .into_iter()
+    .next()
+    .map(|g| g.node);
+  out.or_else(|| elected(s, room))
+}
+
+/// The node that runs a round typed here into `room`, asked whether it
+/// takes rounds: `None`, the round runs here (this node's own, or that
+/// node's build is from before rounds were taken for others). A node out of
+/// reach cannot say, and is taken at its word later. While a round is out,
+/// the node that has it, whoever would be chosen now: another would write
+/// in the room beside it.
+///
+/// With how the room stood then, which whoever acts on it asks again.
+pub(crate) async fn host(s: &Arc<Shared>, room: &RecordId) -> (Option<Host>, Stand) {
+  let (out, stand) = round_out(s, room, false).await;
+  // One that runs here takes it.
+  if s.rooms.busy(room) {
+    return (None, stand);
+  }
+  (host_when(s, room, out).await, stand)
+}
+
+async fn host_when(s: &Arc<Shared>, room: &RecordId, out: RoundOut) -> Option<Host> {
+  match out {
+    RoundOut::No => {}
+    RoundOut::On(node) => {
+      // Out of reach, or older: behind the messages that wait for it.
+      let reached = matches!(
+        crate::elsewhere::takes_rounds(s, &node).await,
+        crate::elsewhere::Takes::Yes | crate::elsewhere::Takes::NoPrograms
+      );
+      return Some(Host { node, reached });
+    }
+    RoundOut::Unasked(node) => {
+      return Some(Host {
+        node,
+        reached: false,
+      });
+    }
+    // Here, where its stand is found not to hold: decided again.
+    RoundOut::Changing => return None,
+  }
+  loop {
+    let node = elected(s, room)?;
+    let chosen =
+      crate::weave::run_choice(&s.state().index.lock().expect("index lock"), room).is_some();
+    // A participant left on a node no longer the user's.
+    if !chosen && crate::weave::known(s, &node).is_err() {
+      s.rooms.unfit.lock().expect("unfit lock").insert(node);
+      continue;
+    }
+    match crate::elsewhere::takes_rounds(s, &node).await {
+      crate::elsewhere::Takes::Yes => {
+        return Some(Host {
+          node,
+          reached: true,
+        });
+      }
+      // Set there by the user, all the same.
+      crate::elsewhere::Takes::NoPrograms if chosen => {
+        return Some(Host {
+          node,
+          reached: true,
+        });
+      }
+      crate::elsewhere::Takes::NoPrograms => {
+        s.rooms.unfit.lock().expect("unfit lock").insert(node);
+      }
+      crate::elsewhere::Takes::Older => return None,
+      crate::elsewhere::Takes::Unreached => {
+        return Some(Host {
+          node,
+          reached: false,
+        });
+      }
+    }
+  }
+}
+
+/// A message typed into a room on this node (`node::chat_steered`): its
+/// round runs on the room's host, followed from here, or here (`chat`).
+/// `not_user`: not the user's own, which its assignment says.
+pub(crate) async fn typed(
+  s: &Arc<Shared>,
+  room: &RecordId,
+  said: Said,
+  not_user: bool,
+  tx: &mpsc::UnboundedSender<Reply>,
+  steer: &chat::Steer,
+) -> Result<Reply> {
+  check(s, room, &said)?;
+  for _ in 0..3 {
+    // Compacted meanwhile: it goes on in the new one.
+    let room = &crate::fork::current(s, room);
+    let done = typed_as_it_stands(s, room, &said, not_user, tx, steer).await?;
+    if !matches!(&done, Reply::ChatDone { stop, .. } if stop == MOVED) {
+      return Ok(done);
+    }
+  }
+  Err(being_moved(room))
+}
+
+/// Why a message was not taken, or the room not moved: it changed meanwhile.
+pub(crate) fn being_moved(room: &RecordId) -> Error {
+  Error::Config(format!(
+    "where room {room} runs, or a round of it, is changing just now: try again"
+  ))
+}
+
+/// `typed`, as the room stands now; `MOVED` when it no longer did as the
+/// message was to be written or given.
+async fn typed_as_it_stands(
+  s: &Arc<Shared>,
+  room: &RecordId,
+  said: &Said,
+  not_user: bool,
+  tx: &mpsc::UnboundedSender<Reply>,
+  steer: &chat::Steer,
+) -> Result<Reply> {
+  let (host, stand) = host(s, room).await;
+  let Some(host) = host else {
+    let said = Said {
+      stand: Some(stand),
+      ..said.clone()
+    };
+    return chat(s, room, said, Some(tx), steer.clone()).await;
+  };
+  if said.from.is_none() {
+    crate::meta::read_on_send(s, room);
+  }
+  // What this node owes the room from a round of its own goes with the
+  // message, before it.
+  if host.reached {
+    settle_with(s, room, &host.node).await;
+  }
+  let (root, _) = s.thread_place(room)?;
+  let targets = said
+    .scope
+    .as_ref()
+    .map(|sc| sc.targets.clone())
+    .unwrap_or_default();
+  let typed = crate::elsewhere::Typed {
+    text: &said.text,
+    attachments: &said.attachments,
+    model: None,
+    spoken: said.spoken,
+    scopes: &targets,
+    room_turn: None,
+    not_user,
+    patience: Some(crate::elsewhere::Patience {
+      within: PATIENCE,
+      enough: &never,
+    }),
+    round: Some(crate::elsewhere::ForRoom {
+      from: said.from.as_deref(),
+      reached: host.reached,
+      stand: &stand,
+    }),
+  };
+  let done = crate::elsewhere::chat(s, room, &root, &host.node, typed, tx, steer).await;
+  // One that came while the host wrote in the room.
+  settle(s, room, false).await;
+  done
+}
+
+/// Settles what this node owes `room` before a message for it goes to
+/// `node`, synced with that one first: this node just started may read it
+/// as failing (`catch_up`), when it answers.
+pub(crate) async fn settle_with(s: &Arc<Shared>, room: &RecordId, node: &str) {
+  let me = s.state().node.as_str();
+  let owes = owed_in(&chain_events(s, room)).iter().any(|o| o.node == me);
+  if !owes {
+    return;
+  }
+  if let Ok((root, _)) = s.thread_place(room) {
+    crate::weave::reach(s, node, root.repo()).await;
+    let _ = s.state().index.lock().expect("index lock").refresh(&root);
+  }
+  settle(s, room, true).await;
+}
+
+fn never() -> bool {
+  false
+}
+
+/// Refuses a message with nothing in it, or for a room with nobody in it.
+fn check(s: &Shared, room: &RecordId, said: &Said) -> Result<()> {
+  if said.text.trim().is_empty() && said.attachments.is_empty() && said.scope.is_none() {
+    return Err(Error::Config("message is empty".into()));
+  }
+  if roster(&s.state().index.lock().expect("index lock"), room).is_empty() {
+    return Err(Error::Config(format!(
+      "room {room} has no participants: add one (`stitch room set {room} --add <model>`)"
+    )));
+  }
+  Ok(())
+}
+
+/// Whether the message of `assignment` is in the room (its chain) already.
+fn written(s: &Arc<Shared>, room: &RecordId, assignment: &RecordId) -> bool {
+  chain_events(s, room).iter().any(|e| {
+    matches!(e, Event::Other(v)
+      if v.get("t").and_then(Value::as_str) == Some(ROUND_EVENT)
+        && v.get("assignment").and_then(Value::as_str) == Some(assignment.as_str()))
+  })
+}
+
+/// A round other nodes asked for, open here (`OPEN_ROUNDS`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OpenRound {
+  assignment: String,
+  room: String,
+  /// The run of the node that has it (`Rooms::run`).
+  run: String,
+}
+
+fn open_rounds(index: &Index) -> Vec<OpenRound> {
+  index
+    .local(OPEN_ROUNDS)
+    .ok()
+    .flatten()
+    .and_then(|t| serde_json::from_str(&t).ok())
+    .unwrap_or_default()
+}
+
+fn change_open(s: &Shared, change: impl FnOnce(&mut Vec<OpenRound>)) {
+  let index = s.state().index.lock().expect("index lock");
+  let mut open = open_rounds(&index);
+  change(&mut open);
+  let text = serde_json::to_string(&open).unwrap_or_default();
+  let kept = index.set_local(OPEN_ROUNDS, (!open.is_empty()).then_some(text.as_str()));
+  if let Err(e) = kept {
+    eprintln!("rooms: the rounds run for other nodes not kept: {e}");
+  }
+}
+
+/// A round another node asked for, while it runs here: its follower hears
+/// that it is over when this goes, however it ended (an error, a panic).
+struct Hosted {
+  s: Arc<Shared>,
+  room: String,
+  assignment: RecordId,
+}
+
+impl Hosted {
+  /// `now`: the room as it goes on now (compacted since it was typed).
+  fn new(s: &Arc<Shared>, room: &RecordId, now: &RecordId, assignment: &RecordId) -> Hosted {
+    s.rooms.hosted.lock().expect("hosted lock").insert(
+      assignment.to_string(),
+      Taken {
+        room: now.clone(),
+        run: None,
+        stopped: false,
+      },
+    );
+    s.live.take(room.as_str(), assignment.as_str());
+    let open = OpenRound {
+      assignment: assignment.to_string(),
+      room: room.to_string(),
+      run: s.rooms.run.clone(),
+    };
+    change_open(s, |all| {
+      all.retain(|o| o.assignment != open.assignment);
+      all.push(open);
+    });
+    Hosted {
+      s: s.clone(),
+      room: room.to_string(),
+      assignment: assignment.clone(),
+    }
+  }
+}
+
+impl Drop for Hosted {
+  fn drop(&mut self) {
+    // Cut by the node stopping: told in the room at its next start.
+    if !stopping(&self.s) {
+      end(&self.s, &self.room, &self.assignment);
+      let id = self.assignment.to_string();
+      change_open(&self.s, |all| all.retain(|o| o.assignment != id));
+    }
+    self.s.live.done(&self.room, self.assignment.as_str());
+    self
+      .s
+      .rooms
+      .hosted
+      .lock()
+      .expect("hosted lock")
+      .remove(self.assignment.as_str());
+  }
+}
+
+/// Writes that the round of `assignment` is over, when its message was
+/// taken (else it still waits): other nodes need not ask this one.
+fn end(s: &Shared, room: &str, assignment: &RecordId) {
+  if !claimed(s, assignment) {
+    return;
+  }
+  let ended = room
+    .parse::<RecordId>()
+    .map_err(Error::from)
+    .and_then(|r| s.thread_place(&r))
+    .and_then(|(root, _)| crate::weave::ended(s, &root, assignment));
+  if let Err(e) = ended {
+    eprintln!("room {room}: the end of {assignment} not written: {e}");
+  }
+}
+
+/// Whether the node stops, or its loops do already.
+fn stopping(s: &Shared) -> bool {
+  s.detached.is_stopping() || *s.stopping().borrow()
+}
+
+/// Takes a message for a room typed on another node (`weave::claim`, an
+/// assignment with `room_round`): written here once, whatever restarts
+/// between, and a round run on it, or taken by the one running. Left for
+/// the next sync while what it follows is not here.
+pub(crate) fn take_round(
+  s: &Arc<Shared>,
+  root: &stitch_store::RecordRoot,
+  a: &RecordId,
+  record: &stitch_records::Record,
+) -> Result<()> {
+  let Some(asked) = record
+    .field_str("room")
+    .and_then(|t| t.parse::<RecordId>().ok())
+  else {
+    return Err(Error::Config("a round without its room".into()));
+  };
+  {
+    let index = s.state().index.lock().expect("index lock");
+    if index.record(&asked)?.is_none() {
+      return Ok(());
+    }
+    if !is_room(&index, &asked) {
+      return Err(Error::Config(format!("{asked} is not a room")));
+    }
+    // The room as it stood where it was typed: written before that is
+    // here, the message would fork the room.
+    if let Some(after) = record.field_str("after")
+      && !index
+        .thread_segments(&asked)?
+        .iter()
+        .any(|(id, _, _)| id.as_str() == after)
+    {
+      return Ok(());
+    }
+  }
+  // The next start takes it.
+  if stopping(s) {
+    return Ok(());
+  }
+  let mut at_once = std::task::Context::from_waker(std::task::Waker::noop());
+  let (mut place, held) = {
+    // Taken and in its room's line at once: another pass over the
+    // assignments, finding this one taken, puts the next behind it. So two
+    // that came together are written in their order, whichever is ready first.
+    let mut lines = s.rooms.lines.lock().expect("lines lock");
+    if !s
+      .detached
+      .claimed
+      .lock()
+      .expect("claimed lock")
+      .insert(a.to_string())
+    {
+      return Ok(());
+    }
+    let line = lines.entry(asked.to_string()).or_default().clone();
+    let mut place = Box::pin(line.lock_owned());
+    let held = place.as_mut().poll(&mut at_once);
+    (place, held)
+  };
+  let mut room = crate::fork::current(s, &asked);
+  if written(s, &room, a) {
+    // A stop of the node came between the message and its claim: the room
+    // is told its round was cut (`tell_cut_rounds`).
+    crate::weave::taken(s, root, a)?;
+    // `tell_cut_rounds` says it is over after its note, unless it did
+    // before the claim was here.
+    let open = open_rounds(&s.state().index.lock().expect("index lock"));
+    if !open.iter().any(|o| o.assignment == a.as_str()) {
+      end(s, asked.as_str(), a);
+    }
+    s.live.done(asked.as_str(), a.as_str());
+    return Ok(());
+  }
+  let hosted = Hosted::new(s, &asked, &room, a);
+  let (s, a, record) = (s.clone(), a.clone(), record.clone());
+  tokio::spawn(async move {
+    let _hosted = hosted;
+    let held = match held {
+      std::task::Poll::Ready(held) => held,
+      std::task::Poll::Pending => place.as_mut().await,
+    };
+    // Compacted meanwhile, or being: it goes on in the new one. None
+    // begins from here (`Rooms::busy`).
+    drop(s.detached.locks.of(&room).lock().await);
+    room = crate::fork::current(&s, &room);
+    if let Some(t) = s
+      .rooms
+      .hosted
+      .lock()
+      .expect("hosted lock")
+      .get_mut(a.as_str())
+    {
+      t.room = room.clone();
+    }
+    // Its files, here before anyone reads them (they sync lazily).
+    let missing = chat::missing_blobs(&s.state().blobs, &record.attachments);
+    if !missing.is_empty() {
+      crate::node::fetch_blobs(&s, &missing).await;
+    }
+    let typed_on = a.node().to_owned();
+    let said = Said {
+      text: record.field_str("goal").unwrap_or("").to_owned(),
+      attachments: record.attachments.clone(),
+      scope: crate::scopes::of_record(&s, &record).await,
+      spoken: record.field_bool("spoken") == Some(true),
+      from: Some(
+        record
+          .field_str("from")
+          .filter(|f| {
+            *f == crate::loose::FROM || f.starts_with("thread ") || f.starts_with("end user ")
+          })
+          .map_or_else(|| format!("user@{typed_on}"), str::to_owned),
+      ),
+      round: Some(a.clone()),
+      by_owner: (record.field_bool("by_owner") == Some(true)).then_some(typed_on),
+      stand: None,
+    };
+    // Followed through the room's feed: what is told to a chat alone goes
+    // nowhere, but `chat` waits, as for one, for a round that takes it.
+    let (tx, _) = mpsc::unbounded_channel();
+    let mut held = Some(held);
+    let run = async {
+      let mut tries = 0;
+      loop {
+        // Stopped before a round had it: kept in the room, unanswered, once
+        // the round running, which is another's, is over.
+        if s.rooms.stopped(a.as_str()) {
+          let running = {
+            let runs = s.rooms.runs.lock().expect("rooms lock");
+            runs.get(room.as_str()).map(|r| r.done.subscribe())
+          };
+          if let Some(mut done) = running {
+            let _ = done.wait_for(|done| *done).await;
+            continue;
+          }
+          if write_unanswered(&s, &room, said.clone()).await? {
+            return Ok(());
+          }
+          continue;
+        }
+        // A round that ended without taking it (its write failed): its own.
+        if tries == 3 {
+          return Err(Error::Config("the round running did not take it".into()));
+        }
+        tries += 1;
+        let steer = chat::Steer::open();
+        let mut ran = Box::pin(chat(&s, &room, said.clone(), Some(&tx), steer));
+        // `chat` begins its round, or has the running one take the message,
+        // before it first waits: then the next in line may.
+        let begun = futures_util::poll!(ran.as_mut());
+        if !s.rooms.stopped(a.as_str()) {
+          drop(held.take());
+        }
+        match begun {
+          std::task::Poll::Ready(ran) => ran?,
+          std::task::Poll::Pending => ran.await?,
+        };
+        // Its claim, written after it: the transcript may not show it (the
+        // room rewound, or read while someone writes in it).
+        if claimed(&s, &a) || written(&s, &room, &a) {
+          return Ok(());
+        }
+      }
+    };
+    let mut stops = s.stopping();
+    let ran = tokio::select! {
+      ran = run => ran,
+      // The node stops: its next start says the round was cut.
+      () = async { let _ = stops.wait_for(|stops| *stops).await; } => return,
+    };
+    if let Err(e) = ran {
+      eprintln!("room {room}: the round of {a}: {e}");
+      let text = format!("[No round ran on this message: {e}]");
+      if !claimed(&s, &a) && !written(&s, &room, &a) {
+        match write_said(&s, &room, vec![said]).await {
+          Ok(()) => keep_note(&s, &room, &text).await,
+          Err(e) => eprintln!("room {room}: the message of {a} not written: {e}"),
+        }
+      }
+      s.live
+        .push(room.as_str(), crate::live::LiveEvent::Note(text));
+    }
+  });
+  Ok(())
+}
+
+/// Whether `assignment`, a message, was taken for good: its claim is here.
+fn claimed(s: &Shared, assignment: &RecordId) -> bool {
+  s.state()
+    .index
+    .lock()
+    .expect("index lock")
+    .sources(kinds::CLAIM, "claims", assignment, None)
+    .is_ok_and(|c| !c.is_empty())
+}
+
+/// Whether a follower of `assignment`, a round this node took, waits in
+/// vain: it is over (long ago, or cut with a run of the node before this).
+pub(crate) fn round_over(s: &Shared, assignment: &str) -> bool {
+  let Ok(id) = assignment.parse::<RecordId>() else {
+    return false;
+  };
+  let mine = {
+    let index = s.state().index.lock().expect("index lock");
+    index.record(&id).ok().flatten().is_some_and(|r| {
+      r.fields.get("room_round") == Some(&Value::Bool(true))
+        && r.fields.get("host").and_then(Value::as_str) == Some(s.state().node.as_str())
+    })
+  };
+  // Looked at after the claim, which is written while it is there.
+  mine && claimed(s, &id) && !s.rooms.has(assignment)
+}
+
+/// At the node's start: the rooms whose round, run for another node, its
+/// last stop cut, told so. One whose message was not written yet is taken
+/// again (`weave::claim_all`).
+async fn tell_cut_rounds(s: &Arc<Shared>) {
+  let cut: Vec<OpenRound> = open_rounds(&s.state().index.lock().expect("index lock"))
+    .into_iter()
+    .filter(|o| o.run != s.rooms.run)
+    .collect();
+  let mut told = HashSet::new();
+  for o in &cut {
+    let (Ok(room), Ok(a)) = (o.room.parse::<RecordId>(), o.assignment.parse::<RecordId>()) else {
+      continue;
+    };
+    let room = crate::fork::current(s, &room);
+    // Still that run's: taken again meanwhile, it is written by this one.
+    let cut_here = written(s, &room, &a)
+      && open_rounds(&s.state().index.lock().expect("index lock")).contains(o);
+    if cut_here && told.insert(room.clone()) {
+      let text = format!(
+        "[{} restarted while a round ran here: who had not answered yet did not. Write again to \
+         go on.]",
+        s.state().node
+      );
+      keep_note(s, &room, &text).await;
+      s.live
+        .push(room.as_str(), crate::live::LiveEvent::Note(text));
+    }
+    // After the note, which this node writes as the room's only writer. Its
+    // claim too, when the stop came before that one: written, it is not
+    // taken again.
+    if cut_here {
+      let ended = s
+        .thread_place(&room)
+        .and_then(|(root, _)| crate::weave::ended(s, &root, &a));
+      if let Err(e) = ended {
+        eprintln!("room {room}: the end of {a} not written: {e}");
+      }
+    }
+  }
+  change_open(s, |all| {
+    all.retain(|o| !cut.contains(o));
+  });
+}
+
+/// Refuses to compact a room while a round of it is out, or the node that
+/// has it cannot be asked: a round there would go on in the old one.
+/// Else how it stands, for `Compacting`.
+pub(crate) async fn refuse_if_run_there(s: &Arc<Shared>, room: &RecordId) -> Result<Stand> {
+  let (out, stand) = round_out(s, room, true).await;
+  match out {
+    RoundOut::No => Ok(stand),
+    RoundOut::Changing => Err(being_moved(room)),
+    RoundOut::On(node) => Err(Error::Config(format!(
+      "a round of room {room} is out on {node}: compact it once the round is over"
+    ))),
+    RoundOut::Unasked(node) => Err(Error::Config(format!(
+      "{node}, which runs room {room}'s rounds, is not reached, and may be running one: compact \
+       it once it is, or have the room run here first (`/run-on here`, Continue here)"
+    ))),
+  }
+}
+
+/// A room compacted here, until this goes: what is typed in it meanwhile is
+/// refused (`being_moved`), not written in the room it no longer is.
+pub(crate) struct Compacting<'a>(&'a Shared, String);
+
+impl<'a> Compacting<'a> {
+  /// Unless the room stands no more as `stand`, or a round runs here.
+  pub(crate) fn begin(s: &'a Shared, room: &RecordId, stand: &Stand) -> Result<Compacting<'a>> {
+    let _moves = s.rooms.moves.lock().expect("moves lock");
+    if s.rooms.busy(room) || !stand.holds(s, room, None) {
+      return Err(being_moved(room));
+    }
+    let mut compacting = s.rooms.compacting.lock().expect("compacting lock");
+    compacting.insert(room.to_string());
+    Ok(Compacting(s, room.to_string()))
+  }
+}
+
+impl Drop for Compacting<'_> {
+  fn drop(&mut self) {
+    let mut compacting = self.0.rooms.compacting.lock().expect("compacting lock");
+    compacting.remove(&self.1);
+  }
+}
+
+/// Has a room run on `to` (none: where it is typed), with `set`, unless a
+/// round of it is out on another node or runs here: two nodes would write
+/// in it. A node that took one and cannot be asked is not waited for: the
+/// user has no other way out of a node that is gone. What it took is given
+/// up then (`ended`, for it): it is not asked again.
+pub(crate) async fn move_to(
+  s: &Arc<Shared>,
+  room: &RecordId,
+  to: Option<&str>,
+  set: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+  let out_on = |node: &str| {
+    Error::Config(format!(
+      "a round of room {room} is out on {node}, running or waiting for it: move the room once \
+       it is over, or fork the room to go on without it"
+    ))
+  };
+  let me = s.state().node.as_str();
+  let (out, stand) = round_out(s, room, true).await;
+  if let RoundOut::On(node) = &out
+    && to != Some(node.as_str())
+  {
+    return Err(out_on(node));
+  }
+  if matches!(out, RoundOut::Changing) {
+    return Err(being_moved(room));
+  }
+  let (root, _) = s.thread_place(room)?;
+  let _moves = s.rooms.moves.lock().expect("moves lock");
+  if s.rooms.busy(room) && to != Some(me) {
+    return Err(Error::Config(format!(
+      "a round runs in room {room}: stop it, or move the room once it is over"
+    )));
+  }
+  if !stand.holds(s, room, to) {
+    return Err(being_moved(room));
+  }
+  let left: Vec<Given> = given(&s.state().index.lock().expect("index lock"), room, me)
+    .into_iter()
+    .filter(|g| Some(g.node.as_str()) != to)
+    .collect();
+  // Never given up: it would not be taken, nor written, by anyone.
+  if let Some(g) = left.iter().find(|g| !g.taken) {
+    return Err(out_on(&g.node));
+  }
+  set()?;
+  // Out on `to` itself: the others were not asked, and give up nothing.
+  if matches!(out, RoundOut::On(_)) {
+    return Ok(());
+  }
+  for g in left {
+    if let Err(e) = crate::weave::ended(s, &root, &g.assignment) {
+      eprintln!("room {room}: {} not given up: {e}", g.assignment);
+    }
+  }
+  Ok(())
+}
+
+/// Gives a message for `room` to `node` with `give`, while the room stands
+/// as it did when that was decided; `None`: it does not.
+pub(crate) fn give(
+  s: &Shared,
+  room: &RecordId,
+  node: &str,
+  stand: &Stand,
+  give: impl FnOnce() -> Result<RecordId>,
+) -> Result<Option<RecordId>> {
+  let _moves = s.rooms.moves.lock().expect("moves lock");
+  // A round begun here meanwhile takes it.
+  if s.rooms.busy(room) || !stand.holds(s, room, Some(node)) {
+    return Ok(None);
+  }
+  give().map(Some)
+}
+
+/// Stops a round, or one participant's turn in it, that another node runs
+/// for this one (`Request::Cancel`): whether it did.
+pub(crate) async fn cancel_there(s: &Arc<Shared>, thread: &RecordId) -> bool {
+  let room = if is_room_here(s, thread) {
+    Some(thread.clone())
+  } else {
+    room_of(s, thread).map(|(r, _)| crate::fork::current(s, &r))
+  };
+  let Some(room) = room else {
+    return false;
+  };
+  // Where a round typed here runs, else the room's last writer.
+  let me = s.state().node.to_string();
+  let node = host_elsewhere(s, &room).or_else(|| {
+    crate::rewind::line_in(&s.state().index.lock().expect("index lock"), &room)
+      .head
+      .map(|h| h.node().to_owned())
+  });
+  let Some(node) = node.filter(|n| *n != me && crate::weave::known(s, n).is_ok()) else {
+    return false;
+  };
+  let q = crate::node::Question::Interrupt(thread.to_string());
+  matches!(
+    crate::elsewhere::ask_peer(s, &node, &q).await,
+    Ok(Reply::Ok)
+  )
 }
 
 // ---------------------------------------------------------------------
@@ -3398,6 +4635,17 @@ pub(crate) fn clone_room_state(
     });
   }
   save_roster(s, to_room, &new_members)?;
+  // Where the user had its rounds run.
+  let runs_on = crate::meta::runs_on(&s.state().index.lock().expect("index lock"), from_room);
+  if let Some(n) = runs_on {
+    crate::meta::set(
+      s,
+      to_room,
+      crate::weave::RUNS_ON,
+      n.into(),
+      Author::user(s.state().node.clone()),
+    )?;
+  }
   if pol != Policy::default() {
     save_policy(s, to_room, &pol)?;
   }
@@ -3607,6 +4855,205 @@ mod tests {
       ("gemini", "phone")
     );
     assert_eq!(read.at, b.at);
+  }
+
+  /// The stop of one message is its round's alone (`stop_message`): not
+  /// that of a message after it, whose round runs once its own is over.
+  #[test]
+  fn a_stop_of_a_message_stops_its_own_round_only() {
+    let rooms = Rooms::default();
+    let room = id("1");
+    let run = || Arc::new(Run::new(chat::Steer::open(), None));
+    let take = |a: &str| {
+      let taken = Taken {
+        room: room.clone(),
+        run: None,
+        stopped: false,
+      };
+      rooms.hosted.lock().unwrap().insert(a.into(), taken);
+    };
+    let list = |r: &Arc<Run>| {
+      rooms
+        .runs
+        .lock()
+        .unwrap()
+        .insert(room.to_string(), r.clone());
+    };
+    // A's round is over, A not let go yet; B's runs, C waits.
+    let (first, second) = (run(), run());
+    for a in ["a", "b", "c"] {
+      take(a);
+    }
+    assert!(rooms.belongs("a", &first));
+    list(&second);
+    assert!(rooms.belongs("b", &second));
+    assert!(rooms.stop_message("a"));
+    assert!(!second.interrupted(), "B's round goes on");
+    assert!(!rooms.stopped("b") && !rooms.stopped("c"));
+    // C, which no round has: it alone, and none has it later.
+    assert!(rooms.stop_message("c"));
+    assert!(!second.interrupted(), "B's round goes on");
+    assert!(rooms.stopped("c") && !rooms.belongs("c", &second));
+    // B's own.
+    assert!(rooms.stop_message("b"));
+    assert!(second.interrupted());
+    assert!(!rooms.stop_message("d"), "not here");
+    // The room's stop: what runs, and what waits.
+    let third = run();
+    list(&third);
+    take("e");
+    assert!(rooms.cancel(&room));
+    assert!(third.interrupted() && rooms.stopped("e"));
+  }
+
+  /// Which node runs a round typed on this one: the room's own choice,
+  /// else, only from a node that runs no programs, the one most of its
+  /// unmuted participants run on, ties by name.
+  #[test]
+  fn a_rounds_host_is_chosen_from_where_its_participants_run() {
+    use stitch_store::{RecordRoot, Role as RootRole};
+    let dir = tempfile::tempdir().unwrap();
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), RootRole::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let publish = |node: &str, draft: Draft, index: &mut Index| {
+      std::thread::sleep(std::time::Duration::from_millis(3));
+      let id = root.publish(&node.parse().unwrap(), draft).unwrap().id;
+      index.refresh(&root).unwrap();
+      id
+    };
+    let user = || Author::user("phone".parse().unwrap());
+    let set = |target: &RecordId, field: &str, value: toml::Value, index: &mut Index| {
+      let mut d = Draft::new(kinds::SET, user())
+        .unwrap()
+        .field("field", field)
+        .unwrap()
+        .field("value", value)
+        .unwrap()
+        .reference("target", Ref::to(target.clone()))
+        .unwrap();
+      for old in index
+        .sources(kinds::SET, "target", target, None)
+        .unwrap()
+        .iter()
+        .filter(|r| r.fields["field"] == field)
+      {
+        d = d.reference("supersedes", Ref::to(old.id.clone())).unwrap();
+      }
+      publish("phone", d, index);
+    };
+    let thread = |node: &str, index: &mut Index| {
+      let by = Author::user(node.parse().unwrap());
+      publish(node, Draft::new(kinds::THREAD, by).unwrap(), index)
+    };
+    let room = publish(
+      "phone",
+      Draft::new(kinds::THREAD, user())
+        .unwrap()
+        .field("room", true)
+        .unwrap(),
+      &mut index,
+    );
+    // Set to run on `linux`; owned by `mac`; two of the phone's own.
+    let (a, b) = (thread("phone", &mut index), thread("mac", &mut index));
+    let (c, d) = (thread("phone", &mut index), thread("phone", &mut index));
+    set(&a, crate::weave::RUNS_ON, "linux".into(), &mut index);
+    let member = |slug: &str, thread: &RecordId, muted: bool| Member {
+      slug: slug.into(),
+      name: slug.into(),
+      thread: thread.clone(),
+      muted,
+    };
+    let seat = |members: Vec<Member>, index: &mut Index| {
+      set(
+        &room,
+        "roster",
+        toml::Value::try_from(members).unwrap(),
+        index,
+      );
+    };
+    // Nobody elsewhere: here.
+    seat(
+      vec![member("c", &c, false), member("d", &d, false)],
+      &mut index,
+    );
+    assert_eq!(hosts(&index, &room, "phone", false), Vec::<String>::new());
+    // One each: by name. The phone's own do not count.
+    seat(
+      vec![
+        member("a", &a, false),
+        member("b", &b, false),
+        member("c", &c, false),
+        member("d", &d, false),
+      ],
+      &mut index,
+    );
+    assert_eq!(hosts(&index, &room, "phone", false), ["linux", "mac"]);
+    // A node that runs programs runs it where it is typed.
+    assert_eq!(hosts(&index, &room, "desk", true), Vec::<String>::new());
+    // The most first; a muted one does not count.
+    set(&c, crate::weave::RUNS_ON, "mac".into(), &mut index);
+    assert_eq!(hosts(&index, &room, "phone", false), ["mac", "linux"]);
+    seat(
+      vec![
+        member("a", &a, false),
+        member("b", &b, true),
+        member("c", &c, true),
+      ],
+      &mut index,
+    );
+    assert_eq!(hosts(&index, &room, "phone", false), ["linux"]);
+    // A message given to a node keeps the round there until it is over,
+    // whoever is muted, added or removed meanwhile, and wherever it is typed.
+    let host = |index: &Index, programs| host_from(index, &room, "phone", programs);
+    assert_eq!(host(&index, false).as_deref(), Some("linux"));
+    let given = |node: &str, index: &mut Index| {
+      let d = Draft::new(kinds::ASSIGNMENT, user())
+        .unwrap()
+        .field("room_round", true)
+        .unwrap()
+        .field("host", node)
+        .unwrap()
+        .reference("thread", Ref::to(room.clone()))
+        .unwrap();
+      publish("phone", d, index)
+    };
+    let claim = |a: &RecordId, ended: bool, index: &mut Index| {
+      let mut d = Draft::new(kinds::CLAIM, Author::node("linux".parse().unwrap()))
+        .unwrap()
+        .reference("claims", Ref::to(a.clone()))
+        .unwrap();
+      if ended {
+        d = d.field("ended", true).unwrap();
+      }
+      publish("linux", d, index);
+    };
+    let out = given("linux", &mut index);
+    seat(
+      vec![member("a", &a, true), member("b", &b, false)],
+      &mut index,
+    );
+    assert_eq!(hosts(&index, &room, "phone", false), ["mac"], "muted");
+    assert_eq!(host(&index, false).as_deref(), Some("linux"), "waiting");
+    claim(&out, false, &mut index);
+    assert_eq!(host(&index, false).as_deref(), Some("linux"), "running");
+    assert_eq!(host(&index, true).as_deref(), Some("linux"));
+    claim(&out, true, &mut index);
+    assert_eq!(host(&index, false).as_deref(), Some("mac"), "over");
+    assert_eq!(host(&index, true), None);
+    // The room's own choice wins, on every node; brought back, it runs
+    // where it is typed, on a phone too.
+    set(&room, crate::weave::RUNS_ON, "mac".into(), &mut index);
+    assert_eq!(hosts(&index, &room, "phone", false), ["mac"]);
+    assert_eq!(hosts(&index, &room, "desk", true), ["mac"]);
+    assert_eq!(hosts(&index, &room, "mac", true), Vec::<String>::new());
+    // And it is what clients read of the room.
+    assert_eq!(
+      crate::weave::owner_elsewhere_in(&index, &room, "phone"),
+      None,
+      "chosen"
+    );
+    set(&room, crate::weave::RUNS_ON, "".into(), &mut index);
+    assert_eq!(hosts(&index, &room, "phone", false), Vec::<String>::new());
   }
 
   /// Where a participant's turn on a relay stands, from its thread.

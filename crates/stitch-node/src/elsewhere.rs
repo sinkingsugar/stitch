@@ -5,7 +5,9 @@
 //! turn live (`Question::Follow`, a long poll on its `live::Live`),
 //! streaming it to the client as a chat here would stream, until it ends;
 //! then the thread is synced from there, so the transcript has it. The
-//! phone becomes a remote for a thread that runs on the Linux box.
+//! phone becomes a remote for a thread that runs on the Linux box. A room's
+//! round run by another node (design §2.27) is followed the same way, its
+//! messages passed on in a form of their own (`weave::forward_round`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -145,6 +147,12 @@ pub(crate) async fn follow_here(
   after: Option<u64>,
   assignment: Option<&str>,
 ) -> Followed {
+  if assignment.is_some_and(|a| crate::rooms::round_over(s, a)) {
+    // A room's round this node took before it restarted: nothing comes.
+    let mut f = s.live.follow(thread, after, None, Duration::ZERO).await;
+    (f.taken, f.done) = (true, true);
+    return f;
+  }
   let mut f = s.live.follow(thread, after, assignment, HOLD).await;
   if after.is_some() && !f.events.is_empty() && !f.done {
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -320,6 +328,48 @@ pub(crate) fn no_programs(s: &Shared) -> Option<String> {
     Some("its shell is off ([shell] approval = \"off\")".into())
   } else {
     None
+  }
+}
+
+/// What a peer says of running a room's round for this node
+/// (`Question::RoomRounds`, design §2.27).
+pub(crate) enum Takes {
+  Yes,
+  /// It would, but it runs no programs.
+  NoPrograms,
+  /// A build from before rounds were taken: it would leave the message.
+  Older,
+  Unreached,
+}
+
+/// Asks peer `node` whether it takes rooms' rounds.
+pub(crate) async fn takes_rounds(s: &Arc<Shared>, node: &str) -> Takes {
+  match ask_how(s, node, &Question::RoomRounds, Some(QUICK_REPLY)).await {
+    Ok(Reply::Lines(l)) if l.first().is_some_and(|w| w == "yes") => Takes::Yes,
+    Ok(Reply::Lines(_)) => Takes::NoPrograms,
+    Ok(_) | Err(Unasked::Unknown) => Takes::Older,
+    // Reached, its answer lost: as out of reach as one that is.
+    Err(Unasked::Failed(e)) if !e.starts_with(UNREADABLE) => Takes::Unreached,
+    Err(Unasked::Failed(_)) => Takes::Older,
+    Err(Unasked::Unreachable) => Takes::Unreached,
+  }
+}
+
+/// This node's answer to `Question::RoomRounds`.
+pub(crate) fn answer_rounds(s: &Shared) -> Reply {
+  Reply::Lines(match no_programs(s) {
+    None => vec!["yes".into()],
+    Some(why) => vec!["no".into(), why],
+  })
+}
+
+/// Whether something runs on `thread` at peer `node` now, by its feed;
+/// `None` when it could not be asked.
+pub(crate) async fn feed_runs(s: &Arc<Shared>, node: &str, thread: &RecordId) -> Option<bool> {
+  match follow(s, node, thread, None, None).await {
+    Ok(f) => Some(f.running),
+    Err(Unasked::Unknown) => Some(false),
+    Err(_) => None,
   }
 }
 
@@ -825,8 +875,18 @@ pub(crate) async fn answer_effective_model(
   ])
 }
 
-/// Stops the loop running on `thread` here (`Question::Interrupt`).
+/// Stops the loop running on `thread` here (`Question::Interrupt`), or a
+/// room's round, with every participant speaking in it wherever it runs.
 pub(crate) fn answer_interrupt(s: &Arc<Shared>, thread: &str) -> Reply {
+  // A room's message from another node: its own round, begun or not.
+  if s.rooms.stop_message(thread) {
+    return Reply::Ok;
+  }
+  if let Ok(t) = thread.parse::<RecordId>()
+    && s.rooms.cancel(&crate::fork::current(s, &t))
+  {
+    return Reply::Ok;
+  }
   let steer = s
     .detached
     .steers
@@ -863,6 +923,67 @@ pub(crate) struct Typed<'a> {
   /// How long that node is waited for while it is out of touch (a room's
   /// turn); `None`: said to be out of reach at once.
   pub(crate) patience: Option<Patience<'a>>,
+  /// Typed into a room, whose round that node runs.
+  pub(crate) round: Option<ForRoom<'a>>,
+}
+
+/// A message for a room, its round run by another node (`rooms::typed`).
+#[derive(Clone, Copy)]
+pub(crate) struct ForRoom<'a> {
+  /// Who it is from, when not the user (an end user).
+  pub(crate) from: Option<&'a str>,
+  /// That node was reached just now, and takes rounds.
+  pub(crate) reached: bool,
+  /// How the room stood when that node was chosen (`rooms::host`).
+  pub(crate) stand: &'a crate::rooms::Stand,
+}
+
+/// Writes a message of the chat for `node` (its assignment): a room's in
+/// its own form, unless the room does not stand as it did when that node
+/// was chosen (`None`: not written).
+fn pass_on(
+  s: &Arc<Shared>,
+  root: &stitch_store::RecordRoot,
+  node: &str,
+  thread: &RecordId,
+  typed: &Typed<'_>,
+) -> Result<Option<RecordId>> {
+  if let Some(r) = typed.round {
+    let round = crate::weave::ForRound {
+      from: r.from,
+      attachments: typed.attachments,
+      scopes: typed.scopes,
+      spoken: typed.spoken,
+      not_user: typed.not_user,
+    };
+    return crate::rooms::give(s, thread, node, r.stand, || {
+      crate::weave::forward_round(s, root, node, thread, typed.text, round)
+    });
+  }
+  let assignment = crate::weave::forward(
+    s,
+    root,
+    node,
+    thread,
+    typed.text,
+    None,
+    false,
+    // A room's relay is a turn of its own there: woven into a running one
+    // it would lose which relay it answers (design §2.27).
+    typed.room_turn.is_none(),
+    Some(crate::weave::AsChat {
+      attachments: typed.attachments,
+      model: typed.model,
+      spoken: typed.spoken,
+      room_turn: typed.room_turn,
+      not_user: typed.not_user,
+    }),
+    None,
+    typed.scopes,
+    // A chat's already (`chat`).
+    false,
+  )?;
+  Ok(Some(assignment))
 }
 
 /// How a chat waits for a node out of touch: a phone back from
@@ -925,39 +1046,45 @@ pub(crate) async fn chat(
   if text.trim().is_empty() && typed.attachments.is_empty() && typed.scopes.is_empty() {
     return Err(Error::Config("message is empty".into()));
   }
-  // The user writing in it takes it over, as a chat here would (§2.7).
-  if let Err(e) = crate::weave::lift_budget(s, thread) {
+  let round = typed.round.is_some();
+  // The user writing in it takes it over, as a chat here would (§2.7). A
+  // room keeps its budget, which is its own.
+  if !round && let Err(e) = crate::weave::lift_budget(s, thread) {
     eprintln!("thread {thread}: its budget was not lifted: {e}");
   }
   let _ = tx.send(Reply::Thread(thread.to_string()));
   // Where its feed stands there, before the message goes.
-  let start = answered(typed.patience, follow(s, node, thread, None, None)).await;
-  let assignment = crate::weave::forward(
-    s,
-    root,
-    node,
-    thread,
-    text,
-    None,
-    false,
-    // A room's relay is a turn of its own there: woven into a running one
-    // it would lose which relay it answers (design §2.27).
-    typed.room_turn.is_none(),
-    Some(crate::weave::AsChat {
-      attachments: typed.attachments,
-      model: typed.model,
-      spoken: typed.spoken,
-      room_turn: typed.room_turn,
-      not_user: typed.not_user,
-    }),
-    None,
-    typed.scopes,
-    // A chat's already (`chat`).
-    false,
-  )?;
+  let start = if typed.round.is_some_and(|r| !r.reached) {
+    // Just tried: the message is written now, for whoever carries it there.
+    Err(Unasked::Unreachable)
+  } else {
+    answered(typed.patience, follow(s, node, thread, None, None)).await
+  };
+  let Some(mut assignment) = pass_on(s, root, node, thread, &typed)? else {
+    return done(s, thread, node, crate::rooms::MOVED, false).await;
+  };
+  // A room's messages typed since, followed in their turn: one may have a
+  // round of its own, begun as the one before it ended.
+  let mut later: std::collections::VecDeque<RecordId> = Default::default();
   let reaching = || {
+    let what = if round { "round" } else { "turn" };
     let _ = tx.send(Reply::Note(format!(
-      "[Reaching {node}: this turn waits for it.]"
+      "[Reaching {node}: this {what} waits for it.]"
+    )));
+  };
+  // A room's message that node has not taken, as this chat ends.
+  let queued = || {
+    if round {
+      let _ = tx.send(Reply::Note(format!(
+        "[Your message is queued for {node}, which runs this room's rounds: its round runs there \
+         once {node} has it, and shows here once synced.]"
+      )));
+    }
+  };
+  let older = || {
+    let _ = tx.send(Reply::Note(format!(
+      "[{node} runs an older version, which takes no room's messages from here: yours is queued \
+       until it is updated.]"
     )));
   };
   let mut here_stops = s.stopping();
@@ -980,6 +1107,10 @@ pub(crate) async fn chat(
       )));
       return done(s, thread, node, "queued", false).await;
     }
+    Err(Unasked::Unknown) if round => {
+      older();
+      return done(s, thread, node, "queued", false).await;
+    }
     Err(Unasked::Unknown) => {
       let _ = tx.send(Reply::Note(format!(
         "[Sent to {node}, which runs this thread; it is of an older version and cannot stream \
@@ -992,13 +1123,15 @@ pub(crate) async fn chat(
       Some(0)
     }
   };
-  let begun = tokio::time::Instant::now();
+  let mut begun = tokio::time::Instant::now();
   // Since when it is in touch without having taken the message.
   let mut started = tokio::time::Instant::now();
   let untaken = typed.patience.map_or(UNTAKEN, |p| p.within.max(UNTAKEN));
   let mut taken = false;
   let mut failures = 0;
   let mut stopping = false;
+  // That node said it stopped what the user stopped here.
+  let mut stopped = false;
   loop {
     let arrival = steer.arrival();
     tokio::pin!(arrival);
@@ -1008,28 +1141,21 @@ pub(crate) async fn chat(
       if i.text.trim().is_empty() && i.attachments.is_empty() && i.scope.is_none() {
         continue;
       }
-      let sent = crate::weave::forward(
-        s,
-        root,
-        node,
-        thread,
-        &i.text,
-        None,
-        false,
-        true,
-        Some(crate::weave::AsChat {
-          attachments: &i.attachments,
-          model: typed.model,
-          spoken: false,
-          room_turn: None,
-          not_user: typed.not_user,
-        }),
-        None,
-        i.scope.as_ref().map_or(&[][..], |sc| sc.targets.as_slice()),
-        false,
-      );
-      match sent {
-        Ok(_) => {
+      let more = Typed {
+        text: &i.text,
+        attachments: &i.attachments,
+        spoken: false,
+        scopes: i.scope.as_ref().map_or(&[][..], |sc| sc.targets.as_slice()),
+        room_turn: None,
+        ..typed
+      };
+      match pass_on(s, root, node, thread, &more) {
+        // Left to the client, which sends it after this one: not said woven.
+        Ok(None) => eprintln!("room {thread}: moved from {node}, a message not passed on"),
+        Ok(Some(a)) => {
+          if round {
+            later.push_back(a);
+          }
           if let Some(id) = i.id {
             let _ = tx.send(Reply::Woven(vec![id]));
           }
@@ -1041,6 +1167,9 @@ pub(crate) async fn chat(
       f = answered(typed.patience, follow(s, node, thread, after, Some(&assignment))) => f,
       // The node here stops: what it waited for is said where it stands.
       () = async { let _ = here_stops.wait_for(|stops| *stops).await; }, if typed.patience.is_some() => {
+        if !taken {
+          queued();
+        }
         return done(s, thread, node, if taken { "elsewhere" } else { "queued" }, false).await;
       }
       // Out of touch, or in touch and slow to take it.
@@ -1053,7 +1182,19 @@ pub(crate) async fn chat(
           // The app going to sleep: the turn goes on there, unfollowed.
           return done(s, thread, node, "elsewhere", false).await;
         }
-        let _ = ask(s, node, &Question::Interrupt(thread.to_string())).await;
+        if round && lost.is_some() && !taken {
+          queued();
+          return done(s, thread, node, "queued", false).await;
+        }
+        if round {
+          // Named each: the round running may be the one before theirs.
+          stopped = interrupt(s, node, &assignment).await;
+          for a in &later {
+            interrupt(s, node, a).await;
+          }
+        } else {
+          stopped = interrupt(s, node, thread).await;
+        }
         continue;
       }
       () = steer.left() => return done(s, thread, node, "elsewhere", false).await,
@@ -1064,6 +1205,16 @@ pub(crate) async fn chat(
         failures = 0;
         if lost.take().is_some() {
           started = tokio::time::Instant::now();
+          if !taken && !f.taken {
+            // Its message, which may not have gone yet.
+            let (s, node) = (s.clone(), node.to_owned());
+            tokio::spawn(async move { crate::weave::nudge(&s, &node, None).await });
+          }
+          // It could not say, before the message was written.
+          if round && !taken && !f.taken && matches!(takes_rounds(s, node).await, Takes::Older) {
+            older();
+            return done(s, thread, node, "queued", false).await;
+          }
         }
         f
       }
@@ -1100,7 +1251,8 @@ pub(crate) async fn chat(
         }
         continue;
       }
-      Err(_) if !taken && after.is_none() => {
+      Err(_) if !taken && (after.is_none() || round) => {
+        queued();
         return done(s, thread, node, "queued", false).await;
       }
       Err(_) => {
@@ -1135,6 +1287,19 @@ pub(crate) async fn chat(
     }
     after = Some(f.next);
     taken |= f.taken;
+    // A room's round that had not begun when the user stopped it.
+    if round && stopping && !stopped && f.taken && !f.done {
+      stopped = interrupt(s, node, &assignment).await;
+    }
+    if f.done
+      && let Some(next) = later.pop_front()
+    {
+      assignment = next;
+      (taken, stopped) = (false, false);
+      begun = tokio::time::Instant::now();
+      started = begun;
+      continue;
+    }
     if f.done {
       return done(
         s,
@@ -1157,6 +1322,15 @@ pub(crate) async fn chat(
       return done(s, thread, node, "queued", false).await;
     }
   }
+}
+
+/// Has `node` stop what runs there on `what` (a thread, or a room's message
+/// it took): whether something did.
+async fn interrupt(s: &Arc<Shared>, node: &str, what: &RecordId) -> bool {
+  matches!(
+    ask(s, node, &Question::Interrupt(what.to_string())).await,
+    Ok(Reply::Ok)
+  )
 }
 
 /// The chat's end: the thread synced from `node` first when its turn

@@ -2186,7 +2186,7 @@ pub(crate) fn answer(s: &Shared, question: &RecordId, decision: Decision) -> Res
 }
 
 impl Detachments {
-  fn is_stopping(&self) -> bool {
+  pub(crate) fn is_stopping(&self) -> bool {
     self.stopping.load(std::sync::atomic::Ordering::SeqCst)
   }
 

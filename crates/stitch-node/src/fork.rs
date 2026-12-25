@@ -1180,16 +1180,31 @@ pub(crate) async fn compact_by_user(
   keep: usize,
 ) -> Result<(RecordId, Compaction)> {
   let thread = current(s, thread);
-  if crate::rooms::is_room_here(s, &thread) && s.rooms.running(&thread) {
-    return Err(Error::Config(format!(
-      "a round runs in room {thread}: compact it once the round is over"
-    )));
-  }
+  let busy = || {
+    if s.rooms.busy(&thread) {
+      return Err(Error::Config(format!(
+        "a round runs in room {thread}: compact it once the round is over"
+      )));
+    }
+    Ok(())
+  };
+  busy()?;
+  let stand = if crate::rooms::is_room_here(s, &thread) {
+    Some(crate::rooms::refuse_if_run_there(s, &thread).await?)
+  } else {
+    None
+  };
   let Ok(_held) = s.detached.locks.of(&thread).try_lock_owned() else {
     return Err(Error::Config(format!(
       "a turn runs on thread {thread}: compact it once the turn is over"
     )));
   };
+  // Again, held: one taken since waits for this (`rooms::take_round`).
+  busy()?;
+  let _compacting = stand
+    .as_ref()
+    .map(|stand| crate::rooms::Compacting::begin(s, &thread, stand))
+    .transpose()?;
   let (root, place) = s.thread_place(&thread)?;
   {
     let state = s.state();
