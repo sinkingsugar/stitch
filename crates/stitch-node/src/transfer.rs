@@ -523,6 +523,14 @@ pub(crate) fn stage_local(
         if seen.insert(bytes) {
           staged.acquire(&[bytes]);
           staged_hashes.push(bytes);
+          // Re-check after acquiring refcount in case a concurrent transfer
+          // released and removed the blob in the tiny window after finish.
+          if !blobs.contains(&hash)
+            && let Err(e) = stage_one_file(blobs, &f.full, cancel)
+          {
+            staged.release(blobs, &staged_hashes);
+            return Err(e);
+          }
         }
         total_bytes = total_bytes.saturating_add(size);
         let executable = f.mode.is_some_and(|m| m & 0o111 != 0);
@@ -866,11 +874,20 @@ fn write_file_atomic(
                   Error::io(target.display().to_string())(err)
                 }
               })?;
-            let mut src_tmp = fs::File::open(&tmp).map_err(Error::io(tmp.display().to_string()))?;
-            io::copy(&mut src_tmp, &mut out).map_err(Error::io(target.display().to_string()))?;
-            out
-              .sync_data()
-              .map_err(Error::io(target.display().to_string()))?;
+            let copy_res = (|| -> Result<()> {
+              let mut src_tmp =
+                fs::File::open(&tmp).map_err(Error::io(tmp.display().to_string()))?;
+              io::copy(&mut src_tmp, &mut out).map_err(Error::io(target.display().to_string()))?;
+              out
+                .sync_data()
+                .map_err(Error::io(target.display().to_string()))?;
+              Ok(())
+            })();
+            if let Err(err) = copy_res {
+              drop(out);
+              let _ = fs::remove_file(target);
+              return Err(err);
+            }
             let _ = fs::set_permissions(target, fs::Permissions::from_mode(final_mode));
             let _ = fs::remove_file(&tmp);
           }

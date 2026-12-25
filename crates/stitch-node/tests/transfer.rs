@@ -1,6 +1,7 @@
-//! Direct file and directory transfers between Stitch nodes (push, pull,
-//! overwrite guard, executable bit, symlink skipping, and the agent `transfer`
-//! tool with approval / read-only enforcement).
+//! Direct file and directory transfers between Stitch nodes: push, pull,
+//! overwrite guard, Unix file modes (`0600` & executable bits), empty
+//! directories, symlink skipping, concurrent same-file pulls, and isolated
+//! transient store cleanup (preserving durable `<data>/blobs`).
 
 use std::path::Path;
 use std::sync::Arc;

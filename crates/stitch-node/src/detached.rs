@@ -4036,7 +4036,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
           .map(|s| s.is_empty())
           .unwrap_or(true);
         let goal = if has_segments {
-          ""
+          "[Stitch: the node restarted and this turn could not resume.]"
         } else {
           t.fields
             .get("goal")
