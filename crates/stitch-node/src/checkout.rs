@@ -55,6 +55,53 @@ fn cloning(repo: &str) -> Arc<tokio::sync::Mutex<()>> {
     .clone()
 }
 
+/// Checks whether a project place already has a checkout on this node
+/// (remembered, or found unseen on disk), without asking to clone.
+/// Returns `Ok(true)` when ready (or when this node/place does not need a
+/// desktop checkout), `Ok(false)` when no checkout exists here yet, or
+/// `Err` if a recreated repository was found at the project's origin.
+pub(crate) async fn find_only(s: &Arc<Shared>, place: &Place) -> Result<bool> {
+  let Place::Project(repo) = place else {
+    return Ok(true);
+  };
+  if crate::clones::keeps_clones() || crate::elsewhere::no_programs(s).is_some() {
+    return Ok(true);
+  }
+  if s.place_dir(place).is_some() {
+    return Ok(true);
+  }
+  let node = s.state().node.to_string();
+  let places = s.places();
+  let label = place.label(&node, &places);
+  let project = places.projects.iter().find(|p| &p.repo == repo).cloned();
+  let home = std::env::var_os("HOME").map(PathBuf::from);
+  let parents = parents(&s.known_checkouts(), home.as_deref());
+  let names = names(project.as_ref());
+  let (r, projects, ps) = (repo.clone(), places.projects.clone(), parents);
+  let found = tokio::task::spawn_blocking(move || {
+    if let Some(top) = find(&ps, &names, |co| holds(co, &r, &projects)) {
+      return Ok(top);
+    }
+    Err(find(&ps, &names, |co| recreates(co, &r, &projects)))
+  })
+  .await
+  .unwrap_or(Err(None));
+  match found {
+    Ok(top) => {
+      eprintln!("project {label}: found its checkout at {}", top.display());
+      s.saw_checkout(repo, &top);
+      Ok(true)
+    }
+    Err(Some(top)) => Err(Error::Config(format!(
+      "project {label} has no checkout on {node}: {} holds a repository re-created from a new \
+       first commit at the project's origin; if it is the same project, run `stitch project \
+       rebind` there",
+      top.display()
+    ))),
+    Err(None) => Ok(false),
+  }
+}
+
 /// Makes sure a project thread's turn has the project's checkout here: the
 /// one known, an unseen one found, or one cloned with the user's yes.
 /// `root` is the thread's store, for the question; `None` (a new chat not

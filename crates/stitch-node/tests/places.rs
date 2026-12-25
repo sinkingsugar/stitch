@@ -1208,3 +1208,225 @@ async fn a_project_follows_its_repository_recreated_only_once_rebound() {
   ));
   node.wait().await.unwrap();
 }
+
+/// A detached / spawned thread targeting a project whose checkout is missing on
+/// the node publishes its thread record up front and asks to clone on demand
+/// inside the spawned task: declining fails and reports cleanly; approving
+/// clones the repository, refreshes the thread's context with the freshly
+/// cloned `AGENTS.md` and directory, and completes the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detached_thread_without_checkout_asks_to_clone_and_runs() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let work = d.join("work");
+  let seed = d.join("seed");
+  std::fs::create_dir_all(&seed).unwrap();
+  git(&seed, &["init", "--quiet"]);
+  std::fs::write(
+    seed.join("AGENTS.md"),
+    "SECRET_AGENT_RULE_CLONED_ON_DEMAND\n",
+  )
+  .unwrap();
+  git(&seed, &["add", "AGENTS.md"]);
+  git(
+    &seed,
+    &[
+      "-c",
+      "user.name=T",
+      "-c",
+      "user.email=t@example.com",
+      "commit",
+      "--quiet",
+      "-m",
+      "init",
+    ],
+  );
+  let bare = d.join("origin").join("widget");
+  let out = Command::new("git")
+    .args(["clone", "--quiet", "--bare"])
+    .arg(&seed)
+    .arg(&bare)
+    .output()
+    .unwrap();
+  assert!(out.status.success());
+  let widget = work.join("widget");
+  let out = Command::new("git")
+    .args(["clone", "--quiet"])
+    .arg(&bare)
+    .arg(&widget)
+    .output()
+    .unwrap();
+  assert!(out.status.success());
+  // Another checkout beside `widget` so `parents` knows `work`.
+  let sibling = work.join("sibling");
+  std::fs::create_dir_all(&sibling).unwrap();
+  git(&sibling, &["init", "--quiet"]);
+  git(
+    &sibling,
+    &[
+      "-c",
+      "user.name=T",
+      "-c",
+      "user.email=t@example.com",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "sibling",
+    ],
+  );
+
+  let (base, seen) = serve((0..6).map(|i| answer(&format!("ok {i}"))).collect()).await;
+  let data = d.join("mbp");
+  setup(&data, "mbp", &d.join("home"), &base, free_port());
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  // Teach Stitch about both projects, then remove `widget` so this node has no
+  // checkout of it.
+  let _ = send(&mut c, &chat(None, "sibling", &sibling, false)).await;
+  let (first, _) = send(&mut c, &chat(None, "widget", &widget, false)).await;
+  let widget_repo = record(&data, &first).unwrap().repo.to_string();
+  std::fs::remove_dir_all(&widget).unwrap();
+
+  let detach = |goal: &str, repo: &str| Request::Detach {
+    goal: goal.into(),
+    model: None,
+    repo: Some(repo.into()),
+    cwd: None,
+    parent: None,
+    budget_usd: None,
+    budget_tokens: None,
+    budget_minutes: None,
+    max_steps: None,
+    global: false,
+    node: None,
+    context: None,
+    no_tools: false,
+    tools: Vec::new(),
+    skills: Vec::new(),
+    keep: false,
+    memory: false,
+    read_only: false,
+    scopes: Vec::new(),
+  };
+
+  // 1) Detach a thread in `widget` and decline the clone -> reports failure.
+  let Reply::Detached(declined_thread) = c
+    .request(&detach("do work without checkout", &widget_repo))
+    .await
+    .unwrap()
+  else {
+    panic!("expected Detached");
+  };
+  let declined_id: stitch_records::RecordId = declined_thread.parse().unwrap();
+  let mut q1 = None;
+  for _ in 0..200 {
+    let index = Index::open(&data.join("index.sqlite")).unwrap();
+    q1 = index
+      .sources("question", "thread", &declined_id, None)
+      .unwrap()
+      .into_iter()
+      .find(|q| q.fields.get("session").and_then(Value::as_str) == Some("clone"));
+    if q1.is_some() {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+  }
+  let q1 = q1.expect("clone question on detached thread");
+  c.request(&Request::Answer {
+    question: q1.id.to_string(),
+    allow: false,
+    reason: Some("not now".into()),
+    always: false,
+  })
+  .await
+  .unwrap();
+  // Wait for its failed report.
+  let mut failed_report = None;
+  for _ in 0..200 {
+    let index = Index::open(&data.join("index.sqlite")).unwrap();
+    failed_report = index
+      .sources("report", "thread", &declined_id, None)
+      .unwrap()
+      .into_iter()
+      .next();
+    if failed_report.is_some() {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+  }
+  let rep = failed_report.expect("failed report after declining clone");
+  assert_eq!(
+    rep.fields.get("outcome").and_then(Value::as_str),
+    Some("failed")
+  );
+  assert!(!widget.exists());
+
+  // 2) Detach another thread in `widget` and approve the clone -> clones,
+  // injects the freshly cloned AGENTS.md into turn 1, and finishes `done`.
+  let n_before = seen.lock().unwrap().len();
+  let Reply::Detached(ok_thread) = c
+    .request(&detach("work after clone", &widget_repo))
+    .await
+    .unwrap()
+  else {
+    panic!("expected Detached");
+  };
+  let ok_id: stitch_records::RecordId = ok_thread.parse().unwrap();
+  let mut q2 = None;
+  for _ in 0..200 {
+    let index = Index::open(&data.join("index.sqlite")).unwrap();
+    q2 = index
+      .sources("question", "thread", &ok_id, None)
+      .unwrap()
+      .into_iter()
+      .find(|q| q.fields.get("session").and_then(Value::as_str) == Some("clone"));
+    if q2.is_some() {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+  }
+  let q2 = q2.expect("clone question on second detached thread");
+  c.request(&Request::Answer {
+    question: q2.id.to_string(),
+    allow: true,
+    reason: None,
+    always: false,
+  })
+  .await
+  .unwrap();
+  let mut ok_report = None;
+  for _ in 0..200 {
+    let index = Index::open(&data.join("index.sqlite")).unwrap();
+    ok_report = index
+      .sources("report", "thread", &ok_id, None)
+      .unwrap()
+      .into_iter()
+      .next();
+    if ok_report.is_some() {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+  }
+  let rep = ok_report.expect("done report after approving clone");
+  assert_eq!(
+    rep.fields.get("outcome").and_then(Value::as_str),
+    Some("done")
+  );
+  assert!(widget.join(".git").exists());
+  let sent = seen.lock().unwrap()[n_before].to_string();
+  assert!(
+    sent.contains("SECRET_AGENT_RULE_CLONED_ON_DEMAND"),
+    "expected cloned AGENTS.md in turn context, got: {sent}"
+  );
+  assert!(
+    sent.contains(&format!("is at {} here", widget.display())),
+    "expected cloned checkout path in turn context, got: {sent}"
+  );
+
+  assert!(matches!(
+    c.request(&Request::Stop).await.unwrap(),
+    Reply::Ok
+  ));
+  node.wait().await.unwrap();
+}

@@ -1095,7 +1095,7 @@ fn granted_places(s: &Shared, n: &ThreadNeeds) -> Vec<(String, Place)> {
       }
       crate::weave::resolve_place(s, p)
         .ok()
-        .filter(|r| !holds_data(&s.data, &r.dir))
+        .filter(|r| r.dir.as_deref().is_none_or(|d| !holds_data(&s.data, d)))
         .map(|r| (p.clone(), r.here.0))
     })
     .collect()
@@ -2065,7 +2065,7 @@ async fn create(s: &Arc<Shared>, owner: &Owner, n: &ThreadNeeds, body: &[u8]) ->
     match crate::weave::resolve_place(s, &place_name)
       .and_then(|r| Ok((s.placement(None, false, &r.here)?, r.dir)))
     {
-      Ok((a, dir)) => (a, Some(dir.display().to_string())),
+      Ok((a, dir)) => (a, dir.map(|d| d.display().to_string())),
       Err(e) => {
         unclaim();
         return refused(409, e.to_string());

@@ -122,7 +122,7 @@ pub(crate) fn definitions(peers: &[String], me: &str, model: &str) -> Vec<ToolDe
         "properties": {
           "goal": {"type": "string", "description": "What to do or answer, and how to tell it is done."},
           "node": {"type": "string", "description": "The machine to run it; this one when omitted."},
-          "place": {"type": "string", "description": "Where it works on that machine: a checkout or folder there (`~/devel/otter`). Its sandbox (where it may write), instructions (AGENTS.md) and skills are that place's. When omitted: this thread's place, which may not cover the repository the goal is about; the result says the place it got."},
+          "place": {"type": "string", "description": "Where it works on that machine: a checkout or folder there (`~/devel/otter`), or `project:<name-or-id>` (even when that machine does not have a checkout yet: it finds or asks to clone it), or `global`. Its sandbox (where it may write), instructions (AGENTS.md) and skills are that place's. When omitted: this thread's place, which may not cover the repository the goal is about; the result says the place it got."},
           "model": {"type": "string", "description": "`quick` for work that is well specified and whose result can be checked, however large (implementing an agreed design, a mechanical change, tests to run, a lookup, a summary): the user's quick model. Omitted, for work that needs design, investigation or judgement: the model this thread runs on (the result says when it could not be: a reserved model, a node that does not run it). `default`: the user's default model, to hand up what a quick thread could not settle. `different`: one of the user's default models of another family than this thread's, for an independent look (a review of your own work, a second opinion). Or a `provider/model` that node runs (`models` lists them; one it cannot run is refused with the list); one the user reserved only when they asked for it by name."},
           "tools": {"type": "boolean", "description": "Let it use that node's tools (shells, web, files); default true. false: it only answers."},
           "context": {"type": "string", "description": "The conversation it starts from: `none` (default: the goal alone), `this` (this conversation so far), or a thread's ID (that thread's conversation)."},
@@ -990,7 +990,7 @@ pub(crate) async fn spawn_with(
     Vec::new()
   } else {
     let (dir, repo) = match (&here, &asked, &at) {
-      (Some(r), _, _) => (Some(r.dir.clone()), r.repo.clone()),
+      (Some(r), _, _) => (r.dir.clone(), r.repo.clone()),
       (None, Some(Some(found)), _) => (
         found.dir.as_ref().map(std::path::PathBuf::from),
         found.repo.clone(),
@@ -1035,7 +1035,7 @@ pub(crate) async fn spawn_with(
     let (at, cwd) = match here {
       Some(r) => (
         Some(s.placement(None, false, &r.here)?),
-        Some(r.dir.display().to_string()),
+        r.dir.as_ref().map(|d| d.display().to_string()),
       ),
       None => (at, spec.cwd),
     };
@@ -1614,11 +1614,12 @@ pub(crate) struct Found {
   pub dir: Option<String>,
 }
 
-/// A directory as a place, as a chat started in it is placed (`Shared::
-/// place_of_dir`), without listing a project seen for the first time.
+/// A directory or named place (`project:<name-or-id>`, `global`), as a chat
+/// started in it is placed (`Shared::place_of_dir`), without listing a
+/// project seen for the first time.
 pub(crate) struct Resolved {
   pub here: (crate::place::Place, Option<crate::place::Checkout>),
-  pub dir: std::path::PathBuf,
+  pub dir: Option<std::path::PathBuf>,
   label: String,
   repo: String,
 }
@@ -1628,7 +1629,10 @@ impl Resolved {
     Found {
       label: self.label.clone(),
       repo: self.repo.clone(),
-      dir: Some(same_dir(&self.dir).display().to_string()),
+      dir: self
+        .dir
+        .as_deref()
+        .map(|d| same_dir(d).display().to_string()),
     }
   }
 }
@@ -1711,15 +1715,71 @@ pub(crate) fn busy_in(
   out
 }
 
-/// `path` (`~` for the home directory) on this node as a place; an error
-/// when it is not a directory here.
+/// `path` (`~` for the home directory, `project:<name-or-id>`, or `global`)
+/// on this node as a place; an error when a directory path is not a
+/// directory here or a named project is unknown.
 pub(crate) fn resolve_place(s: &Shared, path: &str) -> Result<Resolved> {
   use crate::place::Place;
   let me = s.state().node.to_string();
-  let dir = crate::place::expand_home(path.trim());
+  let trimmed = path.trim();
+  if trimmed == "global" {
+    let repo = s
+      .state()
+      .home()
+      .map(|h| h.repo().to_string())
+      .unwrap_or_default();
+    return Ok(Resolved {
+      here: (Place::Global, None),
+      dir: None,
+      label: "global".into(),
+      repo,
+    });
+  }
+  if let Some(spec) = trimmed.strip_prefix("project:") {
+    let spec = spec.trim();
+    let places = s.places();
+    let found = places
+      .projects
+      .iter()
+      .find(|p| p.repo.as_str() == spec)
+      .cloned()
+      .or_else(|| {
+        let matches: Vec<_> = places
+          .projects
+          .iter()
+          .filter(|p| p.name == spec || p.remote.as_deref() == Some(spec))
+          .collect();
+        (matches.len() == 1).then(|| matches[0].clone())
+      });
+    let Some(project) = found else {
+      let dup: Vec<String> = places
+        .projects
+        .iter()
+        .filter(|p| p.name == spec)
+        .map(|p| format!("project:{}", p.repo))
+        .collect();
+      if dup.len() > 1 {
+        return Err(Error::Config(format!(
+          "`{trimmed}` matches more than one project: {}",
+          dup.join(", ")
+        )));
+      }
+      return Err(Error::Config(format!("no known project `{spec}` on {me}")));
+    };
+    let place = Place::Project(project.repo.clone());
+    let dir = s.place_dir(&place);
+    let label = place.label(&me, &places);
+    return Ok(Resolved {
+      here: (place, None),
+      dir,
+      label,
+      repo: project.repo.to_string(),
+    });
+  }
+  let dir = crate::place::expand_home(trimmed);
   if !dir.is_dir() {
     return Err(Error::Config(format!(
-      "`{path}` is not a directory on {me}: name a checkout or folder there"
+      "`{path}` is not a directory on {me}: name a checkout or folder there, or `project:<name-or-id>`"
     )));
   }
   let here = s.place_of_dir(Some(&dir.display().to_string()));
@@ -1738,7 +1798,7 @@ pub(crate) fn resolve_place(s: &Shared, path: &str) -> Result<Resolved> {
   };
   Ok(Resolved {
     here,
-    dir,
+    dir: Some(dir),
     label,
     repo,
   })
@@ -2983,11 +3043,11 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
         if let Some(c) = &continues {
           same_root(s, c, &r.repo)?;
         }
-        let dir = r.dir.display().to_string();
+        let dir = r.dir.as_ref().map(|d| d.display().to_string());
         Ok((s.placement(None, false, &r.here)?, dir))
       });
       match placed {
-        Ok((at, dir)) => (Some(at), Some(dir)),
+        Ok((at, dir)) => (Some(at), dir),
         Err(e) => {
           goal = format!(
             "[Stitch: this thread was spawned to work in `{p}`, but {e}. It works in its \

@@ -2835,6 +2835,97 @@ fn add_usage(total: &mut Usage, u: &Usage) {
   total.cache_write_1h_tokens += u.cache_write_1h_tokens;
 }
 
+/// Builds a new thread record (without publishing it).
+pub(crate) fn build_thread_record(
+  ctx: &ChatContext<'_>,
+  thread: &RecordId,
+  text: &str,
+  system: Option<&str>,
+  folder: Option<&FolderAt>,
+  detached: Option<&Detached>,
+) -> Result<stitch_records::Record> {
+  let mut draft = Draft::new(kinds::THREAD, Author::user(ctx.node.clone()))?
+    .body(format!("# {}\n", title_of(text)));
+  if let Some(s) = system {
+    draft = with_system(ctx.blobs, draft, s)?;
+  }
+  if let Some((node, path)) = folder {
+    let mut f = toml::Table::new();
+    f.insert("node".into(), node.as_str().into());
+    f.insert("path".into(), path.as_str().into());
+    draft = draft.field("folder", toml::Value::Table(f))?;
+  }
+  if let Some(d) = detached {
+    draft = draft.field("detached", true)?.field("goal", text)?;
+    if d.no_tools {
+      draft = draft.field("tools", false)?;
+    }
+    if d.keep {
+      draft = draft.field("wake", false)?;
+    }
+    if d.fixer {
+      draft = draft.field("fixer", true)?;
+    }
+    if d.read_only {
+      draft = draft.field("approval", "read-only")?;
+    }
+    if d.guest {
+      draft = draft.field("guest", true)?;
+    }
+    if let Some((t, name)) = &d.app {
+      draft = draft
+        .field("app", t.as_str())?
+        .field("app_name", name.as_str())?;
+    }
+    if let Some(b) = d.budget.to_toml() {
+      draft = draft.field("budget", b)?;
+    }
+    if let Some(m) = &d.model {
+      draft = draft.field("model", m.as_str())?;
+    }
+    if let Some(c) = &d.chosen {
+      draft = c.write(draft)?;
+    }
+    if let Some(c) = &d.cwd {
+      draft = draft.field("cwd", c.as_str())?;
+    }
+    if let Some(p) = &d.parent {
+      draft = draft
+        .reference("spawned-by", stitch_records::Ref::to(p.clone()))?
+        .reference("reports-to", stitch_records::Ref::to(p.clone()))?;
+    } else if let Some(to) = &d.reports_to {
+      draft = draft.reference("reports-to", stitch_records::Ref::to(to.clone()))?;
+    }
+    if let Some(sc) = &d.scheduled_by {
+      draft = draft.reference("scheduled-by", stitch_records::Ref::to(sc.clone()))?;
+    }
+    if let Some(a) = &d.assignment {
+      draft = draft.reference("assignment", stitch_records::Ref::to(a.clone()))?;
+    }
+    if let Some(c) = &d.continues {
+      draft = c.write(draft)?;
+    }
+  }
+  Ok(draft.into_record(thread.clone(), Timestamp::now()))
+}
+
+/// Publishes a detached thread record before its first turn runs (e.g., so
+/// pre-turn approvals such as cloning a missing project checkout have a
+/// thread record to attach to and report on).
+pub fn publish_detached_thread(
+  ctx: &ChatContext<'_>,
+  thread: &RecordId,
+  text: &str,
+  system: Option<&str>,
+  folder: Option<&FolderAt>,
+  detached: &Detached,
+) -> Result<()> {
+  let record = build_thread_record(ctx, thread, text, system, folder, Some(detached))?;
+  ctx.root.publish_record(&record)?;
+  ctx.index.lock().expect("index lock").refresh(ctx.root)?;
+  Ok(())
+}
+
 /// Sends a message and runs the loop until the model answers; streams what
 /// happens into `on_event`. Each step is written as a segment; a new thread
 /// is written with its first step. A failure before the model call writes
@@ -3059,71 +3150,14 @@ pub async fn send(
     native: None,
   })];
   let new_record = if new_thread {
-    let mut draft = Draft::new(kinds::THREAD, Author::user(ctx.node.clone()))?
-      .body(format!("# {}\n", title_of(&input.text)));
-    if let Some(s) = &system {
-      draft = with_system(ctx.blobs, draft, s)?;
-    }
-    if let Some((node, path)) = &input.folder {
-      let mut f = toml::Table::new();
-      f.insert("node".into(), node.as_str().into());
-      f.insert("path".into(), path.as_str().into());
-      draft = draft.field("folder", toml::Value::Table(f))?;
-    }
-    if let Some(d) = &input.detached {
-      draft = draft
-        .field("detached", true)?
-        .field("goal", input.text.as_str())?;
-      if d.no_tools {
-        draft = draft.field("tools", false)?;
-      }
-      if d.keep {
-        draft = draft.field("wake", false)?;
-      }
-      if d.fixer {
-        draft = draft.field("fixer", true)?;
-      }
-      if d.read_only {
-        draft = draft.field("approval", "read-only")?;
-      }
-      if d.guest {
-        draft = draft.field("guest", true)?;
-      }
-      if let Some((t, name)) = &d.app {
-        draft = draft
-          .field("app", t.as_str())?
-          .field("app_name", name.as_str())?;
-      }
-      if let Some(b) = d.budget.to_toml() {
-        draft = draft.field("budget", b)?;
-      }
-      if let Some(m) = &d.model {
-        draft = draft.field("model", m.as_str())?;
-      }
-      if let Some(c) = &d.chosen {
-        draft = c.write(draft)?;
-      }
-      if let Some(c) = &d.cwd {
-        draft = draft.field("cwd", c.as_str())?;
-      }
-      if let Some(p) = &d.parent {
-        draft = draft
-          .reference("spawned-by", stitch_records::Ref::to(p.clone()))?
-          .reference("reports-to", stitch_records::Ref::to(p.clone()))?;
-      } else if let Some(to) = &d.reports_to {
-        draft = draft.reference("reports-to", stitch_records::Ref::to(to.clone()))?;
-      }
-      if let Some(sc) = &d.scheduled_by {
-        draft = draft.reference("scheduled-by", stitch_records::Ref::to(sc.clone()))?;
-      }
-      if let Some(a) = &d.assignment {
-        draft = draft.reference("assignment", stitch_records::Ref::to(a.clone()))?;
-      }
-      if let Some(c) = &d.continues {
-        draft = c.write(draft)?;
-      }
-    }
-    let record = draft.into_record(thread.clone(), Timestamp::now());
+    let record = build_thread_record(
+      ctx,
+      &thread,
+      &input.text,
+      system.as_deref(),
+      input.folder.as_ref(),
+      input.detached.as_ref(),
+    )?;
     if input.detached.is_some() {
       // A detached thread exists from the start, so a failure before its
       // first step still has a thread to report on.

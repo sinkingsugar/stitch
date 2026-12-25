@@ -1987,9 +1987,15 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
   // A folder's files as other nodes left them, before it reads them; what
   // it changes, published when it ends (design §2.16). A phone's project
   // cloned first, so its directory is the place's. A project with no
-  // checkout here: found, else refused (no thread to ask for a clone yet).
-  crate::checkout::ensure(s, &place, Some(&id), None).await?;
-  let folder_turn = crate::folders::turn(s, &place, Some(&id)).await;
+  // checkout here: found first without asking; if still missing, the
+  // detached thread record is published up front so `checkout::ensure` can
+  // ask to clone inside the spawned task (never blocking `spawn`).
+  let has_checkout = crate::checkout::find_only(s, &place).await?;
+  let folder_turn = if has_checkout {
+    Some(crate::folders::turn(s, &place, Some(&id)).await)
+  } else {
+    None
+  };
   let start = s.start_dir(&place, spec.cwd.as_deref().map(Path::new), Some(&id));
   crate::toolset::write_changes(
     &root,
@@ -2028,6 +2034,55 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
   // What it may outgrow midway (`goes_on_compacted`).
   let outgrows = format!("{provider_name}/{model}");
   let window = crate::window::known(s, &outgrows);
+  let detached_meta = Detached {
+    parent: spec.parent.clone(),
+    budget: spec.budget,
+    model: Some(full_model.clone()),
+    chosen: spec.chosen.clone(),
+    cwd: spec.cwd.clone(),
+    assignment: spec.assignment.clone(),
+    continues: spec.continues.clone(),
+    no_tools: spec.no_tools,
+    keep: spec.keep,
+    read_only: spec.read_only,
+    guest: spec.guest,
+    fixer: spec.fixer,
+    scheduled_by: spec.scheduled.as_ref().map(|sc| sc.schedule.clone()),
+    reports_to: spec.scheduled.as_ref().and_then(|sc| sc.reports_to.clone()),
+    app: spec.app.clone(),
+  };
+  let initial_system = if spec.no_tools {
+    spec.system.clone()
+  } else {
+    let root_prompt = match &spec.app {
+      // An app's thread: a prompt of its own, nothing of the user's
+      // (design §2.22).
+      Some((_, name)) => crate::apps::threads::system_prompt(name, &context),
+      None => s.system_prompt(true, &context),
+    };
+    Some(match &spec.system {
+      Some(extra) => format!("{root_prompt}\n\n{extra}"),
+      None => root_prompt,
+    })
+  };
+  let pre_published = !has_checkout;
+  if pre_published {
+    let state = s.state();
+    let ctx = ChatContext {
+      node: &state.node,
+      root: &root,
+      index: &state.index,
+      blobs: &state.blobs,
+    };
+    chat::publish_detached_thread(
+      &ctx,
+      &id,
+      &spec.goal,
+      initial_system.as_deref(),
+      folder.as_ref(),
+      &detached_meta,
+    )?;
+  }
   let (tx, rx) = oneshot::channel::<RecordId>();
   let s2 = s.clone();
   let (serial, registered, listed) = registration(s, &id);
@@ -2040,7 +2095,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
   );
   let task = tokio::spawn(async move {
     let _registered = registered;
-    let _folder_turn = folder_turn;
+    let mut _folder_turn = folder_turn;
     // Nothing else runs on it meanwhile (a report or a message for it
     // waits its turn).
     let lock = s2.detached.locks.of(&id);
@@ -2064,6 +2119,44 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
         .expect("fixers lock")
         .insert(id.to_string(), spec.parent.clone());
     }
+    // A spawned thread's goal is its spawner's message, not the user's;
+    // a scheduled one's, its schedule's.
+    let from = match (&spec.scheduled, &spec.app) {
+      (Some(sc), _) => Some(format!("schedule {}", sc.schedule)),
+      (None, Some((_, name))) => Some(format!("app \"{name}\"")),
+      (None, None) => spec.parent.as_ref().map(|p| format!("thread {p}")),
+    };
+    let mut tx = Some(tx);
+    // What its steps spend from here (`left_after`).
+    let since = jiff::Timestamp::now();
+    let (start, selection, post_clone_context) = if pre_published {
+      if let Some(tx) = tx.take() {
+        let _ = tx.send(id.clone());
+      }
+      if let Err(e) = crate::checkout::ensure(&s2, &place, Some(&id), Some(&root)).await {
+        let state = s2.state();
+        let ctx = ChatContext {
+          node: &state.node,
+          root: &root,
+          index: &state.index,
+          blobs: &state.blobs,
+        };
+        let from_str = from
+          .clone()
+          .unwrap_or_else(|| format!("user@{}", state.node));
+        let e = chat::failed_before_call(&ctx, &id, &from_str, &spec.goal, &spec.attachments, e);
+        finish(&s2, &root, &id, Err(e), since).await;
+        return;
+      }
+      _folder_turn = Some(crate::folders::turn(&s2, &place, Some(&id)).await);
+      let start = s2.start_dir(&place, spec.cwd.as_deref().map(Path::new), Some(&id));
+      let mut selection = s2.selection(&place, start.as_deref(), Some(&id));
+      selection.profiles.extend(spec.profile.clone());
+      let context = s2.context(&place, start.as_deref(), &selection, Some(&id));
+      (start, selection, (!spec.no_tools).then_some(context))
+    } else {
+      (start, selection, None)
+    };
     let tools = tools_for(
       &s2,
       &root,
@@ -2076,57 +2169,21 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       &full_model,
       false,
     );
-    let system = if spec.no_tools {
-      spec.system.clone()
-    } else {
-      let root_prompt = match &spec.app {
-        // An app's thread: a prompt of its own, nothing of the user's
-        // (design §2.22).
-        Some((_, name)) => crate::apps::threads::system_prompt(name, &context),
-        None => s2.system_prompt(true, &context),
-      };
-      Some(match &spec.system {
-        Some(extra) => format!("{root_prompt}\n\n{extra}"),
-        None => root_prompt,
-      })
-    };
     let input = ChatInput {
-      id: Some(id.clone()),
-      thread: None,
+      id: (!pre_published).then(|| id.clone()),
+      thread: pre_published.then(|| id.clone()),
       text: spec.goal.clone(),
       attachments: spec.attachments.clone(),
       provider,
       model,
-      system,
-      // A spawned thread's goal is its spawner's message, not the user's;
-      // a scheduled one's, its schedule's.
-      from: match (&spec.scheduled, &spec.app) {
-        (Some(sc), _) => Some(format!("schedule {}", sc.schedule)),
-        (None, Some((_, name))) => Some(format!("app \"{name}\"")),
-        (None, None) => spec.parent.as_ref().map(|p| format!("thread {p}")),
-      },
-      detached: Some(Detached {
-        parent: spec.parent.clone(),
-        budget: spec.budget,
-        model: Some(full_model),
-        chosen: spec.chosen.clone(),
-        cwd: spec.cwd.clone(),
-        assignment: spec.assignment.clone(),
-        continues: spec.continues.clone(),
-        no_tools: spec.no_tools,
-        keep: spec.keep,
-        read_only: spec.read_only,
-        guest: spec.guest,
-        fixer: spec.fixer,
-        scheduled_by: spec.scheduled.as_ref().map(|sc| sc.schedule.clone()),
-        reports_to: spec.scheduled.as_ref().and_then(|sc| sc.reports_to.clone()),
-        app: spec.app.clone(),
-      }),
+      system: (!pre_published).then_some(initial_system).flatten(),
+      from,
+      detached: (!pre_published).then_some(detached_meta),
       limits,
       recalled: None,
       // Told, so it does not believe what it leaves is remembered.
       instruction: place_off.then(|| PLACE_MEMORY_OFF.to_owned()),
-      context: None,
+      context: post_clone_context,
       folder,
       steer: Some(steer.clone()),
       spoken: false,
@@ -2134,10 +2191,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       room_turn: None,
       window,
     };
-    let mut tx = Some(tx);
-    let mut thread: Option<RecordId> = None;
-    // What its steps spend from here (`left_after`).
-    let since = jiff::Timestamp::now();
+    let mut thread: Option<RecordId> = pre_published.then(|| id.clone());
     let result = {
       let state = s2.state();
       let ctx = ChatContext {
