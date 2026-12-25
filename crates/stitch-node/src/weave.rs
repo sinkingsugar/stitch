@@ -548,7 +548,7 @@ pub(crate) async fn tool(
           busy,
           kept_out,
           unreached,
-        } = spawn_with(
+        } = Box::pin(spawn_with(
           &s,
           Some(&thread),
           Some(&call),
@@ -558,7 +558,7 @@ pub(crate) async fn tool(
           writable,
           Some(&chosen),
           ttl_secs,
-        )
+        ))
         .await?;
         let ttl_said = ttl_secs
           .map(|secs| format!(", ephemeral ({} idle)", crate::meta::format_ttl(secs)))
@@ -1128,11 +1128,17 @@ pub(crate) async fn spawn_with(
           s.detached.reported.notify_waiters();
         }
       });
-    } else if let Err(e) = crate::detached::start(s, detached).await {
-      if let Some(t) = &fix {
-        crate::selfimprove::release(s, t, &id, &e.to_string());
+    } else {
+      let s2 = s.clone();
+      let started = tokio::spawn(async move { crate::detached::start(&s2, detached).await })
+        .await
+        .map_err(|e| Error::Config(format!("spawn task panicked: {e}")))?;
+      if let Err(e) = started {
+        if let Some(t) = &fix {
+          crate::selfimprove::release(s, t, &id, &e.to_string());
+        }
+        return Err(e);
       }
-      return Err(e);
     }
   } else {
     // A fixer the user asks for from the command line has no thread to
@@ -2012,7 +2018,7 @@ pub(crate) async fn send_as(
   {
     return Ok((owner, Sent::Woven));
   }
-  crate::detached::turn_with(
+  if !crate::detached::try_turn_with(
     s.clone(),
     thread.clone(),
     message.to_owned(),
@@ -2025,7 +2031,9 @@ pub(crate) async fn send_as(
       typed,
       ..Default::default()
     },
-  );
+  ) {
+    return Err(Error::Config("that thread was deleted".into()));
+  }
   Ok((owner, Sent::Turn))
 }
 
@@ -3084,6 +3092,9 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     {
       return Ok(());
     }
+    let Some(_claim_guard) = crate::detached::begin_claim(s, &thread) else {
+      return Ok(());
+    };
     if !s
       .detached
       .claimed

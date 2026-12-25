@@ -131,9 +131,9 @@ fn config(data: &Path, name: &str, port: u16, anthropic: &str) {
   keys::set(data, "anthropic", "sk-test", Store::File).unwrap();
 }
 
-/// Joins `data` (a node named `name` on `port`) to the inviter of
-/// `ticket`, as `stitch join` does: trust, then the home workspace.
-async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
+/// Joins `data` (a node named `name`) to the inviter of `ticket`, as
+/// `stitch join` does: trust, then the home workspace.
+async fn join(data: &Path, name: &str, ticket: &Ticket) {
   let key = stitch_net::load_or_create_key(&data.join("node.key")).unwrap();
   let index = || Index::open(&data.join("index.sqlite")).unwrap();
   let state = |roots| {
@@ -150,9 +150,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
       },
     )
   };
-  let endpoint = bind(key.clone(), Discovery::Local, Some(port))
-    .await
-    .unwrap();
+  let endpoint = bind(key.clone(), Discovery::Local, None).await.unwrap();
   let net = Net::spawn(endpoint, Arc::new(state(Default::default())));
   let joined = net.join(ticket).await.unwrap();
   net.shutdown().await.unwrap();
@@ -160,7 +158,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
   let root = RecordRoot::init(&data.join("home"), repo.parse().unwrap(), Role::Home).unwrap();
   index().refresh(&root).unwrap();
   let roots = [(root.repo().clone(), root.clone())].into_iter().collect();
-  let endpoint = bind(key, Discovery::Local, Some(port)).await.unwrap();
+  let endpoint = bind(key, Discovery::Local, None).await.unwrap();
   let net = Net::spawn(endpoint, Arc::new(state(roots)));
   net
     .sync_with(joined.inviter.addr().unwrap(), root.repo())
@@ -177,6 +175,30 @@ async fn until(what: &str, mut ok: impl FnMut() -> bool) {
     tokio::time::sleep(Duration::from_millis(100)).await;
   }
   panic!("timed out waiting for {what}");
+}
+
+fn alloc_port() -> u16 {
+  use std::collections::HashSet;
+  use std::sync::OnceLock;
+  static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+  let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+  let mut guard = used.lock().unwrap();
+  loop {
+    let s4 = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = s4.local_addr().unwrap().port();
+    drop(s4);
+    if guard.contains(&port) {
+      continue;
+    }
+    // Check IPv6 wildcard too if IPv6 is enabled, since iroh binds both stacks.
+    if std::net::UdpSocket::bind(format!("[::]:{port}")).is_err()
+      && std::net::UdpSocket::bind("[::]:0").is_ok()
+    {
+      continue;
+    }
+    guard.insert(port);
+    return port;
+  }
 }
 
 /// Two nodes, the phone holding the home workspace and the Mac joined to
@@ -196,13 +218,7 @@ async fn pair(
   let (phone_api, phone_sent) = serve(phone_says).await;
   let (mac_api, mac_sent) = serve(mac_says).await;
   let (phone, mac) = (d.join("phone"), d.join("mac"));
-  let s1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-  let s2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-  let (phone_port, mac_port) = (
-    s1.local_addr().unwrap().port(),
-    s2.local_addr().unwrap().port(),
-  );
-  drop((s1, s2));
+  let (phone_port, mac_port) = (alloc_port(), alloc_port());
   config(&phone, "phone", phone_port, &phone_api);
   config(&mac, "mac", mac_port, &mac_api);
   let home = RecordRoot::init(&d.join("phone-home"), "home".parse().unwrap(), Role::Home).unwrap();
@@ -215,7 +231,7 @@ async fn pair(
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
-  join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
+  join(&mac, "mac", &ticket.parse().unwrap()).await;
   let mac_node = stitch_node::start(&mac).await.unwrap();
   let m = Client::connect(&mac).await.unwrap();
   (phone_node, mac_node, p, m, phone_sent, mac_sent)
@@ -628,6 +644,10 @@ async fn ephemeral_threads_expire_after_idle_unless_kept_or_pinned_and_sync_purg
   assert!(has(&mac, &kept), "explicitly kept thread stays");
   assert!(has(&mac, &pinned), "pinned-then-unpinned thread stays");
   assert!(has(&mac, &perm), "permanent thread stays");
+
+  // Wait for `doomed`'s tombstone sync + purge to finish on `phone` before
+  // triggering another sync from `phone`.
+  until("phone purges doomed", || !has(&phone, &doomed)).await;
 
   // Past 24h + 7d fallback grace: non-owner (phone) can reap `child` too, leaving parent intact.
   let past_grace = now

@@ -646,6 +646,19 @@ impl Rooms {
     taken || self.running(room)
   }
 
+  #[cfg(test)]
+  pub(crate) fn test_set_busy(&self, room: &RecordId, on: bool) {
+    let mut runs = self.runs.lock().expect("rooms lock");
+    if on {
+      runs.insert(
+        room.to_string(),
+        Arc::new(Run::new(chat::Steer::open(), None)),
+      );
+    } else {
+      runs.remove(room.as_str());
+    }
+  }
+
   /// Whether this node has `assignment`, a message from another.
   fn has(&self, assignment: &str) -> bool {
     let hosted = self.hosted.lock().expect("hosted lock");
@@ -743,6 +756,7 @@ struct Working {
 
 impl Working {
   fn new(s: &Arc<Shared>, room: &RecordId, steer: &chat::Steer) -> Working {
+    let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
     s.detached
       .steers
       .lock()
@@ -754,6 +768,7 @@ impl Working {
       .expect("started lock")
       .insert(room.to_string(), jiff::Timestamp::now());
     s.live.begin(room.as_str());
+    drop(_gate);
     s.apps.live.bump(&["threads"]);
     Working {
       s: s.clone(),
@@ -972,12 +987,23 @@ pub(crate) async fn chat(
   let text = said.text.clone();
   let hosted = said.round.is_some();
   let joined = {
+    let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
     let _moves = s.rooms.moves.lock().expect("moves lock");
     let moved = said
       .stand
       .as_ref()
       .is_some_and(|stand| !stand.holds(s, room, None));
     let mut runs = s.rooms.runs.lock().expect("rooms lock");
+    if s
+      .state()
+      .index
+      .lock()
+      .expect("index lock")
+      .is_deleted(room)
+      .unwrap_or(false)
+    {
+      return Err(Error::Config("that thread was deleted".into()));
+    }
     match runs.get(room.as_str()) {
       Some(run) => match &said.round {
         Some(a) if !s.rooms.belongs(a.as_str(), run) => Err(STOPPED),
@@ -1068,7 +1094,18 @@ async fn catch_up(s: &Arc<Shared>, room: &RecordId) {
 async fn write_unanswered(s: &Arc<Shared>, room: &RecordId, said: Said) -> Result<bool> {
   let run = Arc::new(Run::new(chat::Steer::open(), None));
   {
+    let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
     let mut runs = s.rooms.runs.lock().expect("rooms lock");
+    if s
+      .state()
+      .index
+      .lock()
+      .expect("index lock")
+      .is_deleted(room)
+      .unwrap_or(false)
+    {
+      return Err(Error::Config("that thread was deleted".into()));
+    }
     if runs.contains_key(room.as_str()) {
       return Ok(false);
     }
@@ -2174,7 +2211,18 @@ pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg])
 /// the handoff bounces back to the woken participant).
 fn handoff_from_reply(s: &Arc<Shared>, room: &RecordId, targets: Vec<String>, msg_id: String) {
   let run = {
+    let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
     let mut runs = s.rooms.runs.lock().expect("rooms lock");
+    if s
+      .state()
+      .index
+      .lock()
+      .expect("index lock")
+      .is_deleted(room)
+      .unwrap_or(false)
+    {
+      return;
+    }
     if let Some(run) = runs.get(room.as_str()) {
       run.queue_handoffs(targets, &msg_id);
       return;
@@ -2192,8 +2240,8 @@ fn handoff_from_reply(s: &Arc<Shared>, room: &RecordId, targets: Vec<String>, ms
   let (s, room) = (s.clone(), room.clone());
   tokio::spawn(async move {
     let _listed = listed;
-    settle(&s, &room, true).await;
-    let _ = drive(&s, &room, &run, None, None, Round::Handoff(pairs)).await;
+    Box::pin(settle(&s, &room, true)).await;
+    let _ = Box::pin(drive(&s, &room, &run, None, None, Round::Handoff(pairs))).await;
   });
 }
 

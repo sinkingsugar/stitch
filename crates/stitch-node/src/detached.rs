@@ -99,6 +99,9 @@ pub(crate) struct Detachments {
   last_loop: std::sync::atomic::AtomicU64,
   /// Assignments this node took, so two passes never start one twice.
   pub(crate) claimed: Mutex<std::collections::BTreeSet<String>>,
+  /// Threads with an in-flight `continue = true` assignment currently fetching
+  /// blobs or resolving scopes before `turn_with` queues it (reference count).
+  claiming: Mutex<HashMap<String, usize>>,
   /// New threads' assignments whose start failed here: when it first did,
   /// and how often. Tried again at each pass, until it has failed for
   /// `weave::START_GIVE_UP`; then a `failed` report ends it.
@@ -524,6 +527,61 @@ fn wakes(s: &Shared, thread: &RecordId, report: bool) -> bool {
       _ => report,
     },
     _ => true,
+  }
+}
+
+/// Marks `thread` as having an in-flight `continue = true` claim (fetching
+/// blobs / resolving scopes) until the guard drops after `turn_with` or
+/// `interject_with`. Serialised with `expiry_gate`; returns `None` if the
+/// thread is already deleted.
+pub(crate) struct ClaimGuard {
+  s: Arc<Shared>,
+  thread: String,
+}
+
+impl Drop for ClaimGuard {
+  fn drop(&mut self) {
+    let mut claiming = self.s.detached.claiming.lock().expect("claiming lock");
+    if let Some(n) = claiming.get_mut(&self.thread) {
+      *n = n.saturating_sub(1);
+      if *n == 0 {
+        claiming.remove(&self.thread);
+      }
+    }
+  }
+}
+
+pub(crate) fn begin_claim(s: &Arc<Shared>, thread: &RecordId) -> Option<ClaimGuard> {
+  let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
+  if s
+    .state()
+    .index
+    .lock()
+    .expect("index lock")
+    .is_deleted(thread)
+    .unwrap_or(false)
+  {
+    return None;
+  }
+  *s.detached
+    .claiming
+    .lock()
+    .expect("claiming lock")
+    .entry(thread.to_string())
+    .or_insert(0) += 1;
+  Some(ClaimGuard {
+    s: s.clone(),
+    thread: thread.to_string(),
+  })
+}
+
+impl Detachments {
+  pub(crate) fn is_claiming(&self, thread: &RecordId) -> bool {
+    self
+      .claiming
+      .lock()
+      .expect("claiming lock")
+      .contains_key(thread.as_str())
   }
 }
 
@@ -3570,6 +3628,20 @@ pub(crate) fn turn_with(
   keep: bool,
   opts: TurnOpts,
 ) {
+  let _ = try_turn_with(s, thread, message, from, report_to, reports, keep, opts);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_turn_with(
+  s: Arc<Shared>,
+  thread: RecordId,
+  message: String,
+  from: String,
+  report_to: Option<RecordId>,
+  reports: Vec<RecordId>,
+  keep: bool,
+  opts: TurnOpts,
+) -> bool {
   let mut behind = Behind {
     s: s.clone(),
     turn: reports.is_empty().then(|| KeptTurn {
@@ -3621,11 +3693,11 @@ pub(crate) fn turn_with(
   // Not while the runtime goes away, nor once the node stops its loops
   // (the node stopping drops what it ran; they resume at its next start).
   let Ok(rt) = tokio::runtime::Handle::try_current() else {
-    return;
+    return false;
   };
   if s.detached.is_stopping() {
     eprintln!("thread {thread}: not woken: the node is stopping");
-    return;
+    return false;
   }
   // A thread compacted into another is that one now.
   let thread = crate::fork::current(&s, &thread);
@@ -3638,6 +3710,24 @@ pub(crate) fn turn_with(
   // Followers read it as queued from now until its loop begins (or it
   // runs none): its preamble and the loop before it may take a while.
   let mut queued = Some(QueuedTurn::new(&s, &thread));
+  if s
+    .state()
+    .index
+    .lock()
+    .expect("index lock")
+    .is_deleted(&thread)
+    .unwrap_or(false)
+  {
+    behind.turn = None;
+    drop(queued);
+    s.live.event(
+      thread.as_str(),
+      &ChatEvent::Note("that thread was deleted".into()),
+    );
+    drop(served);
+    eprintln!("thread {thread}: not woken: thread was deleted");
+    return false;
+  }
   let s2 = s.clone();
   let task = rt.spawn(async move {
     let s = s2;
@@ -4188,7 +4278,7 @@ pub(crate) fn turn_with(
             })
             .map_or(0, |i| i + 1)
         };
-        crate::rooms::post_reply(&s, &o.thread, &msgs[start..]).await;
+        Box::pin(crate::rooms::post_reply(&s, &o.thread, &msgs[start..])).await;
       }
       // Those whose messages it took hear its reply, but whoever its own
       // report goes to.
@@ -4239,6 +4329,7 @@ pub(crate) fn turn_with(
     }
   });
   register(&s, &listed, serial, task.abort_handle());
+  true
 }
 
 /// A turn of a thread that had reported, started here and cut off before

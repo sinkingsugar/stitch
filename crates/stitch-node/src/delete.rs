@@ -265,12 +265,21 @@ pub(crate) async fn honour(s: &Arc<Shared>) {
 /// so the owning node always reaps first when online.
 const NON_OWNER_EXPIRE_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 7);
 
+/// Backoff duration after an expiry tick syncs with peers and gets no fresh
+/// repositories (e.g. node offline), avoiding per-minute retries.
+const OFFLINE_EXPIRE_BACKOFF: Duration = Duration::from_secs(300);
+
 /// Reaps ephemeral threads whose idle TTL has elapsed and that are safe to
 /// remove: writes node-authored `deletion` tombstones with `reason = "expired"`,
 /// honours them locally, and syncs to peers. Returns the number of
 /// conversations reaped.
 pub(crate) async fn expire(s: &Arc<Shared>) -> usize {
-  expire_at(s, jiff::Timestamp::now()).await
+  if let Some(until) = *s.expire_backoff_until.lock().expect("backoff lock")
+    && std::time::Instant::now() < until
+  {
+    return 0;
+  }
+  expire_inner(s, jiff::Timestamp::now(), true).await
 }
 
 fn thread_owner(index: &Index, head: &RecordId, me: &str) -> String {
@@ -316,6 +325,30 @@ fn due_under_index(index: &Index, head: &RecordId, me: &str, now: jiff::Timestam
   true
 }
 
+/// All threads belonging to the same compacted conversation as `head`,
+/// including concurrent double-compaction siblings (`compacted = true`
+/// continuations branching off any member) so they are reaped together and
+/// never mistake each other for user forks.
+fn compaction_conversation(index: &Index, head: &RecordId) -> Vec<RecordId> {
+  let mut members = index.compaction_lineage(head);
+  let mut i = 0;
+  while i < members.len() && members.len() < 128 {
+    let cur = members[i].clone();
+    i += 1;
+    for src in index
+      .sources(kinds::THREAD, "continues", &cur, None)
+      .unwrap_or_default()
+    {
+      if src.fields.get("compacted").and_then(Value::as_bool) == Some(true)
+        && !members.contains(&src.id)
+      {
+        members.push(src.id);
+      }
+    }
+  }
+  members
+}
+
 fn has_open_journal(roots: &[stitch_store::RecordRoot], members: &[RecordId]) -> bool {
   members.iter().any(|t| {
     roots
@@ -332,7 +365,11 @@ fn has_surviving_fork(index: &Index, members: &[RecordId]) -> bool {
       .sources(kinds::THREAD, "continues", t, None)
       .unwrap_or_default()
       .into_iter()
-      .any(|src| !members.contains(&src.id) && !index.is_deleted(&src.id).unwrap_or(false))
+      .any(|src| {
+        src.fields.get("compacted").and_then(Value::as_bool) != Some(true)
+          && !members.contains(&src.id)
+          && !index.is_deleted(&src.id).unwrap_or(false)
+      })
   })
 }
 
@@ -373,6 +410,37 @@ fn has_undelivered_report(s: &Shared, members: &[RecordId]) -> bool {
     .any(|(rep, child, parent)| !crate::weave::report_delivered(s, &parent, &rep, Some(&child)))
 }
 
+/// Checks whether a conversation is protected by any local state (working,
+/// blocked, room run, in-flight claim, open journal, surviving fork, schedule,
+/// live job, undelivered report, or outstanding child). Run before syncing so
+/// permanently protected threads (e.g. a forked source) never trigger network
+/// syncs on every 60 s tick.
+async fn chain_protected_locally(s: &Arc<Shared>, members: &[RecordId]) -> bool {
+  if members.iter().any(|t| {
+    s.rooms.busy(t)
+      || s.detached.is_claiming(t)
+      || matches!(crate::weave::state_of(s, t).1, "working" | "blocked")
+  }) {
+    return true;
+  }
+  if crate::schedules::thread_has_schedule(s, members) {
+    return true;
+  }
+  if s.shells.has_live_jobs(members).await {
+    return true;
+  }
+  if has_undelivered_report(s, members) {
+    return true;
+  }
+  if crate::weave::has_outstanding_children(s, members) {
+    return true;
+  }
+  let state = s.state();
+  let index = state.index.lock().expect("index lock");
+  let roots = state.roots();
+  has_open_journal(&roots, members) || has_surviving_fork(&index, members)
+}
+
 async fn select_due_heads(
   state: Arc<stitch_net::NodeState>,
   me: String,
@@ -403,6 +471,10 @@ async fn select_due_heads(
 
 /// `expire` evaluated against `now` (factored out for deterministic tests).
 pub(crate) async fn expire_at(s: &Arc<Shared>, now: jiff::Timestamp) -> usize {
+  expire_inner(s, now, false).await
+}
+
+async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) -> usize {
   let state = s.state().clone();
   let me = state.node.to_string();
   let initial = select_due_heads(state.clone(), me.clone(), now).await;
@@ -410,16 +482,45 @@ pub(crate) async fn expire_at(s: &Arc<Shared>, now: jiff::Timestamp) -> usize {
     return 0;
   }
 
-  // If this node has known peers, sync first so a stale or offline node never
-  // reaps a thread that was continued, kept or pinned elsewhere.
+  // Filter out locally protected chains before syncing so a thread kept alive
+  // by a fork, schedule, or job never causes a full sync every 60 s.
+  let mut actionable = Vec::new();
+  for head in initial {
+    let members = {
+      let index = state.index.lock().expect("index lock");
+      compaction_conversation(&index, &head)
+    };
+    if !chain_protected_locally(s, &members).await {
+      actionable.push(head);
+    }
+  }
+  if actionable.is_empty() {
+    return 0;
+  }
+
+  // If this node has known peers, sync first and require the thread's own
+  // repository to be confirmed fresh (`same` or `synced` `Ok`, or `not_held`
+  // by every known peer when all peers were reached) so a stale or partial-sync
+  // node never reaps a thread continued, kept or pinned elsewhere.
   let peers = crate::node::known_peers(s).await;
-  let heads = if !peers.is_empty() {
-    if crate::node::sync_all_reached(s).await == 0 {
+  let (heads, fresh_repos) = if !peers.is_empty() {
+    let fresh = crate::node::sync_all_fresh_repos(s).await;
+    if fresh.is_empty() {
+      if use_backoff {
+        *s.expire_backoff_until.lock().expect("backoff lock") =
+          Some(std::time::Instant::now() + OFFLINE_EXPIRE_BACKOFF);
+      }
       return 0;
     }
-    select_due_heads(state.clone(), me.clone(), now).await
+    if use_backoff {
+      *s.expire_backoff_until.lock().expect("backoff lock") = None;
+    }
+    (
+      select_due_heads(state.clone(), me.clone(), now).await,
+      Some(fresh),
+    )
   } else {
-    initial
+    (actionable, None)
   };
   if heads.is_empty() {
     return 0;
@@ -428,41 +529,42 @@ pub(crate) async fn expire_at(s: &Arc<Shared>, now: jiff::Timestamp) -> usize {
   let mut doomed_chains = 0usize;
   let mut any_written = false;
   for head in heads {
+    if let Some(fresh) = fresh_repos.as_ref() {
+      let Ok((root, _)) = s.thread_place(&head) else {
+        continue;
+      };
+      if !fresh.contains(root.repo()) {
+        continue;
+      }
+    }
     let members = {
       let index = state.index.lock().expect("index lock");
-      index.compaction_lineage(&head)
+      compaction_conversation(&index, &head)
     };
-    if crate::schedules::thread_has_schedule(s, &members) {
-      continue;
-    }
-    if s.shells.has_live_jobs(&members).await {
-      continue;
-    }
-    if has_undelivered_report(s, &members) {
-      continue;
-    }
-    if crate::weave::has_outstanding_children(s, &members) {
+    if chain_protected_locally(s, &members).await {
       continue;
     }
 
     // Recheck all invariants and publish the expiry tombstone atomically under
-    // `expiry_gate` so a concurrent Keep, pin or message cannot race with us.
+    // `expiry_gate` so a concurrent Keep, pin, chat, room run or claim cannot
+    // race with us.
     let result = {
       let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
       if s.shells.has_registered_jobs(&members) {
         continue;
       }
-      if members
-        .iter()
-        .any(|t| matches!(crate::weave::state_of(s, t).1, "working" | "blocked"))
-      {
+      if members.iter().any(|t| {
+        s.rooms.busy(t)
+          || s.detached.is_claiming(t)
+          || matches!(crate::weave::state_of(s, t).1, "working" | "blocked")
+      }) {
         continue;
       }
       let still_doomed = {
         let index = state.index.lock().expect("index lock");
         let roots = state.roots();
         index.compaction_newest(&head) == head
-          && index.compaction_lineage(&head) == members
+          && compaction_conversation(&index, &head) == members
           && due_under_index(&index, &head, &me, now)
           && !has_open_journal(&roots, &members)
           && !has_surviving_fork(&index, &members)

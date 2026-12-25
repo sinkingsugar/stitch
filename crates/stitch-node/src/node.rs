@@ -498,10 +498,14 @@ pub(crate) struct Shared {
   /// Held while this node's `capabilities` are worked out (`remote`).
   pub(crate) publishing: tokio::sync::Mutex<()>,
   /// Serialises ephemeral-thread expiry checks + tombstone publishing against
-  /// turn admission (`Steering::new`, `QueuedTurn::new`), `SetExpiry` and `Pin`
-  /// so a concurrent Keep, pin or message is never acknowledged and then purged.
-  /// Always acquired outside `index` and never held across `.await`.
+  /// turn admission (`Steering::new`, `QueuedTurn::new`, room runs, claims),
+  /// `SetExpiry` and `Pin` so a concurrent Keep, pin or message is never
+  /// acknowledged and then purged. Always acquired outside `index` and never
+  /// held across `.await`.
   pub(crate) expiry_gate: Mutex<()>,
+  /// Backoff deadline for the 60 s expiry tick after an offline peer sync
+  /// reached no fresh repositories, so isolated nodes do not retry every minute.
+  pub(crate) expire_backoff_until: Mutex<Option<std::time::Instant>>,
   /// The shell's approval mode (`ask`, `allow`: yolo, `off`), switched at
   /// run time and saved.
   approval: Mutex<String>,
@@ -3480,6 +3484,7 @@ async fn start_inner(
     scripts: Default::default(),
     publishing: tokio::sync::Mutex::new(()),
     expiry_gate: Mutex::new(()),
+    expire_backoff_until: Mutex::new(None),
     models: Default::default(),
     windows: Default::default(),
     approval: Mutex::new(approval),
@@ -3913,16 +3918,55 @@ pub(crate) async fn sleep_memory(s: &Arc<Shared>) {
 /// each repository that differs. A line for each repository synced and
 /// for each peer, and one line in the log for the whole sync.
 pub(crate) async fn sync_all(s: &Arc<Shared>, only: Option<&str>) -> Vec<String> {
-  sync_all_counted(s, only).await.0
+  sync_all_with_fresh(s, only).await.0
 }
 
-/// Syncs every held repository with every known peer and returns how many
-/// peers were reached.
-pub(crate) async fn sync_all_reached(s: &Arc<Shared>) -> usize {
-  sync_all_counted(s, None).await.1
+/// Syncs every held repository with every known peer and returns the set of
+/// repositories confirmed fresh: listed in `same` or `synced` with `Ok(_)` by
+/// at least one peer, or reported `not_held` by every known peer when all
+/// known peers were reached (local-only repository).
+pub(crate) async fn sync_all_fresh_repos(s: &Arc<Shared>) -> std::collections::HashSet<RepoId> {
+  sync_all_with_fresh(s, None).await.1
 }
 
-async fn sync_all_counted(s: &Arc<Shared>, only: Option<&str>) -> (Vec<String>, usize) {
+/// Computes the set of repositories confirmed fresh from a `sync_peers` round.
+pub(crate) fn fresh_repos(
+  peers_len: usize,
+  reports: &[std::result::Result<stitch_net::PeerReport, String>],
+) -> std::collections::HashSet<RepoId> {
+  let mut fresh = std::collections::HashSet::new();
+  let mut not_held_counts: std::collections::HashMap<RepoId, usize> =
+    std::collections::HashMap::new();
+  let mut reached_peers = 0usize;
+  for r in reports {
+    let Ok(rep) = r else { continue };
+    reached_peers += 1;
+    for repo in &rep.same {
+      fresh.insert(repo.clone());
+    }
+    for (repo, res) in &rep.synced {
+      if res.is_ok() {
+        fresh.insert(repo.clone());
+      }
+    }
+    for repo in &rep.not_held {
+      *not_held_counts.entry(repo.clone()).or_insert(0) += 1;
+    }
+  }
+  if peers_len > 0 && reached_peers == peers_len {
+    for (repo, count) in not_held_counts {
+      if count == peers_len {
+        fresh.insert(repo);
+      }
+    }
+  }
+  fresh
+}
+
+async fn sync_all_with_fresh(
+  s: &Arc<Shared>,
+  only: Option<&str>,
+) -> (Vec<String>, std::collections::HashSet<RepoId>) {
   let started = std::time::Instant::now();
   let peers: Vec<_> = known_peers(s)
     .await
@@ -3932,7 +3976,10 @@ async fn sync_all_counted(s: &Arc<Shared>, only: Option<&str>) -> (Vec<String>, 
   if let Some(o) = only
     && peers.is_empty()
   {
-    return (vec![format!("no peer `{o}`")], 0);
+    return (
+      vec![format!("no peer `{o}`")],
+      std::collections::HashSet::new(),
+    );
   }
   let state = s.state().clone();
   let _ = tokio::task::spawn_blocking(move || state.hold_projects()).await;
@@ -3974,14 +4021,14 @@ async fn sync_all_counted(s: &Arc<Shared>, only: Option<&str>) -> (Vec<String>, 
       }
     }
   }
-  let reached_count = reports.iter().filter(|r| r.is_ok()).count();
+  let fresh = fresh_repos(peers.len(), &reports);
   for (peer, report) in peers.iter().zip(&reports) {
     tally.add(peer, report, &mut lines);
   }
   tally.log(s, "sync", started.elapsed());
   // What arrived may hold memory, answers, cancellations, assignments.
   crate::weave::after_sync(s).await;
-  (lines, reached_count)
+  (lines, fresh)
 }
 
 /// The trusted peers, read off the runtime.
@@ -9045,6 +9092,170 @@ mod inline_approval_tests {
     assert_eq!(crate::delete::expire_at(&s, future).await, 1);
     assert!(!exists(&t_eph_parent));
 
+    // 11. Room with a registered run (before Working/steers exists) is skipped.
+    let t_room = eph(3600);
+    s.rooms.test_set_busy(&t_room, true);
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_room));
+    s.rooms.test_set_busy(&t_room, false);
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&t_room));
+
+    // 12. In-flight `continue = true` claim (before QueuedTurn) protects thread,
+    // and a `continue = true` assignment resets `thread_expires_at`.
+    let t_claim = eph(3600);
+    let claim_guard = crate::detached::begin_claim(&s, &t_claim).expect("live thread");
+    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert!(exists(&t_claim));
+    drop(claim_guard);
+    let a_id = publish(
+      Draft::new(kinds::ASSIGNMENT, Author::user(me.clone()))
+        .unwrap()
+        .field("node", me.as_str())
+        .unwrap()
+        .field("thread", t_claim.as_str())
+        .unwrap()
+        .field("continue", true)
+        .unwrap()
+        .reference("thread", Ref::to(t_claim.clone()))
+        .unwrap(),
+    );
+    let a_created = s
+      .state()
+      .index
+      .lock()
+      .unwrap()
+      .record(&a_id)
+      .unwrap()
+      .unwrap()
+      .created;
+    let exp = crate::meta::thread_expires_at(&s.state().index.lock().unwrap(), &t_claim).unwrap();
+    assert!(
+      exp
+        >= a_created
+          .checked_add(jiff::SignedDuration::from_secs(3600))
+          .unwrap(),
+      "continue assignment must advance idle TTL"
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&t_claim));
+
+    // 13. Double compaction siblings (`compacted = true`) are reaped together,
+    // not mistaken for user forks.
+    let dc0 = eph(3600);
+    let dc1a = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("compacted", true)
+        .unwrap()
+        .field("ttl_secs", 3600i64)
+        .unwrap()
+        .reference("continues", Ref::to(dc0.clone()))
+        .unwrap(),
+    );
+    let dc1b = publish(
+      Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .field("compacted", true)
+        .unwrap()
+        .field("ttl_secs", 3600i64)
+        .unwrap()
+        .reference("continues", Ref::to(dc0.clone()))
+        .unwrap(),
+    );
+    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert!(!exists(&dc0));
+    assert!(!exists(&dc1a));
+    assert!(!exists(&dc1b));
+
+    // 14. `try_turn_with` rejects a thread that has already been deleted.
+    assert!(!crate::detached::try_turn_with(
+      s.clone(),
+      dc1b.clone(),
+      "too late".into(),
+      "user@laptop".into(),
+      None,
+      Vec::new(),
+      false,
+      crate::detached::TurnOpts::default(),
+    ));
+
     node.stop().await.unwrap();
+  }
+
+  #[test]
+  fn fresh_repos_excludes_failed_sessions_and_partial_not_held() {
+    use stitch_net::PeerReport;
+    use stitch_records::RepoId;
+    let home: RepoId = "home".parse().unwrap();
+    let proj_ok: RepoId = "p-ok".parse().unwrap();
+    let proj_fail: RepoId = "p-fail".parse().unwrap();
+    let local_only: RepoId = "p-local".parse().unwrap();
+
+    // Peer answered summary (Ok PeerReport), `home` same, `proj_ok` synced Ok,
+    // `proj_fail` session failed, `local_only` not held; second peer unreachable.
+    let reports = vec![
+      Ok(PeerReport {
+        version: 3,
+        same: vec![home.clone()],
+        not_held: vec![local_only.clone()],
+        synced: vec![
+          (
+            proj_ok.clone(),
+            Ok(stitch_net::SessionReport {
+              repo: proj_ok.to_string(),
+              version: 3,
+              rounds: 1,
+              received: Vec::new(),
+              sent: 0,
+              conflicts: Vec::new(),
+              rejected: Vec::new(),
+              blobs_received: 0,
+              blobs_sent: 0,
+              blobs_unavailable: 0,
+              elapsed: std::time::Duration::from_millis(5),
+            }),
+          ),
+          (
+            proj_fail.clone(),
+            Err(stitch_net::Error::Net("session reset".into())),
+          ),
+        ],
+        elapsed: std::time::Duration::from_millis(5),
+      }),
+      Err("offline".into()),
+    ];
+    let fresh = fresh_repos(2, &reports);
+    assert!(fresh.contains(&home));
+    assert!(fresh.contains(&proj_ok));
+    assert!(
+      !fresh.contains(&proj_fail),
+      "failed repo session must not count as fresh"
+    );
+    assert!(
+      !fresh.contains(&local_only),
+      "not_held is not fresh while another peer is unreachable"
+    );
+
+    // When every known peer is reached and all report `not_held`, it is fresh (local-only).
+    let all_reached = vec![
+      Ok(PeerReport {
+        version: 3,
+        same: vec![home.clone()],
+        not_held: vec![local_only.clone()],
+        synced: Vec::new(),
+        elapsed: std::time::Duration::from_millis(5),
+      }),
+      Ok(PeerReport {
+        version: 3,
+        same: vec![home.clone()],
+        not_held: vec![local_only.clone()],
+        synced: Vec::new(),
+        elapsed: std::time::Duration::from_millis(5),
+      }),
+    ];
+    let fresh_all = fresh_repos(2, &all_reached);
+    assert!(fresh_all.contains(&home));
+    assert!(fresh_all.contains(&local_only));
   }
 }

@@ -530,6 +530,22 @@ pub fn thread_expires_at(
     if let Ok(Some(last)) = index.last_segment_at(&t) {
       bump(&mut base, last);
     }
+    // Forwarded messages (`continue = true` assignments) count as activity so
+    // an assignment waiting to reach an offline owner or fetching blobs never
+    // lets the thread expire underneath it.
+    for a in index
+      .sources(kinds::ASSIGNMENT, "thread", &t, None)
+      .unwrap_or_default()
+    {
+      if a
+        .fields
+        .get("continue")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+      {
+        bump(&mut base, a.created);
+      }
+    }
   }
   if let Some(v) = index.lineage_user_value(thread, "ttl_secs")
     && let Ok(Some(r)) = index.record(&v.record)
