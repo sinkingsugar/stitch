@@ -237,6 +237,19 @@ extern "C" fn fake_abort_if_alive() {
   }
 }
 
+/// Before the scripted crash, which is on purpose: no core dump of it (on
+/// Linux; systemd-coredump would keep one of each test's, listed as if the
+/// node had crashed). It still dies of SIGABRT. Never for a real crash, nor
+/// for `fake_abort_if_alive`, which only a fault in the worker's exit runs.
+fn no_core_dump() {
+  // SAFETY: sets a flag of this process, which is about to end.
+  #[cfg(target_os = "linux")]
+  #[allow(unsafe_code)]
+  unsafe {
+    libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0);
+  }
+}
+
 impl Drop for Fake {
   fn drop(&mut self) {
     FAKE_ALIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -325,6 +338,7 @@ impl ChatEngine for Fake {
       })
       .unwrap_or_default();
     if last.contains("crash") {
+      no_core_dump();
       std::process::abort();
     }
     if last.contains("stubborn") {

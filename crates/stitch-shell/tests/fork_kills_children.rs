@@ -13,8 +13,11 @@ mod common;
 use common::without_setpgid;
 
 extern "C" fn die_in_the_child() {
-  // SAFETY: only signal calls, in the forked child.
+  // SAFETY: only system calls, in the forked child.
   unsafe {
+    // It dies on purpose: no core dump of it (the flag is the child's own).
+    #[cfg(target_os = "linux")]
+    libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0);
     libc::signal(libc::SIGSEGV, libc::SIG_DFL);
     libc::raise(libc::SIGSEGV);
   }
