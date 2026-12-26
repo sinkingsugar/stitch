@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,13 +16,13 @@ use iroh::{Endpoint, EndpointAddr, EndpointId};
 use stitch_records::{BlobHash, RepoId};
 use stitch_store::sync::{Fingerprint, ItemSet, Outcome, Reconciler};
 use stitch_store::{BlobStore, Error as StoreError, Inserted, ItemPath, RecordRoot, Role};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::auth::{self, Authed, NODE_ALPN_2, SCREEN_ALPN_2};
+use crate::auth::{self, Authed, NODE_ALPN_2, SCREEN_ALPN_2, TRANSFER_ALPN_2};
 use crate::node::{AskError, BlobPolicy, Event, NodeState, SessionReport};
 use crate::pair::{PAIR_ALPN, PairHandler};
 use crate::proto::{
-  ALPN, Frame, LEGACY, VERSION, read_frame, read_frame_idle, unexpected, write_frame,
+  ALPN, Frame, LEGACY, TRANSFER_ALPN, VERSION, read_frame, read_frame_idle, unexpected, write_frame,
 };
 use crate::screen::{SCREEN_ALPN, ScreenProtocolHandler, ScreenProtocolHandler2};
 use crate::trust::{KeyId, NodeId, Signed};
@@ -46,11 +47,28 @@ pub(crate) enum PeerKey {
   Node(NodeId),
 }
 
+/// Who authenticated an accepted `/2` transfer connection (`None` for `/1`).
+type TransferAuth = Option<(NodeId, KeyId, Arc<Vec<Signed>>)>;
+/// Bundle key and carried statements of a dialed `/2` transfer connection.
+type DialedAuth = Option<(KeyId, Arc<Vec<Signed>>)>;
+
 /// The connections kept with each peer: the one this node dialed and the
-/// one it accepted (both may exist when both sides dialed at once).
+/// one it accepted (both may exist when both sides dialed at once), plus
+/// dedicated bulk transfer connections isolated from sync.
 #[derive(Default)]
 pub(crate) struct Pool {
   peers: HashMap<PeerKey, Held>,
+  /// Count of active in-flight operations on each pooled main connection
+  /// (keyed by `Connection::stable_id()`). `drop_link` evicts a timed-out
+  /// connection from `peers` without closing it while other operations
+  /// (such as long-running `Ask` / `TransferReceive`) are still in flight.
+  in_flight: HashMap<usize, usize>,
+  /// Dedicated bulk transfer connections dialed per peer (`stitch/transfer/1`
+  /// or `stitch/transfer/2`), isolated from record sync and control questions.
+  transfer_peers: HashMap<PeerKey, (Connection, DialedAuth)>,
+  /// Dedicated bulk transfer connections accepted from peers, tracked so
+  /// `recheck_trust` can close revoked peers' transfer connections.
+  transfer_accepted: Vec<(Connection, TransferAuth)>,
   /// Blobs being fetched in the background, so two sessions do not fetch
   /// the same one.
   fetching: HashSet<[u8; 32]>,
@@ -63,7 +81,7 @@ pub(crate) struct Pool {
 
 impl Pool {
   /// Takes out the `/1` connections of nodes not in `trusted` (endpoint
-  /// IDs).
+  /// IDs), including dedicated transfer connections.
   pub(crate) fn untrusted(&mut self, trusted: &HashSet<String>) -> Vec<Connection> {
     let gone: Vec<PeerKey> = self
       .peers
@@ -71,7 +89,29 @@ impl Pool {
       .filter(|k| matches!(k, PeerKey::Endpoint(id) if !trusted.contains(&id.to_string())))
       .copied()
       .collect();
-    self.take(gone)
+    let mut out = self.take(gone);
+    let gone_t: Vec<PeerKey> = self
+      .transfer_peers
+      .keys()
+      .filter(|k| matches!(k, PeerKey::Endpoint(id) if !trusted.contains(&id.to_string())))
+      .copied()
+      .collect();
+    for k in gone_t {
+      if let Some((c, _)) = self.transfer_peers.remove(&k) {
+        out.push(c);
+      }
+    }
+    self.transfer_accepted.retain(|(c, who)| {
+      if !alive(c) {
+        return false;
+      }
+      if who.is_none() && !trusted.contains(&c.remote_id().to_string()) {
+        out.push(c.clone());
+        return false;
+      }
+      true
+    });
+    out
   }
 
   /// The `/2` connections kept: their node, the bundle it authenticated
@@ -86,6 +126,55 @@ impl Pool {
         _ => None,
       })
       .collect()
+  }
+
+  /// The `/2` transfer connections kept (dialed and accepted): their
+  /// `stable_id`, node, bundle key, and carried statements.
+  pub(crate) fn authenticated_transfers(&self) -> Vec<(usize, NodeId, KeyId, Arc<Vec<Signed>>)> {
+    let mut out = Vec::new();
+    for (k, (conn, auth)) in &self.transfer_peers {
+      if let PeerKey::Node(n) = k {
+        let (key, carried) = auth
+          .as_ref()
+          .map(|(key, c)| (*key, c.clone()))
+          .unwrap_or_else(|| (KeyId([0; 32]), Arc::default()));
+        out.push((conn.stable_id(), *n, key, carried));
+      }
+    }
+    for (conn, who) in &self.transfer_accepted {
+      if let Some((n, key, carried)) = who {
+        out.push((conn.stable_id(), *n, *key, carried.clone()));
+      }
+    }
+    out
+  }
+
+  pub(crate) fn take_transfers_by_id(&mut self, ids: &[usize]) -> Vec<Connection> {
+    if ids.is_empty() {
+      return Vec::new();
+    }
+    let id_set: HashSet<usize> = ids.iter().copied().collect();
+    let mut out = Vec::new();
+    let gone_keys: Vec<PeerKey> = self
+      .transfer_peers
+      .iter()
+      .filter(|(_, (c, _))| id_set.contains(&c.stable_id()))
+      .map(|(k, _)| *k)
+      .collect();
+    for k in gone_keys {
+      if let Some((c, _)) = self.transfer_peers.remove(&k) {
+        out.push(c);
+      }
+    }
+    self.transfer_accepted.retain(|(c, _)| {
+      if id_set.contains(&c.stable_id()) {
+        out.push(c.clone());
+        false
+      } else {
+        alive(c)
+      }
+    });
+    out
   }
 
   /// Whether a live connection is kept with `key`.
@@ -107,6 +196,52 @@ impl Pool {
     }
     out
   }
+}
+
+/// RAII guard marking an active operation on a main pooled connection so
+/// `drop_link` will evict a timed-out connection from the pool without
+/// closing it under other active streams.
+struct InFlightGuard {
+  state: Arc<NodeState>,
+  stable_id: usize,
+}
+
+impl InFlightGuard {
+  fn new(state: &Arc<NodeState>, conn: &Connection) -> Self {
+    let stable_id = conn.stable_id();
+    let mut pool = state.pool.lock().expect("pool lock");
+    *pool.in_flight.entry(stable_id).or_insert(0) += 1;
+    Self {
+      state: state.clone(),
+      stable_id,
+    }
+  }
+}
+
+impl Drop for InFlightGuard {
+  fn drop(&mut self) {
+    let mut pool = self.state.pool.lock().expect("pool lock");
+    if let Some(n) = pool.in_flight.get_mut(&self.stable_id) {
+      if *n <= 1 {
+        pool.in_flight.remove(&self.stable_id);
+      } else {
+        *n -= 1;
+      }
+    }
+  }
+}
+
+/// Outcome of fetching one transfer blob directly into a partial file on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobFetchOutcome {
+  /// False if the remote peer reported it does not hold the blob.
+  pub found: bool,
+  /// Byte offset the partial file already had before this attempt.
+  pub resumed_from: u64,
+  /// New bytes received over the network during this attempt.
+  pub bytes_received: u64,
+  /// Total blob size reported by the peer.
+  pub total_bytes: u64,
 }
 
 #[derive(Default)]
@@ -187,6 +322,12 @@ impl Net {
         },
       )
       .accept(
+        TRANSFER_ALPN,
+        TransferHandler {
+          state: state.clone(),
+        },
+      )
+      .accept(
         PAIR_ALPN,
         PairHandler {
           state: state.clone(),
@@ -210,6 +351,13 @@ impl Net {
       b.accept(
         NODE_ALPN_2,
         Handler2 {
+          state: state.clone(),
+          id,
+        },
+      )
+      .accept(
+        TRANSFER_ALPN_2,
+        TransferHandler2 {
           state: state.clone(),
           id,
         },
@@ -288,14 +436,19 @@ impl Net {
   /// Drops every kept connection (the network changed: a phone back from
   /// suspension); the next operation dials afresh.
   pub fn forget_connections(&self) {
-    let held: Vec<Held> = {
+    let (held, transfers): (Vec<Held>, Vec<Connection>) = {
       let mut pool = self.state.pool.lock().expect("pool lock");
-      pool.peers.drain().map(|(_, h)| h).collect()
+      let held = pool.peers.drain().map(|(_, h)| h).collect();
+      let transfers = pool.transfer_peers.drain().map(|(_, (c, _))| c).collect();
+      (held, transfers)
     };
     for h in held {
       if let Some((c, _)) = h.dialed {
         c.close(0u32.into(), b"network changed");
       }
+    }
+    for c in transfers {
+      c.close(0u32.into(), b"network changed");
     }
   }
 
@@ -519,26 +672,119 @@ impl Net {
     None
   }
 
-  /// Forgets a kept connection that did not answer.
+  /// Forgets a kept connection that did not answer. Only closes `conn` when no
+  /// other in-flight operations (such as long-running `Ask` / `TransferReceive`
+  /// streams) are using it, so a sync timeout evicts the connection from the
+  /// pool and dials afresh without tearing down live streams.
   fn drop_link(&self, key: &PeerKey, conn: &Connection) {
-    let mut pool = self.state.pool.lock().expect("pool lock");
-    if let Some(held) = pool.peers.get_mut(key) {
-      if held
-        .dialed
-        .as_ref()
-        .is_some_and(|(c, _)| c.stable_id() == conn.stable_id())
-      {
-        held.dialed = None;
+    let should_close = {
+      let mut pool = self.state.pool.lock().expect("pool lock");
+      if let Some(held) = pool.peers.get_mut(key) {
+        if held
+          .dialed
+          .as_ref()
+          .is_some_and(|(c, _)| c.stable_id() == conn.stable_id())
+        {
+          held.dialed = None;
+        }
+        if held
+          .accepted
+          .as_ref()
+          .is_some_and(|(c, _)| c.stable_id() == conn.stable_id())
+        {
+          held.accepted = None;
+        }
       }
-      if held
-        .accepted
-        .as_ref()
-        .is_some_and(|(c, _)| c.stable_id() == conn.stable_id())
-      {
-        held.accepted = None;
+      pool.in_flight.get(&conn.stable_id()).copied().unwrap_or(0) == 0
+    };
+    if should_close || !alive(conn) {
+      conn.close(0u32.into(), b"no answer");
+    }
+  }
+
+  /// Dedicated bulk transfer connection with `peer` (`stitch/transfer/2` for
+  /// `/2` peers, `stitch/transfer/1` for `/1`), isolated from the pooled sync
+  /// connection. Falls back to the main pooled connection only when an older
+  /// peer does not serve the transfer ALPN.
+  async fn transfer_link(
+    &self,
+    peer: &EndpointAddr,
+    connect: Option<Duration>,
+  ) -> std::result::Result<(PeerKey, Connection, bool), AskError> {
+    let key = self.peer_key(&peer.id).await;
+    {
+      let mut pool = self.state.pool.lock().expect("pool lock");
+      if let Some((c, _)) = pool.transfer_peers.get(&key) {
+        if alive(c) {
+          let c = c.clone();
+          drop(pool);
+          self.state.note_path(&peer.id, &c);
+          return Ok((key, c, true));
+        }
+        pool.transfer_peers.remove(&key);
       }
     }
-    conn.close(0u32.into(), b"no answer");
+    let dialed = match key {
+      PeerKey::Node(node) => match self.dial_v2(peer, node, TRANSFER_ALPN_2, connect).await {
+        Ok((conn, authed)) => Ok((conn, Some((authed.key, authed.statements)))),
+        Err(e) => Err(e),
+      },
+      PeerKey::Endpoint(_) => {
+        if !self.v1_allowed(&peer.id).await {
+          return Err(AskError::Unreachable(format!(
+            "{}: not a legacy peer of this pinned node: stitch/transfer/1 refused",
+            peer.id.fmt_short()
+          )));
+        }
+        self
+          .dial(peer, TRANSFER_ALPN, &[], connect)
+          .await
+          .map(|conn| (conn, None))
+      }
+    };
+    match dialed {
+      Ok((conn, auth)) => {
+        self.state.note_reached(&peer.id, &conn);
+        let mut pool = self.state.pool.lock().expect("pool lock");
+        pool.transfer_peers.insert(key, (conn.clone(), auth));
+        Ok((key, conn, true))
+      }
+      Err(transfer_err) => {
+        // Older peers before `stitch/transfer/{1,2}` reject the ALPN at TLS
+        // handshake: fall back to the main pooled connection (which enforces
+        // the same `/2` auth or `/1` trust).
+        match self.link(peer, connect).await {
+          Ok(link) => Ok((link.key, link.conn, false)),
+          Err(_) => Err(transfer_err),
+        }
+      }
+    }
+  }
+
+  fn drop_transfer_link(&self, key: &PeerKey, conn: &Connection, dedicated: bool) {
+    if dedicated {
+      let mut pool = self.state.pool.lock().expect("pool lock");
+      if pool
+        .transfer_peers
+        .get(key)
+        .is_some_and(|(c, _)| c.stable_id() == conn.stable_id())
+      {
+        pool.transfer_peers.remove(key);
+      }
+      if !alive(conn) {
+        conn.close(0u32.into(), b"transfer link lost");
+      }
+    } else {
+      self.drop_link(key, conn);
+    }
+  }
+
+  /// Whether a live dedicated transfer connection is currently kept with `peer`.
+  #[doc(hidden)]
+  pub async fn has_transfer_link(&self, peer: &EndpointId) -> bool {
+    let key = self.peer_key(peer).await;
+    let pool = self.state.pool.lock().expect("pool lock");
+    pool.transfer_peers.get(&key).is_some_and(|(c, _)| alive(c))
   }
 
   /// Notes the version a peer speaks on a connection this node dialed.
@@ -645,6 +891,7 @@ impl Net {
     // Version 3: the blobs this node wants, from the same connection.
     let (r, link) = &mut report;
     if r.version > LEGACY {
+      let _in_flight = InFlightGuard::new(&self.state, &link.conn);
       let (got, unavailable) = fetch_wanted(&self.state, &link.conn, repo).await;
       r.blobs_received += got;
       r.blobs_unavailable += unavailable;
@@ -883,27 +1130,74 @@ impl Net {
     peer: EndpointAddr,
     hash: &BlobHash,
   ) -> Result<bool> {
-    let link = self.link(&peer, None).await.map_err(|e| match e {
+    let (key, conn, dedicated) = self.transfer_link(&peer, None).await.map_err(|e| match e {
       AskError::Unreachable(why) => Error::Net(why),
       AskError::Failed(e) => e,
     })?;
-    let conn = link.conn.clone();
+    let _guard = (!dedicated).then(|| InFlightGuard::new(&self.state, &conn));
     match get_blob_at_into(store, &conn, hash).await {
       Ok(got) => Ok(got),
       Err(_) if !alive(&conn) => {
-        self.drop_link(&link.key, &conn);
-        let link = self.link(&peer, None).await.map_err(|e| match e {
-          AskError::Unreachable(why) => Error::Net(why),
-          AskError::Failed(e) => e,
-        })?;
-        match get_blob_at_into(store, &link.conn, hash).await {
+        drop(_guard);
+        self.drop_transfer_link(&key, &conn, dedicated);
+        let (_, conn2, dedicated2) =
+          self.transfer_link(&peer, None).await.map_err(|e| match e {
+            AskError::Unreachable(why) => Error::Net(why),
+            AskError::Failed(e) => e,
+          })?;
+        let _guard2 = (!dedicated2).then(|| InFlightGuard::new(&self.state, &conn2));
+        match get_blob_at_into(store, &conn2, hash).await {
           Ok(got) => Ok(got),
           Err(Error::Protocol(_)) => self.fetch_blob_into(store, peer, hash).await,
-          Err(e2) => Err(refusal(&link.conn, e2)),
+          Err(e2) => Err(refusal(&conn2, e2)),
         }
       }
       Err(Error::Protocol(_)) => self.fetch_blob_into(store, peer, hash).await,
       Err(e) => Err(refusal(&conn, e)),
+    }
+  }
+
+  /// Fetches one transfer blob directly into `part_path` over a dedicated
+  /// transfer connection (`stitch/transfer/{1,2}`, with fallback to the main
+  /// connection for older peers). Resumes from any bytes already in
+  /// `part_path`, hashes and writes entirely off Tokio async worker threads,
+  /// verifies the blake3 hash on completion, and syncs to disk.
+  ///
+  /// On mid-stream network failure, `part_path` retains what arrived so the
+  /// caller can retry from the new offset; on hash mismatch, the corrupt
+  /// partial is removed.
+  pub async fn fetch_transfer_blob_to_path(
+    &self,
+    peer: EndpointAddr,
+    hash: &BlobHash,
+    part_path: &Path,
+    connect: Duration,
+  ) -> Result<BlobFetchOutcome> {
+    let (key, conn, dedicated) =
+      self
+        .transfer_link(&peer, Some(connect))
+        .await
+        .map_err(|e| match e {
+          AskError::Unreachable(why) => Error::Net(why),
+          AskError::Failed(e) => e,
+        })?;
+    let _guard = (!dedicated).then(|| InFlightGuard::new(&self.state, &conn));
+    match get_blob_at_to_path(&conn, hash, part_path, true).await {
+      Ok(outcome) => Ok(outcome),
+      Err(Error::Protocol(_)) if alive(&conn) => {
+        // Older v2 peer that does not know `GetBlobAt`: fall back to `GetBlob`
+        // starting from offset 0.
+        get_blob_at_to_path(&conn, hash, part_path, false)
+          .await
+          .map_err(|e| refusal(&conn, e))
+      }
+      Err(e) => {
+        drop(_guard);
+        if !alive(&conn) {
+          self.drop_transfer_link(&key, &conn, dedicated);
+        }
+        Err(refusal(&conn, e))
+      }
     }
   }
 
@@ -915,7 +1209,10 @@ impl Net {
   ) -> Result<bool> {
     match self.offer(&peer, hash).await? {
       Some(mut offer) => {
-        let writer = store.writer()?;
+        let store = store.clone();
+        let writer = tokio::task::spawn_blocking(move || store.writer())
+          .await
+          .map_err(Error::net)??;
         receive_blob(writer, &mut offer.recv, hash, offer.size)
           .await
           .map_err(|e| refusal(&offer.conn, e))?;
@@ -999,7 +1296,10 @@ impl Net {
 
   /// Receives an offered blob into the store.
   async fn take(&self, mut offer: Offer, hash: &BlobHash) -> Result<()> {
-    let writer = self.state.blobs.writer()?;
+    let blobs = self.state.blobs.clone();
+    let writer = tokio::task::spawn_blocking(move || blobs.writer())
+      .await
+      .map_err(Error::net)??;
     receive_blob(writer, &mut offer.recv, hash, offer.size)
       .await
       .map_err(|e| refusal(&offer.conn, e))
@@ -1069,9 +1369,11 @@ impl Net {
   /// dies after is the error.
   async fn ask_on(&self, peer: &EndpointAddr, link: Link, question: Vec<u8>) -> Result<Vec<u8>> {
     let conn = link.conn.clone();
+    let _in_flight = InFlightGuard::new(&self.state, &conn);
     let opened = match conn.open_bi().await {
       Ok(s) => s,
       Err(_) if !link.fresh => {
+        drop(_in_flight);
         self.drop_link(&link.key, &conn);
         let link = self.link(peer, None).await.map_err(|e| match e {
           AskError::Unreachable(why) => Error::Net(why),
@@ -1092,6 +1394,7 @@ impl Net {
       }
     }
     .await;
+    drop(_in_flight);
     if result.is_err() && !alive(&conn) {
       self.drop_link(&link.key, &conn);
     }
@@ -1213,6 +1516,111 @@ impl ProtocolHandler for Handler2 {
     }
     serve_conn(self.state.clone(), conn, authed.name).await;
     Ok(())
+  }
+}
+
+/// `stitch/transfer/1`: dedicated bulk transfer connections for unpinned nodes,
+/// isolated from sync and control questions.
+#[derive(Clone)]
+struct TransferHandler {
+  state: Arc<NodeState>,
+}
+
+impl std::fmt::Debug for TransferHandler {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "TransferHandler({})", self.state.node)
+  }
+}
+
+impl ProtocolHandler for TransferHandler {
+  async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+    let remote = conn.remote_id();
+    let state = self.state.clone();
+    let allowed = tokio::task::spawn_blocking(move || state.allows(&remote))
+      .await
+      .ok()
+      .flatten();
+    if allowed.is_none() {
+      conn.close(1u32.into(), b"not one of this user's nodes");
+      return Ok(());
+    }
+    self.state.note_reached(&remote, &conn);
+    {
+      let mut pool = self.state.pool.lock().expect("pool lock");
+      pool.transfer_accepted.retain(|(c, _)| alive(c));
+      pool.transfer_accepted.push((conn.clone(), None));
+    }
+    serve_transfer_conn(self.state.clone(), conn).await;
+    Ok(())
+  }
+}
+
+/// `stitch/transfer/2`: dedicated bulk transfer connections behind Peer
+/// identity v2 authentication, isolated from sync and control questions.
+#[derive(Clone)]
+struct TransferHandler2 {
+  state: Arc<NodeState>,
+  id: EndpointId,
+}
+
+impl std::fmt::Debug for TransferHandler2 {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "TransferHandler2({})", self.state.node)
+  }
+}
+
+impl ProtocolHandler for TransferHandler2 {
+  async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+    let authed = match auth::respond(&self.state, &conn, TRANSFER_ALPN_2, self.id).await {
+      Ok(a) => a,
+      Err(e) => {
+        if self.state.v2().is_some() {
+          eprintln!(
+            "stitch/transfer/2 from {}: {e}",
+            conn.remote_id().fmt_short()
+          );
+        }
+        return Ok(());
+      }
+    };
+    self.state.note_reached(&conn.remote_id(), &conn);
+    {
+      let mut pool = self.state.pool.lock().expect("pool lock");
+      pool.transfer_accepted.retain(|(c, _)| alive(c));
+      pool.transfer_accepted.push((
+        conn.clone(),
+        Some((authed.node, authed.key, authed.statements.clone())),
+      ));
+    }
+    serve_transfer_conn(self.state.clone(), conn).await;
+    Ok(())
+  }
+}
+
+/// Serves blob streams (`GetBlob`, `GetBlobAt`) on a dedicated transfer
+/// connection.
+async fn serve_transfer_conn(state: Arc<NodeState>, conn: Connection) {
+  while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+    let state = state.clone();
+    tokio::spawn(async move {
+      let Ok(frame) = read_frame(&mut recv).await else {
+        return;
+      };
+      let res = match frame {
+        Frame::GetBlob { hash } => {
+          let hash = BlobHash(blake3::Hash::from_bytes(hash));
+          send_blob(&state, &mut send, &hash, 0, true).await
+        }
+        Frame::GetBlobAt { hash, offset } => {
+          let hash = BlobHash(blake3::Hash::from_bytes(hash));
+          send_blob(&state, &mut send, &hash, offset, true).await
+        }
+        _ => return,
+      };
+      if res.is_ok() {
+        let _ = send.finish();
+      }
+    });
   }
 }
 
@@ -1350,28 +1758,14 @@ async fn serve_stream(
     }
     Frame::GetBlob { hash } => {
       let hash = BlobHash(blake3::Hash::from_bytes(hash));
-      send_blob(
-        &state.blobs,
-        state.transfer_blobs.get(),
-        &mut send,
-        &hash,
-        0,
-      )
-      .await?;
+      send_blob(state, &mut send, &hash, 0, true).await?;
       send.finish().map_err(Error::net)?;
       Ok(None)
     }
     Frame::GetBlobAt { hash, offset } => {
       speaks_v3(state, conn);
       let hash = BlobHash(blake3::Hash::from_bytes(hash));
-      send_blob(
-        &state.blobs,
-        state.transfer_blobs.get(),
-        &mut send,
-        &hash,
-        offset,
-      )
-      .await?;
+      send_blob(state, &mut send, &hash, offset, true).await?;
       send.finish().map_err(Error::net)?;
       Ok(None)
     }
@@ -1671,11 +2065,11 @@ async fn serve_wanted(
   let mut sent = 0;
   for hash in theirs {
     if send_blob(
-      &state.blobs,
-      None,
+      state,
       send,
       &BlobHash(blake3::Hash::from_bytes(hash)),
       0,
+      false,
     )
     .await?
     {
@@ -1706,7 +2100,10 @@ async fn receive_blobs(
         hash,
         size: Some(size),
       } => {
-        let writer = state.blobs.writer()?;
+        let blobs = state.blobs.clone();
+        let writer = tokio::task::spawn_blocking(move || blobs.writer())
+          .await
+          .map_err(Error::net)??;
         receive_blob(
           writer,
           recv,
@@ -1803,7 +2200,11 @@ async fn get_blob_at(state: &NodeState, conn: &Connection, hash: &BlobHash) -> R
 }
 
 async fn get_blob_at_into(store: &BlobStore, conn: &Connection, hash: &BlobHash) -> Result<bool> {
-  let writer = store.resume(hash)?;
+  let store_clone = store.clone();
+  let h = *hash;
+  let writer = tokio::task::spawn_blocking(move || store_clone.resume(&h))
+    .await
+    .map_err(Error::net)??;
   let offset = writer.size();
   let (mut send, mut recv) = conn.open_bi().await.map_err(Error::net)?;
   write_frame(
@@ -1824,7 +2225,9 @@ async fn get_blob_at_into(store: &BlobStore, conn: &Connection, hash: &BlobHash)
       if total < offset {
         // Not the blob what was kept came from: start over next time.
         drop(writer);
-        store.drop_partial(hash);
+        let store_clone = store.clone();
+        let hash_copy = *hash;
+        let _ = tokio::task::spawn_blocking(move || store_clone.drop_partial(&hash_copy)).await;
         return Err(Error::Protocol(format!(
           "blob {hash} is shorter than what came"
         )));
@@ -1836,25 +2239,287 @@ async fn get_blob_at_into(store: &BlobStore, conn: &Connection, hash: &BlobHash)
   }
 }
 
-const CHUNK: usize = 1 << 16;
+const CHUNK: usize = 256 << 10;
+/// Bounded pipeline depth between network and blocking disk I/O tasks.
+const IO_QUEUE_CHUNKS: usize = 8;
+/// How often `send_blob` refreshes a direct-source lease while reading a large file.
+const LEASE_TOUCH_BYTES: u64 = 16 << 20;
+
+enum PathWriteCmd {
+  Chunk(Vec<u8>),
+  Finish(BlobHash),
+  Discard,
+}
+
+/// Streams a single blob directly into `part_path` over `conn` with all disk
+/// I/O, partial rehashing, blake3 verification, and `sync_data` offloaded to a
+/// dedicated `spawn_blocking` worker task.
+async fn get_blob_at_to_path(
+  conn: &Connection,
+  hash: &BlobHash,
+  part_path: &Path,
+  resumable: bool,
+) -> Result<BlobFetchOutcome> {
+  use std::io::Write;
+  let path = part_path.to_path_buf();
+  let (ready_tx, ready_rx) = oneshot::channel::<Result<u64>>();
+  let (cmd_tx, mut cmd_rx) = mpsc::channel::<PathWriteCmd>(IO_QUEUE_CHUNKS);
+  let writer_task = tokio::task::spawn_blocking(move || -> Result<()> {
+    let io = |e| Error::Io {
+      path: path.display().to_string(),
+      source: e,
+    };
+    let init = (|| -> Result<(std::fs::File, blake3::Hasher, u64)> {
+      if !resumable {
+        let _ = std::fs::remove_file(&path);
+      }
+      if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(io)?;
+      }
+      let mut hasher = blake3::Hasher::new();
+      let offset = if resumable {
+        match std::fs::File::open(&path) {
+          Ok(f) => {
+            hasher.update_reader(f).map_err(io)?;
+            std::fs::metadata(&path).map_err(io)?.len()
+          }
+          Err(_) => 0,
+        }
+      } else {
+        0
+      };
+      let mut opts = std::fs::OpenOptions::new();
+      if resumable {
+        opts.create(true).append(true);
+      } else {
+        opts.create(true).write(true).truncate(true);
+      }
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+      }
+      let file = opts.open(&path).map_err(io)?;
+      Ok((file, hasher, offset))
+    })();
+    let (mut file, mut hasher, offset) = match init {
+      Ok(v) => v,
+      Err(e) => {
+        let _ = ready_tx.send(Err(e));
+        return Ok(());
+      }
+    };
+    if ready_tx.send(Ok(offset)).is_err() {
+      return Ok(());
+    }
+    while let Some(cmd) = cmd_rx.blocking_recv() {
+      match cmd {
+        PathWriteCmd::Chunk(buf) => {
+          hasher.update(&buf);
+          file.write_all(&buf).map_err(io)?;
+        }
+        PathWriteCmd::Finish(expected) => {
+          let got = BlobHash(hasher.finalize());
+          if got != expected {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(
+              StoreError::Mismatch {
+                path: expected.to_string(),
+                message: format!("content hashes to {got}"),
+              }
+              .into(),
+            );
+          }
+          file.sync_data().map_err(io)?;
+          return Ok(());
+        }
+        PathWriteCmd::Discard => {
+          drop(file);
+          let _ = std::fs::remove_file(&path);
+          return Ok(());
+        }
+      }
+    }
+    // Channel dropped before Finish (e.g. mid-stream network error): flush and
+    // preserve partial bytes on disk for the next resume attempt.
+    let _ = file.flush();
+    Ok(())
+  });
+
+  let offset = ready_rx.await.map_err(Error::net)??;
+  let (mut send, mut recv) = conn.open_bi().await.map_err(Error::net)?;
+  let req = if resumable {
+    Frame::GetBlobAt {
+      hash: *hash.0.as_bytes(),
+      offset,
+    }
+  } else {
+    Frame::GetBlob {
+      hash: *hash.0.as_bytes(),
+    }
+  };
+  write_frame(&mut send, &req).await?;
+  send.finish().map_err(Error::net)?;
+  match read_frame_idle(&mut recv).await? {
+    Frame::Blob { size: None, .. } => {
+      if offset == 0 {
+        let _ = cmd_tx.send(PathWriteCmd::Discard).await;
+      }
+      drop(cmd_tx);
+      let _ = writer_task.await;
+      Ok(BlobFetchOutcome {
+        found: false,
+        resumed_from: offset,
+        bytes_received: 0,
+        total_bytes: 0,
+      })
+    }
+    Frame::Blob {
+      hash: h,
+      size: Some(total),
+    } if h == *hash.0.as_bytes() => {
+      if total < offset {
+        let _ = cmd_tx.send(PathWriteCmd::Discard).await;
+        drop(cmd_tx);
+        let _ = writer_task.await;
+        return Err(Error::Protocol(format!(
+          "blob {hash} is shorter than what came"
+        )));
+      }
+      let remaining = total - offset;
+      let mut left = remaining;
+      while left > 0 {
+        let n = CHUNK.min(left as usize);
+        let mut buf = vec![0u8; n];
+        match tokio::time::timeout(crate::proto::IDLE, recv.read_exact(&mut buf)).await {
+          Ok(r) => r.map_err(Error::net)?,
+          Err(_) => {
+            drop(cmd_tx);
+            let _ = writer_task.await;
+            return Err(Error::Protocol(format!(
+              "blob {hash}: nothing for {}s",
+              crate::proto::IDLE.as_secs()
+            )));
+          }
+        }
+        if cmd_tx.send(PathWriteCmd::Chunk(buf)).await.is_err() {
+          break;
+        }
+        left -= n as u64;
+      }
+      if left == 0 {
+        let _ = cmd_tx.send(PathWriteCmd::Finish(*hash)).await;
+      }
+      drop(cmd_tx);
+      writer_task.await.map_err(Error::net)??;
+      Ok(BlobFetchOutcome {
+        found: true,
+        resumed_from: offset,
+        bytes_received: remaining,
+        total_bytes: total,
+      })
+    }
+    f => {
+      if offset == 0 {
+        let _ = cmd_tx.send(PathWriteCmd::Discard).await;
+      }
+      drop(cmd_tx);
+      let _ = writer_task.await;
+      Err(unexpected(&f, "the requested Blob"))
+    }
+  }
+}
 
 /// Writes a `Blob` frame (its whole size) and the content from `offset`;
-/// false if this node lacks it. Checks `blobs` first, then `fallback` (the
-/// isolated transient transfer store).
+/// false if this node lacks it. All disk opens, seeks, and reads run on a
+/// dedicated `spawn_blocking` task so async worker threads are never blocked.
+///
+/// Lookup order: durable `state.blobs`, then (when `include_transfers`)
+/// direct-source `state.transfer_sources`, then `state.transfer_blobs`.
 async fn send_blob(
-  blobs: &BlobStore,
-  fallback: Option<&BlobStore>,
+  state: &Arc<NodeState>,
   send: &mut SendStream,
   hash: &BlobHash,
   offset: u64,
+  include_transfers: bool,
 ) -> Result<bool> {
   use std::io::{Read, Seek, SeekFrom};
   let hash_bytes = *hash.0.as_bytes();
-  let file = blobs
-    .open_blob(hash)
-    .ok()
-    .or_else(|| fallback.and_then(|fb| fb.open_blob(hash).ok()));
-  let Some(mut file) = file else {
+  let st = state.clone();
+  let h = *hash;
+  let (meta_tx, meta_rx) = oneshot::channel::<Result<Option<u64>>>();
+  let (chunk_tx, mut chunk_rx) = mpsc::channel::<Result<Vec<u8>>>(IO_QUEUE_CHUNKS);
+
+  let reader_task = tokio::task::spawn_blocking(move || {
+    let io = |e| Error::Io {
+      path: h.to_string(),
+      source: e,
+    };
+    let mut lease_id: Option<u64> = None;
+    let file = st.blobs.open_blob(&h).ok().or_else(|| {
+      if !include_transfers {
+        return None;
+      }
+      if let Some((lid, f)) = st.transfer_sources.open(&hash_bytes) {
+        lease_id = Some(lid);
+        return Some(f);
+      }
+      st.transfer_blobs.get().and_then(|fb| fb.open_blob(&h).ok())
+    });
+    let Some(mut file) = file else {
+      let _ = meta_tx.send(Ok(None));
+      return;
+    };
+    let size = match file.metadata() {
+      Ok(m) => m.len(),
+      Err(e) => {
+        let _ = meta_tx.send(Err(io(e)));
+        return;
+      }
+    };
+    if meta_tx.send(Ok(Some(size))).is_err() || offset >= size {
+      return;
+    }
+    if let Err(e) = file.seek(SeekFrom::Start(offset)) {
+      let _ = chunk_tx.blocking_send(Err(io(e)));
+      return;
+    }
+    let mut left = size - offset;
+    let mut since_touch = 0u64;
+    while left > 0 {
+      let want = CHUNK.min(left as usize);
+      let mut buf = vec![0u8; want];
+      let n = match file.read(&mut buf) {
+        Ok(0) => {
+          let _ = chunk_tx.blocking_send(Err(Error::Protocol(format!(
+            "blob {h} shrank while being sent"
+          ))));
+          return;
+        }
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+        Err(e) => {
+          let _ = chunk_tx.blocking_send(Err(io(e)));
+          return;
+        }
+      };
+      buf.truncate(n);
+      left -= n as u64;
+      since_touch += n as u64;
+      if let Some(lid) = lease_id
+        && since_touch >= LEASE_TOUCH_BYTES
+      {
+        st.transfer_sources.touch_lease(lid);
+        since_touch = 0;
+      }
+      if chunk_tx.blocking_send(Ok(buf)).is_err() {
+        return;
+      }
+    }
+  });
+
+  let Some(size) = meta_rx.await.map_err(Error::net)?? else {
     write_frame(
       send,
       &Frame::Blob {
@@ -1863,13 +2528,9 @@ async fn send_blob(
       },
     )
     .await?;
+    let _ = reader_task.await;
     return Ok(false);
   };
-  let io = |e| Error::Io {
-    path: hash.to_string(),
-    source: e,
-  };
-  let size = file.metadata().map_err(io)?.len();
   write_frame(
     send,
     &Frame::Blob {
@@ -1879,50 +2540,69 @@ async fn send_blob(
   )
   .await?;
   if offset >= size {
+    let _ = reader_task.await;
     return Ok(true);
   }
-  file.seek(SeekFrom::Start(offset)).map_err(io)?;
-  let mut buf = vec![0u8; CHUNK];
-  let mut left = size - offset;
-  while left > 0 {
-    let n = file
-      .read(&mut buf[..CHUNK.min(left as usize)])
-      .map_err(io)?;
-    if n == 0 {
-      return Err(Error::Protocol(format!(
-        "blob {hash} shrank while being sent"
-      )));
-    }
-    send.write_all(&buf[..n]).await.map_err(Error::net)?;
-    left -= n as u64;
+  while let Some(chunk) = chunk_rx.recv().await {
+    let buf = chunk?;
+    send.write_all(&buf).await.map_err(Error::net)?;
   }
+  let _ = reader_task.await;
   Ok(true)
 }
 
+enum BlobWriterCmd {
+  Chunk(Vec<u8>),
+  Finish(BlobHash),
+}
+
 /// Reads `size` raw bytes into `writer`; the whole content must hash to
-/// `hash`. Each chunk has `IDLE` to come.
+/// `hash`. Each chunk has `IDLE` to come. Hashing, writes, `sync_all`, and
+/// rename all run on a dedicated `spawn_blocking` task off async workers.
 async fn receive_blob(
   mut writer: stitch_store::BlobWriter,
   recv: &mut RecvStream,
   hash: &BlobHash,
   size: u64,
 ) -> Result<()> {
-  let mut buf = vec![0u8; CHUNK];
+  let (tx, mut rx) = mpsc::channel::<BlobWriterCmd>(IO_QUEUE_CHUNKS);
+  let writer_task = tokio::task::spawn_blocking(move || -> Result<()> {
+    while let Some(cmd) = rx.blocking_recv() {
+      match cmd {
+        BlobWriterCmd::Chunk(buf) => writer.write(&buf)?,
+        BlobWriterCmd::Finish(expected) => {
+          writer.finish(Some(&expected))?;
+          return Ok(());
+        }
+      }
+    }
+    Ok(())
+  });
+
   let mut left = size;
   while left > 0 {
     let n = CHUNK.min(left as usize);
-    match tokio::time::timeout(crate::proto::IDLE, recv.read_exact(&mut buf[..n])).await {
+    let mut buf = vec![0u8; n];
+    match tokio::time::timeout(crate::proto::IDLE, recv.read_exact(&mut buf)).await {
       Ok(r) => r.map_err(Error::net)?,
       Err(_) => {
+        drop(tx);
+        let _ = writer_task.await;
         return Err(Error::Protocol(format!(
           "blob {hash}: nothing for {}s",
           crate::proto::IDLE.as_secs()
         )));
       }
     }
-    writer.write(&buf[..n])?;
+    if tx.send(BlobWriterCmd::Chunk(buf)).await.is_err() {
+      break;
+    }
     left -= n as u64;
   }
-  writer.finish(Some(hash))?;
+  if left == 0 {
+    let _ = tx.send(BlobWriterCmd::Finish(*hash)).await;
+  }
+  drop(tx);
+  writer_task.await.map_err(Error::net)??;
   Ok(())
 }

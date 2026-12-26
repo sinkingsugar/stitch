@@ -41,6 +41,9 @@ use stitch_store::sync::{Fingerprint, Message};
 use crate::{Error, Result};
 
 pub const ALPN: &[u8] = b"stitch/node/1";
+/// Dedicated bulk transfer ALPN between unpinned nodes, isolated from record
+/// sync and control questions.
+pub const TRANSFER_ALPN: &[u8] = b"stitch/transfer/1";
 pub const VERSION: u32 = 3;
 /// The version before summaries; still served, and spoken to a peer that
 /// refuses the current one.

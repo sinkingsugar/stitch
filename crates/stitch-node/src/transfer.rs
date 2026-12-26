@@ -1,10 +1,11 @@
 //! Direct file and directory transfers between Stitch nodes, independent of
-//! git and synced folders: uses an isolated transient blob store
-//! (`<data>/transfers`, owner-only `0600`, wiped on startup) and resumable
-//! QUIC blob streams (`stitch-net`'s `GetBlobAt`, per-hash locked) over peer
-//! questions (`Question::TransferStage`, `Question::TransferReceive`,
-//! `Question::TransferCleanup`). Durable blobs in `<data>/blobs` are never
-//! mutated or deleted by transfers.
+//! git and synced folders: streams directly from source files (no full staging
+//! copy on the sender) over dedicated `stitch/transfer/{1,2}` QUIC connections
+//! with non-blocking disk I/O and blake3 verification, writing directly into
+//! destination-side resumable staging artifacts with atomic commit, internal
+//! retries, up-front disk space checks, and TTL-based cleanup of abandoned
+//! leases and partials. Durable blobs in `<data>/blobs` are never mutated or
+//! deleted by transfers.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -12,11 +13,12 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use stitch_net::TransferSources;
 use stitch_providers::ToolDef;
 use stitch_records::{BlobHash, RecordId, RepoId};
 use stitch_store::BlobStore;
@@ -35,18 +37,32 @@ const MAX_FILES: usize = 10_000;
 const BLOB_CONCURRENCY: usize = 8;
 /// How long connecting to a peer may take before giving up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Copy chunk size (64 KB) for cooperative cancellation checks.
+/// Copy / hash chunk size (64 KB) for cooperative cancellation checks.
 const COPY_CHUNK: usize = 1 << 16;
+/// Maximum consecutive retries per blob when no forward byte progress is made.
+/// Reset to 0 whenever a retry advances the partial file offset.
+const MAX_NO_PROGRESS_RETRIES: usize = 5;
+/// Default idle TTL for receiver-side partial transfer artifacts before
+/// automatic sweep (so dropped transfers can resume promptly without leaking
+/// until node restart).
+const DEFAULT_PARTIAL_TTL: Duration = Duration::from_secs(30 * 60);
+/// Marker written inside an existing destination directory only while moving
+/// files into it (overwrite or partial-dest resume), removed on completion.
+const INCOMPLETE_MARKER: &str = ".stitch-xfer-incomplete";
+/// State file stored inside a sibling staging directory recording completed
+/// verified files so reruns skip re-hashing unchanged completed files.
+const STAGING_STATE_FILE: &str = ".stitch-xfer-state.json";
 
 /// Reference-counted tracker for blobs in the isolated transient store
-/// (`<data>/transfers`), so overlapping transfers sharing a file never delete
-/// a blob while another transfer still needs it.
+/// (`<data>/transfers`), kept for backward-compatible `TransferCleanup` calls
+/// from older peers.
 #[derive(Default)]
 pub(crate) struct TransferStaged {
   refs: Mutex<HashMap<[u8; 32], usize>>,
 }
 
 impl TransferStaged {
+  #[allow(dead_code)]
   pub(crate) fn acquire(&self, hashes: &[[u8; 32]]) {
     if hashes.is_empty() {
       return;
@@ -75,27 +91,161 @@ impl TransferStaged {
   }
 }
 
-/// RAII guard that releases transient transfer blobs even when the async task
-/// is cancelled or returns early on error.
-struct StagedGuard {
+struct PartialEntry {
+  is_dir: bool,
+  last_touched: Instant,
+}
+
+struct TransferPartialsInner {
+  dest_locks: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
+  active: HashSet<PathBuf>,
+  tracked: HashMap<PathBuf, PartialEntry>,
+  ttl: Duration,
+}
+
+impl Default for TransferPartialsInner {
+  fn default() -> Self {
+    Self {
+      dest_locks: HashMap::new(),
+      active: HashSet::new(),
+      tracked: HashMap::new(),
+      ttl: DEFAULT_PARTIAL_TTL,
+    }
+  }
+}
+
+/// Tracks receiver-side resumable staging dirs and partial files so concurrent
+/// transfers to the same destination serialize cleanly, active transfers are
+/// never swept, and abandoned partial artifacts expire automatically without
+/// waiting for a node restart.
+#[derive(Default)]
+pub(crate) struct TransferPartials {
+  inner: Mutex<TransferPartialsInner>,
+}
+
+impl TransferPartials {
+  fn lock_for(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let mut inner = self.inner.lock().expect("transfer_partials lock");
+    inner
+      .dest_locks
+      .entry(path.to_path_buf())
+      .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+      .clone()
+  }
+
+  fn prune_lock(&self, path: &Path) {
+    let mut inner = self.inner.lock().expect("transfer_partials lock");
+    if inner
+      .dest_locks
+      .get(path)
+      .is_some_and(|m| Arc::strong_count(m) == 1)
+    {
+      inner.dest_locks.remove(path);
+    }
+  }
+
+  fn mark_active(&self, path: PathBuf, is_dir: bool) {
+    let mut inner = self.inner.lock().expect("transfer_partials lock");
+    inner.active.insert(path.clone());
+    inner.tracked.insert(
+      path,
+      PartialEntry {
+        is_dir,
+        last_touched: Instant::now(),
+      },
+    );
+  }
+
+  fn finish(&self, path: &Path, completed: bool) {
+    let mut inner = self.inner.lock().expect("transfer_partials lock");
+    inner.active.remove(path);
+    if completed {
+      inner.tracked.remove(path);
+    } else if let Some(entry) = inner.tracked.get_mut(path) {
+      entry.last_touched = Instant::now();
+    }
+  }
+
+  /// Removes expired non-active partial artifacts and stale `transfers/tmp`
+  /// partials. Blocking (performs filesystem removals).
+  pub(crate) fn sweep(&self, transfer_blobs: &BlobStore) -> usize {
+    let (expired, ttl): (Vec<(PathBuf, bool)>, Duration) = {
+      let mut inner = self.inner.lock().expect("transfer_partials lock");
+      let TransferPartialsInner {
+        active,
+        tracked,
+        ttl,
+        ..
+      } = &mut *inner;
+      let ttl = *ttl;
+      let mut expired = Vec::new();
+      tracked.retain(|path, entry| {
+        if !active.contains(path) && entry.last_touched.elapsed() >= ttl {
+          expired.push((path.clone(), entry.is_dir));
+          false
+        } else {
+          true
+        }
+      });
+      (expired, ttl)
+    };
+    let mut removed = 0usize;
+    for (path, is_dir) in expired {
+      let ok = if is_dir {
+        fs::remove_dir_all(&path).is_ok()
+      } else {
+        fs::remove_file(&path).is_ok()
+      };
+      if ok {
+        removed += 1;
+      }
+    }
+    removed + transfer_blobs.prune_stale_partials(ttl)
+  }
+
+  #[cfg(test)]
+  fn set_ttl(&self, ttl: Duration) {
+    let mut inner = self.inner.lock().expect("transfer_partials lock");
+    inner.ttl = ttl;
+  }
+}
+
+/// RAII guard keeping a staging path marked active during a transfer and
+/// updating its last-touched timestamp (or untracking it on clean completion)
+/// even if the transfer future is cancelled.
+struct PartialActiveGuard {
   s: Arc<Shared>,
-  hashes: Vec<[u8; 32]>,
+  path: PathBuf,
+  completed: bool,
 }
 
-impl StagedGuard {
-  fn new(s: Arc<Shared>, hashes: Vec<[u8; 32]>) -> Self {
-    s.transfer_staged.acquire(&hashes);
-    Self { s, hashes }
+impl PartialActiveGuard {
+  fn new(s: Arc<Shared>, path: PathBuf, is_dir: bool) -> Self {
+    s.transfer_partials.mark_active(path.clone(), is_dir);
+    Self {
+      s,
+      path,
+      completed: false,
+    }
+  }
+
+  fn mark_completed(&mut self) {
+    self.completed = true;
   }
 }
 
-impl Drop for StagedGuard {
+impl Drop for PartialActiveGuard {
   fn drop(&mut self) {
-    self
-      .s
-      .transfer_staged
-      .release(&self.s.transfer_blobs, &self.hashes);
+    self.s.transfer_partials.finish(&self.path, self.completed);
   }
+}
+
+/// Sweeps expired sender source leases and receiver partial artifacts. Called
+/// periodically from the node's maintenance loop.
+pub(crate) async fn sweep_stale(s: &Arc<Shared>) {
+  s.state().transfer_sources().sweep_expired();
+  let s2 = s.clone();
+  let _ = tokio::task::spawn_blocking(move || s2.transfer_partials.sweep(&s2.transfer_blobs)).await;
 }
 
 /// Identifies the agent thread that requested a transfer, so the target node
@@ -139,9 +289,13 @@ pub struct TransferManifest {
   pub skipped_symlinks: usize,
   #[serde(default)]
   pub skipped_special: usize,
-  /// Deduplicated hashes staged by this transfer (for refcounted cleanup).
+  /// Deduplicated hashes staged by this transfer (for cleanup with older peers).
   #[serde(default)]
   pub staged_hashes: Vec<[u8; 32]>,
+  /// Direct-source lease ID on the sender (idempotent release via
+  /// `Question::TransferRelease`; `None` from older peers).
+  #[serde(default)]
+  pub lease_id: Option<u64>,
 }
 
 /// Summary of a completed transfer.
@@ -479,15 +633,13 @@ fn walk_discover(
   Ok(())
 }
 
-/// Streams `src_path` into the isolated transfer store checking `cancel`.
-fn stage_one_file(
-  blobs: &BlobStore,
-  src_path: &Path,
-  cancel: &AtomicBool,
-) -> Result<(BlobHash, u64)> {
+/// Computes the blake3 hash and byte size of `src_path` in place without
+/// copying any bytes to `<data>/transfers`, checking `cancel` between chunks.
+fn hash_file_in_place(src_path: &Path, cancel: &AtomicBool) -> Result<(BlobHash, u64)> {
   let mut src = fs::File::open(src_path).map_err(Error::io(src_path.display().to_string()))?;
-  let mut w = blobs.writer()?;
+  let mut hasher = blake3::Hasher::new();
   let mut buf = vec![0u8; COPY_CHUNK];
+  let mut size = 0u64;
   loop {
     check_cancelled(cancel)?;
     let n = match src.read(&mut buf) {
@@ -496,17 +648,17 @@ fn stage_one_file(
       Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
       Err(e) => return Err(Error::io(src_path.display().to_string())(e)),
     };
-    w.write(&buf[..n])?;
+    hasher.update(&buf[..n]);
+    size = size.saturating_add(n as u64);
   }
-  w.finish(None).map_err(Into::into)
+  Ok((BlobHash(hasher.finalize()), size))
 }
 
-/// Walks `raw_path` on this machine (two-pass: count/validate first, then
-/// stream into the isolated transient transfer store with cooperative
-/// cancellation) and returns its manifest.
+/// Walks `raw_path` on this machine, hashes every source file in place (zero
+/// bytes copied into `<data>/transfers`), and registers the `hash -> PathBuf`
+/// mappings under an idle-expiring lease in `sources`.
 pub(crate) fn stage_local(
-  blobs: &BlobStore,
-  staged: &TransferStaged,
+  sources: &TransferSources,
   raw_path: &str,
   cwd: Option<&Path>,
   cancel: &AtomicBool,
@@ -514,40 +666,26 @@ pub(crate) fn stage_local(
   let disc = discover_local(raw_path, cwd, cancel)?;
   let mut entries = Vec::with_capacity(disc.files.len());
   let mut staged_hashes = Vec::new();
-  let mut seen = HashSet::new();
+  let mut source_map: HashMap<[u8; 32], PathBuf> = HashMap::with_capacity(disc.files.len());
   let mut total_bytes = 0u64;
   for f in disc.files {
-    match stage_one_file(blobs, &f.full, cancel) {
-      Ok((hash, size)) => {
-        let bytes = *hash.0.as_bytes();
-        if seen.insert(bytes) {
-          staged.acquire(&[bytes]);
-          staged_hashes.push(bytes);
-          // Re-check after acquiring refcount in case a concurrent transfer
-          // released and removed the blob in the tiny window after finish.
-          if !blobs.contains(&hash)
-            && let Err(e) = stage_one_file(blobs, &f.full, cancel)
-          {
-            staged.release(blobs, &staged_hashes);
-            return Err(e);
-          }
-        }
-        total_bytes = total_bytes.saturating_add(size);
-        let executable = f.mode.is_some_and(|m| m & 0o111 != 0);
-        entries.push(TransferEntry {
-          path: f.rel,
-          hash: bytes,
-          size,
-          executable,
-          mode: f.mode,
-        });
-      }
-      Err(e) => {
-        staged.release(blobs, &staged_hashes);
-        return Err(e);
-      }
+    let (hash, size) = hash_file_in_place(&f.full, cancel)?;
+    let bytes = *hash.0.as_bytes();
+    if let std::collections::hash_map::Entry::Vacant(slot) = source_map.entry(bytes) {
+      slot.insert(f.full);
+      staged_hashes.push(bytes);
     }
+    total_bytes = total_bytes.saturating_add(size);
+    let executable = f.mode.is_some_and(|m| m & 0o111 != 0);
+    entries.push(TransferEntry {
+      path: f.rel,
+      hash: bytes,
+      size,
+      executable,
+      mode: f.mode,
+    });
   }
+  let lease_id = sources.register(source_map);
   Ok((
     TransferManifest {
       is_dir: disc.is_dir,
@@ -558,15 +696,75 @@ pub(crate) fn stage_local(
       skipped_symlinks: disc.skipped_symlinks,
       skipped_special: disc.skipped_special,
       staged_hashes,
+      lease_id: Some(lease_id),
     },
     disc.root_path,
   ))
+}
+
+/// Available free bytes for unprivileged users on the filesystem containing
+/// `path` (probing the nearest existing ancestor).
+#[allow(unsafe_code)]
+fn available_disk_space(path: &Path) -> Option<u64> {
+  let mut probe = path;
+  while !probe.exists() {
+    probe = probe.parent()?;
+  }
+  #[cfg(unix)]
+  {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+      return None;
+    }
+    let block = if stat.f_frsize > 0 {
+      stat.f_frsize as u64
+    } else {
+      stat.f_bsize as u64
+    };
+    Some((stat.f_bavail as u64).saturating_mul(block))
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = probe;
+    None
+  }
+}
+
+fn check_disk_space_against(dest: &Path, needed_bytes: u64, avail: Option<u64>) -> Result<()> {
+  if needed_bytes == 0 {
+    return Ok(());
+  }
+  if let Some(avail) = avail
+    && avail < needed_bytes
+  {
+    return Err(Error::Config(format!(
+      "not enough free disk space at `{}`: need {}, only {} available",
+      dest.display(),
+      format_bytes(needed_bytes),
+      format_bytes(avail),
+    )));
+  }
+  Ok(())
+}
+
+fn check_disk_space(dest: &Path, needed_bytes: u64) -> Result<()> {
+  check_disk_space_against(dest, needed_bytes, available_disk_space(dest))
 }
 
 struct DestPlan<'a> {
   root: PathBuf,
   files: Vec<(PathBuf, &'a TransferEntry)>,
   empty_dirs: Vec<PathBuf>,
+  /// Relative paths of files already present at `root` with matching blake3
+  /// hash when resuming a partial destination write without `overwrite`.
+  already_present: HashSet<String>,
+  /// True when `root` already existed as a partial directory transfer and we
+  /// are resuming missing files directly into it.
+  resuming_partial_dest: bool,
 }
 
 fn dest_is_case_insensitive() -> bool {
@@ -578,9 +776,33 @@ fn dest_is_case_insensitive() -> bool {
   ))
 }
 
+/// Returns true if `path` is a regular file whose size and blake3 hash match
+/// `entry`.
+fn file_matches_entry(path: &Path, entry: &TransferEntry) -> bool {
+  let Ok(meta) = fs::symlink_metadata(path) else {
+    return false;
+  };
+  if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != entry.size {
+    return false;
+  }
+  let Ok(file) = fs::File::open(path) else {
+    return false;
+  };
+  let mut hasher = blake3::Hasher::new();
+  if hasher.update_reader(file).is_err() {
+    return false;
+  }
+  hasher.finalize().as_bytes() == &entry.hash
+}
+
 /// Validates `manifest` and plans every destination path on disk (checking
 /// traversal, duplicate/case-fold collisions on case-insensitive filesystems,
 /// symlinks, and overwrite conflicts before any blob fetch or disk write).
+///
+/// For directory transfers with `!overwrite`, if `root` already holds a strict
+/// subset of the manifest's files and every existing file's blake3 hash matches
+/// the manifest (partial destination write), plans a clean resume skipping the
+/// already-matching files instead of refusing `already exists`.
 fn plan_dest<'a>(
   manifest: &'a TransferManifest,
   raw_dest: &str,
@@ -627,6 +849,8 @@ fn plan_dest_with_case<'a>(
       root: target.clone(),
       files: vec![(target, &manifest.entries[0])],
       empty_dirs: Vec::new(),
+      already_present: HashSet::new(),
+      resuming_partial_dest: false,
     });
   }
 
@@ -636,7 +860,7 @@ fn plan_dest_with_case<'a>(
       dest.display()
     )));
   }
-  let root = if dest.is_dir() {
+  let root = if dest.is_dir() && !dest.join(INCOMPLETE_MARKER).is_file() {
     dest.join(&manifest.name)
   } else {
     dest
@@ -644,6 +868,7 @@ fn plan_dest_with_case<'a>(
   let mut targets = Vec::with_capacity(manifest.entries.len());
   let mut seen = HashSet::with_capacity(manifest.entries.len());
   let mut seen_lower = HashSet::with_capacity(manifest.entries.len());
+  let mut existing_indices = Vec::new();
   for entry in &manifest.entries {
     if !valid_rel_path(&entry.path) {
       return Err(Error::Protocol(format!(
@@ -667,8 +892,48 @@ fn plan_dest_with_case<'a>(
     for part in entry.path.split('/') {
       target.push(part);
     }
-    check_target_writable(&target, overwrite)?;
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+      if meta.file_type().is_symlink() {
+        return Err(Error::Config(format!(
+          "refusing to write through symlink `{}`",
+          target.display()
+        )));
+      }
+      if meta.is_dir() {
+        return Err(Error::Config(format!(
+          "destination `{}` is a directory",
+          target.display()
+        )));
+      }
+      if !overwrite {
+        existing_indices.push(targets.len());
+      }
+    }
     targets.push((target, entry));
+  }
+  let mut already_present = HashSet::new();
+  let mut resuming_partial_dest = false;
+  if !overwrite && !existing_indices.is_empty() {
+    let has_incomplete_marker = root.join(INCOMPLETE_MARKER).is_file();
+    let is_partial_subset = existing_indices.len() < targets.len() || has_incomplete_marker;
+    if !is_partial_subset {
+      let (first_target, _) = &targets[existing_indices[0]];
+      return Err(Error::Config(format!(
+        "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
+        first_target.display()
+      )));
+    }
+    for &idx in &existing_indices {
+      let (target, entry) = &targets[idx];
+      if !file_matches_entry(target, entry) {
+        return Err(Error::Config(format!(
+          "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
+          target.display()
+        )));
+      }
+      already_present.insert(entry.path.clone());
+    }
+    resuming_partial_dest = true;
   }
   let mut dirs = Vec::with_capacity(manifest.empty_dirs.len());
   for rel in &manifest.empty_dirs {
@@ -695,6 +960,8 @@ fn plan_dest_with_case<'a>(
     root,
     files: targets,
     empty_dirs: dirs,
+    already_present,
+    resuming_partial_dest,
   })
 }
 
@@ -755,12 +1022,132 @@ fn ensure_safe_parent(root: &Path, target: &Path) -> Result<()> {
   Ok(())
 }
 
+/// Computes the target Unix permissions for `src_mode` / `executable`,
+/// restricting group/other read-write bits when overwriting a stricter file
+/// while preserving execute bits.
+#[cfg(unix)]
+fn compute_final_mode(
+  target: &Path,
+  src_mode: Option<u32>,
+  executable: bool,
+  overwrite: bool,
+) -> u32 {
+  use std::os::unix::fs::PermissionsExt;
+  let mut mode = src_mode
+    .map(|m| m & 0o777)
+    .unwrap_or(if executable { 0o755 } else { 0o644 });
+  if overwrite
+    && let Ok(existing) = fs::symlink_metadata(target)
+    && !existing.file_type().is_symlink()
+  {
+    let existing_mode = existing.permissions().mode() & 0o777;
+    let rw_mask = (existing_mode & 0o666) | 0o111;
+    let mut restricted = mode & rw_mask;
+    if existing_mode & 0o070 == 0 {
+      restricted &= !0o070;
+    }
+    if existing_mode & 0o007 == 0 {
+      restricted &= !0o007;
+    }
+    mode = restricted;
+  }
+  mode
+}
+
+/// Applies target permissions to `tmp` and atomically publishes `tmp` to
+/// `target` (using `rename` when `overwrite`, or `hard_link` + unlink with
+/// `create_new` copy fallback when `!overwrite`). On error, `tmp` is NOT
+/// removed by this function (caller decides whether to keep or remove it).
+fn publish_temp_file(
+  tmp: &Path,
+  target: &Path,
+  src_mode: Option<u32>,
+  executable: bool,
+  overwrite: bool,
+) -> Result<()> {
+  #[cfg(unix)]
+  let final_mode = {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = compute_final_mode(target, src_mode, executable, overwrite);
+    fs::set_permissions(tmp, fs::Permissions::from_mode(mode))
+      .map_err(Error::io(tmp.display().to_string()))?;
+    mode
+  };
+  #[cfg(not(unix))]
+  let _ = (src_mode, executable);
+
+  if overwrite {
+    fs::rename(tmp, target).map_err(Error::io(target.display().to_string()))?;
+  } else {
+    #[cfg(unix)]
+    {
+      match fs::hard_link(tmp, target) {
+        Ok(()) => {
+          let _ = fs::remove_file(tmp);
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+          return Err(Error::Config(format!(
+            "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
+            target.display()
+          )));
+        }
+        Err(e)
+          if matches!(
+            e.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+          ) =>
+        {
+          use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+          let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(target)
+            .map_err(|err| {
+              if err.kind() == io::ErrorKind::AlreadyExists {
+                Error::Config(format!(
+                  "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
+                  target.display()
+                ))
+              } else {
+                Error::io(target.display().to_string())(err)
+              }
+            })?;
+          let copy_res = (|| -> Result<()> {
+            let mut src_tmp = fs::File::open(tmp).map_err(Error::io(tmp.display().to_string()))?;
+            io::copy(&mut src_tmp, &mut out).map_err(Error::io(target.display().to_string()))?;
+            out
+              .sync_data()
+              .map_err(Error::io(target.display().to_string()))?;
+            Ok(())
+          })();
+          if let Err(err) = copy_res {
+            drop(out);
+            let _ = fs::remove_file(target);
+            return Err(err);
+          }
+          let _ = fs::set_permissions(target, fs::Permissions::from_mode(final_mode));
+          let _ = fs::remove_file(tmp);
+        }
+        Err(e) => return Err(Error::io(target.display().to_string())(e)),
+      }
+    }
+    #[cfg(not(unix))]
+    {
+      if fs::symlink_metadata(target).is_ok() {
+        return Err(Error::Config(format!(
+          "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
+          target.display()
+        )));
+      }
+      fs::rename(tmp, target).map_err(Error::io(target.display().to_string()))?;
+    }
+  }
+  Ok(())
+}
+
 /// Writes `reader` atomically to `target` using a `0600` temp file created
-/// with `create_new`, preserves source permissions (restricting group/other
-/// read-write bits when overwriting a stricter file while preserving execute
-/// bits), and publishes with atomic no-clobber (`hard_link` + unlink on Unix,
-/// falling back to `create_new` copy on filesystems without hard links) when
-/// `!overwrite`.
+/// with `create_new`, preserves source permissions, and publishes atomically.
 fn write_file_atomic(
   mut reader: impl Read,
   target: &Path,
@@ -803,108 +1190,8 @@ fn write_file_atomic(
     dst
       .sync_data()
       .map_err(Error::io(tmp.display().to_string()))?;
-    #[cfg(unix)]
-    let final_mode = {
-      use std::os::unix::fs::PermissionsExt;
-      let mut mode = src_mode
-        .map(|m| m & 0o777)
-        .unwrap_or(if executable { 0o755 } else { 0o644 });
-      if overwrite
-        && let Ok(existing) = fs::symlink_metadata(target)
-        && !existing.file_type().is_symlink()
-      {
-        // Never widen group/other read or write bits on a stricter file, while
-        // still preserving executable bits (e.g. overwriting 0644 with 0755).
-        let existing_mode = existing.permissions().mode() & 0o777;
-        let rw_mask = (existing_mode & 0o666) | 0o111;
-        // Also ensure group/other execute isn't added if group/other had no read.
-        let mut restricted = mode & rw_mask;
-        if existing_mode & 0o070 == 0 {
-          restricted &= !0o070;
-        }
-        if existing_mode & 0o007 == 0 {
-          restricted &= !0o007;
-        }
-        mode = restricted;
-      }
-      fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
-        .map_err(Error::io(tmp.display().to_string()))?;
-      mode
-    };
-    #[cfg(not(unix))]
-    let _ = (src_mode, executable);
     drop(dst);
-
-    if overwrite {
-      fs::rename(&tmp, target).map_err(Error::io(target.display().to_string()))?;
-    } else {
-      #[cfg(unix)]
-      {
-        match fs::hard_link(&tmp, target) {
-          Ok(()) => {
-            let _ = fs::remove_file(&tmp);
-          }
-          Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(Error::Config(format!(
-              "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
-              target.display()
-            )));
-          }
-          Err(e)
-            if matches!(
-              e.kind(),
-              io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
-            ) =>
-          {
-            // Fallback for filesystems without hard links (e.g. exFAT / FUSE):
-            // create_new directly on `target` keeps no-clobber atomicity.
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut out = fs::OpenOptions::new()
-              .write(true)
-              .create_new(true)
-              .mode(0o600)
-              .open(target)
-              .map_err(|err| {
-                if err.kind() == io::ErrorKind::AlreadyExists {
-                  Error::Config(format!(
-                    "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
-                    target.display()
-                  ))
-                } else {
-                  Error::io(target.display().to_string())(err)
-                }
-              })?;
-            let copy_res = (|| -> Result<()> {
-              let mut src_tmp =
-                fs::File::open(&tmp).map_err(Error::io(tmp.display().to_string()))?;
-              io::copy(&mut src_tmp, &mut out).map_err(Error::io(target.display().to_string()))?;
-              out
-                .sync_data()
-                .map_err(Error::io(target.display().to_string()))?;
-              Ok(())
-            })();
-            if let Err(err) = copy_res {
-              drop(out);
-              let _ = fs::remove_file(target);
-              return Err(err);
-            }
-            let _ = fs::set_permissions(target, fs::Permissions::from_mode(final_mode));
-            let _ = fs::remove_file(&tmp);
-          }
-          Err(e) => return Err(Error::io(target.display().to_string())(e)),
-        }
-      }
-      #[cfg(not(unix))]
-      {
-        if fs::symlink_metadata(target).is_ok() {
-          return Err(Error::Config(format!(
-            "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
-            target.display()
-          )));
-        }
-        fs::rename(&tmp, target).map_err(Error::io(target.display().to_string()))?;
-      }
-    }
+    publish_temp_file(&tmp, target, src_mode, executable, overwrite)?;
     Ok(copied)
   })();
 
@@ -914,7 +1201,8 @@ fn write_file_atomic(
   write_res
 }
 
-/// Materializes `manifest` from the isolated transient transfer store onto disk.
+/// Materializes `manifest` from `blobs` onto disk (used by unit tests).
+#[cfg(test)]
 fn materialize_local(
   blobs: &BlobStore,
   manifest: &TransferManifest,
@@ -928,13 +1216,25 @@ fn materialize_local(
     root,
     files: targets,
     empty_dirs,
+    already_present,
+    ..
   } = plan_dest(manifest, raw_dest, cwd, overwrite)?;
+  let needed: u64 = targets
+    .iter()
+    .filter(|(_, e)| !already_present.contains(&e.path))
+    .map(|(_, e)| e.size)
+    .fold(0u64, u64::saturating_add);
+  check_disk_space(&root, needed)?;
   if manifest.is_dir {
     fs::create_dir_all(&root).map_err(Error::io(root.display().to_string()))?;
   }
   let mut total = 0u64;
-  let mut written_count = 0usize;
+  let mut written_count = already_present.len();
   for (target, entry) in &targets {
+    if already_present.contains(&entry.path) {
+      total = total.saturating_add(entry.size);
+      continue;
+    }
     if let Err(e) = check_cancelled(cancel) {
       return Err(partial_error(e, written_count, targets.len(), &root));
     }
@@ -989,18 +1289,31 @@ fn copy_local_direct(
     skipped_symlinks: disc.skipped_symlinks,
     skipped_special: disc.skipped_special,
     staged_hashes: Vec::new(),
+    lease_id: None,
   };
   let DestPlan {
     root,
     files: targets,
     empty_dirs,
+    already_present,
+    ..
   } = plan_dest(&fake_manifest, raw_dest, cwd, overwrite)?;
+  let needed: u64 = targets
+    .iter()
+    .filter(|(_, e)| !already_present.contains(&e.path))
+    .map(|(_, e)| e.size)
+    .fold(0u64, u64::saturating_add);
+  check_disk_space(&root, needed)?;
   if disc.is_dir {
     fs::create_dir_all(&root).map_err(Error::io(root.display().to_string()))?;
   }
   let mut total = 0u64;
-  let mut written_count = 0usize;
+  let mut written_count = already_present.len();
   for ((target, entry), src_file) in targets.iter().zip(&disc.files) {
+    if already_present.contains(&entry.path) {
+      total = total.saturating_add(entry.size);
+      continue;
+    }
     if let Err(e) = check_cancelled(cancel) {
       return Err(partial_error(e, written_count, targets.len(), &root));
     }
@@ -1051,72 +1364,628 @@ fn partial_error(err: Error, written: usize, total: usize, root: &Path) -> Error
   }
 }
 
-/// Fetches any blobs in `manifest` that are missing in `s.transfer_blobs` via
-/// per-hash-locked resumable `GetBlobAt` streams, returning an RAII
-/// `StagedGuard` that releases their refcounts on completion or cancellation.
-async fn fetch_manifest_blobs(
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StagedFileMeta {
+  hash: [u8; 32],
+  size: u64,
+  mtime_secs: u64,
+  mtime_nanos: u32,
+}
+
+fn file_mtime(meta: &fs::Metadata) -> Option<(u64, u32)> {
+  let d = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+  Some((d.as_secs(), d.subsec_nanos()))
+}
+
+fn dest_staging_key(root: &Path) -> String {
+  let hex = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
+  hex[..16].to_owned()
+}
+
+fn staging_path_for(root: &Path, is_dir: bool) -> PathBuf {
+  let parent = root.parent().unwrap_or_else(|| Path::new("."));
+  let key = dest_staging_key(root);
+  if is_dir {
+    parent.join(format!(".stitch-xfer-{key}"))
+  } else {
+    parent.join(format!(".stitch-xfer-part-{key}"))
+  }
+}
+
+fn rel_to_path(base: &Path, rel: &str) -> PathBuf {
+  let mut p = base.to_path_buf();
+  for part in rel.split('/') {
+    p.push(part);
+  }
+  p
+}
+
+fn part_path_in_staging(staging_dir: &Path, rel: &str) -> PathBuf {
+  let mut p = rel_to_path(staging_dir, rel);
+  let name = p
+    .file_name()
+    .and_then(|n| n.to_str())
+    .unwrap_or("file")
+    .to_owned();
+  p.set_file_name(format!(".{name}.stitch-part"));
+  p
+}
+
+fn create_private_dir(dir: &Path) -> Result<()> {
+  if dir.is_dir() {
+    return Ok(());
+  }
+  if let Some(parent) = dir.parent() {
+    fs::create_dir_all(parent).map_err(Error::io(parent.display().to_string()))?;
+  }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::DirBuilderExt;
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+      Ok(()) => Ok(()),
+      Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+      Err(e) => Err(Error::io(dir.display().to_string())(e)),
+    }
+  }
+  #[cfg(not(unix))]
+  {
+    fs::create_dir_all(dir).map_err(Error::io(dir.display().to_string()))
+  }
+}
+
+fn load_staging_state(staging_dir: &Path) -> HashMap<String, StagedFileMeta> {
+  let state_path = staging_dir.join(STAGING_STATE_FILE);
+  fs::read(&state_path)
+    .ok()
+    .and_then(|b| serde_json::from_slice(&b).ok())
+    .unwrap_or_default()
+}
+
+fn save_staging_state(staging_dir: &Path, state: &HashMap<String, StagedFileMeta>) {
+  static STATE_SEQ: AtomicU64 = AtomicU64::new(0);
+  let seq = STATE_SEQ.fetch_add(1, Ordering::Relaxed);
+  let state_path = staging_dir.join(STAGING_STATE_FILE);
+  let tmp = staging_dir.join(format!(
+    ".{STAGING_STATE_FILE}.{}-{seq}.tmp",
+    std::process::id()
+  ));
+  if let Ok(bytes) = serde_json::to_vec(state)
+    && fs::write(&tmp, bytes).is_ok()
+  {
+    let _ = fs::rename(&tmp, &state_path);
+  } else {
+    let _ = fs::remove_file(&tmp);
+  }
+}
+
+fn staged_file_is_complete(
+  path: &Path,
+  entry: &TransferEntry,
+  cached: Option<&StagedFileMeta>,
+) -> bool {
+  let Ok(meta) = fs::symlink_metadata(path) else {
+    return false;
+  };
+  if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != entry.size {
+    return false;
+  }
+  if let Some(c) = cached
+    && c.hash == entry.hash
+    && c.size == entry.size
+    && let Some((secs, nanos)) = file_mtime(&meta)
+    && c.mtime_secs == secs
+    && c.mtime_nanos == nanos
+  {
+    return true;
+  }
+  file_matches_entry(path, entry)
+}
+
+async fn sleep_cancellable(dur: Duration, cancel: &AtomicBool) -> Result<()> {
+  let step = Duration::from_millis(100);
+  let deadline = Instant::now() + dur;
+  loop {
+    check_cancelled(cancel)?;
+    let now = Instant::now();
+    if now >= deadline {
+      return Ok(());
+    }
+    tokio::time::sleep((deadline - now).min(step)).await;
+  }
+}
+
+/// Fetches a single blob into `part_path` with exponential-backoff retries on
+/// transient network/idle errors. Resets the consecutive no-progress counter
+/// whenever a retry advances `part_path`'s byte offset.
+async fn fetch_blob_with_retries(
+  net: &stitch_net::Net,
+  addr: &iroh::EndpointAddr,
+  source_peer: &str,
+  hash: BlobHash,
+  part_path: &Path,
+  cancel: &AtomicBool,
+) -> Result<()> {
+  let mut no_progress = 0usize;
+  let mut mismatch_retried = false;
+  loop {
+    check_cancelled(cancel)?;
+    let before = tokio::fs::metadata(part_path)
+      .await
+      .map(|m| m.len())
+      .unwrap_or(0);
+    match net
+      .fetch_transfer_blob_to_path(addr.clone(), &hash, part_path, CONNECT_TIMEOUT)
+      .await
+    {
+      Ok(outcome) if outcome.found => return Ok(()),
+      Ok(_) => {
+        return Err(Error::Config(format!(
+          "transfer failed: source `{source_peer}` does not hold blob {hash}"
+        )));
+      }
+      Err(stitch_net::Error::Refused(why)) => {
+        return Err(Error::Config(format!(
+          "transfer refused by `{source_peer}`: {why}"
+        )));
+      }
+      Err(stitch_net::Error::Store(stitch_store::Error::Mismatch { message, .. })) => {
+        if !mismatch_retried {
+          mismatch_retried = true;
+          eprintln!(
+            "transfer: hash mismatch for {hash} from {source_peer} ({message}), retrying from byte 0"
+          );
+          continue;
+        }
+        return Err(Error::Config(format!(
+          "transfer failed: blob {hash} hash mismatch from `{source_peer}` ({message})"
+        )));
+      }
+      Err(e) => {
+        let after = tokio::fs::metadata(part_path)
+          .await
+          .map(|m| m.len())
+          .unwrap_or(0);
+        if after > before {
+          no_progress = 0;
+        } else {
+          no_progress += 1;
+        }
+        eprintln!(
+          "transfer: blob {hash} fetch from {source_peer} failed (attempt {no_progress}/{MAX_NO_PROGRESS_RETRIES}, offset {before} -> {after}): {e}"
+        );
+        if no_progress > MAX_NO_PROGRESS_RETRIES {
+          return Err(Error::Config(format!(
+            "transfer failed fetching {hash} from `{source_peer}`: {e}"
+          )));
+        }
+        let backoff = Duration::from_millis(250u64 << no_progress.min(5));
+        sleep_cancellable(backoff, cancel).await?;
+      }
+    }
+  }
+}
+
+/// Fetches a manifest directly onto the destination filesystem (sibling staging
+/// dir for directories, partial file beside target for single files), checks
+/// free disk space up front, retries transient failures while keeping completed
+/// files, and atomically commits to the final destination path.
+async fn receive_to_dest(
   s: &Arc<Shared>,
   source_peer: &str,
   manifest: &TransferManifest,
-) -> Result<StagedGuard> {
-  let mut unique: Vec<[u8; 32]> = Vec::new();
-  let mut seen = HashSet::new();
-  for entry in &manifest.entries {
-    if seen.insert(entry.hash) {
-      unique.push(entry.hash);
-    }
-  }
-  // Acquire refcounts BEFORE fetching so a concurrent transfer finishing
-  // cannot delete a blob we are about to use or fetch.
-  let guard = StagedGuard::new(s.clone(), unique.clone());
-  let missing: Vec<BlobHash> = unique
-    .iter()
-    .map(|b| BlobHash(blake3::Hash::from_bytes(*b)))
-    .filter(|h| !s.transfer_blobs.contains(h))
-    .collect();
-  if missing.is_empty() {
-    return Ok(guard);
-  }
-  let net = s
-    .net()
-    .ok_or_else(|| Error::Config("networking is not running on this node".into()))?;
-  let state = s.state().clone();
-  let name = source_peer.to_owned();
-  let peer = tokio::task::spawn_blocking(move || state.find_peer(&name))
+  raw_dest: &str,
+  cwd: Option<&Path>,
+  overwrite: bool,
+  cancel: &Arc<AtomicBool>,
+) -> Result<(PathBuf, usize, u64)> {
+  check_cancelled(cancel)?;
+  // 1) Plan destination off the async runtime.
+  let (root, already_present, resuming_partial_dest) = {
+    let m = manifest.clone();
+    let d = raw_dest.to_owned();
+    let c = cwd.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+      plan_dest(&m, &d, c.as_deref(), overwrite)
+        .map(|p| (p.root, p.already_present, p.resuming_partial_dest))
+    })
     .await
     .map_err(|e| Error::Config(e.to_string()))??
-    .ok_or_else(|| Error::Config(format!("unknown peer `{source_peer}`")))?;
-  let addr = peer.addr()?;
+  };
 
-  let mut iter = missing.iter();
-  let mut running = FuturesUnordered::new();
-  loop {
-    while running.len() < BLOB_CONCURRENCY
-      && let Some(h) = iter.next()
+  let staging_path = staging_path_for(&root, manifest.is_dir);
+  let dest_lock = s.transfer_partials.lock_for(&staging_path);
+  let _dest_guard = dest_lock.lock().await;
+  let mut active_guard = PartialActiveGuard::new(s.clone(), staging_path.clone(), manifest.is_dir);
+
+  // 2) Inspect any existing resumable staging state & check free disk space up front.
+  let (staged_state, already_staged, needed_bytes) = {
+    let m = manifest.clone();
+    let st_path = staging_path.clone();
+    let rt = root.clone();
+    let present = already_present.clone();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+      let mut state_map = if m.is_dir && st_path.is_dir() {
+        load_staging_state(&st_path)
+      } else {
+        HashMap::new()
+      };
+      let mut staged_done = HashSet::new();
+      let mut needed = 0u64;
+      if m.is_dir {
+        for entry in &m.entries {
+          if present.contains(&entry.path) {
+            continue;
+          }
+          let staged_file = rel_to_path(&st_path, &entry.path);
+          if staged_file_is_complete(&staged_file, entry, state_map.get(&entry.path)) {
+            staged_done.insert(entry.path.clone());
+          } else {
+            let part = part_path_in_staging(&st_path, &entry.path);
+            let have = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+            needed = needed.saturating_add(entry.size.saturating_sub(have));
+            state_map.remove(&entry.path);
+          }
+        }
+      } else if let Some(entry) = m.entries.first() {
+        let have = fs::metadata(&st_path).map(|meta| meta.len()).unwrap_or(0);
+        needed = entry.size.saturating_sub(have);
+      }
+      check_disk_space(&rt, needed)?;
+      Ok((state_map, staged_done, needed))
+    })
+    .await
+    .map_err(|e| Error::Config(e.to_string()))??
+  };
+  let _ = needed_bytes;
+
+  // 3) Group entries still needing download by unique hash (dedup over wire).
+  struct BlobJob {
+    hash: [u8; 32],
+    primary_rel: String,
+    duplicates: Vec<String>,
+  }
+  let mut jobs: Vec<BlobJob> = Vec::new();
+  let mut hash_to_job: HashMap<[u8; 32], usize> = HashMap::new();
+  let mut local_copies: Vec<(String, String)> = Vec::new();
+  let mut staged_by_hash: HashMap<[u8; 32], String> = HashMap::new();
+  if manifest.is_dir {
+    for entry in &manifest.entries {
+      if already_staged.contains(&entry.path) {
+        staged_by_hash
+          .entry(entry.hash)
+          .or_insert_with(|| entry.path.clone());
+      }
+    }
+  }
+  for entry in &manifest.entries {
+    if already_present.contains(&entry.path) || already_staged.contains(&entry.path) {
+      continue;
+    }
+    if manifest.is_dir
+      && let Some(existing_rel) = staged_by_hash.get(&entry.hash)
     {
-      running.push(net.fetch_transfer_blob(addr.clone(), h));
+      local_copies.push((existing_rel.clone(), entry.path.clone()));
+      continue;
     }
-    match running.next().await {
-      Some(Ok(_)) => {}
-      Some(Err(e)) => eprintln!("transfer: blob fetch from {source_peer} failed: {e}"),
-      None => break,
+    if let Some(&idx) = hash_to_job.get(&entry.hash) {
+      jobs[idx].duplicates.push(entry.path.clone());
+    } else {
+      let idx = jobs.len();
+      hash_to_job.insert(entry.hash, idx);
+      jobs.push(BlobJob {
+        hash: entry.hash,
+        primary_rel: entry.path.clone(),
+        duplicates: Vec::new(),
+      });
     }
   }
-  let failed = missing
-    .iter()
-    .filter(|h| !s.transfer_blobs.contains(h))
-    .count();
-  if failed > 0 {
-    return Err(Error::Config(format!(
-      "transfer failed: could not fetch {failed} blob(s) from {source_peer}"
-    )));
+
+  let shared_state = Arc::new(Mutex::new(staged_state));
+
+  // 4) Fetch remaining blobs over dedicated transfer connection with retries.
+  if !jobs.is_empty() {
+    if manifest.is_dir {
+      let st_path = staging_path.clone();
+      tokio::task::spawn_blocking(move || create_private_dir(&st_path))
+        .await
+        .map_err(|e| Error::Config(e.to_string()))??;
+    }
+    let net = s
+      .net()
+      .ok_or_else(|| Error::Config("networking is not running on this node".into()))?;
+    let state = s.state().clone();
+    let peer_name = source_peer.to_owned();
+    let peer = tokio::task::spawn_blocking(move || state.find_peer(&peer_name))
+      .await
+      .map_err(|e| Error::Config(e.to_string()))??
+      .ok_or_else(|| Error::Config(format!("unknown peer `{source_peer}`")))?;
+    let addr = peer.addr()?;
+
+    let is_dir = manifest.is_dir;
+    let total_entries = manifest.entries.len();
+    let mut completed_count = already_present.len() + already_staged.len();
+    let mut failed_count = 0usize;
+    let mut last_err: Option<Error> = None;
+
+    let mut iter = jobs.into_iter();
+    let mut running = FuturesUnordered::new();
+    loop {
+      while running.len() < BLOB_CONCURRENCY
+        && !cancel.load(Ordering::Relaxed)
+        && let Some(job) = iter.next()
+      {
+        let addr = addr.clone();
+        let source_peer = source_peer.to_owned();
+        let staging_path = staging_path.clone();
+        let shared_state = shared_state.clone();
+        let cancel = cancel.clone();
+        running.push(async move {
+          let hash = BlobHash(blake3::Hash::from_bytes(job.hash));
+          let part_path = if is_dir {
+            part_path_in_staging(&staging_path, &job.primary_rel)
+          } else {
+            staging_path.clone()
+          };
+          if is_dir {
+            let p = part_path.clone();
+            let base = staging_path.clone();
+            tokio::task::spawn_blocking(move || ensure_safe_parent(&base, &p))
+              .await
+              .map_err(|e| Error::Config(e.to_string()))??;
+          }
+          fetch_blob_with_retries(net, &addr, &source_peer, hash, &part_path, &cancel).await?;
+          let mut added = 1usize;
+          if is_dir {
+            let base = staging_path.clone();
+            let primary_rel = job.primary_rel.clone();
+            let dups = job.duplicates;
+            let hash_bytes = job.hash;
+            let state_arc = shared_state.clone();
+            let cancel2 = cancel.clone();
+            added += dups.len();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+              let primary_final = rel_to_path(&base, &primary_rel);
+              ensure_safe_parent(&base, &primary_final)?;
+              fs::rename(&part_path, &primary_final)
+                .map_err(Error::io(primary_final.display().to_string()))?;
+              let record = |map: &mut HashMap<String, StagedFileMeta>, rel: &str, p: &Path| {
+                if let Ok(meta) = fs::metadata(p)
+                  && let Some((secs, nanos)) = file_mtime(&meta)
+                {
+                  map.insert(
+                    rel.to_owned(),
+                    StagedFileMeta {
+                      hash: hash_bytes,
+                      size: meta.len(),
+                      mtime_secs: secs,
+                      mtime_nanos: nanos,
+                    },
+                  );
+                }
+              };
+              for dup_rel in &dups {
+                check_cancelled(&cancel2)?;
+                let dup_final = rel_to_path(&base, dup_rel);
+                ensure_safe_parent(&base, &dup_final)?;
+                let src = fs::File::open(&primary_final)
+                  .map_err(Error::io(primary_final.display().to_string()))?;
+                write_file_atomic(src, &dup_final, Some(0o600), false, true, &cancel2)?;
+              }
+              let mut map = state_arc.lock().expect("staging state lock");
+              record(&mut map, &primary_rel, &primary_final);
+              for dup_rel in &dups {
+                record(&mut map, dup_rel, &rel_to_path(&base, dup_rel));
+              }
+              save_staging_state(&base, &map);
+              Ok(())
+            })
+            .await
+            .map_err(|e| Error::Config(e.to_string()))??;
+          }
+          Ok::<usize, Error>(added)
+        });
+      }
+      match running.next().await {
+        Some(Ok(n)) => completed_count += n,
+        Some(Err(e)) => {
+          failed_count += 1;
+          last_err = Some(e);
+        }
+        None => break,
+      }
+    }
+    if failed_count > 0 {
+      let detail = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| format!("could not fetch {failed_count} blob(s) from {source_peer}"));
+      let progress = if completed_count > 0 && total_entries > 1 {
+        format!(" ({completed_count}/{total_entries} files completed and kept for resume)")
+      } else {
+        String::new()
+      };
+      return Err(Error::Config(format!("{detail}{progress}")));
+    }
   }
-  Ok(guard)
+
+  // Copy any local duplicate entries whose primary was already staged before this run.
+  if manifest.is_dir && !local_copies.is_empty() {
+    let base = staging_path.clone();
+    let cancel2 = cancel.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+      for (src_rel, dst_rel) in local_copies {
+        check_cancelled(&cancel2)?;
+        let src_path = rel_to_path(&base, &src_rel);
+        let dst_path = rel_to_path(&base, &dst_rel);
+        ensure_safe_parent(&base, &dst_path)?;
+        let src = fs::File::open(&src_path).map_err(Error::io(src_path.display().to_string()))?;
+        write_file_atomic(src, &dst_path, Some(0o600), false, true, &cancel2)?;
+      }
+      Ok(())
+    })
+    .await
+    .map_err(|e| Error::Config(e.to_string()))??;
+  }
+
+  // 5) Commit staged files atomically to the final destination path.
+  let m = manifest.clone();
+  let d = raw_dest.to_owned();
+  let c = cwd.map(Path::to_path_buf);
+  let st_path = staging_path.clone();
+  let cancel2 = cancel.clone();
+  let committed = tokio::task::spawn_blocking(move || -> Result<(PathBuf, usize, u64)> {
+    check_cancelled(&cancel2)?;
+    let plan = plan_dest(&m, &d, c.as_deref(), overwrite)?;
+    let _ = resuming_partial_dest;
+    if !m.is_dir {
+      let (target, entry) = &plan.files[0];
+      ensure_safe_parent(&plan.root, target)?;
+      publish_temp_file(&st_path, target, entry.mode, entry.executable, overwrite)?;
+      return Ok((plan.root, 1, entry.size));
+    }
+
+    // Directory transfer: create staging_dir if manifest had 0 files (empty dirs only).
+    create_private_dir(&st_path)?;
+    let _ = fs::remove_file(st_path.join(STAGING_STATE_FILE));
+
+    let total_bytes: u64 = m
+      .entries
+      .iter()
+      .map(|e| e.size)
+      .fold(0u64, u64::saturating_add);
+    let file_count = m.entries.len();
+
+    if !plan.root.exists() {
+      // Fast atomic directory commit: set permissions inside staging_dir, create
+      // empty dirs, then rename staging_dir -> root in a single atomic operation.
+      for entry in &m.entries {
+        let staged = rel_to_path(&st_path, &entry.path);
+        #[cfg(unix)]
+        {
+          use std::os::unix::fs::PermissionsExt;
+          let mode = compute_final_mode(&staged, entry.mode, entry.executable, false);
+          fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
+            .map_err(Error::io(staged.display().to_string()))?;
+        }
+      }
+      for rel in &m.empty_dirs {
+        let dir_path = rel_to_path(&st_path, rel);
+        ensure_safe_parent(&st_path, &dir_path)?;
+        fs::create_dir_all(&dir_path).map_err(Error::io(dir_path.display().to_string()))?;
+      }
+      if let Some(parent) = plan.root.parent() {
+        fs::create_dir_all(parent).map_err(Error::io(parent.display().to_string()))?;
+      }
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&st_path, fs::Permissions::from_mode(0o755));
+      }
+      fs::rename(&st_path, &plan.root).map_err(|e| {
+        if !overwrite
+          && matches!(
+            e.kind(),
+            io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+          )
+        {
+          Error::Config(format!(
+            "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
+            plan.root.display()
+          ))
+        } else {
+          Error::io(plan.root.display().to_string())(e)
+        }
+      })?;
+      return Ok((plan.root, file_count, total_bytes));
+    }
+
+    // Merging into an existing directory (overwrite=true or resuming partial dest):
+    // mark incomplete during the move, atomically publish each file, then clean up.
+    fs::create_dir_all(&plan.root).map_err(Error::io(plan.root.display().to_string()))?;
+    let marker = plan.root.join(INCOMPLETE_MARKER);
+    let _ = fs::write(&marker, b"");
+    let mut written_count = plan.already_present.len();
+    for (target, entry) in &plan.files {
+      if plan.already_present.contains(&entry.path) {
+        continue;
+      }
+      if let Err(e) = check_cancelled(&cancel2) {
+        return Err(partial_error(
+          e,
+          written_count,
+          plan.files.len(),
+          &plan.root,
+        ));
+      }
+      if let Err(e) = ensure_safe_parent(&plan.root, target) {
+        return Err(partial_error(
+          e,
+          written_count,
+          plan.files.len(),
+          &plan.root,
+        ));
+      }
+      let staged = rel_to_path(&st_path, &entry.path);
+      if let Err(e) = publish_temp_file(&staged, target, entry.mode, entry.executable, overwrite) {
+        return Err(partial_error(
+          e,
+          written_count,
+          plan.files.len(),
+          &plan.root,
+        ));
+      }
+      written_count += 1;
+    }
+    for dir_path in &plan.empty_dirs {
+      ensure_safe_parent(&plan.root, dir_path)?;
+      fs::create_dir_all(dir_path).map_err(Error::io(dir_path.display().to_string()))?;
+    }
+    let _ = fs::remove_file(&marker);
+    let _ = fs::remove_dir_all(&st_path);
+    Ok((plan.root, file_count, total_bytes))
+  })
+  .await
+  .map_err(|e| Error::Config(e.to_string()))??;
+
+  active_guard.mark_completed();
+  drop(active_guard);
+  drop(_dest_guard);
+  s.transfer_partials.prune_lock(&staging_path);
+  Ok(committed)
 }
 
 /// Sends a `Question` to peer `node` using `ask_within` (no short RPC
 /// timeout, cancelled if the caller drops) and decodes its `Reply`.
 async fn ask_peer(s: &Arc<Shared>, node: &str, question: &Question) -> Result<Reply> {
+  let (net, addr) = resolve_peer_addr(s, node).await?;
+  let bytes = postcard::to_stdvec(question).map_err(|e| Error::Protocol(e.to_string()))?;
+  let answered = net
+    .ask_within(addr, bytes, CONNECT_TIMEOUT)
+    .await
+    .map_err(|e| Error::Config(format!("could not reach `{node}`: {e:?}")))?;
+  postcard::from_bytes::<Reply>(&answered).map_err(|e| Error::Protocol(e.to_string()))
+}
+
+/// Sends an idempotent quick `Question` (such as `TransferRelease`) using
+/// `ask_again_within`, retrying on stale/dropped connections.
+async fn ask_peer_again(
+  s: &Arc<Shared>,
+  node: &str,
+  question: &Question,
+  reply_timeout: Duration,
+) -> Result<Reply> {
+  let (net, addr) = resolve_peer_addr(s, node).await?;
+  let bytes = postcard::to_stdvec(question).map_err(|e| Error::Protocol(e.to_string()))?;
+  let answered = net
+    .ask_again_within(addr, bytes, CONNECT_TIMEOUT, reply_timeout)
+    .await
+    .map_err(|e| Error::Config(format!("could not reach `{node}`: {e:?}")))?;
+  postcard::from_bytes::<Reply>(&answered).map_err(|e| Error::Protocol(e.to_string()))
+}
+
+async fn resolve_peer_addr<'a>(
+  s: &'a Arc<Shared>,
+  node: &str,
+) -> Result<(&'a stitch_net::Net, iroh::EndpointAddr)> {
   let state = s.state().clone();
   let name = node.to_owned();
   let peer = tokio::task::spawn_blocking(move || state.find_peer(&name))
@@ -1143,12 +2012,7 @@ async fn ask_peer(s: &Arc<Shared>, node: &str, question: &Question) -> Result<Re
     .net()
     .ok_or_else(|| Error::Config("networking is not running on this node".into()))?;
   let addr = peer.addr()?;
-  let bytes = postcard::to_stdvec(question).map_err(|e| Error::Protocol(e.to_string()))?;
-  let answered = net
-    .ask_within(addr, bytes, CONNECT_TIMEOUT)
-    .await
-    .map_err(|e| Error::Config(format!("could not reach `{node}`: {e:?}")))?;
-  postcard::from_bytes::<Reply>(&answered).map_err(|e| Error::Protocol(e.to_string()))
+  Ok((net, addr))
 }
 
 /// Enforces this target node's own approval policy for an agent-initiated
@@ -1194,7 +2058,8 @@ async fn authorize_remote(
   Ok(())
 }
 
-/// Answers `Question::TransferStage` on this node.
+/// Answers `Question::TransferStage` on this node: hashes source files in place
+/// and registers a direct-source lease (zero staging copy into `<data>/transfers`).
 pub(crate) async fn answer_stage(
   s: &Arc<Shared>,
   asker_peer: &str,
@@ -1217,15 +2082,16 @@ pub(crate) async fn answer_stage(
   let s2 = s.clone();
   let raw = path.to_owned();
   match tokio::task::spawn_blocking(move || {
-    stage_local(&s2.transfer_blobs, &s2.transfer_staged, &raw, None, &cancel)
+    stage_local(s2.state().transfer_sources(), &raw, None, &cancel)
   })
   .await
   {
     Ok(Ok((manifest, _))) => match serde_json::to_string(&manifest) {
       Ok(json) => Reply::Lines(vec![json]),
       Err(e) => {
-        s.transfer_staged
-          .release(&s.transfer_blobs, &manifest.staged_hashes);
+        if let Some(lease) = manifest.lease_id {
+          s.state().transfer_sources().release_lease(lease);
+        }
         Reply::Error(e.to_string())
       }
     },
@@ -1274,25 +2140,11 @@ pub(crate) async fn answer_receive(
   if let Err(e) = authorize_remote(s, asker_peer, caller, cmd).await {
     return Reply::Error(e);
   }
-  let _fetched_guard = if source_node != s.state().node.as_str() {
-    match fetch_manifest_blobs(s, source_node, &manifest).await {
-      Ok(g) => Some(g),
-      Err(e) => return Reply::Error(e.to_string()),
-    }
-  } else {
-    None
-  };
   let (_cancel_guard, cancel) = CancelGuard::new();
-  let blobs = s.transfer_blobs.clone();
-  let dest_owned = dest.to_owned();
   let skipped_symlinks = manifest.skipped_symlinks;
   let skipped_special = manifest.skipped_special;
-  let result = tokio::task::spawn_blocking(move || {
-    materialize_local(&blobs, &manifest, &dest_owned, None, overwrite, &cancel)
-  })
-  .await;
-  match result {
-    Ok(Ok((written_path, files, bytes))) => {
+  match receive_to_dest(s, source_node, &manifest, dest, None, overwrite, &cancel).await {
+    Ok((written_path, files, bytes)) => {
       let info = TransferResult {
         from_node: source_node.to_owned(),
         from_path: String::new(),
@@ -1308,23 +2160,68 @@ pub(crate) async fn answer_receive(
         Err(e) => Reply::Error(e.to_string()),
       }
     }
-    Ok(Err(e)) => Reply::Error(e.to_string()),
     Err(e) => Reply::Error(e.to_string()),
   }
 }
 
-/// Answers `Question::TransferCleanup`: decrements refcounts in the isolated
-/// transfer store and removes blobs no longer referenced by any active transfer.
+/// Answers `Question::TransferCleanup`: releases matching direct-source hashes
+/// and decrements refcounts in the isolated transfer store (for older peers).
 pub(crate) fn answer_cleanup(s: &Shared, hashes: &[[u8; 32]]) -> Reply {
+  s.state().transfer_sources().release_hashes(hashes);
   s.transfer_staged.release(&s.transfer_blobs, hashes);
   Reply::Ok
 }
 
-async fn cleanup_remote_staged(s: &Arc<Shared>, node: &str, hashes: Vec<[u8; 32]>) {
+/// Answers `Question::TransferRelease`: idempotently releases a direct-source
+/// transfer lease on this node.
+pub(crate) fn answer_release(s: &Shared, lease: u64) -> Reply {
+  s.state().transfer_sources().release_lease(lease);
+  Reply::Ok
+}
+
+/// Releases a remote sender's transfer lease (or staged hashes for older
+/// peers), retrying across transient connection drops so cleanup is reliable.
+async fn cleanup_remote_lease(
+  s: &Arc<Shared>,
+  node: &str,
+  lease_id: Option<u64>,
+  hashes: Vec<[u8; 32]>,
+) {
+  let reply_timeout = Duration::from_secs(10);
+  if let Some(lease) = lease_id {
+    for attempt in 0..3 {
+      match ask_peer_again(s, node, &Question::TransferRelease { lease }, reply_timeout).await {
+        Ok(Reply::Ok) => return,
+        Ok(Reply::Error(msg)) if msg.contains("does not know") => break,
+        Ok(_) => return,
+        Err(_) if attempt < 2 => {
+          tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+        }
+        Err(_) => return,
+      }
+    }
+  }
   if hashes.is_empty() {
     return;
   }
-  let _ = ask_peer(s, node, &Question::TransferCleanup { hashes }).await;
+  for attempt in 0..2 {
+    if ask_peer_again(
+      s,
+      node,
+      &Question::TransferCleanup {
+        hashes: hashes.clone(),
+      },
+      reply_timeout,
+    )
+    .await
+    .is_ok()
+    {
+      return;
+    }
+    if attempt == 0 {
+      tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+  }
 }
 
 /// Runs a transfer between any pair of endpoints (`local` <-> `remote`,
@@ -1373,8 +2270,7 @@ pub(crate) async fn run(
       let cwd = cwd.map(Path::to_path_buf);
       let (manifest, staged_path) = tokio::task::spawn_blocking(move || {
         stage_local(
-          &s2.transfer_blobs,
-          &s2.transfer_staged,
+          s2.state().transfer_sources(),
           &src_path,
           cwd.as_deref(),
           &cancel,
@@ -1382,23 +2278,20 @@ pub(crate) async fn run(
       })
       .await
       .map_err(|e| Error::Config(e.to_string()))??;
-      // `stage_local` already acquired refcounts on `manifest.staged_hashes`;
-      // wrap them in a Drop guard so even a cancelled transfer releases them.
-      struct ReleaseOnDrop {
+      struct ReleaseLeaseOnDrop {
         s: Arc<Shared>,
-        hashes: Vec<[u8; 32]>,
+        lease: Option<u64>,
       }
-      impl Drop for ReleaseOnDrop {
+      impl Drop for ReleaseLeaseOnDrop {
         fn drop(&mut self) {
-          self
-            .s
-            .transfer_staged
-            .release(&self.s.transfer_blobs, &self.hashes);
+          if let Some(lease) = self.lease {
+            self.s.state().transfer_sources().release_lease(lease);
+          }
         }
       }
-      let _staged_guard = ReleaseOnDrop {
+      let _lease_guard = ReleaseLeaseOnDrop {
         s: s.clone(),
-        hashes: manifest.staged_hashes.clone(),
+        lease: manifest.lease_id,
       };
       let manifest_json =
         serde_json::to_string(&manifest).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -1436,46 +2329,14 @@ pub(crate) async fn run(
       )
       .await?;
       let manifest = parse_manifest_reply(reply, &node)?;
+      let lease_id = manifest.lease_id;
       let staged_hashes = manifest.staged_hashes.clone();
-      // Validate destination off the async runtime before pulling bytes.
-      let plan_res = {
-        let m = manifest.clone();
-        let d = dst_path.clone();
-        let c = cwd.map(Path::to_path_buf);
-        tokio::task::spawn_blocking(move || plan_dest(&m, &d, c.as_deref(), overwrite).map(|_| ()))
-          .await
-          .map_err(|e| Error::Config(e.to_string()))
-          .and_then(|r| r)
-      };
-      if let Err(e) = plan_res {
-        cleanup_remote_staged(s, &node, staged_hashes).await;
-        return Err(e);
-      }
-      let _fetched_guard = match fetch_manifest_blobs(s, &node, &manifest).await {
-        Ok(g) => g,
-        Err(e) => {
-          cleanup_remote_staged(s, &node, staged_hashes).await;
-          return Err(e);
-        }
-      };
-      cleanup_remote_staged(s, &node, staged_hashes).await;
       let (_cancel_guard, cancel) = CancelGuard::new();
-      let blobs = s.transfer_blobs.clone();
       let skipped_symlinks = manifest.skipped_symlinks;
       let skipped_special = manifest.skipped_special;
-      let cwd = cwd.map(Path::to_path_buf);
-      let (written_path, files, bytes) = tokio::task::spawn_blocking(move || {
-        materialize_local(
-          &blobs,
-          &manifest,
-          &dst_path,
-          cwd.as_deref(),
-          overwrite,
-          &cancel,
-        )
-      })
-      .await
-      .map_err(|e| Error::Config(e.to_string()))??;
+      let res = receive_to_dest(s, &node, &manifest, &dst_path, cwd, overwrite, &cancel).await;
+      cleanup_remote_lease(s, &node, lease_id, staged_hashes).await;
+      let (written_path, files, bytes) = res?;
       Ok(TransferResult {
         from_node: node,
         from_path: src_path,
@@ -1507,6 +2368,7 @@ pub(crate) async fn run(
       )
       .await?;
       let manifest = parse_manifest_reply(reply, &src_node)?;
+      let lease_id = manifest.lease_id;
       let staged_hashes = manifest.staged_hashes.clone();
       let manifest_json =
         serde_json::to_string(&manifest).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -1522,7 +2384,7 @@ pub(crate) async fn run(
         },
       )
       .await;
-      cleanup_remote_staged(s, &src_node, staged_hashes).await;
+      cleanup_remote_lease(s, &src_node, lease_id, staged_hashes).await;
       let mut res = parse_result_reply(reply?, &dst_node)?;
       res.from_node = src_node;
       res.from_path = src_path;
@@ -1719,6 +2581,7 @@ mod tests {
   fn stage_and_materialize_preserves_modes_empty_dirs_and_no_clobber() {
     let tmp = tempfile::tempdir().unwrap();
     let blobs = BlobStore::open_private(&tmp.path().join("transfers")).unwrap();
+    let sources = TransferSources::default();
     let staged = TransferStaged::default();
     let src_dir = tmp.path().join("src_assets");
     fs::create_dir_all(src_dir.join("sub")).unwrap();
@@ -1736,14 +2599,22 @@ mod tests {
     }
     let cancel = AtomicBool::new(false);
 
-    // Stage directory
-    let (manifest, _) =
-      stage_local(&blobs, &staged, src_dir.to_str().unwrap(), None, &cancel).unwrap();
+    // Stage directory in place: registers lease with ZERO bytes copied to `blobs`.
+    let (manifest, _) = stage_local(&sources, src_dir.to_str().unwrap(), None, &cancel).unwrap();
     assert!(manifest.is_dir);
     assert_eq!(manifest.name, "src_assets");
     assert_eq!(manifest.entries.len(), 2);
     assert_eq!(manifest.empty_dirs, vec!["empty_sub"]);
     assert_eq!(manifest.staged_hashes.len(), 2);
+    assert!(manifest.lease_id.is_some());
+    assert_eq!(sources.active_leases(), 1);
+    for h in &manifest.staged_hashes {
+      assert!(!blobs.contains(&BlobHash(blake3::Hash::from_bytes(*h))));
+    }
+
+    // Populate `blobs` only to exercise `materialize_local` helper directly.
+    blobs.put_file(&src_dir.join("a.bin")).unwrap();
+    blobs.put_file(&src_dir.join("sub/secret.key")).unwrap();
 
     // Materialize into new path
     let dst = tmp.path().join("out_assets");
@@ -1783,8 +2654,8 @@ mod tests {
       let exec_src = tmp.path().join("exec.sh");
       fs::write(&exec_src, "#!/bin/sh\n").unwrap();
       fs::set_permissions(&exec_src, fs::Permissions::from_mode(0o755)).unwrap();
-      let (m_exec, _) =
-        stage_local(&blobs, &staged, exec_src.to_str().unwrap(), None, &cancel).unwrap();
+      let (m_exec, _) = stage_local(&sources, exec_src.to_str().unwrap(), None, &cancel).unwrap();
+      blobs.put_file(&exec_src).unwrap();
 
       let secret_dst = dst.join("sub/secret.key");
       materialize_local(
@@ -1813,10 +2684,10 @@ mod tests {
       .unwrap();
       let mode = fs::metadata(&normal_dst).unwrap().permissions().mode() & 0o777;
       assert_eq!(mode, 0o755, "overwrite of 0644 by 0755 keeps exec bits");
-      staged.release(&blobs, &m_exec.staged_hashes);
+      sources.release_lease(m_exec.lease_id.unwrap());
     }
 
-    // Refuses to overwrite without overwrite=true
+    // Refuses to overwrite without overwrite=true when all files already exist.
     let existing_parent = tmp.path().join("existing");
     fs::create_dir_all(&existing_parent).unwrap();
     let (nested, _, _) = materialize_local(
@@ -1850,7 +2721,13 @@ mod tests {
     )
     .unwrap();
 
-    // Refcounted cleanup removes staged blobs once all holders release.
+    // Release lease (idempotent).
+    sources.release_lease(manifest.lease_id.unwrap());
+    sources.release_lease(manifest.lease_id.unwrap());
+    assert_eq!(sources.active_leases(), 0);
+
+    // Refcounted cleanup removes legacy staged blobs once all holders release.
+    staged.acquire(&manifest.staged_hashes);
     staged.acquire(&manifest.staged_hashes);
     staged.release(&blobs, &manifest.staged_hashes);
     for h in &manifest.staged_hashes {
@@ -1860,6 +2737,132 @@ mod tests {
     for h in &manifest.staged_hashes {
       assert!(!blobs.contains(&BlobHash(blake3::Hash::from_bytes(*h))));
     }
+  }
+
+  #[test]
+  fn disk_space_check_rejects_insufficient_space() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("nonexistent_subdir/output");
+    assert!(check_disk_space_against(&target, 1024, Some(2048)).is_ok());
+    assert!(check_disk_space_against(&target, 0, Some(0)).is_ok());
+    let err = check_disk_space_against(&target, 4096, Some(1024)).unwrap_err();
+    assert!(
+      err.to_string().contains("not enough free disk space"),
+      "{err}"
+    );
+    #[cfg(unix)]
+    {
+      // Real statvfs check on a non-existent child path must probe its existing
+      // ancestor and reject an impossible multi-exabyte requirement.
+      assert!(available_disk_space(&target).is_some());
+      assert!(check_disk_space(&target, u64::MAX / 2).is_err());
+    }
+  }
+
+  #[test]
+  fn partial_destination_resumes_without_overwrite_and_rejects_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let blobs = BlobStore::open_private(&tmp.path().join("transfers")).unwrap();
+    let sources = TransferSources::default();
+    let src_dir = tmp.path().join("pack");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("a.bin"), b"alpha-bytes").unwrap();
+    fs::write(src_dir.join("b.bin"), b"beta-bytes").unwrap();
+    fs::write(src_dir.join("c.bin"), b"gamma-bytes").unwrap();
+    let cancel = AtomicBool::new(false);
+    let (manifest, _) = stage_local(&sources, src_dir.to_str().unwrap(), None, &cancel).unwrap();
+    blobs.put_file(&src_dir.join("a.bin")).unwrap();
+    blobs.put_file(&src_dir.join("b.bin")).unwrap();
+    blobs.put_file(&src_dir.join("c.bin")).unwrap();
+
+    // Simulate a partial destination write where `a.bin` already landed cleanly
+    // under `parent/pack` and `b.bin`, `c.bin` are still missing.
+    let parent = tmp.path().join("dest_parent");
+    let partial_root = parent.join("pack");
+    fs::create_dir_all(&partial_root).unwrap();
+    fs::write(partial_root.join("a.bin"), b"alpha-bytes").unwrap();
+
+    // `plan_dest` with `overwrite = false` recognizes the matching subset and
+    // resumes cleanly without requiring `--force`.
+    let plan = plan_dest(&manifest, parent.to_str().unwrap(), None, false).unwrap();
+    assert!(plan.resuming_partial_dest);
+    assert!(plan.already_present.contains("a.bin"));
+    assert!(!plan.already_present.contains("b.bin"));
+
+    let (written, files, _) = materialize_local(
+      &blobs,
+      &manifest,
+      parent.to_str().unwrap(),
+      None,
+      false,
+      &cancel,
+    )
+    .unwrap();
+    assert_eq!(written, partial_root);
+    assert_eq!(files, 3);
+    assert_eq!(fs::read(partial_root.join("b.bin")).unwrap(), b"beta-bytes");
+    assert_eq!(
+      fs::read(partial_root.join("c.bin")).unwrap(),
+      b"gamma-bytes"
+    );
+
+    // Once complete, rerunning with `overwrite = false` still refuses.
+    assert!(plan_dest(&manifest, parent.to_str().unwrap(), None, false).is_err());
+
+    // A partial destination with a CONFLICTING existing file must still be refused.
+    let conflict_parent = tmp.path().join("conflict_parent");
+    let conflict_root = conflict_parent.join("pack");
+    fs::create_dir_all(&conflict_root).unwrap();
+    fs::write(conflict_root.join("a.bin"), b"different!!").unwrap();
+    let err = plan_dest(&manifest, conflict_parent.to_str().unwrap(), None, false)
+      .err()
+      .expect("conflicting file must fail");
+    assert!(err.to_string().contains("already exists"), "{err}");
+  }
+
+  #[test]
+  fn partials_and_source_leases_sweep_after_ttl() {
+    let tmp = tempfile::tempdir().unwrap();
+    let blobs = BlobStore::open_private(&tmp.path().join("transfers")).unwrap();
+    let partials = TransferPartials::default();
+
+    let active_dir = tmp.path().join(".stitch-xfer-active");
+    let stale_dir = tmp.path().join(".stitch-xfer-stale");
+    let stale_part = tmp.path().join(".stitch-xfer-part-stale");
+    fs::create_dir_all(&active_dir).unwrap();
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::write(stale_dir.join("half.bin"), b"1234").unwrap();
+    fs::write(&stale_part, b"5678").unwrap();
+
+    partials.mark_active(active_dir.clone(), true);
+    partials.mark_active(stale_dir.clone(), true);
+    partials.finish(&stale_dir, false);
+    partials.mark_active(stale_part.clone(), false);
+    partials.finish(&stale_part, false);
+
+    // Nothing removed before TTL expires.
+    assert_eq!(partials.sweep(&blobs), 0);
+    assert!(stale_dir.exists());
+    assert!(stale_part.exists());
+
+    // Once TTL expires, non-active stale dir & partial are swept, while the
+    // active transfer dir is untouched.
+    partials.set_ttl(Duration::ZERO);
+    assert_eq!(partials.sweep(&blobs), 2);
+    assert!(!stale_dir.exists());
+    assert!(!stale_part.exists());
+    assert!(active_dir.exists());
+
+    // Source leases also expire automatically after their idle TTL.
+    let sources = TransferSources::default();
+    let src_file = tmp.path().join("lease.bin");
+    fs::write(&src_file, b"lease-data").unwrap();
+    let cancel = AtomicBool::new(false);
+    let _ = stage_local(&sources, src_file.to_str().unwrap(), None, &cancel).unwrap();
+    assert_eq!(sources.active_leases(), 1);
+    sources.set_ttl(Duration::ZERO);
+    assert_eq!(sources.sweep_expired(), 1);
+    assert_eq!(sources.active_leases(), 0);
   }
 
   #[test]
@@ -1882,6 +2885,7 @@ mod tests {
       skipped_symlinks: 0,
       skipped_special: 0,
       staged_hashes: Vec::new(),
+      lease_id: None,
     };
     // Traversal, absolute, inner `..`, duplicate, bad name.
     assert!(

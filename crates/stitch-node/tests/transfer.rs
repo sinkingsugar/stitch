@@ -314,6 +314,159 @@ async fn push_pull_directory_and_overwrite_between_paired_nodes() {
   assert!(!alpha_xfers.contains(&durable_hash));
   assert!(!beta_xfers.contains(&durable_hash));
 
+  // 7) Direct-source streaming + concurrent heavy transfer, sync, and small
+  // concurrent transfer: zero bytes copied into `<data>/transfers` on either
+  // node, and all three complete cleanly without starvation or drops.
+  let heavy_dir = d.join("alpha_heavy");
+  std::fs::create_dir_all(&heavy_dir).unwrap();
+  let chunk_a: Vec<u8> = (0..(2 * 1024 * 1024usize))
+    .map(|i| ((i * 17) % 251) as u8)
+    .collect();
+  let chunk_b: Vec<u8> = (0..(2 * 1024 * 1024usize))
+    .map(|i| ((i * 29 + 7) % 251) as u8)
+    .collect();
+  std::fs::write(heavy_dir.join("part_a.bin"), &chunk_a).unwrap();
+  std::fs::write(heavy_dir.join("part_b.bin"), &chunk_b).unwrap();
+  // Also include a duplicate file with identical content to test wire dedup.
+  std::fs::write(heavy_dir.join("part_a_dup.bin"), &chunk_a).unwrap();
+
+  let tiny_src = d.join("alpha_tiny.bin");
+  let tiny_bytes: Vec<u8> = (0..64_000usize).map(|i| (i % 199) as u8).collect();
+  std::fs::write(&tiny_src, &tiny_bytes).unwrap();
+
+  let heavy_dst = d.join("beta_heavy_out");
+  let tiny_dst = d.join("beta_tiny_out.bin");
+  let mut alpha3 = Client::connect(&alpha_data).await.unwrap();
+  let mut beta2 = Client::connect(&beta_data).await.unwrap();
+  let heavy_spec = format!("beta:{}", heavy_dst.display());
+  let tiny_spec = format!("beta:{}", tiny_dst.display());
+  let (heavy_res, tiny_res, sync_res) = tokio::join!(
+    transfer(&mut alpha, heavy_dir.to_str().unwrap(), &heavy_spec, false),
+    transfer(&mut alpha3, tiny_src.to_str().unwrap(), &tiny_spec, false),
+    beta2.request(&Request::Sync { peer: None }),
+  );
+  let heavy_res = heavy_res.unwrap();
+  assert_eq!(heavy_res.files, 3);
+  assert_eq!(heavy_res.bytes, (chunk_a.len() * 2 + chunk_b.len()) as u64);
+  assert_eq!(
+    std::fs::read(heavy_dst.join("part_a.bin")).unwrap(),
+    chunk_a
+  );
+  assert_eq!(
+    std::fs::read(heavy_dst.join("part_b.bin")).unwrap(),
+    chunk_b
+  );
+  assert_eq!(
+    std::fs::read(heavy_dst.join("part_a_dup.bin")).unwrap(),
+    chunk_a
+  );
+  let tiny_res = tiny_res.unwrap();
+  assert_eq!(tiny_res.bytes, tiny_bytes.len() as u64);
+  assert_eq!(std::fs::read(&tiny_dst).unwrap(), tiny_bytes);
+  sync_res.unwrap();
+
+  // Neither node staged any files into `<data>/transfers/blake3` or left
+  // partials in `<data>/transfers/tmp`.
+  for data_dir in [&alpha_data, &beta_data] {
+    let blake_dir = data_dir.join("transfers/blake3");
+    assert!(
+      !blake_dir.exists() || std::fs::read_dir(&blake_dir).unwrap().count() == 0,
+      "unexpected staged files in {}",
+      blake_dir.display()
+    );
+    let tmp_dir = data_dir.join("transfers/tmp");
+    assert_eq!(
+      std::fs::read_dir(&tmp_dir).unwrap().count(),
+      0,
+      "unexpected partial files in {}",
+      tmp_dir.display()
+    );
+  }
+
+  // 8) Partial destination write resume without `overwrite`: pre-seed 1 of 3
+  // matching files under a destination parent directory and rerun with
+  // `overwrite: false`; it must resume and transfer the remaining files.
+  let resume_parent = d.join("beta_resume_parent");
+  let resume_root = resume_parent.join("alpha_heavy");
+  std::fs::create_dir_all(&resume_root).unwrap();
+  std::fs::write(resume_root.join("part_a.bin"), &chunk_a).unwrap();
+  let resumed = transfer(
+    &mut alpha,
+    heavy_dir.to_str().unwrap(),
+    &format!("beta:{}", resume_parent.display()),
+    false,
+  )
+  .await
+  .unwrap();
+  assert_eq!(resumed.files, 3);
+  assert_eq!(
+    std::fs::read(resume_root.join("part_b.bin")).unwrap(),
+    chunk_b
+  );
+  assert_eq!(
+    std::fs::read(resume_root.join("part_a_dup.bin")).unwrap(),
+    chunk_a
+  );
+
+  // 9) Single-file partial resume from sibling `.stitch-xfer-part-*` file.
+  let resume_single_dst = d.join("beta_resumed_single.bin");
+  let key_hex = blake3::hash(resume_single_dst.to_string_lossy().as_bytes()).to_hex();
+  let pre_part = d.join(format!(".stitch-xfer-part-{}", &key_hex[..16]));
+  std::fs::write(&pre_part, &chunk_a[..512 * 1024]).unwrap();
+  let single_resumed = transfer(
+    &mut alpha,
+    heavy_dir.join("part_a.bin").to_str().unwrap(),
+    &format!("beta:{}", resume_single_dst.display()),
+    false,
+  )
+  .await
+  .unwrap();
+  assert_eq!(single_resumed.bytes, chunk_a.len() as u64);
+  assert_eq!(std::fs::read(&resume_single_dst).unwrap(), chunk_a);
+  assert!(!pre_part.exists(), "partial file must be removed on commit");
+
+  // 10) Directory sibling staging resume: pre-seed `.stitch-xfer-<key>` with
+  // one already-completed file (`part_a.bin`) and one half-written partial
+  // (`.part_b.bin.stitch-part`) while the final destination does not exist yet.
+  // Rerun with `overwrite: false` must keep `part_a.bin`, resume `part_b.bin`,
+  // atomically rename the staging dir to the final destination, and leave no
+  // staging directory behind.
+  let staged_dst = d.join("beta_staged_resume");
+  let dir_key = blake3::hash(staged_dst.to_string_lossy().as_bytes()).to_hex();
+  let pre_staging = d.join(format!(".stitch-xfer-{}", &dir_key[..16]));
+  std::fs::create_dir_all(&pre_staging).unwrap();
+  std::fs::write(pre_staging.join("part_a.bin"), &chunk_a).unwrap();
+  std::fs::write(
+    pre_staging.join(".part_b.bin.stitch-part"),
+    &chunk_b[..768 * 1024],
+  )
+  .unwrap();
+  let dir_resumed = transfer(
+    &mut alpha,
+    heavy_dir.to_str().unwrap(),
+    &format!("beta:{}", staged_dst.display()),
+    false,
+  )
+  .await
+  .unwrap();
+  assert_eq!(dir_resumed.files, 3);
+  assert_eq!(
+    std::fs::read(staged_dst.join("part_a.bin")).unwrap(),
+    chunk_a
+  );
+  assert_eq!(
+    std::fs::read(staged_dst.join("part_b.bin")).unwrap(),
+    chunk_b
+  );
+  assert_eq!(
+    std::fs::read(staged_dst.join("part_a_dup.bin")).unwrap(),
+    chunk_a
+  );
+  assert!(
+    !pre_staging.exists(),
+    "sibling staging dir must be renamed away on commit"
+  );
+
   assert!(matches!(
     alpha.request(&Request::Stop).await.unwrap(),
     Reply::Ok

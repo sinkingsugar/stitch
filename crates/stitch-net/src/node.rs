@@ -14,7 +14,7 @@ use stitch_records::{NodeName, RepoId, kinds};
 use stitch_store::{BlobStore, Index, RecordRoot, Role};
 
 use crate::pair::{Invitation, PAIR_ALPN};
-use crate::proto::ALPN;
+use crate::proto::{ALPN, TRANSFER_ALPN};
 use crate::screen::{SCREEN_ALPN, ScreenHandler};
 use crate::seen::SeenPeers;
 use crate::trust::{KeyId, NodeId, Signed};
@@ -101,6 +101,151 @@ pub enum AskError {
 pub type Answerer =
   Box<dyn Fn(String, Vec<u8>) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> + Send + Sync>;
 
+/// Default idle lifetime of a sender's registered direct-source transfer lease
+/// before automatic eviction if the receiver disconnects without releasing it.
+const DEFAULT_TRANSFER_LEASE_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct SourceLease {
+  files: std::collections::HashMap<[u8; 32], PathBuf>,
+  last_used: Instant,
+}
+
+struct TransferSourcesInner {
+  next_lease: u64,
+  leases: BTreeMap<u64, SourceLease>,
+  ttl: Duration,
+}
+
+impl Default for TransferSourcesInner {
+  fn default() -> Self {
+    Self {
+      next_lease: 1,
+      leases: BTreeMap::new(),
+      ttl: DEFAULT_TRANSFER_LEASE_TTL,
+    }
+  }
+}
+
+/// Registered local source files served directly by hash over `GetBlob` /
+/// `GetBlobAt` without copying them into `<data>/transfers`.
+///
+/// Each transfer gets an idempotent lease ID; leases are released explicitly on
+/// completion or cancellation and also expire after an idle TTL so a dropped
+/// connection never leaks entries indefinitely.
+#[derive(Default)]
+pub struct TransferSources {
+  inner: Mutex<TransferSourcesInner>,
+}
+
+impl TransferSources {
+  /// Registers `files` (`blake3_hash -> local source path`) under a new lease
+  /// ID. Sweeps any previously expired leases first.
+  pub fn register(&self, files: std::collections::HashMap<[u8; 32], PathBuf>) -> u64 {
+    let mut inner = self.inner.lock().expect("transfer_sources lock");
+    Self::sweep_locked(&mut inner);
+    let lease = inner.next_lease;
+    inner.next_lease = inner.next_lease.wrapping_add(1).max(1);
+    if !files.is_empty() {
+      inner.leases.insert(
+        lease,
+        SourceLease {
+          files,
+          last_used: Instant::now(),
+        },
+      );
+    }
+    lease
+  }
+
+  /// Releases `lease` (idempotent). Also sweeps expired leases.
+  pub fn release_lease(&self, lease: u64) {
+    let mut inner = self.inner.lock().expect("transfer_sources lock");
+    inner.leases.remove(&lease);
+    Self::sweep_locked(&mut inner);
+  }
+
+  /// Backward-compatible release by hash list for older peers calling
+  /// `TransferCleanup { hashes }` without a lease ID: removes each hash from
+  /// the oldest lease that holds it and drops leases that become empty.
+  pub fn release_hashes(&self, hashes: &[[u8; 32]]) {
+    let mut inner = self.inner.lock().expect("transfer_sources lock");
+    for h in hashes {
+      let mut empty_lease = None;
+      for (&id, lease) in inner.leases.iter_mut() {
+        if lease.files.remove(h).is_some() {
+          if lease.files.is_empty() {
+            empty_lease = Some(id);
+          }
+          break;
+        }
+      }
+      if let Some(id) = empty_lease {
+        inner.leases.remove(&id);
+      }
+    }
+    Self::sweep_locked(&mut inner);
+  }
+
+  /// Looks up a registered source file for `hash`, refreshing its lease
+  /// timestamp, and opens it outside the mutex.
+  pub(crate) fn open(&self, hash: &[u8; 32]) -> Option<(u64, std::fs::File)> {
+    let candidates: Vec<(u64, PathBuf)> = {
+      let mut inner = self.inner.lock().expect("transfer_sources lock");
+      Self::sweep_locked(&mut inner);
+      let mut found = Vec::new();
+      let now = Instant::now();
+      for (&id, lease) in inner.leases.iter_mut() {
+        if let Some(path) = lease.files.get(hash) {
+          lease.last_used = now;
+          found.push((id, path.clone()));
+        }
+      }
+      found
+    };
+    for (id, path) in candidates {
+      if let Ok(file) = std::fs::File::open(&path) {
+        return Some((id, file));
+      }
+    }
+    None
+  }
+
+  /// Refreshes `last_used` for `lease` while a long stream is actively reading.
+  pub(crate) fn touch_lease(&self, lease: u64) {
+    let mut inner = self.inner.lock().expect("transfer_sources lock");
+    if let Some(entry) = inner.leases.get_mut(&lease) {
+      entry.last_used = Instant::now();
+    }
+  }
+
+  /// Evicts leases idle longer than `ttl`. Returns how many were removed.
+  pub fn sweep_expired(&self) -> usize {
+    let mut inner = self.inner.lock().expect("transfer_sources lock");
+    Self::sweep_locked(&mut inner)
+  }
+
+  /// Number of currently active non-expired leases.
+  pub fn active_leases(&self) -> usize {
+    let mut inner = self.inner.lock().expect("transfer_sources lock");
+    Self::sweep_locked(&mut inner);
+    inner.leases.len()
+  }
+
+  /// Overrides the idle lease TTL (intended for tests).
+  #[doc(hidden)]
+  pub fn set_ttl(&self, ttl: Duration) {
+    let mut inner = self.inner.lock().expect("transfer_sources lock");
+    inner.ttl = ttl;
+  }
+
+  fn sweep_locked(inner: &mut TransferSourcesInner) -> usize {
+    let ttl = inner.ttl;
+    let before = inner.leases.len();
+    inner.leases.retain(|_, l| l.last_used.elapsed() < ttl);
+    before - inner.leases.len()
+  }
+}
+
 /// What the protocol works on. The index is behind a mutex and only touched
 /// from blocking tasks.
 pub struct NodeState {
@@ -120,6 +265,9 @@ pub struct NodeState {
   /// Optional transient blob store for direct node-to-node transfers
   /// (`<data>/transfers`, owner-only `0600`), isolated from durable blobs.
   pub(crate) transfer_blobs: OnceLock<BlobStore>,
+  /// Direct source-file registry for zero-copy streaming sends (no staging
+  /// copy into `<data>/transfers`).
+  pub(crate) transfer_sources: TransferSources,
   /// The local allowlist, and where it is saved.
   pub peers: Mutex<Peers>,
   pub peers_path: Option<PathBuf>,
@@ -184,6 +332,7 @@ impl NodeState {
       scan_hook: Mutex::new(None),
       blobs,
       transfer_blobs: OnceLock::new(),
+      transfer_sources: TransferSources::default(),
       peers: Mutex::new(peers),
       peers_path,
       policy,
@@ -261,6 +410,11 @@ impl NodeState {
   /// The isolated transient transfer blob store, when configured.
   pub fn transfer_blobs(&self) -> Option<&BlobStore> {
     self.transfer_blobs.get()
+  }
+
+  /// Direct source-file registry for zero-copy transfer streaming.
+  pub fn transfer_sources(&self) -> &TransferSources {
+    &self.transfer_sources
   }
 
   /// Records `conn`'s path for `name`; with `reached`, also the reach.
@@ -657,6 +811,24 @@ impl NodeState {
       for conn in self.pool.lock().expect("pool lock").take(gone) {
         conn.close(1u32.into(), b"not admitted");
       }
+      let transfer_held = self
+        .pool
+        .lock()
+        .expect("pool lock")
+        .authenticated_transfers();
+      let gone_transfers: Vec<_> = transfer_held
+        .into_iter()
+        .filter(|(_, node, key, carried)| !self.still_admitted(*node, *key, carried))
+        .map(|(id, ..)| id)
+        .collect();
+      for conn in self
+        .pool
+        .lock()
+        .expect("pool lock")
+        .take_transfers_by_id(&gone_transfers)
+      {
+        conn.close(1u32.into(), b"not admitted");
+      }
     }
     // The service tunnels accepted (`svc`), likewise.
     crate::svc::close_unadmitted(self);
@@ -831,9 +1003,11 @@ pub(crate) async fn bind_with(
   // After the preset, which sets rustls' plain ring provider.
   builder = builder.crypto_provider(crypto).secret_key(key).alpns(vec![
     ALPN.to_vec(),
+    TRANSFER_ALPN.to_vec(),
     PAIR_ALPN.to_vec(),
     SCREEN_ALPN.to_vec(),
     crate::auth::NODE_ALPN_2.to_vec(),
+    crate::auth::TRANSFER_ALPN_2.to_vec(),
     crate::auth::SCREEN_ALPN_2.to_vec(),
     crate::pair2::PAIR_ALPN_2.to_vec(),
     crate::migrate::MIGRATE_ALPN.to_vec(),

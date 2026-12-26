@@ -29,22 +29,23 @@ mod verified;
 
 pub use auth::{
   AUTH_VERSION, Authed, Identity, MAX_HANDSHAKES, NODE_ALPN_2, REQUIRED_GROUP, SCREEN_ALPN_2,
-  Trust, negotiated_group,
+  TRANSFER_ALPN_2, Trust, negotiated_group,
 };
 pub use error::Error;
 pub use identity::{Peer, Peers, load_or_create_key};
 pub use legacy::{migrate_seed_marked, migrate_seed_path, set_migrate_seed_marker};
-pub use link::{Net, PeerReport, PeerSync, RepoState};
+pub use link::{BlobFetchOutcome, Net, PeerReport, PeerSync, RepoState};
 pub use migrate::{
   Journal as MigrateJournal, MIGRATE_ALPN, Outcome as MigrateOutcome, SeedProgress,
   note_pause_told as migrate_note_pause_told, resume as migrate_resume,
 };
 pub use node::{
-  Answerer, AskError, BlobPolicy, Discovery, Event, NodeState, Policy, SessionReport, bind,
+  Answerer, AskError, BlobPolicy, Discovery, Event, NodeState, Policy, SessionReport,
+  TransferSources, bind,
 };
 pub use pair::{Joined, PAIR_ALPN, Ticket};
 pub use pair2::{Enrolled, PAIR_ALPN_2, Ticket2};
-pub use proto::ALPN;
+pub use proto::{ALPN, TRANSFER_ALPN};
 pub use screen::{
   SCREEN_ALPN, SCREEN_VERSION, SCREEN_VERSION_2, ScreenButton, ScreenClientMsg, ScreenCodec,
   ScreenHandler, ScreenInput, ScreenKeyAction, ScreenReceiver, ScreenSender, ScreenServerMsg,

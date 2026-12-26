@@ -56,6 +56,8 @@ use crate::{Error, Result};
 pub const NODE_ALPN_2: &[u8] = b"stitch/node/2";
 /// Screen streaming behind v2 authentication.
 pub const SCREEN_ALPN_2: &[u8] = b"stitch/screen/2";
+/// Dedicated bulk transfer behind v2 authentication, isolated from sync.
+pub const TRANSFER_ALPN_2: &[u8] = b"stitch/transfer/2";
 /// The authentication's own version.
 pub const AUTH_VERSION: u32 = 2;
 /// The exporter's label (RFC 8446 §7.5); its context is the ALPN.

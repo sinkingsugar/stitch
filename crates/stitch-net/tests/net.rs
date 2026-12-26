@@ -852,6 +852,170 @@ async fn service_tunnels_carry_bytes_and_refuse_strangers_and_refusals() {
   ));
 }
 
+/// Bulk transfers use a dedicated `stitch/transfer/1` connection isolated from
+/// sync, stream directly from registered source files (`TransferSources`) with
+/// zero staging copy, resume from an interrupted partial file on disk, and
+/// survive concurrent sync + main-link `drop_link` without dropping live `Ask`
+/// RPCs.
+#[tokio::test(flavor = "multi_thread")]
+async fn transfer_uses_dedicated_connection_resumes_and_isolates_from_sync() {
+  use std::collections::HashMap;
+  use std::time::Duration;
+
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  RecordRoot::init(&d.join("a-root"), "home".parse().unwrap(), Role::Home).unwrap();
+  RecordRoot::init(&d.join("b-root"), "home".parse().unwrap(), Role::Home).unwrap();
+  let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
+  let sender = node(
+    d,
+    "sender",
+    &d.join("a-root"),
+    LAPTOP,
+    ka.clone(),
+    &[("receiver", &kb)],
+  )
+  .await;
+  let receiver = node(
+    d,
+    "receiver",
+    &d.join("b-root"),
+    LAPTOP,
+    kb.clone(),
+    &[("sender", &ka)],
+  )
+  .await;
+
+  // Register a 4 MB source file directly in `transfer_sources` (never copied into `blobs`).
+  let big_data = payload_of(4 * 1024 * 1024);
+  let big_hash = BlobHash::of(&big_data);
+  let big_src = d.join("big.bin");
+  std::fs::write(&big_src, &big_data).unwrap();
+  let small_data = payload_of(128 * 1024);
+  let small_hash = BlobHash::of(&small_data);
+  let small_src = d.join("small.bin");
+  std::fs::write(&small_src, &small_data).unwrap();
+  let mut map = HashMap::new();
+  map.insert(*big_hash.0.as_bytes(), big_src);
+  map.insert(*small_hash.0.as_bytes(), small_src);
+  let lease = sender.state().transfer_sources().register(map);
+
+  // Pre-seed the first 1 MB of the partial file on the receiver to verify resume.
+  let big_part = d.join("recv_big.part");
+  std::fs::write(&big_part, &big_data[..1024 * 1024]).unwrap();
+  let small_part = d.join("recv_small.part");
+
+  // Warm up the sync connection, then run heavy transfer + small transfer +
+  // sync concurrently.
+  let report0 = receiver
+    .net
+    .sync_with(sender.addr(), receiver.root().repo())
+    .await
+    .unwrap();
+  assert_eq!(report0.version, 3);
+
+  let repo = receiver.root().repo().clone();
+  let (big_res, small_res, sync_res) = tokio::join!(
+    receiver.net.fetch_transfer_blob_to_path(
+      sender.addr(),
+      &big_hash,
+      &big_part,
+      Duration::from_secs(10),
+    ),
+    receiver.net.fetch_transfer_blob_to_path(
+      sender.addr(),
+      &small_hash,
+      &small_part,
+      Duration::from_secs(10),
+    ),
+    receiver.net.sync_with(sender.addr(), &repo),
+  );
+  let big_out = big_res.unwrap();
+  assert!(big_out.found);
+  assert_eq!(big_out.resumed_from, 1024 * 1024);
+  assert_eq!(big_out.bytes_received, 3 * 1024 * 1024);
+  assert_eq!(big_out.total_bytes, 4 * 1024 * 1024);
+  assert!(std::fs::read(&big_part).unwrap() == big_data);
+
+  let small_out = small_res.unwrap();
+  assert!(small_out.found);
+  assert_eq!(small_out.resumed_from, 0);
+  assert!(std::fs::read(&small_part).unwrap() == small_data);
+  sync_res.unwrap();
+
+  // Dedicated transfer connection was established separately from sync.
+  assert!(receiver.net.has_transfer_link(&sender.key.public()).await);
+
+  // An in-flight long `Ask` on the main connection survives a concurrent
+  // `ask_again_within` timeout (`Error::Stale` -> `drop_link`), proving sync
+  // timeouts no longer close a live connection under active `TransferReceive`
+  // or other `Ask` streams.
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+  let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+  sender.state().set_answerer(Box::new(move |_peer, q| {
+    let started_tx = started_tx.clone();
+    let release_rx = release_rx.clone();
+    Box::pin(async move {
+      if q == b"long" {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+          let _ = tx.send(());
+        }
+        let rx = release_rx.lock().await.take().unwrap();
+        let _ = rx.await;
+        b"long-done".to_vec()
+      } else {
+        // Deliberately slow reply to trigger `ask_again_within` Stale timeout.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        b"slow-done".to_vec()
+      }
+    })
+  }));
+
+  let (long_ans, stale_res) =
+    tokio::join!(receiver.net.ask(sender.addr(), b"long".to_vec()), async {
+      started_rx.await.unwrap();
+      // Trigger `Error::Stale` on the kept main connection with a 100 ms reply timeout.
+      let r = receiver
+        .net
+        .ask_again_within(
+          sender.addr(),
+          b"slow".to_vec(),
+          Duration::from_secs(5),
+          Duration::from_millis(100),
+        )
+        .await;
+      // Release the long Ask after `drop_link` ran: it must STILL succeed!
+      let _ = release_tx.send(());
+      r
+    });
+  assert!(stale_res.is_err(), "short-timeout slow ask should time out");
+  assert_eq!(
+    long_ans.expect("in-flight long Ask must survive sync/stale drop_link"),
+    b"long-done"
+  );
+
+  // Releasing the sender lease stops serving the source file.
+  sender.state().transfer_sources().release_lease(lease);
+  let missing_part = d.join("after_release.part");
+  let after = receiver
+    .net
+    .fetch_transfer_blob_to_path(
+      sender.addr(),
+      &small_hash,
+      &missing_part,
+      Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+  assert!(!after.found);
+  assert!(!missing_part.exists());
+
+  receiver.net.shutdown().await.unwrap();
+  sender.net.shutdown().await.unwrap();
+}
+
 fn payload_of(n: usize) -> Vec<u8> {
   (0..n).map(|i| (i % 251) as u8).collect()
 }

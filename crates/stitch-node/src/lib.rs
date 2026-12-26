@@ -169,8 +169,10 @@ const API_SHAPE: &str = "dd0bf2cca0a6d97e";
 // transient transfer store; the main store's format and permissions are
 // unchanged, so STORE_FORMAT stays. The journal tolerating what a full
 // disk or a crash leaves (2026-12-26): segments are written as before, so
-// it stays again.
-const STORE_SHAPE: &str = "30368f22171c0429";
+// it stays again. `BlobStore::prune_stale_partials` (2026-12-26): removes
+// stale `tmp/partial-*` files without changing the store format, so
+// STORE_FORMAT stays.
+const STORE_SHAPE: &str = "7ab34aba72ef22a4";
 
 #[cfg(test)]
 mod store_format {

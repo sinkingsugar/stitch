@@ -126,6 +126,40 @@ impl BlobStore {
     let _ = fs::remove_file(self.dir.join("tmp").join(format!("partial-{}", hash.hex())));
   }
 
+  /// Removes `tmp/partial-*` files whose modification time is older than
+  /// `max_age`. Returns how many files were removed.
+  pub fn prune_stale_partials(&self, max_age: std::time::Duration) -> usize {
+    let tmp = self.dir.join("tmp");
+    let Ok(entries) = fs::read_dir(&tmp) else {
+      return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+      let name = entry.file_name();
+      let Some(s) = name.to_str() else {
+        continue;
+      };
+      if !s.starts_with("partial-") {
+        continue;
+      }
+      let Ok(meta) = entry.metadata() else {
+        continue;
+      };
+      if !meta.is_file() {
+        continue;
+      }
+      let stale = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age >= max_age);
+      if stale && fs::remove_file(entry.path()).is_ok() {
+        removed += 1;
+      }
+    }
+    removed
+  }
+
   /// Removes a blob from the store if present (used to clean up transient
   /// transfer-only blobs that were not in the store beforehand).
   pub fn remove(&self, hash: &BlobHash) {
@@ -286,5 +320,22 @@ mod tests {
     assert_eq!(w.finish(Some(&expected)).unwrap(), (expected, 5));
     assert!(store.contains(&expected));
     assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+  }
+
+  #[test]
+  fn prune_stale_partials_removes_old_and_keeps_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(dir.path()).unwrap();
+    let hash = BlobHash::of(b"partial-blob");
+    let mut w = store.resume(&hash).unwrap();
+    w.write(b"part").unwrap();
+    drop(w);
+    assert_eq!(
+      store.prune_stale_partials(std::time::Duration::from_secs(3600)),
+      0
+    );
+    assert_eq!(store.resume(&hash).unwrap().size(), 4);
+    assert_eq!(store.prune_stale_partials(std::time::Duration::ZERO), 1);
+    assert_eq!(store.resume(&hash).unwrap().size(), 0);
   }
 }

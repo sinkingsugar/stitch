@@ -560,6 +560,9 @@ pub(crate) struct Shared {
   pub(crate) transfer_blobs: BlobStore,
   /// Refcounted transient blobs in `transfer_blobs`, eligible for cleanup.
   pub(crate) transfer_staged: crate::transfer::TransferStaged,
+  /// Resumable receiver-side partial transfer artifacts, locked per destination
+  /// and swept after their idle TTL so dropped transfers never leak until restart.
+  pub(crate) transfer_partials: crate::transfer::TransferPartials,
   /// A phone's clones of projects, one fetch at a time each.
   pub(crate) clones: crate::clones::Clones,
   /// Push notifications to the user's phones, when this node has a key.
@@ -3505,6 +3508,7 @@ async fn start_inner(
     folder_sync: Default::default(),
     transfer_blobs,
     transfer_staged: Default::default(),
+    transfer_partials: Default::default(),
     clones: Default::default(),
     pusher: Default::default(),
     #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
@@ -3699,6 +3703,7 @@ async fn start_inner(
             if expired > 0 {
               eprintln!("ephemeral: {expired} expired conversation(s) deleted");
             }
+            crate::transfer::sweep_stale(&s).await;
           }
           _ = stop.changed() => break,
         }
@@ -6269,6 +6274,9 @@ pub(crate) enum Question {
   /// (it runs no programs). A node from before the question would leave the
   /// message untaken.
   RoomRounds,
+  /// Idempotently release a direct-source transfer lease created by
+  /// `TransferStage` (`transfer::answer_release`): `Reply::Ok`.
+  TransferRelease { lease: u64 },
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -6340,6 +6348,7 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
     }
     Ok(Question::TransferCleanup { hashes }) => crate::transfer::answer_cleanup(s, &hashes),
     Ok(Question::RoomRounds) => crate::elsewhere::answer_rounds(s),
+    Ok(Question::TransferRelease { lease }) => crate::transfer::answer_release(s, lease),
     Err(e) => Reply::Error(format!("a question this node does not know: {e}")),
   };
   postcard::to_stdvec(&reply).unwrap_or_default()
