@@ -99,6 +99,9 @@ pub struct Params {
   /// a GPU's budget is then the smaller of its own and this.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub unified_budget_mib: Option<u64>,
+  /// Mobile chat: budget the rendered conversation with the loaded vocabulary.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub mobile_context: Option<u32>,
   /// Steering adapters loaded with the model, none applied until a
   /// request names one (`chat`'s `adapter`).
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -182,6 +185,7 @@ impl Params {
       swa_full: false,
       thinking: None,
       unified_budget_mib: None,
+      mobile_context: None,
       adapters: Vec::new(),
       drafter: None,
     }

@@ -574,6 +574,11 @@ impl Manifest {
     let mut p = stitch_llama::engine::Params::new(&self.model);
     p.mmproj = self.mmproj.clone();
     p.context = context;
+    // Fingerprint the policy, not transient free memory. Resolve Auto only
+    // after the previous engine has been released.
+    if mobile {
+      p.mobile_context = Some(self.context.unwrap_or(0));
+    }
     p.gpu_layers = self.layers()?;
     p.mmproj_gpu = self.mmproj_gpu.unwrap_or(true);
     p.flash_attention = self

@@ -18,6 +18,7 @@ pub struct Info {
   pub vision: bool,
   pub audio: bool,
   pub context: u32,
+  pub requested_context: u32,
   pub error: Option<String>,
   pub quarantined: bool,
 }
@@ -101,14 +102,15 @@ pub fn register_pair(
   let target = manifest(data, name)?;
   let path = owned(data, file)?;
   regular(&path)?;
-  if !matches!(context, 4096 | 8192) {
-    return Err("Choose 4096 or 8192 tokens".into());
-  }
+
   if target.try_exists().map_err(|e| e.to_string())? {
     return Err("Name already in use".into());
   }
   unique(data, name, &path)?;
-  let mut text = format!("model = 'files/{file}'\ncontext = {context}\n");
+  let mut text = format!("model = 'files/{file}'\n");
+  if context != 0 {
+    text.push_str(&format!("context = {context}\n"));
+  }
   let mut m = Manifest::parse(&text)?;
   if let Some(projector) = mmproj {
     if file.eq_ignore_ascii_case(projector) {
@@ -128,6 +130,52 @@ pub fn register_pair(
   tmp.persist_noclobber(target).map_err(|e| e.to_string())?;
   Ok(())
 }
+pub use stitch_local::memory::Estimate;
+fn forecast(m: &Manifest, context: u32) -> Result<Estimate, String> {
+  regular(&m.model)?;
+  if let Some(p) = &m.mmproj {
+    regular(p)?;
+  }
+  check(m)?;
+  m.modalities(Platform::Mobile)?;
+  stitch_local::memory::estimate(&m.model, m.mmproj.as_deref(), context)
+}
+pub fn estimate(
+  data: &Path,
+  file: &str,
+  projector: Option<&str>,
+  context: u32,
+) -> Result<Estimate, String> {
+  let mut m = Manifest::parse("model='staged.gguf'")?;
+  m.model = owned(data, file)?;
+  m.mmproj = projector.map(|p| owned(data, p)).transpose()?;
+  forecast(&m, context)
+}
+pub fn estimate_installed(data: &Path, name: &str, context: u32) -> Result<Estimate, String> {
+  root(data)?;
+  regular(&manifest(data, name)?)?;
+  forecast(&Manifest::read(data, name)?, context)
+}
+pub fn set_context(data: &Path, name: &str, context: u32) -> Result<(), String> {
+  let _guard = CHANGES.lock().unwrap();
+  estimate_installed(data, name, context)?;
+  let path = manifest(data, name)?;
+  let mut table = fs::read_to_string(&path)
+    .map_err(|e| e.to_string())?
+    .parse::<toml::Table>()
+    .map_err(|e| e.to_string())?;
+  if context == 0 {
+    table.remove("context");
+  } else {
+    table.insert("context".into(), toml::Value::Integer(context.into()));
+  }
+  let text = toml::to_string(&table).map_err(|e| e.to_string())?;
+  Manifest::parse(&text)?;
+  let mut tmp = tempfile::NamedTempFile::new_in(dir(data)).map_err(|e| e.to_string())?;
+  std::io::Write::write_all(&mut tmp, text.as_bytes()).map_err(|e| e.to_string())?;
+  tmp.persist(path).map_err(|e| e.to_string())?;
+  Ok(())
+}
 pub fn list(data: &Path) -> Vec<Info> {
   Manifest::names(data)
     .into_iter()
@@ -139,6 +187,7 @@ pub fn list(data: &Path) -> Vec<Info> {
         vision: false,
         audio: false,
         context: 0,
+        requested_context: 0,
         error: None,
         quarantined: false,
       };
@@ -150,7 +199,8 @@ pub fn list(data: &Path) -> Vec<Info> {
           info.bytes = info.bytes.saturating_add(info.projector_bytes);
           (info.vision, info.audio) = m.modalities(Platform::HERE)?;
         }
-        info.context = check(&m)?;
+        info.requested_context = m.context.unwrap_or(0);
+        info.context = forecast(&m, info.requested_context)?.context;
         info.quarantined = manager(data).quarantined(&m.spec(&info.name, Platform::HERE)?.key);
         Ok(())
       })()

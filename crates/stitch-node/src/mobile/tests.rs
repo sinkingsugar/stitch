@@ -16,13 +16,31 @@ fn keeps_recent_exchanges_without_clipping_the_question() {
     native: None,
   });
   r.messages.extend(request("last").messages);
-  compact(&mut r, 4096, (false, false)).unwrap();
+  fit_host(&mut r, &Counter(4096)).unwrap();
   assert_eq!(prompt(&r), "User: last\n");
   assert_eq!(r.max_tokens, 1024);
   assert!(r.system.unwrap().len() < 200);
   let mut long = request(&"x".repeat(4096));
-  assert!(compact(&mut long, 4096, (false, false)).is_err());
-  compact(&mut long, 8192, (false, false)).unwrap();
+  assert!(fit_host(&mut long, &Counter(4096)).is_err());
+  fit_host(&mut long, &Counter(8192)).unwrap();
+  fit_host(&mut request(&"古".repeat(2000)), &Counter(8192)).unwrap();
+  fit_host(&mut request(&"x".repeat(16000)), &Counter(32768)).unwrap();
+}
+struct Counter(u32);
+impl Host for Counter {
+  fn context_window(&self) -> u32 {
+    self.0
+  }
+  fn count_tokens(&self, instructions: &str, text: &str) -> Option<u32> {
+    assert!(!instructions.is_empty());
+    Some(text.chars().map(|c| if c == '古' { 2 } else { 1 }).sum())
+  }
+  fn unavailable(&self) -> Option<String> {
+    None
+  }
+  fn generate(&self, _: Request, _: mpsc::Sender<String>) -> Result<(), String> {
+    unreachable!()
+  }
 }
 #[test]
 fn images_need_an_opt_in_and_fit_the_window() {
@@ -168,6 +186,13 @@ async fn staged_header_is_checked_and_survives_container_relocation() {
   assert!(info.audio && info.vision);
   assert_eq!(info.projector_bytes, header.len() as u64);
   assert!(info.bytes > info.projector_bytes);
+  files::set_context(&next, "small", 131072).unwrap();
+  let edited = files::list(&next).pop().unwrap();
+  assert_eq!(edited.requested_context, 131072);
+  assert_eq!(edited.projector_bytes, info.projector_bytes);
+  assert!(files::set_context(&next, "small", 100).is_err());
+  files::set_context(&next, "small", 0).unwrap();
+  assert_eq!(files::list(&next).pop().unwrap().requested_context, 0);
   files::retry(&next, "small").unwrap();
   files::remove(&next, "small").unwrap();
   assert!(!crate::local::files_dir(&next).join(file).exists());

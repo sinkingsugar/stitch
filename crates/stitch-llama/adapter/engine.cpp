@@ -186,6 +186,7 @@ struct se_engine {
     std::unique_ptr<server_routes> routes;
     std::thread loop;
     bool running = false;
+    bool mobile = false;
 
     ~se_engine() {
         if (running) {
@@ -707,6 +708,7 @@ void params_from(const common_json & j, se_engine & e) {
     p.mmproj.path = get_or<std::string>(j, "mmproj", "");
     p.mmproj_use_gpu = get_or<bool>(j, "mmproj_gpu", true);
     p.n_ctx = get_or<int>(j, "context", 16384);
+    e.mobile = j.contains("mobile_context") && !j.at("mobile_context").is_null();
     p.n_batch = get_or<int>(j, "batch", 512);
     p.n_ubatch = get_or<int>(j, "ubatch", 512);
     // One slot: one generation at a time (server_run() would make `auto` 4).
@@ -968,6 +970,47 @@ std::string body_from(const se_engine & e, const common_json & r, const uint8_t 
                 body[k] = s.at(k);
             }
         }
+    }
+    if (e.mobile) {
+        // Binary search whole exchanges using the same template, thinking settings
+        // and vocabulary as generation. Media markers need an additional reserve.
+        const size_t window = std::min(e.params.n_ctx, e.ctx.get_meta().slot_n_ctx);
+        const size_t output = std::min(window / 4, get_or<size_t>(body, "max_tokens", 1024));
+        body["max_tokens"] = output;
+        size_t reserve = output + 64;
+        std::vector<size_t> starts;
+        for (size_t i = 0; i < in.size(); ++i) {
+            if (in.at(i).at("role").get<std::string>() != "user") continue;
+            starts.push_back(i);
+            const auto & parts = in.at(i).at("content");
+            for (size_t k = 0; k < parts.size(); ++k) {
+                const auto & part = parts.at(k);
+                const auto type = part.at("type").get<std::string>();
+                if (type == "image") reserve += std::max(512, e.params.image_max_tokens);
+                if (type == "audio") reserve += 32 + (lens[part.at("blob").get<size_t>()] + 999) / 1000;
+            }
+        }
+        size_t lo = 0, hi = starts.size();
+        std::string best;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            auto recent = common_json::array();
+            if (messages.at(0).at("role").get<std::string>() == "system") recent.push_back(messages.at(0));
+            for (size_t i = starts[mid]; i < messages.size(); ++i) recent.push_back(messages.at(i));
+            body["messages"] = recent;
+            auto candidate = body.dump();
+            server_http_req req{{}, {}, "/apply-template", "", candidate, {}, [] { return false; }};
+            auto rendered = e.routes->post_apply_template(req);
+            const auto prompt = common_json::parse(rendered->data).at("prompt").get<std::string>();
+            if (common_tokenize(e.ctx.get_llama_context(), prompt, true, true).size() + reserve <= window) {
+                best = std::move(candidate);
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if (best.empty()) throw std::invalid_argument("Message too long for this on-device model; send a shorter question");
+        return best;
     }
     return body.dump();
 }

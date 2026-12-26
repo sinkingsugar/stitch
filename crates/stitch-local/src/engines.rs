@@ -57,8 +57,21 @@ pub fn load(
 ) -> Result<Box<dyn ChatEngine>, String> {
   match engine {
     LLAMA => {
-      let p: stitch_llama::engine::Params = serde_json::from_value(params.clone())
+      let mut p: stitch_llama::engine::Params = serde_json::from_value(params.clone())
         .map_err(|e| format!("the model's parameters: {e}"))?;
+      if let Some(requested) = p.mobile_context {
+        let fit = crate::memory::estimate(&p.model, p.mmproj.as_deref(), requested)?;
+        if !fit.fits {
+          return Err(format!(
+            "Not enough app memory for {} tokens (need {} MiB, {} MiB available); try Auto or a smaller model",
+            fit.context,
+            fit.required_bytes >> 20,
+            fit.available_bytes >> 20
+          ));
+        }
+        p.context = fit.context;
+        p.unified_budget_mib = Some(fit.available_bytes >> 20);
+      }
       let mut stages: Vec<String> = Vec::new();
       let e = stitch_llama::engine::Engine::load(&p, |stage, v| {
         if !stages.iter().any(|s| s == stage) {

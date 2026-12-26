@@ -15,6 +15,12 @@ pub mod files;
 mod tests;
 const MODEL: &str = "on-device";
 pub trait Host: Send + Sync {
+  fn context_window(&self) -> u32 {
+    4096
+  }
+  fn count_tokens(&self, _instructions: &str, _prompt: &str) -> Option<u32> {
+    None
+  }
   fn vision(&self) -> bool {
     false
   }
@@ -75,7 +81,7 @@ impl External for Device {
     &'a self,
     _: &'a str,
   ) -> BoxFuture<'a, stitch_providers::Result<Option<u64>>> {
-    Box::pin(async { Ok(Some(4096)) })
+    Box::pin(async move { Ok(host(&self.0).map(|h| u64::from(h.context_window()))) })
   }
   fn stream<'a>(
     &'a self,
@@ -91,11 +97,17 @@ impl External for Device {
         return Err(err(reason));
       }
       let mut request = r.clone();
-      compact(&mut request, 4096, (h.vision(), false)).map_err(err)?;
-      crate::images::clamp(&mut request.messages, 1024);
+
       // Dropping the receiver on interrupt signals stop even before the first delta.
       let (tx, mut rx) = mpsc::channel(16);
-      let mut task = tokio::task::spawn_blocking(move || h.generate(request, tx));
+      let mut task = tokio::task::spawn_blocking(move || {
+        fit_host(&mut request, h.as_ref())?;
+        crate::images::clamp(&mut request.messages, 1024);
+        if tx.is_closed() {
+          return Err("cancelled".into());
+        }
+        h.generate(request, tx)
+      });
       let mut text = String::new();
       // A foreign runtime may retain the stream past generate's return.
       // Finish on return, flushing the deltas already sent, not on GC.
@@ -133,26 +145,29 @@ pub(crate) fn small_model(full: &str) -> bool {
   full.split_once('/').is_some_and(|(k, _)| small(k))
 }
 
-/// Keep whole turns, never silently clip the new question. A byte budget
-/// leaves space for template tokens and the answer even with dense text.
+/// Validate media before handing it to either tokenizer. Only the latest
+/// message can carry attachments. Return the additional media reserve.
 pub(crate) fn compact(
   r: &mut Request,
   window: u32,
   (vision, audio): (bool, bool),
-) -> Result<(), String> {
+) -> Result<u32, String> {
+  if window < 512 {
+    return Err("On-device context unavailable".into());
+  }
   r.tools.clear();
   r.system=Some("Answer the latest user in their language. You are offline and have no tools or access to files.".into());
   r.max_tokens = r.max_tokens.min(window / 4).min(1024);
-  let mut remaining = window.saturating_sub(r.max_tokens + 384) as usize;
+  let mut reserve = 0;
   let count = r.messages.len();
   let mut start = count;
   for (i, m) in r.messages.iter_mut().enumerate().rev() {
-    let mut bytes = 32;
+    let mut media = 0;
     let mut images = 0;
     let mut sound = 0u64;
     for c in &m.content {
       match c {
-        Content::Text(t) => bytes += t.len(),
+        Content::Text(_) => {}
         Content::Image { data, .. } if start == count && vision => {
           images += 1;
           if images > (if window >= 8192 { 6 } else { 3 })
@@ -164,7 +179,7 @@ pub(crate) fn compact(
           {
             return Err("Use fewer, smaller JPEG or PNG images on device".into());
           }
-          bytes += 512;
+          media += 512;
         }
         Content::File {
           media_type,
@@ -175,21 +190,21 @@ pub(crate) fn compact(
           if sound > 960_000 + 8 * 44 {
             return Err("Send at most 30 seconds of audio".into());
           }
-          bytes += 32 + (*len as usize).div_ceil(1000);
+          media += 32 + (*len as u32).div_ceil(1000);
         }
         _ if start == count => {
           return Err("Unsupported attachment for this on-device model; use a compatible projector and send video as frames and audio as WAV".into());
         }
         _ => {
-          bytes = usize::MAX;
+          media = u32::MAX;
           break;
         }
       }
     }
-    if bytes > remaining {
+    if media == u32::MAX {
       break;
     }
-    remaining -= bytes;
+    reserve += media;
     m.native = None;
     start = i;
   }
@@ -200,12 +215,44 @@ pub(crate) fn compact(
     return Err("Message too long for this on-device model; send a shorter question".into());
   }
   r.messages.drain(..start);
+  Ok(reserve)
+}
+
+fn fit_host(r: &mut Request, h: &dyn Host) -> Result<(), String> {
+  let window = h.context_window();
+  let media = compact(r, window, (h.vision(), false))?;
+  let budget = window.saturating_sub(r.max_tokens + media + 128);
+  let starts: Vec<_> = r
+    .messages
+    .iter()
+    .enumerate()
+    .filter_map(|(i, m)| (m.role == Role::User).then_some(i))
+    .collect();
+  let (mut lo, mut hi) = (0, starts.len());
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2;
+    let text = render(&r.messages[starts[mid]..]);
+    match h.count_tokens(r.system.as_deref().unwrap_or_default(), &text) {
+      // Older hosts have no token counter. Let the framework enforce its own limit.
+      None => return Ok(()),
+      Some(0) => return Err("On-device tokenizer unavailable".into()),
+      Some(n) if n <= budget => hi = mid,
+      _ => lo = mid + 1,
+    }
+  }
+  let start = *starts
+    .get(lo)
+    .ok_or("Message too long for this on-device model; send a shorter question")?;
+  r.messages.drain(..start);
   Ok(())
 }
 
 pub fn prompt(r: &Request) -> String {
+  render(&r.messages)
+}
+fn render(messages: &[stitch_providers::Message]) -> String {
   let mut p = String::new();
-  for m in &r.messages {
+  for m in messages {
     p.push_str(if m.role == Role::User {
       "User: "
     } else {

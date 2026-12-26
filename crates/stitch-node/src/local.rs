@@ -333,6 +333,12 @@ impl External for Local {
     // header, without loading it.
     let (model, _) = stitch_local::manifest::split_variant(model);
     let w = Manifest::read(&self.data, model).ok().map(|m| {
+      if Platform::HERE == Platform::Mobile
+        && let Ok(fit) =
+          stitch_local::memory::estimate(&m.model, m.mmproj.as_deref(), m.context.unwrap_or(0))
+      {
+        return fit.context.into();
+      }
       let header = m.header().ok();
       u64::from(m.context_window(header.as_ref()))
     });

@@ -28,8 +28,22 @@ pub trait HostInference: Send + Sync {
   fn unavailable(&self) -> Option<String>;
   fn generate(&self, request: HostRequest, stream: Arc<HostStream>) -> Option<String>;
 }
-struct Lent(Arc<dyn HostInference>, bool);
+#[uniffi::export(with_foreign)]
+pub trait HostTokenizer: Send + Sync {
+  fn context_window(&self) -> u32;
+  fn count_tokens(&self, instructions: String, prompt: String) -> u32;
+}
+struct Lent(Arc<dyn HostInference>, bool, Option<Arc<dyn HostTokenizer>>);
 impl mobile::Host for Lent {
+  fn context_window(&self) -> u32 {
+    self.2.as_ref().map_or(4096, |t| t.context_window())
+  }
+  fn count_tokens(&self, instructions: &str, prompt: &str) -> Option<u32> {
+    self
+      .2
+      .as_ref()
+      .map(|t| t.count_tokens(instructions.into(), prompt.into()))
+  }
   fn vision(&self) -> bool {
     self.1
   }
@@ -70,16 +84,82 @@ pub struct LocalModelInfo {
   pub vision: bool,
   pub audio: bool,
   pub context: u32,
+  pub requested_context: u32,
   pub error: Option<String>,
   pub quarantined: bool,
 }
+#[derive(uniffi::Record)]
+pub struct LocalModelEstimate {
+  pub context: u32,
+  pub training_context: u32,
+  pub weights_bytes: u64,
+  pub projector_bytes: u64,
+  pub kv_bytes: u64,
+  pub safety_bytes: u64,
+  pub required_bytes: u64,
+  pub available_bytes: u64,
+  pub fits: bool,
+}
+impl From<files::Estimate> for LocalModelEstimate {
+  fn from(e: files::Estimate) -> Self {
+    Self {
+      context: e.context,
+      training_context: e.training_context,
+      weights_bytes: e.weights_bytes,
+      projector_bytes: e.projector_bytes,
+      kv_bytes: e.kv_bytes,
+      safety_bytes: e.safety_bytes,
+      required_bytes: e.required_bytes,
+      available_bytes: e.available_bytes,
+      fits: e.fits,
+    }
+  }
+}
 #[uniffi::export]
 impl Stitch {
+  pub fn set_host_inference_with_tokenizer(
+    &self,
+    host: Arc<dyn HostInference>,
+    tokenizer: Arc<dyn HostTokenizer>,
+    images: bool,
+  ) {
+    mobile::install(&self.data, Arc::new(Lent(host, images, Some(tokenizer))))
+  }
+  pub async fn estimate_local_model(
+    self: Arc<Self>,
+    file: String,
+    mmproj: Option<String>,
+    context: u32,
+  ) -> Result<LocalModelEstimate> {
+    self
+      .blocking(move |s| files::estimate(&s.data, &file, mmproj.as_deref(), context))
+      .await?
+      .map(Into::into)
+      .map_err(StitchError::of)
+  }
+  pub async fn estimate_installed_local_model(
+    self: Arc<Self>,
+    name: String,
+    context: u32,
+  ) -> Result<LocalModelEstimate> {
+    self
+      .blocking(move |s| files::estimate_installed(&s.data, &name, context))
+      .await?
+      .map(Into::into)
+      .map_err(StitchError::of)
+  }
+  pub async fn set_local_model_context(self: Arc<Self>, name: String, context: u32) -> Result<()> {
+    self.unload_local_models().await?;
+    self
+      .blocking(move |s| files::set_context(&s.data, &name, context))
+      .await?
+      .map_err(StitchError::of)
+  }
   pub fn set_host_inference(&self, host: Arc<dyn HostInference>) {
-    mobile::install(&self.data, Arc::new(Lent(host, false)))
+    mobile::install(&self.data, Arc::new(Lent(host, false, None)))
   }
   pub fn set_host_inference_with_images(&self, host: Arc<dyn HostInference>) {
-    mobile::install(&self.data, Arc::new(Lent(host, true)))
+    mobile::install(&self.data, Arc::new(Lent(host, true, None)))
   }
   pub async fn local_models(self: Arc<Self>) -> Result<Vec<LocalModelInfo>> {
     self
@@ -93,6 +173,7 @@ impl Stitch {
             vision: m.vision,
             audio: m.audio,
             context: m.context,
+            requested_context: m.requested_context,
             error: m.error,
             quarantined: m.quarantined,
           })
