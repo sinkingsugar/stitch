@@ -5912,6 +5912,14 @@ async fn a_fixer_runs_on_the_fixer_node() {
     vec![answer("Fixed it.")],
   )
   .await;
+  // The disk floor off: it would be this machine's temporary directory's.
+  let mac = dir.path().join("mac");
+  let mut cfg = Config::load(&mac).unwrap();
+  cfg.self_improve = Some(stitch_node::config::SelfImproveSettings {
+    min_free_gib: Some(0),
+    ..Default::default()
+  });
+  cfg.save(&mac).unwrap();
   let Reply::Lines(set) = p
     .request(&Request::Issue {
       input: json!({"action": "settings", "node": "mac", "place": checkout.display().to_string(), "on": true, "budget_usd": 2.0})

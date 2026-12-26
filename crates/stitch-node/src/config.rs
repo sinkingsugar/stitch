@@ -506,6 +506,9 @@ pub struct ScheduleSettings {
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SelfImproveSettings {
+  /// Local minimum free GiB before starting a fixer (100; zero disables).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub min_free_gib: Option<u64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub node: Option<String>,
   /// The core's checkout (one place, `stitch`; with `places`, the path of

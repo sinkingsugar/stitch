@@ -1171,7 +1171,7 @@ impl Shared {
           }
         }
         if let Some(issue) = &own_issue {
-          crate::fixer::own_worktree(&mut sandbox, issue.as_str());
+          crate::fixer::own_worktree(&mut sandbox, issue.as_str(), &self.data);
         }
         sandbox
       })
@@ -3723,6 +3723,10 @@ async fn start_inner(
   // embedded node, when its options name them.
   if embedded_services.is_none_or(|e| e.schedules) {
     tokio::spawn(crate::schedules::run(shared.clone(), shutdown.subscribe()));
+    tokio::spawn(crate::selfimprove::disk::run(
+      shared.clone(),
+      shutdown.subscribe(),
+    ));
   }
   // What a node of the user's fleet runs besides: none of it on an
   // embedded node, which has no peers, no apps and no user to tell.

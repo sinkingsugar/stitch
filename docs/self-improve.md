@@ -1,5 +1,32 @@
 # Self-improvement: Stitch fixing and upgrading itself (proposal)
 
+### Fixer disk policy
+
+On the fixer node, `[self_improve] min_free_gib` in local config defaults
+ to 100 (0 disables the start check). New reservations require that much
+available space beside each checkout used for the fix. Below 50 GiB the
+node warns the user and running fixer once per low-space episode, without
+stopping work. Prefer `CARGO_INCREMENTAL=0`, no extra base builds and,
+after landing, `just worktree-rm fix-<suffix>` from the main checkout.
+
+The Linux fallback checks once a minute. It removes **only `target/`**,
+never a worktree or branch. Only a fresh directory made by this node has
+a local receipt under `self-improve/created` (issue, checkout, paths and
+device/inode pairs and worktree birth time); existing directories are never adopted. It requires a
+fixed issue with a recorded landing for this repository, the exact linked
+worktree and branch at that commit, ancestry in the node mirror's
+`origin/main`, clean index and files including nonignored untracked files,
+and an idle fixer tree including jobs. It checks `/proc` cwd, executable,
+file descriptors and mappings of same-UID processes. A denied link is
+excused only for a process demonstrably older than the private 0700 worktree
+and outside `stitch.service` and `stitch-sh-*.scope`. Positive use, missing
+start or cgroup data and maps-only failures block cleanup (PID and reason
+logged). The Cargo cache signature is required, as are six hours without
+mtime changes anywhere under target, including directories and links
+(never followed). Unsupported platforms or layouts (including packed branch refs),
+and failed checks leave cleanup to the operator. Disk checks are local;
+no provenance travels with synced issues.
+
 Status: **decided 2026-10-28** (the proposal, with the user's answers in §4;
 being built in the order of §3, each step's state noted there). Design §4
 question 10 points here.

@@ -100,7 +100,11 @@ pub(crate) fn confine_sandbox(
 /// patterns, and a worktree made later is not its (nor is the directory
 /// holding the checkout, where git would make it): `git worktree add`
 /// fills the empty directory instead. `issue` is the issue's ID.
-pub(crate) fn own_worktree(sandbox: &mut stitch_shell::Sandbox, issue: &str) {
+pub(crate) fn own_worktree(
+  sandbox: &mut stitch_shell::Sandbox,
+  issue: &str,
+  data: &std::path::Path,
+) {
   // An issue's ID ends in a node's short code: never a path.
   let code = issue.rsplit('-').next().unwrap_or_default();
   if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -112,9 +116,14 @@ pub(crate) fn own_worktree(sandbox: &mut stitch_shell::Sandbox, issue: &str) {
       continue;
     };
     let dir = parent.join(format!("{}-{name}", base.to_string_lossy()));
-    match std::fs::create_dir(&dir) {
-      Ok(()) => {}
-      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(&dir) {
+      Ok(()) => crate::selfimprove::disk::created(data, issue, &main, &dir),
+      Err(e)
+        if e.kind() == std::io::ErrorKind::AlreadyExists
+          && dir.symlink_metadata().is_ok_and(|m| m.is_dir()) => {}
       Err(e) => {
         eprintln!("a fixer's worktree {}: {e}", dir.display());
         continue;
@@ -420,22 +429,29 @@ mod tests {
     confine_sandbox(true, &mut s, &data, &[]);
     let wt = root.join("stitch-fix-3byv");
     assert!(!s.writable.contains(&wt));
-    own_worktree(&mut s, "2026-10-29T120308Z-geek-3byv");
+    #[cfg(unix)]
+    {
+      std::os::unix::fs::symlink(&main, &wt).unwrap();
+      own_worktree(&mut s, "2026-10-29T120308Z-geek-3byv", &data);
+      assert!(!s.writable.contains(&wt));
+      std::fs::remove_file(&wt).unwrap();
+    }
+    own_worktree(&mut s, "2026-10-29T120308Z-geek-3byv", &data);
     assert!(wt.is_dir());
     assert!(s.writable.contains(&wt), "{:?}", s.writable);
     assert!(!s.writable.contains(&root));
     // Again (the next turn): the same one, once.
-    own_worktree(&mut s, "2026-10-29T120308Z-geek-3byv");
+    own_worktree(&mut s, "2026-10-29T120308Z-geek-3byv", &data);
     assert_eq!(s.writable.iter().filter(|p| **p == wt).count(), 1);
     // A place that is no checkout: none made.
     let folder = root.join("folder");
     std::fs::create_dir_all(&folder).unwrap();
     let mut f = crate::sandbox::sandbox(Some(&folder), &folder, &data, &[], &[], false);
-    own_worktree(&mut f, "2026-10-29T120308Z-geek-abcd");
+    own_worktree(&mut f, "2026-10-29T120308Z-geek-abcd", &data);
     assert!(!root.join("folder-fix-abcd").exists());
     // No ID to name it by: none.
-    own_worktree(&mut s, "../x");
-    own_worktree(&mut s, "");
+    own_worktree(&mut s, "../x", &data);
+    own_worktree(&mut s, "", &data);
     let made: Vec<_> = std::fs::read_dir(&root)
       .unwrap()
       .flatten()
@@ -466,7 +482,7 @@ mod tests {
     // Twice (each turn): once.
     crate::sandbox::add_checkout(&mut s, &core);
     assert_eq!(s.siblings.iter().filter(|p| **p == core).count(), 1);
-    own_worktree(&mut s, "2026-10-29T120308Z-mini-3byv");
+    own_worktree(&mut s, "2026-10-29T120308Z-mini-3byv", &data);
     for wt in [root.join("app-fix-3byv"), root.join("stitch-fix-3byv")] {
       assert!(wt.is_dir(), "{}", wt.display());
       assert!(s.writable.contains(&wt), "{:?}", s.writable);

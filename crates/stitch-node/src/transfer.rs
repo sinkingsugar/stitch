@@ -705,7 +705,7 @@ pub(crate) fn stage_local(
 /// Available free bytes for unprivileged users on the filesystem containing
 /// `path` (probing the nearest existing ancestor).
 #[allow(unsafe_code)]
-fn available_disk_space(path: &Path) -> Option<u64> {
+pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
   let mut probe = path;
   while !probe.exists() {
     probe = probe.parent()?;

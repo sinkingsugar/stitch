@@ -15,6 +15,7 @@ crates/stitch-node/src/sandbox.rs
 crates/stitch-shell/src/sandbox.rs
 # Self-improvement: its budgets, settings, ledger, landing; issues.
 crates/stitch-node/src/selfimprove.rs
+crates/stitch-node/src/selfimprove/
 crates/stitch-node/src/issues.rs
 # The hazard guard and the decisions it reads: the questions, the fixers'
 # and the landing roles (what lets a fixer's command run or a protected

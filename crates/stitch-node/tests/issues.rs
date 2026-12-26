@@ -173,6 +173,7 @@ fn setup(data: &Path, home: &Path, place: &Path, anthropic: &str, daily_usd: f64
       ..Default::default()
     }),
     self_improve: Some(SelfImproveSettings {
+      min_free_gib: Some(0),
       node: Some("mbp".into()),
       place: Some(place.display().to_string()),
       budget_usd: Some(2.0),
@@ -575,6 +576,7 @@ async fn self_improve_is_guarded() {
   .unwrap();
   let mut cfg = Config::load(&data).unwrap();
   cfg.self_improve = Some(SelfImproveSettings {
+    min_free_gib: Some(0),
     node: Some("mbp".into()),
     place: Some(place.display().to_string()),
     ..Default::default()

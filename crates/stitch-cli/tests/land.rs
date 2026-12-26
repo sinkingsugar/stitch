@@ -487,6 +487,7 @@ async fn a_protected_landing_is_the_users_alone() {
     ..Default::default()
   });
   c.self_improve = Some(SelfImproveSettings {
+    min_free_gib: Some(0),
     node: Some("mbp".into()),
     place: Some(place.display().to_string()),
     budget_usd: Some(2.0),
@@ -1052,6 +1053,7 @@ async fn a_fix_in_both_repositories_lands_the_core_first() {
   // The core at `place`; the app as the synced settings' `places` say
   // (below), never found by its directory.
   c.self_improve = Some(SelfImproveSettings {
+    min_free_gib: Some(0),
     node: Some("mbp".into()),
     place: Some(core.display().to_string()),
     budget_usd: Some(2.0),

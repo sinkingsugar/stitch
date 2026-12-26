@@ -1246,7 +1246,7 @@ fn check_process(
         }
       }
       if let Some(issue) = &own_issue {
-        crate::fixer::own_worktree(&mut sb, issue.as_str());
+        crate::fixer::own_worktree(&mut sb, issue.as_str(), &s.data);
       }
       sb
     })

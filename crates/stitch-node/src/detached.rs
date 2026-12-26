@@ -4415,7 +4415,7 @@ fn to_resume(
 
 /// Whether the node, started again now, would resume `thread`'s turn
 /// (`resume_all`).
-fn resumes(s: &Shared, thread: &RecordId) -> bool {
+pub(crate) fn resumes(s: &Shared, thread: &RecordId) -> bool {
   let state = s.state();
   let index = state.index.lock().expect("index lock");
   index

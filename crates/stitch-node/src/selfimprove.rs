@@ -1529,6 +1529,8 @@ impl Ticket {
 /// One admission at a time on a node.
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+pub(crate) mod disk;
+
 /// The start of today, UTC: one day for the cap everywhere.
 fn day_start(now: Timestamp) -> Timestamp {
   now
@@ -2087,6 +2089,7 @@ pub(crate) async fn admit(s: &Arc<Shared>, t: &Ticket, thread: &RecordId) -> Res
     Admission::Already => return Ok(()),
     Admission::Attempt(n) => n,
   };
+  disk::admission(s, &places, app.as_deref())?;
   let state = s.state();
   let home = state
     .home()

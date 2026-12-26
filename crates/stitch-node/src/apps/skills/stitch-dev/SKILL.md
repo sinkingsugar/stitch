@@ -131,7 +131,9 @@ rebasing). A thread asked to work on Stitch otherwise does "Fix" itself.
    change to the store's files is decided with `STORE_SHAPE`'s test: a
    format an older build cannot read bumps `STORE_FORMAT`, and then the
    user is asked before it lands (no rollback crosses it).
-4. `just quick` in each worktree you changed, until it passes. A change to
+4. Use `CARGO_INCREMENTAL=0` for fixer builds. Reuse the seeded worktree;
+   don't build another checkout just to check the base. Run `just quick`
+   in each worktree you changed, until it passes. A change to
    crates the Apple app links (`stitch-node`, `stitch-store`,
    `stitch-records`, `stitch-net`, `stitch-ffi`, …) also needs `just
    check-apple`, which only a Mac runs: once the node pushed your branch,
@@ -190,8 +192,14 @@ When main moved since: `stitch issue fetch` (the node fetches each origin
 into its mirror and prints the `git fetch <mirror> …` that brings it into
 your checkout, without credentials), `git rebase origin/main`, `just
 quick` again, `stitch issue push <id>` again, wait for CI on the rebased
-commit, then land that. Then `just worktree-rm fix-<id>` (in the app's
-checkout it removes the pair).
+commit, then land that.
+
+## Clean up after landing
+
+After every successful landing (not just after rebasing), once the whole
+fix has landed and all children and builds are idle, run `just worktree-rm
+fix-<id>` from the main checkout. In the app's checkout it removes the
+pair. Report a refusal; never force removal.
 
 ## Roll out
 
