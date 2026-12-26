@@ -5694,7 +5694,7 @@ mod tests {
     assert!(CATCH_UP_REMOTE <= Duration::from_secs(3));
   }
 
-  #[tokio::test]
+  #[tokio::test(start_paused = true)]
   async fn a_peer_not_answering_in_time_is_caught_up_in_the_background() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5722,7 +5722,7 @@ mod tests {
         move |got, late| async move { taken.lock().unwrap().push((got, late)) },
       )
     };
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let (a, b) = (
       slow(taken.clone(), starts.clone()),
       slow(taken.clone(), starts.clone()),
@@ -5733,9 +5733,7 @@ mod tests {
       b.wait(CATCH_UP_LAN),
     )
     .await;
-    let waited = started.elapsed();
-    assert!(waited >= CATCH_UP_LAN, "{waited:?}");
-    assert!(waited < Duration::from_millis(1200), "{waited:?}");
+    assert_eq!(started.elapsed(), CATCH_UP_LAN, "a second, no more");
     assert!(taken.lock().unwrap().is_empty());
     // The slow one goes on, once (the second turn waited on the first's),
     // and is taken in as late.

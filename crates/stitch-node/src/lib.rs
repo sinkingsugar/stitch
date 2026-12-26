@@ -49,6 +49,7 @@ pub mod github;
 pub mod gmail;
 pub mod guest;
 mod hazard;
+mod heap;
 mod imagegen;
 mod images;
 pub mod instructions;

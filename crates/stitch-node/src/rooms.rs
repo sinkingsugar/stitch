@@ -42,6 +42,7 @@ use tokio::sync::mpsc;
 
 use crate::api::{Reply, RoomParticipantSpec, ScopeTarget};
 use crate::chat::{self, ChatContext, ChatEvent, ChatInput, ChatOutcome};
+use crate::heap::on_heap;
 use crate::node::Shared;
 use crate::{Error, Result};
 
@@ -1119,7 +1120,7 @@ pub(crate) async fn chat(
   // everyone's relay has it in its place (design §2.27, owed replies).
   settle(s, room, true).await;
   write_said(s, room, vec![said]).await?;
-  let totals = drive(s, room, &run, tx, first.then_some(text), Round::User).await;
+  let totals = on_heap(|| drive(s, room, &run, tx, first.then_some(text), Round::User)).await;
   let stop = if run.interrupted() {
     "interrupted"
   } else {
@@ -1188,7 +1189,7 @@ async fn write_unanswered(s: &Arc<Shared>, room: &RecordId, said: Said) -> Resul
     tx: None,
   };
   if more && take_pending(s, room, &run, &out, true).await {
-    drive(s, room, &run, None, None, Round::User).await;
+    on_heap(|| drive(s, room, &run, None, None, Round::User)).await;
   }
   Ok(true)
 }
@@ -1370,8 +1371,10 @@ async fn drive(
   let mut last_reply = None;
   loop {
     let replied = match next {
-      Round::User => round(s, room, run, &out, &mut totals).await,
-      Round::Handoff(targets) => handoff_round(s, room, run, &out, &mut totals, targets).await,
+      Round::User => on_heap(|| round(s, room, run, &out, &mut totals)).await,
+      Round::Handoff(targets) => {
+        on_heap(|| handoff_round(s, room, run, &out, &mut totals, targets)).await
+      }
     };
     if replied.is_some() {
       last_reply = replied;
@@ -2020,7 +2023,7 @@ async fn speak_inner(
         at: jiff::Timestamp::now(),
       };
       owe(s, room, &o).await?;
-      match turn_there(s, room, run, out, &thread, &node, &d, &part, live).await {
+      match on_heap(|| turn_there(s, room, run, out, &thread, &node, &d, &part, live)).await {
         Ok(Some((outcome, files))) => {
           owed = Some(o);
           late = files;
@@ -2048,7 +2051,7 @@ async fn speak_inner(
         }
       }
     }
-    None => turn_here(s, room, run, out, &thread, &member.name, &d, part, live).await?,
+    None => on_heap(|| turn_here(s, room, run, out, &thread, &member.name, &d, part, live)).await?,
   };
   // Owed, and ended with nothing for the room: settled so.
   let settled = |how: &'static str| {
@@ -3076,11 +3079,11 @@ async fn turn_here(
     };
     let key = thread.to_string();
     let ctx = ctx_of(s, &root);
-    let sent = chat::send(&ctx, input, &*tools, &mut |e| {
+    let mut on_event = |e| {
       s.live.event(&key, &e);
       out.event(&e, live);
-    })
-    .await;
+    };
+    let sent = on_heap(|| chat::send(&ctx, input, &*tools, &mut on_event)).await;
     match sent {
       Err(Error::MissingBlobs(hashes)) if !fetched => {
         fetched = true;
@@ -3188,7 +3191,7 @@ async fn turn_there(
     std::future::pending::<()>().await
   };
   let done = tokio::select! {
-    done = crate::elsewhere::chat(s, thread, &root, node, typed, &tx, &steer) => done,
+    done = on_heap(|| crate::elsewhere::chat(s, thread, &root, node, typed, &tx, &steer)) => done,
     () = stops => unreachable!("never ends"),
   };
   drop(tx);
@@ -3645,7 +3648,7 @@ pub(crate) async fn typed(
   for _ in 0..3 {
     // Compacted meanwhile: it goes on in the new one.
     let room = &crate::fork::current(s, room);
-    let done = typed_as_it_stands(s, room, &said, not_user, tx, steer).await?;
+    let done = on_heap(|| typed_as_it_stands(s, room, &said, not_user, tx, steer)).await?;
     if !matches!(&done, Reply::ChatDone { stop, .. } if stop == MOVED) {
       return Ok(done);
     }
@@ -3676,7 +3679,7 @@ async fn typed_as_it_stands(
       stand: Some(stand),
       ..said.clone()
     };
-    return chat(s, room, said, Some(tx), steer.clone()).await;
+    return on_heap(|| chat(s, room, said, Some(tx), steer.clone())).await;
   };
   if said.from.is_none() {
     crate::meta::read_on_send(s, room);
@@ -3710,7 +3713,7 @@ async fn typed_as_it_stands(
       stand: &stand,
     }),
   };
-  let done = crate::elsewhere::chat(s, room, &root, &host.node, typed, tx, steer).await;
+  let done = on_heap(|| crate::elsewhere::chat(s, room, &root, &host.node, typed, tx, steer)).await;
   // One that came while the host wrote in the room.
   settle(s, room, false).await;
   done
@@ -4016,7 +4019,7 @@ pub(crate) fn take_round(
         }
         tries += 1;
         let steer = chat::Steer::open();
-        let mut ran = Box::pin(chat(&s, &room, said.clone(), Some(&tx), steer));
+        let mut ran = on_heap(|| chat(&s, &room, said.clone(), Some(&tx), steer));
         // `chat` begins its round, or has the running one take the message,
         // before it first waits: then the next in line may.
         let begun = futures_util::poll!(ran.as_mut());

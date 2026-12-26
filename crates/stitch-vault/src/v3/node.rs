@@ -333,7 +333,7 @@ mod tests {
   #[test]
   fn preview_stays_inside_and_neutralises_unknown_kinds() -> Result<()> {
     use stitch_records::{Author, Draft};
-    let base = std::env::temp_dir().join(format!("stitch-vault-preview-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("stitch-vault-v3-preview-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(base.join("staging/items"))?;
     let record = |kind: &str, n: u32| -> Vec<u8> {
