@@ -342,7 +342,7 @@ fn frame_size(width: u32, height: u32, side: u32) -> (u32, u32) {
 }
 
 /// PCM samples (16-bit little-endian, interleaved) as a WAV file.
-fn wav(pcm: &[u8], rate: u32, channels: u16) -> Vec<u8> {
+pub(crate) fn wav(pcm: &[u8], rate: u32, channels: u16) -> Vec<u8> {
   let len = pcm.len() as u32;
   let block = channels * 2;
   let mut out = Vec::with_capacity(44 + pcm.len());
@@ -363,7 +363,7 @@ fn wav(pcm: &[u8], rate: u32, channels: u16) -> Vec<u8> {
 }
 
 /// A 16-bit PCM WAV's rate, channels and samples.
-fn pcm_of(w: &[u8]) -> Option<(u32, u16, &[u8])> {
+pub(crate) fn pcm_of(w: &[u8]) -> Option<(u32, u16, &[u8])> {
   if w.len() < 12 || &w[..4] != b"RIFF" || &w[8..12] != b"WAVE" {
     return None;
   }
@@ -420,6 +420,39 @@ fn container(path: &Path) -> Option<&'static str> {
     [0x1A, 0x45, 0xDF, 0xA3, ..] => Some("video/webm"),
     _ => None,
   }
+}
+
+/// Small desktop GGUF overview. Local backend only, never the remote connector.
+pub(crate) struct Overview {
+  pub frames: Vec<(f64, Vec<u8>)>,
+  pub audio: Option<Vec<u8>>,
+}
+pub(crate) fn overview(path: &Path, hear: bool) -> Result<Overview, String> {
+  if container(path).is_none() {
+    return Err("Expected an MP4 or WebM video".into());
+  }
+  let source = backend::open(path)?;
+  let p = &source.probe;
+  if !(p.seconds > 0. && p.seconds <= 30.) {
+    return Err("Send a video of at most 30 seconds".into());
+  }
+  let n = (p.seconds.ceil() as usize).min(6);
+  let fps = n as f64 / p.seconds;
+  let times: Vec<_> = (0..n).map(|i| i as f64 / fps).collect();
+  let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+  let size = frame_size(p.width, p.height, 225);
+  let frames = source.frames(0., p.seconds, fps, &times, size, dir.path())?;
+  if frames.is_empty() {
+    return Err("Video produced no frames".into());
+  }
+  let audio = if hear && p.sound {
+    let file = dir.path().join("sound.wav");
+    source.sound(0., p.seconds, &file)?;
+    Some(std::fs::read(file).map_err(|e| e.to_string())?)
+  } else {
+    None
+  };
+  Ok(Overview { frames, audio })
 }
 
 /// What a call returns, from frames (each its time, bytes and type) and
@@ -864,6 +897,9 @@ mod tests {
       &clip,
     )
     .unwrap();
+    let seen = overview(&clip, true).unwrap();
+    assert!(!seen.frames.is_empty() && seen.frames.len() <= 6);
+    assert!(matches!(pcm_of(&seen.audio.unwrap()), Some((16000, 1, _))));
     let p = probe(&clip).unwrap();
     assert_eq!((p.width, p.height, p.sound), (1280, 720, true));
     assert!((p.seconds - 4.0).abs() < 0.2, "{p:?}");

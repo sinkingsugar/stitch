@@ -232,6 +232,7 @@ pub struct Info {
   pub n_ctx_train: u32,
   /// Whether it takes images.
   pub vision: bool,
+  pub audio: bool,
   pub model: String,
   /// The chat template's capabilities (tools, thinking, effort levels).
   pub template_caps: serde_json::Value,

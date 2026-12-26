@@ -358,16 +358,21 @@ impl External for Local {
       // Images bounded before the engine decodes them: scaled to 2048 px
       // on the long side at most (the projector's `image_max_tokens`
       // sizes them from there), the latest 8 sent.
+      let media = manifest.modalities(Platform::HERE).map_err(err)?;
       let mut bounded = request.clone();
       if crate::mobile::small(KIND) {
         crate::mobile::compact(
           &mut bounded,
           manifest.context_window(Some(&manifest.header().map_err(err)?)),
+          media,
         )
         .map_err(err)?;
       }
       crate::images::clamp(&mut bounded.messages, MAX_IMAGE_SIDE);
-      let (mut chat, blobs) = chat_request(&bounded, manifest.sees());
+      let (mut chat, blobs) = tokio::task::spawn_blocking(move || chat_request(&bounded, media))
+        .await
+        .map_err(|e| err(e.to_string()))?
+        .map_err(err)?;
       chat.reasoning_effort = self.effort.clone();
       if crate::mobile::small(KIND) || self.effort.as_deref() == Some("none") {
         chat.thinking = Some(false);
@@ -438,7 +443,13 @@ fn base_model(model: &str) -> &str {
 /// the OpenAI-compatible adapter (images lifted out of the model's turns,
 /// files as notes, tool results as messages of their own, a tool call's
 /// input as an object), images as their bytes beside it.
-fn chat_request(r: &Request, sees: bool) -> (ChatRequest, Vec<Vec<u8>>) {
+fn chat_request(
+  r: &Request,
+  (sees, hears): (bool, bool),
+) -> Result<(ChatRequest, Vec<Vec<u8>>), String> {
+  let mut audio_left = 960_000usize;
+  let mut clips = 0;
+  let mut video = false;
   let mut blobs: Vec<Vec<u8>> = Vec::new();
   let lifted = stitch_providers::lift_images(&r.messages);
   let total = lifted
@@ -456,10 +467,81 @@ fn chat_request(r: &Request, sees: bool) -> (ChatRequest, Vec<Vec<u8>>) {
       ..lp::Message::default()
     });
   }
-  for m in &lifted {
+  // Replay files for this question across tool rounds, not the entire thread.
+  let current = lifted
+    .iter()
+    .rposition(|m| {
+      m.role == Role::User
+        && !m
+          .content
+          .iter()
+          .any(|c| matches!(c, Content::ToolResult { .. }))
+    })
+    .unwrap_or(0);
+  for (i, m) in lifted.iter().enumerate() {
     let mut parts = Vec::new();
     let mut calls = Vec::new();
-    for c in &stitch_providers::portable(&m.content) {
+    for original in &m.content {
+      if let Content::File {
+        path, media_type, ..
+      } = original
+        && i >= current
+        && m.role == Role::User
+      {
+        let wav = if hears && media_type.starts_with("audio/") {
+          use std::io::Read;
+          let mut buf = Vec::new();
+          std::fs::File::open(path)
+            .and_then(|f| f.take(1_000_001).read_to_end(&mut buf))
+            .map_err(|e| e.to_string())?;
+          Some(buf)
+        } else if sees && media_type.starts_with("video/") {
+          if video {
+            return Err("Send one short video at a time".into());
+          }
+          video = true;
+          let overview = crate::video::overview(path, hears)?;
+          for (at, data) in overview.frames {
+            parts.push(lp::Part::Text {
+              text: format!("[frame at {at:.2}s]"),
+            });
+            parts.push(lp::Part::Image {
+              blob: blobs.len() as u32,
+              media_type: "image/jpeg".into(),
+            });
+            blobs.push(data);
+          }
+          overview.audio
+        } else {
+          parts.push(lp::Part::Text {
+            text: stitch_providers::unreadable(original),
+          });
+          continue;
+        };
+        if let Some(data) = wav {
+          clips += 1;
+          let Some((rate, channels, pcm)) = crate::video::pcm_of(&data) else {
+            return Err("Local audio requires PCM16 WAV".into());
+          };
+          if clips > 8
+            || data.len() > 1_000_000
+            || pcm.is_empty()
+            || pcm.len() % 2 != 0
+            || channels != 1
+            || rate != 16_000
+            || pcm.len() > audio_left
+          {
+            return Err("Send up to 30 seconds of mono 16 kHz PCM16 WAV".into());
+          }
+          audio_left -= pcm.len();
+          parts.push(lp::Part::Audio {
+            blob: blobs.len() as u32,
+          });
+          blobs.push(crate::video::wav(pcm, rate, channels));
+        }
+        continue;
+      }
+      let c = &stitch_providers::portable(std::slice::from_ref(original))[0];
       match c {
         Content::Text(t) => parts.push(lp::Part::Text { text: t.clone() }),
         Content::Image { media_type, data } if sees && skip > 0 => {
@@ -523,7 +605,7 @@ fn chat_request(r: &Request, sees: bool) -> (ChatRequest, Vec<Vec<u8>>) {
           .iter()
           .filter_map(|p| match p {
             lp::Part::Text { text } => Some(text.as_str()),
-            lp::Part::Image { .. } => None,
+            lp::Part::Image { .. } | lp::Part::Audio { .. } => None,
           })
           .collect();
         // Its own reasoning back, where the template wants it: the
@@ -556,7 +638,7 @@ fn chat_request(r: &Request, sees: bool) -> (ChatRequest, Vec<Vec<u8>>) {
       parameters: t.input_schema.clone(),
     })
     .collect();
-  (
+  Ok((
     ChatRequest {
       messages,
       tools,
@@ -564,7 +646,7 @@ fn chat_request(r: &Request, sees: bool) -> (ChatRequest, Vec<Vec<u8>>) {
       ..ChatRequest::default()
     },
     blobs,
-  )
+  ))
 }
 
 /// The engine's final message as the loop's response. Only the final
@@ -723,8 +805,41 @@ mod tests {
   }
 
   #[test]
+  fn mobile_and_desktop_send_audio_as_samples_not_a_note() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let wav = crate::video::wav(&[1, 2, 3, 4], 16000, 1);
+    std::fs::write(file.path(), &wav).unwrap();
+    let mut r = Request::new(
+      "test",
+      vec![stitch_providers::Message::user(vec![
+        Content::Text("listen".into()),
+        Content::File {
+          media_type: "audio/wav".into(),
+          name: None,
+          path: file.path().into(),
+          bytes: wav.len() as u64,
+        },
+      ])],
+    );
+    assert!(crate::mobile::compact(&mut r.clone(), 4096, (true, false)).is_err());
+    for mobile in [false, true] {
+      if mobile {
+        crate::mobile::compact(&mut r, 4096, (false, true)).unwrap();
+      }
+      let (chat, blobs) = chat_request(&r, (false, true)).unwrap();
+      assert_eq!(blobs.as_slice(), std::slice::from_ref(&wav));
+      assert_eq!(
+        chat.messages.last().unwrap().content[1],
+        lp::Part::Audio { blob: 0 }
+      );
+    }
+    std::fs::write(file.path(), b"not audio").unwrap();
+    assert!(chat_request(&r, (false, true)).is_err());
+  }
+
+  #[test]
   fn a_history_goes_as_the_engine_takes_it() {
-    let (c, blobs) = chat_request(&req(), true);
+    let (c, blobs) = chat_request(&req(), (true, false)).unwrap();
     let roles: Vec<&str> = c.messages.iter().map(|m| m.role.as_str()).collect();
     assert_eq!(roles, ["system", "user", "assistant", "tool", "user"]);
     assert_eq!(blobs.len(), 1);
@@ -737,7 +852,7 @@ mod tests {
     assert_eq!(c.messages[3].tool_call_id.as_deref(), Some("c1"));
     assert_eq!(c.tools[0].name, "shell_run");
     // A model without a projector gets a note instead.
-    let (c, blobs) = chat_request(&req(), false);
+    let (c, blobs) = chat_request(&req(), (false, false)).unwrap();
     assert!(blobs.is_empty());
     assert!(
       matches!(&c.messages[1].content[1], lp::Part::Text { text } if text.contains("cannot see"))
@@ -775,7 +890,7 @@ mod tests {
     // runs `glimmer+abl`: it is replayed all the same.
     let mut r = req();
     r.model = "glimmer+abl".into();
-    let (c, _) = chat_request(&r, true);
+    let (c, _) = chat_request(&r, (true, false)).unwrap();
     assert_eq!(c.messages[2].reasoning.as_deref(), Some("think"));
     // And an answer under a variant is stored as the model's.
     let resp = response(&r, answer(vec![], "stop"));
@@ -787,7 +902,7 @@ mod tests {
     // A digest asks 2,500 tokens; on a local model it gets the bound.
     let mut r = req();
     r.max_tokens = 2_500;
-    let (mut c, _) = chat_request(&r, true);
+    let (mut c, _) = chat_request(&r, (true, false)).unwrap();
     c.reasoning_effort = Some("high".into());
     bound_background(&mut c);
     assert_eq!(c.max_tokens, Some(BACKGROUND_MAX_TOKENS));
@@ -795,7 +910,7 @@ mod tests {
     assert_eq!(c.reasoning_effort.as_deref(), Some("none"));
     // A title's 64 stay 64.
     r.max_tokens = 64;
-    let (mut c, _) = chat_request(&r, true);
+    let (mut c, _) = chat_request(&r, (true, false)).unwrap();
     bound_background(&mut c);
     assert_eq!(c.max_tokens, Some(64));
   }

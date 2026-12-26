@@ -25,6 +25,7 @@ pub struct Header {
   pub chat_template_text: Option<String>,
   /// `clip.has_vision_encoder` (a vision projector).
   pub vision: bool,
+  pub audio: bool,
   /// `split.count` (a model in shards).
   pub split_count: Option<u32>,
   /// The other values that are numbers or short strings.
@@ -240,6 +241,8 @@ pub fn read_from(r: impl Read) -> Result<Header, GgufError> {
       Value::Bool(v) => {
         if key == "clip.has_vision_encoder" {
           h.vision = v;
+        } else if key == "clip.has_audio_encoder" {
+          h.audio = v;
         }
         h.values.insert(key, v.to_string());
       }

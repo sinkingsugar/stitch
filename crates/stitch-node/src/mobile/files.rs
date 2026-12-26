@@ -1,4 +1,4 @@
-//! App-owned, single-file GGUFs. No caller-supplied absolute paths.
+//! App-owned, single-file GGUFs with optional companion projectors. No caller-supplied absolute paths.
 use crate::local::{files_dir, manager};
 use std::{
   fs,
@@ -14,6 +14,9 @@ static CHANGES: Mutex<()> = Mutex::new(());
 pub struct Info {
   pub name: String,
   pub bytes: u64,
+  pub projector_bytes: u64,
+  pub vision: bool,
+  pub audio: bool,
   pub context: u32,
   pub error: Option<String>,
   pub quarantined: bool,
@@ -58,10 +61,12 @@ fn unique(data: &Path, name: &str, p: &Path) -> Result<(), String> {
       return Err("Name already in use".into());
     }
     let other = Manifest::read(data, &n)?;
-    if other
-      .model
-      .to_string_lossy()
-      .eq_ignore_ascii_case(&p.to_string_lossy())
+    if std::iter::once(&other.model)
+      .chain(other.mmproj.iter())
+      .any(|q| {
+        q.to_string_lossy()
+          .eq_ignore_ascii_case(&p.to_string_lossy())
+      })
     {
       return Err("File already registered".into());
     }
@@ -83,6 +88,15 @@ fn check(m: &Manifest) -> Result<u32, String> {
   Ok(m.context_window(Some(&h)))
 }
 pub fn register(data: &Path, name: &str, file: &str, context: u32) -> Result<(), String> {
+  register_pair(data, name, file, None, context)
+}
+pub fn register_pair(
+  data: &Path,
+  name: &str,
+  file: &str,
+  mmproj: Option<&str>,
+  context: u32,
+) -> Result<(), String> {
   let _guard = CHANGES.lock().unwrap();
   let target = manifest(data, name)?;
   let path = owned(data, file)?;
@@ -94,8 +108,18 @@ pub fn register(data: &Path, name: &str, file: &str, context: u32) -> Result<(),
     return Err("Name already in use".into());
   }
   unique(data, name, &path)?;
-  let text = format!("model = 'files/{file}'\ncontext = {context}\n");
+  let mut text = format!("model = 'files/{file}'\ncontext = {context}\n");
   let mut m = Manifest::parse(&text)?;
+  if let Some(projector) = mmproj {
+    if file.eq_ignore_ascii_case(projector) {
+      return Err("Choose two distinct files".into());
+    }
+    let p = owned(data, projector)?;
+    regular(&p)?;
+    unique(data, name, &p)?;
+    m.mmproj = Some(p);
+    text.push_str(&format!("mmproj = 'files/{projector}'\n"));
+  }
   m.model = path;
   check(&m)?;
   m.spec(name, Platform::Mobile)?;
@@ -111,6 +135,9 @@ pub fn list(data: &Path) -> Vec<Info> {
       let mut info = Info {
         name,
         bytes: 0,
+        projector_bytes: 0,
+        vision: false,
+        audio: false,
         context: 0,
         error: None,
         quarantined: false,
@@ -118,6 +145,11 @@ pub fn list(data: &Path) -> Vec<Info> {
       info.error = (|| -> Result<(), String> {
         let m = Manifest::read(data, &info.name)?;
         info.bytes = regular(&m.model)?;
+        if let Some(p) = &m.mmproj {
+          info.projector_bytes = regular(p)?;
+          info.bytes = info.bytes.saturating_add(info.projector_bytes);
+          (info.vision, info.audio) = m.modalities(Platform::HERE)?;
+        }
         info.context = check(&m)?;
         info.quarantined = manager(data).quarantined(&m.spec(&info.name, Platform::HERE)?.key);
         Ok(())
@@ -138,23 +170,29 @@ pub fn remove(data: &Path, name: &str) -> Result<(), String> {
   let target = manifest(data, name)?;
   regular(&target)?;
   let m = Manifest::read(data, name)?;
-  let file = m
-    .model
-    .file_name()
-    .and_then(|f| f.to_str())
-    .ok_or("Missing file name")?;
-  let path = owned(data, file)?;
-  if path != m.model {
-    return Err("Not an app-owned model".into());
-  }
-  unique(data, name, &path)?;
-  match path.symlink_metadata() {
-    Ok(_) => {
-      regular(&path)?;
-      fs::remove_file(path).map_err(|e| e.to_string())?
+  let mut paths = Vec::new();
+  for candidate in std::iter::once(&m.model).chain(m.mmproj.iter()) {
+    let file = candidate
+      .file_name()
+      .and_then(|f| f.to_str())
+      .ok_or("Missing file name")?;
+    let path = owned(data, file)?;
+    if &path != candidate {
+      return Err("Not an app-owned model".into());
     }
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-    Err(e) => return Err(e.to_string()),
+    unique(data, name, &path)?;
+    match path.symlink_metadata() {
+      Ok(_) => {
+        regular(&path)?;
+        paths.push(path);
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+      Err(e) => return Err(e.to_string()),
+    }
+  }
+  // Validate both before removing either. A failed unlink is retryable.
+  for path in paths {
+    fs::remove_file(path).map_err(|e| e.to_string())?;
   }
   fs::remove_file(target).map_err(|e| e.to_string())?;
   manager(data).retry(name);

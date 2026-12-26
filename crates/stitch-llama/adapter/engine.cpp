@@ -833,7 +833,18 @@ std::string body_from(const se_engine & e, const common_json & r, const uint8_t 
                 if (type == "text") {
                     parts.push_back(common_json{{"type", "text"}, {"text", c.at("text").get<std::string>()}});
                     text += c.at("text").get<std::string>();
+                } else if (type == "audio") {
+                    const size_t b = c.at("blob").get<size_t>();
+                    if (b >= n_blobs || !e.ctx.get_meta().has_inp_audio) {
+                        throw std::invalid_argument("missing audio or loaded model/projector does not accept audio");
+                    }
+                    const std::string url = "data:audio/wav;base64," + base64(blobs[b], lens[b]);
+                    parts.push_back(common_json{{"type", "input_audio"}, {"input_audio", common_json{{"data", url}, {"format", "wav"}}}});
+                    media = true;
                 } else if (type == "image") {
+                    if (!e.ctx.get_meta().has_inp_image) {
+                        throw std::invalid_argument("loaded model/projector does not accept images");
+                    }
                     const size_t b = c.at("blob").get<size_t>();
                     if (b >= n_blobs) {
                         throw std::invalid_argument("an image names a missing attachment");
@@ -1244,6 +1255,7 @@ char * se_engine_info(se_engine * e) {
             {"n_ctx", meta.slot_n_ctx},
             {"n_ctx_train", meta.model_n_ctx_train},
             {"vision", meta.has_inp_image},
+            {"audio", meta.has_inp_audio},
             {"model", meta.model_name},
             {"template_caps", meta.chat_template_caps},
             {"thinking_off", thinking_off_name(e->thinking_off)},

@@ -16,13 +16,30 @@ fn keeps_recent_exchanges_without_clipping_the_question() {
     native: None,
   });
   r.messages.extend(request("last").messages);
-  compact(&mut r, 4096).unwrap();
+  compact(&mut r, 4096, (false, false)).unwrap();
   assert_eq!(prompt(&r), "User: last\n");
   assert_eq!(r.max_tokens, 1024);
   assert!(r.system.unwrap().len() < 200);
   let mut long = request(&"x".repeat(4096));
-  assert!(compact(&mut long, 4096).is_err());
-  compact(&mut long, 8192).unwrap();
+  assert!(compact(&mut long, 4096, (false, false)).is_err());
+  compact(&mut long, 8192, (false, false)).unwrap();
+}
+#[test]
+fn images_need_an_opt_in_and_fit_the_window() {
+  let mut r = request("look");
+  let image = Content::Image {
+    media_type: "image/png".into(),
+    data: b"\x89PNG\r\n\x1a\n".to_vec(),
+  };
+  r.messages[0].content.push(image.clone());
+  assert!(compact(&mut r.clone(), 4096, (false, false)).is_err());
+  compact(&mut r, 4096, (true, false)).unwrap();
+  assert_eq!(r.messages[0].content[1], image);
+  r.messages[0]
+    .content
+    .extend([image.clone(), image.clone(), image]);
+  assert!(compact(&mut r, 4096, (true, false)).is_err());
+  compact(&mut r, 8192, (true, false)).unwrap();
 }
 struct Fake;
 impl Host for Fake {
@@ -120,7 +137,25 @@ async fn staged_header_is_checked_and_survives_container_relocation() {
     std::os::unix::fs::symlink(&path, root.join("abc.gguf")).unwrap();
     assert!(files::register(&first, "small", "abc.gguf", 4096).is_err());
   }
-  files::register(&first, "small", file, 4096).unwrap();
+  let projector = "def456.gguf";
+  let proj = root.join(projector);
+  let mut header = fs::read(&path).unwrap();
+  fs::write(&proj, &header).unwrap();
+  assert!(files::register_pair(&first, "small", file, Some(projector), 4096).is_err());
+  header.truncate(header.len() - 13);
+  header.extend(4u64.to_le_bytes());
+  header.extend(b"clip");
+  header[16] = 3;
+  for key in ["clip.has_audio_encoder", "clip.has_vision_encoder"] {
+    header.extend((key.len() as u64).to_le_bytes());
+    header.extend(key.as_bytes());
+    header.extend(7u32.to_le_bytes());
+    header.push(1);
+  }
+  fs::write(&proj, &header).unwrap();
+  files::register_pair(&first, "small", file, Some(projector), 4096).unwrap();
+  fs::copy(&path, root.join("aa.gguf")).unwrap();
+  assert!(files::register_pair(&first, "shared", "aa.gguf", Some(projector), 4096).is_err());
   assert!(files::register(&first, "small", file, 8192).is_err());
   assert!(files::register(&first, "other", file, 8192).is_err());
   let next = d.path().join("next");
@@ -130,8 +165,12 @@ async fn staged_header_is_checked_and_survives_container_relocation() {
   let info = files::list(&next).pop().unwrap();
   assert!(info.error.is_none());
   assert_eq!(info.context, 4096);
+  assert!(info.audio && info.vision);
+  assert_eq!(info.projector_bytes, header.len() as u64);
+  assert!(info.bytes > info.projector_bytes);
   files::retry(&next, "small").unwrap();
   files::remove(&next, "small").unwrap();
   assert!(!crate::local::files_dir(&next).join(file).exists());
+  assert!(!crate::local::files_dir(&next).join(projector).exists());
   assert!(p.models().await.unwrap().is_empty());
 }

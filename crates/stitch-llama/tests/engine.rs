@@ -237,6 +237,38 @@ fn an_image_is_seen() {
   );
 }
 
+/// Supply a short WAV saying STITCH_CHAT_SPOKEN. The expected word never
+/// appears in the prompt: the only way to get it is through the projector.
+#[test]
+fn a_recording_is_heard() {
+  let (Some(m), Some(p), Ok(path), Ok(word)) = (
+    model(),
+    projector(),
+    std::env::var("STITCH_CHAT_WAV"),
+    std::env::var("STITCH_CHAT_SPOKEN"),
+  ) else {
+    return;
+  };
+  let _one = ONE.lock().unwrap();
+  let mut params = params(m);
+  params.mmproj = Some(p);
+  let mut e = Engine::load(&params, |_, _| {}).unwrap();
+  assert!(e.info().unwrap().audio);
+  let wav = std::fs::read(path).unwrap();
+  let req = r#"{"messages":[{"role":"user","content":[{"type":"audio","blob":0},{"type":"text","text":"What word is spoken?"}]}],"max_tokens":600,"thinking":false,"sampling":{"temperature":0}}"#;
+  let Outcome::Done { message, .. } = e.chat(req, &[&wav], |_| {}, || false).unwrap() else {
+    panic!("stopped")
+  };
+  assert!(
+    !word.is_empty()
+      && message
+        .content
+        .to_lowercase()
+        .contains(&word.to_lowercase()),
+    "{message:?}"
+  );
+}
+
 #[test]
 fn thinking_turns_on_and_off() {
   let _one = ONE.lock().unwrap();

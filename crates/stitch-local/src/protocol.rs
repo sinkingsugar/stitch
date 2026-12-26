@@ -198,6 +198,9 @@ pub enum Part {
   Text {
     text: String,
   },
+  Audio {
+    blob: u32,
+  },
   /// The frame's attachment `blob`.
   Image {
     blob: u32,

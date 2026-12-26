@@ -12,7 +12,7 @@ use crate::manager::Spec;
 use crate::protocol::Sampling;
 
 /// The capabilities a manifest may declare.
-pub const CAPABILITIES: &[&str] = &["tools", "images", "reasoning"];
+pub const CAPABILITIES: &[&str] = &["tools", "images", "audio", "reasoning"];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -352,8 +352,10 @@ impl Manifest {
     let mut m = Manifest::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     // Mobile app containers move between updates. Keep the durable path
     // relative to the manifest, not to the app's working directory.
-    if m.model.parent() == Some(Path::new("files")) && m.model.file_name().is_some() {
-      m.model = dir(data).join(m.model);
+    for path in std::iter::once(&mut m.model).chain(m.mmproj.iter_mut()) {
+      if path.parent() == Some(Path::new("files")) && path.file_name().is_some() {
+        *path = dir(data).join(&*path);
+      }
     }
     Ok(m)
   }
@@ -523,10 +525,35 @@ impl Manifest {
     }
   }
 
-  /// Whether it takes images (a projector, not declared otherwise).
+  /// (vision, audio) from the projector, restricted by any explicit allowlist.
+  /// Older CLIP projectors may predate the encoder booleans.
+  pub fn modalities(&self, platform: Platform) -> Result<(bool, bool), String> {
+    let Some(p) = &self.mmproj else {
+      return Ok((false, false));
+    };
+    let h = gguf::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let legacy = platform == Platform::Desktop
+      && !h.audio
+      && !h.values.contains_key("clip.has_vision_encoder");
+    if h.architecture.as_deref() != Some("clip")
+      || h.kind.as_deref().is_some_and(|k| k != "mmproj")
+      || h.tensors == 0
+      || h.split_count.unwrap_or(1) != 1
+      || !(h.vision || h.audio || legacy)
+    {
+      return Err(format!(
+        "{}: expected a single-file vision or audio projector",
+        p.display()
+      ));
+    }
+    let allows = |s| self.capabilities.is_empty() || self.capabilities.iter().any(|c| c == s);
+    Ok((
+      (legacy || h.vision) && allows("images"),
+      h.audio && allows("audio"),
+    ))
+  }
   pub fn sees(&self) -> bool {
-    self.mmproj.is_some()
-      && (self.capabilities.is_empty() || self.capabilities.iter().any(|c| c == "images"))
+    self.modalities(Platform::HERE).is_ok_and(|m| m.0)
   }
 
   /// The load the manager asks the engine for, with its fingerprint:
@@ -541,12 +568,7 @@ impl Manifest {
         self.model.display()
       ));
     }
-    if let Some(p) = &self.mmproj {
-      let h = gguf::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-      if !h.vision && h.architecture.as_deref() != Some("clip") {
-        return Err(format!("{}: not a vision projector", p.display()));
-      }
-    }
+    self.modalities(platform)?;
     let context = self.context_window(Some(&header));
     let mobile = platform == Platform::Mobile;
     let mut p = stitch_llama::engine::Params::new(&self.model);
@@ -686,7 +708,7 @@ temperature = 0.7
     .unwrap();
     assert_eq!(m.engine, "llama.cpp");
     assert_eq!(m.context, Some(32768));
-    assert!(m.sees());
+    assert!(m.modalities(Platform::Mobile).is_err()); // missing projector
     assert!(
       Manifest::parse("model = \"/x.gguf\"\ndrafter = \"/d.gguf\"").is_err(),
       "a drafter is a table"

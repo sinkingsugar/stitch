@@ -1,4 +1,4 @@
-//! Small-window, text-only inference on this device. No network adapter.
+//! Small-window inference on this device. No network adapter.
 use std::{
   collections::HashMap,
   path::{Path, PathBuf},
@@ -15,6 +15,9 @@ pub mod files;
 mod tests;
 const MODEL: &str = "on-device";
 pub trait Host: Send + Sync {
+  fn vision(&self) -> bool {
+    false
+  }
   fn unavailable(&self) -> Option<String>;
   fn generate(&self, request: Request, stream: mpsc::Sender<String>) -> Result<(), String>;
 }
@@ -88,7 +91,8 @@ impl External for Device {
         return Err(err(reason));
       }
       let mut request = r.clone();
-      compact(&mut request, 4096).map_err(err)?;
+      compact(&mut request, 4096, (h.vision(), false)).map_err(err)?;
+      crate::images::clamp(&mut request.messages, 1024);
       // Dropping the receiver on interrupt signals stop even before the first delta.
       let (tx, mut rx) = mpsc::channel(16);
       let mut task = tokio::task::spawn_blocking(move || h.generate(request, tx));
@@ -131,7 +135,11 @@ pub(crate) fn small_model(full: &str) -> bool {
 
 /// Keep whole turns, never silently clip the new question. A byte budget
 /// leaves space for template tokens and the answer even with dense text.
-pub(crate) fn compact(r: &mut Request, window: u32) -> Result<(), String> {
+pub(crate) fn compact(
+  r: &mut Request,
+  window: u32,
+  (vision, audio): (bool, bool),
+) -> Result<(), String> {
   r.tools.clear();
   r.system=Some("Answer the latest user in their language. You are offline and have no tools or access to files.".into());
   r.max_tokens = r.max_tokens.min(window / 4).min(1024);
@@ -140,10 +148,38 @@ pub(crate) fn compact(r: &mut Request, window: u32) -> Result<(), String> {
   let mut start = count;
   for (i, m) in r.messages.iter_mut().enumerate().rev() {
     let mut bytes = 32;
+    let mut images = 0;
+    let mut sound = 0u64;
     for c in &m.content {
       match c {
         Content::Text(t) => bytes += t.len(),
-        _ if start == count => return Err("This on-device model accepts only text".into()),
+        Content::Image { data, .. } if start == count && vision => {
+          images += 1;
+          if images > (if window >= 8192 { 6 } else { 3 })
+            || data.len() > 8 << 20
+            || !matches!(
+              stitch_providers::media::sniff_image(data),
+              Some("image/png" | "image/jpeg")
+            )
+          {
+            return Err("Use fewer, smaller JPEG or PNG images on device".into());
+          }
+          bytes += 512;
+        }
+        Content::File {
+          media_type,
+          bytes: len,
+          ..
+        } if start == count && audio && media_type == "audio/wav" => {
+          sound = sound.saturating_add(*len);
+          if sound > 960_000 + 8 * 44 {
+            return Err("Send at most 30 seconds of audio".into());
+          }
+          bytes += 32 + (*len as usize).div_ceil(1000);
+        }
+        _ if start == count => {
+          return Err("Unsupported attachment for this on-device model; use a compatible projector and send video as frames and audio as WAV".into());
+        }
         _ => {
           bytes = usize::MAX;
           break;
