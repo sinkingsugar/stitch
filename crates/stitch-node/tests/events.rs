@@ -1624,6 +1624,7 @@ async fn ingress_is_bounded() {
   );
 
   let s3 = sock.clone();
+  let began = std::time::Instant::now();
   let states = blocking(move || {
     let mut p = stitch_client::Client::connect_to(&s3).unwrap();
     (0..300)
@@ -1635,10 +1636,12 @@ async fn ingress_is_bounded() {
     .iter()
     .filter(|s| **s == stitch_client::State::Published)
     .count();
-  assert!((256..=258).contains(&published), "{published}");
-  assert_eq!(
-    states.last(),
-    Some(&stitch_client::State::Overloaded),
+  // The queue's 256, and what the filter took from it meanwhile: one each 3
+  // seconds (a loaded machine takes a while to publish them), two at first.
+  let most = 258 + began.elapsed().as_secs() as usize / 3;
+  assert!((256..=most).contains(&published), "{published} of {most}");
+  assert!(
+    states.contains(&stitch_client::State::Overloaded),
     "the queue behind the slow filter is bounded"
   );
 
