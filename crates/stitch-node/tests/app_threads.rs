@@ -4,6 +4,10 @@
 //! never run as yolo, have only the tools granted, and what stays the
 //! user's (a push) still asks the user.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -135,14 +139,6 @@ fn answer(text: &str) -> String {
     ),
     ("message_stop", json!({"type": "message_stop"})),
   ])
-}
-
-fn free_port() -> u16 {
-  std::net::TcpListener::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
 }
 
 /// A node `mbp`; `yolo`: its shell runs everything without asking.

@@ -6,25 +6,24 @@
 //! - Logout on one node while the other is offline removes that account on
 //!   sync without touching the other account.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::{bind_on, free_port};
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use stitch_net::{BlobPolicy, Discovery, Net, NodeState, Peers, Policy, Ticket, bind};
+use stitch_net::{BlobPolicy, Net, NodeState, Peers, Policy, Ticket};
 use stitch_node::api::{GmailAccountInfo, GmailOp, Reply, Request, SecretOp};
 use stitch_node::client::Client;
 use stitch_node::config::{AppsSettings, Config, ProviderConfig, ShellSettings};
 use stitch_node::gmail::account_secret_name;
 use stitch_node::keys::{self, Store};
 use stitch_store::{BlobStore, Index, RecordRoot, Role};
-
-fn free_port() -> u16 {
-  std::net::UdpSocket::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
-}
 
 fn config(data: &Path, name: &str, port: u16) {
   let mut c = Config {
@@ -84,9 +83,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
       },
     )
   };
-  let endpoint = bind(key.clone(), Discovery::Local, Some(port))
-    .await
-    .unwrap();
+  let endpoint = bind_on(&key, port).await;
   let net = Net::spawn(endpoint, Arc::new(state(Default::default())));
   let joined = net.join(ticket).await.unwrap();
   net.shutdown().await.unwrap();
@@ -94,7 +91,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
   let root = RecordRoot::init(&data.join("home"), repo.parse().unwrap(), Role::Home).unwrap();
   index().refresh(&root).unwrap();
   let roots = [(root.repo().clone(), root.clone())].into_iter().collect();
-  let endpoint = bind(key, Discovery::Local, Some(port)).await.unwrap();
+  let endpoint = bind_on(&key, port).await;
   let net = Net::spawn(endpoint, Arc::new(state(roots)));
   net
     .sync_with(joined.inviter.addr().unwrap(), root.repo())
@@ -150,13 +147,13 @@ async fn concurrent_multi_node_accounts_and_offline_logout_sync() {
   config(&mac, "mac", mac_port);
   home(&phone, &d.join("phone-home"));
 
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let mut m = Client::connect(&mac).await.unwrap();
 
   // First sync so both nodes have exchanged sealing keys.
@@ -291,7 +288,7 @@ async fn concurrent_multi_node_accounts_and_offline_logout_sync() {
   .unwrap();
   assert_eq!(list_gmail(&mut m).await.len(), 1);
 
-  let phone_node2 = stitch_node::start(&phone).await.unwrap();
+  let phone_node2 = restart(&phone).await;
   let mut p2 = Client::connect(&phone).await.unwrap();
   until(
     "phone removes alice@example.com after syncing",

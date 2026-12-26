@@ -5,13 +5,20 @@
 //! them; without the grant, off its paths, or with the Mac away, the
 //! tunnel says so apart from the service's own answers.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::{bind_on, free_port};
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
-use stitch_net::{BlobPolicy, Discovery, Net, NodeState, Peers, Policy, Ticket, bind};
+use stitch_net::{BlobPolicy, Net, NodeState, Peers, Policy, Ticket};
 use stitch_node::api::{Reply, Request};
 use stitch_node::apps::serve::{Request as AppRequest, Response};
 use stitch_node::client::Client;
@@ -176,14 +183,6 @@ fn answer(text: &str) -> String {
   ])
 }
 
-fn free_udp_port() -> u16 {
-  std::net::UdpSocket::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
-}
-
 fn config(data: &Path, name: &str, port: u16, anthropic: &str, systemctl: Option<&Path>) {
   let mut c = Config {
     node: Some(name.into()),
@@ -231,9 +230,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
       },
     )
   };
-  let endpoint = bind(key.clone(), Discovery::Local, Some(port))
-    .await
-    .unwrap();
+  let endpoint = bind_on(&key, port).await;
   let net = Net::spawn(endpoint, Arc::new(state(Default::default())));
   let joined = net.join(ticket).await.unwrap();
   net.shutdown().await.unwrap();
@@ -241,7 +238,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
   let root = RecordRoot::init(&data.join("home"), repo.parse().unwrap(), Role::Home).unwrap();
   index().refresh(&root).unwrap();
   let roots = [(root.repo().clone(), root.clone())].into_iter().collect();
-  let endpoint = bind(key, Discovery::Local, Some(port)).await.unwrap();
+  let endpoint = bind_on(&key, port).await;
   let net = Net::spawn(endpoint, Arc::new(state(roots)));
   net
     .sync_with(joined.inviter.addr().unwrap(), root.repo())
@@ -372,7 +369,7 @@ async fn setup_with(
   .await;
   let mac_api = model(vec![]).await;
   let (phone, mac) = (d.join("phone"), d.join("mac"));
-  let (phone_port, mac_port) = (free_udp_port(), free_udp_port());
+  let (phone_port, mac_port) = (free_port(), free_port());
   config(&phone, "phone", phone_port, &phone_api, None);
   let systemctl = d.join("systemd/systemctl");
   config(
@@ -387,13 +384,13 @@ async fn setup_with(
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
 
   let Reply::ChatDone { thread, .. } = p
     .chat(&chat("a gateway app", &d.join("work")), |_| None)

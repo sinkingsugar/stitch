@@ -2,6 +2,10 @@
 //! from each provider's models endpoint (a mock here), with why a
 //! provider gave none; another node's, asked of it.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 use std::path::Path;
 
 use stitch_net::{Peer, Peers};
@@ -75,14 +79,6 @@ fn setup(data: &Path, home: &Path, name: &str, anthropic: Option<String>, port: 
     .unwrap()
     .refresh(&root)
     .unwrap();
-}
-
-fn free_port() -> u16 {
-  std::net::UdpSocket::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
 }
 
 /// The display lookup sees a new checkout's own defaults before it has

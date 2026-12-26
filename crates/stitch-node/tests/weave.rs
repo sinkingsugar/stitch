@@ -5,6 +5,10 @@
 //! answers with all it did, reporting back again; a thread spawned on the
 //! Mac and cancelled from the phone stops there.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::{bind_on, free_port};
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +18,7 @@ mod restart_support;
 use restart_support::restart;
 
 use serde_json::{Value, json};
-use stitch_net::{BlobPolicy, Discovery, Net, NodeState, Peers, Policy, Ticket, bind};
+use stitch_net::{BlobPolicy, Net, NodeState, Peers, Policy, Ticket};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
 use stitch_node::config::{AppsSettings, Config, ProviderConfig};
@@ -177,62 +181,6 @@ fn answer(text: &str) -> String {
   ])
 }
 
-/// A free UDP port on localhost, for a node to bind again.
-/// A UDP port no other test, here or in a parallel test process, is about
-/// to use. The old "bind port 0, read it, close it" handed the same
-/// ephemeral port to two nodes, or to another process's outgoing socket,
-/// before the node bound it ("Failed to bind sockets"). These come from
-/// below the ephemeral range, each process starting at its own offset and
-/// every port checked free on all addresses a node binds, and reserved
-/// for this process (`reserve`).
-fn free_port() -> u16 {
-  use std::sync::atomic::{AtomicU16, Ordering};
-  static NEXT: AtomicU16 = AtomicU16::new(0);
-  const BASE: u32 = 20_000;
-  const SPAN: u32 = 12_000;
-  let start = std::process::id().wrapping_mul(2_654_435_761) % SPAN;
-  loop {
-    let n = NEXT.fetch_add(1, Ordering::SeqCst) as u32;
-    let port = (BASE + (start + n) % SPAN) as u16;
-    if !reserve(port) {
-      continue;
-    }
-    // One after the other: a dual-stack `::` socket conflicts with the
-    // `0.0.0.0` one on the same port.
-    let v4 = std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok();
-    let v6 = std::net::UdpSocket::bind(("::", port)).is_ok();
-    // No IPv6 here is no reason to skip a port.
-    if v4 && (v6 || std::net::UdpSocket::bind(("::1", 0)).is_err()) {
-      return port;
-    }
-  }
-}
-
-/// Reserves `port` for this test process until it exits: a lock on a file
-/// named for it, which another process's `free_port` skips. A port is
-/// checked free seconds before its node binds it (a pair's second node
-/// binds after the first started), and another process checking it in
-/// that time took it too: "Failed to bind sockets", under parallel test
-/// runs. The lock goes with the process, however it ends.
-fn reserve(port: u16) -> bool {
-  static HELD: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
-  let path = std::env::temp_dir().join(format!("stitch-test-udp-{port}.lock"));
-  let Ok(file) = std::fs::OpenOptions::new()
-    .create(true)
-    .truncate(false)
-    .write(true)
-    .open(&path)
-  else {
-    // Nowhere to note it: checked free, as before.
-    return true;
-  };
-  if file.try_lock().is_err() {
-    return false;
-  }
-  HELD.lock().unwrap().push(file);
-  true
-}
-
 fn config(data: &Path, name: &str, port: u16, anthropic: &str) {
   let mut c = Config {
     node: Some(name.into()),
@@ -282,9 +230,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
       },
     )
   };
-  let endpoint = bind(key.clone(), Discovery::Local, Some(port))
-    .await
-    .unwrap();
+  let endpoint = bind_on(&key, port).await;
   let net = Net::spawn(endpoint, Arc::new(state(Default::default())));
   let joined = net.join(ticket).await.unwrap();
   net.shutdown().await.unwrap();
@@ -292,7 +238,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
   let root = RecordRoot::init(&data.join("home"), repo.parse().unwrap(), Role::Home).unwrap();
   index().refresh(&root).unwrap();
   let roots = [(root.repo().clone(), root.clone())].into_iter().collect();
-  let endpoint = bind(key, Discovery::Local, Some(port)).await.unwrap();
+  let endpoint = bind_on(&key, port).await;
   let net = Net::spawn(endpoint, Arc::new(state(roots)));
   net
     .sync_with(joined.inviter.addr().unwrap(), root.repo())
@@ -362,13 +308,13 @@ async fn threads_weave_between_the_phone_and_the_mac() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let mut m = Client::connect(&mac).await.unwrap();
 
   // A conversation on the phone, then a thread for the Mac.
@@ -692,8 +638,8 @@ async fn pending_remote_assignment_is_reported_and_cancelled_before_claim() {
     })
     .unwrap();
   peers.save(&phone.join("peers.toml")).unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let phone_node = restart(&phone).await;
+  let mac_node = restart(&mac).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let remote = Index::open(&mac.join("index.sqlite")).unwrap();
   for _ in 0..20 {
@@ -896,13 +842,13 @@ async fn pair(
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let m = Client::connect(&mac).await.unwrap();
   (phone_node, mac_node, p, m, phone_sent, mac_sent)
 }
@@ -1291,13 +1237,13 @@ async fn a_thread_runs_where_it_was_continued_last() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let mut m = Client::connect(&mac).await.unwrap();
 
   // Started on the phone, with a child at work there.
@@ -1353,7 +1299,7 @@ async fn alone(
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let c = Client::connect(&data).await.unwrap();
   (node, c, sent)
 }
@@ -1608,13 +1554,13 @@ async fn an_interjection_for_another_node_goes_into_its_running_turn() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
 
   let mut results = Vec::new();
   let Reply::ChatDone { thread, .. } = p
@@ -1701,13 +1647,13 @@ async fn a_remote_chat_interject_keeps_its_picked_model_for_the_next_turn() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
 
   let mut results = Vec::new();
   p.chat(&global_chat(None, "TALK: spawn on mac"), |r| {
@@ -2066,13 +2012,13 @@ async fn messages_woven_into_a_turn_on_another_node_keep_their_scopes() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
 
   let mut results = Vec::new();
   let Reply::ChatDone { .. } = p
@@ -3077,7 +3023,7 @@ async fn a_thread_whose_turn_fails_before_its_model_call_reports_it_failed() {
   // Its old port may not be free again yet.
   config.port = Some(free_port());
   config.save(&data).unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
 
   c.request(&send_from(&work, "And the changelog?", &boss, false))
@@ -3653,13 +3599,13 @@ async fn keyed_pair_cfg(
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   (phone_node, mac_node, p, phone_sent, mac_sent)
 }
 
@@ -4286,7 +4232,7 @@ async fn a_change_pushed_while_a_peer_is_down_reaches_it_when_it_is_back() {
   tokio::time::sleep(Duration::from_secs(14)).await;
 
   // Back, syncing nothing itself: the phone's push, tried again, brings it.
-  let mac_node = stitch_node::start(&d.join("mac")).await.unwrap();
+  let mac_node = restart(&d.join("mac")).await;
   let mut m = Client::connect(&d.join("mac")).await.unwrap();
   let id: stitch_records::RecordId = thread.parse().unwrap();
   let index = Index::open(&d.join("mac").join("index.sqlite")).unwrap();
@@ -5735,7 +5681,7 @@ async fn a_nodes_own_models_win_over_the_synced_ones() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
 
   let said = model_settings(
@@ -5865,7 +5811,7 @@ async fn a_thread_keeps_the_model_it_last_ran_on_when_the_default_changes() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   let thread = chat_thread(&mut c, "PLAIN: hello").await;
   assert_eq!(of(&sent, "PLAIN")[0]["model"], "claude-first");

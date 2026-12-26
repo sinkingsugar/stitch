@@ -5,12 +5,19 @@
 //! node paired later, removed everywhere, and a removed node's suggests
 //! rotating it.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::{bind_on, free_port};
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use stitch_net::{BlobPolicy, Discovery, Net, NodeState, Peers, Policy, Ticket, bind};
+use stitch_net::{BlobPolicy, Net, NodeState, Peers, Policy, Ticket};
 use stitch_node::api::{Reply, Request, SecretInfo, SecretOp};
 use stitch_node::client::Client;
 use stitch_node::config::{AppsSettings, Config, ProviderConfig, ShellSettings};
@@ -138,14 +145,6 @@ fn answer(text: &str) -> String {
     ),
     ("message_stop", json!({"type": "message_stop"})),
   ])
-}
-
-fn free_port() -> u16 {
-  std::net::UdpSocket::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
 }
 
 fn config(data: &Path, name: &str, port: u16, anthropic: &str) -> Config {
@@ -296,7 +295,7 @@ async fn secrets_reach_shells_and_never_the_model() {
     .insert("OPENAI_API_KEY".into(), "secret:openai".into());
   c.save(&data).unwrap();
   home(&data, &d.join("home"));
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
 
   set(&mut c, "openai", value, None).await;
@@ -394,7 +393,7 @@ async fn env_written_during_a_turn_reaches_its_next_sessions() {
   let data = d.join("data");
   config(&data, "mbp", free_port(), &base);
   home(&data, &d.join("home"));
-  let node = stitch_node::start(&data).await.unwrap();
+  let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
   set(&mut c, "nexus", value, None).await;
 
@@ -438,9 +437,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
       },
     )
   };
-  let endpoint = bind(key.clone(), Discovery::Local, Some(port))
-    .await
-    .unwrap();
+  let endpoint = bind_on(&key, port).await;
   let net = Net::spawn(endpoint, Arc::new(state(Default::default())));
   let joined = net.join(ticket).await.unwrap();
   net.shutdown().await.unwrap();
@@ -448,7 +445,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
   let root = RecordRoot::init(&data.join("home"), repo.parse().unwrap(), Role::Home).unwrap();
   index().refresh(&root).unwrap();
   let roots = [(root.repo().clone(), root.clone())].into_iter().collect();
-  let endpoint = bind(key, Discovery::Local, Some(port)).await.unwrap();
+  let endpoint = bind_on(&key, port).await;
   let net = Net::spawn(endpoint, Arc::new(state(roots)));
   net
     .sync_with(joined.inviter.addr().unwrap(), root.repo())
@@ -481,13 +478,13 @@ async fn secrets_sync_sealed_to_every_node() {
   config(&mac, "mac", mac_port, &base);
   config(&pi, "pi", pi_port, &base);
   home(&phone, &d.join("phone-home"));
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let mut m = Client::connect(&mac).await.unwrap();
 
   // Entered once on the phone; the Mac has made its key by then (it saw a
@@ -526,7 +523,7 @@ async fn secrets_sync_sealed_to_every_node() {
     panic!()
   };
   join(&pi, "pi", pi_port, &ticket.parse().unwrap()).await;
-  let pi_node = stitch_node::start(&pi).await.unwrap();
+  let pi_node = restart(&pi).await;
   let mut r = Client::connect(&pi).await.unwrap();
   until("the Pi holds it", async || {
     sync(&mut r).await;

@@ -4,6 +4,9 @@
 //! connection is made again on the next call and the result says so; this
 //! device's key, authorized on the host.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 #[cfg(any(target_os = "ios", target_os = "visionos"))]
 fn main() {}
 
@@ -19,6 +22,7 @@ fn main() {
 
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 mod t {
+  use super::ports::free_port;
   use std::path::Path;
   use std::sync::{Arc, Mutex};
 
@@ -130,14 +134,6 @@ mod t {
       ),
       ("message_stop", json!({"type": "message_stop"})),
     ])
-  }
-
-  fn free_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-      .unwrap()
-      .local_addr()
-      .unwrap()
-      .port()
   }
 
   fn config(data: &Path, anthropic: &str) -> Config {

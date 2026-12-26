@@ -5,6 +5,10 @@
 //! its ten-minute rule, and a compacted thread starting from the earlier
 //! one's digest.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -850,14 +854,6 @@ async fn a_thread_being_updated_is_not_taken_by_the_sweep() {
   assert_eq!(row(&mut c, &one).await["digest"]["headline"], "One digest");
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
-}
-
-fn free_port() -> u16 {
-  std::net::TcpListener::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
 }
 
 /// A node stopped while digest work is pending (a turn just ended: its

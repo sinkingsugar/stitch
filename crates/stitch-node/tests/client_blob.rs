@@ -2,6 +2,10 @@
 //! `POST /_stitch/blob`, images only, and a message's images in the transcript.
 #![allow(dead_code)]
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -89,14 +93,6 @@ fn answer(text: &str) -> String {
     ),
     ("message_stop", json!({"type": "message_stop"})),
   ])
-}
-
-fn free_port() -> u16 {
-  std::net::TcpListener::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
 }
 
 fn setup(data: &Path, home: &Path, anthropic: &str, port: u16) {

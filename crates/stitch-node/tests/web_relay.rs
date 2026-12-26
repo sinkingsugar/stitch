@@ -17,6 +17,10 @@
 //! engine and `web_relay_over` are not built there).
 #![cfg(not(any(target_os = "ios", target_os = "visionos")))]
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,14 +41,6 @@ mod relay_support;
 use relay_support::*;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef01234567";
-
-fn free_port() -> u16 {
-  std::net::TcpListener::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
-}
 
 // ---------------------------------------------------------------------------
 // A node with the apps' token known, and a thread whose title carries it.

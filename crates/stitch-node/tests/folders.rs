@@ -3,24 +3,23 @@
 //! both ways, as files; text edited on both merges, and edits that overlap
 //! keep both versions.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::{bind_on, free_port};
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use stitch_net::{BlobPolicy, Discovery, Net, NodeState, Peers, Policy, Ticket, bind};
+use stitch_net::{BlobPolicy, Net, NodeState, Peers, Policy, Ticket};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
 use stitch_node::config::{AppsSettings, Config, FolderSettings};
 use stitch_records::{Author, Draft, kinds};
 use stitch_store::{BlobStore, Index, RecordRoot, Role};
-
-fn free_port() -> u16 {
-  std::net::UdpSocket::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
-}
 
 fn config(data: &Path, name: &str, port: u16) {
   Config {
@@ -62,9 +61,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
       },
     )
   };
-  let endpoint = bind(key.clone(), Discovery::Local, Some(port))
-    .await
-    .unwrap();
+  let endpoint = bind_on(&key, port).await;
   let net = Net::spawn(endpoint, Arc::new(state(Default::default())));
   let joined = net.join(ticket).await.unwrap();
   net.shutdown().await.unwrap();
@@ -72,7 +69,7 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &Ticket) {
   let root = RecordRoot::init(&data.join("home"), repo.parse().unwrap(), Role::Home).unwrap();
   index().refresh(&root).unwrap();
   let roots = [(root.repo().clone(), root.clone())].into_iter().collect();
-  let endpoint = bind(key, Discovery::Local, Some(port)).await.unwrap();
+  let endpoint = bind_on(&key, port).await;
   let net = Net::spawn(endpoint, Arc::new(state(roots)));
   net
     .sync_with(joined.inviter.addr().unwrap(), root.repo())
@@ -176,7 +173,7 @@ async fn a_folder_is_the_same_on_two_nodes() {
   drop(index);
 
   // A new folder syncs nothing until the user lets it.
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let mut m = Client::connect(&mac).await.unwrap();
   let (published, _, _, skipped) = folder_sync(&mut m, &key).await;
   assert!(!published);
@@ -194,13 +191,13 @@ async fn a_folder_is_the_same_on_two_nodes() {
     .refresh(&home)
     .unwrap();
 
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let mut m = Client::connect(&mac).await.unwrap();
   let Reply::Ticket(ticket) = m.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&linux, "linux", linux_port, &ticket.parse().unwrap()).await;
-  let linux_node = stitch_node::start(&linux).await.unwrap();
+  let linux_node = restart(&linux).await;
   let mut l = Client::connect(&linux).await.unwrap();
   l.request(&Request::Sync { peer: None }).await.unwrap();
 
