@@ -128,7 +128,7 @@ fn split(
   let idle = now.idle.checked_sub(prev.idle)?.min(total);
   let busy = 100. * (total - idle) as f64 / total as f64;
   // Linux process counters are in the same ticks as /proc/stat. Darwin
-  // reports process time in nanoseconds but host statistics in clock ticks.
+  // process times are converted from Mach ticks to ns at collection time.
   let capacity = if cfg!(target_os = "macos") {
     now.at.duration_since(prev.at).as_nanos() as f64 * now.cores as f64
   } else {
@@ -246,6 +246,12 @@ fn snapshot() -> Option<Snapshot> {
   use std::mem::{size_of, size_of_val};
   static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
   let at = Instant::now();
+  // proc_taskinfo uses Mach absolute ticks (not 1 ns on Apple Silicon).
+  // SAFETY: mach_timebase_info writes the numerator and denominator here.
+  let mut scale = libc::mach_timebase_info { numer: 0, denom: 0 };
+  if unsafe { libc::mach_timebase_info(&mut scale) } != 0 || scale.denom == 0 {
+    return None;
+  }
   let mut ticks = [0i32; 4];
   let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
   // SAFETY: HOST_CPU_LOAD_INFO writes four integers. Retain one send right
@@ -301,7 +307,12 @@ fn snapshot() -> Option<Snapshot> {
         Process {
           parent: info.pbsd.pbi_ppid as i32,
           start: info.pbsd.pbi_start_tvsec * 1_000_000 + info.pbsd.pbi_start_tvusec,
-          cpu: info.ptinfo.pti_total_user + info.ptinfo.pti_total_system,
+          cpu: ((u128::from(info.ptinfo.pti_total_user)
+            + u128::from(info.ptinfo.pti_total_system))
+            * u128::from(scale.numer)
+            / u128::from(scale.denom))
+          .try_into()
+          .ok()?,
         },
       ))
     })
@@ -323,6 +334,39 @@ fn snapshot() -> Option<Snapshot> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[cfg(target_os = "macos")]
+  #[test]
+  #[allow(unsafe_code)]
+  fn process_counters_match_the_process_clock() {
+    let clock = || {
+      let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+      };
+      // SAFETY: the OS writes a timespec to the supplied buffer.
+      assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) },
+        0
+      );
+      ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    };
+    let sampled = || snapshot().unwrap().processes[&(std::process::id() as i32)].cpu;
+    // Bracket both scans so concurrent tests and slow enumeration are OK.
+    let outer = clock();
+    let first = sampled();
+    let inner = clock();
+    while clock() - inner < 50_000_000 {
+      std::hint::spin_loop();
+    }
+    let lower = clock() - inner;
+    let delta = sampled() - first;
+    let upper = clock() - outer;
+    assert!(
+      (lower / 2..=upper * 2).contains(&delta),
+      "{lower}..{upper} ns, got {delta}"
+    );
+  }
+
   #[test]
   fn split_and_group_grandchildren_without_counting_external_work() {
     let at = Instant::now();
