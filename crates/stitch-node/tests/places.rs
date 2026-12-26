@@ -148,6 +148,8 @@ fn answer(text: &str) -> String {
 }
 
 fn setup(data: &Path, name: &str, home: &Path, anthropic: &str, port: u16) {
+  // Never among the checkouts of whoever runs the tests.
+  stitch_node::look_for_checkouts_in(data.join("no-checkouts"));
   let mut c = Config {
     node: Some(name.into()),
     discovery: Some("local".into()),
