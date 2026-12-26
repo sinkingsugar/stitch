@@ -122,6 +122,48 @@ export function Needs() {
   );
 }
 
+interface CpuNode {
+  node: string;
+  sample: null | { cores: number; working: number; busy: number; daemon: number; children: number; top: { thread: string; cpu: number }[] };
+}
+const pct = (n: number) => n > 0 && n < 0.1 ? "<0.1%" : `${+n.toFixed(1)}%`;
+
+export function NodeCpu() {
+  const [nodes, setNodes] = useState<CpuNode[]>([]);
+  useEffect(() => {
+    let stopped = false, pending = false;
+    async function read() {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const data = await src.live<{ nodes: CpuNode[] }>("cpu");
+        if (!stopped) setNodes(data.nodes ?? []);
+      } catch {
+        // Older nodes lack this read. Never leave a stale busy bar on screen.
+        if (!stopped) setNodes([]);
+      } finally { pending = false; }
+    }
+    void read();
+    const timer = setInterval(read, 5000);
+    document.addEventListener("visibilitychange", read);
+    return () => { stopped = true; clearInterval(timer); document.removeEventListener("visibilitychange", read); };
+  }, []);
+  if (!nodes.length) return null;
+  const titles = new Map(threads.value.map(t => [t.id, titleOf(t)]));
+  return <Section title="Node CPU" sub="100% = all logical CPUs">
+    <div class="cpu-grid">{nodes.map(({ node, sample: s }) => {
+      if (!s) return <div key={node}><b>{node}</b> <span class="meta">unavailable</span></div>;
+      const other = Math.max(0, s.busy - s.daemon - s.children);
+      return <div key={node}>
+        <div class="cpu-head"><b>{node}</b><span class="meta">{s.cores} CPUs · {s.working} working</span><strong>{pct(s.busy)}</strong></div>
+        <div class="cpu-bar" aria-hidden="true"><i style={{ width: `${s.daemon}%` }} /><i style={{ width: `${s.children}%` }} /><i style={{ width: `${other}%` }} /></div>
+        <div class="cpu-key meta"><span>Daemon {pct(s.daemon)}</span><span>Children {pct(s.children)}</span><span title="Other host load, including processes missed between samples">Other {pct(other)}</span></div>
+        {s.top.map(t => <div class="cpu-thread meta" key={t.thread}>{pct(t.cpu)} <TLink id={t.thread}>{titles.get(t.thread) || t.thread}</TLink></div>)}
+      </div>;
+    })}</div>
+  </Section>;
+}
+
 export function Working() {
   const working = threads.value.filter((t) => t.state === "working");
   const j = H.jobs.value;
@@ -397,6 +439,7 @@ export function Home({ lead }: { lead?: preact.ComponentChildren } = {}) {
       <div class="homebody">
         {H.liveError.value && <div class="err" onClick={() => (H.liveError.value = null)}>{H.liveError.value}</div>}
         <Needs />
+        <NodeCpu />
         <Working />
         <Scheduled />
         <Loose />

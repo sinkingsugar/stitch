@@ -328,6 +328,7 @@
     // started, or with `all` every detached thread the node knows).
     threads: function (o) { return read('threads', o); },
     jobs: function (o) { return read('jobs', o); },
+    cpu: function () { return read('cpu'); },
     attention: function () { return read('attention'); },
     // {all}: every node's schedules and self-wakes, the soonest due
     // first (with `all`, the ended ones too).
