@@ -128,8 +128,8 @@ restart; ordinary client chats do not have the same restart behavior.
 
 | Command | Purpose |
 |---|---|
-| `auth login <provider> [--file]` | Subscription sign-in (`anthropic`, `openai`, `grok`) or GitHub device sign-in (`github`) |
-| `auth logout <provider>` | Remove local sign-in; API keys are separate |
+| `auth login <provider> [--file] [--remote]` | Subscription sign-in (`anthropic`, `openai`, `grok`), Antigravity (`antigravity`), GitHub device sign-in (`github`), or Gmail BYO OAuth (`gmail`, `--client-json <path>`, `--alias <name>`) |
+| `auth logout <provider>` | Remove local sign-in; for `gmail`, removes the synced account and revokes at Google (`--account <email-or-alias>`, `--no-revoke`) |
 | `auth status [provider]` | Inspect sign-in without printing tokens |
 | `key set <provider> [--file]` | Read an API key without echo, or from stdin; alias for a provider-named secret |
 | `key rm <provider>` | Remove provider secret |

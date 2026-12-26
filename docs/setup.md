@@ -17,6 +17,7 @@ The [command overview](commands.md), [full CLI help](cli.md),
 - [5. MCP servers](#5-mcp-servers)
 - [5a. Otter tools](#5a-tools-written-in-otter)
 - [5b. Your iPhone, over USB](#5b-your-iphone-over-usb)
+- [5c. Gmail](#5c-gmail)
 - [6. Per-thread tool and skill sets](#6-tool-and-skill-sets-per-thread)
 - [7. Places and folder-file sync](#7-places-settings-and-skills-of-a-folder-or-checkout)
 - [8. Shared Mail.app tools example](#8-worked-example-mail-with-mailapp-on-the-mac-and-from-other-nodes)
@@ -1182,6 +1183,142 @@ enabled = false   # default: on where usbmuxd is; no skill and no tools without
 ```
 
 `stitch thread tools last -phone` turns it off for a thread.
+
+## 5c. Gmail
+
+Stitch includes a built-in `gmail` skill (nine lazy Otter tools:
+`gmail_accounts`, `gmail_search`, `gmail_get`, `gmail_labels`, `gmail_draft`,
+`gmail_modify`, `gmail_trash`, `gmail_send`, `gmail_reply`). Once you sign in
+on any one device — desktop CLI or the iOS/visionOS app — both the OAuth client
+and your account refresh tokens sync sealed across all your paired nodes, so
+agents can use Gmail from any machine (including your phone).
+
+### Why you bring your own Google Cloud OAuth client
+
+Google classifies `gmail.*` scopes as **Restricted Scopes**: shipping a single
+shared client ID inside a public open-source app requires Google App
+Verification and an annual paid CASA security audit. Creating your own Google
+Cloud **Desktop app** OAuth client takes about two minutes, is free, needs no
+CASA audit, and gives you your own API quota. You only configure it once.
+
+### 1. Create a Google Cloud Desktop OAuth client (once)
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create
+   (or select) a project.
+2. **Enable the Gmail API:** go to **APIs & Services → Library**, search for
+   **Gmail API**, and click **Enable**.
+3. **Configure the OAuth consent screen:** go to **Google Auth Platform →
+   Overview / Branding & Audience** (or **APIs & Services → OAuth consent
+   screen**):
+   - **Personal Gmail (`@gmail.com`) or mixing multiple domains/accounts:**
+     choose **External**, fill in an app name and your email, add your Gmail
+     address(es) under **Test users**, and click **Publish App** (move status
+     from *Testing* to *Production*). If you leave an External app in *Testing*,
+     only listed Test users can sign in and Google expires refresh tokens after
+     7 days. Once published, **one** OAuth client works for any Gmail or Google
+     Workspace address you sign in to (it does not have to belong to the same
+     Google account that created the project). Because it is your own unverified
+     personal app, Google shows a one-time "Google hasn't verified this app"
+     screen on sign-in — click **Advanced → Go to `<app name>` (unsafe)**.
+   - **Google Workspace (`@yourdomain.com`, single org only):** choose
+     **Internal** — permanent refresh tokens with no unverified-app warning, but
+     only accounts inside that same Workspace organization can sign in.
+4. **Create the client:** go to **Clients → Create Client** (or **Credentials →
+   Create Credentials → OAuth client ID**):
+   - Application type: **Desktop app** (not *Web application* — Google allows
+     `http://127.0.0.1:<port>` loopback redirects automatically for Desktop
+     clients, with no redirect URIs to configure).
+   - Click **Download JSON** (`client_secret_*.json`) — or copy the **Client
+     ID** and **Client secret** directly.
+
+### 2. Sign in (desktop CLI or iOS/visionOS app)
+
+Sign in once on whichever device is handy; credentials sync sealed to every
+paired node.
+
+**Desktop CLI (macOS / Linux):**
+
+```sh
+# First account: pass the downloaded client_secret_*.json (or omit --client-json
+# to paste the JSON or enter Client ID + Secret interactively).
+stitch auth login gmail --client-json ~/Downloads/client_secret_….json --alias personal
+
+# Additional accounts reuse the saved OAuth client:
+stitch auth login gmail --alias work
+
+# Over SSH / on a headless machine without port forwarding:
+# opens the URL in any browser, then you paste back the http://127.0.0.1:… callback URL.
+stitch auth login gmail --remote --alias work
+```
+
+`stitch auth login gmail` starts a temporary loopback listener on
+`127.0.0.1:<port>` with PKCE S256, prints the Google sign-in URL, exchanges the
+code once the browser redirects, and saves the account to the running node.
+Pass `--file` to store secrets in an owner-only file instead of the OS
+keychain.
+
+**iOS / visionOS app:**
+
+1. Open **Settings → Accounts → Gmail**.
+2. Under **OAuth Client**, tap **Import client JSON…** to pick the downloaded
+   `client_secret_*.json` file, or tap **Paste JSON or enter manually…** to
+   paste the JSON or enter the Client ID and Client Secret directly.
+3. Optionally enter an alias (for example `personal` or `work`) and tap
+   **Sign in with Google**. Safari opens in-app, catches the loopback callback
+   automatically, and syncs the account sealed to your other paired nodes.
+
+### 3. Verify, re-authenticate, and sign out
+
+```sh
+stitch auth status gmail
+stitch auth logout gmail                          # when only one account is signed in
+stitch auth logout gmail --account work           # by email or alias when multiple exist
+stitch auth logout gmail --account work --no-revoke
+```
+
+- `auth status gmail` lists each signed-in email, alias, and whether any
+  account needs re-authentication (without printing or refreshing tokens).
+- `auth logout gmail` removes the account from this node and all synced nodes
+  and calls Google's token revocation endpoint (unless `--no-revoke`). In the
+  iOS/visionOS app, swipe or tap **Sign Out** in **Settings → Accounts →
+  Gmail**.
+- If Google revokes or expires a refresh token (`invalid_grant`), Stitch marks
+  the account as needing re-authentication (`stitch auth status gmail` and
+  `gmail_accounts` report it, and iOS shows a **Re-authenticate** button).
+  Sign in again with the same account to clear it.
+
+### How agents use it and safety
+
+- **Lazy skill:** the `gmail` tools add no prompt overhead until a thread needs
+  email; the agent calls `read_skill("gmail")` and invokes the tools via
+  `Tool.Call` inside `otter_run` (multiple read calls can run in one step).
+  Turn it off for a thread with `stitch thread skills last -gmail`.
+- **Multiple accounts:** when one account is signed in, `account` may be
+  omitted. With multiple accounts, the agent passes the email or alias from
+  `gmail_accounts`, and every result names the account used.
+- **Approvals & read-only threads:** `gmail_accounts` runs without asking.
+  Write tools (`gmail_draft`, `gmail_modify`, `gmail_trash`, `gmail_send`,
+  `gmail_reply`) are refused in read-only threads and ask for approval with the
+  account, resolved recipients (`gmail_reply` inspects the original message
+  first to show exact `To`/`Cc`/`Subject`), subject, and body preview.
+  `gmail_modify` refuses adding `TRASH` or `SPAM` so deletion goes through
+  reversible `gmail_trash`.
+- **Credential isolation & prompt-injection fencing:** `gmail.client` and
+  `gmail.<hash>` are managed sealed secrets — inaccessible to
+  `stitch secret get`, `.stitch/settings.toml`, and MCP env, with refresh
+  tokens, client secrets, and short-lived access tokens auto-redacted from all
+  tool output and logs. Untrusted email headers, snippets, bodies, and
+  attachment names are fenced between `<<<UNTRUSTED_EMAIL_DATA>>>` and
+  `<<<END_UNTRUSTED_EMAIL_DATA>>>`.
+
+### Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `redirect_uri_mismatch` during Google sign-in | OAuth client was created as *Web application* instead of **Desktop app**. Create a **Desktop app** client and re-import it. |
+| `Access blocked` / `403 access_denied` on sign-in | OAuth consent screen is in *Testing* and your Gmail address is not listed under **Test users**, or the **Gmail API** is not enabled on that project. |
+| Account asks to re-authenticate every 7 days | External OAuth consent screen is still in *Testing*. Click **Publish App** (Production) in Google Auth Platform → Audience, then sign in once more. |
+| `multiple Gmail accounts are signed in; specify account` | Pass the email address or alias (`--account` on `logout`, or `account` in tool calls). |
 
 ## 6. Tool and skill sets per thread
 

@@ -178,8 +178,9 @@ Skills are `skills/<name>/SKILL.md` in the home workspace, with a `name` and
 `description` header; threads see the list and read a skill when a task fits
 it. When the files change, a running thread gets them with your next message.
 Stitch has skills of its own (`apps`, `leadsheet`, `google-flights`,
-`otter`), read with `read_skill`; one of yours of the same
-name replaces it.
+`gmail`, `otter`, `youtube`, `browser`, `desktop`, `phone`), read with
+`read_skill`; one of yours of the same name replaces it. Setting up Gmail:
+[setup §5c](setup.md#5c-gmail).
 User-level files and skills of other agents (`~/.claude`, `~/.codex`) are not
 read: they name tools Stitch does not have.
 

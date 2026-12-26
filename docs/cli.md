@@ -56,6 +56,7 @@ Commands:
   invite        Show a pairing ticket (QR code and text) for a new node
   join          Join the user's nodes with a ticket from `stitch invite`
   sync          Sync with every known node now, or with one
+  cp            Copy a file or directory directly between Stitch nodes (independent of git and synced folders). Either side may be a local path or `<node>:<path>` [alias: transfer]
   id            Print this node's endpoint ID
   identity      This node's v2 identity (Peer identity v2): its node ID and bundle fingerprint (made on first use), and the fleet it pinned, if any
   fleet         The fleet (Peer identity v2): genesis, enrollment, admins, rotation, revocation, the legacy list. The user's alone: refused from a thread's process
@@ -64,6 +65,7 @@ Commands:
   browser       The user's own Chrome through Stitch's extension, and the headless Chromium the web tools drive
   memory        Memory: what was said and seen, recalled across conversations
   guest         The Linux guest (an ephemeral Alpine VM in headless Chrome, the shell tools' host `linux`): its plugin, installed with consent
+  phone         Your iPhone, plugged into this computer: what it needs before agents can use it (their `phone` skill)
   folder        Folders outside git: the same `~` path is the same folder on every node; these join or part others
   new           Write a new record and print its ID
   show          Print a record and its derived status
@@ -2152,9 +2154,12 @@ Usage: stitch model [OPTIONS] <COMMAND>
 Commands:
   ls       The models with prices, and what you set
   default  The default model, for every node (alone: says it); a node's `config.toml` `default_model` wins on it, a project's `.stitch/settings.toml` `[models] default` in it
-  quick    The quick model agents spawn quick work on (`model: "quick"`), for every node (alone: says it); a node's `quick_model` wins on it, `[models] quick` of a project in it
+  quick    The quick model agents spawn quick work on (`model: "quick"`), for every node (alone: says it); a node's `quick_model` wins on it, `[models] quick` of a project in it. Several models make a pool, as for the default
+  utility  The utility model the node itself uses for housekeeping (titles, digests, memory gists); unset: the light tier beside the default, else the quick model
+  stats    How spawned threads' models were chosen (inherited, quick, default, named) and what they did: threads, steps, output tokens, cost
   set      Set what is given for models matching a pattern (`*` matches anything): `stitch model set 'anthropic/claude-fable-*' --reserved`
   rm       Remove the settings of a pattern
+  local    Local chat models this node runs (design §2.36): GGUF files and their manifests (`<data>/local/<name>.toml`), as `local/<name>`
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2181,9 +2186,63 @@ Options:
 #### `stitch model default`
 
 ```text
-The default model, for every node (alone: says it); a node's `config.toml` `default_model` wins on it, a project's `.stitch/settings.toml` `[models] default` in it
+The default model, for every node (alone: says it); a node's `config.toml` `default_model` wins on it, a project's `.stitch/settings.toml` `[models] default` in it.
 
-Usage: stitch model default [OPTIONS] [MODEL]
+Several models make a pool: each new thread draws one in turn (every model once before any comes again) and keeps it.
+
+Usage: stitch model default [OPTIONS] [MODEL]...
+
+Arguments:
+  [MODEL]...
+          `provider/model`; several: a pool
+
+Options:
+      --data <DATA>
+          The node's data directory
+
+          [env: STITCH_DATA]
+
+      --unset
+
+
+      --root <ROOT>
+          The record root for record commands (default: the home workspace)
+
+          [env: STITCH_ROOT]
+
+      --node <NODE>
+          Overrides the node name from config.toml
+
+          [env: STITCH_NODE]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+#### `stitch model quick`
+
+```text
+The quick model agents spawn quick work on (`model: "quick"`), for every node (alone: says it); a node's `quick_model` wins on it, `[models] quick` of a project in it. Several models make a pool, as for the default
+
+Usage: stitch model quick [OPTIONS] [MODEL]...
+
+Arguments:
+  [MODEL]...  `provider/model`; several: a pool
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --unset
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch model utility`
+
+```text
+The utility model the node itself uses for housekeeping (titles, digests, memory gists); unset: the light tier beside the default, else the quick model
+
+Usage: stitch model utility [OPTIONS] [MODEL]
 
 Arguments:
   [MODEL]  `provider/model`
@@ -2196,19 +2255,16 @@ Options:
   -h, --help         Print help
 ```
 
-#### `stitch model quick`
+#### `stitch model stats`
 
 ```text
-The quick model agents spawn quick work on (`model: "quick"`), for every node (alone: says it); a node's `quick_model` wins on it, `[models] quick` of a project in it
+How spawned threads' models were chosen (inherited, quick, default, named) and what they did: threads, steps, output tokens, cost
 
-Usage: stitch model quick [OPTIONS] [MODEL]
-
-Arguments:
-  [MODEL]  `provider/model`
+Usage: stitch model stats [OPTIONS]
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
-      --unset
+      --days <DAYS>  How far back to look [default: 30]
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
@@ -2243,6 +2299,133 @@ Usage: stitch model rm [OPTIONS] <PATTERN>
 
 Arguments:
   <PATTERN>
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch model local`
+
+```text
+Local chat models this node runs (design §2.36): GGUF files and their manifests (`<data>/local/<name>.toml`), as `local/<name>`
+
+Usage: stitch model local [OPTIONS] <COMMAND>
+
+Commands:
+  add     Adds a model: a GGUF file here (its first shard), or an https URL downloaded into `<data>/local/files/`
+  ls      This node's local models, from their manifests and headers (nothing is loaded)
+  show    A model's manifest and what its file's header says
+  rm      Removes a model's manifest; `--files` also deletes the files this node downloaded for it (never a file it was pointed at)
+  unload  Ends the local engine now (the node's next request starts it again)
+  retry   Lifts a model's quarantine (its engine crashed twice)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+##### `stitch model local add`
+
+```text
+Adds a model: a GGUF file here (its first shard), or an https URL downloaded into `<data>/local/files/`
+
+Usage: stitch model local add [OPTIONS] <NAME> <SOURCE>
+
+Arguments:
+  <NAME>    Its name: `local/<name>`
+  <SOURCE>  The GGUF file or URL
+
+Options:
+      --data <DATA>                  The node's data directory [env: STITCH_DATA]
+      --mmproj <MMPROJ>              Its vision projector (a file or URL), for images
+      --drafter <DRAFTER>            A draft model for speculative decoding (a DFlash GGUF made for this model, a file or URL): faster generation, the same output. Its settings (`n_max`, `p_min`, `gpu_layers`, `sampling`) are the manifest's `[drafter]` table
+      --root <ROOT>                  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --context <CONTEXT>            The context window guaranteed (default 16384, at most the model's)
+      --node <NODE>                  Overrides the node name from config.toml [env: STITCH_NODE]
+      --gpu-layers <GPU_LAYERS>      `auto` (fitted to free memory), `all`, or a count
+      --capabilities <CAPABILITIES>  Declared capabilities: tools, images, reasoning (comma-separated)
+      --force                        Replace a manifest of that name
+  -h, --help                         Print help
+```
+
+##### `stitch model local ls`
+
+```text
+This node's local models, from their manifests and headers (nothing is loaded)
+
+Usage: stitch model local ls [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+##### `stitch model local show`
+
+```text
+A model's manifest and what its file's header says
+
+Usage: stitch model local show [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+##### `stitch model local rm`
+
+```text
+Removes a model's manifest; `--files` also deletes the files this node downloaded for it (never a file it was pointed at)
+
+Usage: stitch model local rm [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --files
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+##### `stitch model local unload`
+
+```text
+Ends the local engine now (the node's next request starts it again)
+
+Usage: stitch model local unload [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+##### `stitch model local retry`
+
+```text
+Lifts a model's quarantine (its engine crashed twice)
+
+Usage: stitch model local retry [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
@@ -2446,8 +2629,8 @@ Subscription sign-in (Anthropic, OpenAI/Codex, Grok; Google Antigravity through 
 Usage: stitch auth [OPTIONS] <COMMAND>
 
 Commands:
-  login   Sign in: a subscription (`anthropic`, `openai`, `grok`: a browser sign-in URL, then the local callback; `--remote` on a headless or remote node), `antigravity` (Google's `agy` signs in: a URL to open anywhere, then the code pasted here; works over SSH), or `github` (a code to enter at github.com/login/device)
-  logout  Remove the local subscription session (API keys are separate). `antigravity`: says how (agy's sign-in is agy's: its `/logout`)
+  login   Sign in: a subscription (`anthropic`, `openai`, `grok`: a browser sign-in URL, then the local callback; `--remote` on a headless or remote node), `antigravity` (Google's `agy` signs in: a URL to open anywhere, then the code pasted here; works over SSH), `github` (a code to enter at github.com/login/device), or `gmail` (BYO Google Cloud Desktop OAuth client; synced sealed across your devices)
+  logout  Remove the local subscription session (API keys are separate). `antigravity`: says how (agy's sign-in is agy's: its `/logout`). `gmail`: removes the synced account (use `--account` when more than one is signed in) and revokes its token at Google unless `--no-revoke`
   status  Show local sign-in state without printing or refreshing tokens
   help    Print this message or the help of the given subcommand(s)
 
@@ -2461,7 +2644,7 @@ Options:
 #### `stitch auth login`
 
 ```text
-Sign in: a subscription (`anthropic`, `openai`, `grok`: a browser sign-in URL, then the local callback; `--remote` on a headless or remote node), `antigravity` (Google's `agy` signs in: a URL to open anywhere, then the code pasted here; works over SSH), or `github` (a code to enter at github.com/login/device)
+Sign in: a subscription (`anthropic`, `openai`, `grok`: a browser sign-in URL, then the local callback; `--remote` on a headless or remote node), `antigravity` (Google's `agy` signs in: a URL to open anywhere, then the code pasted here; works over SSH), `github` (a code to enter at github.com/login/device), or `gmail` (BYO Google Cloud Desktop OAuth client; synced sealed across your devices)
 
 Usage: stitch auth login [OPTIONS] <PROVIDER>
 
@@ -2469,18 +2652,20 @@ Arguments:
   <PROVIDER>
 
 Options:
-      --data <DATA>  The node's data directory [env: STITCH_DATA]
-      --file         Store tokens in an owner-only file instead of the keychain
-      --remote       No local callback: open the URL in a browser anywhere, then paste back the localhost URL it ended on (the page fails to load; that is expected). For a headless node or over SSH, without port forwarding
-      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
-      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
-  -h, --help         Print help
+      --data <DATA>                The node's data directory [env: STITCH_DATA]
+      --file                       Store tokens in an owner-only file instead of the keychain
+      --remote                     No local callback: open the URL in a browser anywhere, then paste back the localhost URL it ended on (the page fails to load; that is expected). For a headless node or over SSH, without port forwarding
+      --root <ROOT>                The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --client-json <CLIENT_JSON>  For `gmail`: path to Google Cloud Console's downloaded Desktop OAuth `client_secret_*.json` file (remembered and synced across devices)
+      --node <NODE>                Overrides the node name from config.toml [env: STITCH_NODE]
+      --alias <ALIAS>              For `gmail`: optional short alias for this account (e.g. `personal`, `work`)
+  -h, --help                       Print help
 ```
 
 #### `stitch auth logout`
 
 ```text
-Remove the local subscription session (API keys are separate). `antigravity`: says how (agy's sign-in is agy's: its `/logout`)
+Remove the local subscription session (API keys are separate). `antigravity`: says how (agy's sign-in is agy's: its `/logout`). `gmail`: removes the synced account (use `--account` when more than one is signed in) and revokes its token at Google unless `--no-revoke`
 
 Usage: stitch auth logout [OPTIONS] <PROVIDER>
 
@@ -2488,10 +2673,12 @@ Arguments:
   <PROVIDER>
 
 Options:
-      --data <DATA>  The node's data directory [env: STITCH_DATA]
-      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
-      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
-  -h, --help         Print help
+      --account <ACCOUNT>  For `gmail`: email address or alias to sign out (required when more than one Gmail account is signed in)
+      --data <DATA>        The node's data directory [env: STITCH_DATA]
+      --no-revoke          For `gmail`: remove locally and from synced nodes without calling Google's revocation endpoint
+      --root <ROOT>        The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>        Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help               Print help
 ```
 
 #### `stitch auth status`
@@ -2982,6 +3169,25 @@ Arguments:
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+### `stitch cp`
+
+```text
+Copy a file or directory directly between Stitch nodes (independent of git and synced folders). Either side may be a local path or `<node>:<path>`
+
+Usage: stitch cp [OPTIONS] <FROM> <TO>
+
+Arguments:
+  <FROM>  Source file or directory (`path` or `<node>:<path>`)
+  <TO>    Destination path or directory (`path` or `<node>:<path>`)
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+  -f, --force        Overwrite existing destination files [alias: --overwrite]
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
@@ -3793,6 +3999,84 @@ Options:
       --root <ROOT>      The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>      Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help             Print help
+```
+
+### `stitch phone`
+
+```text
+Your iPhone, plugged into this computer: what it needs before agents can use it (their `phone` skill)
+
+Usage: stitch phone [OPTIONS] <COMMAND>
+
+Commands:
+  doctor          What a phone on USB still needs before Stitch can use it, and how to put it right. Changes nothing
+  list            The iPhones on USB
+  developer-mode  Make the Developer Mode switch show in the phone's Settings (it stays off until you turn it on there)
+  image           Install Apple's developer image on the phone, signed for it by Apple's server (it is sent the phone's hardware identifiers)
+  help            Print this message or the help of the given subcommand(s)
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch phone doctor`
+
+```text
+What a phone on USB still needs before Stitch can use it, and how to put it right. Changes nothing
+
+Usage: stitch phone doctor [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch phone list`
+
+```text
+The iPhones on USB
+
+Usage: stitch phone list [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch phone developer-mode`
+
+```text
+Make the Developer Mode switch show in the phone's Settings (it stays off until you turn it on there)
+
+Usage: stitch phone developer-mode [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch phone image`
+
+```text
+Install Apple's developer image on the phone, signed for it by Apple's server (it is sent the phone's hardware identifiers)
+
+Usage: stitch phone image [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --from <FROM>  An unpacked iOS developer image (its `Restore` directory). Without it, Xcode's, on a Mac that has it
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
 ```
 
 ### `stitch folder`
