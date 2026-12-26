@@ -616,6 +616,11 @@ pub(crate) async fn tool(
         let wake = i.wake != Some(false);
         let (node, sent) = send(&s, Some(&thread), &to, &i.message, wake, i.interject).await?;
         let how = match (i.interject, sent) {
+          (false, Sent::Passed) => {
+            return Ok(format!(
+              "Queued for forwarding to thread {to} on {node}. Delivery and turn start are not confirmed."
+            ));
+          }
           (false, _) => String::new(),
           (true, sent) => format!(": {}", sent.said()),
         };
@@ -6085,6 +6090,35 @@ mod tests {
     let node = crate::start(&data).await.unwrap();
     let s = node.shared().clone();
     (dir, node, s, root)
+  }
+
+  #[tokio::test]
+  async fn plain_remote_send_acknowledges_only_forwarding() {
+    let (_dir, node, s, root) = test_wait_node().await;
+    let peer: NodeName = "remote".parse().unwrap();
+    let draft = Draft::new(kinds::THREAD, Author::node(peer.clone())).unwrap();
+    let target = root.publish(&peer, draft).unwrap().id;
+    s.state().index.lock().unwrap().refresh(&root).unwrap();
+    for wake in [true, false] {
+      let result = tool(
+        Arc::downgrade(&s),
+        "2026-01-01T120000Z-local-abcd".parse().unwrap(),
+        "call".into(),
+        "send".into(),
+        serde_json::json!({"thread": target, "message": "hello", "wake": wake}),
+        String::new(),
+        None,
+      )
+      .await;
+      let text = result.output;
+      assert!(result.ok, "{text}");
+      assert!(
+        text.contains("Queued for forwarding") && text.contains("not confirmed"),
+        "{text}"
+      );
+      assert!(!text.contains("Its reply"), "{text}");
+    }
+    node.stop().await.unwrap();
   }
 
   fn publish_for_test(s: &Shared, root: &stitch_store::RecordRoot, draft: Draft) -> RecordId {

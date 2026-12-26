@@ -5728,13 +5728,45 @@ mod tests {
     };
     queue("FIRING", "schedule x", opts);
     queue("AFTER-IT", "user", TurnOpts::default());
+    // Plain sends arriving in successive syncs. The durable claims prevent
+    // replay, so the waiting turns themselves must survive a clean stop.
+    let peer: stitch_records::NodeName = "remote".parse().unwrap();
+    let sender: RecordId = "2026-01-01T120000Z-remote-abcd".parse().unwrap();
+    for (message, wake) in [("REMOTE-FIRST", true), ("REMOTE-SECOND", false)] {
+      let draft = Draft::new(kinds::ASSIGNMENT, Author::user(peer.clone()))
+        .unwrap()
+        .field("node", me.as_str())
+        .unwrap()
+        .field("thread", thread.as_str())
+        .unwrap()
+        .field("continue", true)
+        .unwrap()
+        .field("goal", message)
+        .unwrap()
+        .field("wake", wake)
+        .unwrap()
+        .reference("thread", Ref::to(thread.clone()))
+        .unwrap()
+        .reference("reports-to", Ref::to(sender.clone()))
+        .unwrap();
+      let id = root.publish(&peer, draft).unwrap().id;
+      s.state().index.lock().unwrap().refresh(&root).unwrap();
+      crate::weave::claim_all(&s).await;
+      assert_eq!(
+        index()
+          .sources(kinds::CLAIM, "claims", &id, None)
+          .unwrap()
+          .len(),
+        1
+      );
+    }
     tokio::time::sleep(Duration::from_millis(200)).await;
     node.stop().await.unwrap();
     assert!(sent.lock().unwrap().is_empty());
 
     let mut kept: Vec<Value> =
       serde_json::from_str(&index().local(KEPT_TURNS).unwrap().unwrap()).unwrap();
-    assert_eq!(kept.len(), 2);
+    assert_eq!(kept.len(), 4);
     let firing = kept.iter().find(|t| t["message"] == "FIRING").unwrap();
     let read = KeptTurn::read(firing).unwrap();
     assert_eq!(read.opts.profile, Some(profile));
@@ -5751,8 +5783,14 @@ mod tests {
       .unwrap();
 
     let node = crate::start(&data).await.unwrap();
+    crate::weave::claim_all(node.shared()).await;
+    let replies = || {
+      index()
+        .sources(kinds::REPORT, "reports-to", &sender, None)
+        .unwrap()
+    };
     for _ in 0..100 {
-      if sent.lock().unwrap().len() >= 3 {
+      if replies().len() >= 2 {
         break;
       }
       tokio::time::sleep(Duration::from_millis(100)).await;
@@ -5764,7 +5802,19 @@ mod tests {
       messages.last().unwrap().to_string()
     };
     // The firing's second step never came: past its own budget.
-    assert_eq!(calls.len(), 3, "{calls:#?}");
+    assert_eq!(calls.len(), 5);
+    assert!(last(3).contains("REMOTE-FIRST"), "{}", last(3));
+    assert!(last(4).contains("REMOTE-SECOND"), "{}", last(4));
+    let reports = replies();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(
+      reports
+        .iter()
+        .filter(|r| r.fields.get("wake") == Some(&Value::Bool(false)))
+        .count(),
+      1
+    );
+    assert!(reports.iter().all(|r| r.fields["outcome"] == "done"));
     assert!(last(0).contains("THE-GOAL"), "{}", last(0));
     assert!(last(1).contains("FIRING"), "{}", last(1));
     assert!(last(2).contains("AFTER-IT"), "{}", last(2));
