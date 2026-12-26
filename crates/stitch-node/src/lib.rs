@@ -105,6 +105,8 @@ mod weave;
 pub mod web;
 mod window;
 
+#[doc(hidden)]
+pub use checkout::look_in as look_for_checkouts_in;
 pub use error::Error;
 pub use node::{
   NodeHandle, NodeLock, RESTARTING_FOR, Restart, Supervision, THREAD_FOLDERS, lock_wait,

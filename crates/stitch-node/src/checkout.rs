@@ -74,15 +74,20 @@ pub(crate) async fn find_only(s: &Arc<Shared>, place: &Place) -> Result<bool> {
   let places = s.places();
   let label = place.label(&node, &places);
   let project = places.projects.iter().find(|p| &p.repo == repo).cloned();
-  let home = std::env::var_os("HOME").map(PathBuf::from);
+  let home = home();
   let parents = parents(&s.known_checkouts(), home.as_deref());
   let names = names(project.as_ref());
   let (r, projects, ps) = (repo.clone(), places.projects.clone(), parents);
   let found = tokio::task::spawn_blocking(move || {
-    if let Some(top) = find(&ps, &names, |co| holds(co, &r, &projects)) {
-      return Ok(top);
-    }
-    Err(find(&ps, &names, |co| recreates(co, &r, &projects)))
+    // Each checkout asked of git once: there may be hundreds.
+    let mut recreated = None;
+    let held = find(&ps, &names, |co| {
+      if recreated.is_none() && recreates(co, &r, &projects) {
+        recreated = Some(co.top.clone());
+      }
+      holds(co, &r, &projects)
+    });
+    held.ok_or(recreated)
   })
   .await
   .unwrap_or(Err(None));
@@ -133,17 +138,22 @@ pub(crate) async fn ensure(
   let places = s.places();
   let label = place.label(&node, &places);
   let project = places.projects.iter().find(|p| &p.repo == repo).cloned();
-  let home = std::env::var_os("HOME").map(PathBuf::from);
+  let home = home();
   let parents = parents(&s.known_checkouts(), home.as_deref());
   let names = names(project.as_ref());
   let (r, projects, ps) = (repo.clone(), places.projects.clone(), parents.clone());
   // Its checkout; else, to say so, a repository re-created from a new
   // first commit at its origin, which only the user binds to it.
   let found = tokio::task::spawn_blocking(move || {
-    if let Some(top) = find(&ps, &names, |co| holds(co, &r, &projects)) {
-      return Ok(top);
-    }
-    Err(find(&ps, &names, |co| recreates(co, &r, &projects)))
+    // Each checkout asked of git once: there may be hundreds.
+    let mut recreated = None;
+    let held = find(&ps, &names, |co| {
+      if recreated.is_none() && recreates(co, &r, &projects) {
+        recreated = Some(co.top.clone());
+      }
+      holds(co, &r, &projects)
+    });
+    held.ok_or(recreated)
   })
   .await
   .unwrap_or(Err(None));
@@ -245,6 +255,24 @@ pub(crate) async fn ensure(
   Ok(())
 }
 
+/// Tests: looked in instead of the home directory (`look_in`).
+static LOOK_IN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Tests: unseen checkouts are looked for in `home`, not among the
+/// developer's own (hundreds, asked of git one by one). The first says.
+#[doc(hidden)]
+pub fn look_in(home: PathBuf) {
+  let _ = LOOK_IN.set(home);
+}
+
+/// The user's home directory, whose usual folders hold checkouts.
+fn home() -> Option<PathBuf> {
+  LOOK_IN
+    .get()
+    .cloned()
+    .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+}
+
 /// Where to look for a project's checkout and where a clone goes: the
 /// parents of the checkouts known here, the most used first, then the
 /// usual folders in the home directory, then the home directory.
@@ -321,12 +349,12 @@ fn clone_name(project: &Project) -> String {
 fn find(
   parents: &[PathBuf],
   names: &[String],
-  is_it: impl Fn(&Checkout) -> bool,
+  mut is_it: impl FnMut(&Checkout) -> bool,
 ) -> Option<PathBuf> {
-  let check = |dir: &Path| {
+  let mut check = |dir: &Path| {
     Checkout::of(dir)
       .filter(|co| co.top == std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()))
-      .filter(&is_it)
+      .filter(&mut is_it)
       .map(|co| co.top)
   };
   let mut tried = Vec::new();
