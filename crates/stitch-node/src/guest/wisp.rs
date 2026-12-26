@@ -207,6 +207,14 @@ pub(crate) async fn serve<S>(ws: WebSocketStream<S>)
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+  serve_with(ws, UDP_IDLE).await;
+}
+
+/// `serve`, its quiet UDP streams closed after `udp_idle`.
+async fn serve_with<S>(ws: WebSocketStream<S>, udp_idle: Duration)
+where
+  S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
   let (mut sink, mut source) = ws.split();
   // Bounded: a socket that reads faster than the page takes waits, and
   // its peer with it (TCP's own flow control).
@@ -268,7 +276,7 @@ where
         let task = if tcp {
           tokio::spawn(stream(id, host, port, rx, out.clone(), ended))
         } else {
-          tokio::spawn(datagrams(id, host, port, rx, out.clone(), ended))
+          tokio::spawn(datagrams(id, host, port, rx, out.clone(), ended, udp_idle))
         };
         streams.insert(
           id,
@@ -431,10 +439,11 @@ async fn datagrams(
   mut rx: mpsc::Receiver<Vec<u8>>,
   out: mpsc::Sender<Vec<u8>>,
   (ended, which): Ended,
+  idle: Duration,
 ) {
   if host == RESOLVER {
     if port == 53 {
-      while let Ok(Some(q)) = tokio::time::timeout(UDP_IDLE, rx.recv()).await {
+      while let Ok(Some(q)) = tokio::time::timeout(idle, rx.recv()).await {
         let out = out.clone();
         tokio::spawn(async move {
           if let Some(r) = answer(&q).await {
@@ -463,7 +472,7 @@ async fn datagrams(
     let mut buf = vec![0u8; 65_536];
     loop {
       tokio::select! {
-        d = tokio::time::timeout(UDP_IDLE, rx.recv()) => match d {
+        d = tokio::time::timeout(idle, rx.recv()) => match d {
           Ok(Some(d)) => {
             if let Err(e) = sock.send(&d).await {
               return Err(udp_reason(&e));
@@ -581,6 +590,23 @@ pub(crate) fn lan_address() -> Option<std::net::IpAddr> {
   (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
+/// A UDP port of `ip` nothing listens on, and whether this host says so
+/// to who sends there (a firewall may drop the ICMP message): found with
+/// plain sockets.
+#[cfg(test)]
+pub(crate) fn closed_port(ip: IpAddr) -> (u16, bool) {
+  let gone = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+  let port = gone.local_addr().unwrap().port();
+  drop(gone);
+  let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+  s.connect((ip, port)).unwrap();
+  s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+  let refused = |e: std::io::Error| e.kind() == std::io::ErrorKind::ConnectionRefused;
+  let told =
+    (0..3).any(|_| s.send(b"x").is_err_and(refused) || s.recv(&mut [0u8; 8]).is_err_and(refused));
+  (port, told)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -651,52 +677,109 @@ mod tests {
     }
   }
 
+  type Ws = WebSocketStream<tokio::io::DuplexStream>;
+
+  /// A client of `serve_with`, past the first credit.
+  async fn client(udp_idle: Duration) -> (Ws, tokio::task::JoinHandle<()>) {
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let (a, b) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(async move {
+      let ws = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+      serve_with(ws, udp_idle).await;
+    });
+    let mut ws = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+    let first = next(&mut ws).await;
+    assert_eq!(first[0], CONTINUE);
+    assert_eq!(u32::from_le_bytes(first[5..9].try_into().unwrap()), CREDIT);
+    (ws, server)
+  }
+
+  async fn next(ws: &mut Ws) -> Vec<u8> {
+    match ws.next().await {
+      Some(Ok(Message::Binary(b))) => b.to_vec(),
+      other => panic!("{other:?}"),
+    }
+  }
+
+  async fn say(ws: &mut Ws, kind: u8, id: u32, payload: &[u8]) {
+    ws.send(Message::Binary(packet(kind, id, payload).into()))
+      .await
+      .unwrap();
+  }
+
+  /// A CONNECT's payload for UDP.
+  fn udp(port: u16, host: &str) -> Vec<u8> {
+    let mut u = vec![2u8];
+    u.extend_from_slice(&port.to_le_bytes());
+    u.extend_from_slice(host.as_bytes());
+    u
+  }
+
+  /// A socket's "connection refused" (a closed port, as the host reports
+  /// it) is the guest's refusal, wherever the host reports it or not.
+  #[test]
+  fn a_refused_datagram_is_said_refused() {
+    let of = |k: std::io::ErrorKind| udp_reason(&k.into());
+    assert_eq!(of(std::io::ErrorKind::ConnectionRefused), REASON_REFUSED);
+    assert_eq!(
+      udp_reason(&std::io::Error::from_raw_os_error(libc::ECONNREFUSED)),
+      REASON_REFUSED
+    );
+    for other in [
+      std::io::ErrorKind::NetworkUnreachable,
+      std::io::ErrorKind::HostUnreachable,
+      std::io::ErrorKind::PermissionDenied,
+    ] {
+      assert_eq!(of(other), REASON_UNREACHABLE);
+    }
+  }
+
+  /// A UDP stream with nothing said either way is closed as done, once
+  /// idle: to a socket that never answers, and to a closed port on a host
+  /// that does not report it.
+  #[tokio::test]
+  async fn a_quiet_datagram_stream_is_closed_once_idle() {
+    let Some(ip) = lan_address() else {
+      eprintln!("no non-loopback address here: UDP to a socket not checked");
+      return;
+    };
+    let idle = Duration::from_millis(300);
+    let (mut ws, server) = client(idle).await;
+    let silent = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let mut ports = vec![silent.local_addr().unwrap().port()];
+    let (closed, told) = closed_port(ip);
+    if !told {
+      ports.push(closed);
+    }
+    for (id, port) in (20..).zip(ports) {
+      EXCEPT.lock().unwrap().push(SocketAddr::new(ip, port));
+      let begun = std::time::Instant::now();
+      say(&mut ws, CONNECT, id, &udp(port, &ip.to_string())).await;
+      say(&mut ws, DATA, id, b"anyone?").await;
+      let p = next(&mut ws).await;
+      assert_eq!(p, packet(CLOSE, id, &[REASON_DONE]));
+      assert!(begun.elapsed() >= idle, "{:?}", begun.elapsed());
+    }
+    drop(ws);
+    server.await.unwrap();
+  }
+
   /// A Wisp client over a WebSocket to `serve`: the first credit,
   /// refusals as CLOSE with their reason, UDP both ways and refused, the
   /// resolver (the end-to-end test carries
   /// real data: `apk add` in the guest).
   #[tokio::test]
   async fn streams_carry_data_and_closes() {
-    let (a, b) = tokio::io::duplex(1 << 16);
-    let server = tokio::spawn(async move {
-      let ws = WebSocketStream::from_raw_socket(
-        b,
-        tokio_tungstenite::tungstenite::protocol::Role::Server,
-        None,
-      )
-      .await;
-      serve(ws).await;
-    });
-    let mut ws = WebSocketStream::from_raw_socket(
-      a,
-      tokio_tungstenite::tungstenite::protocol::Role::Client,
-      None,
-    )
-    .await;
-    let next = |m: Option<Result<Message, _>>| match m {
-      Some(Ok(Message::Binary(b))) => b.to_vec(),
-      other => panic!("{other:?}"),
-    };
-    let first = next(ws.next().await);
-    assert_eq!(first[0], CONTINUE);
-    assert_eq!(u32::from_le_bytes(first[5..9].try_into().unwrap()), CREDIT);
+    let (mut ws, server) = client(UDP_IDLE).await;
     // Loopback is refused as blocked.
     let mut c = vec![1u8];
     c.extend_from_slice(&9u16.to_le_bytes());
     c.extend_from_slice(b"127.0.0.1");
-    ws.send(Message::Binary(packet(CONNECT, 7, &c).into()))
-      .await
-      .unwrap();
-    let closed = next(ws.next().await);
-    assert_eq!((closed[0], closed[5]), (CLOSE, REASON_BLOCKED));
-    assert_eq!(u32::from_le_bytes(closed[1..5].try_into().unwrap()), 7);
-    let udp = |port: u16, host: &str| {
-      let mut u = vec![2u8];
-      u.extend_from_slice(&port.to_le_bytes());
-      u.extend_from_slice(host.as_bytes());
-      u
-    };
-    // UDP: an echo carries a datagram both ways; a closed port is refused.
+    say(&mut ws, CONNECT, 7, &c).await;
+    let closed = next(&mut ws).await;
+    assert_eq!(closed, packet(CLOSE, 7, &[REASON_BLOCKED]));
+    // UDP: an echo carries a datagram both ways; a closed port is refused,
+    // where the host reports it (else it closes once idle, above).
     if let Some(ip) = lan_address() {
       let echo = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
       let port = echo.local_addr().unwrap().port();
@@ -707,62 +790,35 @@ mod tests {
           let _ = echo.send_to(&b[..n], from).await;
         }
       });
-      ws.send(Message::Binary(
-        packet(CONNECT, 8, &udp(port, &ip.to_string())).into(),
-      ))
-      .await
-      .unwrap();
-      ws.send(Message::Binary(packet(DATA, 8, b"ping").into()))
-        .await
-        .unwrap();
-      let d = next(ws.next().await);
+      say(&mut ws, CONNECT, 8, &udp(port, &ip.to_string())).await;
+      say(&mut ws, DATA, 8, b"ping").await;
+      let d = next(&mut ws).await;
       assert_eq!((d[0], &d[5..]), (DATA, &b"ping"[..]));
-      let gone = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-      let closed_port = gone.local_addr().unwrap().port();
-      drop(gone);
-      EXCEPT
-        .lock()
-        .unwrap()
-        .push(SocketAddr::new(ip, closed_port));
-      ws.send(Message::Binary(
-        packet(CONNECT, 9, &udp(closed_port, &ip.to_string())).into(),
-      ))
-      .await
-      .unwrap();
-      for d in [&b"x"[..], b"y", b"z"] {
-        ws.send(Message::Binary(packet(DATA, 9, d).into()))
-          .await
-          .unwrap();
+      let (gone, told) = closed_port(ip);
+      if told {
+        EXCEPT.lock().unwrap().push(SocketAddr::new(ip, gone));
+        say(&mut ws, CONNECT, 9, &udp(gone, &ip.to_string())).await;
+        for d in [&b"x"[..], b"y", b"z"] {
+          say(&mut ws, DATA, 9, d).await;
+        }
+        let closed = next(&mut ws).await;
+        assert_eq!(closed, packet(CLOSE, 9, &[REASON_REFUSED]));
+      } else {
+        eprintln!("this host does not report a closed UDP port: not refused here");
       }
-      let closed = next(ws.next().await);
-      assert_eq!(
-        (closed[0], closed[5]),
-        (CLOSE, REASON_REFUSED),
-        "{closed:?}"
-      );
     } else {
       eprintln!("no non-loopback address here: UDP to a socket not checked");
     }
     // Loopback is refused for UDP too.
-    ws.send(Message::Binary(
-      packet(CONNECT, 11, &udp(53, "127.0.0.1")).into(),
-    ))
-    .await
-    .unwrap();
-    let closed = next(ws.next().await);
-    assert_eq!((closed[0], closed[5]), (CLOSE, REASON_BLOCKED));
+    say(&mut ws, CONNECT, 11, &udp(53, "127.0.0.1")).await;
+    let closed = next(&mut ws).await;
+    assert_eq!(closed, packet(CLOSE, 11, &[REASON_BLOCKED]));
     // The resolver answers from the system's.
-    ws.send(Message::Binary(
-      packet(CONNECT, 10, &udp(53, RESOLVER)).into(),
-    ))
-    .await
-    .unwrap();
+    say(&mut ws, CONNECT, 10, &udp(53, RESOLVER)).await;
     let mut q = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     q.extend_from_slice(b"\x09localhost\x00\x00\x01\x00\x01");
-    ws.send(Message::Binary(packet(DATA, 10, &q).into()))
-      .await
-      .unwrap();
-    let d = next(ws.next().await);
+    say(&mut ws, DATA, 10, &q).await;
+    let d = next(&mut ws).await;
     assert_eq!(d[0], DATA);
     let r = &d[5..];
     assert_eq!((r[0], r[1], r[3] & 0x0f), (0x12, 0x34, 0));
