@@ -3558,6 +3558,149 @@ async fn a_stop_reaches_a_hosted_message_that_waits() {
   h.end().await;
 }
 
+/// The same while the message's file is still on its way to the Mac, which
+/// takes it before the round running can: the stop is the round's too, the
+/// one the message was about to join.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_reaches_a_hosted_message_whose_file_is_on_its_way() {
+  let h = Hosted::start(scripts(&[("opus", &["SLOW", "never"])])).await;
+  let first = h.says("One");
+  h.asked("opus", 1).await;
+  // Long enough to fetch for the stop to come meanwhile.
+  let file = h.phone.join("film.bin");
+  let bytes: Vec<u8> = (0..96u32 << 18)
+    .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+    .collect();
+  std::fs::write(&file, &bytes).unwrap();
+  drop(bytes);
+  let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
+  let mut talker = h.phone().await;
+  let mut second = chat(Some(&h.room), "Two", None);
+  if let Request::Chat { attachments, .. } = &mut second {
+    attachments.push(file.display().to_string());
+  }
+  let round = tokio::spawn(async move {
+    talker
+      .chat_with(&second, Some(outgoing), |_| None)
+      .await
+      .ok()
+  });
+  // The Mac has the message, not its file yet.
+  let there = Index::open(&h.mac.join("index.sqlite")).unwrap();
+  let has_it = || there.records(Some("assignment")).unwrap().len() == 2;
+  for _ in 0..6000 {
+    if has_it() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+  assert!(has_it(), "the Mac has the message");
+  to_chat.send(Request::Interrupt).unwrap();
+  let done = tokio::time::timeout(Duration::from_secs(30), async {
+    ended(first).await;
+    ended(round).await
+  })
+  .await
+  .expect("both stopped");
+  assert!(
+    matches!(&done, Reply::ChatDone { stop, .. } if stop == "interrupted"),
+    "{done:?}"
+  );
+  let mut p = h.phone().await;
+  h.reads(&mut p, &["One", "Two"]).await;
+  assert_eq!(order(&h.mac_seen), ["opus"], "no round on the second");
+  drop(p);
+  h.end().await;
+}
+
+/// A second client's chat whose message the round running took: its stop
+/// is that round's, as the first one's is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_of_a_message_that_joined_a_round_stops_it() {
+  let (base, seen) = serve(scripts(&[("opus", &["SLOW", "never"])])).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let models = ["claude-opus-5-5", "claude-sonnet-5-5"];
+  let info = room(&mut c, &models, None, None).await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let mut talker = node.client().await;
+  let one = chat(Some(&r), "One", None);
+  let first = tokio::spawn(async move { talker.chat(&one, |_| None).await.ok() });
+  for _ in 0..600 {
+    if !of(&seen, "opus").is_empty() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
+  let mut talker = node.client().await;
+  let two = chat(Some(&r), "Two", None);
+  let second = tokio::spawn(async move {
+    talker
+      .chat_with(&two, Some(outgoing), |reply| {
+        // Taken by the round running.
+        if matches!(reply, Reply::Note(n) if n.contains("takes your message after")) {
+          to_chat.send(Request::Interrupt).unwrap();
+        }
+        None
+      })
+      .await
+      .ok()
+  });
+  let (first, second) = tokio::time::timeout(Duration::from_secs(30), async {
+    (ended(first).await, ended(second).await)
+  })
+  .await
+  .expect("both stopped");
+  for done in [first, second] {
+    assert!(
+      matches!(&done, Reply::ChatDone { stop, .. } if stop == "interrupted"),
+      "{done:?}"
+    );
+  }
+  assert_eq!(order(&seen), ["opus"], "nobody else spoke");
+  let (es, _) = entries(&mut c, &r).await;
+  assert_eq!(said_in(&es), ["One", "Two"], "both kept");
+  node.stop().await;
+}
+
+/// The Mac goes away for good while a round typed on the phone runs there:
+/// the stop cannot reach it, and the chat ends saying so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_cannot_reach_the_host_says_so() {
+  let mut h = Hosted::start(scripts(&[("opus", &["SLOW"])])).await;
+  let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
+  let mut talker = h.phone().await;
+  let first = chat(Some(&h.room), "Take your time", None);
+  let notes = Arc::new(Mutex::new(Vec::<String>::new()));
+  let kept = notes.clone();
+  let round = tokio::spawn(async move {
+    talker
+      .chat_with(&first, Some(outgoing), |r| {
+        if let Reply::Note(n) = r {
+          kept.lock().unwrap().push(n.clone());
+        }
+        None
+      })
+      .await
+      .ok()
+  });
+  h.asked("opus", 1).await;
+  h.stop_mac().await;
+  to_chat.send(Request::Interrupt).unwrap();
+  let done = ended(round).await;
+  assert!(
+    matches!(&done, Reply::ChatDone { stop, .. } if stop == "elsewhere" || stop == "queued"),
+    "{done:?}"
+  );
+  let notes = notes.lock().unwrap().clone();
+  assert!(
+    notes.iter().any(|n| n.contains("stop did not reach mac")),
+    "{notes:?}"
+  );
+  h.end().await;
+}
+
 /// Sets where the room runs as a change made elsewhere arrives: past what
 /// `run_on` refuses.
 fn set_runs_on(data: &Path, home: &Path, room: &str, node: &str) {

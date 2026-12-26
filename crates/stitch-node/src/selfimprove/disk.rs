@@ -80,6 +80,7 @@ pub(crate) async fn run(s: Arc<Shared>, mut stop: tokio::sync::watch::Receiver<b
             thread: None,
             keep: true,
             typed: false,
+            chat: None,
           },
           vec![],
           None,

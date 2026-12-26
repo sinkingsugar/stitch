@@ -1220,6 +1220,10 @@ async fn keyed(scripts: Vec<(&str, Vec<String>)>) -> (String, Arc<Mutex<Vec<Valu
           Some(id) => response.replace("@PARENT@", id),
           None => response,
         };
+        // A model that answers no more within the test (`LONG `).
+        if response.starts_with("LONG ") {
+          tokio::time::sleep(Duration::from_secs(120)).await;
+        }
         let response = match response.strip_prefix("SLOW ") {
           Some(r) => {
             tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -4543,6 +4547,232 @@ async fn a_file_queued_to_a_remote_turn_at_its_last_step_reaches_the_next_turn()
     "the queued message's file: {last}"
   );
 
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
+/// A chat on the phone in a thread the Mac runs, `text` with `file`, stopped
+/// by its user once `when` says so (looked at every few milliseconds).
+fn stopped_once(
+  d: &Path,
+  thread: &str,
+  text: &str,
+  file: Option<&Path>,
+  when: impl Fn() -> bool + Send + 'static,
+) -> tokio::task::JoinHandle<Reply> {
+  let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
+  let phone = d.join("phone");
+  let mut req = global_chat(Some(thread.to_owned()), text);
+  if let (Request::Chat { attachments, .. }, Some(f)) = (&mut req, file) {
+    attachments.push(f.display().to_string());
+  }
+  tokio::spawn(async move {
+    let mut c = Client::connect(&phone).await.unwrap();
+    let stop = tokio::spawn(async move {
+      while !when() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+      to_chat.send(Request::Interrupt).unwrap();
+      to_chat
+    });
+    let done = c.chat_with(&req, Some(outgoing), |_| None).await.unwrap();
+    drop(stop.await);
+    done
+  })
+}
+
+/// The user stops a chat passed on to the Mac before the Mac began its turn
+/// (its file is on its way there): the message is kept in the thread, and
+/// no model is asked. The next one runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_reaches_a_message_another_node_has_not_begun() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (phone_node, mac_node, mut p, _, mac_sent) = keyed_pair(
+    d,
+    vec![("TALK", vec![answer("Hello from the phone.")])],
+    vec![("TALK", vec![answer("The next one's.")])],
+    false,
+  )
+  .await;
+  let thread = chat_thread(&mut p, "TALK: hello").await;
+  p.request(&run_on(&thread, Some("mac"))).await.unwrap();
+  let file = d.join("film.bin");
+  let bytes: Vec<u8> = (0..96u32 << 18)
+    .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+    .collect();
+  std::fs::write(&file, &bytes).unwrap();
+  drop(bytes);
+  let there = Index::open(&d.join("mac").join("index.sqlite")).unwrap();
+  let there = Mutex::new(there);
+  let stopped = stopped_once(d, &thread, "TALK: stopped", Some(&file), move || {
+    let there = there.lock().unwrap();
+    !there.records(Some("assignment")).unwrap().is_empty()
+  });
+  let done = tokio::time::timeout(Duration::from_secs(60), stopped)
+    .await
+    .expect("stopped")
+    .unwrap();
+  assert!(
+    matches!(&done, Reply::ChatDone { stop, .. } if stop == "interrupted"),
+    "{done:?}"
+  );
+  assert!(of(&mac_sent, "TALK").is_empty(), "no model was asked");
+  let done = p
+    .chat(&global_chat(Some(thread), "TALK: next"), |_| None)
+    .await
+    .unwrap();
+  assert!(
+    matches!(&done, Reply::ChatDone { stop, .. } if stop == "end_turn"),
+    "{done:?}"
+  );
+  let asked = of(&mac_sent, "TALK");
+  assert_eq!(asked.len(), 1);
+  assert!(
+    texts(&asked[0]).iter().any(|t| t.contains("stopped")),
+    "the one stopped is in the thread"
+  );
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
+/// A chat's turn on the Mac, and a message typed since in the same chat whose
+/// file is still on its way there: the stop is of both, though the first
+/// one's turn, which the chat follows, is over at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_is_of_every_message_its_chat_sent_to_another_node() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (phone_node, mac_node, mut p, _, mac_sent) = keyed_pair(
+    d,
+    vec![("TALK", vec![answer("Hello from the phone.")])],
+    vec![(
+      "TALK",
+      vec![format!("LONG {}", answer("Long.")), answer("no")],
+    )],
+    false,
+  )
+  .await;
+  let thread = chat_thread(&mut p, "TALK: hello").await;
+  p.request(&run_on(&thread, Some("mac"))).await.unwrap();
+  let file = d.join("film.bin");
+  let bytes: Vec<u8> = (0..96u32 << 18)
+    .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+    .collect();
+  std::fs::write(&file, &bytes).unwrap();
+  drop(bytes);
+  let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
+  let mut talker = Client::connect(&d.join("phone")).await.unwrap();
+  let long = global_chat(Some(thread.clone()), "TALK: long");
+  let round = tokio::spawn(async move {
+    talker
+      .chat_with(&long, Some(outgoing), |_| None)
+      .await
+      .unwrap()
+  });
+  until("the Mac's turn", || !of(&mac_sent, "TALK").is_empty()).await;
+  let with_file = Request::Interject {
+    id: 1,
+    text: "and this film".into(),
+    attachments: vec![file.display().to_string()],
+    scopes: Vec::new(),
+  };
+  to_chat.send(with_file).unwrap();
+  let there = Index::open(&d.join("mac").join("index.sqlite")).unwrap();
+  until("the second message there", || {
+    there.records(Some("assignment")).unwrap().len() == 2
+  })
+  .await;
+  to_chat.send(Request::Interrupt).unwrap();
+  let done = tokio::time::timeout(Duration::from_secs(60), round)
+    .await
+    .expect("stopped")
+    .unwrap();
+  assert!(
+    matches!(&done, Reply::ChatDone { stop, .. } if stop == "interrupted"),
+    "{done:?}"
+  );
+  // Written there, once its file came, with no model asked.
+  let mut m = Client::connect(&d.join("mac")).await.unwrap();
+  let transcript = Request::Transcript {
+    thread: thread.clone(),
+    after: None,
+    before: None,
+    tail: None,
+  };
+  let mut kept = false;
+  for _ in 0..600 {
+    let Reply::Lines(l) = m.request(&transcript).await.unwrap() else {
+      panic!()
+    };
+    kept = l[0].contains("and this film");
+    if kept {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  assert!(kept, "in the thread");
+  assert_eq!(of(&mac_sent, "TALK").len(), 1, "no turn on it");
+  drop(m);
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
+/// A message woven into a turn the Mac runs, stopped before that turn took
+/// it: the turn stops, and none runs on the message after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_of_a_message_waiting_in_another_nodes_turn_leaves_it_unanswered() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (phone_node, mac_node, mut p, _, mac_sent) = keyed_pair(
+    d,
+    vec![("TALK", vec![answer("Hello from the phone.")])],
+    vec![(
+      "TALK",
+      vec![format!("LONG {}", answer("Long.")), answer("no")],
+    )],
+    false,
+  )
+  .await;
+  let thread = chat_thread(&mut p, "TALK: hello").await;
+  p.request(&run_on(&thread, Some("mac"))).await.unwrap();
+  let mut talker = Client::connect(&d.join("phone")).await.unwrap();
+  let long = global_chat(Some(thread.clone()), "TALK: long");
+  let first = tokio::spawn(async move { talker.chat(&long, |_| None).await.unwrap() });
+  until("the Mac's turn", || !of(&mac_sent, "TALK").is_empty()).await;
+  let there = Mutex::new(Index::open(&d.join("mac").join("index.sqlite")).unwrap());
+  let second = stopped_once(d, &thread, "TALK: second", None, move || {
+    // Taken there.
+    let there = there.lock().unwrap();
+    there.records(Some("claim")).unwrap().len() == 2
+  });
+  tokio::time::timeout(Duration::from_secs(60), async {
+    second.await.unwrap();
+    first.await.unwrap();
+  })
+  .await
+  .expect("both stopped");
+  // Time for a turn of its own to ask the model.
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  assert_eq!(of(&mac_sent, "TALK").len(), 1, "no turn on the second");
+  let mut m = Client::connect(&d.join("mac")).await.unwrap();
+  let Reply::Lines(l) = m
+    .request(&Request::Transcript {
+      thread: thread.clone(),
+      after: None,
+      before: None,
+      tail: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  assert!(l[0].contains("TALK: second"), "kept: {}", l[0]);
+  drop(m);
   p.request(&Request::Stop).await.unwrap();
   phone_node.wait().await.unwrap();
   mac_node.stop().await.unwrap();

@@ -2240,6 +2240,7 @@ async fn send(
     thread: None,
     keep: true,
     typed: false,
+    chat: None,
   };
   if crate::detached::interject_with(s, &thread, &text, &from, asker, attachments.clone(), None) {
     s.apps.family.ledgers.unclaim(owner, first);
