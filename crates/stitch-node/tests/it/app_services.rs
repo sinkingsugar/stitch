@@ -22,8 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
-#[path = "support/relay.rs"]
-mod relay_support;
+use crate::support::relay as relay_support;
 
 /// Answers model requests in order.
 async fn model(responses: Vec<String>) -> String {

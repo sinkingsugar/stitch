@@ -27,9 +27,14 @@ all = { level = "warn", priority = -1 }
 netdev = { git = "https://github.com/sinkingsugar/netdev", rev = "f6ab7395482adff06bb5550b9a9c96f89c81af7a" }
 netwatch = { git = "https://github.com/sinkingsugar/net-tools", rev = "3e5d643cd415c172853e5a8c6f38aae55252e330" }
 
-# Dependencies keep line tables only: backtraces still have their lines,
-# and their artifacts shrink by about half and link faster. Our own crates
-# keep full debug info.
+# Line tables only in dev builds (workspace crates and dependencies alike):
+# backtraces keep exact file:line locations, while dev artifacts and test
+# binaries shrink dramatically and link faster. Full DWARF for workspace
+# crates stays available on demand with `CARGO_PROFILE_DEV_DEBUG=2` (leaving
+# dependencies cached at line tables).
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 debug = "line-tables-only"
 

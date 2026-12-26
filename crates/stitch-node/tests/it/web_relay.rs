@@ -15,7 +15,6 @@
 //!
 //! Not on iOS and visionOS, where the node serves no web client (the relay's
 //! engine and `web_relay_over` are not built there).
-#![cfg(not(any(target_os = "ios", target_os = "visionos")))]
 
 use std::path::Path;
 use std::sync::Arc;
@@ -32,9 +31,7 @@ use stitch_node::config::{AppsSettings, Config};
 use stitch_store::{Index, RecordRoot, Role};
 use tokio_tungstenite::tungstenite::Message;
 
-#[path = "support/relay.rs"]
-mod relay_support;
-use relay_support::*;
+use crate::support::relay::*;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef01234567";
 

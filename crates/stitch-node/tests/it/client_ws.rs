@@ -1300,7 +1300,7 @@ async fn the_forest_lists_every_conversation_as_lean_rows() {
 }
 
 /// Timing of the thread list with many threads (run by hand:
-/// `cargo test -p stitch-node --test client_ws list_timing -- --ignored --nocapture`).
+/// `cargo test -p stitch-node --test it client_ws::list_timing -- --ignored --nocapture`).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn list_timing() {

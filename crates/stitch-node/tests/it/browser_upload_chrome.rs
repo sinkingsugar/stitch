@@ -1,7 +1,7 @@
 //! Real-Chrome repro for issue 2026-11-09T091843Z-gamer-nag2: CDP
 //! `DOM.setFileInputFiles` only records the path; Chrome reads the file when
 //! the form is submitted. Needs Chromium:
-//! `cargo test -p stitch-node --test browser_upload_chrome -- --ignored --nocapture`
+//! `cargo test -p stitch-node --test it browser_upload_chrome -- --ignored --nocapture`
 //! (`CHROMIUM=/path` overrides /usr/bin/chromium).
 
 use std::sync::{Arc, Mutex};

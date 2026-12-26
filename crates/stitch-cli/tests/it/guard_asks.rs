@@ -1,8 +1,6 @@
 //! The hazard guard's questions and auto-land, the user's alone (design
 //! §2.28), on a real node process against mock models.
 
-#![cfg(any(target_os = "macos", target_os = "linux"))]
-
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;

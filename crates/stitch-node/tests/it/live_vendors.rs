@@ -4,7 +4,7 @@
 //! `STITCH_LIVE_DATA` (default `~/.stitch`). Nothing of a key is printed.
 //! Small requests: `kimi-k3.1-pro` at effort `low`, `deepseek-flash`.
 //!
-//! `STITCH_LIVE_IMAGE=<png> cargo test -p stitch-node --test live_vendors -- --ignored --nocapture --test-threads 1`
+//! `STITCH_LIVE_IMAGE=<png> cargo test -p stitch-node --test it live_vendors -- --ignored --nocapture --test-threads 1`
 
 use std::path::PathBuf;
 

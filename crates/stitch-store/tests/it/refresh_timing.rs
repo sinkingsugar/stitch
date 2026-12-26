@@ -1,6 +1,6 @@
 //! The time of a refresh that finds nothing new, over a root of ~23k
 //! files (a home workspace's size): `cargo test -p stitch-store --release
-//! --test refresh_timing -- --ignored --nocapture`.
+//! --test it refresh_timing -- --ignored --nocapture`.
 
 use std::time::Instant;
 

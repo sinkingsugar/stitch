@@ -14,8 +14,6 @@
 //! issue's branches only), and the node never runs git in the fixer's
 //! checkout (its hooks and fsmonitor never run outside the sandbox).
 
-#![cfg(any(target_os = "macos", target_os = "linux"))]
-
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -4,8 +4,6 @@
 //! stays stopped. Linux only, and skipped where there is no user
 //! manager to ask (a container, CI without a user session).
 
-#![cfg(target_os = "linux")]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};

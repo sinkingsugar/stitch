@@ -2,14 +2,12 @@
 //! they may, and signal only what they started; the session works as
 //! any other.
 
-#![cfg(any(target_os = "macos", target_os = "linux"))]
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use stitch_shell::{Config, Sandbox, Session, Status, Wait};
 
-#[path = "../../stitch-shell/tests/common/mod.rs"]
+#[path = "../../../stitch-shell/tests/common/mod.rs"]
 mod common;
 use common::without_setpgid;
 

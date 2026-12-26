@@ -6,10 +6,7 @@
 //! ~/.stitch/index.sqlite ".backup '$P/index.sqlite'"`, then `UPDATE roots
 //! SET dir = replace(dir, '<~/.stitch>/', '$P/roots/')` in the copy.
 //! Ignored unless asked for: `STITCH_PROFILE_DATA=$P cargo test --release
-//! -p stitch-node --test list_profile -- --ignored --nocapture`.
-
-// `/proc/self/io`: Linux alone (built for iOS too, by `just check-apple`).
-#![cfg(target_os = "linux")]
+//! -p stitch-node --test it list_profile -- --ignored --nocapture`.
 
 use std::time::Instant;
 

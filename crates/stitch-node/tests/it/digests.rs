@@ -9,9 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[path = "support/restart.rs"]
-mod restart_support;
-use restart_support::restart;
+use crate::support::restart::restart;
 
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request};
@@ -33,32 +31,50 @@ async fn serve(
   let log = seen.clone();
   tokio::spawn(async move {
     for response in responses {
-      let (mut sock, _) = listener.accept().await.unwrap();
-      let mut buf = Vec::new();
-      let mut chunk = [0u8; 65536];
-      loop {
-        let n = sock.read(&mut chunk).await.unwrap();
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-          let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-          let len: usize = head
-            .lines()
-            .find_map(|l| {
-              l.strip_prefix("content-length:")
-                .map(|v| v.trim().parse().unwrap())
-            })
-            .unwrap_or(0);
-          while buf.len() < end + 4 + len {
-            let n = sock.read(&mut chunk).await.unwrap();
-            buf.extend_from_slice(&chunk[..n]);
+      let mut sock = loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 65536];
+        let mut is_get = false;
+        loop {
+          let n = sock.read(&mut chunk).await.unwrap();
+          buf.extend_from_slice(&chunk[..n]);
+          if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            // Background context-window lookups (`GET /v1/models/...`) have
+            // no body and must not consume a scripted chat response.
+            if head.starts_with("get ") {
+              let _ = sock
+                .write_all(
+                  b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+              let _ = sock.shutdown().await;
+              is_get = true;
+              break;
+            }
+            let len: usize = head
+              .lines()
+              .find_map(|l| {
+                l.strip_prefix("content-length:")
+                  .map(|v| v.trim().parse().unwrap())
+              })
+              .unwrap_or(0);
+            while buf.len() < end + 4 + len {
+              let n = sock.read(&mut chunk).await.unwrap();
+              buf.extend_from_slice(&chunk[..n]);
+            }
+            log
+              .lock()
+              .unwrap()
+              .push(serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap());
+            break;
           }
-          log
-            .lock()
-            .unwrap()
-            .push(serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap());
-          break;
         }
-      }
+        if !is_get {
+          break sock;
+        }
+      };
       // `@THREAD@` and `@FIRST@` are the newest and the first thread's IDs
       // once they are known.
       // `@HOLD@`: the answer comes 1.5 s late.

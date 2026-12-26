@@ -34,14 +34,40 @@ worktree name base="main":
     git -C "$dir" submodule update --init --depth 1
     # Not one shared target directory: artifacts are named by a hash of
     # their checkout's path, so a shared one only grows (710 GB by 2026-10-15).
+    # Clone only reusable dependency artifacts (skipping incremental/ and
+    # stale test/example executables that Cargo never reuses across paths).
     if [ -d "$main/target" ]; then
-        if [ "$(uname)" = Darwin ]; then
-            cp -cR "$main/target" "$dir/target"
-        else
-            cp -R --reflink=auto "$main/target" "$dir/target"
-        fi
+        "{{justfile_directory()}}/tools/clone-target.sh" "$main/target" "$dir/target"
     fi
     echo "$dir"
+
+# Remove un-reusable debug build bloat (incremental caches, stale test and
+# example binaries, *.dSYM bundles, and scratch dirs) while keeping compiled
+# dependency artifacts (.rlib, .rmeta, .so, .dylib, build/, .fingerprint/)
+# and target/release/ intact.
+sweep:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target="${CARGO_TARGET_DIR:-target}"
+    [ -d "$target" ] || { echo "no $target directory"; exit 0; }
+    before="$(du -sh "$target" | cut -f1)"
+    # Remove all incremental caches (never needed once a build finishes).
+    find "$target" -maxdepth 3 -type d -name incremental -exec rm -rf {} +
+    # Remove stale hashed executables and *.dSYM bundles under debug/deps,
+    # plus debug/examples, top-level debug binaries, and transient dirs.
+    for dbg in "$target/debug" "$target"/*/debug; do
+        [ -d "$dbg" ] || continue
+        if [ -d "$dbg/deps" ]; then
+            find "$dbg/deps" -maxdepth 1 -type f ! -name '*.*' -delete
+            find "$dbg/deps" -maxdepth 1 -type d -name '*.dSYM' -exec rm -rf {} +
+        fi
+        rm -rf "$dbg/examples"
+        find "$dbg" -maxdepth 1 -type f ! -name '.*' ! -name '*.d' -delete
+        find "$dbg" -maxdepth 1 -type d -name '*.dSYM' -exec rm -rf {} +
+    done
+    rm -rf "$target/quick" "$target/tmp"
+    after="$(du -sh "$target" | cut -f1)"
+    echo "swept $target: $before -> $after"
 
 # Uncommitted changes refuse it; an unmerged branch is kept
 # The worktree ../stitch-<name> removed, with its build, and its branch once merged

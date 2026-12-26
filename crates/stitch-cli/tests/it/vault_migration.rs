@@ -15,7 +15,7 @@
 //!
 //! `STITCH_GATE_FIXTURE=<path>` also writes the v3 profile and service state after
 //! record 1 (the frozen fixture `stitch-vault`'s `v3_fixture` test replays).
-#[path = "../../stitch-vault/tests/support/mod.rs"]
+#[path = "../../../stitch-vault/tests/support/mod.rs"]
 mod support;
 
 use std::collections::BTreeMap;

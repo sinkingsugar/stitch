@@ -5,9 +5,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-#[path = "support/restart.rs"]
-mod restart_support;
-use restart_support::restart;
+use crate::support::restart::restart;
 
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request};
