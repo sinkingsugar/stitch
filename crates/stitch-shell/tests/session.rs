@@ -1031,12 +1031,20 @@ async fn two_commands_at_once_are_not_both_typed() {
     let busy = |r: &stitch_shell::Result<stitch_shell::Outcome>| {
       matches!(r, Err(stitch_shell::Error::Busy { .. }))
     };
-    assert!(busy(&a) != busy(&b), "{a:?} {b:?}");
-    let ran = if busy(&a) { b } else { a }.unwrap();
-    assert!(
-      matches!(ran.status, Status::AtPrompt { exit: 0 }),
-      "{ran:?}"
-    );
+    // Or one after the other, on a machine so busy that the first ended
+    // before the second was typed: each with its own output alone.
+    assert!(!(busy(&a) && busy(&b)), "{a:?} {b:?}");
+    for (ran, says) in [(a, "first"), (b, "second")] {
+      if busy(&ran) {
+        continue;
+      }
+      let ran = ran.unwrap();
+      assert!(
+        matches!(ran.status, Status::AtPrompt { exit: 0 }),
+        "{ran:?}"
+      );
+      assert_eq!(without_setpgid(&ran.output), says);
+    }
   }
   s.close().await;
 }

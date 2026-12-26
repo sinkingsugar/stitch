@@ -1555,6 +1555,7 @@ impl Session {
   /// person's typing (`Error::Typed`).
   async fn exchange(&self, input: Input, wait: Wait, mind: bool) -> Result<Outcome> {
     let started = Instant::now();
+    let is_command = matches!(input, Input::Command(_));
     let mut rx = self.inner.changed.subscribe();
     // Written whole by a task of its own, so a call cut short leaves no
     // input half sent (a paste left open swallows the next Ctrl+C). What
@@ -1702,19 +1703,31 @@ impl Session {
     }
     // Ended: how, once its backend said (a moment after its output ended).
     self.wait_exited(Duration::from_secs(1)).await;
-    Ok(self.outcome(from, prompts_before, oom_before, started.elapsed()))
+    let elapsed = started.elapsed();
+    Ok(self.outcome(from, prompts_before, is_command, oom_before, elapsed))
   }
 
   fn outcome(
     &self,
     from: u64,
     prompts_before: u64,
+    is_command: bool,
     oom_before: Option<u64>,
     elapsed: Duration,
   ) -> Outcome {
     let status = self.status();
     let s = self.inner.state.lock().expect("state lock");
     let finished = s.prompts > prompts_before;
+    // The command's own end, when its prompt was the last: another one, typed
+    // since, may run already, which is not how this one stands.
+    let status = match (&s.last_prompt, status) {
+      (Some(m), Status::Running { .. })
+        if is_command && s.prompts == prompts_before + 1 && s.pending =>
+      {
+        Status::AtPrompt { exit: m.status }
+      }
+      (_, status) => status,
+    };
     let raw = match (&s.last_prompt, finished) {
       // Everything up to the line the prompt came on, and what that line
       // held before it (output without a final newline).
@@ -2130,7 +2143,7 @@ impl Session {
     Ok(Waited {
       matched,
       done,
-      outcome: self.outcome(from, prompts, oom_before, started.elapsed()),
+      outcome: self.outcome(from, prompts, true, oom_before, started.elapsed()),
     })
   }
 
@@ -2325,6 +2338,30 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(o.output, "built");
+    s.close().await;
+  }
+
+  /// A command that ended says so, whatever was typed after it and runs by
+  /// the time it is asked.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_command_that_ended_is_not_taken_for_the_next_one() {
+    let s = Session::spawn(Config::new(std::env::temp_dir()))
+      .await
+      .unwrap();
+    let before = s.inner.state.lock().unwrap().prompts;
+    let from = s.current_line() + 1;
+    let done = Wait::prompt(Duration::from_secs(10));
+    s.run("echo second; (exit 3)", done).await.unwrap();
+    let next = s
+      .run("sleep 30", Wait::prompt(Duration::from_millis(200)))
+      .await
+      .unwrap();
+    assert!(matches!(next.status, Status::Running { .. }), "{next:?}");
+    let o = s.outcome(from, before, true, None, Duration::ZERO);
+    assert_eq!(o.status, Status::AtPrompt { exit: 3 });
+    // What was typed to a program is told how the terminal stands now.
+    let o = s.outcome(from, before, false, None, Duration::ZERO);
+    assert!(matches!(o.status, Status::Running { .. }), "{o:?}");
     s.close().await;
   }
 
