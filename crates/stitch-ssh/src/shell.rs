@@ -264,6 +264,10 @@ impl Link {
 }
 
 impl Remote for Link {
+  fn gone(&self) -> bool {
+    self.end.borrow().is_some()
+  }
+
   fn resize(&self, rows: u16, cols: u16) {
     if let Some(c) = &self.control {
       let c = c.clone();

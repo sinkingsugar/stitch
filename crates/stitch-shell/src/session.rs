@@ -1381,6 +1381,17 @@ impl Session {
     }
   }
 
+  /// Whether a new command may still go to it. A remote shell's end is known
+  /// before the last of its output is read, when `status` says `Closed`: a
+  /// command sent in between would only hear that the session has ended.
+  pub fn usable(&self) -> bool {
+    let gone = match &self.inner.backend {
+      Backend::Local(_) => false,
+      Backend::Remote(r) => r.gone(),
+    };
+    !gone && self.status() != Status::Closed
+  }
+
   pub fn status(&self) -> Status {
     let (ended, exit, pending, program) = {
       let s = self.inner.state.lock().expect("state lock");
@@ -2332,6 +2343,56 @@ mod tests {
       .unwrap();
     assert_eq!(o.status, Status::Closed);
     assert_eq!(o.ended.as_deref(), Some("the shell exited with status 3"));
+  }
+
+  /// A remote shell known to have ended takes no more commands, though its
+  /// output is still being read (a Linux guest gone: the next command got
+  /// its dead session, and only heard that it had ended).
+  #[tokio::test]
+  async fn a_remote_session_known_gone_is_not_usable() {
+    struct Gone(std::sync::atomic::AtomicBool);
+    impl Remote for Gone {
+      fn gone(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+      }
+      fn resize(&self, _: u16, _: u16) {}
+      fn put_file(
+        &self,
+        _: String,
+        _: Vec<u8>,
+      ) -> crate::remote::BoxFuture<'_, std::io::Result<String>> {
+        Box::pin(async { Err(std::io::Error::other("none here")) })
+      }
+      fn signal(&self, _: StopSignal) -> crate::remote::BoxFuture<'_, Option<i32>> {
+        Box::pin(async { None })
+      }
+      fn close(&self) -> crate::remote::BoxFuture<'_, ()> {
+        Box::pin(async {})
+      }
+      fn ended(&self) -> crate::remote::BoxFuture<'_, String> {
+        Box::pin(async { "the guest went away".into() })
+      }
+    }
+    let remote = Arc::new(Gone(false.into()));
+    // Its output, open still.
+    let (output, _more) = tokio::io::duplex(64);
+    let s = Session::remote(RemoteConfig {
+      nonce: "n".into(),
+      output: Box::new(output),
+      input: Box::new(tokio::io::sink()),
+      remote: remote.clone(),
+      rows: 24,
+      cols: 80,
+      max_output: 1000,
+      redact: None,
+      resumed: Some(Resumed::default()),
+    })
+    .await
+    .unwrap();
+    assert!(s.usable());
+    remote.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_ne!(s.status(), Status::Closed, "its output is not read yet");
+    assert!(!s.usable());
   }
 
   #[test]

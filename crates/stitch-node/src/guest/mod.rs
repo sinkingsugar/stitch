@@ -1029,8 +1029,10 @@ impl Guest {
         "the Linux guest's web view ended ({why}): its sessions and what ran in them are gone \
          (what it installed stays on its disk); it starts again at the next command"
       );
+      // Before its sessions end: the next command, which may come at once,
+      // says it.
+      *self.ended.lock().expect("ended lock") = Some(said.clone());
       vm.kill(&said);
-      *self.ended.lock().expect("ended lock") = Some(said);
     }
     self.host.unload();
   }
@@ -1647,6 +1649,10 @@ pub struct GuestPty {
 }
 
 impl Remote for GuestPty {
+  fn gone(&self) -> bool {
+    self.end.borrow().is_some() || self.vm.dead.borrow().is_some()
+  }
+
   fn resize(&self, rows: u16, cols: u16) {
     self
       .vm
