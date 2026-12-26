@@ -2,6 +2,10 @@
 //! runs what it is asked with this machine's `sh`, on a PTY when one was
 //! asked for, with a home and a tmux socket directory of the test's own.
 
+#[path = "../../stitch-shell/tests/common/mod.rs"]
+mod common;
+use common::without_setpgid;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -454,15 +458,16 @@ async fn a_plain_shell_runs_commands_as_a_local_one_does() {
     .run("echo hello; (exit 3)", Wait::prompt(W))
     .await
     .unwrap();
-  assert_eq!(out.output, "hello");
+  assert_eq!(without_setpgid(&out.output), "hello");
   assert_eq!(out.status, Status::AtPrompt { exit: 3 });
   // The directory persists, as a session's does.
   s.run("cd /", Wait::prompt(W)).await.unwrap();
-  assert_eq!(s.run("pwd", Wait::prompt(W)).await.unwrap().output, "/");
+  let pwd = s.run("pwd", Wait::prompt(W)).await.unwrap();
+  assert_eq!(without_setpgid(&pwd.output), "/");
   // A long command is sourced from a file put there.
   let long = format!("echo {}", "x".repeat(2000));
   let out = s.run(&long, Wait::prompt(W)).await.unwrap();
-  assert_eq!(out.output, "x".repeat(2000));
+  assert_eq!(without_setpgid(&out.output), "x".repeat(2000));
   // A program that stops to ask: idle, answered with send.
   let out = s
     .run(
@@ -495,7 +500,7 @@ async fn a_plain_shell_runs_commands_as_a_local_one_does() {
   s.send(b"\r", Wait::prompt(W)).await.unwrap();
   // tput reads the terminal's size as resized.
   let cols = s.run("stty size", Wait::prompt(W)).await.unwrap();
-  assert_eq!(cols.output, "30 90");
+  assert_eq!(without_setpgid(&cols.output), "30 90");
   // A command stopped by a signal there.
   let out = s
     .run("sleep 60", Wait::prompt(Duration::from_millis(300)))
@@ -659,14 +664,14 @@ async fn a_tmux_session_outlives_a_dropped_connection_and_is_picked_up() {
   assert!(o.link.in_tmux() && !o.link.resumed());
   let s = o.session;
   let out = s.run("echo one; (exit 2)", Wait::prompt(W)).await.unwrap();
-  assert_eq!(out.output, "one");
+  assert_eq!(without_setpgid(&out.output), "one");
   assert_eq!(out.status, Status::AtPrompt { exit: 2 });
   let name = crate::session_name("t1", "tm");
   assert!(server.tmux(&["has-session", "-t", &name]).status.success());
   // A long command, and a full-screen program's screen, through tmux.
   let long = format!("echo {}", "y".repeat(1500));
   assert_eq!(
-    s.run(&long, Wait::prompt(W)).await.unwrap().output,
+    without_setpgid(&s.run(&long, Wait::prompt(W)).await.unwrap().output),
     "y".repeat(1500)
   );
   // Running when the connection drops.
@@ -707,7 +712,7 @@ async fn a_tmux_session_outlives_a_dropped_connection_and_is_picked_up() {
   );
   // At its prompt, it runs the next command as before.
   let out = s.run("echo two", Wait::prompt(W)).await.unwrap();
-  assert_eq!(out.output, "two");
+  assert_eq!(without_setpgid(&out.output), "two");
   // Closed: its tmux session goes too.
   s.close().await;
   assert!(!o.link.dropped());
@@ -734,7 +739,7 @@ async fn a_plain_shell_after_a_drop_is_a_new_one() {
     .run("echo \"[$X]\"", Wait::prompt(W))
     .await
     .unwrap();
-  assert_eq!(out.output, "[]");
+  assert_eq!(without_setpgid(&out.output), "[]");
   o.session.close().await;
 }
 
