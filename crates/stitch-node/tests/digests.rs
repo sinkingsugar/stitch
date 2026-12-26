@@ -910,9 +910,18 @@ async fn a_node_stopped_with_digest_work_pending_starts_again_on_its_port() {
   node.wait().await.unwrap();
   // Then: turns that end just before the stop, again and again.
   for i in 0..4 {
-    let node = stitch_node::start(&data)
-      .await
-      .unwrap_or_else(|e| panic!("start {i}: {e}"));
+    // A command another test forked this moment holds a copy of every
+    // descriptor until it execs, the port with it: waited for a second,
+    // which no digest task that kept the node would let it go in (they
+    // settle for three, or wait ten minutes).
+    let stopped = std::time::Instant::now();
+    let node = loop {
+      match stitch_node::start(&data).await {
+        Ok(node) => break node,
+        Err(e) if stopped.elapsed() > Duration::from_secs(1) => panic!("start {i}: {e}"),
+        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+      }
+    };
     let mut c = Client::connect(&data).await.unwrap();
     c.chat(&chat(Some(&thread), "Short", &work), |_| None)
       .await
