@@ -6279,6 +6279,18 @@ pub(crate) enum Question {
   TransferRelease { lease: u64 },
   /// Local-only CPU snapshot for a paired dashboard; never fans out.
   Cpu,
+  /// The user stopped `assignment`, a message given to this node for
+  /// `thread` (`round`: a room, whose record may not be here yet; else a
+  /// thread that runs here): it alone, and what it is about to join
+  /// (`joins`), so it may be asked again until it is answered
+  /// (`elsewhere::answer_stop`). `Reply::Ok`: heard, or over already. A
+  /// node from before the question is asked `Interrupt`.
+  Stop {
+    thread: String,
+    assignment: String,
+    round: bool,
+    joins: bool,
+  },
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -6352,6 +6364,12 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
     Ok(Question::TransferCleanup { hashes }) => crate::transfer::answer_cleanup(s, &hashes),
     Ok(Question::RoomRounds) => crate::elsewhere::answer_rounds(s),
     Ok(Question::TransferRelease { lease }) => crate::transfer::answer_release(s, lease),
+    Ok(Question::Stop {
+      thread,
+      assignment,
+      round,
+      joins,
+    }) => crate::elsewhere::answer_stop(s, &thread, &assignment, round, joins),
     Err(e) => Reply::Error(format!("a question this node does not know: {e}")),
   };
   postcard::to_stdvec(&reply).unwrap_or_default()

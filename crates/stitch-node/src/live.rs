@@ -276,8 +276,8 @@ impl Live {
     self.changed.notify_waiters();
   }
 
-  /// `assignment` (a message for a room, whose round this node runs) was
-  /// taken: `done` ends it, not the end of whatever loop runs on `thread`
+  /// `assignment` (a message for a room, whose round this node runs, or
+  /// one with a turn of its own, maybe of several loops) was taken: `done` ends it, not the end of whatever loop runs on `thread`
   /// now, which may be the round before it.
   pub(crate) fn take(&self, thread: &str, assignment: &str) {
     {
@@ -301,6 +301,11 @@ impl Live {
       f.finish(assignment.to_owned());
     }
     self.changed.notify_waiters();
+  }
+
+  /// Whether the turn of `assignment` is over, as `done` or its loop said.
+  pub(crate) fn is_done(&self, thread: &str, assignment: &str) -> bool {
+    self.look(thread, None, Some(assignment)).done
   }
 
   fn look(&self, thread: &str, after: Option<u64>, assignment: Option<&str>) -> Followed {

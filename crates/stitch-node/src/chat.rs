@@ -214,6 +214,10 @@ pub struct Asker {
   /// it starts, when the loop ends without it, is a chat's, with the chat
   /// step limit and asking for more (`TurnOpts::typed`).
   pub typed: bool,
+  /// A chat passed on from another node: the assignment it came as, which
+  /// its user may stop (`detached::Passed`).
+  #[serde(default)]
+  pub chat: Option<RecordId>,
 }
 
 /// What gives a note back that its loop did not take.

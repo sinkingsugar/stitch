@@ -471,6 +471,12 @@ pub(crate) struct Rooms {
   /// The messages from other nodes this one took and has not done with, by
   /// assignment. Locked after `runs`, when both are.
   hosted: std::sync::Mutex<HashMap<String, Taken>>,
+  /// The messages from other nodes their user stopped before they got
+  /// here. Locked after `hosted`.
+  stopped_before: std::sync::Mutex<HashSet<String>>,
+  /// Every message from another node this run of it took. Locked after
+  /// `hosted`.
+  took: std::sync::Mutex<HashSet<String>>,
   /// Held, with nothing waited for, while a round is let begin here, a
   /// message is given to another node, or the room is moved: each only as
   /// the room still stands as it was when that was decided (`Stand`).
@@ -501,6 +507,8 @@ impl Default for Rooms {
       unfit: Default::default(),
       lines: Default::default(),
       hosted: Default::default(),
+      stopped_before: Default::default(),
+      took: Default::default(),
       moves: Default::default(),
       compacting: Default::default(),
       run: jiff::Timestamp::now().as_nanosecond().to_string(),
@@ -687,31 +695,66 @@ impl Rooms {
     true
   }
 
-  /// The user stopped `assignment`, a message from another node
-  /// (`Question::Interrupt`): the round that has it stops, while it still
-  /// is the room's; one that is over stops nothing, whatever runs since. No
-  /// round has it yet: it alone is written with no answer. Whether this
-  /// node has it.
+  /// The user stopped `assignment`, a message from another node: the round
+  /// that has it stops, while it still is the room's; one that is over
+  /// stops nothing, whatever runs since. No round has it yet: it is written
+  /// with no answer, and the round running, which it was about to join,
+  /// stops as it would have a moment later. Under the locks it joins one
+  /// under (`belongs`), so it does either before or after. Said again, it
+  /// stops nothing more: another round may run by then. Whether this node
+  /// has it.
   pub(crate) fn stop_message(&self, assignment: &str) -> bool {
-    let (room, run) = {
-      let mut hosted = self.hosted.lock().expect("hosted lock");
-      let Some(t) = hosted.get_mut(assignment) else {
-        return false;
-      };
-      let Some(run) = t.run.clone() else {
-        t.stopped = true;
-        return true;
-      };
-      (t.room.clone(), run)
-    };
     let runs = self.runs.lock().expect("rooms lock");
-    if runs
-      .get(room.as_str())
-      .is_some_and(|r| Arc::ptr_eq(r, &run))
+    let mut hosted = self.hosted.lock().expect("hosted lock");
+    let Some(t) = hosted.get_mut(assignment) else {
+      return false;
+    };
+    let running = runs.get(t.room.as_str());
+    match &t.run {
+      Some(run) => {
+        if running.is_some_and(|r| Arc::ptr_eq(r, run)) {
+          run.stop();
+        }
+      }
+      None if t.stopped => {}
+      None => {
+        t.stopped = true;
+        if let Some(run) = running {
+          run.stop();
+        }
+      }
+    }
+    true
+  }
+
+  /// The same (`Question::Stop`), for a message of `room` that may not be
+  /// here yet: stopped before it comes, with the round running. `claimed`:
+  /// this node took it at some time, as its records said a moment ago (read
+  /// before: a lock of the index is not waited for with these held). One it
+  /// is done with stops nothing.
+  pub(crate) fn stop_message_in(&self, room: &RecordId, assignment: &str, claimed: bool) {
+    if self.stop_message(assignment) {
+      return;
+    }
+    let runs = self.runs.lock().expect("rooms lock");
+    let hosted = self.hosted.lock().expect("hosted lock");
+    if hosted.contains_key(assignment) {
+      // It came this moment.
+      drop(hosted);
+      drop(runs);
+      self.stop_message(assignment);
+      return;
+    }
+    // Taken since, and over already, too.
+    if claimed || self.took.lock().expect("took lock").contains(assignment) {
+      return;
+    }
+    let mut before = self.stopped_before.lock().expect("stopped lock");
+    if before.insert(assignment.to_owned())
+      && let Some(run) = runs.get(room.as_str())
     {
       run.stop();
     }
-    true
   }
 
   /// Stops the room's round (every participant speaking in it), and those
@@ -986,6 +1029,7 @@ pub(crate) async fn chat(
   // which never saw it, would land after it).
   let text = said.text.clone();
   let hosted = said.round.is_some();
+  let joining = steer.clone();
   let joined = {
     let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
     if s
@@ -1009,7 +1053,7 @@ pub(crate) async fn chat(
         Some(a) if !s.rooms.belongs(a.as_str(), run) => Err(STOPPED),
         _ => {
           run.pending.lock().expect("pending lock").push(said);
-          Ok(Err(run.done.subscribe()))
+          Ok(Err((run.clone(), run.done.subscribe())))
         }
       },
       None if moved => Err(MOVED),
@@ -1032,7 +1076,7 @@ pub(crate) async fn chat(
   };
   let (run, said) = match joined {
     Ok(run) => run,
-    Err(mut done) => {
+    Err((round, mut done)) => {
       let Some(tx) = tx else {
         // Sent, not typed: nobody follows it.
         return Ok(chat_done(s, room, "woven", &Totals::default()));
@@ -1044,12 +1088,24 @@ pub(crate) async fn chat(
         s.live
           .push(room.as_str(), crate::live::LiveEvent::Note(note.into()));
       }
-      while !*done.borrow() {
-        if done.changed().await.is_err() {
-          break;
+      let mut over = done.clone();
+      tokio::select! {
+        () = async { let _ = over.wait_for(|done| *done).await; } => {}
+        // Its client's stop is that round's, which has its message now.
+        // Not the app going to sleep: that round's own chat is told.
+        () = joining.stopped() => {
+          if !joining.suspended() {
+            round.stop();
+          }
+          while !*done.borrow() && done.changed().await.is_ok() {}
         }
       }
-      return Ok(chat_done(s, room, "woven", &Totals::default()));
+      let stop = if joining.interrupted() && !joining.suspended() {
+        "interrupted"
+      } else {
+        "woven"
+      };
+      return Ok(chat_done(s, room, stop, &Totals::default()));
     }
   };
   // Listed before its message is written: one coming meanwhile waits in it.
@@ -3085,11 +3141,11 @@ async fn turn_there(
     _ => String::new(),
   };
   // While its node is out of touch: its turn's end came through another
-  // node, or the user said something else. Its thread is read again only
+  // node, or the user said something else (a stop is `steer`'s, below). Its thread is read again only
   // once something of it came.
   let read = std::sync::Mutex::new(None);
   let enough = || {
-    if run.has_pending() || run.interrupted() {
+    if run.has_pending() {
       return true;
     }
     let newest = newest_segment(s, thread);
@@ -3742,14 +3798,20 @@ struct Hosted {
 impl Hosted {
   /// `now`: the room as it goes on now (compacted since it was typed).
   fn new(s: &Arc<Shared>, room: &RecordId, now: &RecordId, assignment: &RecordId) -> Hosted {
-    s.rooms.hosted.lock().expect("hosted lock").insert(
-      assignment.to_string(),
-      Taken {
-        room: now.clone(),
-        run: None,
-        stopped: false,
-      },
-    );
+    {
+      let mut hosted = s.rooms.hosted.lock().expect("hosted lock");
+      let mut before = s.rooms.stopped_before.lock().expect("stopped lock");
+      let mut took = s.rooms.took.lock().expect("took lock");
+      took.insert(assignment.to_string());
+      hosted.insert(
+        assignment.to_string(),
+        Taken {
+          room: now.clone(),
+          run: None,
+          stopped: before.remove(assignment.as_str()),
+        },
+      );
+    }
     s.live.take(room.as_str(), assignment.as_str());
     let open = OpenRound {
       assignment: assignment.to_string(),
@@ -3995,7 +4057,7 @@ pub(crate) fn take_round(
 }
 
 /// Whether `assignment`, a message, was taken for good: its claim is here.
-fn claimed(s: &Shared, assignment: &RecordId) -> bool {
+pub(crate) fn claimed(s: &Shared, assignment: &RecordId) -> bool {
   s.state()
     .index
     .lock()
@@ -4925,8 +4987,9 @@ mod tests {
     assert_eq!(read.at, b.at);
   }
 
-  /// The stop of one message is its round's alone (`stop_message`): not
-  /// that of a message after it, whose round runs once its own is over.
+  /// The stop of one message is that of its round, or of the one it is
+  /// about to join (`stop_message`): never of a round after its own,
+  /// however late it comes, or however often.
   #[test]
   fn a_stop_of_a_message_stops_its_own_round_only() {
     let rooms = Rooms::default();
@@ -4958,14 +5021,35 @@ mod tests {
     assert!(rooms.stop_message("a"));
     assert!(!second.interrupted(), "B's round goes on");
     assert!(!rooms.stopped("b") && !rooms.stopped("c"));
-    // C, which no round has: it alone, and none has it later.
-    assert!(rooms.stop_message("c"));
-    assert!(!second.interrupted(), "B's round goes on");
-    assert!(rooms.stopped("c") && !rooms.belongs("c", &second));
     // B's own.
     assert!(rooms.stop_message("b"));
     assert!(second.interrupted());
+    assert!(!rooms.stopped("c"), "a round of its own after");
     assert!(!rooms.stop_message("d"), "not here");
+    // C, which no round has while another runs: that one, which it was
+    // about to join, and none has it later.
+    let before_c = run();
+    list(&before_c);
+    assert!(rooms.stop_message("c"));
+    assert!(before_c.interrupted(), "as once joined");
+    assert!(rooms.stopped("c") && !rooms.belongs("c", &before_c));
+    // Said again once another round began: that one goes on.
+    let after_c = run();
+    list(&after_c);
+    assert!(rooms.stop_message("c"));
+    assert!(!after_c.interrupted(), "a stop said again");
+    // One not here yet, the same: with the round running, once.
+    rooms.stop_message_in(&room, "f", false);
+    assert!(after_c.interrupted());
+    let later = run();
+    list(&later);
+    rooms.stop_message_in(&room, "f", false);
+    assert!(!later.interrupted(), "a stop said again");
+    // One this node is done with: nothing.
+    rooms.stop_message_in(&room, "g", true);
+    rooms.took.lock().unwrap().insert("h".into());
+    rooms.stop_message_in(&room, "h", false);
+    assert!(!later.interrupted(), "over");
     // The room's stop: what runs, and what waits.
     let third = run();
     list(&third);

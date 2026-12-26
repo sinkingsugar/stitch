@@ -911,6 +911,225 @@ pub(crate) fn answer_interrupt(s: &Arc<Shared>, thread: &str) -> Reply {
   }
 }
 
+/// Stops `assignment`, a message given to this node for `thread`
+/// (`Question::Stop`): its loop or round; with `joins`, what runs there
+/// when none has it yet. An error: not known here how it stands (taken by a
+/// run of the node before this one), so nothing was stopped.
+pub(crate) fn answer_stop(
+  s: &Shared,
+  thread: &str,
+  assignment: &str,
+  round: bool,
+  joins: bool,
+) -> Reply {
+  let (Ok(t), Ok(a)) = (thread.parse::<RecordId>(), assignment.parse::<RecordId>()) else {
+    return Reply::Error("no such thread, or message".into());
+  };
+  let now = crate::fork::current(s, &t);
+  let claimed = crate::rooms::claimed(s, &a);
+  if round {
+    s.rooms.stop_message_in(&now, assignment, claimed);
+    return Reply::Ok;
+  }
+  let running = || {
+    joins
+      .then(|| crate::detached::running_steer(s, &now))
+      .flatten()
+  };
+  if s.detached.passed.stop(assignment, claimed, running) || s.live.is_done(thread, assignment) {
+    return Reply::Ok;
+  }
+  Reply::Error(format!("the turn of {assignment} is not known here"))
+}
+
+/// How a user's stop goes to the node that runs what it stops (`stop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stopping {
+  /// Asked for the first time.
+  Asking,
+  /// Not answered yet, asked again.
+  Unheard,
+  /// That node has it.
+  Heard,
+  /// Asked in vain for `STOP_WITHIN`.
+  GivenUp,
+}
+
+/// How long a stop is asked for again while its node does not answer.
+const STOP_WITHIN: Duration = Duration::from_secs(30);
+
+/// A stop on its way.
+struct Stop {
+  how: tokio::sync::watch::Receiver<Stopping>,
+}
+
+impl Stop {
+  fn how(&self) -> Stopping {
+    *self.how.borrow()
+  }
+
+  /// The next time it stands otherwise.
+  async fn changed(stop: &mut Option<Stop>) {
+    if let Some(st) = stop
+      && st.how.changed().await.is_ok()
+    {
+      return;
+    }
+    std::future::pending().await
+  }
+}
+
+/// Has `node` stop `messages` of `thread`, given to it (the first is the one
+/// followed), asked again every `AGAIN` until it answers: each is named, so
+/// a stop heard twice ends nothing more, and one late no turn after theirs.
+/// It goes on by itself when the chat it is of ends: its client left, or the
+/// turn followed is over and not yet the others'.
+fn stop(
+  s: &Arc<Shared>,
+  node: &str,
+  thread: &RecordId,
+  messages: Vec<RecordId>,
+  round: bool,
+  joins: bool,
+) -> Stop {
+  let (tx, how) = tokio::sync::watch::channel(Stopping::Asking);
+  let (s, node, thread) = (s.clone(), node.to_owned(), thread.clone());
+  tokio::spawn(async move {
+    let asking = Asking {
+      s: &s,
+      node: &node,
+      thread: &thread,
+      round,
+      joins,
+      older: Default::default(),
+    };
+    let ask = |a: RecordId| ask_to_stop(&asking, a);
+    let heard = until_heard(messages, STOP_WITHIN, ask, || {
+      tx.send_replace(Stopping::Unheard);
+    })
+    .await;
+    tx.send_replace(if heard {
+      Stopping::Heard
+    } else {
+      Stopping::GivenUp
+    });
+  });
+  Stop { how }
+}
+
+/// How a stop is asked (`ask_to_stop`).
+struct Asking<'a> {
+  s: &'a Arc<Shared>,
+  node: &'a str,
+  thread: &'a RecordId,
+  round: bool,
+  joins: bool,
+  /// That node is of a build from before `Question::Stop`, as found out.
+  older: std::sync::atomic::AtomicBool,
+}
+
+/// Asks once to stop the turn of `a`.
+async fn ask_to_stop(asking: &Asking<'_>, a: RecordId) -> Heard {
+  use std::sync::atomic::Ordering::SeqCst;
+  let Asking {
+    s,
+    node,
+    thread,
+    round,
+    joins,
+    ..
+  } = *asking;
+  if !asking.older.load(SeqCst) {
+    let q = Question::Stop {
+      thread: thread.to_string(),
+      assignment: a.to_string(),
+      round,
+      joins,
+    };
+    match asked_to_stop(s, node, &q).await {
+      Err(Unasked::Unknown) => asking.older.store(true, SeqCst),
+      Ok(Reply::Ok) => return Heard::Yes,
+      _ => return Heard::No,
+    }
+  }
+  // A room's message may be named to an older build all the same.
+  if round {
+    let q = Question::Interrupt(a.to_string());
+    return match asked_to_stop(s, node, &q).await {
+      Ok(Reply::Ok) => Heard::Yes,
+      _ => Heard::No,
+    };
+  }
+  // A thread's turn may not: whatever runs on the thread is stopped. So
+  // only while that node says this message's turn runs, asked just before,
+  // each time.
+  let turn = follow(s, node, thread, None, Some(&a));
+  match tokio::time::timeout(CONNECT + QUICK_REPLY, turn).await {
+    Ok(Ok(f)) if f.done => return Heard::Yes,
+    Ok(Ok(f)) if f.taken => {}
+    _ => return Heard::No,
+  }
+  match asked_to_stop_once(s, node, &Question::Interrupt(thread.to_string())).await {
+    Ok(Reply::Ok) => Heard::Yes,
+    _ => Heard::No,
+  }
+}
+
+/// `ask`, waited for as `asked_to_stop` is.
+async fn asked_to_stop_once(
+  s: &Arc<Shared>,
+  node: &str,
+  q: &Question,
+) -> std::result::Result<Reply, Unasked> {
+  tokio::time::timeout(CONNECT + QUICK_REPLY, ask(s, node, q))
+    .await
+    .unwrap_or(Err(Unasked::Unreachable))
+}
+
+/// `ask_how`, for a stop: it may be asked twice, and is answered at once.
+async fn asked_to_stop(
+  s: &Arc<Shared>,
+  node: &str,
+  q: &Question,
+) -> std::result::Result<Reply, Unasked> {
+  tokio::time::timeout(
+    CONNECT + QUICK_REPLY,
+    ask_how(s, node, q, Some(QUICK_REPLY)),
+  )
+  .await
+  .unwrap_or(Err(Unasked::Unreachable))
+}
+
+/// Whether a stop was heard.
+enum Heard {
+  Yes,
+  No,
+}
+
+/// Asks for `messages`, all at once, until each is heard (`true`), every
+/// `AGAIN`, for `within` at most, whatever the asking takes; `unheard` is
+/// told each time some were not.
+async fn until_heard<F: Future<Output = Heard>>(
+  mut messages: Vec<RecordId>,
+  within: Duration,
+  ask: impl Fn(RecordId) -> F,
+  unheard: impl Fn(),
+) -> bool {
+  let asking = async {
+    loop {
+      let heard = futures_util::future::join_all(messages.iter().cloned().map(&ask)).await;
+      let mut heard = heard.into_iter();
+      messages.retain(|_| matches!(heard.next(), Some(Heard::No)));
+      if messages.is_empty() {
+        return;
+      }
+      unheard();
+      tokio::time::sleep(AGAIN).await;
+    }
+  };
+  tokio::time::timeout(within, asking).await.is_ok()
+}
+
 /// What the user typed: the message, its files (in the blob store here),
 /// and the model the client picked (`None`: the thread's there).
 #[derive(Clone, Copy)]
@@ -1074,6 +1293,27 @@ pub(crate) async fn chat(
   // A room's messages typed since, followed in their turn: one may have a
   // round of its own, begun as the one before it ended.
   let mut later: std::collections::VecDeque<RecordId> = Default::default();
+  // A thread's, woven into the turn followed: stopped with it.
+  let mut woven: Vec<RecordId> = Vec::new();
+  // Named each: what runs there may be the one before theirs. A room's
+  // relay joins no turn that runs there.
+  let stop_all =
+    |a: &RecordId, later: &std::collections::VecDeque<RecordId>, woven: &[RecordId]| {
+      let messages = std::iter::once(a).chain(later).chain(woven).cloned();
+      let joins = typed.room_turn.is_none();
+      stop(s, node, thread, messages.collect(), round, joins)
+    };
+  // The user's, not the app going to sleep.
+  let user_stopped = || steer.interrupted() && !steer.suspended();
+  let unreached = || {
+    let _ = tx.send(Reply::Note(format!(
+      "[Your stop did not reach {node}: what runs there goes on, and shows here once synced. \
+       Stop it again once {node} is in reach.]"
+    )));
+  };
+  // The user's stop, on its way there: asked from before the first way out
+  // below, so it goes on whichever is taken.
+  let mut stopping = user_stopped().then(|| stop_all(&assignment, &later, &woven));
   let reaching = || {
     let what = if round { "round" } else { "turn" };
     let _ = tx.send(Reply::Note(format!(
@@ -1113,6 +1353,9 @@ pub(crate) async fn chat(
          here once synced. To go on here instead, bring the thread back (Continue here, \
          `/run-on here`).]"
       )));
+      if stopping.is_some() {
+        unreached();
+      }
       return done(s, thread, node, "queued", false).await;
     }
     Err(Unasked::Unknown) if round => {
@@ -1137,15 +1380,20 @@ pub(crate) async fn chat(
   let untaken = typed.patience.map_or(UNTAKEN, |p| p.within.max(UNTAKEN));
   let mut taken = false;
   let mut failures = 0;
-  let mut stopping = false;
-  // That node said it stopped what the user stopped here.
-  let mut stopped = false;
+  // Out of touch as the user stopped it: asked once before the chat ends.
+  let mut stopped_lost = false;
   loop {
     let arrival = steer.arrival();
     tokio::pin!(arrival);
     arrival.as_mut().enable();
-    // What the client typed meanwhile goes to that turn too.
-    for i in steer.take() {
+    // What the client typed meanwhile goes to that turn too; once it
+    // stopped that, it stays the client's, as in a chat here.
+    let more = if user_stopped() {
+      Vec::new()
+    } else {
+      steer.take()
+    };
+    for i in more {
       if i.text.trim().is_empty() && i.attachments.is_empty() && i.scope.is_none() {
         continue;
       }
@@ -1163,6 +1411,8 @@ pub(crate) async fn chat(
         Ok(Some(a)) => {
           if round {
             later.push_back(a);
+          } else {
+            woven.push(a);
           }
           if let Some(id) = i.id {
             let _ = tx.send(Reply::Woven(vec![id]));
@@ -1181,31 +1431,35 @@ pub(crate) async fn chat(
         return done(s, thread, node, if taken { "elsewhere" } else { "queued" }, false).await;
       }
       // Out of touch, or in touch and slow to take it.
-      () = until_enough(typed.patience), if lost.is_some() || (!taken && begun.elapsed() > CONNECT) => {
+      () = until_enough(typed.patience),
+        if !steer.interrupted() && (lost.is_some() || (!taken && begun.elapsed() > CONNECT)) =>
+      {
         return done(s, thread, node, if taken { "elsewhere" } else { "queued" }, false).await;
       }
-      () = steer.stopped(), if !stopping => {
-        stopping = true;
+      () = steer.stopped(), if stopping.is_none() => {
         if steer.suspended() {
           // The app going to sleep: the turn goes on there, unfollowed.
           return done(s, thread, node, "elsewhere", false).await;
         }
-        if round && lost.is_some() && !taken {
-          queued();
-          return done(s, thread, node, "queued", false).await;
-        }
-        if round {
-          // Named each: the round running may be the one before theirs.
-          stopped = interrupt(s, node, &assignment).await;
-          for a in &later {
-            interrupt(s, node, a).await;
-          }
-        } else {
-          stopped = interrupt(s, node, thread).await;
+        stopping = Some(stop_all(&assignment, &later, &woven));
+        stopped_lost = lost.is_some();
+        continue;
+      }
+      () = Stop::changed(&mut stopping) => {
+        let how = stopping.as_ref().map(Stop::how);
+        if how == Some(Stopping::GivenUp) || (stopped_lost && how == Some(Stopping::Unheard)) {
+          unreached();
+          return done(s, thread, node, if taken { "elsewhere" } else { "queued" }, false).await;
         }
         continue;
       }
-      () = steer.left() => return done(s, thread, node, "elsewhere", false).await,
+      () = steer.left() => {
+        // Stopped, then gone at once.
+        if stopping.is_none() && user_stopped() {
+          stop_all(&assignment, &later, &woven);
+        }
+        return done(s, thread, node, "elsewhere", false).await;
+      }
       _ = &mut arrival => continue,
     };
     let f = match asked {
@@ -1226,6 +1480,18 @@ pub(crate) async fn chat(
         }
         f
       }
+      // Until that node has the stop, or it is given up.
+      Err(Unasked::Unreachable | Unasked::Failed(_))
+        if stopping
+          .as_ref()
+          .is_some_and(|st| st.how() != Stopping::Heard) =>
+      {
+        tokio::select! {
+          () = tokio::time::sleep(AGAIN) => {}
+          () = steer.left() => {}
+        }
+        continue;
+      }
       Err(Unasked::Failed(e)) if failures + 1 < TRIES => {
         failures += 1;
         eprintln!("thread {thread}: following it on {node}: {e}");
@@ -1242,7 +1508,7 @@ pub(crate) async fn chat(
       }
       // Out of touch: tried again for as long as it is waited for.
       Err(Unasked::Unreachable | Unasked::Failed(_))
-        if !stopping
+        if stopping.is_none()
           && typed.patience.is_some_and(|p| {
             lost.is_none_or(|l: tokio::time::Instant| l.elapsed() < p.within)
               && (taken || begun.elapsed() < p.within + UNTAKEN)
@@ -1258,6 +1524,12 @@ pub(crate) async fn chat(
           () = steer.left() => {}
         }
         continue;
+      }
+      Err(_) if stopping.is_some() => {
+        let _ = tx.send(Reply::Note(format!(
+          "[Lost touch with {node}, which has your stop: what it stopped shows here once synced.]"
+        )));
+        return done(s, thread, node, "elsewhere", false).await;
       }
       Err(_) if !taken && (after.is_none() || round) => {
         queued();
@@ -1295,28 +1567,22 @@ pub(crate) async fn chat(
     }
     after = Some(f.next);
     taken |= f.taken;
-    // A room's round that had not begun when the user stopped it.
-    if round && stopping && !stopped && f.taken && !f.done {
-      stopped = interrupt(s, node, &assignment).await;
-    }
     if f.done
       && let Some(next) = later.pop_front()
     {
       assignment = next;
-      (taken, stopped) = (false, false);
+      taken = false;
       begun = tokio::time::Instant::now();
       started = begun;
       continue;
     }
     if f.done {
-      return done(
-        s,
-        thread,
-        node,
-        if stopping { "interrupted" } else { "end_turn" },
-        true,
-      )
-      .await;
+      let stop = if stopping.is_some() {
+        "interrupted"
+      } else {
+        "end_turn"
+      };
+      return done(s, thread, node, stop, true).await;
     }
     // In touch by fits and starts, `started` begins anew: a bound to all.
     let too_long = typed
@@ -1330,15 +1596,6 @@ pub(crate) async fn chat(
       return done(s, thread, node, "queued", false).await;
     }
   }
-}
-
-/// Has `node` stop what runs there on `what` (a thread, or a room's message
-/// it took): whether something did.
-async fn interrupt(s: &Arc<Shared>, node: &str, what: &RecordId) -> bool {
-  matches!(
-    ask(s, node, &Question::Interrupt(what.to_string())).await,
-    Ok(Reply::Ok)
-  )
 }
 
 /// The chat's end: the thread synced from `node` first when its turn
@@ -1408,6 +1665,38 @@ mod tests {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(runs_within(async { Runs::Yes }, within).await, Runs::Yes);
     assert_eq!(runs_within(async { Runs::No }, within).await, Runs::No);
+  }
+
+  /// A stop is asked again until each message's is heard, not past that,
+  /// and given up in time when none answers.
+  #[tokio::test(start_paused = true)]
+  async fn a_stop_is_asked_again_until_it_is_heard() {
+    let id = |n: u32| -> RecordId { format!("2026-12-26T00000{n}Z-phone-aaaa").parse().unwrap() };
+    let asked = std::cell::RefCell::new(Vec::new());
+    let unheard = std::cell::Cell::new(0);
+    let ask = |a: RecordId| {
+      let mut asked = asked.borrow_mut();
+      asked.push(a.clone());
+      let times = asked.iter().filter(|b| **b == a).count();
+      let heard = a == id(1) || times == 3;
+      async move { if heard { Heard::Yes } else { Heard::No } }
+    };
+    let tell = || unheard.set(unheard.get() + 1);
+    assert!(until_heard(vec![id(1), id(2)], STOP_WITHIN, ask, tell).await);
+    assert_eq!(*asked.borrow(), [id(1), id(2), id(2), id(2)]);
+    assert_eq!(unheard.get(), 2);
+    let begun = tokio::time::Instant::now();
+    let never = |_| async { Heard::No };
+    assert!(!until_heard(vec![id(1)], STOP_WITHIN, never, || ()).await);
+    assert_eq!(begun.elapsed(), STOP_WITHIN);
+    // However long each takes to answer, and however many they are.
+    let begun = tokio::time::Instant::now();
+    let slow = |_| async {
+      tokio::time::sleep(CONNECT + QUICK_REPLY).await;
+      Heard::No
+    };
+    assert!(!until_heard(vec![id(1), id(2), id(3)], STOP_WITHIN, slow, || ()).await);
+    assert_eq!(begun.elapsed(), STOP_WITHIN);
   }
 
   /// A peer whose answer this build reads as another reply, or cannot

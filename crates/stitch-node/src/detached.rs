@@ -124,6 +124,8 @@ pub(crate) struct Detachments {
   /// start resumes are held at their next step (`Steering::holdable`).
   /// Never unset.
   pub(crate) holding: std::sync::atomic::AtomicBool,
+  /// The chats passed on to this node, while it has them.
+  pub(crate) passed: PassedOn,
   /// The chats waiting for another loop on their thread, their messages
   /// relayed to it.
   pub(crate) following: Mutex<Vec<chat::Steer>>,
@@ -132,6 +134,118 @@ pub(crate) struct Detachments {
   /// The user's own turns running here, by thread: an untrusted ask woven
   /// into one holds it (`crate::profile::hold`).
   pub(crate) user_turns: crate::profile::UserTurns,
+}
+
+/// The chats passed on from other nodes that this one has, by assignment:
+/// what their user's stop is of (`elsewhere::answer_stop`). Each is found
+/// or changed under the one lock, so a stop comes before a loop has the
+/// message or after, never between.
+#[derive(Default)]
+pub(crate) struct PassedOn(Mutex<Chats>);
+
+#[derive(Default)]
+struct Chats {
+  here: HashMap<String, Passed>,
+  /// Every one this run of the node took.
+  took: std::collections::HashSet<String>,
+}
+
+impl Chats {
+  fn take(&mut self, assignment: &str) -> &mut Passed {
+    self.took.insert(assignment.to_owned());
+    self.here.entry(assignment.to_owned()).or_default()
+  }
+}
+
+#[derive(Default)]
+struct Passed {
+  /// Its user stopped it: no loop answers it from now.
+  stopped: bool,
+  /// The loop that has it, once one does.
+  steer: Option<chat::Steer>,
+  /// Its turn is its own (`turn_with`), which lets it go (`Served`); one
+  /// woven into a loop goes with that one.
+  own: bool,
+}
+
+impl PassedOn {
+  fn lock(&self) -> std::sync::MutexGuard<'_, Chats> {
+    self.0.lock().expect("passed lock")
+  }
+
+  /// This node takes it; no loop has it yet.
+  pub(crate) fn waits(&self, assignment: &str) {
+    self.lock().take(assignment);
+  }
+
+  /// It gets a turn of its own.
+  fn own_turn(&self, assignment: &str) {
+    let mut all = self.lock();
+    let p = all.take(assignment);
+    (p.own, p.steer) = (true, None);
+  }
+
+  /// The loop of `steer` begins on it, stopped at once when its user
+  /// stopped it before.
+  fn begins(&self, assignment: &str, steer: &chat::Steer) {
+    let mut all = self.lock();
+    let p = all.take(assignment);
+    if p.stopped {
+      steer.interrupt();
+    }
+    p.steer = Some(steer.clone());
+  }
+
+  /// `weave` has the loop running take it (its steer), unless its user
+  /// stopped it: whether one did.
+  fn woven(&self, assignment: &str, weave: impl FnOnce() -> Option<chat::Steer>) -> bool {
+    let mut all = self.lock();
+    let p = all.take(assignment);
+    if p.stopped {
+      return false;
+    }
+    p.steer = weave();
+    p.steer.is_some()
+  }
+
+  /// Its turn is over.
+  fn over(&self, assignment: &str) {
+    self.lock().here.remove(assignment);
+  }
+
+  /// The loop of `steer` is over, and with it what was woven into it.
+  fn loop_over(&self, steer: &chat::Steer) {
+    self
+      .lock()
+      .here
+      .retain(|_, p| p.own || !p.steer.as_ref().is_some_and(|st| st.same(steer)));
+  }
+
+  /// Its user stopped it: the loop that has it stops; one no loop has is
+  /// answered by none, and the loop `running`, which it was about to join,
+  /// stops. Only the first time, so a stop said again ends nothing that
+  /// began since. `claimed`: this node took it at some time, as its records
+  /// said a moment ago. One it has no more is over: `false`.
+  pub(crate) fn stop(
+    &self,
+    assignment: &str,
+    claimed: bool,
+    running: impl FnOnce() -> Option<chat::Steer>,
+  ) -> bool {
+    let mut all = self.lock();
+    if !all.here.contains_key(assignment) && (claimed || all.took.contains(assignment)) {
+      return false;
+    }
+    // Not taken yet: kept stopped for when it is.
+    let p = all.here.entry(assignment.to_owned()).or_default();
+    if !p.stopped {
+      p.stopped = true;
+      if let Some(steer) = p.steer.clone().or_else(running) {
+        steer.interrupt();
+      }
+    }
+    true
+  }
 }
 
 /// Reports gathered for an idle thread, and when the last came.
@@ -912,7 +1026,9 @@ impl Drop for Steering {
         // message sent while nothing runs (the user's own with a chat's
         // limits, as `weave::send_as` starts it), with its files and
         // scopes: a photo sent from the phone as the loop wrote its last
-        // step lost them here (issue 2026-12-06T125857Z-gamer-yfxx).
+        // step lost them here (issue 2026-12-06T125857Z-gamer-yfxx). A
+        // chat passed on goes on as one: stopped by its user, it is
+        // written there, unanswered.
         turn_with(
           self.s.clone(),
           self.thread.clone(),
@@ -922,6 +1038,8 @@ impl Drop for Steering {
           Vec::new(),
           asker.keep,
           TurnOpts {
+            not_user: asker.chat.is_some() && !asker.typed,
+            chat: asker.chat,
             typed: asker.typed,
             attachments: i.attachments,
             scope: i.scope,
@@ -942,6 +1060,7 @@ impl Drop for Steering {
         report_texts.push(i.text);
       }
     }
+    self.s.detached.passed.loop_over(&self.steer);
     if !reports.is_empty() {
       if !wakes(&self.s, &self.thread, true) {
         // Had, as far as delivering goes: nothing runs on it now. Kept in
@@ -1131,16 +1250,11 @@ pub(crate) fn interject_with(
   attachments: Vec<stitch_records::Attachment>,
   scope: Option<crate::scopes::Scoped>,
 ) -> bool {
-  let steer = s
-    .detached
-    .steers
-    .lock()
-    .expect("steers lock")
-    .get(thread.as_str())
-    .cloned();
   let text = said_to_loop(s, text, &asker);
-  steer.is_some_and(|st| {
-    st.push(chat::Interjection {
+  let chat = asker.chat.clone();
+  let weave = || {
+    let steer = running_steer(s, thread)?;
+    let pushed = steer.push(chat::Interjection {
       id: None,
       from: Some(from.to_owned()),
       text,
@@ -1150,8 +1264,16 @@ pub(crate) fn interject_with(
       asker: Some(asker),
       relayed: None,
       scope,
-    })
-  })
+    });
+    if pushed && let Some(a) = &chat {
+      s.live.serve(thread.as_str(), a.as_str());
+    }
+    pushed.then_some(steer)
+  };
+  match &chat {
+    Some(a) => s.detached.passed.woven(a.as_str(), weave),
+    None => weave().is_some(),
+  }
 }
 
 /// A message woven into a loop as its model reads it: who it is from, and
@@ -3559,6 +3681,7 @@ impl Drop for Served {
       return;
     }
     self.s.live.done(&self.thread, self.assignment.as_str());
+    self.s.detached.passed.over(self.assignment.as_str());
   }
 }
 
@@ -3692,11 +3815,14 @@ pub(crate) fn try_turn_with(
   // A chat's reply is the user's to read where they typed it: kept.
   let keep = keep || chat.is_some();
   // Its follower hears when it is over, however it ends.
-  let served = chat.map(|a| Served {
-    s: s.clone(),
-    thread: thread.to_string(),
-    assignment: a,
-    begun: false,
+  let served = chat.map(|a| {
+    s.detached.passed.own_turn(a.as_str());
+    Served {
+      s: s.clone(),
+      thread: thread.to_string(),
+      assignment: a,
+      begun: false,
+    }
   });
   // Not while the runtime goes away, nor once the node stops its loops
   // (the node stopping drops what it ran; they resume at its next start).
@@ -4138,11 +4264,16 @@ pub(crate) fn try_turn_with(
             );
             let steer = chat::Steer::open();
             let steering = Steering::new(&s, &thread, steer.clone()).holdable();
+            if let Some(sv) = &served {
+              s.detached.passed.begins(sv.assignment.as_str(), &steer);
+            }
             // Running from here (the first try): no longer queued.
             if let Some(q) = queued.take() {
               drop(q);
               if let Some(sv) = &served {
-                s.live.serve(&sv.thread, sv.assignment.as_str());
+                // Over when `served` goes, not with this loop: compacted
+                // midway, the turn goes on in another.
+                s.live.take(&sv.thread, sv.assignment.as_str());
               }
             }
             let (text, from, attachments, spoken, scope) = sent.clone();
@@ -4990,6 +5121,44 @@ pub(crate) fn spent_by(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A stop of a chat passed on finds it wherever it is: before it came,
+  /// before a loop has it (with the loop it was about to join), in a loop;
+  /// and never ends what began after its turn, or after the stop.
+  #[test]
+  fn a_stop_of_a_chat_passed_on_is_its_own() {
+    let passed = PassedOn::default();
+    let (first, second) = (chat::Steer::open(), chat::Steer::open());
+    // Waiting while another loop runs: both, once.
+    passed.waits("a");
+    assert!(passed.stop("a", false, || Some(first.clone())));
+    assert!(first.interrupted());
+    assert!(passed.stop("a", false, || Some(second.clone())));
+    assert!(!second.interrupted(), "said again");
+    assert!(!passed.woven("a", || Some(second.clone())), "not woven");
+    passed.own_turn("a");
+    let own = chat::Steer::open();
+    passed.begins("a", &own);
+    assert!(own.interrupted(), "its own turn begins stopped");
+    passed.over("a");
+    // Over: nothing.
+    assert!(!passed.stop("a", false, || Some(second.clone())));
+    assert!(!second.interrupted());
+    // Before it came.
+    assert!(passed.stop("b", false, || None));
+    passed.waits("b");
+    assert!(!passed.woven("b", || Some(second.clone())));
+    // Woven into a loop: that one, not what runs now.
+    let third = chat::Steer::open();
+    passed.waits("c");
+    assert!(passed.woven("c", || Some(second.clone())));
+    assert!(passed.stop("c", false, || Some(third.clone())));
+    assert!(second.interrupted() && !third.interrupted());
+    // It goes with its loop.
+    passed.loop_over(&second);
+    assert!(!passed.stop("c", true, || Some(third.clone())));
+    assert!(!third.interrupted());
+  }
 
   #[test]
   fn questions_from_before_the_rename_still_grant_otter_tools() {

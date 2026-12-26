@@ -2003,6 +2003,7 @@ pub(crate) async fn send_as(
     thread: from.cloned(),
     keep: !wake,
     typed,
+    chat: None,
   };
   // Resolved here first, so a scope that names no thread is refused now
   // (the node that writes the message resolves it again from its targets).
@@ -3096,6 +3097,9 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     let Some(_claim_guard) = crate::detached::begin_claim(s, &thread) else {
       return Ok(());
     };
+    // Typed into the thread on another node, which follows it live
+    // (design §2.7, "Continue on another node").
+    let chat = record.field_bool("chat") == Some(true);
     if !s
       .detached
       .claimed
@@ -3105,6 +3109,10 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     {
       return Ok(());
     }
+    if chat {
+      // Before its claim is written: a stop finds it, or came before it.
+      s.detached.passed.waits(a.id.as_str());
+    }
     taken(s, &root, &a.id)?;
     let label = match record.field_str("from") {
       Some(f) if f == crate::loose::FROM => f.to_owned(),
@@ -3113,9 +3121,6 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
         .map_or_else(|| format!("user@{}", a.node), |t| format!("thread {t}")),
     };
     let keep = record.field_bool("wake") == Some(false);
-    // Typed into the thread on another node, which follows it live
-    // (design §2.7, "Continue on another node").
-    let chat = record.field_bool("chat") == Some(true);
     // A chat that is not the user's own (an end user's, a process the
     // sending node did not tell is the user): its turn stays held by the
     // thread's taint (docs/events.md, "Taint").
@@ -3132,6 +3137,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
       keep,
       // A chat's left untaken is the user's too (not one that is not).
       typed: typed || (chat && to.is_none() && !not_user),
+      chat: chat.then(|| a.id.clone()),
     };
     // Its files, here before its turn reads them (they sync lazily).
     let attachments = record.attachments.clone();
@@ -3185,9 +3191,6 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
               .push(thread.as_str(), crate::live::LiveEvent::Note(note));
           }
         }
-      }
-      if chat {
-        s.live.serve(thread.as_str(), a.id.as_str());
       }
       return Ok(());
     }
