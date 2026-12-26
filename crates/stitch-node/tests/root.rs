@@ -3486,6 +3486,44 @@ async fn the_user_switches_a_thread_between_read_only_and_writable() {
   node.wait().await.unwrap();
 }
 
+/// An answer to a question found on disk before the node indexed it (its
+/// writer refreshes the index a moment after): looked for, not refused as
+/// unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_not_indexed_yet_is_answered() {
+  use stitch_records::{Author, Draft, Ref, kinds};
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, _) = serve(vec![answer("Hello.")]).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let done = c.chat(&chat(None, "Hi"), |_| None).await.unwrap();
+  let Reply::ChatDone { thread, .. } = done else {
+    panic!("{done:?}")
+  };
+  let me: stitch_records::NodeName = "mbp".parse().unwrap();
+  let draft = Draft::new(kinds::QUESTION, Author::node(me.clone()))
+    .unwrap()
+    .reference("thread", Ref::to(thread.parse().unwrap()))
+    .unwrap();
+  let root = stitch_store::RecordRoot::open(&home).unwrap();
+  let q = root.publish(&me, draft).unwrap().id;
+  let answered = c
+    .request(&Request::Answer {
+      question: q.to_string(),
+      allow: true,
+      reason: None,
+      always: false,
+    })
+    .await
+    .unwrap();
+  assert!(matches!(answered, Reply::Ok), "{answered:?}");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 /// A thread created read-only, switched to writable by the user: what it
 /// spawns from then on is not forced read-only.
 #[tokio::test(flavor = "multi_thread")]

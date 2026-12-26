@@ -6695,6 +6695,9 @@ where
   let who = crate::fixer::connection(s, peer).await;
   let waiting: Waiting = Arc::default();
   let mut running: Option<JoinHandle<()>> = None;
+  // It ended, as its reply says, which its client may answer with the next
+  // one before its task is over.
+  let mut ended = Arc::new(AtomicBool::new(true));
   // What the client says to the chat running on this connection.
   let mut steer = chat::Steer::default();
   // The shell session this connection is attached to, and its stream.
@@ -6772,7 +6775,8 @@ where
       // A chat runs on its own, so this connection can still answer
       // approvals; it goes on to the end if the client leaves.
       req @ (Request::Chat { .. } | Request::Resume { .. }) => {
-        if running.as_ref().is_some_and(|t| !t.is_finished()) {
+        if running.as_ref().is_some_and(|t| !t.is_finished()) && !ended.load(Ordering::SeqCst)
+        {
           Err(Error::Protocol(
             "a chat already runs on this connection".into(),
           ))
@@ -6781,6 +6785,8 @@ where
           let owner_default = peer.owner_default();
           let (s, tx, waiting, steer) = (s.clone(), tx.clone(), waiting.clone(), steer.clone());
           s.chats.fetch_add(1, Ordering::SeqCst);
+          ended = Arc::new(AtomicBool::new(false));
+          let ends = ended.clone();
           running = Some(tokio::spawn(async move {
             let approve = approver(s.clone(), tx.clone(), waiting, peer);
             // Told from the connecting process, never from what it says.
@@ -6794,6 +6800,7 @@ where
                 Reply::Error(e.to_string())
               });
             s.chats.fetch_sub(1, Ordering::SeqCst);
+            ends.store(true, Ordering::SeqCst);
             let _ = tx.send(reply);
           }));
           return Ok(None);
@@ -6932,6 +6939,17 @@ where
         always,
       } => async {
         let q: RecordId = question.parse()?;
+        // Written, and read by who answers it, before it is indexed here.
+        let known = s.state().index.lock().expect("index lock").record(&q)?;
+        if known.is_none() {
+          let state = s.state().clone();
+          let _ = tokio::task::spawn_blocking(move || {
+            for root in state.roots() {
+              let _ = state.refresh_root(&root, false, None);
+            }
+          })
+          .await;
+        }
         // A question for the user alone (a landing, the fixers'
         // settings): never from a thread's commands, however detached.
         if crate::fixer::user_only(s, &q)
