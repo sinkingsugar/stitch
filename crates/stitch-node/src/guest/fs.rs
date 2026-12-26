@@ -124,6 +124,10 @@ fn num(v: &Value, k: &str) -> Option<u64> {
   v.get(k).and_then(Value::as_u64)
 }
 
+fn mode_of(mode: u64) -> Mode {
+  Mode::from_bits_truncate((mode & 0o7777) as _)
+}
+
 fn timestamp(ms: f64) -> rustix::fs::Timespec {
   let secs = (ms / 1000.0).floor();
   rustix::fs::Timespec {
@@ -166,6 +170,21 @@ fn pin(dir: &OwnedFd, name: &str) -> Result<OwnedFd, FsErr> {
     return Ok(f);
   }
   Err(errno(last))
+}
+
+/// `pin` of an entry whose mode is set too: Apple's have no path descriptor,
+/// so one this user may neither read nor write (a file of mode 000) opens
+/// only once its mode changed. By its name in `dir`, then, never through a
+/// link: one swapped in has its own mode changed, not its target's.
+#[cfg(target_vendor = "apple")]
+fn pin_for_mode(dir: &OwnedFd, name: &str, mode: Mode) -> Result<Option<OwnedFd>, FsErr> {
+  match pin(dir, name) {
+    Err("EACCES") => {
+      rustix::fs::chmodat(dir, name, mode, AtFlags::SYMLINK_NOFOLLOW).map_err(errno)?;
+      Ok(None)
+    }
+    r => r.map(Some),
+  }
 }
 
 /// `fchmod` of a pinned entry; a path descriptor (Linux) through its
@@ -428,6 +447,21 @@ impl WorkFs {
         // blocking), and acted on by its descriptor: a link swapped in
         // after the look above is never followed out of the folder.
         let pinned = match name {
+          // Its mode alone (or its times once that lets them be set).
+          #[cfg(target_vendor = "apple")]
+          Some(n) if num(&a, "size").is_none() && num(&a, "mode").is_some() => {
+            let k = kind(st.st_mode as u32);
+            if k != "dir" && !regular(st.st_mode as u32) {
+              return Err("EPERM");
+            }
+            match pin_for_mode(&fd, n, mode_of(num(&a, "mode").unwrap_or(0)))? {
+              Some(f) => f,
+              None if a.get("mtimeMs").is_none() && a.get("atimeMs").is_none() => {
+                return Ok(Value::Null);
+              }
+              None => pin(&fd, n)?,
+            }
+          }
           Some(n) => pin(&fd, n)?,
           None => fd,
         };
@@ -443,7 +477,7 @@ impl WorkFs {
           rustix::fs::ftruncate(&pinned, size).map_err(errno)?;
         }
         if let Some(mode) = num(&a, "mode") {
-          fchmod_pinned(&pinned, Mode::from_bits_truncate((mode & 0o7777) as _))?;
+          fchmod_pinned(&pinned, mode_of(mode))?;
         }
         if a.get("mtimeMs").is_some() || a.get("atimeMs").is_some() {
           rustix::fs::futimens(&pinned, &Self::stamps(&a, &st)).map_err(errno)?;
@@ -490,8 +524,7 @@ impl WorkFs {
           f.set_len(size).map_err(io_err)?;
         }
         if let Some(mode) = num(&a, "mode") {
-          rustix::fs::fchmod(f.as_fd(), Mode::from_bits_truncate((mode & 0o7777) as _))
-            .map_err(errno)?;
+          rustix::fs::fchmod(f.as_fd(), mode_of(mode)).map_err(errno)?;
         }
         if a.get("mtimeMs").is_some() || a.get("atimeMs").is_some() {
           let st = rustix::fs::fstat(f.as_fd()).map_err(errno)?;
@@ -636,6 +669,9 @@ mod tests {
         while !stop.load(Ordering::Relaxed) {
           let _ = std::fs::remove_file(&f);
           let _ = std::fs::write(&f, "x");
+          // One that cannot be opened, too.
+          let none = std::fs::Permissions::from_mode(0o000);
+          let _ = std::fs::set_permissions(&f, none);
           let _ = std::fs::remove_file(&f);
           let _ = std::os::unix::fs::symlink(&secret, &f);
         }
@@ -651,7 +687,8 @@ mod tests {
     stop.store(true, Ordering::Relaxed);
     racer.join().unwrap();
     assert_eq!(mode(&secret), 0o600, "never chmod outside the folder");
-    // A mode-000 file still changes mode (by its path descriptor).
+    // A mode-000 file still changes mode (by its path descriptor, or its
+    // name where there is none).
     let z = dir.path().join("z");
     std::fs::write(&z, "z").unwrap();
     std::fs::set_permissions(&z, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -662,6 +699,28 @@ mod tests {
     )
     .unwrap();
     assert_eq!(mode(&z), 0o640);
+    // A folder of mode 000, the same.
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let attr = json!({"mode": 0o750});
+    call(&fs, "setattr", json!({"path": "/sub", "attr": attr})).unwrap();
+    assert_eq!(mode(&sub), 0o750);
+    // With its times too; its size, which needs it open, not.
+    let none = || std::fs::Permissions::from_mode(0o000);
+    #[cfg(target_vendor = "apple")]
+    {
+      std::fs::set_permissions(&z, none()).unwrap();
+      let attr = json!({"mode": 0o640, "mtimeMs": 5000.0});
+      call(&fs, "setattr", json!({"path": "/z", "attr": attr})).unwrap();
+      let modified = std::fs::metadata(&z).unwrap().modified().unwrap();
+      let since = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+      assert_eq!((mode(&z), since.as_secs()), (0o640, 5));
+    }
+    std::fs::set_permissions(&z, none()).unwrap();
+    let attr = json!({"mode": 0o640, "size": 0});
+    assert!(call(&fs, "setattr", json!({"path": "/z", "attr": attr})).is_err());
+    assert_eq!((mode(&z), std::fs::metadata(&z).unwrap().len()), (0, 1));
     // A FIFO: refused, at once.
     // `mkfifo` (rustix has no mknodat on Apple targets).
     let made = std::process::Command::new("mkfifo")
