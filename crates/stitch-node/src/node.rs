@@ -6696,8 +6696,9 @@ where
   let waiting: Waiting = Arc::default();
   let mut running: Option<JoinHandle<()>> = None;
   // It ended, as its reply says, which its client may answer with the next
-  // one before its task is over.
-  let mut ended = Arc::new(AtomicBool::new(true));
+  // one before its task is over. Set, and the reply sent, under one lock: the
+  // next one is taken after that reply, never before it.
+  let mut ended = Arc::new(Mutex::new(true));
   // What the client says to the chat running on this connection.
   let mut steer = chat::Steer::default();
   // The shell session this connection is attached to, and its stream.
@@ -6775,7 +6776,7 @@ where
       // A chat runs on its own, so this connection can still answer
       // approvals; it goes on to the end if the client leaves.
       req @ (Request::Chat { .. } | Request::Resume { .. }) => {
-        if running.as_ref().is_some_and(|t| !t.is_finished()) && !ended.load(Ordering::SeqCst)
+        if running.as_ref().is_some_and(|t| !t.is_finished()) && !*ended.lock().expect("ended lock")
         {
           Err(Error::Protocol(
             "a chat already runs on this connection".into(),
@@ -6785,7 +6786,7 @@ where
           let owner_default = peer.owner_default();
           let (s, tx, waiting, steer) = (s.clone(), tx.clone(), waiting.clone(), steer.clone());
           s.chats.fetch_add(1, Ordering::SeqCst);
-          ended = Arc::new(AtomicBool::new(false));
+          ended = Arc::new(Mutex::new(false));
           let ends = ended.clone();
           running = Some(tokio::spawn(async move {
             let approve = approver(s.clone(), tx.clone(), waiting, peer);
@@ -6800,8 +6801,9 @@ where
                 Reply::Error(e.to_string())
               });
             s.chats.fetch_sub(1, Ordering::SeqCst);
-            ends.store(true, Ordering::SeqCst);
+            let mut over = ends.lock().expect("ended lock");
             let _ = tx.send(reply);
+            *over = true;
           }));
           return Ok(None);
         }
