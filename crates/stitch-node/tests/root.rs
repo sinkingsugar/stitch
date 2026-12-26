@@ -2490,19 +2490,35 @@ async fn screens_and_files_are_watched_at_no_model_cost() {
   let other = d.join("other.txt");
   std::fs::write(&log, "{\"type\":\"start\"}\n").unwrap();
   std::fs::write(&other, "x\n").unwrap();
+  // Done once this is there: after the turn, which would hear it itself.
+  let go = d.join("go");
   let (base, sent) = serve(vec![
     tool_call(
       "t1",
       "shell_run",
-      json!({"command": "sleep 3; echo DONE-$((40+2)); sleep 30", "background": true, "session": "s"}),
+      json!({
+        "command": format!(
+          "until [ -e '{}' ]; do sleep 0.1; done; echo DONE-$((40+2)); sleep 30",
+          go.display()
+        ),
+        "background": true, "session": "s",
+      }),
     ),
-    tool_call("t2", "shell_watch", json!({"session": "s", "screen": "DONE-\\d+"})),
+    tool_call(
+      "t2",
+      "shell_watch",
+      json!({"session": "s", "screen": "DONE-\\d+"}),
+    ),
     tool_call(
       "t3",
       "watch_file",
       json!({"path": log.display().to_string(), "pattern": "end_turn", "quiet_secs": 1}),
     ),
-    tool_call("t4", "watch_file", json!({"path": other.display().to_string()})),
+    tool_call(
+      "t4",
+      "watch_file",
+      json!({"path": other.display().to_string()}),
+    ),
     tool_call("t5", "unwatch", json!({"job": 4})),
     answer("Watching."),
     answer("The screen says done."),
@@ -2532,6 +2548,7 @@ async fn screens_and_files_are_watched_at_no_model_cost() {
   );
   assert_eq!(results[4], "job 4 cancelled");
   // The screen: it wakes the thread with what it shows.
+  std::fs::write(&go, "").unwrap();
   asked(&sent, 7).await;
   {
     let bodies = sent.lock().unwrap();
