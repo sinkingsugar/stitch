@@ -30,6 +30,9 @@ pub trait Remote: Send + Sync + 'static {
   /// How it ended, once its output did: the shell's exit, or the
   /// connection dropped.
   fn ended(&self) -> BoxFuture<'_, String>;
+  /// Whether it ended, as it is known now: maybe before its last output is
+  /// read (`Session::usable`).
+  fn gone(&self) -> bool;
 }
 
 /// A shell elsewhere picked up where it was (a tmux session after a

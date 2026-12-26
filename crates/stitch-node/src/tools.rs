@@ -2440,7 +2440,7 @@ impl ShellTools {
     {
       let mut sessions = self.shells.sessions.lock().await;
       if let Some(s) = sessions.get(&key)
-        && s.status() != Status::Closed
+        && s.usable()
       {
         if fresh && !was_fresh {
           return Err(format!(
@@ -2513,7 +2513,7 @@ impl ShellTools {
     let (s, _) = opened.map_err(|e| format!("session \"{name}\": {e}"))?;
     let mut sessions = self.shells.sessions.lock().await;
     if let Some(other) = sessions.get(&key)
-      && other.status() != Status::Closed
+      && other.usable()
     {
       let other = other.clone();
       drop(sessions);
@@ -2560,7 +2560,7 @@ impl ShellTools {
     };
     let key = session_key(thread, name);
     if let Some(s) = self.shells.sessions.lock().await.get(&key)
-      && s.status() != Status::Closed
+      && s.usable()
     {
       return Ok((s.clone(), false));
     }
@@ -2579,7 +2579,7 @@ impl ShellTools {
     let (s, note) = opened.map_err(|e| format!("session \"{there}\" on {host}: {e}"))?;
     let mut sessions = self.shells.sessions.lock().await;
     if let Some(other) = sessions.get(&key)
-      && other.status() != Status::Closed
+      && other.usable()
     {
       // Another call opened it meanwhile (the same tmux session): that
       // one stays, this client goes without closing what it shows.
