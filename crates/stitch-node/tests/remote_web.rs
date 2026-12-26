@@ -138,6 +138,28 @@ async fn http(
 /// A browser navigating to the remote host with no session: the login
 /// page (static), then its script's `POST /_stitch/login`: that answer,
 /// the challenge and the claim.
+/// A request refused before its body was read: the browser, still sending
+/// it, reads the refusal, not a connection reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_reaches_a_browser_still_sending() {
+  let dir = tempfile::tempdir().unwrap();
+  let (_node, _c, port, _data) = start(dir.path()).await;
+  let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+  let head = "POST /_stitch/blob HTTP/1.1\r\nHost: elsewhere.example\r\n\
+              Connection: close\r\nContent-Length: 100000\r\n\r\n";
+  sock.write_all(head.as_bytes()).await.unwrap();
+  // Answered already, none of the body sent.
+  sock.readable().await.unwrap();
+  tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+  for _ in 0..10 {
+    sock.write_all(&[b'x'; 10_000]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+  }
+  let mut answer = Vec::new();
+  sock.read_to_end(&mut answer).await.expect("no reset");
+  assert!(answer.starts_with(b"HTTP/1.1 421 "), "{answer:?}");
+}
+
 async fn login(port: u16, extra: &[(&str, &str)]) -> (Answer, String, String) {
   let page = http(
     port,
