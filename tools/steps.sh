@@ -80,7 +80,9 @@ steps_summary() {
       status=$(cat "$STEPS_DIR/$name.status" 2>/dev/null || echo "1 0")
       case ${status%% *} in 0 | skip) continue ;; esac
       printf '\n\033[31m--- %s\033[0m (last lines)\n' "$name"
-      grep -E "^(error|warning)|error:|FAILED|panicked|failed" "$STEPS_DIR/$name.log" | head -20
+      # Not `| head`: under the caller's pipefail, grep's SIGPIPE (141) would
+      # end the script here, the failure unsaid. A log may match nothing.
+      grep -m 20 -E "^(error|warning)|error:|FAILED|panicked|failed" "$STEPS_DIR/$name.log" || true
       tail -n 15 "$STEPS_DIR/$name.log"
     done <"$STEPS_DIR/.order"
     return 1
