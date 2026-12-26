@@ -929,13 +929,14 @@ async fn a_program_that_takes_no_input_does_not_hold_the_session() {
   .await;
   let mut free = false;
   for _ in 0..50 {
-    if matches!(s.status(), Status::AtPrompt { .. }) {
+    // Typed first: at the prompt before that, too.
+    if s.command().is_some() && matches!(s.status(), Status::AtPrompt { .. }) {
       free = true;
       break;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
   }
-  assert!(free, "{:?}", s.status());
+  assert!(free, "{:?} {:?}", s.command(), s.status());
   assert_eq!(s.command().unwrap().text, "sleep 0.3; echo cut");
   s.close().await;
 }

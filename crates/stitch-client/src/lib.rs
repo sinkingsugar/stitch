@@ -368,14 +368,11 @@ mod tests {
   /// A fake node: says hello, then answers each request with what
   /// `answer` gives (`None`: never answers).
   fn fake(answer: fn(&Value) -> Option<Value>) -> (PathBuf, std::thread::JoinHandle<()>) {
-    let dir = std::env::temp_dir().join(format!(
-      "stitch-client-fake-{}-{}",
-      std::process::id(),
-      std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
-    ));
+    // One each: two tests at once read the same time on macOS.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("stitch-client-fake-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("node.sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
