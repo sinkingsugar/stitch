@@ -207,7 +207,7 @@ async fn serve(scripts: Scripts) -> (String, Seen) {
         };
         let Some(body) = body else {
           let _ = sock
-            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n")
+            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
             .await;
           return;
         };
