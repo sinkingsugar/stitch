@@ -228,29 +228,24 @@ async fn a_crash_is_an_error_and_twice_a_quarantine() {
 async fn a_dropped_request_is_cancelled_and_the_next_one_answers() {
   let dir = tempfile::tempdir().unwrap();
   let m = manager(dir.path(), Duration::from_secs(60));
-  let s = spec(
-    "d",
-    serde_json::json!({"reply": "one two three four five six seven"}),
-  );
-  // Dropped after its first words (an interrupted turn drops its future).
-  let mut words = 0;
-  let slow = tokio::time::timeout(
-    Duration::from_millis(700),
-    m.chat(
-      &s,
-      ask("slow please"),
-      vec![],
-      Priority::Interactive,
-      true,
-      &mut |u| {
-        if matches!(u, Update::Delta(_)) {
-          words += 1;
-        }
-      },
-    ),
-  )
-  .await;
-  assert!(slow.is_err(), "timed out");
+  // Slowly, 40 seconds of it (a word each 200 ms).
+  let reply = vec!["word"; 200].join(" ");
+  let s = spec("d", serde_json::json!({"reply": reply}));
+  // Dropped after its first word (an interrupted turn drops its future), not
+  // while its engine starts, which goes with it.
+  let word = tokio::sync::Notify::new();
+  let mut on = |u| {
+    if matches!(u, Update::Delta(_)) {
+      word.notify_one();
+    }
+  };
+  let slow = ask("slow please");
+  tokio::select! {
+    r = m.chat(&s, slow, vec![], Priority::Interactive, true, &mut on) => {
+      panic!("ended before it was dropped: {r:?}")
+    }
+    () = word.notified() => {}
+  }
   let t = std::time::Instant::now();
   let a = m
     .chat(
@@ -263,11 +258,8 @@ async fn a_dropped_request_is_cancelled_and_the_next_one_answers() {
     )
     .await
     .unwrap();
-  assert_eq!(
-    a.message.content,
-    "one two three four five six seven (0 images)"
-  );
-  assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+  assert_eq!(a.message.content, format!("{reply} (0 images)"));
+  assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
   assert_eq!(spawned(dir.path()), 1, "the same engine");
 }
 
