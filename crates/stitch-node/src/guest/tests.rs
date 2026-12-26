@@ -281,9 +281,9 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
         let _ = echo.send_to(&r, from).await;
       }
     });
-    let closed = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    // Where this host does not report it (a firewall), it only goes quiet.
+    let (closed_port, told) = wisp::closed_port(ip);
+    let refused = if told { "refused" } else { "other timeout" };
     // This device is out of the guest's reach but for these two (no
     // other machine to reach here); a third port of it is refused.
     wisp::EXCEPT.lock().unwrap().extend([
@@ -291,7 +291,7 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
       std::net::SocketAddr::new(ip, closed_port),
     ]);
     let script = format!(
-      "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.settimeout(5)\ns.connect(('{ip}',{port}))\ns.send(b'hi')\nprint(s.recv(100).decode())\nr=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\nr.settimeout(5)\nr.connect(('{ip}',{closed_port}))\ntry:\n  for _ in range(3):\n    r.send(b'x')\n    r.recv(10)\nexcept ConnectionRefusedError:\n  print('refused')\nexcept Exception as e:\n  print('other', type(e).__name__)\n"
+      "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.settimeout(5)\ns.connect(('{ip}',{port}))\ns.send(b'hi')\nprint(s.recv(100).decode())\nr=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\nr.settimeout(5)\nr.connect(('{ip}',{closed_port}))\ntry:\n  for _ in range(3):\n    r.send(b'x')\n    r.recv(10)\nexcept ConnectionRefusedError:\n  print('refused')\nexcept TimeoutError:\n  print('other timeout')\n"
     );
     std::fs::write(work.path().join("udp.py"), script).unwrap();
     let (ok, out, _) = call(
@@ -302,7 +302,7 @@ async fn shells_run_in_a_guest_a_lent_web_view_boots() {
     )
     .await;
     assert!(
-      ok && out.contains("echo:hi") && out.contains("refused"),
+      ok && out.contains("echo:hi") && out.contains(refused),
       "{out}"
     );
     // This device's own LAN address, on a port not excepted: refused (the
