@@ -3225,9 +3225,12 @@ async fn start_inner(
   for dir in dirs {
     if let Ok(root) = RecordRoot::open(&dir) {
       // Turns cut short when the node last stopped: their steps, sealed.
-      let sealed = root.seal_all()?;
-      if sealed > 0 {
-        eprintln!("{}: {sealed} turn(s) left open sealed", root.repo());
+      // A failure (the disk still full) leaves them for a later seal: it
+      // never stops the start.
+      match root.seal_all() {
+        Ok(0) => {}
+        Ok(sealed) => eprintln!("{}: {sealed} turn(s) left open sealed", root.repo()),
+        Err(e) => eprintln!("{}: open turns not sealed: {e}", root.repo()),
       }
       index.refresh(&root)?;
       roots.insert(root.repo().clone(), root);

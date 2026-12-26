@@ -616,8 +616,10 @@ impl Index {
   /// indexed segments and the open one together from seeing neither.
   /// Returns how many were sealed.
   pub fn seal_open(&mut self, root: &RecordRoot) -> Result<usize> {
-    let sealed: Vec<(String, ItemPath)> = root
-      .seal_all_segments()?
+    // One thread failing to seal leaves the others sealed: index those,
+    // then tell of it.
+    let (sealed, result) = root.seal_each();
+    let sealed: Vec<(String, ItemPath)> = sealed
       .into_iter()
       .map(|(thread, segment)| {
         let item = ItemPath::Segment { thread, segment };
@@ -625,7 +627,7 @@ impl Index {
       })
       .collect();
     if sealed.is_empty() {
-      return Ok(0);
+      return result.map(|()| 0);
     }
     let repo = root.repo().to_string();
     let mut new = Vec::new();
@@ -641,7 +643,7 @@ impl Index {
     }
     let dir = root.dir().display().to_string();
     self.index_files(root, &dir, new.into_iter(), &[], None)?;
-    Ok(sealed.len())
+    result.map(|()| sealed.len())
   }
 
   /// Indexes `new` files of `root` (read, parsed, hashed) and drops

@@ -167,8 +167,10 @@ const API_SHAPE: &str = "4bb3f0c510cb4a1c";
 // `seal_all` sealed; nothing written changes, so it stays again.
 // `BlobStore::open_private` / `remove` (2026-12-25): only used for the
 // transient transfer store; the main store's format and permissions are
-// unchanged, so STORE_FORMAT stays.
-const STORE_SHAPE: &str = "4d5f2612cda2edfa";
+// unchanged, so STORE_FORMAT stays. The journal tolerating what a full
+// disk or a crash leaves (2026-12-26): segments are written as before, so
+// it stays again.
+const STORE_SHAPE: &str = "30368f22171c0429";
 
 #[cfg(test)]
 mod store_format {

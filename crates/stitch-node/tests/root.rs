@@ -5371,3 +5371,26 @@ async fn a_thread_s_linux_sandbox_is_off_until_the_user_turns_it_on() {
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
+
+/// A disk that filled can leave an open segment with nothing in it: the
+/// node still starts, and the file is set aside.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_starts_with_an_empty_open_segment() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, _sent) = serve(vec![]).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let journal = home.join("journal/2026-01-01T000000Z-mbp-aaaa");
+  std::fs::create_dir_all(&journal).unwrap();
+  std::fs::write(journal.join("2026-01-01T000001Z-mbp-bbbb.jsonl"), "").unwrap();
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+  assert!(
+    journal
+      .join("2026-01-01T000001Z-mbp-bbbb.jsonl.unreadable")
+      .exists()
+  );
+}
