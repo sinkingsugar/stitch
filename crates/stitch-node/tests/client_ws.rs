@@ -751,7 +751,9 @@ async fn a_message_sent_from_the_web_client_shows_its_turn_at_once() {
         t["running"] == true || t["queued"] == 1,
         "the turn is accepted, then runs: {t}"
       );
-      ran = t["running"] == true;
+      // Its loop begins, then it is no longer queued: two changes, the
+      // first told alone now and then.
+      ran = *t == json!({"running": true, "queued": 0});
     }
   }
   assert!(said.unwrap().contains("starts a turn"));

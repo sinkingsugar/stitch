@@ -2699,6 +2699,11 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       };
       crate::heap::on_heap(|| chat::send(&ctx, input, &*tools, &mut on_event)).await
     };
+    // Failed before it was written: told of all the same, and reported.
+    if let Some(tx) = tx.take() {
+      let _ = tx.send(id.clone());
+      thread = Some(id.clone());
+    }
     if let Some(t) = thread {
       let midway = goes_on_compacted(
         &s2,
