@@ -1362,6 +1362,44 @@ async fn cancelling_a_room_stops_its_round() {
   let node = Node::start(&base).await;
   let mut c = node.client().await;
   let info = room(
+/// A round, and a compaction, on workers with three quarters of the stack
+/// they have by default: a debug build's took nearly all of it, and ran out
+/// on some machines (an overflow aborts the node, whatever else it runs).
+#[test]
+fn a_round_does_not_take_a_workers_whole_stack() {
+  let runtime = tokio::runtime::Builder::new_multi_thread()
+    .enable_all()
+    .thread_stack_size(1536 << 10)
+    .build()
+    .unwrap();
+  let test = runtime.spawn(async {
+    let (base, seen) = serve(scripts(&[])).await;
+    let node = Node::start(&base).await;
+    let mut c = node.client().await;
+    let models = ["claude-opus-5-5", "claude-sonnet-5-5"];
+    let info = room(&mut c, &models, None, None).await;
+    let r = info["room"].as_str().unwrap().to_owned();
+    let (_, stop) = say(&mut c, &r, "Both of you").await;
+    assert_eq!(stop, "end_turn");
+    assert_eq!(order(&seen), ["opus", "sonnet"]);
+    let compacted = c
+      .request(&Request::Fork {
+        thread: r,
+        upto: None,
+        last: Some(3),
+        no_attachments: false,
+        no_tools: false,
+        summarize: true,
+        as_chat: false,
+      })
+      .await
+      .unwrap();
+    assert!(matches!(compacted, Reply::Forked(_)), "{compacted:?}");
+    node.stop().await;
+  });
+  runtime.block_on(test).unwrap();
+}
+
     &mut c,
     &["claude-opus-5-5", "claude-sonnet-5-5"],
     None,

@@ -2697,7 +2697,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
           live.event(t.as_str(), &e);
         }
       };
-      chat::send(&ctx, input, &*tools, &mut on_event).await
+      crate::heap::on_heap(|| chat::send(&ctx, input, &*tools, &mut on_event)).await
     };
     if let Some(t) = thread {
       let midway = goes_on_compacted(
@@ -4314,7 +4314,9 @@ pub(crate) fn try_turn_with(
               reports: reports_of(&s, &thread),
               armed: true,
             });
-            let result = chat::send(&ctx, input, &*tools, &mut |e| s.live.event(&key, &e)).await;
+            let mut on_event = |e| s.live.event(&key, &e);
+            let result =
+              crate::heap::on_heap(|| chat::send(&ctx, input, &*tools, &mut on_event)).await;
             // Returned: whatever it wrote or not is the turn's to say.
             if let Some(k) = &mut kept {
               k.armed = false;
@@ -4847,7 +4849,9 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
               ttl_secs: None,
             };
             let key = t.id.to_string();
-            let result = chat::send(&ctx, input, &*tools, &mut |e| s.live.event(&key, &e)).await;
+            let mut on_event = |e| s.live.event(&key, &e);
+            let result =
+              crate::heap::on_heap(|| chat::send(&ctx, input, &*tools, &mut on_event)).await;
             ended(result, to).await;
             return;
           }

@@ -5023,11 +5023,13 @@ async fn chat(
       let headers = vec![("x-stitch-end-user".to_owned(), u)];
       stitch_providers::with_attribution(
         headers,
-        chat_steered(s, req, tx, approver, &steer, owner_default, false),
+        crate::heap::on_heap(|| chat_steered(s, req, tx, approver, &steer, owner_default, false)),
       )
       .await
     }
-    None => chat_steered(s, req, tx, approver, &steer, owner_default, user).await,
+    None => {
+      crate::heap::on_heap(|| chat_steered(s, req, tx, approver, &steer, owner_default, user)).await
+    }
   };
   // What it did not take is the client's to send.
   steer.close();
@@ -5128,7 +5130,7 @@ async fn chat_steered(
       ..Default::default()
     };
     let not_user = !user || end_user.is_some();
-    return crate::rooms::typed(s, t, said, not_user, tx, steer).await;
+    return crate::heap::on_heap(|| crate::rooms::typed(s, t, said, not_user, tx, steer)).await;
   }
   // Typing into a conversation says the user read what was there (design
   // §2.25); an app's end user is not the user.
@@ -5221,7 +5223,8 @@ async fn chat_steered(
       patience: None,
       round: None,
     };
-    return crate::elsewhere::chat(s, t, &root, &node, typed, tx, steer).await;
+    return crate::heap::on_heap(|| crate::elsewhere::chat(s, t, &root, &node, typed, tx, steer))
+      .await;
   }
   // Another node's turn: refused before anything is written (compacting
   // it below would start a thread from it); asked again once caught up.
@@ -5693,7 +5696,7 @@ async fn chat_steered(
       _ if !compacted && steer.interrupted() && !steer.suspended() => {
         return Ok(Reply::Unsent);
       }
-      _ => chat::send(&ctx, input, &tools, &mut on_event).await,
+      _ => crate::heap::on_heap(|| chat::send(&ctx, input, &tools, &mut on_event)).await,
     };
     // Messages sent to the thread and woven in: their senders hear its
     // reply (a chat writes no report of its own).
@@ -6766,7 +6769,7 @@ where
             let approve = approver(s.clone(), tx.clone(), waiting, peer);
             // Told from the connecting process, never from what it says.
             let user = crate::peer::is_the_user(&s, peer).await;
-            let reply = chat(&s, req, &tx, approve, steer, owner_default, user)
+            let reply = crate::heap::on_heap(|| chat(&s, req, &tx, approve, steer, owner_default, user))
               .await
               .unwrap_or_else(|e| {
                 if matches!(e, Error::Kept { .. }) {
