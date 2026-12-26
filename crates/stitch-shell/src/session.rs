@@ -961,7 +961,9 @@ fn program_name(pid: Pid) -> String {
   spawn::program_name(pid).unwrap_or_else(|| "a program".into())
 }
 
-/// Cuts `text` in the middle when longer than `max` characters.
+/// Cuts `text` in the middle when longer than `max` characters, saying how
+/// many whole lines are left out, or characters when none is (the cut
+/// inside one line, or from one into the next).
 fn clip(text: &str, max: usize) -> (String, bool) {
   let count = text.chars().count();
   if count <= max {
@@ -969,11 +971,13 @@ fn clip(text: &str, max: usize) -> (String, bool) {
   }
   let head: String = text.chars().take(max / 3).collect();
   let tail: String = text.chars().skip(count - (max - max / 3)).collect();
-  let omitted = text.lines().count() - head.lines().count() - tail.lines().count();
-  (
-    format!("{head}\n[… {omitted} lines omitted …]\n{tail}"),
-    true,
-  )
+  // A line cut in two is in both, so they may hold one more than `text`.
+  let shown = head.lines().count() + tail.lines().count();
+  let omitted = match text.lines().count().saturating_sub(shown) {
+    0 => format!("{} characters", count - max),
+    lines => format!("{lines} lines"),
+  };
+  (format!("{head}\n[… {omitted} omitted …]\n{tail}"), true)
 }
 
 impl Session {
@@ -2389,6 +2393,29 @@ mod tests {
       .unwrap();
     assert_eq!(o.output, "built");
     s.close().await;
+  }
+
+  /// Output is cut wherever the limit falls, inside a line too, and what is
+  /// said to be left out is right.
+  #[test]
+  fn a_cut_says_what_it_leaves_out() {
+    let said = |text: &str| {
+      let (out, cut) = clip(text, 30);
+      assert!(cut, "{text:?}");
+      let (_, rest) = out.split_once("\n[… ").unwrap();
+      let (said, tail) = rest.split_once(" omitted …]\n").unwrap();
+      assert!(text.ends_with(tail));
+      said.to_owned()
+    };
+    // One line, longer than the limit; and among short ones.
+    assert_eq!(said(&"x".repeat(100)), "70 characters");
+    assert_eq!(said(&format!("a\n{}\nb", "è".repeat(100))), "74 characters");
+    // Cut from one line into the next: no whole line is missing.
+    let two = format!("{}\n{}", "x".repeat(50), "y".repeat(50));
+    assert_eq!(said(&two), "71 characters");
+    // Whole lines missing: head "a\n" ×5, tail "a\n" ×10.
+    assert_eq!(said(&"a\n".repeat(50)), "35 lines");
+    assert_eq!(clip("short", 30), ("short".into(), false));
   }
 
   /// A command that ended says so, whatever was typed after it and runs by
