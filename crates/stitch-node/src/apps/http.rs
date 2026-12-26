@@ -23,6 +23,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use super::linger::Linger;
 use super::remote;
 use super::serve::{self, Client, Request, Response};
 use super::ws;
@@ -170,7 +171,7 @@ pub(crate) async fn start(
             async move { Ok::<_, Infallible>(handle(&s, &d, req).await) }
           });
           let _ = hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(stream), service)
+            .serve_connection(TokioIo::new(Linger::new(stream)), service)
             .with_upgrades()
             .await;
         });
