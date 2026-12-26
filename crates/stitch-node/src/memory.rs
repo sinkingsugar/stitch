@@ -791,11 +791,10 @@ impl Memory {
         row
       })
       .collect();
-    let record = Draft::new(kinds::MEMORY, Author::node(state.node.clone()))?
+    let draft = Draft::new(kinds::MEMORY, Author::node(state.node.clone()))?
       .field("model", tag())?
-      .field("facts", toml::Value::Array(rows))?
-      .into_record(self.next_id(state), Timestamp::now());
-    root.publish_record(&record)?;
+      .field("facts", toml::Value::Array(rows))?;
+    let record = publish_as(root, draft, || self.next_id(state))?;
     state.index.lock().expect("index lock").refresh(root)?;
     Ok(
       self
@@ -3723,8 +3722,43 @@ fn snippet(text: &str, query: &str) -> String {
   out
 }
 
+/// Publishes `draft` under an ID of `next`, asked for another when a record
+/// has that name already (as `RecordRoot::publish` draws one).
+fn publish_as(
+  root: &RecordRoot,
+  draft: Draft,
+  mut next: impl FnMut() -> RecordId,
+) -> crate::Result<stitch_records::Record> {
+  let mut tries = 0;
+  loop {
+    let record = draft.clone().into_record(next(), Timestamp::now());
+    match root.publish_record(&record) {
+      Ok(()) => return Ok(record),
+      Err(stitch_store::Error::Collisions(_)) if tries < 16 => tries += 1,
+      Err(e) => return Err(e.into()),
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
+  /// A memory record whose ID another record has gets another ID: it is
+  /// not given up, and what wrote it (a spawn) with it.
+  #[test]
+  fn a_memory_record_takes_a_free_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let role = stitch_store::Role::Home;
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), role).unwrap();
+    let draft = || Draft::new(kinds::MEMORY, Author::node("mac".parse().unwrap())).unwrap();
+    let id = |s: &str| -> RecordId { format!("2026-12-26T000000Z-mac-{s}").parse().unwrap() };
+    publish_as(&root, draft(), || id("aaaa")).unwrap();
+    let mut ids = ["aaaa", "aaaa", "bbbb"].into_iter();
+    let wrote = publish_as(&root, draft(), || id(ids.next().unwrap())).unwrap();
+    assert_eq!(wrote.id, id("bbbb"));
+    let taken = publish_as(&root, draft(), || id("aaaa"));
+    assert!(taken.is_err(), "not for ever");
+  }
+
   use super::*;
 
   /// STITCH_SEARCH_TIMING=1 cargo test -p stitch-node --lib search_benchmark -- --ignored --nocapture
