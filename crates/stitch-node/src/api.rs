@@ -1212,6 +1212,14 @@ pub enum Request {
   Gmail {
     op: GmailOp,
   },
+  /// Published apps (design §2.24, `stitch app publish`): `input` as JSON,
+  /// `{"action": "publish" | "unpublish" | "list" | "setup" | "forget", …}`
+  /// (`publish`: `what`, `update`, `new`; `unpublish`: `app`; `setup`:
+  /// `gateway`, `key`, `file`). A thread's is asked of the user.
+  /// `Reply::Lines`.
+  AppPublish {
+    input: String,
+  },
 }
 
 /// An event's question (docs/events.md §3): answered by a thread's
@@ -2643,6 +2651,7 @@ mod wire_tests {
       },
       Decide { input: s("{}") },
       AppExport { what: s("w") },
+      AppPublish { input: s("{}") },
       InFlight { thread: s("t") },
       RoomCreate {
         title: some("Review"),

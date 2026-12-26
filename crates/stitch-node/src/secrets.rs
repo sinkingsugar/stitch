@@ -70,10 +70,12 @@ pub const MIN_REDACTED: usize = 6;
 /// Prefix of secrets managed by Stitch itself (never exposed to `secret:`
 /// env mappings or generic `stitch secret set/get/rm`).
 pub const GMAIL_PREFIX: &str = "gmail.";
+/// The gateway apps are published on (`apps::publish`), likewise.
+pub const PUBLISH_PREFIX: &str = "publish.";
 
 /// Whether `name` is reserved for a Stitch-managed credential.
 pub fn is_managed(name: &str) -> bool {
-  name.starts_with(GMAIL_PREFIX)
+  name.starts_with(GMAIL_PREFIX) || name.starts_with(PUBLISH_PREFIX)
 }
 
 /// JSON keys inside a managed secret whose string values must also be redacted
@@ -1469,7 +1471,7 @@ pub(crate) async fn request(s: &Arc<Shared>, op: SecretOp, cwd: Option<String>) 
         } => {
           if is_managed(&name) {
             return Err(Error::Config(format!(
-              "secret `{name}` is managed by Stitch; use `stitch auth` to manage it"
+              "secret `{name}` is managed by Stitch; use `stitch auth` (or `stitch app publish-setup`) to manage it"
             )));
           }
           Reply::Lines(vec![set(
@@ -1493,7 +1495,7 @@ pub(crate) async fn request(s: &Arc<Shared>, op: SecretOp, cwd: Option<String>) 
         SecretOp::Remove { name, scope } => {
           if is_managed(&name) {
             return Err(Error::Config(format!(
-              "secret `{name}` is managed by Stitch; use `stitch auth logout` to remove it"
+              "secret `{name}` is managed by Stitch; use `stitch auth logout` (or `stitch app publish-setup --forget`) to remove it"
             )));
           }
           Reply::Lines(vec![remove(cx, &name, &scope)?])

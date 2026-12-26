@@ -1320,6 +1320,27 @@ stitch auth logout gmail --account work --no-revoke
 | Account asks to re-authenticate every 7 days | External OAuth consent screen is still in *Testing*. Click **Publish App** (Production) in Google Auth Platform → Audience, then sign in once more. |
 | `multiple Gmail accounts are signed in; specify account` | Pass the email address or alias (`--account` on `logout`, or `account` in tool calls). |
 
+## 5d. Publishing apps
+
+An app Stitch made can be put on the web for anyone with its link: a static
+copy on a web gateway that takes apps (design.md §2.24, "Published apps").
+Its operator gives you the gateway's host and a publisher's key. Once, on
+any of your nodes, in a terminal of yours:
+
+```sh
+stitch app publish-setup stitch.example.com   # asks for the key
+stitch app publish <thread | pinned name | blake3:version>
+stitch app published                          # what is there
+stitch app publish <what> --update <address>  # a newer version, same link
+stitch app unpublish <address>
+```
+
+The app's saved data stays with you, and a visitor's stays in their
+browser. What needs your node (threads, files, services, live state) does
+not work in a published app. Anyone with the link, and the gateway's
+operator, can read what you publish. An agent may run `stitch app publish`
+too: you are asked first, whatever the approval mode.
+
 ## 6. Tool and skill sets per thread
 
 Every thread has a tool set and a skill set: an ordered list of entries. The

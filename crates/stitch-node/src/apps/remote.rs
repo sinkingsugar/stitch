@@ -237,6 +237,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::ModelSettings { .. }
     | Request::Decide { .. }
     | Request::AppExport { .. }
+    | Request::AppPublish { .. }
     | Request::RoomCreate { .. }
     | Request::RoomUpdate { .. }
     | Request::Event { .. }
@@ -286,6 +287,7 @@ pub fn remote_allows(r: &Request) -> bool {
       | Request::AppContainer { .. }
       | Request::AppServices { .. }
       | Request::AppExport { .. }
+      | Request::AppPublish { .. }
       | Request::BrowserLink { .. }
       | Request::BrowserMsg(_)
       | Request::BrowserCall { .. }

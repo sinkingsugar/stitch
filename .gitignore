@@ -15,3 +15,4 @@
 # `just dev-link` (tools/dev-link.sh): the local overrides of Otter and engram.
 /.cargo/dev-link.toml
 /.cargo/dev-link.toml.new
+.wrangler/

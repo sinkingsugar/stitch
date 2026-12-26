@@ -16,6 +16,11 @@
 //   (`stitch-app.json`; `stitch app allow-threads`), design §2.22;
 // - its first fatal error told to the agent, and shown on the page;
 // - in the phone's web view: downloads and printing through the system.
+//
+// In a published app (`start.public`, design §2.24) there is no node: the
+// state is the visitor's browser's own, `stitch.public` is true, a report
+// goes nowhere (`{ok: false}`), and threads, files, services and live state
+// are refused (`e.consent` is 'none').
 (function () {
   'use strict';
   if (window.stitch) return;
@@ -24,6 +29,23 @@
   var generation = start.generation || 0;
   var native =
     window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.stitch;
+
+  // The page's own storage, before the bridge's takes its name.
+  var isPublic = !!start.public, own = null, OWN = 'stitch:state';
+  function readOwn() {
+    try { return JSON.parse(own.getItem(OWN)) || {}; } catch (e) { return {}; }
+  }
+  if (isPublic) {
+    try { own = window.localStorage; } catch (e) {}
+    cache = readOwn();
+  }
+  // The bridge's calls to the node; in a published app, there is none.
+  function fetch(url, init) {
+    if (!isPublic) return window.fetch(url, init);
+    var e = new Error('not available in a published app: ' + String(url && url.url || url));
+    e.consent = 'none';
+    return Promise.reject(e);
+  }
 
   function post(msg) {
     if (native) {
@@ -51,6 +73,18 @@
     if (!any) return Promise.resolve();
     var sent = pending;
     pending = {};
+    if (isPublic) {
+      // Over what another tab wrote meanwhile, key by key.
+      var all = readOwn();
+      Object.keys(sent).forEach(function (k) {
+        if (sent[k] === null) delete all[k];
+        else all[k] = sent[k];
+      });
+      try { own.setItem(OWN, JSON.stringify(all)); } catch (e) {
+        console.error('stitch.storage: ' + e.message);
+      }
+      return Promise.resolve();
+    }
     return fetch('/_stitch/state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -111,6 +145,19 @@
   // What other devices and pages wrote, as it comes; live state's
   // changes too.
   var listeners = [];
+  function merge(now) {
+    var keys = {};
+    Object.keys(cache).concat(Object.keys(now)).forEach(function (k) { keys[k] = 1; });
+    Object.keys(keys).forEach(function (k) {
+      if (k in pending) return; // ours wins until it is written
+      if (cache[k] !== now[k]) {
+        var old = cache[k];
+        if (now[k] === undefined) delete cache[k];
+        else cache[k] = now[k];
+        fire(k, old, now[k]);
+      }
+    });
+  }
   function poll() {
     var url = '/_stitch/events?generation=' + generation + '&live=' + (live.generation || 0);
     if (threads.consent !== 'none') url += '&threads=' + (threads.generation || 0);
@@ -120,22 +167,19 @@
         generation = d.generation;
         if (d.live) heard(d.live);
         if (d.threads) moved(d.threads);
-        var now = d.state || {};
-        var keys = {};
-        Object.keys(cache).concat(Object.keys(now)).forEach(function (k) { keys[k] = 1; });
-        Object.keys(keys).forEach(function (k) {
-          if (k in pending) return; // ours wins until it is written
-          if (cache[k] !== now[k]) {
-            var old = cache[k];
-            if (now[k] === undefined) delete cache[k];
-            else cache[k] = now[k];
-            fire(k, old, now[k]);
-          }
-        });
+        merge(d.state || {});
         setTimeout(poll, 0);
       }, function () { setTimeout(poll, 5000); });
   }
-  if (document.readyState === 'complete') setTimeout(poll, 500);
+  if (isPublic) {
+    // Another tab of the same browser wrote.
+    window.addEventListener('storage', function (e) {
+      if (e.storageArea && e.storageArea === own && e.key === OWN) {
+        e.stopImmediatePropagation();
+        merge(readOwn());
+      }
+    });
+  } else if (document.readyState === 'complete') setTimeout(poll, 500);
   else window.addEventListener('load', function () { setTimeout(poll, 500); });
 
   // localStorage holds strings: a string value is itself, another value
@@ -222,6 +266,8 @@
   } catch (e) {}
 
   function report(data) {
+    // No agent to tell; not an error the visitor should see.
+    if (isPublic) return Promise.resolve({ ok: false, said: 'a published app reports to no one' });
     var text = typeof data === 'string' ? data : JSON.stringify(data);
     return fetch('/_stitch/report', { method: 'POST', body: text }).then(function (r) {
       if (!r.ok) return r.text().then(function (t) { throw new Error(t); });
@@ -232,7 +278,7 @@
 
   // --- Live state ------------------------------------------------------------
 
-  var live = start.live || { consent: 'ask' };
+  var live = start.live || { consent: isPublic ? 'none' : 'ask' };
   var liveOn = {}; // kind -> [callback]
   var KINDS = ['threads', 'jobs', 'attention', 'schedules', 'events'];
 
@@ -600,6 +646,7 @@
     name: start.name,
     version: start.version,
     pinned: !!start.pinned,
+    public: isPublic,
     storage: storage,
     report: report,
     live: liveApi,
@@ -614,6 +661,8 @@
 
   var first = '', count = 0, banner = null;
   function fatal(msg) {
+    // A published app's visitor has no use for it: the console has it.
+    if (isPublic) return;
     count++;
     if (!first) {
       first = String(msg);

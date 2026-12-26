@@ -60,6 +60,7 @@ pub mod http;
 mod libs;
 pub(crate) mod lifecycle;
 pub mod live;
+pub(crate) mod publish;
 pub mod relay;
 #[cfg(not(mobile))]
 pub(crate) mod relay_app;

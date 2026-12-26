@@ -15,6 +15,10 @@ Keep an app in a directory of its own (`apps/<name>/` in the place; in a thread 
 
 `stitch app export <thread | pinned name | blake3:version> [dir]` writes a shown version's files to a directory (default `./<name>`; `--force` to write over one that is not empty): the way to get an app's source back when its files are not on this node.
 
+## Publishing
+
+When the user asks to publish an app or share it on the web: `stitch app publish <thread | pinned name | blake3:version>` (the user is asked, then you get the link), `--update <address>` for a newer version at the same link, `stitch app published`, `stitch app unpublish <address>`. Only when they ask. It is a static copy for anyone with the link: before it, look through the app's files for what they would not want public (names, figures, addresses baked into the page or its data) and say so. Saved state is not published: visitors start empty, and what they save stays in their browser. `stitch.threads`, `files`, `service` and `live` are refused there; an app meant for both checks `stitch.public`. With no gateway set up, the user runs `stitch app publish-setup <gateway>`.
+
 ## Pages
 
 - Write whole pages: `<!doctype html>`, `<head>`, `<body>`. Stitch puts its bridge first in the `<head>` and adds a viewport tag when there is none.

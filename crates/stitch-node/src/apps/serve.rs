@@ -326,7 +326,8 @@ async fn file(s: &Arc<Shared>, o: &Opened, path: &str, client: Client) -> Respon
         .unwrap_or_default(),
       None => BTreeMap::new(),
     };
-    bytes = with_bridge(&bytes, &start(s, o, &thread_state).await, o, client);
+    let extra = pinned_head(o, client);
+    bytes = with_bridge(&bytes, &start(s, o, &thread_state).await, &extra);
   }
   Response::new(200, media_type, bytes).header("Cache-Control", "no-cache")
 }
@@ -493,7 +494,7 @@ async fn live(s: &Arc<Shared>, o: &Opened, kind: &str, query: &str, post: bool) 
 /// The entry page with the bridge first in its `<head>` (or first of all),
 /// the state it starts with inlined, and on a desktop a web app manifest
 /// for a pinned app (installed, it opens in a window of its own).
-fn with_bridge(page: &[u8], start: &Value, o: &Opened, client: Client) -> Vec<u8> {
+pub(super) fn with_bridge(page: &[u8], start: &Value, extra: &str) -> Vec<u8> {
   let page = String::from_utf8_lossy(page);
   // `</` never ends the script early.
   let data = start.to_string().replace("</", "<\\/");
@@ -509,15 +510,7 @@ fn with_bridge(page: &[u8], start: &Value, o: &Opened, client: Client) -> Vec<u8
   if let Some(map) = super::libs::import_map(&page) {
     head.push_str(&map);
   }
-  if let (Some(p), Client::Browser { .. }) = (&o.pinned, client) {
-    head.push_str(&format!(
-      // A manifest is fetched without cookies unless asked: it would be
-      // refused (403) without the token's.
-      "<link rel=\"manifest\" href=\"/_stitch/manifest.webmanifest\" \
-       crossorigin=\"use-credentials\"><title>{}</title>",
-      escape(&p.name)
-    ));
-  }
+  head.push_str(extra);
   let lower = page.to_ascii_lowercase();
   let at = match lower.find("<head") {
     Some(i) => lower[i..].find('>').map(|j| i + j + 1),
@@ -535,6 +528,28 @@ fn with_bridge(page: &[u8], start: &Value, o: &Opened, client: Client) -> Vec<u8
   out.push_str(&head);
   out.push_str(&page[at..]);
   out.into_bytes()
+}
+
+/// What a pinned app's entry page has in a browser besides.
+fn pinned_head(o: &Opened, client: Client) -> String {
+  match (&o.pinned, client) {
+    // A manifest is fetched without cookies unless asked: it would be
+    // refused (403) without the token's.
+    (Some(p), Client::Browser { .. }) => format!(
+      "<link rel=\"manifest\" href=\"/_stitch/manifest.webmanifest\" \
+       crossorigin=\"use-credentials\"><title>{}</title>",
+      escape(&p.name)
+    ),
+    _ => String::new(),
+  }
+}
+
+/// Stitch's own files a published app is served with (`publish`).
+pub(super) fn own_files() -> Vec<(String, Vec<u8>)> {
+  vec![
+    ("_stitch/bridge.js".into(), BRIDGE.into()),
+    ("_stitch/stitch.css".into(), STYLE.into()),
+  ]
 }
 
 fn escape(s: &str) -> String {
@@ -840,26 +855,11 @@ mod tests {
 
   #[test]
   fn the_bridge_goes_first_in_the_head() {
-    let m = Manifest {
-      app: 1,
-      name: "T".into(),
-      tree: BlobHash::of(b"t"),
-      entry: "index.html".into(),
-      networking: false,
-      thread: None,
-      needs: None,
-    };
-    let o = Opened {
-      manifest: BlobHash::of(b"m"),
-      m,
-      pinned: None,
-    };
     let start = json!({"state": {"k": "</script>"}});
     let page = with_bridge(
       b"<!DOCTYPE html><html><HEAD><title>x</title></head><body></body></html>",
       &start,
-      &o,
-      Client::App,
+      "",
     );
     let page = String::from_utf8(page).unwrap();
     assert!(
@@ -870,7 +870,7 @@ mod tests {
     assert!(page.contains("name=\"viewport\""));
     assert!(page.ends_with("<title>x</title></head><body></body></html>"));
 
-    let bare = String::from_utf8(with_bridge(b"<p>hi</p>", &start, &o, Client::App)).unwrap();
+    let bare = String::from_utf8(with_bridge(b"<p>hi</p>", &start, "")).unwrap();
     assert!(bare.starts_with("<meta charset"));
     assert!(bare.ends_with("<p>hi</p>"));
   }

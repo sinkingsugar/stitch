@@ -86,6 +86,59 @@ const MODULES: &[(&str, &str)] = &[
   ("spessasynth", "spessasynth.min.js"),
 ];
 
+/// The libraries these texts load (a published app takes them along,
+/// `publish`), with what those load in turn: named by their path or, for a
+/// module, by its bare name. A name put together at run time cannot be
+/// told: a `/_lib/` with no library's name after it takes them all.
+pub(super) fn used(texts: &[String]) -> Vec<(&'static str, Vec<u8>)> {
+  let all: Vec<&'static str> = LIBS
+    .iter()
+    .map(|(n, _)| *n)
+    .chain(["leadsheet.js"])
+    .collect();
+  let named = |text: &str| -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for (i, p) in text.match_indices("/_lib/") {
+      let rest = &text[i + p.len()..];
+      // The longest: `leadsheet.js` is no other's start, but a new one may be.
+      match all
+        .iter()
+        .filter(|n| rest.starts_with(**n))
+        .max_by_key(|n| n.len())
+      {
+        Some(n) => out.push(*n),
+        None => return all.clone(),
+      }
+    }
+    for (name, file) in MODULES {
+      if ['"', '\'', '`']
+        .iter()
+        .any(|q| text.contains(&format!("{q}{name}{q}")))
+      {
+        out.push(*file);
+      }
+    }
+    out
+  };
+  let mut out: std::collections::BTreeMap<&'static str, Vec<u8>> = Default::default();
+  let mut todo: Vec<&'static str> = texts.iter().flat_map(|t| named(t)).collect();
+  while let Some(n) = todo.pop() {
+    if out.contains_key(n) {
+      continue;
+    }
+    let body = if n == "leadsheet.js" {
+      LEADSHEET.as_bytes().to_vec()
+    } else {
+      inflate(n).unwrap_or_default()
+    };
+    if n.ends_with(".js") {
+      todo.extend(named(&String::from_utf8_lossy(&body)));
+    }
+    out.insert(n, body);
+  }
+  out.into_iter().collect()
+}
+
 /// The import map of the bundled modules, for every page that has none of
 /// its own (a document takes one, and it must come before any module).
 pub(super) fn import_map(page: &str) -> Option<String> {

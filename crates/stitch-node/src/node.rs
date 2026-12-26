@@ -7932,6 +7932,21 @@ where
       | Request::AppExport { .. }
       | Request::Dashboard
       | Request::Client) => crate::apps::request(s, r).await,
+      Request::AppPublish { input } => {
+        async {
+          // The user's own word, or a thread's asked of them: who asks is
+          // the connection's process. One that left its thread but runs in
+          // a sandbox is no user's terminal.
+          let caller = crate::peer::identify(s, peer).await;
+          if caller.is_user() && let Err(why) = crate::peer::the_user_alone(s, peer).await {
+            return Err(Error::Config(
+              why.replace("answers this question", "publishes an app"),
+            ));
+          }
+          crate::apps::publish::request(s, &caller, &input).await
+        }
+        .await
+      }
       r @ (Request::WebLoginInspect { .. }
       | Request::WebLoginApprove { .. }
       | Request::WebSessions { .. }

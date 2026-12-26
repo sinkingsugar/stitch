@@ -2836,6 +2836,10 @@ Commands:
   pin              Pin an app: the latest one a thread showed, or a version (`blake3:…`); pinned again from the same thread, it moves to the newer version. Pinned from a thread, it follows it: each newer version of its name the thread shows moves it. A version stays
   unpin            Unpin an app (by name or ID); its versions stay in their threads
   export           Write an app's files to a directory: a pinned app (by name or ID), the latest one a thread showed (by the thread's ID), or a version (`blake3:…`)
+  publish          Publish an app on the web, for anyone with its link: a pinned app (by name or ID), the latest one a thread showed (by the thread's ID), or a version (`blake3:…`). A static copy on your gateway (`stitch app publish-setup`): its files and the libraries it loads, never its saved data, nor anything of this node. A thread's command asks you first
+  published        The apps you published, with their addresses
+  unpublish        Take a published app off the web (its address, ID or name)
+  publish-setup    Set the web gateway apps are published on, with the publisher's key its operator gave you (asked, or read from standard input)
   allow-live       Let an app see your threads, jobs and approvals (`stitch.live`): a pinned app by name or ID, or an app in its conversation by its name and `--thread`. Opened in a browser, an app has no other way to ask
   allow-threads    Show what an app's `stitch-app.json` asks for threads of its own (places as resolved here, tools, skills, models, budgets) and the hash of those needs; grant exactly them with `--needs <hash>`. A changed manifest asks again. A pinned app by name or ID, or an app in its conversation by its exact name and `--thread`
   allow-container  Show what an app asks of containers (design §2.23): its build (the Containerfile, shown, or its change since the last build grant; the build runs the app's code with internet access), its commands, its shell, each with a hash; grant each with its hash. A changed Containerfile or tool asks again. Linux with rootless podman only
@@ -2931,6 +2935,75 @@ Arguments:
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
       --force        Write into a directory that is not empty, replacing its files
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch app publish`
+
+```text
+Publish an app on the web, for anyone with its link: a pinned app (by name or ID), the latest one a thread showed (by the thread's ID), or a version (`blake3:…`). A static copy on your gateway (`stitch app publish-setup`): its files and the libraries it loads, never its saved data, nor anything of this node. A thread's command asks you first
+
+Usage: stitch app publish [OPTIONS] <WHAT>
+
+Arguments:
+  <WHAT>
+
+Options:
+      --data <DATA>      The node's data directory [env: STITCH_DATA]
+      --update <UPDATE>  Replace a published app, at its address (its address, ID or name)
+      --new              At a new address, though an app of this name is published
+      --root <ROOT>      The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>      Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help             Print help
+```
+
+#### `stitch app published`
+
+```text
+The apps you published, with their addresses
+
+Usage: stitch app published [OPTIONS]
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch app unpublish`
+
+```text
+Take a published app off the web (its address, ID or name)
+
+Usage: stitch app unpublish [OPTIONS] <APP>
+
+Arguments:
+  <APP>
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch app publish-setup`
+
+```text
+Set the web gateway apps are published on, with the publisher's key its operator gave you (asked, or read from standard input)
+
+Usage: stitch app publish-setup [OPTIONS] [GATEWAY]
+
+Arguments:
+  [GATEWAY]  Its host (`stitch.example.com`)
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --file         Keep the key in `credentials.toml` instead of the keychain
+      --forget       Forget the gateway and its key (what is published stays)
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help

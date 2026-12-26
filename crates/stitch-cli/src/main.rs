@@ -1969,6 +1969,37 @@ enum AppCommand {
     #[arg(long)]
     force: bool,
   },
+  /// Publish an app on the web, for anyone with its link: a pinned app (by
+  /// name or ID), the latest one a thread showed (by the thread's ID), or a
+  /// version (`blake3:…`). A static copy on your gateway (`stitch app
+  /// publish-setup`): its files and the libraries it loads, never its saved
+  /// data, nor anything of this node. A thread's command asks you first.
+  Publish {
+    what: String,
+    /// Replace a published app, at its address (its address, ID or name).
+    #[arg(long, conflicts_with = "new")]
+    update: Option<String>,
+    /// At a new address, though an app of this name is published.
+    #[arg(long)]
+    new: bool,
+  },
+  /// The apps you published, with their addresses.
+  Published,
+  /// Take a published app off the web (its address, ID or name).
+  Unpublish { app: String },
+  /// Set the web gateway apps are published on, with the publisher's key
+  /// its operator gave you (asked, or read from standard input).
+  PublishSetup {
+    /// Its host (`stitch.example.com`).
+    #[arg(required_unless_present = "forget")]
+    gateway: Option<String>,
+    /// Keep the key in `credentials.toml` instead of the keychain.
+    #[arg(long)]
+    file: bool,
+    /// Forget the gateway and its key (what is published stays).
+    #[arg(long, conflicts_with_all = ["gateway", "file"])]
+    forget: bool,
+  },
   /// Let an app see your threads, jobs and approvals (`stitch.live`): a
   /// pinned app by name or ID, or an app in its conversation by its name
   /// and `--thread`. Opened in a browser, an app has no other way to ask.
@@ -3116,6 +3147,13 @@ fn status(index: &Index, id: &RecordId, kind: &str) -> Result<String> {
     },
     _ => "-".to_owned(),
   })
+}
+
+/// `stitch app publish` and its like, as the node takes them.
+fn published(input: serde_json::Value) -> Request {
+  Request::AppPublish {
+    input: input.to_string(),
+  }
 }
 
 /// A secret, read without echo on a terminal, else from standard input.
@@ -5719,6 +5757,23 @@ fn run(cli: Cli) -> Result<()> {
     Command::App(action) => {
       let request = match action {
         AppCommand::Export { .. } => unreachable!("handled above"),
+        AppCommand::Publish { what, update, new } => published(
+          serde_json::json!({"action": "publish", "what": what, "update": update, "new": new}),
+        ),
+        AppCommand::Published => published(serde_json::json!({"action": "list"})),
+        AppCommand::Unpublish { app } => {
+          published(serde_json::json!({"action": "unpublish", "app": app}))
+        }
+        AppCommand::PublishSetup { forget: true, .. } => {
+          published(serde_json::json!({"action": "forget"}))
+        }
+        AppCommand::PublishSetup { gateway, file, .. } => {
+          let gateway = gateway.as_deref().unwrap_or_default();
+          let key = read_secret(&format!("Publisher's key for {gateway}: "))?;
+          published(serde_json::json!({
+            "action": "setup", "gateway": gateway, "key": key, "file": file,
+          }))
+        }
         AppCommand::Open { app: Some(what) } => Request::AppOpen { what: what.clone() },
         AppCommand::List | AppCommand::Open { app: None } => Request::Apps,
         AppCommand::Pin { what, name, icon } => Request::AppPin {
