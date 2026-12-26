@@ -14,6 +14,7 @@ interface LiveBridge {
   threads(o: { all?: boolean; since?: Date; limit?: number }): Promise<ThreadList>;
   attention(): Promise<unknown>;
   jobs(): Promise<unknown>;
+  cpu?(): Promise<unknown>;
   schedules?(): Promise<unknown>;
   looseEnds?(): Promise<unknown>;
   checkLooseEnds(): Promise<unknown>;
@@ -42,7 +43,7 @@ export function initDashboard() {
   }
   setSource({
     live: <T,>(what: string) => {
-      const f = what === "attention" ? L.attention : what === "jobs" ? L.jobs : what === "schedules" ? L.schedules : what === "loose-ends" ? L.looseEnds : undefined;
+      const f = what === "cpu" ? L.cpu : what === "attention" ? L.attention : what === "jobs" ? L.jobs : what === "schedules" ? L.schedules : what === "loose-ends" ? L.looseEnds : undefined;
       // A node older than schedules or loose ends in live state answers 404: the rest shows.
       return f ? (f.call(L) as Promise<T>) : Promise.reject(new Error("this node does not say " + what));
     },

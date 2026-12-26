@@ -422,6 +422,7 @@ async fn live(s: &Arc<Shared>, o: &Opened, kind: &str, query: &str, post: bool) 
       }
     }
     "jobs" => Response::json(&super::live::jobs(s).await),
+    "cpu" if builtin => Response::json(&crate::cpu::fleet(s).await),
     "schedules" => {
       let s2 = s.clone();
       let query = query.to_owned();

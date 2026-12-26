@@ -665,6 +665,8 @@ Engram's associative links can also surface in the orchestration graph as sugges
 
 ### 2.10 Embeds
 
+**Node CPU (dashboard v9 and web Home).** While visible the panel reads `Live cpu` every five seconds (the built-in dashboard only on the apps bridge). A node asks paired peers in parallel for a local sample only, with a two-second deadline. No background sampler, store records or placement changes. Each bar is a fraction of whole-host capacity: the node process, its observed descendants, and remaining busy time. The three busiest shell threads are identified by walking parents to live session PIDs; no command lines or process names travel. Linux uses `/proc`, macOS host statistics and process counters. Processes that exit, change identity or start between snapshots can contribute to Other; unavailable, older or unsupported nodes are not shown as idle.
+
 Mini-apps and canvases are HTML and JS that agents write. The node serves them, so the same embed works:
 - in the iOS app's WebView;
 - in a desktop browser;

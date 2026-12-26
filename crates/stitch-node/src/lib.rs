@@ -28,6 +28,7 @@ pub mod client;
 pub mod clones;
 pub mod config;
 pub mod context;
+mod cpu;
 pub mod cron;
 mod decide;
 mod delete;

@@ -6277,6 +6277,8 @@ pub(crate) enum Question {
   /// Idempotently release a direct-source transfer lease created by
   /// `TransferStage` (`transfer::answer_release`): `Reply::Ok`.
   TransferRelease { lease: u64 },
+  /// Local-only CPU snapshot for a paired dashboard; never fans out.
+  Cpu,
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -6289,6 +6291,7 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
     }) => crate::elsewhere::answer_follow(s, &thread, after, assignment.as_deref()).await,
     Ok(Question::Interrupt(thread)) => crate::elsewhere::answer_interrupt(s, &thread),
     Ok(Question::Runs) => crate::elsewhere::answer_runs(s).await,
+    Ok(Question::Cpu) => crate::cpu::answer(s).await,
     Ok(Question::InFlight(thread)) => crate::elsewhere::answer_in_flight(s, &thread),
     Ok(Question::Press { thread, set, item }) => {
       crate::elsewhere::answer_press(s, &thread, &set, item).await
@@ -7013,6 +7016,7 @@ where
         let v = match what.as_str() {
           "attention" => s.list_read(|s| crate::apps::live::attention(&s)).await?,
           "jobs" => crate::apps::live::jobs(s).await,
+          "cpu" => crate::cpu::fleet(s).await,
           "schedules" => {
             s.list_read(move |s| crate::apps::live::schedules(&s, &q))
               .await?

@@ -5,7 +5,7 @@
 // "Earlier".
 import { signal } from "@preact/signals";
 import * as H from "../home/state";
-import { Dotc, Loose, Needs, Scheduled, TLink, Timeline, Working, useClock } from "../home/Home";
+import { Dotc, Loose, Needs, NodeCpu, Scheduled, TLink, Timeline, Working, useClock } from "../home/Home";
 import { threads } from "../home/source";
 import { ago, dotOf, lastOf, now, outcomeOf, titleOf, until, type Dot } from "../home/util";
 import type { ThreadItem } from "../model";
@@ -159,6 +159,7 @@ export function Dashboard() {
         <>
           {H.liveError.value && <div class="err" onClick={() => (H.liveError.value = null)}>{H.liveError.value}</div>}
           <Stats />
+          <NodeCpu />
           <div class="front">
             <div class="col">
               <div class="o1" id="needs"><Needs /></div>
