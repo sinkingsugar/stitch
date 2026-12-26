@@ -6,6 +6,13 @@
 //! round. Against a mock Anthropic endpoint that answers each participant
 //! by the handle its room note gives it.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::{bind_on, free_port};
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -307,7 +314,7 @@ impl Node {
     let (data, home) = (d.join("data"), d.join("home"));
     std::fs::create_dir_all(&home).unwrap();
     setup(&data, &home, base);
-    let handle = stitch_node::start(&data).await.unwrap();
+    let handle = restart(&data).await;
     Node {
       _dir: dir,
       data,
@@ -1355,13 +1362,6 @@ async fn a_message_mid_round_is_written_after_the_reply_being_written() {
   node.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn cancelling_a_room_stops_its_round() {
-  let s = scripts(&[("opus", &["SLOW"]), ("sonnet", &["never"])]);
-  let (base, seen) = serve(s).await;
-  let node = Node::start(&base).await;
-  let mut c = node.client().await;
-  let info = room(
 /// A round, and a compaction, on workers with three quarters of the stack
 /// they have by default: a debug build's took nearly all of it, and ran out
 /// on some machines (an overflow aborts the node, whatever else it runs).
@@ -1400,6 +1400,13 @@ fn a_round_does_not_take_a_workers_whole_stack() {
   runtime.block_on(test).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_room_stops_its_round() {
+  let s = scripts(&[("opus", &["SLOW"]), ("sonnet", &["never"])]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let info = room(
     &mut c,
     &["claude-opus-5-5", "claude-sonnet-5-5"],
     None,
@@ -2029,24 +2036,6 @@ async fn a_read_only_participants_spawn_asks_for_a_writable_thread() {
   node.stop().await;
 }
 
-/// A UDP port no other test is about to use (as tests/weave.rs picks them).
-fn free_port() -> u16 {
-  use std::sync::atomic::{AtomicU16, Ordering};
-  static NEXT: AtomicU16 = AtomicU16::new(0);
-  const BASE: u32 = 32_000;
-  const SPAN: u32 = 8_000;
-  let start = std::process::id().wrapping_mul(2_654_435_761) % SPAN;
-  loop {
-    let n = NEXT.fetch_add(1, Ordering::SeqCst) as u32;
-    let port = (BASE + (start + n) % SPAN) as u16;
-    let v4 = std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok();
-    let v6 = std::net::UdpSocket::bind(("::", port)).is_ok();
-    if v4 && (v6 || std::net::UdpSocket::bind(("::1", 0)).is_err()) {
-      return port;
-    }
-  }
-}
-
 fn paired_config(data: &Path, name: &str, port: u16, anthropic: &str) {
   let mut c = Config {
     node: Some(name.into()),
@@ -2077,18 +2066,6 @@ fn paired_config(data: &Path, name: &str, port: u16, anthropic: &str) {
   );
   c.save(data).unwrap();
   keys::set(data, "anthropic", "sk-test", Store::File).unwrap();
-}
-
-/// The link of `key` on `port`, once what had it before lets it go.
-async fn bind_on(key: &iroh::SecretKey, port: u16) -> iroh::Endpoint {
-  let begun = std::time::Instant::now();
-  loop {
-    match stitch_net::bind(key.clone(), stitch_net::Discovery::Local, Some(port)).await {
-      Ok(e) => return e,
-      Err(e) if begun.elapsed() > Duration::from_secs(10) => panic!("{e}"),
-      Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-    }
-  }
 }
 
 /// Joins `data` (a node `name` on `port`) to the inviter of `ticket`, as
@@ -2155,13 +2132,13 @@ async fn a_read_only_participant_relayed_to_another_node_asks_too() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let mut m = Client::connect(&mac).await.unwrap();
 
   let mut writer = model("claude-opus-5-5");
@@ -2293,13 +2270,13 @@ async fn a_reply_owed_by_another_node_reaches_the_room_once_it_comes() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let mut m = Client::connect(&mac).await.unwrap();
 
   let mut remote = model("claude-opus-5-5");
@@ -2361,7 +2338,7 @@ async fn a_reply_owed_by_another_node_reaches_the_room_once_it_comes() {
   assert!(answered, "Opus answered on the Mac");
 
   // The phone back: the owed reply comes into the room, once.
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let mut got = Vec::new();
   for _ in 0..1200 {
@@ -2452,13 +2429,13 @@ async fn a_round_waits_for_a_participants_node_out_of_reach() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
 
   let mut remote = model("claude-opus-5-5");
   remote.node = Some("mac".into());
@@ -2485,7 +2462,7 @@ async fn a_round_waits_for_a_participants_node_out_of_reach() {
   // Longer than one try to reach it takes.
   tokio::time::sleep(Duration::from_secs(12)).await;
   assert!(of(&phone_seen, "sonnet").is_empty(), "Sonnet waits");
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let (_, stop) = tokio::time::timeout(Duration::from_secs(120), round)
     .await
     .expect("the round ends")
@@ -2520,13 +2497,13 @@ async fn a_message_ends_the_wait_for_a_node_out_of_reach() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
 
   let mut remote = model("claude-opus-5-5");
   remote.node = Some("mac".into());
@@ -2592,13 +2569,13 @@ async fn a_relay_to_a_participant_at_work_elsewhere_is_answered_in_the_room() {
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
 
   let mut remote = model("claude-opus-5-5");
   remote.node = Some("mac".into());
@@ -3170,13 +3147,13 @@ impl Hosted {
       .unwrap()
       .refresh(&home)
       .unwrap();
-    let phone_node = stitch_node::start(&phone).await.unwrap();
+    let phone_node = restart(&phone).await;
     let mut p = Client::connect(&phone).await.unwrap();
     let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
       panic!()
     };
     join(&mac, "mac", mac_port, &ticket.parse().unwrap()).await;
-    let mac_node = stitch_node::start(&mac).await.unwrap();
+    let mac_node = restart(&mac).await;
     let there = |m: &str| {
       let mut m = model(m);
       m.node = Some("mac".into());
@@ -3304,7 +3281,7 @@ impl Hosted {
   }
 
   async fn start_phone(&mut self) {
-    self.phone_node = Some(started(&self.phone).await);
+    self.phone_node = Some(restart(&self.phone).await);
   }
 
   async fn stop_mac(&mut self) {
@@ -3312,7 +3289,7 @@ impl Hosted {
   }
 
   async fn start_mac(&mut self) {
-    self.mac_node = Some(started(&self.mac).await);
+    self.mac_node = Some(restart(&self.mac).await);
   }
 
   /// The assignments the phone wrote.
@@ -3329,18 +3306,6 @@ impl Hosted {
     }
     if self.mac_node.is_some() {
       self.stop_mac().await;
-    }
-  }
-}
-
-/// A node started again, once the port it had is let go.
-async fn started(data: &Path) -> stitch_node::NodeHandle {
-  let begun = std::time::Instant::now();
-  loop {
-    match stitch_node::start(data).await {
-      Ok(n) => return n,
-      Err(e) if begun.elapsed() > Duration::from_secs(10) => panic!("{e}"),
-      Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
     }
   }
 }

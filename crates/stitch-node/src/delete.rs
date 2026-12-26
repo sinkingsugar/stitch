@@ -279,7 +279,19 @@ pub(crate) async fn expire(s: &Arc<Shared>) -> usize {
   {
     return 0;
   }
-  expire_inner(s, jiff::Timestamp::now(), true).await
+  told(s, expire_inner(s, jiff::Timestamp::now(), true).await)
+}
+
+/// Lets the peers know, in the background, of what an expiry wrote; how
+/// many conversations it reaped.
+fn told(s: &Arc<Shared>, (reaped, wrote): (usize, bool)) -> usize {
+  if wrote {
+    let s = s.clone();
+    tokio::spawn(async move {
+      crate::node::sync_all(&s, None).await;
+    });
+  }
+  reaped
 }
 
 fn thread_owner(index: &Index, head: &RecordId, me: &str) -> String {
@@ -445,15 +457,23 @@ async fn select_due_heads(
 
 /// `expire` evaluated against `now` (factored out for deterministic tests).
 pub(crate) async fn expire_at(s: &Arc<Shared>, now: jiff::Timestamp) -> usize {
-  expire_inner(s, now, false).await
+  told(s, expire_inner(s, now, false).await)
 }
 
-async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) -> usize {
+/// `expire_at`, leaving no sync running behind it: one takes the messages
+/// and delivers the reports it finds, those a test writes next too.
+#[cfg(test)]
+pub(crate) async fn expire_alone_at(s: &Arc<Shared>, now: jiff::Timestamp) -> usize {
+  expire_inner(s, now, false).await.0
+}
+
+/// How many conversations it reaped, and whether it wrote anything.
+async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) -> (usize, bool) {
   let state = s.state().clone();
   let me = state.node.to_string();
   let initial = select_due_heads(state.clone(), me.clone(), now).await;
   if initial.is_empty() {
-    return 0;
+    return (0, false);
   }
 
   // Filter out locally protected chains before syncing so a thread kept alive
@@ -469,7 +489,7 @@ async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) 
     }
   }
   if actionable.is_empty() {
-    return 0;
+    return (0, false);
   }
 
   // If this node has known peers, sync first and require the thread's own
@@ -484,7 +504,7 @@ async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) 
         *s.expire_backoff_until.lock().expect("backoff lock") =
           Some(std::time::Instant::now() + OFFLINE_EXPIRE_BACKOFF);
       }
-      return 0;
+      return (0, false);
     }
     (
       select_due_heads(state.clone(), me.clone(), now).await,
@@ -497,7 +517,7 @@ async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) 
     if use_backoff {
       *s.expire_backoff_until.lock().expect("backoff lock") = None;
     }
-    return 0;
+    return (0, false);
   }
 
   let mut doomed_chains = 0usize;
@@ -576,12 +596,8 @@ async fn expire_inner(s: &Arc<Shared>, now: jiff::Timestamp, use_backoff: bool) 
 
   if any_written {
     honour(s).await;
-    let s = s.clone();
-    tokio::spawn(async move {
-      crate::node::sync_all(&s, None).await;
-    });
   }
-  doomed_chains
+  (doomed_chains, any_written)
 }
 
 /// Writes node-authored `deletion` tombstones with `reason = "expired"` for

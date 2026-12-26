@@ -2,6 +2,10 @@
 //! phone's web view and to a browser here), its state is kept as records
 //! of its thread, it can be pinned, and it reports to its thread.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -123,14 +127,6 @@ fn user_apps(all: Vec<stitch_node::apps::Pinned>) -> Vec<stitch_node::apps::Pinn
     .into_iter()
     .filter(|p| p.builtin.as_ref().is_none_or(|(k, _)| k != "client"))
     .collect()
-}
-
-fn free_port() -> u16 {
-  std::net::TcpListener::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
 }
 
 fn setup(data: &Path, home: &Path, anthropic: &str, port: u16) {

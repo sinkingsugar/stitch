@@ -4,6 +4,10 @@
 //! checks, read-only sessions, revocation closing a live WebSocket, and
 //! signing out.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 use std::path::Path;
 
 use futures_util::{SinkExt, StreamExt};
@@ -23,14 +27,6 @@ const LOGIN: &str = "__Host-stitch_login";
 const SESSION: &str = "__Host-stitch_remote";
 const CHROME_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
                           (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-fn free_port() -> u16 {
-  std::net::TcpListener::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
-}
 
 fn setup(data: &Path, home: &Path, port: u16) {
   let c = Config {

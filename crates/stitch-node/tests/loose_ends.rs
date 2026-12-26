@@ -3,6 +3,10 @@
 //! more until it moves), shown by the dashboard's live call, dismissed
 //! until it moves again, and judged again once it did.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -141,14 +145,6 @@ async fn serve_decisions(answers: Vec<(&'static str, f64)>) -> (String, Arc<Mute
     }
   });
   (base, seen)
-}
-
-fn free_port() -> u16 {
-  std::net::TcpListener::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
 }
 
 fn setup(data: &Path, home: &Path, anthropic: &str, port: u16) {

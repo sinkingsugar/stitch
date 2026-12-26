@@ -4,6 +4,13 @@
 //! phone, and purges it itself. Its fork stays and opens; search no
 //! longer finds it.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+#[path = "support/restart.rs"]
+mod restart_support;
+use restart_support::restart;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -177,30 +184,6 @@ async fn until(what: &str, mut ok: impl FnMut() -> bool) {
   panic!("timed out waiting for {what}");
 }
 
-fn alloc_port() -> u16 {
-  use std::collections::HashSet;
-  use std::sync::OnceLock;
-  static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
-  let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
-  let mut guard = used.lock().unwrap();
-  loop {
-    let s4 = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    let port = s4.local_addr().unwrap().port();
-    drop(s4);
-    if guard.contains(&port) {
-      continue;
-    }
-    // Check IPv6 wildcard too if IPv6 is enabled, since iroh binds both stacks.
-    if std::net::UdpSocket::bind(format!("[::]:{port}")).is_err()
-      && std::net::UdpSocket::bind("[::]:0").is_ok()
-    {
-      continue;
-    }
-    guard.insert(port);
-    return port;
-  }
-}
-
 /// Two nodes, the phone holding the home workspace and the Mac joined to
 /// it, both running; each node's model answers from its own list.
 async fn pair(
@@ -218,7 +201,7 @@ async fn pair(
   let (phone_api, phone_sent) = serve(phone_says).await;
   let (mac_api, mac_sent) = serve(mac_says).await;
   let (phone, mac) = (d.join("phone"), d.join("mac"));
-  let (phone_port, mac_port) = (alloc_port(), alloc_port());
+  let (phone_port, mac_port) = (free_port(), free_port());
   config(&phone, "phone", phone_port, &phone_api);
   config(&mac, "mac", mac_port, &mac_api);
   let home = RecordRoot::init(&d.join("phone-home"), "home".parse().unwrap(), Role::Home).unwrap();
@@ -226,13 +209,13 @@ async fn pair(
     .unwrap()
     .refresh(&home)
     .unwrap();
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   let Reply::Ticket(ticket) = p.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
   join(&mac, "mac", &ticket.parse().unwrap()).await;
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let m = Client::connect(&mac).await.unwrap();
   (phone_node, mac_node, p, m, phone_sent, mac_sent)
 }
@@ -391,7 +374,7 @@ async fn a_thread_deleted_while_a_node_is_offline_stays_deleted() {
 
   // The Mac comes back with all of it: the phone takes none of it back,
   // and the Mac purges it once the tombstone reaches it.
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   p.request(&Request::Sync { peer: None }).await.unwrap();
   until("the Mac purged it", || {
     !has(&mac, &thread) && !mac_files.exists()
@@ -715,7 +698,7 @@ async fn ephemeral_stale_offline_node_never_deletes_and_remote_spawn_carries_ttl
   // Stop phone, restart mac, and click Keep on mac while phone is offline.
   drop(p);
   phone_node.stop().await.unwrap();
-  let mac_node = stitch_node::start(&mac).await.unwrap();
+  let mac_node = restart(&mac).await;
   let mut m = Client::connect(&mac).await.unwrap();
   let Reply::Lines(kept) = m
     .request(&Request::SetExpiry {
@@ -732,7 +715,7 @@ async fn ephemeral_stale_offline_node_never_deletes_and_remote_spawn_carries_ttl
 
   // Restart stale phone: startup must NOT reap, and expire_at syncs with mac
   // first, sees the Keep, and leaves the thread alive on both nodes.
-  let phone_node = stitch_node::start(&phone).await.unwrap();
+  let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   assert_eq!(phone_node.expire_at(way_future).await, 0);
   assert!(has(&phone, &t), "stale phone synced Keep and did not reap");

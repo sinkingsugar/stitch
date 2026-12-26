@@ -5,6 +5,10 @@
 //! A fork split off has its own. Other folders tie threads to themselves;
 //! `global` ones belong nowhere.
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -178,14 +182,6 @@ fn setup(data: &Path, name: &str, home: &Path, anthropic: &str, port: u16) {
     .unwrap()
     .refresh(&root)
     .unwrap();
-}
-
-fn free_port() -> u16 {
-  std::net::UdpSocket::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
 }
 
 fn git(dir: &Path, args: &[&str]) {

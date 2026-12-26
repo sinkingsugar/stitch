@@ -116,12 +116,19 @@ function load({ slowMs, shotMs = 5000, patch }) {
       },
     });
   const intervals = [];
+  // What the worker's own timers came to, those it waited out: how long it
+  // chose to wait, whatever the machine's load adds.
+  let waited = 0;
   const ctx = {
     chrome: lenient(chrome),
     console,
     navigator: { userAgent: "test" },
     crypto: globalThis.crypto,
-    setTimeout,
+    setTimeout: (f, ms = 0) =>
+      setTimeout(() => {
+        waited += ms;
+        f();
+      }, ms),
     clearTimeout,
     setInterval: (f, ms) => {
       const i = setInterval(f, ms);
@@ -150,8 +157,12 @@ function load({ slowMs, shotMs = 5000, patch }) {
     for (const i of intervals) clearInterval(i);
     for (const t of timers) clearTimeout(t);
   };
-  return { call, log, close, store, sent, ctx };
+  return { call, log, close, store, sent, ctx, waited: () => waited };
 }
+
+// What a command that never answers comes to: long past what a loaded
+// machine takes over one that does.
+const hung = () => new Promise(ok => setTimeout(() => ok({ hung: true }), 20_000).unref());
 
 // Windows and tabs as Chrome keeps them, for the tab and group cases:
 // window 1 the user's (normal), window 9 a popup or an installed app's
@@ -457,9 +468,9 @@ const cases = {
       if (w.log.at(-1) !== "detach") throw new Error(`not detached: ${w.log}`);
       const ev = w.sent.find(m => m.t === "event" && m.kind === "crashed");
       if (!ev || ev.tab !== 7 || ev.last !== "Input.dispatchMouseEvent") throw new Error(`no crashed event: ${JSON.stringify(ev)}`);
-      const t0 = Date.now();
+      const t0 = w.waited();
       r = await w.call("cdp", { tab: 7, method: "Input.dispatchMouseEvent", params: {} });
-      if (r.ok || !/page crashed/.test(r.error) || Date.now() - t0 > 500) throw new Error(`not failed fast: ${JSON.stringify(r)}`);
+      if (r.ok || !/page crashed/.test(r.error) || w.waited() - t0 > 500) throw new Error(`not failed fast: ${JSON.stringify(r)}`);
       r = await w.call("page", { tab: 7, msg: { t: "info" } });
       if (r.ok || !/page crashed/.test(r.error)) throw new Error(`page read not refused: ${JSON.stringify(r)}`);
       await new Promise(ok => setTimeout(ok, 1600));
@@ -504,13 +515,12 @@ const cases = {
       },
     });
     try {
-      let t0 = Date.now();
+      const t0 = w.waited();
       let r = await w.call("page", { tab: 7, msg: { t: "info" } });
-      if (r.ok || !/page crashed/.test(r.error) || Date.now() - t0 > 1000) throw new Error(`page read not failed fast as crashed (${Date.now() - t0} ms): ${JSON.stringify(r)}`);
+      if (r.ok || !/page crashed/.test(r.error) || w.waited() - t0 > 1000) throw new Error(`page read not failed fast as crashed (waited ${w.waited() - t0} ms): ${JSON.stringify(r)}`);
       const ev = w.sent.find(m => m.t === "event" && m.kind === "crashed");
       if (!ev || ev.tab !== 7) throw new Error(`no crashed event: ${JSON.stringify(ev)}`);
-      t0 = Date.now();
-      r = await Promise.race([w.call("cdp", { tab: 7, method: "Page.reload", params: {} }), new Promise(ok => setTimeout(() => ok({ hung: true }), 1000))]);
+      r = await Promise.race([w.call("cdp", { tab: 7, method: "Page.reload", params: {} }), hung()]);
       if (!r.ok) throw new Error(`reload failed or hung: ${JSON.stringify(r)}`);
       if (reloads.join() !== "7") throw new Error(`not reloaded through chrome.tabs: ${reloads}`);
       r = await w.call("page", { tab: 7, msg: { t: "info" } });
@@ -530,7 +540,7 @@ const cases = {
       },
     });
     try {
-      const r = await Promise.race([w.call("cdp", { tab: 7, method: "Input.dispatchMouseEvent", params: {} }), new Promise(ok => setTimeout(() => ok({ hung: true }), 1000))]);
+      const r = await Promise.race([w.call("cdp", { tab: 7, method: "Input.dispatchMouseEvent", params: {} }), hung()]);
       if (r.ok || !/page crashed/.test(r.error || "")) throw new Error(`not failed fast as crashed: ${JSON.stringify(r)}`);
     } finally {
       w.close();

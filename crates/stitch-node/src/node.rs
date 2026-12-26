@@ -8955,10 +8955,10 @@ mod inline_approval_tests {
     // 1. Working thread (Steering active) is skipped until Steering drops.
     let t_work = eph(3600);
     let steering = crate::detached::Steering::new(&s, &t_work, crate::chat::Steer::default());
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_work));
     drop(steering);
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&t_work));
 
     // 2. Open journal segment skips expiry until removed.
@@ -8966,10 +8966,10 @@ mod inline_approval_tests {
     let jdir = root.dir().join("journal").join(t_journal.as_str());
     std::fs::create_dir_all(&jdir).unwrap();
     std::fs::write(jdir.join("seg.jsonl"), "").unwrap();
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_journal));
     std::fs::remove_dir_all(&jdir).unwrap();
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&t_journal));
 
     // 3. Blocked thread (open approval) skips expiry until answered.
@@ -8984,10 +8984,10 @@ mod inline_approval_tests {
         .reference("thread", Ref::to(t_blocked.clone()))
         .unwrap(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_blocked));
     crate::detached::answer(&s, &q, Decision::decline(None)).unwrap();
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&t_blocked));
 
     // 4. Active schedule (reports-to) and self-wake (thread) protect the thread until ended.
@@ -9006,7 +9006,7 @@ mod inline_approval_tests {
         .reference("reports-to", Ref::to(t_sched.clone()))
         .unwrap(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_sched));
     publish(
       Draft::new(kinds::SET, Author::user(me.clone()))
@@ -9018,7 +9018,7 @@ mod inline_approval_tests {
         .reference("target", Ref::to(sch))
         .unwrap(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&t_sched));
 
     // 5. Surviving non-compaction fork protects its ephemeral source until deleted.
@@ -9029,10 +9029,10 @@ mod inline_approval_tests {
         .reference("continues", Ref::to(t_src.clone()))
         .unwrap(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_src));
     crate::delete::purge_one(&s, &t_fork).await;
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&t_src));
 
     // 6. Undelivered waking report protects ephemeral child until delivered.
@@ -9057,10 +9057,10 @@ mod inline_approval_tests {
         .reference("reports-to", Ref::to(t_parent.clone()))
         .unwrap(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_child));
     s.detached.delivered.lock().unwrap().insert(rep.to_string());
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&t_child));
 
     // 7. User-pinned thread without ttl_secs=0 (older client pin) is never reaped.
@@ -9075,7 +9075,7 @@ mod inline_approval_tests {
         .reference("target", Ref::to(t_old_pin.clone()))
         .unwrap(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_old_pin));
 
     // 8. Compacted ephemeral chain is reaped together (all parts purged).
@@ -9090,7 +9090,7 @@ mod inline_approval_tests {
         .reference("continues", Ref::to(c1.clone()))
         .unwrap(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&c1), "compacted predecessor purged");
     assert!(!exists(&c2), "compacted successor purged");
     assert!(exists(&t_old_pin), "pinned thread still alive");
@@ -9107,10 +9107,10 @@ mod inline_approval_tests {
       },
       crate::jobs::Limit::default(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_job));
     s.shells.end_jobs(&t_job);
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&t_job));
 
     // 10. Running spawned child protects its ephemeral parent until the child ends.
@@ -9123,7 +9123,7 @@ mod inline_approval_tests {
     );
     let child_steer =
       crate::detached::Steering::new(&s, &t_running_child, crate::chat::Steer::default());
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_eph_parent));
     drop(child_steer);
     // Child writes its final report so it is no longer outstanding.
@@ -9139,29 +9139,29 @@ mod inline_approval_tests {
         .reference("reports-to", Ref::to(t_eph_parent.clone()))
         .unwrap(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&t_eph_parent));
 
     // 11. Room with a registered run (before Working/steers exists) is skipped.
     let t_room = eph(3600);
     s.rooms.test_set_busy(&t_room, true);
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_room));
     s.rooms.test_set_busy(&t_room, false);
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&t_room));
 
     // 12. In-flight `continue = true` claim (before QueuedTurn) protects thread,
     // and a `continue = true` assignment resets `thread_expires_at`.
     let t_claim = eph(3600);
     let claim_guard = crate::detached::begin_claim(&s, &t_claim).expect("live thread");
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     assert!(exists(&t_claim));
     drop(claim_guard);
     let a_id = publish(
       Draft::new(kinds::ASSIGNMENT, Author::user(me.clone()))
         .unwrap()
-        .field("node", me.as_str())
+        .field("node", "phone")
         .unwrap()
         .field("thread", t_claim.as_str())
         .unwrap()
@@ -9187,7 +9187,7 @@ mod inline_approval_tests {
           .unwrap(),
       "continue assignment must advance idle TTL"
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 1);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 1);
     assert!(!exists(&t_claim));
 
     // 13. Concurrent double-compaction siblings outside `compaction_lineage`
@@ -9218,7 +9218,7 @@ mod inline_approval_tests {
     publish(
       Draft::new(kinds::ASSIGNMENT, Author::user(me.clone()))
         .unwrap()
-        .field("node", me.as_str())
+        .field("node", "phone")
         .unwrap()
         .field("thread", dc_act_old.as_str())
         .unwrap()
@@ -9291,7 +9291,7 @@ mod inline_approval_tests {
         .reference("target", Ref::to(dc_keep_old.clone()))
         .unwrap(),
     );
-    assert_eq!(crate::delete::expire_at(&s, future).await, 0);
+    assert_eq!(crate::delete::expire_alone_at(&s, future).await, 0);
     for id in [
       &dc_act0,
       &dc_act_old,

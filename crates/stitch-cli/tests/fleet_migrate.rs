@@ -1,5 +1,8 @@
 //! `stitch fleet migrate --start` / `--stop` / `--resume` CLI checks.
 
+#[path = "../../stitch-node/tests/support/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -185,9 +188,7 @@ async fn cli_migrate_start_and_stop_toggle_migrate_alpn_on_wire() {
   let d = std::fs::canonicalize(dir.path()).unwrap();
   let data = d.join("seed");
   std::fs::create_dir_all(&data).unwrap();
-  let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-  let port = sock.local_addr().unwrap().port();
-  drop(sock);
+  let port = ports::free_port();
   std::fs::write(
     data.join("config.toml"),
     format!("node = \"seed\"\ndiscovery = \"local\"\nport = {port}\n"),
