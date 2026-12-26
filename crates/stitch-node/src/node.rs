@@ -504,6 +504,8 @@ pub(crate) struct Shared {
   /// (before `index`, `moves`, `runs`, `steers`, `claiming`), never held across
   /// `.await`; `rooms.runs` and `index` are never held together.
   pub(crate) expiry_gate: Mutex<()>,
+  /// Told that a sync brought records (`Shared::brought`).
+  arrivals: mpsc::UnboundedSender<()>,
   /// Backoff deadline for the 60 s expiry tick after an offline peer sync
   /// reached no fresh repositories, so isolated nodes do not retry every minute.
   pub(crate) expire_backoff_until: Mutex<Option<std::time::Instant>>,
@@ -614,6 +616,16 @@ pub(crate) struct Shared {
 pub(crate) const LIST_READS: usize = 4;
 
 impl Shared {
+  /// A sync this node made for one thing (a repository, a thread to
+  /// catch up) brought `received` records: whatever else they hold for this
+  /// node (an assignment, a report, an answer) is looked at too, in the
+  /// background (`weave::after_sync`), not at some later sync.
+  pub(crate) fn brought(&self, received: usize) {
+    if received > 0 {
+      let _ = self.arrivals.send(());
+    }
+  }
+
   /// Runs a list read on the blocking pool, at most `LIST_READS` at a time.
   pub(crate) async fn list_read<T: Send + 'static>(
     self: &Arc<Self>,
@@ -3322,6 +3334,7 @@ async fn start_inner(
   // A peer's sync that brought records: answers, cancellations,
   // assignments and memory for this node.
   let (synced, mut arrived) = mpsc::unbounded_channel::<()>();
+  let arrivals = synced.clone();
   // What the migration seed tells the user (design §2.6, *Zero-touch
   // migration*): each device it admits, and the end.
   let (migrated, told) = mpsc::unbounded_channel::<crate::fleet_migrate::Told>();
@@ -3488,6 +3501,7 @@ async fn start_inner(
     scripts: Default::default(),
     publishing: tokio::sync::Mutex::new(()),
     expiry_gate: Mutex::new(()),
+    arrivals,
     expire_backoff_until: Mutex::new(None),
     models: Default::default(),
     windows: Default::default(),
@@ -4623,6 +4637,7 @@ pub(crate) async fn sync_one(s: &Arc<Shared>, repo: &RepoId) -> Vec<String> {
     tally.add(peer, report, &mut lines);
   }
   tally.log_if(s, &format!("sync {repo}"), started.elapsed(), true);
+  s.brought(tally.received());
   lines
 }
 
@@ -4654,6 +4669,7 @@ pub(crate) async fn sync_repo_with(s: &Arc<Shared>, peer: &str, repo: &str) -> V
     tally.add(p, report, &mut lines);
   }
   tally.log_if(s, &format!("sync {repo}"), started.elapsed(), true);
+  s.brought(tally.received());
   lines
 }
 

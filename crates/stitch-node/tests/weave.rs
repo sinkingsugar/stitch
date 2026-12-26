@@ -4726,6 +4726,50 @@ async fn a_stop_of_a_message_waiting_in_another_nodes_turn_leaves_it_unanswered(
   mac_node.stop().await.unwrap();
 }
 
+/// An assignment that comes with a sync this node made of one repository
+/// (`Request::SyncRepo`) is taken, as one a peer's sync brings: it waited
+/// for some later sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assignment_a_sync_of_one_repository_brings_is_taken() {
+  use stitch_records::{Author, Draft, kinds};
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let (phone_node, mac_node, mut p, _, mac_sent) = keyed_pair(
+    d,
+    Vec::new(),
+    vec![("CHILD", vec![answer("Child done.")])],
+    false,
+  )
+  .await;
+  let mut m = Client::connect(&d.join("mac")).await.unwrap();
+  // Written beside the phone's node, which finds it only as it is asked.
+  let root = RecordRoot::open(&d.join("phone-home")).unwrap();
+  let phone: stitch_records::NodeName = "phone".parse().unwrap();
+  let draft = Draft::new(kinds::ASSIGNMENT, Author::user(phone.clone()))
+    .and_then(|r| r.field("node", "mac"))
+    .and_then(|r| r.field("goal", "CHILD: look into it"))
+    .and_then(|r| r.field("thread", "2026-12-26T120000Z-mac-abcd"))
+    .and_then(|r| r.field("wake", false))
+    .unwrap();
+  root.publish(&phone, draft).unwrap();
+  let brought = m
+    .request(&Request::SyncRepo {
+      peer: "phone".into(),
+      repo: "home".into(),
+    })
+    .await
+    .unwrap();
+  assert!(matches!(brought, Reply::Synced(_)), "{brought:?}");
+  until("the assignment taken", || {
+    !of(&mac_sent, "CHILD").is_empty()
+  })
+  .await;
+  drop(m);
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
 /// The `spawn` tool's description in a request: what it says the thread
 /// runs on.
 fn spawn_says(body: &Value) -> String {

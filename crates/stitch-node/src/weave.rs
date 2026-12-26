@@ -2319,10 +2319,13 @@ async fn catch_up_within(s: &Arc<Shared>, thread: &RecordId, always: bool, patie
         let Some(net) = s.net() else {
           return false;
         };
-        matches!(
-          tokio::time::timeout(Duration::from_secs(5), net.sync_with(addr, &repo)).await,
-          Ok(Ok(_))
-        )
+        match tokio::time::timeout(Duration::from_secs(5), net.sync_with(addr, &repo)).await {
+          Ok(Ok(report)) => {
+            s.brought(report.received.len());
+            true
+          }
+          _ => false,
+        }
       }
     });
     let reached = futures_util::future::join_all(syncs).await;
@@ -2478,6 +2481,7 @@ fn catching_up(
           .await;
           after_sync(&s).await;
         }
+        Ok(Ok(report)) => s.brought(report.received.len()),
         Ok(Err(stitch_net::AskError::Unreachable(why))) => s.state().note_failed(&name, &why),
         _ => {}
       }
@@ -2990,10 +2994,13 @@ pub(crate) async fn reach(s: &Arc<Shared>, node: &str, repo: &stitch_records::Re
   let (Some(addr), Some(net)) = (peer.and_then(|p| p.addr().ok()), s.net()) else {
     return false;
   };
-  matches!(
-    tokio::time::timeout(Duration::from_secs(5), net.sync_with(addr, repo)).await,
-    Ok(Ok(_))
-  )
+  match tokio::time::timeout(Duration::from_secs(5), net.sync_with(addr, repo)).await {
+    Ok(Ok(report)) => {
+      s.brought(report.received.len());
+      true
+    }
+    _ => false,
+  }
 }
 
 /// Whether tool call `call` of `thread` is written.
