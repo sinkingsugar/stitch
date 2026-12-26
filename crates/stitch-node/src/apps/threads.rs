@@ -2295,6 +2295,9 @@ async fn send(
 /// messages (text and images), a line per tool call by name; never tool
 /// output. `after`: the last entry the page has (`n`).
 fn messages(s: &Arc<Shared>, first: &RecordId, after: i64) -> Response {
+  // Before the messages: a page that reads the thread idle has them all (a
+  // turn's end between the two read as idle without its last words).
+  let state = row(s, first);
   let mut out = Vec::new();
   for (n, e) in lineage_events(s, first).into_iter().enumerate() {
     if (n as i64) <= after {
@@ -2343,7 +2346,7 @@ fn messages(s: &Arc<Shared>, first: &RecordId, after: i64) -> Response {
   }
   let more = out.len().saturating_sub(MESSAGES_MAX);
   let out: Vec<Value> = out.into_iter().skip(more).collect();
-  json_of(json!({"messages": out, "skipped": more, "state": row(s, first)}))
+  json_of(json!({"messages": out, "skipped": more, "state": state}))
 }
 
 /// `Request::Transcript`: a thread's transcript over its whole lineage, for

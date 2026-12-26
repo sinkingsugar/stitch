@@ -3006,7 +3006,11 @@ pub async fn send(
       true,
     ),
   };
-  on_event(ChatEvent::Thread(thread.clone()));
+  // A detached thread is told of once its record is written (below), so who
+  // started it finds it.
+  if input.detached.is_none() {
+    on_event(ChatEvent::Thread(thread.clone()));
+  }
   let missing = missing_blobs(ctx.blobs, &input.attachments);
   if !missing.is_empty() {
     return Err(Error::MissingBlobs(missing));
@@ -3215,6 +3219,7 @@ pub async fn send(
       // first step still has a thread to report on.
       ctx.root.publish_record(&record)?;
       ctx.index.lock().expect("index lock").refresh(ctx.root)?;
+      on_event(ChatEvent::Thread(thread.clone()));
       None
     } else {
       Some(record)

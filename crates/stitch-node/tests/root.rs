@@ -3534,7 +3534,8 @@ async fn a_thread_switched_to_writable_spawns_writable_threads() {
       .find(|r| r.id.to_string() == t)
       .map(|r| r.fields.get("approval").cloned())
   };
-  until("the thread", || approval(&thread)).await;
+  // Told of once written: a child of it can be started at once.
+  assert!(approval(&thread).is_some());
   let Reply::Detached(before) = c
     .request(&detach(Some(thread.clone()), false))
     .await
