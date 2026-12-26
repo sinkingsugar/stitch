@@ -1,0 +1,162 @@
+//! App-owned, single-file GGUFs. No caller-supplied absolute paths.
+use crate::local::{files_dir, manager};
+use std::{
+  fs,
+  path::{Path, PathBuf},
+  sync::Mutex,
+};
+use stitch_local::{
+  Manifest, Platform,
+  manifest::{dir, valid_name},
+};
+static CHANGES: Mutex<()> = Mutex::new(());
+
+pub struct Info {
+  pub name: String,
+  pub bytes: u64,
+  pub context: u32,
+  pub error: Option<String>,
+  pub quarantined: bool,
+}
+fn regular(p: &Path) -> Result<u64, String> {
+  let m = p.symlink_metadata().map_err(|e| e.to_string())?;
+  if !m.is_file() {
+    return Err("Expected a regular file, not a link or directory".into());
+  }
+  Ok(m.len())
+}
+fn root(data: &Path) -> Result<(), String> {
+  for p in [dir(data), files_dir(data)] {
+    if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+      return Err("Expected owned local/files directory".into());
+    }
+  }
+  Ok(())
+}
+fn owned(data: &Path, file: &str) -> Result<PathBuf, String> {
+  let Some(id) = file.strip_suffix(".gguf") else {
+    return Err("Expected a .gguf file".into());
+  };
+  if !valid_name(id) || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+    return Err("Expected a staged GGUF basename".into());
+  }
+  root(data)?;
+  Ok(files_dir(data).join(file))
+}
+fn manifest(data: &Path, name: &str) -> Result<PathBuf, String> {
+  if !valid_name(name) {
+    return Err("Invalid local model name".into());
+  }
+  Ok(dir(data).join(format!("{name}.toml")))
+}
+fn unique(data: &Path, name: &str, p: &Path) -> Result<(), String> {
+  for n in Manifest::names(data) {
+    if n == name {
+      continue;
+    }
+    if n.eq_ignore_ascii_case(name) {
+      return Err("Name already in use".into());
+    }
+    let other = Manifest::read(data, &n)?;
+    if other
+      .model
+      .to_string_lossy()
+      .eq_ignore_ascii_case(&p.to_string_lossy())
+    {
+      return Err("File already registered".into());
+    }
+  }
+  Ok(())
+}
+fn check(m: &Manifest) -> Result<u32, String> {
+  let h = m.header()?;
+  if h.split_count.unwrap_or(1) != 1
+    || h.tensors == 0
+    || h.kind.as_deref().is_some_and(|k| k != "model")
+    || h
+      .architecture
+      .as_deref()
+      .is_none_or(|a| matches!(a, "" | "clip" | "dflash" | "controlvector"))
+  {
+    return Err("Expected a single-file GGUF language model".into());
+  }
+  Ok(m.context_window(Some(&h)))
+}
+pub fn register(data: &Path, name: &str, file: &str, context: u32) -> Result<(), String> {
+  let _guard = CHANGES.lock().unwrap();
+  let target = manifest(data, name)?;
+  let path = owned(data, file)?;
+  regular(&path)?;
+  if !matches!(context, 4096 | 8192) {
+    return Err("Choose 4096 or 8192 tokens".into());
+  }
+  if target.try_exists().map_err(|e| e.to_string())? {
+    return Err("Name already in use".into());
+  }
+  unique(data, name, &path)?;
+  let text = format!("model = 'files/{file}'\ncontext = {context}\n");
+  let mut m = Manifest::parse(&text)?;
+  m.model = path;
+  check(&m)?;
+  m.spec(name, Platform::Mobile)?;
+  let mut tmp = tempfile::NamedTempFile::new_in(dir(data)).map_err(|e| e.to_string())?;
+  std::io::Write::write_all(&mut tmp, text.as_bytes()).map_err(|e| e.to_string())?;
+  tmp.persist_noclobber(target).map_err(|e| e.to_string())?;
+  Ok(())
+}
+pub fn list(data: &Path) -> Vec<Info> {
+  Manifest::names(data)
+    .into_iter()
+    .map(|name| {
+      let mut info = Info {
+        name,
+        bytes: 0,
+        context: 0,
+        error: None,
+        quarantined: false,
+      };
+      info.error = (|| -> Result<(), String> {
+        let m = Manifest::read(data, &info.name)?;
+        info.bytes = regular(&m.model)?;
+        info.context = check(&m)?;
+        info.quarantined = manager(data).quarantined(&m.spec(&info.name, Platform::HERE)?.key);
+        Ok(())
+      })()
+      .err();
+      info
+    })
+    .collect()
+}
+pub fn retry(data: &Path, name: &str) -> Result<(), String> {
+  Manifest::read(data, name)?;
+  manager(data).retry(name);
+  Ok(())
+}
+pub fn remove(data: &Path, name: &str) -> Result<(), String> {
+  let _guard = CHANGES.lock().unwrap();
+  root(data)?;
+  let target = manifest(data, name)?;
+  regular(&target)?;
+  let m = Manifest::read(data, name)?;
+  let file = m
+    .model
+    .file_name()
+    .and_then(|f| f.to_str())
+    .ok_or("Missing file name")?;
+  let path = owned(data, file)?;
+  if path != m.model {
+    return Err("Not an app-owned model".into());
+  }
+  unique(data, name, &path)?;
+  match path.symlink_metadata() {
+    Ok(_) => {
+      regular(&path)?;
+      fs::remove_file(path).map_err(|e| e.to_string())?
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    Err(e) => return Err(e.to_string()),
+  }
+  fs::remove_file(target).map_err(|e| e.to_string())?;
+  manager(data).retry(name);
+  Ok(())
+}

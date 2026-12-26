@@ -359,10 +359,17 @@ impl External for Local {
       // on the long side at most (the projector's `image_max_tokens`
       // sizes them from there), the latest 8 sent.
       let mut bounded = request.clone();
+      if crate::mobile::small(KIND) {
+        crate::mobile::compact(
+          &mut bounded,
+          manifest.context_window(Some(&manifest.header().map_err(err)?)),
+        )
+        .map_err(err)?;
+      }
       crate::images::clamp(&mut bounded.messages, MAX_IMAGE_SIDE);
       let (mut chat, blobs) = chat_request(&bounded, manifest.sees());
       chat.reasoning_effort = self.effort.clone();
-      if self.effort.as_deref() == Some("none") {
+      if crate::mobile::small(KIND) || self.effort.as_deref() == Some("none") {
         chat.thinking = Some(false);
       }
       if let Some(s) = &manifest.sampling {

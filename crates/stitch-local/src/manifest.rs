@@ -349,7 +349,13 @@ impl Manifest {
     }
     let path = dir(data).join(format!("{name}.toml"));
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Manifest::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    let mut m = Manifest::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Mobile app containers move between updates. Keep the durable path
+    // relative to the manifest, not to the app's working directory.
+    if m.model.parent() == Some(Path::new("files")) && m.model.file_name().is_some() {
+      m.model = dir(data).join(m.model);
+    }
+    Ok(m)
   }
 
   pub fn write(&self, data: &Path, name: &str) -> Result<PathBuf, String> {

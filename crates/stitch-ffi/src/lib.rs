@@ -22,6 +22,8 @@ use stitch_store::{BlobStore, Index, RecordRoot, Role};
 use tokio::sync::mpsc;
 
 uniffi::setup_scaffolding!();
+mod mobile;
+pub use mobile::*;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum StitchError {

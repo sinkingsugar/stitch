@@ -65,6 +65,7 @@ pub mod memory;
 pub mod meta;
 pub mod migrate;
 mod mirror;
+pub mod mobile;
 pub(crate) mod modelbag;
 pub mod modelset;
 mod node;

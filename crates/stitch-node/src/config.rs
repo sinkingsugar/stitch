@@ -804,6 +804,12 @@ impl Config {
   }
 
   pub fn provider_config(&self, name: &str) -> Option<ProviderConfig> {
+    if name == crate::mobile::KIND || (!stitch_shell::CAN_SPAWN && name == crate::local::KIND) {
+      return Some(ProviderConfig {
+        kind: name.into(),
+        ..Default::default()
+      });
+    }
     match self.providers.get(name) {
       Some(p) => Some(p.clone()),
       None if name == "anthropic" => Some(ProviderConfig {
@@ -942,6 +948,13 @@ impl Config {
     let Some(cfg) = self.provider_config(provider) else {
       return "none";
     };
+    if cfg.kind == crate::mobile::KIND {
+      return if crate::mobile::available(data) {
+        "this node (no charge)"
+      } else {
+        "none"
+      };
+    }
     if cfg.kind == crate::local::KIND {
       return if stitch_local::Manifest::names(data).is_empty() {
         "none"
@@ -982,7 +995,8 @@ impl Config {
     let Some(cfg) = self.provider_config(provider) else {
       return false;
     };
-    if cfg.kind == crate::local::KIND || cfg.kind == ANTIGRAVITY {
+    if cfg.kind == crate::mobile::KIND || cfg.kind == crate::local::KIND || cfg.kind == ANTIGRAVITY
+    {
       return true;
     }
     if let Some(service) = subscription_service(provider, &cfg)
@@ -1004,7 +1018,8 @@ impl Config {
     let Some(cfg) = self.provider_config(provider) else {
       return false;
     };
-    if cfg.kind == crate::local::KIND || cfg.kind == ANTIGRAVITY {
+    if cfg.kind == crate::mobile::KIND || cfg.kind == crate::local::KIND || cfg.kind == ANTIGRAVITY
+    {
       return true;
     }
     if let Some(service) = subscription_service(provider, &cfg)
@@ -1024,6 +1039,13 @@ impl Config {
     // (`crate::embedded`).
     if let Some(e) = crate::embedded::supplied(data) {
       return e.resolve(full);
+    }
+    if let Some((crate::mobile::KIND, model)) = full.split_once('/') {
+      return Ok((
+        crate::mobile::provider(data),
+        crate::mobile::KIND.into(),
+        model.into(),
+      ));
     }
     // Local models are this data directory's manifests (design §2.36).
     if let Some((name, model)) = full.split_once('/')

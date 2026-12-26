@@ -1,0 +1,186 @@
+//! Small-window, text-only inference on this device. No network adapter.
+use std::{
+  collections::HashMap,
+  path::{Path, PathBuf},
+  sync::{Arc, Mutex, OnceLock},
+};
+use stitch_providers::{
+  BoxFuture, Content, Event, External, Provider, Request, Response, Role, StopReason,
+};
+use tokio::sync::mpsc;
+
+pub const KIND: &str = "apple";
+pub mod files;
+#[cfg(test)]
+mod tests;
+const MODEL: &str = "on-device";
+pub trait Host: Send + Sync {
+  fn unavailable(&self) -> Option<String>;
+  fn generate(&self, request: Request, stream: mpsc::Sender<String>) -> Result<(), String>;
+}
+type Hosts = HashMap<PathBuf, Arc<dyn Host>>;
+fn hosts() -> &'static Mutex<Hosts> {
+  static H: OnceLock<Mutex<Hosts>> = OnceLock::new();
+  H.get_or_init(Default::default)
+}
+pub fn install(data: &Path, host: Arc<dyn Host>) {
+  let old = hosts().lock().unwrap().insert(data.into(), host);
+  drop(old);
+}
+fn host(data: &Path) -> Option<Arc<dyn Host>> {
+  hosts().lock().unwrap().get(data).cloned()
+}
+pub fn available(data: &Path) -> bool {
+  host(data).is_some_and(|h| h.unavailable().is_none())
+}
+pub fn provider(data: &Path) -> Provider {
+  Provider::External(Arc::new(Device(data.into())))
+}
+#[derive(Debug)]
+struct Device(PathBuf);
+fn err(message: impl Into<String>) -> stitch_providers::Error {
+  stitch_providers::Error::Protocol {
+    provider: KIND,
+    message: message.into(),
+  }
+}
+impl External for Device {
+  fn kind(&self) -> &'static str {
+    KIND
+  }
+  fn label(&self) -> String {
+    "Apple Intelligence (on device)".into()
+  }
+  fn is_subscription(&self) -> bool {
+    false
+  }
+  fn has_key(&self) -> bool {
+    available(&self.0)
+  }
+  fn models(&self) -> BoxFuture<'_, stitch_providers::Result<Vec<String>>> {
+    Box::pin(async move {
+      Ok(
+        self
+          .has_key()
+          .then(|| MODEL.to_owned())
+          .into_iter()
+          .collect(),
+      )
+    })
+  }
+  fn context_window<'a>(
+    &'a self,
+    _: &'a str,
+  ) -> BoxFuture<'a, stitch_providers::Result<Option<u64>>> {
+    Box::pin(async { Ok(Some(4096)) })
+  }
+  fn stream<'a>(
+    &'a self,
+    r: &'a Request,
+    event: &'a mut (dyn FnMut(Event) + Send),
+  ) -> BoxFuture<'a, stitch_providers::Result<Response>> {
+    Box::pin(async move {
+      if r.model != MODEL {
+        return Err(err("unknown Apple model"));
+      }
+      let h = host(&self.0).ok_or_else(|| err("Apple Intelligence unavailable on this node"))?;
+      if let Some(reason) = h.unavailable() {
+        return Err(err(reason));
+      }
+      let mut request = r.clone();
+      compact(&mut request, 4096).map_err(err)?;
+      // Dropping the receiver on interrupt signals stop even before the first delta.
+      let (tx, mut rx) = mpsc::channel(16);
+      let mut task = tokio::task::spawn_blocking(move || h.generate(request, tx));
+      let mut text = String::new();
+      // A foreign runtime may retain the stream past generate's return.
+      // Finish on return, flushing the deltas already sent, not on GC.
+      let result = loop {
+        tokio::select! {
+          result = &mut task => break result,
+          Some(t) = rx.recv() => { text.push_str(&t); event(Event::Text(t)); }
+        }
+      };
+      rx.close();
+      while let Some(t) = rx.recv().await {
+        text.push_str(&t);
+        event(Event::Text(t));
+      }
+      result.map_err(|e| err(e.to_string()))?.map_err(err)?;
+      if text.trim().is_empty() {
+        return Err(err("Apple Intelligence returned no text"));
+      }
+      Ok(Response {
+        model: r.model.clone(),
+        content: vec![Content::Text(text)],
+        native: None,
+        stop: StopReason::EndTurn,
+        usage: Default::default(),
+        cost: None,
+      })
+    })
+  }
+}
+
+pub(crate) fn small(kind: &str) -> bool {
+  kind == KIND || (kind == crate::local::KIND && !stitch_shell::CAN_SPAWN)
+}
+pub(crate) fn small_model(full: &str) -> bool {
+  full.split_once('/').is_some_and(|(k, _)| small(k))
+}
+
+/// Keep whole turns, never silently clip the new question. A byte budget
+/// leaves space for template tokens and the answer even with dense text.
+pub(crate) fn compact(r: &mut Request, window: u32) -> Result<(), String> {
+  r.tools.clear();
+  r.system=Some("Answer the latest user in their language. You are offline and have no tools or access to files.".into());
+  r.max_tokens = r.max_tokens.min(window / 4).min(1024);
+  let mut remaining = window.saturating_sub(r.max_tokens + 384) as usize;
+  let count = r.messages.len();
+  let mut start = count;
+  for (i, m) in r.messages.iter_mut().enumerate().rev() {
+    let mut bytes = 32;
+    for c in &m.content {
+      match c {
+        Content::Text(t) => bytes += t.len(),
+        _ if start == count => return Err("This on-device model accepts only text".into()),
+        _ => {
+          bytes = usize::MAX;
+          break;
+        }
+      }
+    }
+    if bytes > remaining {
+      break;
+    }
+    remaining -= bytes;
+    m.native = None;
+    start = i;
+  }
+  while start < r.messages.len() && r.messages[start].role == Role::Assistant {
+    start += 1
+  }
+  if start == r.messages.len() {
+    return Err("Message too long for this on-device model; send a shorter question".into());
+  }
+  r.messages.drain(..start);
+  Ok(())
+}
+
+pub fn prompt(r: &Request) -> String {
+  let mut p = String::new();
+  for m in &r.messages {
+    p.push_str(if m.role == Role::User {
+      "User: "
+    } else {
+      "Assistant: "
+    });
+    for c in &m.content {
+      if let Content::Text(t) = c {
+        p.push_str(t);
+        p.push('\n')
+      }
+    }
+  }
+  p
+}

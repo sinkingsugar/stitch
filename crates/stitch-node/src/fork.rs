@@ -951,6 +951,9 @@ const NEAR_NO_WINDOW: u64 = 2_048;
 /// Whether a thread's last step sent `model` more than the share of its
 /// window `[threads] compact_at` allows.
 pub(crate) async fn needs_compacting(s: &Shared, thread: &RecordId, model: &str) -> bool {
+  if crate::mobile::small_model(model) {
+    return false;
+  }
   let pct = compact_percent(s);
   if pct == 0 {
     return false;

@@ -791,7 +791,9 @@ pub(crate) fn title_later(
   answer: String,
   model: String,
 ) {
-  if s.config.threads.as_ref().and_then(|t| t.titles) == Some(false) {
+  if crate::mobile::small_model(&model)
+    || s.config.threads.as_ref().and_then(|t| t.titles) == Some(false)
+  {
     return;
   }
   let s = s.clone();

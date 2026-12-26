@@ -4117,11 +4117,13 @@ impl Run<'_> {
         request.cache_key = Some(self.thread.to_string());
         // Servers the tools need start here; a stop cuts that short, and the
         // model call below sees it.
-        tokio::select! {
-          () = self.tools.prepare() => {}
-          () = stopped(self.steer.as_ref()) => {}
+        if !crate::mobile::small(self.provider.kind()) {
+          tokio::select! {
+            () = self.tools.prepare() => {}
+            () = stopped(self.steer.as_ref()) => {}
+          }
+          request.tools = self.tools.definitions();
         }
-        request.tools = self.tools.definitions();
         // A call the network cut off (a dropped connection, a stream that
         // ended early: a phone switching networks, an app suspended and
         // woken) is sent again; nothing of it was written.

@@ -660,7 +660,7 @@ pub(crate) async fn thread_own(s: &Shared, thread: &stitch_records::RecordId) ->
     return chosen;
   }
   let last = last?;
-  if runnable(s, &last).await {
+  if crate::mobile::small_model(&last) || runnable(s, &last).await {
     Some(last)
   } else {
     eprintln!("thread {thread}: it last ran on {last}, which this node does not run: its default");

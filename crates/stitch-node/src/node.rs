@@ -5425,6 +5425,7 @@ async fn chat_steered(
     .resolve_authenticated(&s.data, Some(&model))
     .await?;
   let full_model = format!("{provider_name}/{model}");
+  let on_device = crate::mobile::small(provider.kind());
   // The model picked is the thread's from now, kept before it may compact
   // below: its summary, and the thread it continues in, are on it, not on
   // the model it had (a model out of usage the user just switched away
@@ -5743,7 +5744,7 @@ async fn chat_steered(
   // memories recalled for this message unasked.
   let since = jiff::Timestamp::now();
   let note = match thread.as_ref().or(new_id.as_ref()) {
-    Some(t) if s.memory.available() && !resuming => {
+    Some(t) if !on_device && s.memory.available() && !resuming => {
       let n = match &thread {
         Some(t) => chat::thread_messages(&ctx, t).map_or(0, |m| m.len()),
         None => 0,
@@ -5795,7 +5796,7 @@ async fn chat_steered(
       },
       recalled: recalled.clone(),
       instruction: None,
-      context: Some(context.clone()),
+      context: (!on_device).then(|| context.clone()),
       folder: folder.clone(),
       cwd: record_cwd.clone(),
       steer: Some(steer.clone()),
@@ -5875,7 +5876,7 @@ async fn chat_steered(
           eprintln!("thread {}: its model not kept: {e}", o.thread);
         }
         let mut done = o.clone();
-        if s.memory.available() {
+        if !on_device && s.memory.available() {
           let shown = note.as_ref().map(|n| n.shown.clone()).unwrap_or_default();
           let answered =
             o.end == chat::End::Answered && !matches!(o.stop, StopReason::Refusal { .. });
@@ -5971,7 +5972,8 @@ async fn chat_steered(
       }
       // Too long for the model after all: compacted, and tried again once.
       Err(e)
-        if !compacted
+        if !on_device
+          && !compacted
           && !matches!(e, Error::Kept { .. })
           && crate::fork::too_long(&e)
           && thread.is_some() =>
@@ -6250,7 +6252,13 @@ async fn models(s: &Arc<Shared>) -> Reply {
       names.push(n.into());
     }
   }
+  if crate::mobile::available(&s.data) && !names.iter().any(|n| n == crate::mobile::KIND) {
+    names.push(crate::mobile::KIND.into());
+  }
   let fresh = |name: &String| {
+    if matches!(name.as_str(), crate::mobile::KIND | crate::local::KIND) {
+      return false;
+    }
     cached
       .get(name)
       .is_some_and(|(at, _)| at.elapsed() < MODELS_FOR)
