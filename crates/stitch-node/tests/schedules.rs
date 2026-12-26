@@ -948,3 +948,237 @@ async fn a_folders_schedule_fires_in_the_project_it_became() {
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
+
+/// Schedule `check`s run `Process.Run` and `Process.Shell` under the place's
+/// shell rules and OS sandbox with no interactive approver (design §2.3,
+/// §2.17); event filters, untrusted profiles, and `mode = "off"` remain
+/// fail-closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn schedule_checks_run_processes_within_rules_and_sandbox() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, sent) = serve(vec![
+    answer("Handled ask-mode check."),
+    answer("Handled sandbox-mode check."),
+    answer("Handled allow-mode read-only check."),
+  ])
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+
+  // 1. Default `ask` mode from `setup`: read-only allowlisted Process.Run /
+  // Process.Shell work; empty output stays quiet; commands needing approval
+  // fail cleanly without hanging; event filters and untrusted profiles stay
+  // fail-closed.
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  let quiet = made(
+    &schedule(
+      &mut c,
+      json!({
+        "action": "create", "name": "proc-quiet", "goal": "Never", "every": "@every 1h",
+        "check": "Process.Run(\"printf\" args: [\"\"]) | String.Trim"
+      }),
+    )
+    .await,
+  );
+  let ran = schedule(&mut c, json!({"action": "run_now", "schedule": quiet})).await;
+  assert!(ran.contains("found nothing"), "{ran}");
+  assert!(scheduled_threads(&home, &quiet).is_empty());
+
+  let loud = made(
+    &schedule(
+      &mut c,
+      json!({
+        "action": "create", "name": "proc-loud", "goal": "Check disk", "every": "@every 1h",
+        "check": "Process.Shell(\"echo disk-low\") | String.Trim"
+      }),
+    )
+    .await,
+  );
+  let ran = schedule(&mut c, json!({"action": "run_now", "schedule": loud})).await;
+  assert!(ran.contains("woke thread"), "{ran}");
+  let loud_thread = until("proc-loud thread", || {
+    scheduled_threads(&home, &loud).into_iter().next()
+  })
+  .await;
+  until("proc-loud report", || {
+    (!reports_of(&home, loud_thread.id.as_str()).is_empty()).then_some(())
+  })
+  .await;
+  let msg = last_user_text(&sent.lock().unwrap()[0]);
+  assert!(msg.contains("What its check found:\ndisk-low"), "{msg}");
+
+  let needs_ask = made(
+    &schedule(
+      &mut c,
+      json!({
+        "action": "create", "name": "proc-ask", "goal": "x", "every": "@every 1h",
+        "check": "Process.Shell(\"touch should-not-run\") | String.Trim"
+      }),
+    )
+    .await,
+  );
+  let ran = schedule(&mut c, json!({"action": "run_now", "schedule": needs_ask})).await;
+  assert!(
+    ran.contains("failed") && ran.contains("approval"),
+    "expected approval refusal in ask mode: {ran}"
+  );
+
+  // Untrusted capability profile never allows Process.* in a schedule check.
+  let untrusted = made(
+    &schedule(
+      &mut c,
+      json!({
+        "action": "create", "name": "proc-untrusted", "goal": "x", "every": "@every 1h",
+        "profile": {"effects": ["io", "suspends"], "trusted": false},
+        "check": "Process.Run(\"echo\" args: [\"nope\"])"
+      }),
+    )
+    .await,
+  );
+  let ran = schedule(&mut c, json!({"action": "run_now", "schedule": untrusted})).await;
+  assert!(
+    ran.contains("failed") && ran.contains("untrusted"),
+    "expected untrusted profile denial: {ran}"
+  );
+
+  // Event filter (payload.is_some()) remains fail-closed even for a plain
+  // read-only Process.Run (`none |` discards the Any event payload).
+  let ev_sub = made(
+    &schedule(
+      &mut c,
+      json!({
+        "action": "create", "name": "ev-proc", "goal": "x", "on": "disk/*",
+        "check": "none | Process.Run(\"echo\" args: [\"nope\"])"
+      }),
+    )
+    .await,
+  );
+  let Reply::Event(ev) = c
+    .request(&Request::Event {
+      topic: "disk/test".into(),
+      payload: json!({"ok": true}).to_string(),
+      ask: None,
+      wait: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Reply::Event");
+  };
+  assert_eq!((ev.state.as_str(), ev.matched), ("published", 1));
+  let shown = until("event filter fails closed", || {
+    let s = futures_lite_block(&data, json!({"action": "show", "schedule": ev_sub}));
+    s.contains("not available in this context").then_some(s)
+  })
+  .await;
+  assert!(shown.contains("not available in this context"), "{shown}");
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+
+  // 2. `allow` (yolo) mode: multi-line shell check with loop + command
+  // substitution (as in disk watchdogs) runs and wakes with its output;
+  // a `read_only: true` schedule still runs read-only Process.Shell while
+  // refusing `Shell.Open`.
+  let mut cfg = Config::load(&data).unwrap();
+  cfg.shell.get_or_insert_default().approval = Some("allow".into());
+  cfg.save(&data).unwrap();
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  let wd_ok = made(
+    &schedule(
+      &mut c,
+      json!({
+        "action": "create", "name": "proc-wd-ok", "goal": "Inspect disk", "every": "@every 1h",
+        "check": "Process.Shell(\"alerts=''; for m in /; do out=$(df -Pk \\\"$m\\\" 2>/dev/null | awk 'NR==2{print $5}'); alerts=\\\"${alerts}${m}:${out}\\\"; done; printf '%s' \\\"$alerts\\\"\") | String.Trim"
+      }),
+    )
+    .await,
+  );
+  let ran = schedule(&mut c, json!({"action": "run_now", "schedule": wd_ok})).await;
+  assert!(ran.contains("woke thread"), "{ran}");
+  let wd_thread = until("proc-wd-ok thread", || {
+    scheduled_threads(&home, &wd_ok).into_iter().next()
+  })
+  .await;
+  until("proc-wd-ok report", || {
+    (!reports_of(&home, wd_thread.id.as_str()).is_empty()).then_some(())
+  })
+  .await;
+  let msg = last_user_text(&sent.lock().unwrap()[1]);
+  assert!(msg.contains("What its check found:\n/:"), "{msg}");
+
+  let ro_ok = made(
+    &schedule(
+      &mut c,
+      json!({
+        "action": "create", "name": "proc-ro-ok", "goal": "Read only", "every": "@every 1h",
+        "read_only": true,
+        "check": "Process.Shell(\"echo ro-alert\") | String.Trim"
+      }),
+    )
+    .await,
+  );
+  let ran = schedule(&mut c, json!({"action": "run_now", "schedule": ro_ok})).await;
+  assert!(ran.contains("woke thread"), "{ran}");
+  let ro_thread = until("proc-ro-ok thread", || {
+    scheduled_threads(&home, &ro_ok).into_iter().next()
+  })
+  .await;
+  until("proc-ro-ok report", || {
+    (!reports_of(&home, ro_thread.id.as_str()).is_empty()).then_some(())
+  })
+  .await;
+  let msg = last_user_text(&sent.lock().unwrap()[2]);
+  assert!(msg.contains("What its check found:\nro-alert"), "{msg}");
+
+  let ro_pty = made(
+    &schedule(
+      &mut c,
+      json!({
+        "action": "create", "name": "proc-ro-pty", "goal": "x", "every": "@every 1h",
+        "read_only": true,
+        "check": "Shell.Open()"
+      }),
+    )
+    .await,
+  );
+  let ran = schedule(&mut c, json!({"action": "run_now", "schedule": ro_pty})).await;
+  assert!(
+    ran.contains("failed") && ran.contains("read-only"),
+    "expected read-only Shell.Open refusal: {ran}"
+  );
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+
+  // 3. `off` mode: shell execution is disabled in schedule checks too.
+  let mut cfg = Config::load(&data).unwrap();
+  cfg.shell.get_or_insert_default().approval = Some("off".into());
+  cfg.save(&data).unwrap();
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  let off_check = made(
+    &schedule(
+      &mut c,
+      json!({
+        "action": "create", "name": "proc-off", "goal": "x", "every": "@every 1h",
+        "check": "Process.Run(\"echo\" args: [\"nope\"])"
+      }),
+    )
+    .await,
+  );
+  let ran = schedule(&mut c, json!({"action": "run_now", "schedule": off_check})).await;
+  assert!(
+    ran.contains("failed") && ran.contains("disabled"),
+    "expected disabled refusal in off mode: {ran}"
+  );
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}

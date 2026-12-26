@@ -187,9 +187,13 @@ Process.Run("git" args: ["status" "--short"] sandbox: {read-only: true})
   writing commands and `Shell.Open`). Scripts may only narrow the
   thread's sandbox (`sandbox: {read-only: true}` or `Process.Sandbox`),
   never widen it.
-- **Where they are refused:** schedule `check`s, event `filter`s, app
-  threads, and untrusted event profiles cannot launch processes or shells.
-  On mobile nodes without local process spawning, `Process.Run` and
+- **Schedule `check`s vs refused contexts:** time-based schedule `check`s
+  can run `Process.Run` and `Process.Shell` under the place's shell rules,
+  OS sandbox, hazard guard (`auto` mode) and place `[env]`, with no
+  interactive approver (anything that would ask is refused). Event
+  `filter`s, app threads, embedded nodes, and untrusted/tainted event
+  profiles remain fail-closed and cannot launch processes or shells. On
+  mobile nodes without local process spawning, `Process.Run` and
   `Process.Shell` delegate to the thread's Linux guest VM when enabled.
 - **Use `Process.Run` over `Process.Shell`** whenever arguments come from
   tool inputs, to avoid shell quoting and injection bugs. Pass `full: true`

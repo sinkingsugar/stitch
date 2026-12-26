@@ -758,6 +758,7 @@ pub(crate) fn check_value(
   read_only: bool,
   timeout: Duration,
   cancel: &CancelToken,
+  process: Option<(otter_shell::ProcessSandbox, otter_shell::ProcessHostService)>,
 ) -> Result<Option<String>, String> {
   let access = FsAccess::within(cwd).unwrap_or_else(|_| FsAccess::denied());
   let access = if read_only {
@@ -766,7 +767,7 @@ pub(crate) fn check_value(
     access
   };
   let (ran, log) = otter_core::log::capture(|| {
-    let p = prepare(req, cwd, access, false, None, None)?;
+    let p = prepare(req, cwd, access, false, None, process)?;
     Ok::<_, (String, Vec<Diagnostic>)>(execute(p, timeout, cancel))
   });
   let ran = ran.map_err(|(text, _)| text)?;

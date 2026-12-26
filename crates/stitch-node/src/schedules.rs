@@ -1172,17 +1172,143 @@ fn message(
 
 /// Where a check runs: its thread's start, the place's directory, or a
 /// folder of the schedule's own.
-fn check_dir(s: &Shared, sch: &Schedule, thread: Option<&RecordId>) -> Result<PathBuf> {
-  let (_, place) = s.thread_place(&sch.id)?;
-  if let Some(d) = thread.and_then(|t| s.start_dir(&place, None, Some(t))) {
+fn check_dir(
+  s: &Shared,
+  sch: &Schedule,
+  place: &Place,
+  thread: Option<&RecordId>,
+) -> Result<PathBuf> {
+  if let Some(d) = thread.and_then(|t| s.start_dir(place, None, Some(t))) {
     return Ok(d);
   }
-  if let Some(d) = s.place_dir(&place) {
+  if let Some(d) = s.place_dir(place) {
     return Ok(d);
   }
   let d = s.data.join("workdirs").join(sch.id.as_str());
   std::fs::create_dir_all(&d).map_err(|e| Error::Config(format!("{}: {e}", d.display())))?;
   Ok(d)
+}
+
+/// Non-interactive process services for a schedule's Otter `check` (design §2.3, §2.17):
+/// runs under the place's shell rules, OS sandbox, hazard guard (in `auto` mode), place
+/// `[env]`, and fixer confinement, with no interactive approver (anything that would ask
+/// is refused). Event filters, embedded nodes, app threads, and untrusted/tainted
+/// contexts stay fail-closed (`None`).
+fn check_process(
+  s: &Arc<Shared>,
+  sch: &Schedule,
+  place: &Place,
+  dir: &Path,
+  thread: Option<&RecordId>,
+  read_only: bool,
+  fixer: bool,
+) -> (otter_shell::ProcessSandbox, otter_shell::ProcessHostService) {
+  let settings = s.config.shell.clone().unwrap_or_default();
+  let live = crate::fixer::live(fixer, s.live_for(place, thread));
+  let own_issue = thread
+    .filter(|_| fixer)
+    .and_then(|t| crate::selfimprove::own_issue(s, t));
+  let place_dir = s.place_dir(place);
+  let paired: Vec<PathBuf> = own_issue
+    .as_ref()
+    .map(|i| crate::selfimprove::paired_checkouts(s, i, place_dir.as_deref()))
+    .unwrap_or_default();
+  let mut rules = crate::rules::Rules {
+    mode: if fixer {
+      crate::fixer::mode()
+    } else {
+      s.approval_in(place)
+    },
+    fixer,
+    own_issue: own_issue.as_ref().map(|i| i.to_string()),
+    read_only,
+    read_only_allow: settings.read_only_allow.clone(),
+    live,
+    ..crate::rules::Rules::default()
+  };
+  rules.allow.extend(settings.allow);
+  crate::fixer::confine_rules(fixer, &mut rules);
+  let env = s.place_env(place, false);
+  let sandbox_for = |ro: bool| {
+    (rules.mode == "sandbox").then(|| {
+      let mut sb = crate::sandbox::sandbox(
+        place_dir.as_deref(),
+        dir,
+        &s.data,
+        &settings.writable,
+        &env,
+        ro,
+      );
+      crate::fixer::confine_sandbox(fixer, &mut sb, &s.data, &env);
+      if !ro {
+        for p in &paired {
+          crate::sandbox::add_checkout(&mut sb, p);
+        }
+      }
+      if let Some(issue) = &own_issue {
+        crate::fixer::own_worktree(&mut sb, issue.as_str());
+      }
+      sb
+    })
+  };
+  let sandbox = sandbox_for(read_only);
+  let read_only_sandbox = if read_only {
+    sandbox.clone()
+  } else {
+    sandbox_for(true)
+  };
+  if let Some(sb) = &sandbox {
+    rules.protected = sb.writable.clone();
+    rules.protected.push(s.data.clone());
+    rules.signals_confined = stitch_shell::Sandbox::confines_signals();
+    rules.place = place_dir.clone();
+  }
+  let hazard = (!fixer).then(|| {
+    let mut g =
+      crate::hazard::Guard::for_thread(s, thread.unwrap_or(&sch.id), crate::hazard::Role::User);
+    g.roots = place_dir
+      .clone()
+      .map_or_else(|| vec![dir.to_path_buf()], |d| vec![d]);
+    Arc::new(g)
+  });
+  let place_env = {
+    let node = Arc::downgrade(s);
+    let p = place.clone();
+    crate::tools::PlaceEnv(Arc::new(move || {
+      node
+        .upgrade()
+        .map(|s| s.place_env(&p, true))
+        .unwrap_or_default()
+    }))
+  };
+  let redact = {
+    let vault = s.vault.clone();
+    Some(stitch_shell::Redact(Arc::new(move |t: &str| {
+      vault.redact(t)
+    })))
+  };
+  let enabled = rules.mode != "off";
+  let config = crate::otter::ProcessConfig {
+    rules,
+    approver: None,
+    hazard,
+    sandbox,
+    read_only_sandbox,
+    cwd: dir.to_path_buf(),
+    place_env: Some(place_env),
+    redact,
+    guest: None,
+    guest_switch: None,
+    guest_work: None,
+    enabled,
+  };
+  crate::otter::process::services(
+    Some(&config),
+    thread,
+    read_only,
+    format!("schedule:{}", sch.id),
+    Some(tokio::runtime::Handle::current()),
+  )
 }
 
 /// Runs a check, at no model cost: what it returned, `None` for nothing.
@@ -1204,26 +1330,67 @@ pub(crate) async fn run_check(
     input["input"] = p.clone();
     input["input_any"] = true.into();
   }
-  let dir = check_dir(s, sch, thread).map_err(|e| e.to_string())?;
+  let (_, place) = s.thread_place(&sch.id).map_err(|e| e.to_string())?;
+  let dir = check_dir(s, sch, &place, thread).map_err(|e| e.to_string())?;
   let secs = s
     .config
     .schedules
     .as_ref()
     .and_then(|c| c.check_secs)
     .unwrap_or(120);
-  let read_only = sch.read_only;
+  let read_only = sch.read_only || thread.is_some_and(|t| s.read_only(t));
+  let app = thread.and_then(|t| crate::apps::threads::owner_of(s, t));
+  let fixer = app.is_none() && thread.is_some_and(|t| crate::selfimprove::in_fixer_mode(s, t));
+  let mut profiles: Vec<crate::profile::Profile> = Vec::new();
   // An embedded node's checks are pure Otter (`crate::embedded`).
-  let rule = s.embedded.is_some().then(crate::embedded::check_rule);
-  tokio::task::spawn_blocking(move || {
+  if s.embedded.is_some() {
+    profiles.extend(crate::embedded::check_rule().0);
+  }
+  if let Some(p) = &sch.profile {
+    profiles.push(p.clone());
+  }
+  if let Some(t) = thread {
+    profiles.extend(crate::profile::taint_of(
+      &s.state().index.lock().expect("index lock"),
+      t,
+    ));
+  }
+  let untrusted = profiles.iter().any(|p| !p.trusted);
+  if fixer {
+    profiles.push(crate::profile::Profile {
+      from: Some("fixer".into()),
+      shards: vec!["-Process.Env".into()],
+      trusted: true,
+      ..Default::default()
+    });
+  }
+  let rule = (!profiles.is_empty()).then_some(crate::profile::ShardRule(profiles));
+  // Schedule checks get non-interactive process services under the place's
+  // rules and sandbox; event filters, embedded nodes, app threads and
+  // untrusted/tainted contexts stay fail-closed.
+  let process = (s.embedded.is_none() && payload.is_none() && app.is_none() && !untrusted)
+    .then(|| check_process(s, sch, &place, &dir, thread, read_only, fixer));
+  let out = tokio::task::spawn_blocking(move || {
     let mut req = crate::otter::language::Request::parse(&input, &dir)?;
     if rule.is_some() {
       req.shards = rule;
     }
     let cancel = otter_core::CancelToken::new();
-    crate::otter::language::check_value(&req, &dir, read_only, Duration::from_secs(secs), &cancel)
+    crate::otter::language::check_value(
+      &req,
+      &dir,
+      read_only,
+      Duration::from_secs(secs),
+      &cancel,
+      process,
+    )
   })
   .await
-  .map_err(|e| e.to_string())?
+  .map_err(|e| e.to_string())?;
+  match out {
+    Ok(v) => Ok(v.map(|t| s.vault.redact(&t))),
+    Err(e) => Err(s.vault.redact(&e)),
+  }
 }
 
 /// After a firing woke `thread`: its turn's outcome counts toward pausing.

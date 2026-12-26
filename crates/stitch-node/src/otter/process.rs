@@ -10,9 +10,11 @@
 //!   `Shell.Open` through Stitch's own command rules (`Rules`), hazard guard,
 //!   async user `Approver`, fixer environment scrubbing, place `[env]`, and (on
 //!   devices that cannot spawn local processes) the Linux guest VM.
-//! - Meshes without a [`ProcessConfig`] (schedule `check`s, event `filter`s,
-//!   app threads, unconfigured tests) get a fail-closed host that denies all
-//!   process and shell execution.
+//! - Meshes without a [`ProcessConfig`] (event `filter`s, app threads,
+//!   embedded/untrusted checks, unconfigured tests) get a fail-closed host
+//!   that denies all process and shell execution. Schedule `check`s receive a
+//!   non-interactive [`ProcessConfig`] (`approver: None`) using the place's
+//!   rules, sandbox, hazard guard and `[env]`.
 
 #[cfg(any(target_os = "macos", test))]
 use std::path::Path;
@@ -1174,7 +1176,7 @@ mod tests {
     .unwrap_err();
     assert!(err.contains("disabled"), "{err}");
 
-    // 5. Missing ProcessConfig (schedule checks, app threads) fails closed.
+    // 5. Missing ProcessConfig (event filters, app threads, unconfigured checks) fails closed.
     let req = crate::otter::language::Request::parse(
       &json!({"code": "Process.Run(\"echo\" args: [\"nope\"])"}),
       &work_path,
@@ -1188,6 +1190,7 @@ mod tests {
         true,
         Duration::from_secs(10),
         &CancelToken::new(),
+        None,
       )
     })
     .await
@@ -1195,7 +1198,109 @@ mod tests {
     .unwrap_err();
     assert!(err.contains("not available"), "{err}");
 
-    // 6. Read-only thread refuses `Shell.Open` and writing commands without asking.
+    // 6. Non-interactive schedule check (`approver: None`) in `sandbox` mode runs
+    // a multi-line shell check (loop + command substitution, as in disk watchdogs),
+    // blocks writes outside the sandbox, and refuses beyond-sandbox commands.
+    let mut sb_cfg = config.clone();
+    sb_cfg.approver = None;
+    let svc = services(
+      Some(&sb_cfg),
+      None,
+      false,
+      "schedule:test",
+      Some(rt.clone()),
+    );
+    let outside_check = outside.path().join("outside-check.txt");
+    let script = "alerts=''; for m in /; do out=$(df -Pk \"$m\" 2>/dev/null | awk 'NR==2{print $5}'); alerts=\"${alerts}${m}:${out}\"; done; printf '%s' \"$alerts\"";
+    let req = crate::otter::language::Request::parse(
+      &json!({"code": format!("Process.Shell({script:?}) | String.Trim")}),
+      &work_path,
+    )
+    .unwrap();
+    let cwd = work_path.clone();
+    let got = tokio::task::spawn_blocking(move || {
+      crate::otter::language::check_value(
+        &req,
+        &cwd,
+        false,
+        Duration::from_secs(10),
+        &CancelToken::new(),
+        Some(svc),
+      )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+      got.as_deref().is_some_and(|s| s.starts_with("/:")),
+      "expected df output from sandboxed schedule check: {got:?}"
+    );
+
+    let svc = services(
+      Some(&sb_cfg),
+      None,
+      false,
+      "schedule:test",
+      Some(rt.clone()),
+    );
+    let req = crate::otter::language::Request::parse(
+      &json!({"code": "Process.Shell(\"git push origin main\")"}),
+      &work_path,
+    )
+    .unwrap();
+    let cwd = work_path.clone();
+    let err = tokio::task::spawn_blocking(move || {
+      crate::otter::language::check_value(
+        &req,
+        &cwd,
+        false,
+        Duration::from_secs(10),
+        &CancelToken::new(),
+        Some(svc),
+      )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err.contains("approval"), "expected approval refusal: {err}");
+
+    let svc = services(
+      Some(&sb_cfg),
+      None,
+      false,
+      "schedule:test",
+      Some(rt.clone()),
+    );
+    let req = crate::otter::language::Request::parse(
+      &json!({"code": format!("Process.Shell(\"echo nope > '{}'\" full: true) | Take(\"status\")", outside_check.display())}),
+      &work_path,
+    )
+    .unwrap();
+    let cwd = work_path.clone();
+    let code = tokio::task::spawn_blocking(move || {
+      crate::otter::language::check_value(
+        &req,
+        &cwd,
+        false,
+        Duration::from_secs(10),
+        &CancelToken::new(),
+        Some(svc),
+      )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_ne!(
+      code.as_deref(),
+      Some("0"),
+      "sandbox must block outside write"
+    );
+    assert!(
+      !outside_check.exists(),
+      "outside file should not be created"
+    );
+
+    // 7. Read-only thread refuses `Shell.Open` and writing commands without asking.
     let mut ro = config.clone();
     ro.rules.read_only = true;
     let svc = services(Some(&ro), Some(&thread), true, "otter:run", Some(rt));
