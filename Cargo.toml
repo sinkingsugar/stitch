@@ -52,3 +52,8 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
+# The hash of a build (`upgrade`: when it is kept, watched, rolled back to):
+# a debug `stitch` is over 1 GB, and unoptimized that took 9 s each time on
+# Apple silicon.
+[profile.dev.package.blake3]
+opt-level = 3
