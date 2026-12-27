@@ -2546,6 +2546,11 @@ impl Shared {
       .saw(repo, top);
   }
 
+  /// The checkouts noted for `repo`, unchecked.
+  pub(crate) fn noted_checkouts(&self, repo: &RepoId) -> Vec<PathBuf> {
+    self.checkouts.lock().expect("checkouts lock").noted(repo)
+  }
+
   /// Every checkout of any project this node has seen that is still there.
   pub(crate) fn known_checkouts(&self) -> Vec<PathBuf> {
     self.checkouts.lock().expect("checkouts lock").all()
@@ -4136,8 +4141,13 @@ async fn sync_all_with_fresh(
       std::collections::HashSet::new(),
     );
   }
-  let state = s.state().clone();
-  let _ = tokio::task::spawn_blocking(move || state.hold_projects()).await;
+  let shared = s.clone();
+  let _ = tokio::task::spawn_blocking(move || {
+    crate::checkout::backfill_origins(&shared);
+    // Indexes what it wrote.
+    shared.state().hold_projects()
+  })
+  .await;
   crate::folders::hold_all(s);
   let repos = held_repos(s);
   let mut lines = Vec::new();

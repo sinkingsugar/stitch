@@ -17,7 +17,7 @@ use stitch_records::RecordId;
 use stitch_store::RecordRoot;
 
 use crate::node::Shared;
-use crate::place::{Checkout, Place, Project, holds, recreates};
+use crate::place::{Checkout, Place, Project, holds, normalize_remote, recreates};
 use crate::tools::ApprovalRequest;
 use crate::{Error, Result};
 
@@ -399,6 +399,83 @@ fn uses_ssh(known: &[PathBuf]) -> bool {
       .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
       .is_some_and(|u| u.starts_with("git@") || u.starts_with("ssh://"))
   })
+}
+
+/// Whether a listed origin names a host, not a path on one node.
+pub(crate) fn is_hosted(remote: &str) -> bool {
+  !remote.starts_with('/') && clone_url(remote, false).is_some()
+}
+
+/// A checkout's `origin` URL as a project may list it; none for a local
+/// path, or a URL that may hold a secret where normalizing keeps it (a
+/// query, a fragment, `user:secret@host:path`).
+fn hosted_origin(url: &str) -> Option<String> {
+  let path = match url.split_once("://") {
+    Some((scheme, rest)) => {
+      if !["https", "http", "ssh", "git"].contains(&scheme) {
+        return None;
+      }
+      rest.split_once('/')?.1
+    }
+    // `[user@]host:path`.
+    None => {
+      url
+        .split_once(':')
+        .filter(|(host, _)| !host.contains('/'))?
+        .1
+    }
+  };
+  if path.contains('@') || url.contains(['?', '#']) {
+    return None;
+  }
+  Some(normalize_remote(url)).filter(|r| is_hosted(r))
+}
+
+/// Lists the origin of each project recorded without one, read from the
+/// checkouts noted here when those with an origin agree on it: a `project`
+/// record with `origin` and no `root` (which builds before it skip), so
+/// that a node without the checkout can ask to clone it. Blocking.
+pub(crate) fn backfill_origins(s: &Shared) {
+  if crate::clones::keeps_clones() {
+    return;
+  }
+  let state = s.state();
+  let Some(home) = state.home() else {
+    return;
+  };
+  let places = s.places();
+  for p in places.listed().filter(|p| !p.split && p.remote.is_none()) {
+    let mut origins = Vec::new();
+    for top in s.noted_checkouts(&p.repo) {
+      // Asked first: cheap, and most such checkouts have none.
+      let Some(url) = crate::place::git(&top, &["config", "--get", "remote.origin.url"]) else {
+        continue;
+      };
+      let theirs = Checkout::of(&top)
+        .is_some_and(|co| co.root == p.root && holds(&co, &p.repo, &places.projects));
+      if theirs {
+        origins.push(hosted_origin(&url));
+      }
+    }
+    origins.dedup();
+    let [Some(origin)] = origins.as_slice() else {
+      continue;
+    };
+    let publish = || -> Result<()> {
+      let draft = stitch_records::Draft::new(
+        stitch_records::kinds::PROJECT,
+        stitch_records::Author::node(state.node.clone()),
+      )?
+      .body(format!("# {} origin\n", p.name))
+      .field("repo", p.repo.as_str())?
+      .field("origin", origin.as_str())?;
+      home.publish(&state.node, draft)?;
+      Ok(())
+    };
+    if let Err(e) = publish() {
+      eprintln!("project {}: its origin is not listed: {e}", p.name);
+    }
+  }
 }
 
 /// What to clone a project's origin (`github.com/org/repo`, as the home

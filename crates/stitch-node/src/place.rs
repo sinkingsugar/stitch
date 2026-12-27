@@ -74,7 +74,7 @@ impl Checkout {
   }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
   let out = Command::new("git")
     .arg("-C")
     .arg(dir)
@@ -141,11 +141,17 @@ pub fn projects(index: &Index) -> Vec<Project> {
   // A project re-created from a new first commit (`reroot`, with no
   // `root`: builds before it skip it), once its project is known.
   let mut reroots: Vec<(RepoId, String)> = Vec::new();
+  // An origin added after its project was listed (no `root` either).
+  let mut origins: Vec<(RepoId, String)> = Vec::new();
   for r in &records {
     let s = |k: &str| r.fields.get(k).and_then(Value::as_str).map(str::to_owned);
     let repo = s("repo").and_then(|r| r.parse::<RepoId>().ok());
     if let (Some(repo), None, Some(new)) = (&repo, s("root"), s("reroot")) {
       reroots.push((repo.clone(), new));
+      continue;
+    }
+    if let (Some(repo), None, Some(origin)) = (&repo, s("root"), s("origin")) {
+      origins.push((repo.clone(), origin));
       continue;
     }
     let (Some(repo), Some(root)) = (repo, s("root")) else {
@@ -161,6 +167,17 @@ pub fn projects(index: &Index) -> Vec<Project> {
       reroots: Vec::new(),
       created: r.created,
     });
+  }
+  // The first one counts, and never over an origin listed with the project.
+  // Synced, so checked again here.
+  for (repo, origin) in origins {
+    if let Some(p) = out.get_mut(&repo)
+      && !p.split
+      && p.remote.is_none()
+      && crate::checkout::is_hosted(&origin)
+    {
+      p.remote = Some(origin);
+    }
   }
   for (repo, new) in reroots {
     if let Some(p) = out.get_mut(&repo)
@@ -1307,6 +1324,11 @@ impl Checkouts {
       .filter(|p| p.is_dir())
       .cloned()
       .collect()
+  }
+
+  /// The checkouts noted for `repo`, unchecked.
+  pub fn noted(&self, repo: &RepoId) -> Vec<PathBuf> {
+    self.seen.get(repo.as_str()).cloned().unwrap_or_default()
   }
 
   /// Notes a checkout of `repo`, most recent first.

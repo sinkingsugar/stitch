@@ -993,6 +993,190 @@ async fn a_project_with_no_checkout_here_is_found_or_cloned_never_skipped() {
   node.wait().await.unwrap();
 }
 
+/// A project listed before its checkout had an origin takes the origin
+/// added later, with no new chat, and syncs it: without credentials, never
+/// from a URL that may hold a secret elsewhere, never over one recorded. A
+/// node without the checkout then asks to clone it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_listed_without_an_origin_takes_the_one_added_later() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let app = d.join("app");
+  std::fs::create_dir_all(&app).unwrap();
+  git(&app, &["init", "--quiet"]);
+  git(
+    &app,
+    &[
+      "-c",
+      "user.name=T",
+      "-c",
+      "user.email=t@example.com",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "first",
+    ],
+  );
+
+  let (base_a, _) = serve(vec![answer("in the project")]).await;
+  let (base_b, _) = serve(vec![]).await;
+  let (port_a, port_b) = (free_port(), free_port());
+  let (data_a, data_b) = (d.join("a"), d.join("b"));
+  setup(&data_a, "mbp", &d.join("home-a"), &base_a, port_a);
+  setup(&data_b, "nas", &d.join("home-b"), &base_b, port_b);
+  let node_a = stitch_node::start(&data_a).await.unwrap();
+  let node_b = stitch_node::start(&data_b).await.unwrap();
+  for (data, name, id, port) in [
+    (&data_a, "nas", &node_b.endpoint, port_b),
+    (&data_b, "mbp", &node_a.endpoint, port_a),
+  ] {
+    let mut peers = Peers::default();
+    peers
+      .add(Peer {
+        name: name.into(),
+        id: id.clone(),
+        addrs: vec![([127, 0, 0, 1], port).into()],
+      })
+      .unwrap();
+    peers.save(&data.join("peers.toml")).unwrap();
+  }
+  let mut a = Client::connect(&data_a).await.unwrap();
+  let mut b = Client::connect(&data_b).await.unwrap();
+  let (thread, _) = send(&mut a, &chat(None, "where?", &app, false)).await;
+
+  // What B's records say the project's origins are.
+  let origins = || -> Vec<String> {
+    let index = Index::open(&data_b.join("index.sqlite")).unwrap();
+    let records = index.records(Some("project")).unwrap();
+    records
+      .iter()
+      .flat_map(|r| [r.fields.get("remote"), r.fields.get("origin")])
+      .filter_map(|v| v.and_then(Value::as_str).map(str::to_owned))
+      .collect()
+  };
+  let sync = Request::Sync { peer: None };
+  a.request(&sync).await.unwrap();
+  assert!(record(&data_b, &thread).is_some());
+  assert!(origins().is_empty());
+
+  // Not URLs to keep: they may hold a secret, or mean nothing elsewhere.
+  git(&app, &["remote", "add", "origin", "/srv/s3cret/app.git"]);
+  for url in [
+    "/srv/s3cret/app.git",
+    "https://example.invalid/me/app.git?token=s3cret",
+    "https://example.invalid/me/app.git#s3cret",
+    "me:s3cret@example.invalid:me/app.git",
+    "first.last:s3cret@example.invalid:me/app.git",
+    "https://example.invalid/s3cret@other.invalid/app.git",
+    "vendor.invalid/s3cret",
+  ] {
+    git(&app, &["remote", "set-url", "origin", url]);
+    a.request(&sync).await.unwrap();
+    assert!(origins().is_empty(), "{url}: {:?}", origins());
+  }
+
+  git(
+    &app,
+    &[
+      "remote",
+      "set-url",
+      "origin",
+      "https://me:s3cret@example.invalid/me/app.git",
+    ],
+  );
+  a.request(&sync).await.unwrap();
+  assert_eq!(origins(), ["example.invalid/me/app"]);
+  git(
+    &app,
+    &[
+      "remote",
+      "set-url",
+      "origin",
+      "https://example.invalid/me/else.git",
+    ],
+  );
+  a.request(&sync).await.unwrap();
+  assert_eq!(origins(), ["example.invalid/me/app"]);
+  for data in [&data_a, &data_b] {
+    assert!(!holds_text(data, b"s3cret"), "{}", data.display());
+  }
+
+  // The node without the checkout asks to clone it; declined, nothing is.
+  let chatting = tokio::spawn({
+    let (data, t) = (data_b.clone(), thread.clone());
+    async move {
+      let mut c = Client::connect(&data).await.unwrap();
+      c.chat(&chat_on(&t, "and here?"), |_| None).await
+    }
+  });
+  let mut question = None;
+  for _ in 0..200 {
+    if chatting.is_finished() {
+      break;
+    }
+    let index = Index::open(&data_b.join("index.sqlite")).unwrap();
+    question = index
+      .records(Some("question"))
+      .unwrap()
+      .into_iter()
+      .find(|q| q.fields.get("session").and_then(Value::as_str) == Some("clone"));
+    if question.is_some() {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+  }
+  let Some(q) = question else {
+    panic!("no clone question: {:?}", chatting.await.unwrap());
+  };
+  let command = q.fields["command"].as_str().unwrap();
+  assert!(
+    command.starts_with("git clone -- https://example.invalid/me/app.git "),
+    "{command}"
+  );
+  for _ in 0..200 {
+    match b
+      .request(&Request::Answer {
+        question: q.id.to_string(),
+        allow: false,
+        reason: None,
+        always: false,
+      })
+      .await
+    {
+      Ok(_) => break,
+      Err(e) if e.to_string().contains("no thread") => {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await
+      }
+      Err(e) => panic!("{e}"),
+    }
+  }
+  let e = format!("{:?}", chatting.await.unwrap());
+  assert!(e.contains("cloning it there was declined"), "{e}");
+
+  for (mut c, node) in [(a, node_a), (b, node_b)] {
+    assert!(matches!(
+      c.request(&Request::Stop).await.unwrap(),
+      Reply::Ok
+    ));
+    node.wait().await.unwrap();
+  }
+}
+
+/// Whether any file under `dir` holds `text`.
+fn holds_text(dir: &Path, text: &[u8]) -> bool {
+  std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+    let path = e.path();
+    match e.file_type() {
+      Ok(t) if t.is_dir() => holds_text(&path, text),
+      Ok(t) if t.is_file() => {
+        std::fs::read(&path).is_ok_and(|b| b.windows(text.len()).any(|w| w == text))
+      }
+      _ => false,
+    }
+  })
+}
+
 /// A repository re-created upstream from a new, unrelated first commit (the
 /// old one archived, a new one at the same origin, the checkout reset to
 /// it) is a new project until the user says otherwise: the old threads'
