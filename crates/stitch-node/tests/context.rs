@@ -7,11 +7,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use stitch_node::api::{Reply, Request};
+use stitch_node::api::{Reply, Request, RoomParticipantSpec};
 use stitch_node::client::Client;
 use stitch_node::config::{AppsSettings, Config, ProviderConfig};
 use stitch_node::keys::{self, Store};
-use stitch_store::{Index, RecordRoot, Role};
+use stitch_store::{Index, ItemPath, RecordRoot, Role};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -625,6 +625,245 @@ async fn changed_instructions_use_developer_role_on_responses_and_refresh_on_com
       !third_input.iter().any(|item| item["role"] == "developer"),
       "first turn after compaction on same node should not resend context: {third_input:?}"
     );
+  }
+
+  assert!(matches!(
+    c.request(&Request::Stop).await.unwrap(),
+    Reply::Ok
+  ));
+  node.wait().await.unwrap();
+}
+
+/// Issue 2026-12-22T210031Z-gamer-pf82: a room participant on OpenAI
+/// Responses whose stored system prompt predates the clause saying later
+/// instruction updates supersede it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_participant_with_an_old_prompt_follows_changed_instructions() {
+  const OLD_RULE: &str = "Local only: no pushes, no other repositories, no network services.";
+  const NEW_RULE: &str = "Work locally by default; approved cross-repo tasks allowed.";
+  const CHANGED: &str = "[Stitch: the instructions and skills for this thread changed";
+
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let home = d.join("home");
+  let app = d.join("app");
+  std::fs::create_dir_all(&home).unwrap();
+  std::fs::create_dir_all(&app).unwrap();
+  std::fs::write(app.join("AGENTS.md"), format!("{OLD_RULE}\n")).unwrap();
+  git(&app, &["init", "--quiet"]);
+  git(&app, &["add", "AGENTS.md"]);
+  git(
+    &app,
+    &[
+      "-c",
+      "user.name=T",
+      "-c",
+      "user.email=t@example.com",
+      "commit",
+      "--quiet",
+      "-m",
+      "first",
+    ],
+  );
+
+  let (base, sent) = serve(vec![
+    responses_answer("listed"),
+    responses_answer("one"),
+    responses_answer("two"),
+    responses_answer("summary of earlier work"),
+    responses_answer("three"),
+  ])
+  .await;
+  let data = d.join("data");
+  let mut c_cfg = Config {
+    node: Some("mbp".into()),
+    discovery: Some("local".into()),
+    sync_interval_secs: Some(0),
+    default_model: Some("openai/gpt-5".into()),
+    quick_model: Some("openai/gpt-5".into()),
+    threads: Some(stitch_node::config::ThreadSettings {
+      titles: Some(false),
+      ..Default::default()
+    }),
+    digests: Some(stitch_node::config::DigestSettings {
+      enabled: Some(false),
+      ..Default::default()
+    }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
+    ..Config::default()
+  };
+  c_cfg.providers.insert(
+    "openai".into(),
+    ProviderConfig {
+      kind: "responses".into(),
+      base_url: Some(base.clone()),
+      ..ProviderConfig::default()
+    },
+  );
+  c_cfg.save(&data).unwrap();
+  keys::set(&data, "openai", "sk-test", Store::File).unwrap();
+  let root = RecordRoot::init(&home, "home".parse().unwrap(), Role::Home).unwrap();
+  Index::open(&data.join("index.sqlite"))
+    .unwrap()
+    .refresh(&root)
+    .unwrap();
+
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  // A first chat in the checkout lists the project the room is opened in.
+  let Reply::ChatDone { thread, .. } = c.chat(&chat(None, "hello", &app), |_| None).await.unwrap()
+  else {
+    panic!("expected ChatDone");
+  };
+  let repo = Index::open(&data.join("index.sqlite"))
+    .unwrap()
+    .record(&thread.parse().unwrap())
+    .unwrap()
+    .unwrap()
+    .repo;
+  assert_ne!(repo.as_str(), "home", "the room must be a project's");
+
+  let Reply::Lines(lines) = c
+    .request(&Request::RoomCreate {
+      title: Some("Review".into()),
+      place: Some(format!("project:{repo}")),
+      from_thread: None,
+      participants: vec![RoomParticipantSpec {
+        model: Some("openai/gpt-5".into()),
+        thread: None,
+        name: None,
+        slug: None,
+        node: None,
+        tools: true,
+        read_only: true,
+      }],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Lines");
+  };
+  let info: Value = serde_json::from_str(&lines[0]).unwrap();
+  let room = info["room"].as_str().unwrap().to_owned();
+  let participant: stitch_records::RecordId = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .parse()
+    .unwrap();
+
+  // Give the participant the prompt an older Stitch would have stored: the
+  // old rule, and nothing about later updates replacing it.
+  let old_prompt = format!(
+    "You are Stitch.\n\n# This node\n- name: mbp\n\n# Instructions\n\n## AGENTS.md\n\n{OLD_RULE}\n"
+  );
+  assert!(!old_prompt.contains("instructions and skills for this thread changed"));
+  let project = RecordRoot::open(&data.join("projects").join(repo.as_str())).unwrap();
+  let mut record = project.read_record(&participant).unwrap();
+  let hash = stitch_store::BlobStore::open(&data.join("blobs"))
+    .unwrap()
+    .put_bytes(old_prompt.as_bytes())
+    .unwrap();
+  let prompt = record
+    .attachments
+    .iter_mut()
+    .find(|a| a.name.as_deref() == Some("system-prompt.md"))
+    .expect("the participant has a stored system prompt");
+  prompt.hash = hash;
+  prompt.bytes = old_prompt.len() as u64;
+  record
+    .fields
+    .insert("system_prompt".into(), hash.to_string().into());
+  std::fs::write(
+    project.path_of(&ItemPath::Record(participant.clone())),
+    record.to_text(),
+  )
+  .unwrap();
+
+  std::fs::write(app.join("AGENTS.md"), format!("{NEW_RULE}\n")).unwrap();
+  c.chat(&chat(Some(&room), "may we go cross-repo?", &app), |_| None)
+    .await
+    .unwrap();
+  c.chat(&chat(Some(&room), "and now?", &app), |_| None)
+    .await
+    .unwrap();
+
+  let Reply::Forked(compacted) = c
+    .request(&Request::Fork {
+      thread: room.clone(),
+      upto: None,
+      last: Some(0),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  c.chat(&chat(Some(&compacted), "go", &app), |_| None)
+    .await
+    .unwrap();
+
+  {
+    let bodies = sent.lock().unwrap();
+    assert_eq!(bodies.len(), 5, "{bodies:#?}");
+    let with_role = |body: &Value, role: &str| -> Vec<String> {
+      body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["role"] == role)
+        .map(Value::to_string)
+        .collect()
+    };
+
+    // Turns 1 and 2 (bodies[0] is the listing chat): the old prompt as
+    // stored, superseded by the request's final section, and the update in
+    // the developer role, once: sent, then replayed from history.
+    for body in &bodies[1..3] {
+      let sys = body["instructions"].as_str().unwrap();
+      assert!(sys.starts_with(old_prompt.trim_end()), "{sys}");
+      assert!(sys.contains(CHANGED), "{sys}");
+      assert!(
+        sys.contains("supersede the earlier ones with the same authority"),
+        "{sys}"
+      );
+      let input = body["input"].as_array().unwrap();
+      let dev: Vec<usize> = (0..input.len())
+        .filter(|&i| input[i]["role"] == "developer")
+        .collect();
+      assert_eq!(dev.len(), 1, "{input:#?}");
+      let text = input[dev[0]]["content"][0]["text"].as_str().unwrap();
+      assert!(text.starts_with(CHANGED), "{text}");
+      assert!(text.contains(NEW_RULE), "{text}");
+      // Ahead of the message it came with.
+      assert_eq!(input[dev[0] + 1]["role"], "user", "{input:#?}");
+      let user = with_role(body, "user");
+      assert!(
+        !user
+          .iter()
+          .any(|u| u.contains(NEW_RULE) || u.contains(CHANGED)),
+        "{user:#?}"
+      );
+    }
+
+    // Turn 3, after compaction (bodies[3] is the summary call): the
+    // participant's prompt was rebuilt from the current instructions.
+    let sys = bodies[4]["instructions"].as_str().unwrap();
+    assert!(sys.contains(NEW_RULE), "{sys}");
+    assert!(!sys.contains("Local only: no pushes"), "{sys}");
+    let dev = with_role(&bodies[4], "developer");
+    assert!(dev.is_empty(), "{dev:#?}");
   }
 
   assert!(matches!(
