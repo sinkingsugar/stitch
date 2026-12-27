@@ -1061,19 +1061,28 @@ impl Shared {
       .filter(|p| p.is_dir())
       .or_else(|| self.fallback_dir())
       .unwrap_or_else(|| root.dir().to_owned());
+    // For non-fixer threads, resolve the place's checkout from `start_dir`
+    // (its own worktree/checkout if Stitch knows it for this project on this
+    // node). Fixers keep plain `self.place_dir(place)` so worktree derivation
+    // (`<main>-fix-<id>`) stays untouched.
+    let place_dir = if fixer {
+      self.place_dir(place)
+    } else {
+      self.place_dir_at(place, Some(&start_dir))
+    };
     let guard = match (&app, thread) {
       (Some(owner), Some(t)) => {
-        let roots: Vec<PathBuf> = match self.place_dir(place) {
-          Some(d) if !crate::apps::threads::holds_data(&self.data, &d) => vec![d],
+        let roots: Vec<PathBuf> = match &place_dir {
+          Some(d) if !crate::apps::threads::holds_data(&self.data, d) => vec![d.clone()],
           Some(_) => Vec::new(),
           None if *place == Place::Global && start_dir.starts_with(self.thread_folder(t)) => {
             vec![start_dir.clone()]
           }
           None => Vec::new(),
         };
-        let aliases = match (place, self.place_dir(place)) {
+        let aliases = match (place, &place_dir) {
           (Place::Folder(key), Some(dir)) if crate::folders::keeps_copies() => {
-            place::Aliases::new(self.places().folders.paths(key), &dir)
+            place::Aliases::new(self.places().folders.paths(key), dir)
           }
           _ => place::Aliases::default(),
         };
@@ -1108,8 +1117,8 @@ impl Shared {
     // would ask there (`ShellTools::approve`).
     // What it reads of the files a command runs: the thread's place (or
     // its own folder), never what is outside (design §2.28).
-    let guard_roots: Vec<PathBuf> = self
-      .place_dir(place)
+    let guard_roots: Vec<PathBuf> = place_dir
+      .clone()
       .map_or_else(|| vec![start_dir.clone()], |d| vec![d]);
     let hazard = match thread {
       Some(t) if app.is_none() && !fixer && selection.bound.is_none() => {
@@ -1165,7 +1174,6 @@ impl Shared {
     // nothing known, the home directory, except on a phone, where it is the
     // app's container, which cannot be written: a shared working folder.
     let start = start_dir;
-    let place_dir = self.place_dir(place);
     let sandbox_for = |read_only: bool| {
       (rules.mode == "sandbox").then(|| {
         let mut sandbox = crate::sandbox::sandbox(
@@ -2135,7 +2143,7 @@ impl Shared {
       return String::new();
     }
     let home = self.state().home();
-    let top = self.place_dir(place);
+    let top = self.place_dir_at(place, start);
     // A skill's lazy tools are named in its line (design §2.17).
     let otter = self.otter_tools(place, selection);
     // Stitch's own skills about a group (`browser`, `desktop`) go with the
@@ -2249,7 +2257,7 @@ impl Shared {
       out.push_str(&who_said(t));
     }
     if place != &Place::Global
-      && let Some(dir) = self.place_dir(place)
+      && let Some(dir) = self.place_dir_at(place, start)
     {
       let label = place.label(me.as_str(), &self.places());
       let what = match place {
@@ -2267,6 +2275,11 @@ impl Shared {
         "\nThis thread's place, {label}, is at {} here{what}.\n",
         dir.display()
       ));
+      if let Place::Project(repo) = place
+        && let Some(notice) = self.cwd_fallback_note(repo, &dir, thread)
+      {
+        out.push_str(&notice);
+      }
     } else if let Place::Project(_) = place {
       // Said, never left out: a turn that started in the home directory
       // took another repository there for the one the user picked.
@@ -2753,14 +2766,98 @@ impl Shared {
   /// The place's directory here: a project's checkout, a folder, or a
   /// phone's copy of a folder (design §2.16).
   pub(crate) fn place_dir(&self, place: &Place) -> Option<PathBuf> {
+    self.place_dir_at(place, None)
+  }
+
+  /// Like `place_dir`, but for a project prefers the known checkout holding
+  /// `at` (already recorded in `checkouts.toml` for this project on this node
+  /// and still valid), falling back to `place_dir(place)` otherwise.
+  pub(crate) fn place_dir_at(&self, place: &Place, at: Option<&Path>) -> Option<PathBuf> {
     match place {
       Place::Folder(key) => crate::folders::location(self, key).filter(|d| d.is_dir()),
-      _ => place.dir(
+      _ => place.dir_at(
         self.state().node.as_str(),
         &mut self.checkouts.lock().expect("checkouts lock"),
         &self.places(),
+        at,
       ),
     }
+  }
+
+  /// A thread's recorded working directory and the node that recorded it
+  /// (`cwd_node`, defaulting to the record's own `node` for older records).
+  pub(crate) fn thread_cwd(&self, thread: &RecordId) -> Option<(String, String)> {
+    let index = self.state().index.lock().expect("index lock");
+    let r = index.record(thread).ok().flatten()?;
+    let cwd = r
+      .fields
+      .get("cwd")
+      .and_then(serde_json::Value::as_str)?
+      .to_owned();
+    let node = r
+      .fields
+      .get("cwd_node")
+      .and_then(serde_json::Value::as_str)
+      .unwrap_or(r.node.as_str())
+      .to_owned();
+    Some((cwd, node))
+  }
+
+  /// A thread's recorded working directory when it was recorded on this node.
+  pub(crate) fn thread_local_cwd(&self, thread: &RecordId) -> Option<PathBuf> {
+    let me = self.state().node.as_str();
+    let (cwd, node) = self.thread_cwd(thread)?;
+    (node == me).then(|| PathBuf::from(cwd))
+  }
+
+  /// If a project thread recorded a `cwd` that could not be used here (gone,
+  /// belongs to another project / not a known checkout of this project on this
+  /// node, or recorded on another node), a note telling the thread so and
+  /// naming the checkout it fell back to.
+  fn cwd_fallback_note(
+    &self,
+    repo: &RepoId,
+    resolved: &Path,
+    thread: Option<&RecordId>,
+  ) -> Option<String> {
+    if crate::clones::keeps_clones() {
+      return None;
+    }
+    let (recorded, cwd_node) = self.thread_cwd(thread?)?;
+    let me = self.state().node.as_str();
+    if cwd_node != me {
+      return Some(format!(
+        "Note: this thread's earlier directory ({recorded}) was recorded on node {cwd_node}, not \
+         {me}, so it could not be used here; fell back to {}.\n",
+        resolved.display()
+      ));
+    }
+    let path = Path::new(&recorded);
+    if !path.is_dir() {
+      return Some(format!(
+        "Note: this thread's earlier directory ({recorded}) is gone on {me}, so it could not be \
+         used here; fell back to {}.\n",
+        resolved.display()
+      ));
+    }
+    let places = self.places();
+    let known = self
+      .checkouts
+      .lock()
+      .expect("checkouts lock")
+      .at(repo, path, &places.projects);
+    if known.is_some() {
+      return None;
+    }
+    let why = match place::Checkout::of(path) {
+      Some(co) if !place::holds(&co, repo, &places.projects) => "belongs to another project",
+      _ => "is not a known checkout of this project on this node",
+    };
+    Some(format!(
+      "Note: this thread's earlier directory ({recorded}) {why}, so it could not be used here; \
+       fell back to {}.\n",
+      resolved.display()
+    ))
   }
 
   /// `stitch project rebind` in the checkout `cwd` is in: the user's say
@@ -2873,8 +2970,42 @@ impl Shared {
     cwd: Option<&Path>,
     thread: Option<&RecordId>,
   ) -> Option<PathBuf> {
-    let dir = self.place_dir(place);
-    let start = place::start_dir(dir, cwd);
+    let start = match place {
+      Place::Project(repo) => {
+        let places = self.places();
+        let caller_co = cwd.and_then(|c| {
+          self
+            .checkouts
+            .lock()
+            .expect("checkouts lock")
+            .at(repo, c, &places.projects)
+        });
+        if let Some(co) = caller_co {
+          place::start_dir(Some(co), cwd)
+        } else {
+          let recorded = thread.and_then(|t| self.thread_local_cwd(t));
+          let mut checkouts = self.checkouts.lock().expect("checkouts lock");
+          let recorded_co = recorded
+            .as_deref()
+            .and_then(|c| checkouts.at(repo, c, &places.projects));
+          match recorded_co {
+            Some(co) => place::start_dir(Some(co), recorded.as_deref()),
+            None => {
+              let fallback_cwd = crate::clones::keeps_clones().then_some(cwd).flatten();
+              place::start_dir(checkouts.of(repo, &places.projects), fallback_cwd)
+            }
+          }
+        }
+      }
+      _ => {
+        let recorded = cwd
+          .is_none()
+          .then(|| thread.and_then(|t| self.thread_local_cwd(t)))
+          .flatten();
+        let eff = cwd.or(recorded.as_deref());
+        place::start_dir(self.place_dir(place), eff)
+      }
+    };
     let Some(thread) = thread.filter(|_| place == &Place::Global) else {
       return start;
     };
@@ -5643,6 +5774,10 @@ async fn chat_steered(
   {
     return Err(Error::Config("that thread was deleted".into()));
   }
+  let record_cwd =
+    (thread.is_none() && matches!(place, Place::Project(_)) && !crate::clones::keeps_clones())
+      .then(|| start.as_ref().map(|d| d.display().to_string()))
+      .flatten();
   loop {
     let input = ChatInput {
       thread: thread.clone(),
@@ -5662,6 +5797,7 @@ async fn chat_steered(
       instruction: None,
       context: Some(context.clone()),
       folder: folder.clone(),
+      cwd: record_cwd.clone(),
       steer: Some(steer.clone()),
       spoken,
       scope: scope.clone(),
@@ -5945,6 +6081,7 @@ async fn follow_up(
     instruction: Some(crate::memory::follow_up_instruction()),
     context: Some(turn.context.clone()),
     folder: None,
+    cwd: None,
     steer: None,
     spoken: false,
     scope: None,
@@ -9438,5 +9575,218 @@ mod inline_approval_tests {
     let fresh_all = fresh_repos(2, &all_reached);
     assert!(fresh_all.contains(&home));
     assert!(fresh_all.contains(&local_only));
+  }
+
+  /// With two separate clones A and B of the same project (B seen last), a
+  /// non-fixer thread in A gets A for `cwd`, `rules.place`, `edits.place`,
+  /// `sandbox.writable` (and NOT B!), `hazard.roots`, and `guest_work`, while
+  /// a fixer thread keeps plain `place_dir` (B) so worktree derivation is
+  /// untouched. Also checks `start_dir` fallback with `cwd_node != me`.
+  #[tokio::test]
+  async fn tools_write_roots_and_sandbox_pin_to_threads_own_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    let data = d.join("data");
+    let home = data.join("home");
+    let clone_a = d.join("clone-a");
+    let clone_b = d.join("clone-b");
+    std::fs::create_dir_all(&clone_a).unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+      let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+      assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+      );
+    };
+    git(&clone_a, &["init", "--quiet"]);
+    git(
+      &clone_a,
+      &[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "root",
+      ],
+    );
+    git(
+      &d,
+      &[
+        "clone",
+        "--quiet",
+        clone_a.to_str().unwrap(),
+        clone_b.to_str().unwrap(),
+      ],
+    );
+
+    crate::config::Config {
+      node: Some("beast".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      shell: Some(crate::config::ShellSettings {
+        approval: Some("sandbox".into()),
+        ..Default::default()
+      }),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let home_root = RecordRoot::init(&home, "home".parse().unwrap(), Role::Home).unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&home_root)
+      .unwrap();
+
+    let node = start(&data).await.unwrap();
+    let s = node.shared();
+
+    // Register clone_a first, then clone_b last (so `place_dir` returns clone_b).
+    let here_a = s.place_of_dir(Some(clone_a.to_str().unwrap()));
+    let (proj_root, place) = s.placement(None, false, &here_a).unwrap();
+    let here_b = s.place_of_dir(Some(clone_b.to_str().unwrap()));
+    s.saw(&here_b);
+    assert_eq!(s.place_dir(&place), Some(clone_b.clone()));
+    assert_eq!(
+      s.place_dir_at(&place, Some(&clone_a)),
+      Some(clone_a.clone())
+    );
+
+    // Publish a local thread recorded in clone_a on `beast` and a remote thread
+    // whose cwd was recorded on `mbp` (even though clone_a exists on `beast`).
+    let me = s.state().node.clone();
+    let t_local = proj_root
+      .publish(
+        &me,
+        stitch_records::Draft::new(
+          stitch_records::kinds::THREAD,
+          stitch_records::Author::user(me.clone()),
+        )
+        .unwrap()
+        .field("cwd", clone_a.to_str().unwrap())
+        .unwrap()
+        .field("cwd_node", "beast")
+        .unwrap(),
+      )
+      .unwrap()
+      .id;
+    let t_remote = proj_root
+      .publish(
+        &me,
+        stitch_records::Draft::new(
+          stitch_records::kinds::THREAD,
+          stitch_records::Author::user(me.clone()),
+        )
+        .unwrap()
+        .field("cwd", clone_a.to_str().unwrap())
+        .unwrap()
+        .field("cwd_node", "mbp")
+        .unwrap(),
+      )
+      .unwrap()
+      .id;
+    let t_fixer = proj_root
+      .publish(
+        &me,
+        stitch_records::Draft::new(
+          stitch_records::kinds::THREAD,
+          stitch_records::Author::user(me.clone()),
+        )
+        .unwrap()
+        .field("fixer", true)
+        .unwrap()
+        .field("cwd", clone_a.to_str().unwrap())
+        .unwrap()
+        .field("cwd_node", "beast")
+        .unwrap(),
+      )
+      .unwrap()
+      .id;
+    s.state().index.lock().unwrap().refresh(&proj_root).unwrap();
+
+    // `start_dir` with no caller cwd (e.g. web/app) uses `t_local`'s clone_a,
+    // while `t_remote` (`cwd_node == "mbp"`) falls back to clone_b.
+    assert_eq!(
+      s.start_dir(&place, None, Some(&t_local)),
+      Some(clone_a.clone())
+    );
+    assert_eq!(
+      s.start_dir(&place, Some(&d), Some(&t_local)),
+      Some(clone_a.clone())
+    );
+    assert_eq!(
+      s.start_dir(&place, None, Some(&t_remote)),
+      Some(clone_b.clone())
+    );
+
+    let approver: crate::tools::Approver =
+      Arc::new(|_| Box::pin(async { crate::tools::Decision::decline(None) }));
+    let sel = s.selection(&place, Some(&clone_a), Some(&t_local));
+    let tools = s.shell_tools(
+      &proj_root,
+      &place,
+      false,
+      Some(&t_local),
+      Some(&clone_a),
+      approver.clone(),
+      None,
+      &sel,
+    );
+    assert_eq!(tools.shell.cwd, clone_a);
+    assert_eq!(tools.edits.place, Some(clone_a.clone()));
+    assert_eq!(
+      tools.shell.guest_work.as_ref().map(|(p, _)| p.clone()),
+      Some(clone_a.clone())
+    );
+    assert_eq!(
+      tools.shell.hazard.as_ref().unwrap().roots,
+      vec![clone_a.clone()]
+    );
+    if let Some(sb) = &tools.shell.sandbox {
+      assert_eq!(tools.shell.rules.place, Some(clone_a.clone()));
+      assert!(
+        sb.writable.contains(&clone_a),
+        "sandbox.writable must contain clone_a: {:?}",
+        sb.writable
+      );
+      assert!(
+        !sb.writable.contains(&clone_b),
+        "sandbox.writable must NOT contain clone_b: {:?}",
+        sb.writable
+      );
+    }
+
+    // Fixer threads keep plain `place_dir` (clone_b) so fixer worktree
+    // derivation (`<main>-fix-<id>`) is untouched.
+    let sel_fixer = s.selection(&place, Some(&clone_a), Some(&t_fixer));
+    let fixer_tools = s.shell_tools(
+      &proj_root,
+      &place,
+      false,
+      Some(&t_fixer),
+      Some(&clone_a),
+      approver,
+      None,
+      &sel_fixer,
+    );
+    assert_eq!(fixer_tools.edits.place, Some(clone_b.clone()));
+    if fixer_tools.shell.sandbox.is_some() {
+      assert_eq!(fixer_tools.shell.rules.place, Some(clone_b.clone()));
+    }
+
+    node.stop().await.unwrap();
   }
 }

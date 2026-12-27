@@ -2992,14 +2992,10 @@ async fn turn_here(
   let (root, place) = s.thread_place(&thread)?;
   let record = root.read_record(&thread)?;
   let no_tools = record.field_bool("tools") == Some(false);
-  let cwd = record.field_str("cwd").map(str::to_owned);
+  let cwd = s.thread_local_cwd(&thread);
   let (provider, provider_name, model) =
     s.config.resolve_authenticated(&s.data, Some(&full)).await?;
-  let start = s.start_dir(
-    &place,
-    cwd.as_deref().map(std::path::Path::new),
-    Some(&thread),
-  );
+  let start = s.start_dir(&place, cwd.as_deref(), Some(&thread));
   let selection = s.selection(&place, start.as_deref(), Some(&thread));
   let context = s.context(&place, start.as_deref(), &selection, Some(&thread));
   // Read-only, it asks the user (in the room) for what the read-only
@@ -3074,6 +3070,7 @@ async fn turn_here(
       instruction: None,
       context: Some(context.clone()),
       folder: None,
+      cwd: None,
       steer: Some(steer.clone()),
       spoken: d.spoken,
       scope: d.scope.clone(),

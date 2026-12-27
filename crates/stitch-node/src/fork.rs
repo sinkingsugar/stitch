@@ -285,6 +285,13 @@ async fn fork_with(
   if let Some(folder) = original.fields.get("folder") {
     draft = draft.field("folder", folder.clone())?;
   }
+  if let Some(cwd) = original.fields.get("cwd") {
+    draft = draft.field("cwd", cwd.clone())?;
+    let cwd_node = original
+      .field_str("cwd_node")
+      .unwrap_or(original.author.node.as_str());
+    draft = draft.field("cwd_node", cwd_node)?;
+  }
   let draft = more(continues.write(draft)?)?;
   let id = RecordId::random(jiff::Timestamp::now(), &state.node);
   if !stay_room {
@@ -1309,7 +1316,6 @@ async fn compact_as(
       "detached",
       "goal",
       "budget",
-      "cwd",
       "approval",
       "wake",
       "tools",

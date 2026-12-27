@@ -607,6 +607,10 @@ pub struct ChatInput {
   /// The folder a new thread belongs to; a project is the repository it
   /// is written in.
   pub folder: Option<FolderAt>,
+  /// Working directory recorded for a new thread on this node (alongside
+  /// `cwd_node`), so a project thread keeps its worktree across turns,
+  /// forks and compactions.
+  pub cwd: Option<String>,
   /// What the user says to the loop while it runs.
   pub steer: Option<Steer>,
   /// The message was said in a voice call (`Part::Spoken`): its reply is
@@ -2672,6 +2676,51 @@ pub fn spawned_header(
   out
 }
 
+/// What a compacted thread with a goal is told on its first message in the
+/// successor thread: that it is the same thread compacted and continuing
+/// here (never another thread's context), its spawner when it was spawned,
+/// and the original goal verbatim so summarizing `m1` never loses it
+/// (design §2.7, §2.15).
+pub fn continued_header(
+  me: &RecordId,
+  node: &str,
+  pred: Option<&RecordId>,
+  parent: Option<&RecordId>,
+  no_tools: bool,
+  goal: &str,
+) -> String {
+  let mut out = format!("[Stitch: you are thread {me}, running on node {node}");
+  if let Some(parent) = parent {
+    out.push_str(&format!(", spawned by thread {parent}"));
+  }
+  match pred {
+    Some(p) => out.push_str(&format!(
+      ". You are the same thread as {p}, compacted and continuing here: the conversation and \
+       summary above are your own work continued — what {p} did, started, and was told is yours. "
+    )),
+    None => out.push_str(
+      ". This thread was compacted and continues here: the conversation and summary above are \
+       your own work continued. ",
+    ),
+  }
+  if parent.is_some() {
+    if no_tools {
+      out.push_str("Answer it yourself. ");
+    } else {
+      out.push_str(
+        "Do it yourself, here, with your own tools. Do not spawn a thread to do it for you: it \
+         was handed to you to do. Spawn only for a separate part of it, or for work another node \
+         must do; if you cannot do it here, say so in your report (`Blocked:`). ",
+      );
+    }
+  }
+  out.push_str(
+    "The goal you were started with follows verbatim (later messages above may have updated it):]\n\n",
+  );
+  out.push_str(goal);
+  out
+}
+
 /// The conversation as a fork takes it (`Shape`).
 pub fn shaped(mut events: Vec<Event>, shape: &Shape) -> Vec<Event> {
   // A summary of a shared conversation (design §2.31) is foreign too.
@@ -2872,12 +2921,14 @@ fn add_usage(total: &mut Usage, u: &Usage) {
 }
 
 /// Builds a new thread record (without publishing it).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_thread_record(
   ctx: &ChatContext<'_>,
   thread: &RecordId,
   text: &str,
   system: Option<&str>,
   folder: Option<&FolderAt>,
+  cwd: Option<&str>,
   detached: Option<&Detached>,
   ttl_secs: Option<u64>,
 ) -> Result<stitch_records::Record> {
@@ -2891,6 +2942,11 @@ pub(crate) fn build_thread_record(
     f.insert("node".into(), node.as_str().into());
     f.insert("path".into(), path.as_str().into());
     draft = draft.field("folder", toml::Value::Table(f))?;
+  }
+  if let Some(c) = cwd.or_else(|| detached.and_then(|d| d.cwd.as_deref())) {
+    draft = draft
+      .field("cwd", c)?
+      .field("cwd_node", ctx.node.as_str())?;
   }
   if let Some(ttl) = ttl_secs
     .or_else(|| detached.and_then(|d| d.ttl_secs))
@@ -2929,9 +2985,6 @@ pub(crate) fn build_thread_record(
     if let Some(c) = &d.chosen {
       draft = c.write(draft)?;
     }
-    if let Some(c) = &d.cwd {
-      draft = draft.field("cwd", c.as_str())?;
-    }
     if let Some(p) = &d.parent {
       draft = draft
         .reference("spawned-by", stitch_records::Ref::to(p.clone()))?
@@ -2969,6 +3022,7 @@ pub fn publish_detached_thread(
     text,
     system,
     folder,
+    None,
     Some(detached),
     detached.ttl_secs,
   )?;
@@ -3080,7 +3134,10 @@ pub async fn send(
   }
   // A spawned thread is told who it is with its goal (after it, read
   // last): the conversation it continues is its spawner's, which ended by
-  // spawning it (design §2.7, "Who a spawned thread is").
+  // spawning it (design §2.7, "Who a spawned thread is"). A compacted
+  // successor gets `continued_header` before the new turn's message so its
+  // original goal frames the new message (which is read last).
+  let mut header_before = false;
   let header = match (&input.detached, new_thread) {
     (Some(d), true) => d.parent.as_ref().map(|p| {
       spawned_header(
@@ -3091,12 +3148,28 @@ pub async fn send(
         d.no_tools,
       )
     }),
-    // One that stopped before its first step starts over from its goal.
+    // One that stopped before its first step starts over from its goal;
+    // a compacted successor gets its own continuation header + verbatim goal
+    // (never `spawned_header`'s "it is not yours").
     (_, false) if history.last_segment.is_none() => {
       ctx.root.read_record(&thread).ok().and_then(|r| {
         // A room's participant has no goal: the room's messages are its.
         if r.field_str("in_room").is_some() {
           return None;
+        }
+        if r.field_bool("compacted") == Some(true) {
+          let goal = r.field_str("goal").filter(|g| !g.is_empty())?;
+          let pred = Continues::of(&r).map(|c| c.thread);
+          let parent = r.refs.first("spawned-by").map(|p| p.id.clone());
+          header_before = true;
+          return Some(continued_header(
+            &thread,
+            ctx.node.as_str(),
+            pred.as_ref(),
+            parent.as_ref(),
+            r.field_bool("tools") == Some(false),
+            goal,
+          ));
         }
         let parent = r.refs.first("spawned-by")?.id.clone();
         Some(spawned_header(
@@ -3110,6 +3183,9 @@ pub async fn send(
     }
     _ => None,
   };
+  if header_before && let Some(h) = &header {
+    user_content.push(Content::Text(h.clone()));
+  }
   if !input.text.is_empty() {
     user_content.push(Content::Text(input.text.clone()));
   }
@@ -3133,7 +3209,7 @@ pub async fn send(
   if let Some(p) = &room_turn {
     user_content.extend(parts_content(std::slice::from_ref(p), ctx.blobs)?);
   }
-  if let Some(h) = &header {
+  if !header_before && let Some(h) = &header {
     user_content.push(Content::Text(h.clone()));
   }
   if let Some(i) = &input.instruction {
@@ -3160,6 +3236,9 @@ pub async fn send(
   }
   let mut messages = history.messages;
   messages.push(Message::user(user_content));
+  if header_before && let Some(h) = header.clone() {
+    user_parts.push(Part::Text { text: h });
+  }
   if !input.text.is_empty() {
     user_parts.push(Part::Text {
       text: input.text.clone(),
@@ -3177,7 +3256,7 @@ pub async fn send(
   if let Some(p) = room_turn {
     user_parts.push(p);
   }
-  if let Some(h) = header {
+  if !header_before && let Some(h) = header {
     user_parts.push(Part::Text { text: h });
   }
   user_parts.extend(
@@ -3211,6 +3290,7 @@ pub async fn send(
       &input.text,
       system.as_deref(),
       input.folder.as_ref(),
+      input.cwd.as_deref(),
       input.detached.as_ref(),
       input.ttl_secs,
     )?;
@@ -5940,6 +6020,65 @@ mod tests {
     assert!(!h.contains("conversation"), "{h}");
     // A question to another model only answers.
     assert!(spawned_header(&me, "mbp", &parent, None, true).ends_with("Answer it yourself.]"));
+    // Real spawn with context keeps "copied so you have its context; it is not yours".
+    let h_ctx = spawned_header(&me, "mbp", &parent, Some(&c), false);
+    assert!(
+      h_ctx.contains("copied so you have its context; it is not yours"),
+      "{h_ctx}"
+    );
+  }
+
+  #[test]
+  fn a_compacted_thread_gets_continued_header_and_verbatim_goal() {
+    let me: RecordId = "2026-12-23T182906Z-beast-bbbb".parse().unwrap();
+    let pred: RecordId = "2026-12-23T182906Z-beast-aaaa".parse().unwrap();
+    let parent: RecordId = "2026-12-23T182906Z-beast-pppp".parse().unwrap();
+    let goal = "Fix [issue] with `code` and\nmulti-line details";
+
+    // Spawned thread with tools.
+    let h = continued_header(&me, "beast", Some(&pred), Some(&parent), false, goal);
+    assert!(h.starts_with(&format!(
+      "[Stitch: you are thread {me}, running on node beast, spawned by thread {parent}."
+    )));
+    assert!(h.contains(&format!(
+      "You are the same thread as {pred}, compacted and continuing here"
+    )));
+    assert!(h.contains(&format!("what {pred} did, started, and was told is yours")));
+    assert!(h.contains("Do it yourself, here, with your own tools."));
+    assert!(!h.contains("it is not yours"), "{h}");
+    assert!(!h.contains("copied so you have its context"), "{h}");
+    assert!(h.ends_with(&format!("]\n\n{goal}")), "{h}");
+
+    // Spawned thread with tools off.
+    let h_no_tools = continued_header(&me, "beast", Some(&pred), Some(&parent), true, goal);
+    assert!(h_no_tools.contains("Answer it yourself."), "{h_no_tools}");
+    assert!(!h_no_tools.contains("Do it yourself"), "{h_no_tools}");
+    assert!(
+      h_no_tools.ends_with(&format!("]\n\n{goal}")),
+      "{h_no_tools}"
+    );
+
+    // Detached thread without spawner (e.g. CLI detach or schedule).
+    let h_no_parent = continued_header(&me, "beast", Some(&pred), None, false, goal);
+    assert!(!h_no_parent.contains("spawned by"), "{h_no_parent}");
+    assert!(!h_no_parent.contains("Do it yourself"), "{h_no_parent}");
+    assert!(!h_no_parent.contains("Answer it yourself"), "{h_no_parent}");
+    assert!(
+      h_no_parent.contains(&format!("same thread as {pred}")),
+      "{h_no_parent}"
+    );
+    assert!(
+      h_no_parent.ends_with(&format!("]\n\n{goal}")),
+      "{h_no_parent}"
+    );
+
+    // Without predecessor ref.
+    let h_no_pred = continued_header(&me, "beast", None, None, false, goal);
+    assert!(
+      h_no_pred.contains("This thread was compacted and continues here"),
+      "{h_no_pred}"
+    );
+    assert!(h_no_pred.ends_with(&format!("]\n\n{goal}")), "{h_no_pred}");
   }
 
   #[test]
@@ -6246,6 +6385,7 @@ mod tests {
       instruction: None,
       context: None,
       folder: None,
+      cwd: None,
       steer: None,
       spoken: false,
       scope: None,
@@ -6502,6 +6642,7 @@ mod tests {
       instruction: None,
       context: None,
       folder: None,
+      cwd: None,
       steer: None,
       spoken: false,
       scope: None,

@@ -570,15 +570,8 @@ pub(crate) async fn press_here(
       )));
     }
   }
-  let cwd = {
-    root.read_record(thread).ok().and_then(|r| {
-      r.fields
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-    })
-  };
-  let start = s.start_dir(&place, cwd.as_deref().map(Path::new), Some(thread));
+  let cwd = s.thread_local_cwd(thread);
+  let start = s.start_dir(&place, cwd.as_deref(), Some(thread));
   let mut selection = s.selection(&place, start.as_deref(), Some(thread));
   // A press is the user's own action: its thread's taint does not hold it
   // (docs/events.md, "Taint"); a set offered in a held turn was refused.

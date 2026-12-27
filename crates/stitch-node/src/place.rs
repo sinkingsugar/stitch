@@ -979,6 +979,24 @@ impl Place {
     }
   }
 
+  /// The directory this place is on `node`, preferring the known checkout
+  /// holding `at` when this place is a project and `at` is inside a checkout
+  /// Stitch already knows for it on this node.
+  pub fn dir_at(
+    &self,
+    node: &str,
+    checkouts: &mut Checkouts,
+    places: &Places,
+    at: Option<&Path>,
+  ) -> Option<PathBuf> {
+    match self {
+      Place::Project(repo) => at
+        .and_then(|d| checkouts.at(repo, d, &places.projects))
+        .or_else(|| checkouts.of(repo, &places.projects)),
+      _ => self.dir(node, checkouts, places),
+    }
+  }
+
   /// The place a key names (`key`).
   pub fn of_key(key: &str) -> Option<Place> {
     match key.split_once(':') {
@@ -1112,6 +1130,46 @@ impl Checkouts {
       }
     }
     found
+  }
+
+  /// The known checkout of `repo` holding `dir` (itself, a subdirectory of
+  /// it, or a nested worktree that Stitch has seen for `repo`): only a
+  /// directory already recorded in `checkouts.toml` for `repo` and still
+  /// belonging to `repo` (`still`), never an arbitrary directory on disk.
+  /// `None` when `dir` is gone, outside git, not recorded for `repo`, or on
+  /// a device that keeps its own clones (`clones::keeps_clones`).
+  pub fn at(&mut self, repo: &RepoId, dir: &Path, projects: &[Project]) -> Option<PathBuf> {
+    if crate::clones::keeps_clones() || !dir.is_dir() {
+      return None;
+    }
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    let top = work_tree(&canon_dir)?;
+    let top = std::fs::canonicalize(&top).unwrap_or(top);
+    let noted = self.seen.get(repo.as_str())?.clone();
+    let matched = noted
+      .iter()
+      .find(|p| p.is_dir() && std::fs::canonicalize(p).unwrap_or_else(|_| (*p).clone()) == top)?
+      .clone();
+    match self.still(repo, &matched, projects) {
+      Ok(()) => Some(matched),
+      Err(why) => {
+        eprintln!(
+          "project {repo}: the checkout noted at {} {why}: forgotten",
+          matched.display()
+        );
+        self.change(|seen| {
+          if let Some(list) = seen.get_mut(repo.as_str()) {
+            list.retain(|p| p != &matched);
+            if list.is_empty() {
+              seen.remove(repo.as_str());
+            }
+          }
+          true
+        });
+        self.checked.remove(&(repo.to_string(), matched));
+        None
+      }
+    }
   }
 
   /// Whether the checkout noted at `top` is still `repo`'s; why not.
@@ -1304,7 +1362,11 @@ pub fn unread_checkout_note(top: &Path) -> String {
 pub fn start_dir(place_dir: Option<PathBuf>, cwd: Option<&Path>) -> Option<PathBuf> {
   let cwd = cwd.map(|c| std::fs::canonicalize(c).unwrap_or_else(|_| c.to_owned()));
   match (place_dir, cwd) {
-    (Some(d), Some(c)) if c.starts_with(&d) => Some(c),
+    (Some(d), Some(c))
+      if c.starts_with(&d) || std::fs::canonicalize(&d).is_ok_and(|dc| c.starts_with(&dc)) =>
+    {
+      Some(c)
+    }
     (Some(d), _) => Some(d),
     (None, c) => c,
   }
@@ -2288,5 +2350,115 @@ mod tests {
     let ps = vec![rerooted, back];
     assert_eq!(project_of(&co(&a), &ps), old.repo);
     assert_eq!(project_of(&co(&b), &ps), newer.repo);
+  }
+
+  /// `Checkouts::at` resolves a known worktree (itself, a subdir, or a nested
+  /// known worktree) even when another worktree B was seen more recently, and
+  /// refuses unknown checkouts of the same repo, missing dirs, and other repos.
+  #[test]
+  fn checkouts_at_selects_known_worktree_and_rejects_unknown_or_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    let data = d.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let main_wt = d.join("repo");
+    let wt_a = d.join("repo-wt-a");
+    let wt_b = d.join("repo-wt-b");
+    let nested_known = wt_a.join("nested-known");
+    let nested_unknown = wt_a.join("nested-unknown");
+    let unknown_c = d.join("repo-unknown-c");
+    let other_proj = d.join("other-proj");
+
+    repo(&main_wt, None);
+    run(
+      &main_wt,
+      &[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "a",
+        wt_a.to_str().unwrap(),
+      ],
+    );
+    run(
+      &main_wt,
+      &[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "b",
+        wt_b.to_str().unwrap(),
+      ],
+    );
+    run(
+      &main_wt,
+      &[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "nested-k",
+        nested_known.to_str().unwrap(),
+      ],
+    );
+    run(
+      &main_wt,
+      &[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "nested-u",
+        nested_unknown.to_str().unwrap(),
+      ],
+    );
+    run(
+      &main_wt,
+      &[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "c",
+        unknown_c.to_str().unwrap(),
+      ],
+    );
+    repo(&other_proj, None);
+
+    let sub_a = wt_a.join("crates").join("foo");
+    std::fs::create_dir_all(&sub_a).unwrap();
+    let sub_nested = nested_known.join("src");
+    std::fs::create_dir_all(&sub_nested).unwrap();
+
+    let project = project_of(&Checkout::of(&main_wt).unwrap(), &[]);
+    let mut seen = Checkouts::load(&data);
+    // Record A, nested_known, then B last (so `of` returns B).
+    seen.saw(&project, &wt_a);
+    seen.saw(&project, &nested_known);
+    seen.saw(&project, &wt_b);
+    assert_eq!(seen.of(&project, &[]), Some(wt_b.clone()));
+
+    // Known worktree A: picked for A and for a subdir of A.
+    assert_eq!(seen.at(&project, &wt_a, &[]), Some(wt_a.clone()));
+    assert_eq!(seen.at(&project, &sub_a, &[]), Some(wt_a.clone()));
+    // Nested known worktree: picks the nested worktree (not outer A).
+    assert_eq!(
+      seen.at(&project, &nested_known, &[]),
+      Some(nested_known.clone())
+    );
+    assert_eq!(
+      seen.at(&project, &sub_nested, &[]),
+      Some(nested_known.clone())
+    );
+    // Unknown nested worktree inside A: NOT allowed to match A!
+    assert_eq!(seen.at(&project, &nested_unknown, &[]), None);
+    // Unknown checkout C of the same repo (not in checkouts.toml): refused!
+    assert_eq!(seen.at(&project, &unknown_c, &[]), None);
+    // Other project: refused!
+    assert_eq!(seen.at(&project, &other_proj, &[]), None);
+    // Missing/gone directory: refused!
+    assert_eq!(seen.at(&project, &d.join("does-not-exist"), &[]), None);
   }
 }

@@ -1021,6 +1021,16 @@ pub(crate) async fn spawn_with(
   };
   // Never looser than whoever spawns it, unless the user said so.
   let read_only = spec.read_only || (!writable && parent.is_some_and(|p| s.read_only(p)));
+  let inherited_cwd = (node == me)
+    .then(|| {
+      spec.cwd.clone().or_else(|| {
+        near
+          .as_ref()
+          .and_then(|t| s.thread_local_cwd(t))
+          .map(|p| p.display().to_string())
+      })
+    })
+    .flatten();
   // Writable threads already at work there, said (not refused): two
   // writers in one checkout trip over each other (2026-10-17).
   let busy = if read_only {
@@ -1033,12 +1043,11 @@ pub(crate) async fn spawn_with(
         found.repo.clone(),
       ),
       (None, _, Some((root, place))) => {
-        let dir = (node == me && (spec.cwd.is_some() || *place != crate::place::Place::Global))
+        let dir = (node == me
+          && (inherited_cwd.is_some() || *place != crate::place::Place::Global))
           .then(|| {
-            crate::place::start_dir(
-              s.place_dir(place),
-              spec.cwd.as_deref().map(std::path::Path::new),
-            )
+            let cwd_path = inherited_cwd.as_deref().map(std::path::Path::new);
+            crate::place::start_dir(s.place_dir_at(place, cwd_path), cwd_path)
           })
           .flatten();
         (dir, root.repo().to_string())
@@ -1074,7 +1083,7 @@ pub(crate) async fn spawn_with(
         Some(s.placement(None, false, &r.here)?),
         r.dir.as_ref().map(|d| d.display().to_string()),
       ),
-      None => (at, spec.cwd),
+      None => (at, inherited_cwd),
     };
     let detached = crate::detached::Spec {
       goal: spec.goal,
@@ -1740,7 +1749,16 @@ pub(crate) fn busy_in(
       if place == crate::place::Place::Global && cwd.is_none() {
         false
       } else {
-        let theirs = crate::place::start_dir(s.place_dir(&place), cwd.map(std::path::Path::new));
+        let cwd_node = record
+          .fields
+          .get("cwd_node")
+          .and_then(Value::as_str)
+          .unwrap_or(record.node.as_str());
+        let local_cwd = (cwd_node == me)
+          .then_some(cwd)
+          .flatten()
+          .map(std::path::Path::new);
+        let theirs = crate::place::start_dir(s.place_dir_at(&place, local_cwd), local_cwd);
         matches!((&dir, theirs), (Some(a), Some(b)) if *a == same_dir(&b))
       }
     } else {

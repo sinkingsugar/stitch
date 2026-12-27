@@ -1042,7 +1042,7 @@ async fn only_the_recipient_answers_an_ask_even_compacted() {
   let d = std::fs::canonicalize(dir.path()).unwrap();
   let (base, sent) = serve(Box::new(move |body| {
     let text = last_text(body);
-    if text.contains("Run ops") {
+    if text.contains("Run ops") && !text.contains("compacted and continuing here") {
       return (
         0,
         tool_use(
@@ -1207,7 +1207,7 @@ async fn a_turn_that_compacts_as_it_starts_is_the_new_threads() {
   let d = std::fs::canonicalize(dir.path()).unwrap();
   let (base, sent) = serve(Box::new(move |body| {
     let text = last_text(body);
-    if text.contains("Run ops") {
+    if text.contains("Run ops") && !text.contains("compacted and continuing here") {
       return (
         0,
         tool_use(
@@ -1747,7 +1747,7 @@ async fn simultaneous_events_take_one_hourly_wake() {
   let d = std::fs::canonicalize(dir.path()).unwrap();
   let (base, sent) = serve(Box::new(|body| {
     let text = last_text(body);
-    if text.contains("Run ops") {
+    if text.contains("Run ops") && !text.contains("compacted and continuing here") {
       return (
         0,
         tool_use(

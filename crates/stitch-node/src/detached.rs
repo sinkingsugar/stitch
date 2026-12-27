@@ -2428,6 +2428,12 @@ pub(crate) fn place_keeps_out(s: &Shared, spec: &Spec) -> bool {
 /// Starts a detached thread; returns its ID once it exists.
 pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
   let (root, place) = placed(s, &spec)?;
+  if let Some(c) = spec.cwd.as_deref() {
+    let here = s.place_of_dir(Some(c));
+    if here.0 == place {
+      s.saw(&here);
+    }
+  }
   // Chosen here, so notes for it are taken from its first step.
   let id = spec
     .id
@@ -2489,7 +2495,13 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
     budget: spec.budget,
     model: Some(full_model.clone()),
     chosen: spec.chosen.clone(),
-    cwd: spec.cwd.clone(),
+    cwd: spec.cwd.clone().or_else(|| {
+      (!spec.fixer
+        && matches!(place, crate::place::Place::Project(_))
+        && !crate::clones::keeps_clones())
+      .then(|| start.as_ref().map(|d| d.display().to_string()))
+      .flatten()
+    }),
     assignment: spec.assignment.clone(),
     continues: spec.continues.clone(),
     no_tools: spec.no_tools,
@@ -2670,6 +2682,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       instruction: place_off.then(|| PLACE_MEMORY_OFF.to_owned()),
       context: post_clone_context,
       folder,
+      cwd: None,
       steer: Some(steer.clone()),
       spoken: false,
       scope: spec.scope.clone(),
@@ -4128,7 +4141,6 @@ pub(crate) fn try_turn_with(
       // client last picked, else what it was spawned on, else what it last
       // ran on.
       let model = crate::modelset::thread_own(&s, &thread).await;
-      let cwd = record.field_str("cwd").map(str::to_owned);
       // The model the client picked, when this node runs it (and the
       // thread's from now); else the thread's, said to whoever follows the
       // turn.
@@ -4240,7 +4252,8 @@ pub(crate) fn try_turn_with(
           let mut sent = (message, from, attachments.clone(), spoken, scope.clone());
           let mut compacted = false;
           loop {
-            let start = s.start_dir(&place, cwd.as_deref().map(Path::new), Some(&thread));
+            let cwd = s.thread_local_cwd(&thread);
+            let start = s.start_dir(&place, cwd.as_deref(), Some(&thread));
             let mut selection = s.selection(&place, start.as_deref(), Some(&thread));
             selection.profiles.extend(profile.clone());
             selection.user = user_turn.clone();
@@ -4297,6 +4310,7 @@ pub(crate) fn try_turn_with(
               instruction: None,
               context: Some(context),
               folder: None,
+              cwd: None,
               steer: Some(steer),
               spoken,
               scope,
@@ -4733,11 +4747,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
         )
       };
       let model = crate::modelset::thread_own(&s, &t.id).await;
-      let cwd = t
-        .fields
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+      let cwd = s.thread_local_cwd(&t.id);
       let model = crate::modelset::named(&s, Some(&place), model.as_deref()).await;
       let resolved = s.config.resolve_authenticated(&s.data, Some(&model)).await;
       if let Ok((_, provider, m)) = &resolved
@@ -4783,7 +4793,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
       let result = match resolved {
         Err(e) => Err(e),
         Ok((provider, provider_name, model)) => {
-          let start = s.start_dir(&place, cwd.as_deref().map(Path::new), Some(&t.id));
+          let start = s.start_dir(&place, cwd.as_deref(), Some(&t.id));
           let selection = s.selection(&place, start.as_deref(), Some(&t.id));
           let context = s.context(&place, start.as_deref(), &selection, Some(&t.id));
           let no_tools = t.fields.get("tools").and_then(Value::as_bool) == Some(false);
@@ -4844,6 +4854,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
               instruction: None,
               context: Some(context),
               folder: None,
+              cwd: None,
               steer: Some(steer),
               spoken: false,
               // Started over from its goal: what was attached to it is
