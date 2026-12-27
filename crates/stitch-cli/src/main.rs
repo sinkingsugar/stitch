@@ -7656,6 +7656,7 @@ fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+  stitch_node::antigravity::allow_users_sign_in();
   match run(Cli::parse()) {
     Ok(()) => ExitCode::SUCCESS,
     Err(e) => {

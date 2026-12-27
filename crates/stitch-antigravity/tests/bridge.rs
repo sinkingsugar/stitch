@@ -25,6 +25,13 @@ fn main() {
     fake::main();
     return;
   }
+  if let Some(data) = std::env::var_os("SIGN_IN_SEEN") {
+    let seen = || Options::new(std::path::Path::new(&data)).sign_in();
+    let before = seen();
+    stitch_antigravity::allow_users_sign_in();
+    print!("{before:?} {:?}", seen());
+    return;
+  }
   let rt = tokio::runtime::Builder::new_multi_thread()
     .enable_all()
     .build()
@@ -664,14 +671,34 @@ async fn errors_are_errors() {
 }
 
 async fn tests_never_see_the_users_sign_in() {
-  // `.cargo/config.toml` points `STITCH_AGY_HOME` at a home with none.
-  let home = stitch_antigravity::sign_in_home();
-  assert!(
-    home.ends_with("target/no-agy-sign-in"),
-    "{}",
-    home.display()
-  );
+  // Run again without cargo's `STITCH_AGY_HOME`, as by hand, in a home that
+  // has a sign-in and an agy.
   let dir = tempfile::tempdir().unwrap();
+  let home = dir.path().join("home");
+  let token = stitch_antigravity::token_in(&home);
+  std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+  std::fs::write(&token, "a user's").unwrap();
+  let run = |home_var: Option<&std::path::Path>| {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd
+      .env("SIGN_IN_SEEN", dir.path())
+      .env("HOME", &home)
+      .env_remove("STITCH_AGY_HOME");
+    if let Some(h) = home_var {
+      cmd.env("STITCH_AGY_HOME", h);
+    }
+    String::from_utf8(cmd.output().unwrap().stdout).unwrap()
+  };
+  // Never unless the program is one that asks for it (`stitch`), and not a
+  // debug build's.
+  let asked = if cfg!(debug_assertions) {
+    "None"
+  } else {
+    "Some(Token)"
+  };
+  assert_eq!(run(None), format!("None {asked}"));
+  // One named is read, whoever asks.
+  assert_eq!(run(Some(&home)), "Some(Token) Some(Token)");
   let opts = Options::new(dir.path());
   assert!(!opts.token.is_file());
   let bridge = Arc::new(Bridge::new(opts.clone()));

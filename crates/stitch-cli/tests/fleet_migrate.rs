@@ -3,15 +3,17 @@
 #[path = "../../stitch-node/tests/support/ports.rs"]
 mod ports;
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use stitch_net::{BlobPolicy, NodeState, Peers, Policy};
 use stitch_store::{BlobStore, Index, RecordRoot, Role};
 
 fn stitch(data: &Path, args: &[&str], thread_env: bool) -> (bool, String) {
-  let mut cmd = Command::new(env!("CARGO_BIN_EXE_stitch"));
+  let mut cmd = support::stitch(env!("CARGO_BIN_EXE_stitch"));
   cmd.arg("--data").arg(data).args(args).stdin(Stdio::null());
   if thread_env {
     cmd.env("STITCH_THREAD", "2026-12-08T000000Z-test-aaaa");

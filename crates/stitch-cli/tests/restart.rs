@@ -4,6 +4,8 @@
 //! or hangs at its start gives way to the healthy one; a stop asked for
 //! during a build's trial is not a failure.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -50,7 +52,7 @@ impl Node {
     // test's fork can still hold the copy's write descriptor (ETXTBSY).
     let mut tries = 0;
     let out = loop {
-      match Command::new(&self.exe)
+      match support::stitch(&self.exe)
         .arg("--data")
         .arg(&self.data)
         .args(args)
@@ -399,7 +401,7 @@ fn start_node_process(node: &Node, args: &[&str]) -> std::process::Child {
   };
   let mut tries = 0;
   loop {
-    match Command::new(&node.exe)
+    match support::stitch(&node.exe)
       .arg("--data")
       .arg(&node.data)
       .arg("node")
@@ -480,7 +482,7 @@ fn a_client_waits_for_the_service_instead_of_starting_a_node() {
   let client = {
     let (exe, data) = (node.exe.clone(), node.data.clone());
     std::thread::spawn(move || {
-      Command::new(exe)
+      support::stitch(exe)
         .arg("--data")
         .arg(data)
         .arg("jobs")
@@ -521,7 +523,7 @@ fn a_client_starts_a_node_when_the_service_stays_down() {
     format!("systemd\nstitch-absent-test-{}\n", std::process::id()),
   )
   .unwrap();
-  let out = Command::new(&node.exe)
+  let out = support::stitch(&node.exe)
     .arg("--data")
     .arg(&node.data)
     .arg("jobs")

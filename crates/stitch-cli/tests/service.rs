@@ -6,6 +6,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -27,7 +29,7 @@ fn systemctl(args: &[&str]) -> String {
 
 impl Unit {
   fn stitch(&self, args: &[&str]) -> String {
-    let out = Command::new(&self.exe)
+    let out = support::stitch(&self.exe)
       .arg("--data")
       .arg(&self.data)
       .args(args)
@@ -130,6 +132,12 @@ fn a_node_under_systemd_restarts_through_it() {
   let log = unit.data.join("node.log");
   let started = Command::new("systemd-run")
     .args(["--user", "--unit", &unit.name])
+    // The user manager's environment, not this process's.
+    .arg(format!(
+      "--setenv={}={}",
+      support::NO_AGY.0,
+      support::NO_AGY.1
+    ))
     .args(["-p", "Restart=on-failure", "-p", "RestartSec=1"])
     .arg(format!(
       "--property=StandardOutput=append:{}",
