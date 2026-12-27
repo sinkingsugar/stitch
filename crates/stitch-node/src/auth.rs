@@ -79,7 +79,7 @@ fn load(data: &Path, service: Service) -> Result<Option<(Credentials, Store)>> {
       Store::Keychain,
     ))),
     Ok(None) => Ok(None),
-    Err(secret::Unavailable) => Err(Error::Config(
+    Err(_) => Err(Error::Config(
       "OAuth keychain unavailable; unlock it or use stitch auth login --file".into(),
     )),
   }

@@ -271,7 +271,7 @@ fn discover(data: &Path, config: &Config, node: &str, local: &mut Local) -> bool
 
 /// This node's sealing key's private half; made and kept when `create`.
 fn seal_private(data: &Path, create: bool) -> Result<Option<[u8; 32]>> {
-  if let Some(k) = keys::stored(data, SEAL_ENTRY)
+  if let Some(k) = keys::stored_or_unknown(data, SEAL_ENTRY)?
     && let Ok(bytes) = B64.decode(k.trim())
     && let Ok(k) = <[u8; 32]>::try_from(bytes.as_slice())
   {

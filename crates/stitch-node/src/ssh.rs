@@ -424,12 +424,14 @@ impl DeviceKey {
 
 /// This device's key, made the first time (and its public half published).
 pub(crate) fn device_key(s: &Shared) -> Result<DeviceKey> {
-  let got = s
-    .ssh
-    .device
-    .get_or_init(|| make_device_key(s).map_err(|e| e.to_string()))
-    .clone()
-    .map_err(Error::Config)?;
+  let got = {
+    // Held while it is made: one key, whoever asks at once.
+    let mut device = s.ssh.device.lock().expect("device key lock");
+    match &*device {
+      Some(k) => k.clone(),
+      None => device.insert(make_device_key(s)?).clone(),
+    }
+  };
   publish_device_key(s, &got);
   Ok(got)
 }
@@ -442,7 +444,7 @@ fn make_device_key(s: &Shared) -> Result<DeviceKey> {
     // The simulator has no Secure Enclave: a key in the keychain.
     Err(e) => eprintln!("ssh: no Secure Enclave key ({e}); a key in the keychain instead"),
   }
-  if let Some(text) = crate::keys::stored(&s.data, KEY_ENTRY)
+  if let Some(text) = crate::keys::stored_or_unknown(&s.data, KEY_ENTRY)?
     && let Ok(k) = stitch_ssh::device::from_openssh(&text)
   {
     return Ok(DeviceKey::Soft(Arc::new(k)));
@@ -505,7 +507,8 @@ pub(crate) struct Ssh {
   links: Mutex<HashMap<String, Arc<stitch_ssh::Link>>>,
   /// Hosts whose lack of tmux was said.
   plain_said: Mutex<HashSet<String>>,
-  device: OnceLock<std::result::Result<DeviceKey, String>>,
+  /// Once it could be read or made.
+  device: Mutex<Option<DeviceKey>>,
   keys: OnceLock<Arc<RecordHostKeys>>,
 }
 

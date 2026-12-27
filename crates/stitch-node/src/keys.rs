@@ -93,6 +93,25 @@ pub(crate) fn stored(data: &Path, entry: &str) -> Option<String> {
     .or_else(|| keychain_get(data, entry))
 }
 
+/// `stored`, for a key made when there is none (this node's own sealing
+/// and SSH keys): an error when the keychain does not answer, where it may
+/// be, since a new one would take the place of the one others know.
+pub(crate) fn stored_or_unknown(data: &Path, entry: &str) -> Result<Option<String>> {
+  if let Some(k) = stored(data, entry) {
+    return Ok(Some(k));
+  }
+  if crate::embedded::sealed(data) {
+    return Ok(None);
+  }
+  match secret::get(SERVICE, &account(data, entry)) {
+    Ok(k) => Ok(k),
+    Err(secret::Unavailable::Refused) => Ok(None),
+    Err(secret::Unavailable::Unanswered) => Err(Error::Config(format!(
+      "the keychain does not answer: `{entry}` may be there, so none is made"
+    ))),
+  }
+}
+
 /// Where this node keeps what it is not told where to keep (secrets that
 /// arrive from other nodes, its sealing key): the file when it already
 /// has one (a node without a keychain, or one the user chose the file
