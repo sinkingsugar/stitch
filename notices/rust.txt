@@ -7,7 +7,7 @@ LICENSE file at the root of the repository. Other bundled components are
 listed in notices/README.md.
 
 Licenses used:
-  MIT License (627)
+  MIT License (610)
   ISC License (29)
   Apache License 2.0 (25)
   Unicode License v3 (20)
@@ -3079,7 +3079,7 @@ MIT License (MIT)
 
 Used by:
   atomic-waker 1.1.2 <https://github.com/smol-rs/atomic-waker>
-  futures-lite 2.6.1 <https://github.com/smol-rs/futures-lite>
+  futures-lite 2.7.0 <https://github.com/smol-rs/futures-lite>
 
 ===============================================================================
 
@@ -4547,8 +4547,7 @@ MIT License (MIT)
 Used by:
   apple-native-keyring-store 1.0.2 <https://github.com/open-source-cooperative/apple-native-keyring-store.git>
   keyring-core 1.0.1 <https://github.com/open-source-cooperative/keyring-core.git>
-  keyring 4.2.0 <https://github.com/open-source-cooperative/keyring-rs>
-  zbus-secret-service-keyring-store 1.0.1 <https://github.com/open-source-cooperative/zbus-secret-service-keyring-store.git>
+  zbus-secret-service-keyring-store 2.0.0 <https://github.com/open-source-cooperative/zbus-secret-service-keyring-store.git>
 
 Copyright (c) 2016 keyring Developers
 
@@ -7859,11 +7858,9 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 MIT License (MIT)
 
 Used by:
-  zbus 5.19.0 <https://github.com/z-galaxy/zbus/>
-  zbus_macros 5.19.0 <https://github.com/z-galaxy/zbus/>
-  zbus_names 4.3.5 <https://github.com/z-galaxy/zbus/>
-  zvariant 5.15.1 <https://github.com/z-galaxy/zbus/>
-  zvariant_derive 5.15.1 <https://github.com/z-galaxy/zbus/>
+  zbus 6.9.0 <https://github.com/z-galaxy/zbus/>
+  zbus_macros 6.9.0 <https://github.com/z-galaxy/zbus/>
+  zbus_utils 6.2.0 <https://github.com/z-galaxy/zbus/>
 
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -7992,7 +7989,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  secret-service 5.2.0 <https://github.com/hwchen/secret-service-rs.git>
+  secret-service 6.0.0 <https://github.com/open-source-cooperative/secret-service-rs.git>
 
 Copyright (c) 2025 secret-service Developers
 
@@ -8126,7 +8123,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  zcheapstr 1.1.0 <https://github.com/z-galaxy/zcheapstr/>
+  zcheapstr 1.4.0 <https://github.com/z-galaxy/zcheapstr/>
 
 Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
 
@@ -8153,6 +8150,78 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+Used by:
+  zocket 0.2.2 <https://github.com/z-galaxy/zocket>
+
+Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+Used by:
+  zruntime 0.2.5 <https://github.com/z-galaxy/zruntime>
+
+Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+The broadcast channel (`src/broadcast.rs`), its tests (`src/tests/broadcast.rs`) and its
+benchmark (`benches/broadcast.rs`) come from the async-broadcast crate
+(https://github.com/smol-rs/async-broadcast), under the license above and this notice:
+
+Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 
 
 ================================================================================
@@ -8827,7 +8896,7 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  notify-rust 4.18.2 <https://github.com/hoodie/notify-rust>
+  notify-rust 4.19.1 <https://github.com/hoodie/notify-rust>
 
 MIT License
 
@@ -9662,7 +9731,7 @@ Used by:
   iroh-metrics-derive 1.0.1 <https://github.com/n0-computer/iroh-metrics>
   iroh-relay 1.3.0 <https://github.com/n0-computer/iroh>
   iroh 1.3.0 <https://github.com/n0-computer/iroh>
-  mac-notification-sys 0.6.15 <https://github.com/h4llow3En/mac-notification-sys>
+  mac-notification-sys 0.6.16 <https://github.com/h4llow3En/mac-notification-sys>
   md5 0.8.1 <https://github.com/stainless-steel/md5>
   n0-error-macros 1.0.1 <https://github.com/n0-computer/n0-error>
   netlink-packet-core 0.8.2 <https://github.com/rust-netlink/netlink-packet-core>
@@ -10098,29 +10167,18 @@ MIT License (MIT)
 Used by:
   adler2 2.0.1 <https://github.com/oyvindln/adler2>
   anyhow 1.0.104 <https://github.com/dtolnay/anyhow>
-  async-channel 2.5.0 <https://github.com/smol-rs/async-channel>
-  async-executor 1.14.1 <https://github.com/smol-rs/async-executor>
-  async-io 2.6.0 <https://github.com/smol-rs/async-io>
-  async-lock 3.4.2 <https://github.com/smol-rs/async-lock>
-  async-process 2.5.0 <https://github.com/smol-rs/async-process>
-  async-signal 0.2.14 <https://github.com/smol-rs/async-signal>
-  async-task 4.7.1 <https://github.com/smol-rs/async-task>
   async-trait 0.1.92 <https://github.com/dtolnay/async-trait>
   atomic-waker 1.1.2 <https://github.com/smol-rs/atomic-waker>
-  blocking 1.7.0 <https://github.com/smol-rs/blocking>
   camino 1.2.6 <https://github.com/camino-rs/camino>
   cargo-platform 0.3.3 <https://github.com/rust-lang/cargo>
   cargo_metadata 0.23.1 <https://github.com/oli-obk/cargo_metadata>
-  concurrent-queue 2.5.0 <https://github.com/smol-rs/concurrent-queue>
   curve25519-dalek-derive 0.1.1 <https://github.com/dalek-cryptography/curve25519-dalek>
   diffy 0.5.2 <https://github.com/bmwill/diffy>
   displaydoc 0.2.7 <https://github.com/yaahc/displaydoc>
   endi 1.1.1 <https://github.com/zeenix/endi>
-  event-listener-strategy 0.5.4 <https://github.com/smol-rs/event-listener-strategy>
-  event-listener 5.4.2 <https://github.com/smol-rs/event-listener>
   fast-float2 0.2.4 <https://github.com/Alexhuszagh/fast-float-rust>
   fastrand 2.5.0 <https://github.com/smol-rs/fastrand>
-  futures-lite 2.6.1 <https://github.com/smol-rs/futures-lite>
+  futures-lite 2.7.0 <https://github.com/smol-rs/futures-lite>
   group 0.14.0 <https://github.com/zkcrypto/group>
   indoc 2.0.8 <https://github.com/dtolnay/indoc>
   itoa 1.0.18 <https://github.com/dtolnay/itoa>
@@ -10134,8 +10192,6 @@ Used by:
   pin-project-internal 1.1.13 <https://github.com/taiki-e/pin-project>
   pin-project-lite 0.2.19 <https://github.com/taiki-e/pin-project-lite>
   pin-project 1.1.13 <https://github.com/taiki-e/pin-project>
-  piper 0.2.5 <https://github.com/smol-rs/piper>
-  polling 3.11.0 <https://github.com/smol-rs/polling>
   portable-atomic 1.15.0 <https://github.com/taiki-e/portable-atomic>
   proc-macro-crate 3.5.0 <https://github.com/bkchr/proc-macro-crate>
   proc-macro2 1.0.107 <https://github.com/dtolnay/proc-macro2>
@@ -10160,7 +10216,6 @@ Used by:
   unicode-ident 1.0.27 <https://github.com/dtolnay/unicode-ident>
   utf-8 0.7.6 <https://github.com/SimonSapin/rust-utf8>
   zmij 1.0.23 <https://github.com/dtolnay/zmij>
-  zvariant_utils 4.2.0 <https://github.com/z-galaxy/zbus/>
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -10186,36 +10241,6 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-
-================================================================================
-MIT License (MIT)
-
-Used by:
-  async-recursion 1.2.0 <https://github.com/dcchut/async-recursion>
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
@@ -11152,35 +11177,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-
-================================================================================
-MIT License (MIT)
-
-Used by:
-  async-broadcast 0.7.2 <https://github.com/smol-rs/async-broadcast>
-
-The MIT License (MIT)
-
-Copyright (c) 2020 Yoshua Wuyts
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 
 ================================================================================

@@ -1,5 +1,5 @@
-//! The OS keychain, for provider keys and OAuth tokens: the `keyring`
-//! crate's store on macOS and Linux; on iOS and visionOS, which it does not
+//! The OS keychain, for provider keys and OAuth tokens: native stores via
+//! `keyring-core` on desktop; on iOS and visionOS, which they do not
 //! cover, the data protection keychain through Security.framework, on this
 //! device only and readable after the first unlock (background refresh runs
 //! while the phone is locked).
@@ -271,15 +271,45 @@ mod imp {
   /// milliseconds.
   static CALLS: LazyLock<Calls> = LazyLock::new(|| Calls::new(Duration::from_secs(10)));
 
-  fn entry(service: &str, account: &str) -> Result<keyring::Entry, Unavailable> {
-    keyring::Entry::new(service, account).map_err(|_| Unavailable::Refused)
+  // Like keyring 4, initialize once, on the bounded worker. Use the store
+  // directly rather than registering a process-wide default.
+  static STORE: LazyLock<keyring_core::Result<std::sync::Arc<keyring_core::CredentialStore>>> =
+    LazyLock::new(|| {
+      #[cfg(target_os = "macos")]
+      use apple_native_keyring_store::keychain::Store;
+      #[cfg(windows)]
+      use windows_native_keyring_store::Store;
+      #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+      use zbus_secret_service_keyring_store::Store;
+
+      #[cfg(any(windows, all(unix, not(target_os = "android"))))]
+      return Ok(Store::new()?);
+      #[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
+      Err(keyring_core::Error::NoDefaultStore)
+    });
+
+  fn entry(service: &str, account: &str) -> Result<keyring_core::Entry, Unavailable> {
+    // Store 1 wrote UTF-8 passwords as binary. Keep its MIME type, default
+    // collection and service/username lookup (no target or application).
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    let modifiers = Some(std::collections::HashMap::from([(
+      "password-content-type",
+      "application/octet-stream",
+    )]));
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "android")))))]
+    let modifiers = None;
+    STORE
+      .as_ref()
+      .map_err(|_| Unavailable::Refused)?
+      .build(service, account, modifiers.as_ref())
+      .map_err(|_| Unavailable::Refused)
   }
 
   pub(crate) fn get(service: &str, account: &str) -> Result<Option<String>, Unavailable> {
     let (service, account) = (service.to_owned(), account.to_owned());
     CALLS.call(move || match entry(&service, &account)?.get_password() {
       Ok(s) => Ok(Some(s)),
-      Err(keyring::Error::NoEntry) => Ok(None),
+      Err(keyring_core::Error::NoEntry) => Ok(None),
       Err(_) => Err(Unavailable::Refused),
     })
   }

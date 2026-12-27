@@ -91,8 +91,18 @@ rustix = { version = "1.1.5", features = ["fs"] }
 # The Linux guest plugin's SDK, from its npm tarball (`guest::plugin`).
 tar = { version = "0.4", default-features = false }
 
-# What iOS and visionOS cannot have: a Chrome to start, and the `keyring`
-# crate's stores.
+# keyring 4 selects the old Secret Service store (zbus 5) even in the
+# cross-platform lockfile. Use the same native stores directly.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1.1.0"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "visionos", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "2.0.0", features = ["crypto-rust"] }
+
+# What iOS and visionOS cannot have: a Chrome to start, and desktop stores.
 [target.'cfg(not(any(target_os = "ios", target_os = "visionos")))'.dependencies]
 # The Google Antigravity plan through Google's `agy` CLI (design §2.8): a
 # process and a local MCP endpoint, so desktops only.
@@ -100,13 +110,10 @@ stitch-antigravity = { version = "0.1.0", path = "../stitch-antigravity" }
 # The user's iPhone on USB (`phone`, design §2.37).
 stitch-phone = { version = "0.1.0", path = "../stitch-phone" }
 chromiumoxide = "0.9.1"
-keyring = "4.2.0"
-# Desktop notifications (`toasts`): D-Bus `org.freedesktop.Notifications`
-# on Linux (through zbus, which `keyring` links already), the
-# Notification Center on macOS, toasts on Windows. Its default zbus on
-# async-io, as `keyring` has it: zbus's `tokio` feature would make the
-# keyring's blocking calls start a runtime inside the node's, and panic.
-notify-rust = "4.18.2"
+keyring-core = "1.0.1"
+# Desktop notifications (`toasts`). Share zbus 6's default runtime (zruntime)
+# with Secret Service on Linux; don't enable `tokio` on either path.
+notify-rust = "4.19.1"
 # The remote web client's login page (`apps::remote`): its QR code, drawn
 # as SVG by hand (no renderer features).
 qrcode = { version = "0.14.1", default-features = false }
