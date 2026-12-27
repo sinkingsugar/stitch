@@ -4200,8 +4200,27 @@ fn run(cli: Cli) -> Result<()> {
           .created
           .to_zoned(jiff::tz::TimeZone::system())
           .strftime("%Y-%m-%d %H:%M");
+        let reports = index.sources(stitch_records::kinds::REPORT, "assignment", &a.id, None)?;
+        let status = if reports
+          .iter()
+          .any(|r| r.fields.get("outcome").and_then(|v| v.as_str()) == Some("cancelled"))
+        {
+          "cancelled".to_owned()
+        } else if let Some(report) = reports
+          .iter()
+          .find(|r| r.fields.get("outcome").and_then(|v| v.as_str()) == Some("failed"))
+        {
+          let why = report
+            .fields
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+          format!("failed to start on {on}: {why}")
+        } else {
+          format!("starting on {on}")
+        };
         println!(
-          "{id}  {when}  [starting on {on}] {}",
+          "{id}  {when}  [{status}] {}",
           index.title(&a.id)?.unwrap_or_default()
         );
       }

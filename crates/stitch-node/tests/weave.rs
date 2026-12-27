@@ -6258,6 +6258,82 @@ async fn a_peer_asleep_on_the_local_network_holds_a_turn_a_second_at_most() {
   node.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn spawn_without_checkout_or_origin_reports_and_refuses_send() {
+  let dir = tempfile::tempdir().unwrap();
+  let (phone, mac, mut p, _m, sent, remote) = pair(
+    dir.path(),
+    vec![
+      tool_call(
+        "s1",
+        "spawn",
+        json!({"node":"mac", "goal":"Read the project"}),
+      ),
+      answer("Queued."),
+      tool_call("t1", "threads", json!({})),
+      answer("Noted."),
+    ],
+    vec![answer("Should not run.")],
+  )
+  .await;
+  let app = dir.path().join("work/sample");
+  checkout(&app, "Sample project");
+  let mut request = global_chat(None, "Delegate the review.");
+  if let Request::Chat { cwd, global, .. } = &mut request {
+    *cwd = Some(app.display().to_string());
+    *global = false;
+  }
+  let mut results = Vec::new();
+  let Reply::ChatDone { thread, .. } = p
+    .chat(&request, |r| {
+      if let Reply::ToolResult { output, .. } = r {
+        results.push(output.clone());
+      }
+      None
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let child = results
+    .iter()
+    .find_map(|r| r.strip_prefix("Spawned thread "))
+    .and_then(|r| r.split_whitespace().next())
+    .unwrap_or_else(|| panic!("{results:?}"));
+  until("the failed start and threads result", || {
+    sent.lock().unwrap().len() >= 4
+  })
+  .await;
+  let index = Index::open(&dir.path().join("phone/index.sqlite")).unwrap();
+  assert!(
+    index.record(&child.parse().unwrap()).unwrap().is_none(),
+    "impossible spawn published a thread"
+  );
+  assert!(remote.lock().unwrap().is_empty());
+  for body in &sent.lock().unwrap()[2..4] {
+    assert!(
+      body.to_string().contains("no origin to clone from"),
+      "{body}"
+    );
+  }
+  assert!(
+    sent.lock().unwrap()[3]
+      .to_string()
+      .contains("ended: failed to start on mac")
+  );
+  let error = p
+    .request(&send_from(child, "Follow up", &thread, false))
+    .await
+    .unwrap_err();
+  assert!(
+    error.to_string().contains("no origin to clone from"),
+    "{error}"
+  );
+  phone.stop().await.unwrap();
+  mac.stop().await.unwrap();
+}
+
 /// A new chat of a project put on a node with no checkout of it (design
 /// §2.3, "A project with no checkout here"; the phone put a chat of
 /// paragon on beast, whose turn started in the home directory, and the

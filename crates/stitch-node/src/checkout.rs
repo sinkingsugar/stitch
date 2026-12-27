@@ -103,6 +103,9 @@ pub(crate) async fn find_only(s: &Arc<Shared>, place: &Place) -> Result<bool> {
        rebind` there",
       top.display()
     ))),
+    Err(None) if project.is_some_and(|p| p.remote.is_none()) => Err(Error::NoCheckoutOrOrigin(
+      format!("project {label} has no checkout on {node}"),
+    )),
     Err(None) => Ok(false),
   }
 }
@@ -180,10 +183,7 @@ pub(crate) async fn ensure(
     )));
   };
   let Some(remote) = project.remote.clone() else {
-    return Err(Error::Config(format!(
-      "{none}, and it has no origin to clone from: check it out there (Stitch finds it once a \
-       chat runs in it), or start the chat on a node that has it"
-    )));
+    return Err(Error::NoCheckoutOrOrigin(none));
   };
   let parent = destination_parent(&parents, home.as_deref())
     .ok_or_else(|| Error::Config(format!("{none}, and no home directory to clone it into")))?;

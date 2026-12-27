@@ -17,6 +17,10 @@ pub enum Error {
   },
   #[error("{0}")]
   Config(String),
+  #[error(
+    "{0}, and it has no origin to clone from: check it out there (Stitch finds it once a chat runs in it), or start the chat on a node that has it"
+  )]
+  NoCheckoutOrOrigin(String),
   /// Blobs a chat needs that this node does not hold.
   #[error("{} attachment(s) not on this node", .0.len())]
   MissingBlobs(Vec<BlobHash>),

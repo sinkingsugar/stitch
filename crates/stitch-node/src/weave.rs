@@ -2556,6 +2556,15 @@ async fn whereabouts(
     && let Some(node) = a.fields.get("node").and_then(Value::as_str)
     && let Some(root) = s.state().root(&a.repo)
   {
+    if assignment_cancelled(s, &a.id) {
+      return Err(Error::Config(format!("{thread}: start cancelled")));
+    }
+    if assignment_failed(s, &a.id) {
+      let why = start_failure(s, thread).unwrap_or_default();
+      return Err(Error::Config(format!(
+        "{thread}: failed to start on {node}: {why}"
+      )));
+    }
     return Ok((node.to_owned(), root));
   }
   Err(Error::Config(format!("no thread {thread} here")))
@@ -3429,7 +3438,8 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     if let Some(t) = &fix {
       crate::selfimprove::release(s, t, &thread, &e.to_string());
     }
-    return failed(e, false);
+    let permanent = matches!(e, Error::NoCheckoutOrOrigin(_));
+    return failed(e, permanent);
   }
   s.detached
     .start_failures
