@@ -220,6 +220,26 @@ async fn summary_models(
   Ok((model, fallback))
 }
 
+/// Whether a locally readable system prompt is a plain Stitch-generated root
+/// prompt with no custom suffix (`spec.system`), safe to rebuild fresh on
+/// compaction.
+pub(crate) fn is_plain_stitch_prompt(record: &stitch_records::Record, prompt: &str) -> bool {
+  if record.field_bool("system_extra") == Some(true) {
+    return false;
+  }
+  if !prompt.contains("\n# This node\n- name: ") {
+    return false;
+  }
+  // `detached::spawn` appends `spec.system` as `\n\n{extra}` after
+  // `prompt::ssh_hosts`, which is always a single paragraph.
+  if let Some((_, tail)) = prompt.rsplit_once("\n\n# SSH hosts\n\n")
+    && tail.trim_end().contains("\n\n")
+  {
+    return false;
+  }
+  true
+}
+
 /// `fork`, with `more` added to the new thread's record; what its
 /// summary's model calls spent is added to `spent`, whether it is made or
 /// fails after them; `turn`: the model of the turn it is made for
@@ -273,6 +293,7 @@ async fn fork_with(
     .unwrap_or_else(|| "Chat".into());
   let title = title.trim_start_matches(['⑂', '↻', '✂', ' ']).to_owned();
   let headed = format!("{} {title}", prefix(&spec));
+  let id = RecordId::random(jiff::Timestamp::now(), &state.node);
   let mut draft =
     Draft::new(kinds::THREAD, Author::user(state.node.clone()))?.body(format!("# {headed}\n"));
   if stay_room {
@@ -281,31 +302,63 @@ async fn fork_with(
     && (original.field_str("system").is_some() || original.field_str("system_prompt").is_some())
   {
     // Compaction / summarized fork replaces the history prefix anyway, so
-    // keeping a stale system prompt buys no prompt cache and cements obsolete
-    // AGENTS.md rules. Rebuild fresh for Stitch-generated and app prompts;
-    // preserve a locally readable custom non-Stitch prompt as-is.
-    let custom = original.field_str("app_name").is_none()
-      && s.embedded.is_none()
-      && matches!(
-        crate::chat::system_of(&ctx, &original),
-        Ok(Some(ref old)) if !old.contains("\n# This node\n- name: ")
-      );
-    if custom {
-      draft = crate::chat::with_system_of(draft, &original)?;
+    // rebuild fresh when the existing prompt blob is locally readable,
+    // demonstrably a plain Stitch-generated or plain app prompt, and this node
+    // actually has the project checkout / folder locally (so a phone without
+    // the checkout does not regenerate without project instructions). If the
+    // blob or checkout is missing locally, custom, or carries a custom
+    // `spec.system` suffix (`system_extra`), preserve the original reference
+    // rather than silently overwriting it.
+    let can_check = if s.embedded.is_some() {
+      true
+    } else if let Ok(Some(old)) = crate::chat::system_of(&ctx, &original) {
+      if original.field_str("app_name").is_some() {
+        original.field_bool("system_extra") != Some(true)
+      } else {
+        is_plain_stitch_prompt(&original, &old)
+      }
     } else {
+      false
+    };
+    let mut rebuilt = false;
+    if can_check {
       let start = s.start_dir(&place, None, Some(&spec.thread));
-      let selection = s.selection(&place, start.as_deref(), Some(&spec.thread));
-      let context = s.context(&place, start.as_deref(), &selection, Some(&spec.thread));
-      let fresh = match original.field_str("app_name") {
-        Some(name) => crate::apps::threads::system_prompt(name, &context),
-        None => s.system_prompt(original.field_bool("detached") == Some(true), &context),
-      };
-      draft = crate::chat::with_system(&state.blobs, draft, &fresh)?;
+      let has_local_place = s.embedded.is_some()
+        || !matches!(
+          place,
+          crate::place::Place::Project(_) | crate::place::Place::Folder(_)
+        )
+        || start.is_some();
+      if has_local_place {
+        let selection = s.selection(&place, start.as_deref(), Some(&spec.thread));
+        let context = s.context_for(
+          &place,
+          start.as_deref(),
+          &selection,
+          Some(&spec.thread),
+          Some(&id),
+        );
+        let fresh = match original.field_str("app_name") {
+          Some(name) => crate::apps::threads::system_prompt(name, &context),
+          None => s.system_prompt(original.field_bool("detached") == Some(true), &context),
+        };
+        draft = crate::chat::with_system(&state.blobs, draft, &fresh)?;
+        rebuilt = true;
+      }
+    }
+    if !rebuilt {
+      draft = crate::chat::with_system_of(draft, &original)?;
+      if original.field_bool("system_extra") == Some(true) {
+        draft = draft.field("system_extra", true)?;
+      }
     }
   } else {
     // Named, not read: the blob may be on another node only (design §5,
     // milestone 4: a phone's fork of a thread a Mac started).
     draft = crate::chat::with_system_of(draft, &original)?;
+    if original.field_bool("system_extra") == Some(true) {
+      draft = draft.field("system_extra", true)?;
+    }
   }
   if let Some(folder) = original.fields.get("folder") {
     draft = draft.field("folder", folder.clone())?;
@@ -318,7 +371,6 @@ async fn fork_with(
     draft = draft.field("cwd_node", cwd_node)?;
   }
   let draft = more(continues.write(draft)?)?;
-  let id = RecordId::random(jiff::Timestamp::now(), &state.node);
   if !stay_room {
     // Its tools and skills as the thread had them changed.
     let (tools, skills) =
@@ -1545,5 +1597,29 @@ mod tests {
     assert!((2_600..2_700).contains(&t), "{t}");
     let shown = transcript_entries(&messages);
     assert_eq!(shown[1], "[User: an image, image/png]");
+  }
+
+  #[test]
+  fn is_plain_stitch_prompt_rejects_custom_and_suffixed_prompts() {
+    let rec = |extra: bool| {
+      let mut d = Draft::new(kinds::THREAD, Author::user("mbp".parse().unwrap())).unwrap();
+      if extra {
+        d = d.field("system_extra", true).unwrap();
+      }
+      d.into_record(
+        RecordId::random(jiff::Timestamp::now(), &"mbp".parse().unwrap()),
+        jiff::Timestamp::now(),
+      )
+    };
+    let mut plain = crate::prompt::root(None, "mbp", false, "# Instructions\n\nRule.\n");
+    plain.push_str(&crate::prompt::ssh_hosts(&[]));
+    assert!(is_plain_stitch_prompt(&rec(false), &plain));
+    assert!(!is_plain_stitch_prompt(&rec(true), &plain));
+    assert!(!is_plain_stitch_prompt(
+      &rec(false),
+      "You are a custom bot."
+    ));
+    let suffixed = format!("{plain}\n\nExtra custom instructions.");
+    assert!(!is_plain_stitch_prompt(&rec(false), &suffixed));
   }
 }

@@ -580,7 +580,7 @@ async fn changed_instructions_use_developer_role_on_responses_and_refresh_on_com
     let first_sys = bodies[0]["instructions"].as_str().unwrap();
     assert!(first_sys.contains("no other repositories"), "{first_sys}");
     assert!(
-      first_sys.contains("an explicit override from the user in chat"),
+      first_sys.contains("an explicit override directly from the user in this conversation"),
       "{first_sys}"
     );
 
@@ -605,15 +605,25 @@ async fn changed_instructions_use_developer_role_on_responses_and_refresh_on_com
     assert_eq!(last_item["content"][0]["text"], "updated?");
 
     // Turn 3 (after compaction; bodies[2] is the summary call): the compacted
-    // thread's `instructions` were rebuilt fresh and no longer contain the old rule.
+    // thread's `instructions` were rebuilt fresh with the successor's new ID,
+    // no longer contain the old rule, and need no redundant developer context update.
     let after_sys = bodies[3]["instructions"].as_str().unwrap();
     assert!(
       after_sys.contains("cross-project work allowed"),
       "{after_sys}"
     );
     assert!(
+      after_sys.contains(&format!("This thread is {compacted}")),
+      "rebuilt prompt must carry successor thread ID: {after_sys}"
+    );
+    assert!(
       !after_sys.contains("no other repositories"),
       "compaction must not carry stale AGENTS.md rules: {after_sys}"
+    );
+    let third_input = bodies[3]["input"].as_array().unwrap();
+    assert!(
+      !third_input.iter().any(|item| item["role"] == "developer"),
+      "first turn after compaction on same node should not resend context: {third_input:?}"
     );
   }
 

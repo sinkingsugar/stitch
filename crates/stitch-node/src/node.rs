@@ -2137,6 +2137,20 @@ impl Shared {
     selection: &Selection,
     thread: Option<&RecordId>,
   ) -> String {
+    self.context_for(place, start, selection, thread, thread)
+  }
+
+  /// Like `context`, but checks fixer-mode lineage on `fixer_thread` while
+  /// naming `display_thread` in `# Where this turn runs` (used when building
+  /// a fresh prompt for a newly minted compacted thread before it is published).
+  pub(crate) fn context_for(
+    &self,
+    place: &Place,
+    start: Option<&Path>,
+    selection: &Selection,
+    fixer_thread: Option<&RecordId>,
+    display_thread: Option<&RecordId>,
+  ) -> String {
     // An embedded node's threads read no instructions nor skills: its
     // host's prompt says all (`crate::embedded`).
     if self.embedded.is_some() {
@@ -2150,7 +2164,7 @@ impl Shared {
     // tools they are about: not listed where the thread is never given
     // them (group off, a fixer for the browser).
     let fixer = selection.bound.is_none()
-      && thread.is_some_and(|t| crate::selfimprove::in_fixer_mode(self, t));
+      && fixer_thread.is_some_and(|t| crate::selfimprove::in_fixer_mode(self, t));
     let skills: Vec<crate::context::Skill> = self
       .skills_for(place, selection)
       .into_iter()
@@ -2194,7 +2208,7 @@ impl Shared {
     // skills; nothing of the user's home, nodes or machines.
     if selection.bound.is_some() {
       let mut out = crate::context::render(None, yours, top.as_deref(), start, &skills, &[]);
-      out.push_str(&crate::apps::threads::turn_note(thread, start));
+      out.push_str(&crate::apps::threads::turn_note(display_thread, start));
       return out;
     }
     let mut out = crate::context::render(
@@ -2211,7 +2225,7 @@ impl Shared {
     if !out.is_empty() {
       out.push('\n');
     }
-    out.push_str(&self.where_note(place, start, thread));
+    out.push_str(&self.where_note(place, start, display_thread));
     out.push_str(&self.folded_note(place));
     // Said once the user switched the thread's mode: a change reaches the
     // model at its next turn, as the instructions' do.

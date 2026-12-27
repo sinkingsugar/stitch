@@ -25,6 +25,10 @@ pub struct Responses {
   pub account_id: Option<String>,
   pub effort: Option<String>,
   pub grok: bool,
+  /// Send `Content::Developer` items with `role: "developer"` in `input`.
+  /// On for OpenAI's Responses API and Codex (`new`, `codex`); off for Grok
+  /// and arbitrary third-party endpoints unless explicitly enabled.
+  pub developer_role: bool,
   /// `prompt_cache_options.ttl` (`30m`, GPT-5.6 and later on the API);
   /// `None` leaves the provider's.
   pub cache_ttl: Option<String>,
@@ -48,12 +52,20 @@ const CODEX_LIST_VERSION: &str = "0.999.0";
 
 impl Responses {
   pub fn new(base_url: impl Into<String>, api_key: String) -> Self {
+    let base_url = base_url.into();
+    let developer_role = reqwest::Url::parse(&base_url).ok().is_some_and(|u| {
+      matches!(
+        (u.scheme(), u.host_str()),
+        ("https", Some("api.openai.com" | "chatgpt.com"))
+      )
+    });
     Self {
-      base_url: base_url.into(),
+      base_url,
       api_key,
       account_id: None,
       effort: None,
       grok: false,
+      developer_role,
       cache_ttl: None,
       tokens: None,
       audio_inline_max: AUDIO_INLINE_MAX,
@@ -77,8 +89,8 @@ impl Responses {
     // A host's client-side video tool offered: a video's note points to it.
     let watches = r.tools.iter().any(|t| t.name == READ_VIDEO);
     // OpenAI and Codex honor `role: "developer"` items in `input` at the same
-    // hierarchy tier as `instructions`; xAI/Grok falls back to `"user"`.
-    let developer_role = !self.grok && !self.base_url.contains("x.ai");
+    // hierarchy tier as `instructions`; Grok and unknown endpoints fall back to `"user"`.
+    let developer_role = self.developer_role && !self.grok;
     for (mi, m) in messages.iter().enumerate() {
       if m.role == Role::Assistant
         && let Some(items) = native_for(m, KIND, &r.model).and_then(Value::as_array)
@@ -1185,5 +1197,21 @@ mod tests {
     assert_eq!(grok_items[0]["role"], "user");
     assert_eq!(grok_items[0]["content"][0]["text"], "Updated AGENTS.md");
     assert_eq!(grok_items[0]["content"][1]["text"], "go");
+
+    // Arbitrary third-party and local compatibility Responses endpoints default
+    // to user role unless explicitly opted in.
+    for url in [
+      "https://proxy.example.com/v1",
+      "http://localhost.example.com/v1",
+      "http://127.0.0.1:8080/v1",
+      "https://api.openai.com.example.com/v1",
+    ] {
+      let third = Responses::new(url, "k".into());
+      assert!(!third.developer_role, "{url}");
+      assert_eq!(third.body(&r)["input"][0]["role"], "user", "{url}");
+    }
+    let mut opted_in = Responses::new("https://proxy.example.com/v1", "k".into());
+    opted_in.developer_role = true;
+    assert_eq!(opted_in.body(&r)["input"][0]["role"], "developer");
   }
 }

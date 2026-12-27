@@ -4717,26 +4717,58 @@ pub(crate) fn clone_room_state(
         draft = draft.field("guest", true)?;
       }
       // Compaction / summarized fork replaces the history prefix, so rebuild a
-      // fresh system prompt from current instructions; plain forks reuse the
-      // source participant's reference to preserve the prompt cache (and work
-      // even when the blob lives only on another node).
-      let raw = (!fresh_system)
-        .then(|| {
-          s.thread_place(&src)
-            .ok()
-            .and_then(|(r, _)| r.read_record(&src).ok())
-        })
-        .flatten();
-      if let Some(raw) = raw
+      // fresh system prompt from current instructions when this participant
+      // runs locally and its existing prompt is locally readable and a plain
+      // Stitch-generated prompt. Plain forks, remotely pinned participants,
+      // missing blobs, and custom prompts keep the original reference.
+      let raw = s
+        .thread_place(&src)
+        .ok()
+        .and_then(|(r, _)| r.read_record(&src).ok());
+      let has_system = raw
         .as_ref()
-        .filter(|r| r.field_str("system").is_some() || r.field_str("system_prompt").is_some())
-      {
-        draft = chat::with_system_of(draft, raw)?;
+        .is_some_and(|r| r.field_str("system").is_some() || r.field_str("system_prompt").is_some());
+      let rebuild = if !has_system {
+        true
+      } else if fresh_system && runner.is_none() {
+        let state = s.state();
+        let src_ctx = chat::ChatContext {
+          node: &state.node,
+          root,
+          index: &state.index,
+          blobs: &state.blobs,
+        };
+        raw.as_ref().is_some_and(|r| {
+          matches!(
+            chat::system_of(&src_ctx, r),
+            Ok(Some(ref old)) if crate::fork::is_plain_stitch_prompt(r, old)
+          )
+        })
       } else {
+        false
+      };
+      let mut rebuilt = false;
+      if rebuild {
         let start = s.start_dir(place, None, Some(&src));
-        let selection = s.selection(place, start.as_deref(), Some(&src));
-        let context = s.context(place, start.as_deref(), &selection, Some(&src));
-        draft = chat::with_system(&s.state().blobs, draft, &s.system_prompt(false, &context))?;
+        let has_local_place = !has_system
+          || s.embedded.is_some()
+          || !matches!(
+            place,
+            crate::place::Place::Project(_) | crate::place::Place::Folder(_)
+          )
+          || start.is_some();
+        if has_local_place {
+          let selection = s.selection(place, start.as_deref(), Some(&src));
+          let context = s.context_for(place, start.as_deref(), &selection, Some(&src), Some(&id));
+          draft = chat::with_system(&s.state().blobs, draft, &s.system_prompt(false, &context))?;
+          rebuilt = true;
+        }
+      }
+      if !rebuilt && let Some(raw) = raw.as_ref() {
+        draft = chat::with_system_of(draft, raw)?;
+        if raw.field_bool("system_extra") == Some(true) {
+          draft = draft.field("system_extra", true)?;
+        }
       }
     }
     let record = draft.into_record(id.clone(), jiff::Timestamp::now());

@@ -2513,6 +2513,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
     reports_to: spec.scheduled.as_ref().and_then(|sc| sc.reports_to.clone()),
     app: spec.app.clone(),
     ttl_secs: spec.ttl_secs,
+    system_extra: spec.system.is_some(),
   };
   let initial_system = if spec.no_tools {
     spec.system.clone()

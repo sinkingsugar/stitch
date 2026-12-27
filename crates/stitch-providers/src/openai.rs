@@ -62,6 +62,10 @@ pub struct OpenAiCompat {
   /// Local servers usually take none.
   pub api_key: Option<String>,
   pub grok: bool,
+  /// Send `Content::Developer` items with `role: "developer"` (on for
+  /// OpenAI's API by default; off for other OpenAI-compatible servers unless
+  /// explicitly enabled).
+  pub developer_role: bool,
   /// `prompt_cache_options.ttl` (`30m`, GPT-5.6 and later on OpenAI's
   /// API); `None` leaves the provider's.
   pub cache_ttl: Option<String>,
@@ -106,6 +110,12 @@ impl OpenAiCompat {
     OpenAiCompat {
       reasoning_back: base_url.starts_with(DEEPSEEK_URL),
       openrouter: base_url.starts_with("https://openrouter.ai/"),
+      developer_role: reqwest::Url::parse(&base_url).ok().is_some_and(|u| {
+        matches!(
+          (u.scheme(), u.host_str()),
+          ("https", Some("api.openai.com"))
+        )
+      }),
       base_url,
       api_key,
       grok: false,
@@ -160,7 +170,7 @@ impl OpenAiCompat {
         _ => out.push(json!({"role": "system", "content": s})),
       }
     }
-    let developer_role = self.base_url.starts_with("https://api.openai.com/");
+    let developer_role = self.developer_role && !self.grok;
     for m in &crate::lift_images(&r.messages) {
       let mut parts = Vec::new();
       let mut calls = Vec::new();

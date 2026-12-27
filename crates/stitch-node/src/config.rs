@@ -1124,6 +1124,7 @@ impl Config {
           .base_url
           .ok_or_else(|| Error::Config(format!("provider `{name}`: responses needs base_url")))?;
         let mut p = Responses::new(base, key.unwrap_or_default());
+        p.developer_role = p.developer_role || name == "openai";
         p.effort = cfg.effort;
         p.cache_ttl = openai_cache_ttl(name, cfg.cache_ttl)?;
         Provider::Responses(p)
@@ -1135,6 +1136,7 @@ impl Config {
           ))
         })?;
         let mut p = OpenAiCompat::new(base, key);
+        p.developer_role = p.developer_role || name == "openai";
         p.cache_ttl = if p.openrouter {
           // Its breakpoints are Claude's: five minutes or an hour.
           match cfg.cache_ttl.as_deref() {
