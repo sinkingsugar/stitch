@@ -49,7 +49,8 @@ pub enum LiveEvent {
 
 impl LiveEvent {
   /// A chat's event as followers see it; `None` for what only the local
-  /// client needs (the thread's ID, its own messages woven, apps).
+  /// client needs (the thread's ID, its own messages woven by their IDs,
+  /// apps).
   pub(crate) fn of(e: &ChatEvent) -> Option<LiveEvent> {
     Some(match e {
       ChatEvent::Text(t) => LiveEvent::Text(t.clone()),
@@ -59,7 +60,7 @@ impl LiveEvent {
         ok: *ok,
         output: output.clone(),
       },
-      ChatEvent::Note(n) => LiveEvent::Note(n.clone()),
+      ChatEvent::Note(n) | ChatEvent::Typed(n) => LiveEvent::Note(n.clone()),
       ChatEvent::Retry(r) => LiveEvent::Retry(r.clone()),
       // Transient: for the client that runs the turn (followers on other
       // nodes may be of a version without it).

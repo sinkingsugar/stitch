@@ -601,18 +601,15 @@ async fn take_pending(
     return false;
   }
   let mut all = Vec::new();
-  let mut notes = Vec::new();
-  let mut ids = Vec::new();
+  // What clients are told, in the order written: each text, and the ID of
+  // one typed on the round's own connection, which knows it by that.
+  let mut told: Vec<(Option<u64>, String)> = Vec::new();
   for m in said {
-    notes.push(m.text.clone());
+    told.push((None, m.text.clone()));
     all.push(m);
   }
   for i in woven {
-    match i.id {
-      Some(id) => ids.push(id),
-      None if i.relayed.is_some() => {}
-      None => notes.push(i.text.clone()),
-    }
+    told.push((i.id, i.text.clone()));
     all.push(Said {
       text: i.text,
       attachments: i.attachments,
@@ -625,13 +622,18 @@ async fn take_pending(
     out.note(format!("[The room could not take your message: {e}.]"));
     return false;
   }
-  for n in notes.into_iter().filter(|n| !n.trim().is_empty()) {
-    out.note(n);
-  }
-  if !ids.is_empty()
-    && let Some(tx) = &out.tx
-  {
-    let _ = tx.send(Reply::Woven(ids));
+  for (id, text) in told {
+    match (id, &out.tx) {
+      (Some(id), Some(tx)) => {
+        let _ = tx.send(Reply::Woven(vec![id]));
+        if !text.trim().is_empty() {
+          let note = crate::live::LiveEvent::Note(text);
+          s.live.push(room.as_str(), note);
+        }
+      }
+      _ if text.trim().is_empty() => {}
+      _ => out.note(text),
+    }
   }
   true
 }

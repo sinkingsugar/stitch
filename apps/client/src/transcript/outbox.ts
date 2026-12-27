@@ -56,6 +56,27 @@ export function merge(node: Entry[], local: UserEntry[]): Entry[] {
   return [...node, ...kept];
 }
 
+/** The transcript read again (`node`) over what was `shown`, of which the
+ * first `keep` entries were there when the read began. While a turn runs,
+ * what its stream brought since stays, after the node's. A message the turn
+ * took and the node has not written stays where it is, with all that
+ * streamed after it: the node writes both at once, with the step that read
+ * it. What waits for the turn goes last. */
+export function reread(node: Entry[], shown: Entry[], keep: number, running: boolean): Entry[] {
+  const merged = merge(node, locals(shown));
+  if (!running) return merged;
+  const unwritten = new Set<Entry>(merged.slice(node.length));
+  // The node has the last of ours it wrote, so all before that too.
+  let written = 0;
+  shown.forEach((e, i) => { if (isLocal(e) && !unwritten.has(e)) written = i + 1; });
+  let from = Math.max(keep, written);
+  const taken = shown.findIndex((e, i) => i >= written && isLocal(e) && e.outgoing === "running");
+  if (taken >= 0) from = Math.min(from, taken);
+  const stays = shown.slice(from).filter((e) => !isLocal(e) || e.outgoing === "running");
+  const placed = new Set(stays);
+  return [...node, ...stays, ...[...unwritten].filter((e) => !placed.has(e))];
+}
+
 /** `text` without `mine` when `mine` is it or one of its lines' runs
  * (null when it is not in it). */
 function part(text: string, mine: string): string | null {
@@ -112,14 +133,22 @@ export function started(list: Entry[]): Entry[] {
 }
 
 /** The running turn read a message woven into it (its `Note` is the text):
- * the message is the turn's now. Returns the list, and whether it matched
- * (the note is then not shown again). */
+ * the message is the turn's now, and goes where the turn read it, after what
+ * streamed and before the messages that still wait. Returns the list, and
+ * whether it matched (the note is then not shown again). */
 export function wove(list: Entry[], note: string): [Entry[], boolean] {
+  const find = (is: (e: UserEntry) => boolean) =>
+    list.findIndex((e) => isLocal(e) && is(e) && e.text.trim() === note.trim());
   // Still `sending`: the turn read it before the node's answer came.
-  const i = list.findIndex((e) => isLocal(e) && (e.outgoing === "weaving" || e.outgoing === "sending") && e.text.trim() === note.trim());
+  let i = find((e) => e.outgoing === "weaving" || e.outgoing === "sending");
+  // A `Chat` waiting for the turn, which the node wove into it instead.
+  if (i < 0) i = find((e) => e.outgoing === "queued" || e.outgoing === "starting");
+  // Passed on to another node: shown as a turn's own until it says so.
+  if (i < 0) i = find((e) => e.outgoing === "running" && !!e.passed);
   if (i < 0) return [list, false];
   const out = list.slice();
-  out[i] = { ...(out[i] as UserEntry), outgoing: "running" };
+  const [mine] = out.splice(i, 1) as [UserEntry];
+  out.splice(liveAt(out), 0, { ...mine, outgoing: "running", passed: undefined });
   return [out, true];
 }
 

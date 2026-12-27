@@ -900,6 +900,10 @@ pub enum ChatEvent {
   /// Messages the user sent while it ran, now given to the model (by the
   /// client's IDs).
   Woven(Vec<u64>),
+  /// The text of one of those (`Woven`, on the chat's own connection, says
+  /// it there by its ID): for the clients that follow the thread, which
+  /// see it as a note.
+  Typed(String),
   /// A note from the node, now given to the model.
   Note(String),
   /// The model call was cut off by the network and is sent again: what
@@ -3992,7 +3996,8 @@ impl Run<'_> {
   }
 
   /// What came for the loop since it last looked, into the conversation
-  /// and `events`: one message per run of the same sender.
+  /// and `events`: one message per run of the same sender. Clients are told
+  /// of each in that order, so they show it where it is written.
   fn weave_in(
     &mut self,
     messages: &mut Vec<Message>,
@@ -4000,16 +4005,20 @@ impl Run<'_> {
     on_event: &mut (dyn FnMut(ChatEvent) + Send),
   ) -> Result<()> {
     let sent = self.steer.as_ref().map(Steer::take).unwrap_or_default();
-    let mut ids = Vec::new();
+    let mut told: Vec<ChatEvent> = Vec::new();
     let mut runs: Vec<(String, Vec<Part>)> = Vec::new();
     for i in sent {
       let from = i.from.unwrap_or_else(|| format!("user@{}", self.ctx.node));
       match i.id {
-        Some(id) => ids.push(id),
-        // Another client's, relayed by its waiting chat: that client
-        // hears it went.
-        None if i.relayed.is_some() => {}
-        None => on_event(ChatEvent::Note(i.text.clone())),
+        Some(id) => {
+          told.push(ChatEvent::Woven(vec![id]));
+          told.push(ChatEvent::Typed(i.text.clone()));
+        }
+        // Files alone: nothing to read, but a follower that sent them
+        // hears they went.
+        None if i.text.trim().is_empty() => told.push(ChatEvent::Typed(i.text.clone())),
+        // Another client's too, relayed by its waiting chat (`relayed`).
+        None => told.push(ChatEvent::Note(i.text.clone())),
       }
       let mut parts = Vec::new();
       if !i.text.is_empty() {
@@ -4033,8 +4042,8 @@ impl Run<'_> {
       messages.push(message);
       events.push(event);
     }
-    if !ids.is_empty() {
-      on_event(ChatEvent::Woven(ids));
+    for e in told {
+      on_event(e);
     }
     Ok(())
   }

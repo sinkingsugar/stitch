@@ -837,6 +837,171 @@ async fn a_message_sent_from_the_web_client_shows_its_turn_at_once() {
   node.stop().await.unwrap();
 }
 
+/// What is woven into a turn's step shows live where the transcript has
+/// it: the messages typed on the chat's own connection (`Woven`), those
+/// sent to interject and those a waiting chat relays (`Note`), in the
+/// order they came, on that connection and in the feed other clients
+/// follow (issue …-nk5j: the typed ones were told
+/// after the notes that came later, and followers were never told of them
+/// nor of the relayed ones).
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_woven_into_a_step_are_told_live_in_the_order_written() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, _) = serve(vec![
+    answer("hello"),
+    answer("hello"),
+    tool_use("t1", "sleep 4"),
+    answer("all read"),
+    // The other thread's, woken by the reply to what it sent.
+    answer("noted"),
+  ])
+  .await;
+  let (data, home, port) = (d.join("data"), d.join("home"), free_port());
+  setup(&data, &home, &base, port);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let mut ws = client_socket(&data, port, &mut c).await;
+  let (thread, _) = web_chat(&mut ws, 2, None, "hello", None).await;
+  let (other, _) = web_chat(&mut ws, 3, None, "hello there", None).await;
+  send(&mut ws, json!({"follow": {"thread": thread}})).await;
+  turn_status(&mut ws).await;
+
+  let (to_chat, outgoing) = tokio::sync::mpsc::unbounded_channel();
+  let (calls, mut called) = tokio::sync::mpsc::unbounded_channel();
+  let own = tokio::spawn({
+    let (data, req) = (data.clone(), chat(Some(&thread), "work", &d));
+    async move {
+      let mut own = Client::connect(&data).await.unwrap();
+      let mut told = Vec::new();
+      own
+        .chat_with(&req, Some(outgoing), |r| {
+          match r {
+            Reply::ToolCall(_) => calls.send(()).unwrap(),
+            Reply::ToolResult { .. } => told.push("result".to_owned()),
+            Reply::Woven(ids) => told.extend(ids.iter().map(|id| format!("typed-{id}"))),
+            Reply::Note(n) => told.push(n.clone()),
+            Reply::Text(t) => told.push(t.clone()),
+            _ => {}
+          }
+          None
+        })
+        .await
+        .unwrap();
+      told
+    }
+  });
+  called.recv().await.unwrap();
+  let typed = |id: u64| {
+    to_chat
+      .send(Request::Interject {
+        id,
+        text: format!("typed-{id}"),
+        attachments: vec![],
+        scopes: vec![],
+      })
+      .unwrap();
+  };
+  // Another connection's messages: each is let in before the next.
+  let settle = || tokio::time::sleep(std::time::Duration::from_millis(400));
+  typed(1);
+  settle().await;
+  let said = c
+    .request(&Request::Send {
+      thread: thread.clone(),
+      text: "sent-2".into(),
+      from: Some(other),
+      keep: false,
+      interject: true,
+      scopes: vec![],
+    })
+    .await
+    .unwrap();
+  assert!(
+    matches!(&said, Reply::Lines(l) if l[0].contains("woven into its running turn")),
+    "{said:?}"
+  );
+  typed(3);
+  settle().await;
+  let relayed = tokio::spawn({
+    let (data, req) = (data.clone(), chat(Some(&thread), "relayed-4", &d));
+    async move {
+      let mut other = Client::connect(&data).await.unwrap();
+      other.chat(&req, |_| None).await.unwrap()
+    }
+  });
+  let told = own.await.unwrap();
+  let Reply::ChatDone { stop, .. } = relayed.await.unwrap() else {
+    panic!()
+  };
+  assert_eq!(stop, "woven");
+  let mut followed = Vec::new();
+  loop {
+    let m = next(&mut ws).await;
+    let e = &m["event"]["event"];
+    if e == "Ended" {
+      break;
+    }
+    if !e["ToolResult"].is_null() {
+      followed.push("result".to_owned());
+    }
+    if let Some(t) = e["Note"].as_str().or(e["Text"].as_str()) {
+      followed.push(t.to_owned());
+    }
+  }
+
+  // As stored: messages that came in a row from one sender are one.
+  send(
+    &mut ws,
+    json!({"id": 6, "request": {"Transcript": {"thread": thread, "after": null}}}),
+  )
+  .await;
+  let stored: Vec<String> = one_line(&reply_of(&mut ws, 6).await)["entries"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .skip_while(|e| e["kind"] != "tool")
+    .map(|e| e["text"].as_str().unwrap_or("result").to_owned())
+    .collect();
+  let marks = |of: &[String]| -> Vec<&str> {
+    let all = of.join("\n");
+    let mut at: Vec<(usize, &str)> = [
+      "result",
+      "typed-1",
+      "sent-2",
+      "typed-3",
+      "relayed-4",
+      "all read",
+    ]
+    .into_iter()
+    .filter_map(|w| all.find(w).map(|i| (i, w)))
+    .collect();
+    at.sort();
+    at.into_iter().map(|(_, w)| w).collect()
+  };
+  let order = marks(&stored);
+  assert_eq!(
+    order,
+    [
+      "result",
+      "typed-1",
+      "sent-2",
+      "typed-3",
+      "relayed-4",
+      "all read"
+    ],
+    "{stored:?}"
+  );
+  let live = [
+    ("the chat's own connection", marks(&told)),
+    ("a follower", marks(&followed)),
+  ];
+  assert_eq!(live, live.clone().map(|(who, _)| (who, order.clone())));
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 /// `Threads { thread }` gives that thread's row whatever the limit: the
 /// web client opening a thread older than its sidebar's window (a search
 /// hit) shows it instead of falling back to the home view.

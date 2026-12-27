@@ -5836,6 +5836,8 @@ async fn chat_steered(
       let _ = match e {
         ChatEvent::Thread(t) => tx.send(Reply::Thread(t.to_string())),
         ChatEvent::Woven(ids) => tx.send(Reply::Woven(ids)),
+        // Its client knows the text by the ID.
+        ChatEvent::Typed(_) => Ok(()),
         ChatEvent::Note(text) => tx.send(Reply::Note(text)),
         ChatEvent::Text(t) => tx.send(Reply::Text(t)),
         ChatEvent::Thinking(t) => tx.send(Reply::Thinking(t)),

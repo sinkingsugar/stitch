@@ -543,13 +543,13 @@ async function reload(id: string): Promise<string | undefined> {
       if (nav.peek() !== route || selected.value !== id) break;
       current = t.current;
       // While a turn runs, the stream's newer entries (past what was here when
-      // reading began) go after the node's; at its end the node's are all.
+      // reading began, or after a message it took that the node has not
+      // written) go after the node's; at its end the node's are all.
       // Messages sent from here stay until the node's transcript has them.
-      const tail = turn.value ? entries.value.slice(keep).filter((e) => !O.isLocal(e)) : [];
       // What "Show earlier" read meanwhile (before where this read began) stays.
       const head = fresh || !w ? [] : entries.value.filter((e) => "n" in e && e.n >= 0 && e.n < w.start && !O.isLocal(e));
       if (fresh) transcriptWindow.value = { start: t.start, earlier: t.earlier };
-      entries.value = O.merge([...head, ...t.entries, ...tail], O.locals(entries.value));
+      entries.value = O.reread([...head, ...t.entries], entries.value, keep, !!turn.value);
       forkedFrom.value = t.forked_from;
       room.value = t.room ?? null;
     } while (read.again);
@@ -646,15 +646,18 @@ export function apply(id: string, e: LiveEvent) {
     // What the tool showed (images, a diff, an app) is in the node's
     // transcript now: read it, rather than wait for the turn's end.
     entries.value = list;
-    reloadSoon();
+    // (A turn another node runs is in it only once it ended.)
+    if (!passing.has(id)) reloadSoon();
     return;
   } else if ("Note" in e) {
     // A message woven into the turn comes back as its note: ours, read now.
     const [woven, ours] = O.wove(list, e.Note);
     const r = room.value;
-    // Taken: it stays where it is, and what streams next goes after it
-    // (a room takes it after the reply being written, design §2.27).
+    // Taken: it goes after what streamed so far, and what streams next goes
+    // after it (a room takes it after the reply being written, design §2.27).
     if (ours) { entries.value = woven; return; }
+    // Another client's of files alone: the transcript shows them.
+    if (!e.Note.trim()) return;
     // A room's round (design §2.27): a speaker's `[Name · model]` opens its
     // bubble; a pass or a stop is a quiet note.
     const rn = r ? roomNote(e.Note, r.participants) : null;
@@ -673,9 +676,8 @@ export function apply(id: string, e: LiveEvent) {
     entries.value = O.stream(list, { kind: "note", text: e.Note });
     return;
   }
-  else if ("Retry" in e) list.push({ kind: "note", text: "retrying: " + e.Retry });
   // `Thinking` is not in the transcript, so it is not shown.
-  entries.value = list;
+  else if ("Retry" in e) entries.value = O.stream(list, { kind: "note", text: "retrying: " + e.Retry });
 }
 
 async function guarded(f: () => Promise<unknown>) {
@@ -705,6 +707,11 @@ export const optimistic = (text: string, files: Staged[], scopes: StagedScope[] 
   ...(scopes.length ? { scopes: chipsOf(scopes) } : {}),
   pending: true, outgoing: "sending",
 });
+
+/** The chats on threads another node runs, by thread, in the order sent. Each
+ * streams that node's turn, the same one while it takes several messages: the
+ * first alone is shown, and the next when it ends. */
+const passing = new Map<string, symbol[]>();
 
 /** How long a message's request may go unanswered before it is said failed. */
 const SEND_TIMEOUT = 30_000;
@@ -773,17 +780,31 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
       if (here && t.node !== here) {
         const sentPick = picks.value[t.id] ?? null;
         let queued = false;
-        set("starting");
-        apply(t.id, "Started");
+        const chat = Symbol();
+        const chats = passing.get(t.id) ?? [];
+        passing.set(t.id, chats);
+        const first = () => chats[0] === chat;
+        chats.push(chat);
+        if (selected.value === t.id)
+          entries.value = entries.value.map((e) => (O.isLocal(e) && e.at === mine.at ? { ...e, passed: true } : e));
+        // Behind another, its message goes into the turn that one shows.
+        set(first() ? "starting" : "weaving");
+        let shows = first();
+        if (shows) apply(t.id, "Started");
         try {
           await api.stream(chatRequest(t.id, text, files, scopes), (r) => {
             if (typeof r === "object" && "ChatDone" in r && r.ChatDone.stop === "queued") queued = true;
             const ev = replyEvent(r);
-            if (ev) apply(t.id, ev);
+            if (!ev || !first()) return;
+            if (!shows) { shows = true; apply(t.id, "Started"); }
+            apply(t.id, ev);
           });
           if (!queued) clearPick(t.id, sentPick);
         } finally {
-          apply(t.id, "Ended");
+          const showed = first();
+          chats.splice(chats.indexOf(chat), 1);
+          if (!chats.length) passing.delete(t.id);
+          if (showed) apply(t.id, "Ended");
         }
         return;
       }
