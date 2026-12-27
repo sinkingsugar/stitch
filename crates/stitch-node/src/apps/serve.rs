@@ -379,15 +379,15 @@ fn live_said(s: &Arc<Shared>, o: &Opened) -> Value {
 
 /// `/_stitch/live/<kind>`: the node's live state, for an app allowed to
 /// read it; else 403 saying whether the user may still be asked.
-async fn live(s: &Arc<Shared>, o: &Opened, kind: &str, query: &str, post: bool) -> Response {
-  // The one write: loose ends, from the built-in dashboard alone (a pass
-  // spends; a dismissal is the user's).
+async fn live(s: &Arc<Shared>, o: &Opened, kind: &str, query: &str, req: &Request) -> Response {
+  let post = req.method.eq_ignore_ascii_case("POST");
+  // Only the built-in dashboard may act on live state.
   let builtin = o
     .pinned
     .as_ref()
     .and_then(|p| p.builtin.as_ref())
     .is_some_and(|(k, _)| k == super::live::DASHBOARD_KEY);
-  if post && !(kind == "loose-ends" && builtin) {
+  if post && !(matches!(kind, "loose-ends" | "availability") && builtin) {
     return Response::text(405, "live state is read with GET, and only read");
   }
   let consent = super::live::consent(s, &o.m, o.pinned.as_ref());
@@ -424,6 +424,20 @@ async fn live(s: &Arc<Shared>, o: &Opened, kind: &str, query: &str, post: bool) 
     }
     "jobs" => Response::json(&super::live::jobs(s).await),
     "cpu" if builtin => Response::json(&crate::cpu::fleet(s).await),
+    "availability" if builtin => {
+      let change = if post {
+        let Ok(change) = serde_json::from_slice::<crate::availability::Change>(&req.body) else {
+          return Response::text(400, "expected node and mode (always, portable or auto)");
+        };
+        Some(change)
+      } else {
+        None
+      };
+      match crate::availability::dashboard(s, change).await {
+        Ok(rows) => Response::json(&rows),
+        Err(e) => Response::text(400, e.to_string()),
+      }
+    }
     "schedules" => {
       let s2 = s.clone();
       let query = query.to_owned();
@@ -571,7 +585,7 @@ async fn api(s: &Arc<Shared>, o: &Opened, api: &str, query: &str, req: &Request)
   let post = req.method.eq_ignore_ascii_case("POST");
   let thread = o.m.thread.clone();
   if let Some(kind) = api.strip_prefix("live/") {
-    return live(s, o, kind, query, post).await;
+    return live(s, o, kind, query, req).await;
   }
   if let Some(rest) = api.strip_prefix("threads")
     && (rest.is_empty() || rest.starts_with('/'))

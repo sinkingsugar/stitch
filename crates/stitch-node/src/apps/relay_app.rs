@@ -355,6 +355,7 @@ mod tests {
       ("POST", "/_stitch/error", Write),
       ("GET", "/_stitch/live/threads?all=true", Read),
       ("POST", "/_stitch/live/loose-ends?check", Refused),
+      ("POST", "/_stitch/live/availability", Refused),
       ("GET", "/_stitch/threads", Read),
       ("GET", "/_stitch/threads/abc/messages?after=3", Read),
       ("POST", "/_stitch/threads", Write),

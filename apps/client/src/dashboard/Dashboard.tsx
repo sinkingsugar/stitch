@@ -7,6 +7,7 @@ import { signal } from "@preact/signals";
 import * as H from "../home/state";
 import { Dotc, Loose, Needs, NodeCpu, Scheduled, TLink, Timeline, Working, useClock } from "../home/Home";
 import { threads } from "../home/source";
+import { Availability } from "./AvailabilityPanel";
 import { ago, dotOf, lastOf, now, outcomeOf, titleOf, until, type Dot } from "../home/util";
 import type { ThreadItem } from "../model";
 import { lanesOf, type Lane, type Stack } from "./lanes";
@@ -160,6 +161,7 @@ export function Dashboard() {
           {H.liveError.value && <div class="err" onClick={() => (H.liveError.value = null)}>{H.liveError.value}</div>}
           <Stats />
           <NodeCpu />
+          <Availability />
           <div class="front">
             <div class="col">
               <div class="o1" id="needs"><Needs /></div>

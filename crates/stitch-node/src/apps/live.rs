@@ -52,6 +52,7 @@ const LAST_WORDS: usize = 300;
 #[derive(Default)]
 pub(crate) struct Live {
   pub(crate) cpu: crate::cpu::Monitor,
+  pub(crate) power: Mutex<crate::availability::Sample>,
   pub(crate) rows: crate::weave::RowCache,
   /// What the WebSocket pushes in place of `changed` (`feed`).
   pub(crate) feed: super::feed::Feed,
@@ -1117,7 +1118,7 @@ pub(crate) const DASHBOARD: &[(&str, &str)] = &[
 ];
 /// Raised when the dashboard changes: a node with a newer one moves the
 /// pin to it, never back.
-pub(crate) const DASHBOARD_VERSION: u64 = 9;
+pub(crate) const DASHBOARD_VERSION: u64 = 10;
 /// Its `builtin` on the pin.
 pub(crate) const DASHBOARD_KEY: &str = "dashboard";
 

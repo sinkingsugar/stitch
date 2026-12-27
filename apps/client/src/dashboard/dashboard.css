@@ -41,6 +41,13 @@ header.dtop { display: flex; align-items: center; gap: 12px; padding: 0; border:
 .stat.s-done b { color: var(--ink); }
 .stat.quiet b { color: var(--ink2); opacity: .55; } .stat.quiet::after { display: none; }
 
+/* Availability: a box per node. */
+.avail { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 14px 24px; }
+.avail-node { display: flex; flex-direction: column; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.avail-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.avail label { display: flex; align-items: center; gap: 8px; }
+.avail select { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: var(--panel2); border: 1px solid var(--edge); border-radius: 8px; padding: 5px 8px; }
+
 /* Two columns: what needs you and loose ends; what goes on and what is scheduled. */
 .front { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
 .front .col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }

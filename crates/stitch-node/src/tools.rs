@@ -1050,13 +1050,16 @@ impl NodeTools {
       out.extend(self.web.definitions(self.search_key.is_some()));
     }
     if self.on("weave") {
-      out.extend(crate::weave::definitions(
-        &self.peers,
-        self.state.node.as_str(),
-        &self.model,
-      ));
+      let advice = crate::availability::advice(&self.state, &self.peers);
+      let mut weave = crate::weave::definitions(&self.peers, self.state.node.as_str(), &self.model);
+      weave.extend(crate::schedules::definitions());
+      for tool in &mut weave {
+        if matches!(tool.name.as_str(), "spawn" | "schedule") {
+          tool.description.push_str(&advice);
+        }
+      }
+      out.extend(weave);
       out.push(crate::scopes::definition());
-      out.extend(crate::schedules::definitions());
       out.extend(crate::events::definitions());
       out.push(crate::notices::definition());
       out.push(crate::rings::definition());

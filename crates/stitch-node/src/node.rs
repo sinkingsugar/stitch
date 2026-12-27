@@ -3849,6 +3849,16 @@ async fn start_inner(
       crate::weave::deliver(&s);
     });
   }
+  {
+    let s = shared.clone();
+    let mut stop = shutdown.subscribe();
+    tokio::spawn(async move {
+      tokio::select! {
+        _ = stop.changed() => (),
+        _ = crate::availability::monitor(&s) => (),
+      }
+    });
+  }
   // Questions whose asking ended without withdrawing them, now and then.
   {
     let s = shared.clone();
@@ -6485,6 +6495,8 @@ pub(crate) enum Question {
     round: bool,
     joins: bool,
   },
+  /// Cached power source and charge for a paired dashboard.
+  Power,
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -6498,6 +6510,7 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
     Ok(Question::Interrupt(thread)) => crate::elsewhere::answer_interrupt(s, &thread),
     Ok(Question::Runs) => crate::elsewhere::answer_runs(s).await,
     Ok(Question::Cpu) => crate::cpu::answer(s).await,
+    Ok(Question::Power) => crate::availability::answer(s),
     Ok(Question::InFlight(thread)) => crate::elsewhere::answer_in_flight(s, &thread),
     Ok(Question::Press { thread, set, item }) => {
       crate::elsewhere::answer_press(s, &thread, &set, item).await

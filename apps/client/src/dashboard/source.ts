@@ -1,7 +1,8 @@
 // The built-in dashboard's source (design §2.10): the node's live state through
 // the apps bridge (`stitch.live`, `/_stitch/live/*`), kept current by its change
-// events. Read-only but for loose ends' check and dismiss, the only POSTs the
-// node takes from the dashboard: no approvals answered, no schedules moved, no
+// events. Read-only but for loose ends' check and dismiss and a node's
+// availability (./availability), the only POSTs the node takes from the
+// dashboard: no approvals answered, no schedules moved, no
 // auto-handling set here (any local process could imitate this page).
 import { signal } from "@preact/signals";
 import { setSource, threads } from "../home/source";

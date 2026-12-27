@@ -21,6 +21,7 @@ pub mod apns;
 pub mod apps;
 mod artefacts;
 pub mod auth;
+mod availability;
 pub mod browser;
 pub mod chat;
 mod checkout;
