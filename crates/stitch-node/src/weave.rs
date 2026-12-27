@@ -2702,6 +2702,19 @@ pub(crate) fn fail_start(
   }
   publish(s, root, draft)?;
   deliver(s);
+  if let Some(parent) = assignment.refs.first("reports-to") {
+    let owner = {
+      let index = s.state().index.lock().expect("index lock");
+      index
+        .record(&parent.id)?
+        .map(|r| runner_in(&index, &parent.id, &r.node))
+        .unwrap_or_else(|| a.node.clone())
+    };
+    if owner != node.as_str() {
+      let s = s.clone();
+      tokio::spawn(async move { nudge(&s, &owner, None).await });
+    }
+  }
   Ok(())
 }
 
@@ -3263,12 +3276,6 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     index: &state.index,
     blobs: &state.blobs,
   };
-  if let Some(c) = &continues
-    && chat::inherited_from_ready(&ctx, c).is_err()
-  {
-    // Not synced yet: the next sync brings it.
-    return Ok(());
-  }
   if state
     .index
     .lock()
@@ -3282,7 +3289,58 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     .as_ref()
     .map(|c| c.thread.clone())
     .or_else(|| to.clone());
-  let at = near.as_ref().map(|t| s.thread_place(t)).transpose()?;
+  if !s
+    .detached
+    .claimed
+    .lock()
+    .expect("claimed lock")
+    .insert(a.id.to_string())
+  {
+    return Ok(());
+  }
+  let failed = |e: Error, permanent: bool| {
+    let (first, tries) = {
+      let mut failures = s.detached.start_failures.lock().expect("failures lock");
+      let entry = failures
+        .entry(a.id.to_string())
+        .or_insert((Timestamp::now(), 0));
+      entry.1 += 1;
+      *entry
+    };
+    let error = if permanent || give_up_start(first, tries, Timestamp::now()) {
+      match fail_start(s, &root, a, &thread, &e.to_string()) {
+        Ok(()) => {
+          s.detached
+            .start_failures
+            .lock()
+            .expect("failures lock")
+            .remove(a.id.as_str());
+          return Err(Error::Config(format!(
+            "{e}; given up after {tries} tries, its spawner told"
+          )));
+        }
+        Err(write) => write,
+      }
+    } else {
+      e
+    };
+    // Retry on a later pass, including if the report could not be written.
+    s.detached
+      .claimed
+      .lock()
+      .expect("claimed lock")
+      .remove(a.id.as_str());
+    Err(error)
+  };
+  if let Some(c) = &continues
+    && let Err(e) = chat::inherited_from_ready(&ctx, c)
+  {
+    return failed(e, false);
+  }
+  let at = match near.as_ref().map(|t| s.thread_place(t)).transpose() {
+    Ok(at) => at,
+    Err(e) => return failed(e, false),
+  };
   // The place it was spawned for, as it is here now; gone since it was
   // asked (or never asked: its spawner could not reach this node), it
   // works where it would have without, and is told so.
@@ -3309,15 +3367,6 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     }
     None => (at, None),
   };
-  if !s
-    .detached
-    .claimed
-    .lock()
-    .expect("claimed lock")
-    .insert(a.id.to_string())
-  {
-    return Ok(());
-  }
   let fixer = crate::selfimprove::Ticket::read(&record).is_some()
     || to
       .as_ref()
@@ -3369,64 +3418,18 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
   // cap, one at a time, the issue's attempts), or not started at all.
   let fix = crate::selfimprove::Ticket::read(&record);
   if let Some(t) = &fix {
-    let refused = if crate::issues::find(s, t.issue.as_str()).is_err() {
-      // Its issue not synced here yet: the next pass, once it is.
-      Some(None)
-    } else {
-      crate::selfimprove::admit(s, t, &thread)
-        .await
-        .err()
-        .map(Some)
-    };
-    match refused {
-      None => {}
-      Some(None) => {
-        s.detached
-          .claimed
-          .lock()
-          .expect("claimed lock")
-          .remove(a.id.as_str());
-        return Ok(());
-      }
-      Some(Some(e)) => {
-        fail_start(s, &root, a, &thread, &e.to_string())?;
-        return Err(e);
-      }
+    if let Err(e) = crate::issues::find(s, t.issue.as_str()) {
+      return failed(e, false);
+    }
+    if let Err(e) = crate::selfimprove::admit(s, t, &thread).await {
+      return failed(e, true);
     }
   }
   if let Err(e) = crate::detached::start(s, spec).await {
     if let Some(t) = &fix {
       crate::selfimprove::release(s, t, &thread, &e.to_string());
     }
-    // Tried again at the next pass (a provider's token not refreshed yet,
-    // a place being cloned); failing for `START_GIVE_UP`, it is given up,
-    // its spawner told why, rather than "starting" there for ever.
-    let first = {
-      let mut failures = s.detached.start_failures.lock().expect("failures lock");
-      let entry = failures
-        .entry(a.id.to_string())
-        .or_insert((Timestamp::now(), 0));
-      entry.1 += 1;
-      *entry
-    };
-    if give_up_start(first.0, first.1, Timestamp::now()) {
-      fail_start(s, &root, a, &thread, &e.to_string())?;
-      s.detached
-        .start_failures
-        .lock()
-        .expect("failures lock")
-        .remove(a.id.as_str());
-      return Err(Error::Config(format!(
-        "{e}; given up after {} tries, its spawner told",
-        first.1
-      )));
-    }
-    s.detached
-      .claimed
-      .lock()
-      .expect("claimed lock")
-      .remove(a.id.as_str());
-    return Err(e);
+    return failed(e, false);
   }
   s.detached
     .start_failures
@@ -6077,7 +6080,97 @@ mod tests {
     assert!(note.contains("12h48m ago, and held until now"), "{note}");
   }
 
-  /// Starts a local node with a home record root for `wait` tests.
+  #[tokio::test]
+  async fn missing_inherited_blob_retries_then_reports_once() {
+    let (_dir, node, s, root) = test_wait_node().await;
+    crate::keys::set(&s.data, "anthropic", "sk-test", crate::keys::Store::File).unwrap();
+    let st = s.state();
+    let me = st.node.clone();
+    let parent = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::THREAD, Author::user(me.clone())).unwrap(),
+    );
+    let ctx = ChatContext {
+      node: &me,
+      root: &root,
+      index: &st.index,
+      blobs: &st.blobs,
+    };
+    let attachment = stitch_records::Attachment {
+      hash: stitch_records::BlobHash::of(b"missing"),
+      bytes: 7,
+      name: None,
+      media_type: "image/png".into(),
+    };
+    let _ = chat::failed_before_call(
+      &ctx,
+      &parent,
+      "user",
+      "look",
+      &[attachment],
+      Error::Config("offline".into()),
+    );
+    let segment = chat::line_to(&ctx, &parent, None)
+      .unwrap()
+      .segments
+      .last()
+      .unwrap()
+      .header
+      .segment
+      .clone();
+    let child = RecordId::random(Timestamp::now(), &me);
+    let draft = Draft::new(kinds::ASSIGNMENT, Author::user(me.clone()))
+      .unwrap()
+      .field("node", me.as_str())
+      .unwrap()
+      .field("thread", child.as_str())
+      .unwrap()
+      .field("model", "anthropic/test")
+      .unwrap()
+      .field("goal", "look")
+      .unwrap()
+      .field("wake", false)
+      .unwrap()
+      .reference("reports-to", Ref::to(parent.clone()))
+      .unwrap()
+      .reference("continues", Ref::to(parent.clone()))
+      .unwrap()
+      .field("continues_at", segment.as_str())
+      .unwrap();
+    let a = publish_for_test(&s, &root, draft);
+    claim_all(&s).await;
+    assert!(st.index.lock().unwrap().record(&child).unwrap().is_none());
+    assert!(!s.detached.claimed.lock().unwrap().contains(a.as_str()));
+    s.detached
+      .start_failures
+      .lock()
+      .unwrap()
+      .get_mut(a.as_str())
+      .unwrap()
+      .0 = Timestamp::now() - jiff::SignedDuration::from_secs(601);
+    claim_all(&s).await;
+    assert!(!assignment_failed(&s, &a));
+    claim_all(&s).await;
+    assert!(assignment_failed(&s, &a));
+    assert!(
+      start_failure(&s, &child)
+        .unwrap()
+        .contains("attachment(s) not on this node")
+    );
+    s.detached.claimed.lock().unwrap().clear();
+    claim_all(&s).await;
+    let reports = st
+      .index
+      .lock()
+      .unwrap()
+      .sources(kinds::REPORT, "reports-to", &parent, None)
+      .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].fields["wake"], false);
+    node.stop().await.unwrap();
+  }
+
   async fn test_wait_node() -> (
     tempfile::TempDir,
     crate::NodeHandle,

@@ -2546,7 +2546,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       &detached_meta,
     )?;
   }
-  let (tx, rx) = oneshot::channel::<RecordId>();
+  let (tx, rx) = oneshot::channel::<Result<RecordId>>();
   let s2 = s.clone();
   let (serial, registered, listed) = registration(s, &id);
   let limits = loop_limits(
@@ -2570,7 +2570,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       .as_ref()
       .is_some_and(|a| crate::weave::assignment_cancelled(&s2, a))
     {
-      let _ = tx.send(id);
+      let _ = tx.send(Ok(id));
       return;
     }
     let steer = chat::Steer::open();
@@ -2595,7 +2595,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
     let since = jiff::Timestamp::now();
     let (start, selection, post_clone_context) = if pre_published {
       if let Some(tx) = tx.take() {
-        let _ = tx.send(id.clone());
+        let _ = tx.send(Ok(id.clone()));
       }
       // A cancel written right after the record was published before this
       // task registered: honour it without asking to clone.
@@ -2704,7 +2704,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
         if let ChatEvent::Thread(t) = e {
           thread = Some(t.clone());
           if let Some(tx) = tx.take() {
-            let _ = tx.send(t);
+            let _ = tx.send(Ok(t));
           }
         } else if let Some(t) = &thread {
           live.event(t.as_str(), &e);
@@ -2712,10 +2712,14 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       };
       crate::heap::on_heap(|| chat::send(&ctx, input, &*tools, &mut on_event)).await
     };
-    // Failed before it was written: told of all the same, and reported.
-    if let Some(tx) = tx.take() {
-      let _ = tx.send(id.clone());
-      thread = Some(id.clone());
+    // No publication event: there is no thread to report on. The caller
+    // (for a remote spawn, the assignment's claimant) owns the failure.
+    if let Some(tx) = tx {
+      let error = result
+        .err()
+        .unwrap_or_else(|| Error::Protocol("no detached thread published".into()));
+      let _ = tx.send(Err(error));
+      return;
     }
     if let Some(t) = thread {
       let midway = goes_on_compacted(
@@ -2750,10 +2754,8 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
     }
   });
   register(s, &listed, serial, task.abort_handle());
-  let thread = rx
-    .await
-    .map_err(|_| Error::Protocol("the detached thread did not start".into()))?;
-  Ok(thread)
+  rx.await
+    .map_err(|_| Error::Protocol("the detached thread did not start".into()))?
 }
 
 /// Whether a loop's result is a model call refused as too long for its
