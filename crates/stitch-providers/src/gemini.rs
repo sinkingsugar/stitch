@@ -553,8 +553,8 @@ impl Gemini {
           let mut signed = false;
           for c in &m.content {
             match c {
-              Content::Text(t) if t.is_empty() => {}
-              Content::Text(t) => parts.push(json!({"text": t})),
+              Content::Text(t) | Content::Developer(t) if t.is_empty() => {}
+              Content::Text(t) | Content::Developer(t) => parts.push(json!({"text": t})),
               // Gemini takes HEIC and HEIF as well: the type the bytes say.
               Content::Image { media_type, data } => parts.push(json!({
                 "inlineData": {

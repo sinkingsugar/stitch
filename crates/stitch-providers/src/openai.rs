@@ -160,12 +160,23 @@ impl OpenAiCompat {
         _ => out.push(json!({"role": "system", "content": s})),
       }
     }
+    let developer_role = self.base_url.starts_with("https://api.openai.com/");
     for m in &crate::lift_images(&r.messages) {
       let mut parts = Vec::new();
       let mut calls = Vec::new();
+      let flush_user = |parts: &mut Vec<Value>, out: &mut Vec<Value>| {
+        if !parts.is_empty() {
+          out.push(json!({"role": "user", "content": std::mem::take(parts)}));
+        }
+      };
       for c in &crate::portable(&m.content) {
         match c {
           Content::Text(t) => parts.push(json!({"type": "text", "text": t})),
+          Content::Developer(t) if m.role == Role::User && developer_role => {
+            flush_user(&mut parts, &mut out);
+            out.push(json!({"role": "developer", "content": t}));
+          }
+          Content::Developer(t) => parts.push(json!({"type": "text", "text": t})),
           Content::Image { media_type, data } => parts.push(json!({
             "type": "image_url",
             "image_url": {"url": format!("data:{media_type};base64,{}", B64.encode(data))},
@@ -874,5 +885,32 @@ mod tests {
       args,
       [r#"{"thread":"t1"}"#, r#"{"_raw":"{\"thread\": \"t"}"#]
     );
+  }
+
+  #[test]
+  fn developer_content_goes_as_developer_role_on_openai_only() {
+    let r = Request::new(
+      "gpt-5",
+      vec![Message::user(vec![
+        Content::Developer("Updated rules".into()),
+        Content::Text("go".into()),
+      ])],
+    );
+    let (openai_body, _) =
+      OpenAiCompat::new("https://api.openai.com/v1", Some("k".into())).body(&r);
+    let msgs = openai_body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert_eq!(msgs[0]["role"], "developer");
+    assert_eq!(msgs[0]["content"], "Updated rules");
+    assert_eq!(msgs[1]["role"], "user");
+    assert_eq!(msgs[1]["content"][0]["text"], "go");
+
+    let (compat_body, _) =
+      OpenAiCompat::new("http://127.0.0.1:11434/v1", Some("k".into())).body(&r);
+    let compat = compat_body["messages"].as_array().unwrap();
+    assert_eq!(compat.len(), 1, "{compat:?}");
+    assert_eq!(compat[0]["role"], "user");
+    assert_eq!(compat[0]["content"][0]["text"], "Updated rules");
+    assert_eq!(compat[0]["content"][1]["text"], "go");
   }
 }

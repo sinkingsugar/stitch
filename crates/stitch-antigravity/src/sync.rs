@@ -480,7 +480,7 @@ pub fn text_of(content: &[Content]) -> String {
   let mut parts = Vec::new();
   for c in content {
     match c {
-      Content::Text(t) => parts.push(t.clone()),
+      Content::Text(t) | Content::Developer(t) => parts.push(t.clone()),
       Content::Image { media_type, .. } => parts.push(format!("[an image ({media_type})]")),
       Content::Document {
         media_type, name, ..

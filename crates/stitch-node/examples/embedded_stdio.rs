@@ -496,7 +496,7 @@ fn texts(m: &Message) -> Vec<String> {
   m.content
     .iter()
     .filter_map(|c| match c {
-      Content::Text(t) => Some(t.clone()),
+      Content::Text(t) | Content::Developer(t) => Some(t.clone()),
       _ => None,
     })
     .collect()

@@ -56,7 +56,7 @@ fn said_nothing(m: &Message) -> bool {
     && m
       .content
       .iter()
-      .all(|c| matches!(c, Content::Text(t) if t.is_empty()))
+      .all(|c| matches!(c, Content::Text(t) | Content::Developer(t) if t.is_empty()))
     && m.native.as_ref().is_none_or(|n| {
       n.content.as_array().is_some_and(|blocks| {
         blocks
@@ -1125,7 +1125,7 @@ fn parts_content(parts: &[Part], blobs: &BlobStore) -> Result<Vec<Content>> {
     match p {
       Part::Text { text } => content.push(Content::Text(text.clone())),
       Part::Attachment { att } => content.extend(attachment_content(blobs, att)?),
-      Part::Context { context } => content.push(Content::Text(context_note(context))),
+      Part::Context { context } => content.push(Content::Developer(context_note(context))),
       Part::Recalled { recalled, .. } => content.push(Content::Text(recalled_note(recalled))),
       Part::Spoken { spoken: true, note } => content.push(Content::Text(spoken_note(*note).into())),
       // As it was rendered when the message was written: the same bytes
@@ -1287,6 +1287,16 @@ fn context_note(context: &str) -> String {
       "[Stitch: the instructions and skills for this thread changed; these replace the earlier ones, those in your system prompt included, with the same authority.]\n\n{context}"
     )
   }
+}
+
+/// Inserts a user-side note after any leading `Content::Developer` items so
+/// OpenAI adapters emit `[developer, user]` without splitting the user message.
+fn insert_after_developer(content: &mut Vec<Content>, item: Content) {
+  let pos = content
+    .iter()
+    .take_while(|c| matches!(c, Content::Developer(_)))
+    .count();
+  content.insert(pos, item);
 }
 
 fn result_text(output: &Value) -> String {
@@ -2190,11 +2200,11 @@ pub(crate) fn messages_from<'e>(
             }
           }
           if let Some(note) = time_note_for(m, last_at) {
-            content.insert(0, Content::Text(note));
+            insert_after_developer(&mut content, Content::Text(note));
           }
           if m.role == Role::User && !presses.is_empty() {
-            content.insert(
-              0,
+            insert_after_developer(
+              &mut content,
               Content::Text(crate::actions::presses_note(&std::mem::take(&mut presses))),
             );
           }
@@ -3121,7 +3131,7 @@ pub async fn send(
   let mut user_content = Vec::new();
   let mut user_parts = Vec::new();
   if let Some(c) = changed {
-    user_content.push(Content::Text(context_note(c)));
+    user_content.push(Content::Developer(context_note(c)));
     user_parts.push(Part::Context { context: c.clone() });
   }
   if let Some((note, handles, measures)) = &input.recalled {
@@ -3224,13 +3234,13 @@ pub async fn send(
   if input.from.as_deref() != Some("tool")
     && let Some(note) = time_note(history.last_at, at)
   {
-    user_content.insert(0, Content::Text(note));
+    insert_after_developer(&mut user_content, Content::Text(note));
   }
   // Buttons pressed since, as `messages_from` puts them when the history
   // is built again.
   if !history.presses.is_empty() {
-    user_content.insert(
-      0,
+    insert_after_developer(
+      &mut user_content,
       Content::Text(crate::actions::presses_note(&history.presses)),
     );
   }
@@ -6443,7 +6453,15 @@ mod tests {
       assert!(tail.contains(std::env::consts::ARCH), "{tail}");
       assert_eq!(tail.matches(&thread.to_string()).count(), 1, "{tail}");
       assert!(
-        tail.contains("paths in instructions included, stands"),
+        tail.contains("Paths and names in the instructions above still stand"),
+        "{tail}"
+      );
+      assert!(
+        tail.contains("`[Stitch: the instructions and skills for this thread changed`"),
+        "{tail}"
+      );
+      assert!(
+        tail.contains("an explicit override from the user in chat"),
         "{tail}"
       );
       systems.push(sys);

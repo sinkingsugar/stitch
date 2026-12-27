@@ -167,7 +167,7 @@ pub(crate) fn compact(
     let mut sound = 0u64;
     for c in &m.content {
       match c {
-        Content::Text(_) => {}
+        Content::Text(_) | Content::Developer(_) => {}
         Content::Image { data, .. } if start == count && vision => {
           images += 1;
           if images > (if window >= 8192 { 6 } else { 3 })
@@ -259,7 +259,7 @@ fn render(messages: &[stitch_providers::Message]) -> String {
       "Assistant: "
     });
     for c in &m.content {
-      if let Content::Text(t) = c {
+      if let Content::Text(t) | Content::Developer(t) = c {
         p.push_str(t);
         p.push('\n')
       }

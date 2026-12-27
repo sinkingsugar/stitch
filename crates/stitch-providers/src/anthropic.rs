@@ -154,7 +154,7 @@ impl Anthropic {
 
   fn content_json(c: &Content) -> Value {
     match c {
-      Content::Text(t) => json!({"type": "text", "text": t}),
+      Content::Text(t) | Content::Developer(t) => json!({"type": "text", "text": t}),
       // `portable` made it a note already.
       Content::File { .. } => json!({"type": "text", "text": crate::unreadable(c)}),
       Content::Image { media_type, data } => json!({

@@ -277,6 +277,31 @@ async fn fork_with(
     Draft::new(kinds::THREAD, Author::user(state.node.clone()))?.body(format!("# {headed}\n"));
   if stay_room {
     draft = draft.field("room", true)?.field("titled", true)?;
+  } else if spec.summarize
+    && (original.field_str("system").is_some() || original.field_str("system_prompt").is_some())
+  {
+    // Compaction / summarized fork replaces the history prefix anyway, so
+    // keeping a stale system prompt buys no prompt cache and cements obsolete
+    // AGENTS.md rules. Rebuild fresh for Stitch-generated and app prompts;
+    // preserve a locally readable custom non-Stitch prompt as-is.
+    let custom = original.field_str("app_name").is_none()
+      && s.embedded.is_none()
+      && matches!(
+        crate::chat::system_of(&ctx, &original),
+        Ok(Some(ref old)) if !old.contains("\n# This node\n- name: ")
+      );
+    if custom {
+      draft = crate::chat::with_system_of(draft, &original)?;
+    } else {
+      let start = s.start_dir(&place, None, Some(&spec.thread));
+      let selection = s.selection(&place, start.as_deref(), Some(&spec.thread));
+      let context = s.context(&place, start.as_deref(), &selection, Some(&spec.thread));
+      let fresh = match original.field_str("app_name") {
+        Some(name) => crate::apps::threads::system_prompt(name, &context),
+        None => s.system_prompt(original.field_bool("detached") == Some(true), &context),
+      };
+      draft = crate::chat::with_system(&state.blobs, draft, &fresh)?;
+    }
   } else {
     // Named, not read: the blob may be on another node only (design §5,
     // milestone 4: a phone's fork of a thread a Mac started).
@@ -324,6 +349,7 @@ async fn fork_with(
       &root,
       &place,
       folder.as_ref(),
+      spec.summarize,
     ) {
       crate::delete::purge_one(s, &record.id).await;
       return Err(e);
@@ -672,8 +698,8 @@ fn transcript_entries(messages: &[Message]) -> Vec<String> {
     };
     for c in &m.content {
       out.push(match c {
-        Content::Text(t) if t.trim().is_empty() => continue,
-        Content::Text(t) => format!("[{who}]: {t}"),
+        Content::Text(t) | Content::Developer(t) if t.trim().is_empty() => continue,
+        Content::Text(t) | Content::Developer(t) => format!("[{who}]: {t}"),
         Content::ToolCall { name, input, .. } => format!("[{who} called {name}]: {input}"),
         Content::ToolResult {
           output, is_error, ..
@@ -814,7 +840,7 @@ pub(crate) fn content_tokens(content: &[Content]) -> u64 {
   content
     .iter()
     .map(|c| match c {
-      Content::Text(t) => text(t.len()),
+      Content::Text(t) | Content::Developer(t) => text(t.len()),
       Content::ToolCall { id, name, input } => {
         tool(id.len() + name.len() + input.to_string().len())
       }
@@ -843,7 +869,7 @@ fn summary_input_bound(messages: &[Message]) -> u64 {
     .fold(SUMMARY_SYSTEM.len() as u64, |total, m| {
       let content = m.content.iter().fold(64u64, |n, c| {
         n.saturating_add(match c {
-          Content::Text(t) => t.len() as u64,
+          Content::Text(t) | Content::Developer(t) => t.len() as u64,
           Content::ToolCall { id, name, input } => {
             (id.len() + name.len() + input.to_string().len()) as u64
           }

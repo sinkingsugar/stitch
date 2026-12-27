@@ -44,6 +44,11 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
   Text(String),
+  /// Harness-authored developer instructions injected mid-conversation (e.g.,
+  /// changed `AGENTS.md` / skills). OpenAI adapters send it with
+  /// `role: "developer"` so strict instruction-hierarchy models rank it at the
+  /// same privilege tier as `instructions`; other adapters send it as text.
+  Developer(String),
   /// Image bytes; providers take PNG, JPEG, GIF and WebP.
   Image {
     media_type: String,
@@ -207,7 +212,7 @@ impl Response {
       .content
       .iter()
       .filter_map(|c| match c {
-        Content::Text(t) => Some(t.as_str()),
+        Content::Text(t) | Content::Developer(t) => Some(t.as_str()),
         _ => None,
       })
       .collect()

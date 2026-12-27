@@ -4659,6 +4659,7 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
 /// Copies `from_room`'s roster and policy onto a newly forked or compacted
 /// room `to_room`, spawning fresh participant threads matching each member's
 /// model, mode, tools/skills, node pin and muted state.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn clone_room_state(
   s: &Arc<Shared>,
   from_room: &RecordId,
@@ -4667,6 +4668,7 @@ pub(crate) fn clone_room_state(
   root: &stitch_store::RecordRoot,
   place: &crate::place::Place,
   folder: Option<&Value>,
+  fresh_system: bool,
 ) -> Result<()> {
   let (src_members, pol, room_taint) = {
     let index = s.state().index.lock().expect("index lock");
@@ -4714,21 +4716,26 @@ pub(crate) fn clone_room_state(
       if guest {
         draft = draft.field("guest", true)?;
       }
-      // Reuse the source participant's system prompt reference when present
-      // (works even when its blob is on another node only), else build fresh.
-      let raw = s
-        .thread_place(&src)
-        .ok()
-        .and_then(|(r, _)| r.read_record(&src).ok());
+      // Compaction / summarized fork replaces the history prefix, so rebuild a
+      // fresh system prompt from current instructions; plain forks reuse the
+      // source participant's reference to preserve the prompt cache (and work
+      // even when the blob lives only on another node).
+      let raw = (!fresh_system)
+        .then(|| {
+          s.thread_place(&src)
+            .ok()
+            .and_then(|(r, _)| r.read_record(&src).ok())
+        })
+        .flatten();
       if let Some(raw) = raw
         .as_ref()
         .filter(|r| r.field_str("system").is_some() || r.field_str("system_prompt").is_some())
       {
         draft = chat::with_system_of(draft, raw)?;
       } else {
-        let start = s.start_dir(place, None, Some(&id));
-        let selection = s.selection(place, start.as_deref(), Some(&id));
-        let context = s.context(place, start.as_deref(), &selection, Some(&id));
+        let start = s.start_dir(place, None, Some(&src));
+        let selection = s.selection(place, start.as_deref(), Some(&src));
+        let context = s.context(place, start.as_deref(), &selection, Some(&src));
         draft = chat::with_system(&s.state().blobs, draft, &s.system_prompt(false, &context))?;
       }
     }

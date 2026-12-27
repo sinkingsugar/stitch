@@ -76,6 +76,9 @@ impl Responses {
     let mut input = Vec::new();
     // A host's client-side video tool offered: a video's note points to it.
     let watches = r.tools.iter().any(|t| t.name == READ_VIDEO);
+    // OpenAI and Codex honor `role: "developer"` items in `input` at the same
+    // hierarchy tier as `instructions`; xAI/Grok falls back to `"user"`.
+    let developer_role = !self.grok && !self.base_url.contains("x.ai");
     for (mi, m) in messages.iter().enumerate() {
       if m.role == Role::Assistant
         && let Some(items) = native_for(m, KIND, &r.model).and_then(Value::as_array)
@@ -115,6 +118,11 @@ impl Responses {
         for c in &crate::portable(std::slice::from_ref(original)) {
           match c {
             Content::Text(text) => parts.push(json!({"type": if m.role == Role::User {"input_text"} else {"output_text"}, "text":text})),
+            Content::Developer(text) if m.role == Role::User && developer_role => {
+              flush(&mut parts, &mut input);
+              input.push(json!({"role": "developer", "content": [{"type": "input_text", "text": text}]}));
+            }
+            Content::Developer(text) => parts.push(json!({"type": if m.role == Role::User {"input_text"} else {"output_text"}, "text":text})),
             Content::File {..} => parts.push(json!({"type":"input_text", "text":crate::unreadable(c)})),
             Content::Image {media_type, data} => parts.push(json!({"type":"input_image", "image_url":format!("data:{media_type};base64,{}",B64.encode(data))})),
             Content::Document {media_type, name, data} => parts.push(json!({"type":"input_file", "filename":name.as_deref().unwrap_or("document.pdf"), "file_data":format!("data:{media_type};base64,{}",B64.encode(data))})),
@@ -1143,5 +1151,39 @@ mod tests {
         )
         .is_err()
     );
+  }
+
+  #[test]
+  fn developer_content_goes_as_developer_role_on_openai_and_user_on_grok() {
+    let r = Request::new(
+      "gpt-5",
+      vec![Message::user(vec![
+        Content::Developer("Updated AGENTS.md".into()),
+        Content::Text("go".into()),
+      ])],
+    );
+    let openai = Responses::new("https://api.openai.com/v1", "k".into());
+    let body = openai.body(&r);
+    let items = body["input"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0]["role"], "developer");
+    assert_eq!(items[0]["content"][0]["type"], "input_text");
+    assert_eq!(items[0]["content"][0]["text"], "Updated AGENTS.md");
+    assert_eq!(items[1]["role"], "user");
+    assert_eq!(items[1]["content"][0]["text"], "go");
+
+    let codex = Responses::codex("t".into(), "acct".into());
+    let codex_items = codex.body(&r)["input"].as_array().unwrap().clone();
+    assert_eq!(codex_items.len(), 2, "{codex_items:?}");
+    assert_eq!(codex_items[0]["role"], "developer");
+    assert_eq!(codex_items[1]["role"], "user");
+
+    let mut grok = Responses::new("https://api.x.ai/v1", "k".into());
+    grok.grok = true;
+    let grok_items = grok.body(&r)["input"].as_array().unwrap().clone();
+    assert_eq!(grok_items.len(), 1, "{grok_items:?}");
+    assert_eq!(grok_items[0]["role"], "user");
+    assert_eq!(grok_items[0]["content"][0]["text"], "Updated AGENTS.md");
+    assert_eq!(grok_items[0]["content"][1]["text"], "go");
   }
 }

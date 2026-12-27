@@ -21,15 +21,23 @@ async fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
   let seen = Arc::new(Mutex::new(Vec::new()));
   let log = seen.clone();
   tokio::spawn(async move {
-    for response in responses {
-      let (mut sock, _) = listener.accept().await.unwrap();
+    let mut responses = responses.into_iter();
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else {
+        break;
+      };
       let mut buf = Vec::new();
       let mut chunk = [0u8; 65536];
+      let mut is_get = false;
       loop {
         let n = sock.read(&mut chunk).await.unwrap();
+        if n == 0 {
+          break;
+        }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
           let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+          is_get = head.starts_with("get ");
           let len: usize = head
             .lines()
             .find_map(|l| {
@@ -41,13 +49,28 @@ async fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
             let n = sock.read(&mut chunk).await.unwrap();
             buf.extend_from_slice(&chunk[..n]);
           }
-          log
-            .lock()
-            .unwrap()
-            .push(serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap());
+          if !is_get {
+            log
+              .lock()
+              .unwrap()
+              .push(serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap());
+          }
           break;
         }
       }
+      if is_get {
+        let body = r#"{"data":[]}"#;
+        let reply = format!(
+          "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+          body.len()
+        );
+        sock.write_all(reply.as_bytes()).await.unwrap();
+        sock.shutdown().await.unwrap();
+        continue;
+      }
+      let Some(response) = responses.next() else {
+        break;
+      };
       sock.write_all(response.as_bytes()).await.unwrap();
       sock.shutdown().await.unwrap();
     }
@@ -427,4 +450,176 @@ async fn a_spoken_message_asks_for_a_reply_to_read_aloud() {
     .find(|e| e.who == "you" && e.typed == "thanks")
     .unwrap();
   assert!(!typed.spoken);
+}
+
+fn responses_answer(text: &str) -> String {
+  sse(vec![
+    (
+      "response.output_text.delta",
+      json!({"type": "response.output_text.delta", "delta": text}),
+    ),
+    (
+      "response.completed",
+      json!({
+        "type": "response.completed",
+        "response": {
+          "status": "completed",
+          "model": "gpt-5",
+          "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}],
+          "usage": {"input_tokens": 20, "output_tokens": 5}
+        }
+      }),
+    ),
+  ])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changed_instructions_use_developer_role_on_responses_and_refresh_on_compaction() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let home = d.join("home");
+  let app = d.join("app");
+  std::fs::create_dir_all(&home).unwrap();
+  std::fs::create_dir_all(&app).unwrap();
+  assert!(
+    Command::new("git")
+      .args(["init", "-q"])
+      .current_dir(&app)
+      .status()
+      .unwrap()
+      .success()
+  );
+  std::fs::write(
+    app.join("AGENTS.md"),
+    "Local only: no pushes, no other repositories.\n",
+  )
+  .unwrap();
+
+  let (base, sent) = serve(vec![
+    responses_answer("one"),
+    responses_answer("two"),
+    responses_answer("summary of earlier work"),
+    responses_answer("three"),
+  ])
+  .await;
+  let data = d.join("data");
+  let mut c_cfg = Config {
+    node: Some("mbp".into()),
+    discovery: Some("local".into()),
+    sync_interval_secs: Some(0),
+    default_model: Some("openai/gpt-5".into()),
+    quick_model: Some("openai/gpt-5".into()),
+    threads: Some(stitch_node::config::ThreadSettings {
+      titles: Some(false),
+      ..Default::default()
+    }),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
+    ..Config::default()
+  };
+  c_cfg.providers.insert(
+    "openai".into(),
+    ProviderConfig {
+      kind: "responses".into(),
+      base_url: Some(base.clone()),
+      ..ProviderConfig::default()
+    },
+  );
+  c_cfg.save(&data).unwrap();
+  keys::set(&data, "openai", "sk-test", Store::File).unwrap();
+  let root = RecordRoot::init(&home, "home".parse().unwrap(), Role::Home).unwrap();
+  Index::open(&data.join("index.sqlite"))
+    .unwrap()
+    .refresh(&root)
+    .unwrap();
+
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  let Reply::ChatDone { thread, .. } = c.chat(&chat(None, "hello", &app), |_| None).await.unwrap()
+  else {
+    panic!("expected ChatDone");
+  };
+
+  // Replace the obsolete AGENTS.md rule mid-thread.
+  std::fs::write(
+    app.join("AGENTS.md"),
+    "Work locally by default; cross-project work allowed when asked.\n",
+  )
+  .unwrap();
+  c.chat(&chat(Some(&thread), "updated?", &app), |_| None)
+    .await
+    .unwrap();
+
+  // Compact the thread: the compacted successor must rebuild its system prompt
+  // fresh so the obsolete rule is no longer carried in `instructions`.
+  let Reply::Forked(compacted) = c
+    .request(&Request::Fork {
+      thread: thread.clone(),
+      upto: None,
+      last: Some(0),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  c.chat(&chat(Some(&compacted), "go", &app), |_| None)
+    .await
+    .unwrap();
+
+  {
+    let bodies = sent.lock().unwrap();
+    // Turn 1: initial instructions contain the old rule and user-override clause.
+    let first_sys = bodies[0]["instructions"].as_str().unwrap();
+    assert!(first_sys.contains("no other repositories"), "{first_sys}");
+    assert!(
+      first_sys.contains("an explicit override from the user in chat"),
+      "{first_sys}"
+    );
+
+    // Turn 2: updated instructions arrive as a `role: "developer"` input item,
+    // ahead of the user message, not inside `role: "user"`.
+    let second_input = bodies[1]["input"].as_array().unwrap();
+    let dev = second_input
+      .iter()
+      .find(|item| item["role"] == "developer")
+      .expect("updated instructions sent as role: developer");
+    let dev_text = dev["content"][0]["text"].as_str().unwrap();
+    assert!(
+      dev_text.starts_with("[Stitch: the instructions and skills for this thread changed"),
+      "{dev_text}"
+    );
+    assert!(
+      dev_text.contains("cross-project work allowed"),
+      "{dev_text}"
+    );
+    let last_item = second_input.last().unwrap();
+    assert_eq!(last_item["role"], "user");
+    assert_eq!(last_item["content"][0]["text"], "updated?");
+
+    // Turn 3 (after compaction; bodies[2] is the summary call): the compacted
+    // thread's `instructions` were rebuilt fresh and no longer contain the old rule.
+    let after_sys = bodies[3]["instructions"].as_str().unwrap();
+    assert!(
+      after_sys.contains("cross-project work allowed"),
+      "{after_sys}"
+    );
+    assert!(
+      !after_sys.contains("no other repositories"),
+      "compaction must not carry stale AGENTS.md rules: {after_sys}"
+    );
+  }
+
+  assert!(matches!(
+    c.request(&Request::Stop).await.unwrap(),
+    Reply::Ok
+  ));
+  node.wait().await.unwrap();
 }

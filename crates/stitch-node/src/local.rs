@@ -549,7 +549,7 @@ fn chat_request(
       }
       let c = &stitch_providers::portable(std::slice::from_ref(original))[0];
       match c {
-        Content::Text(t) => parts.push(lp::Part::Text { text: t.clone() }),
+        Content::Text(t) | Content::Developer(t) => parts.push(lp::Part::Text { text: t.clone() }),
         Content::Image { media_type, data } if sees && skip > 0 => {
           skip -= 1;
           parts.push(lp::Part::Text {
