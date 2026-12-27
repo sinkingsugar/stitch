@@ -2160,11 +2160,15 @@ pub(crate) fn reply_from(msgs: &[Msg]) -> (String, Vec<Attachment>) {
 /// recently active room whose roster lists a thread of its chain (issue
 /// 2026-12-03T095305Z-gamer-7k6i). That scan runs only without `in_room`.
 pub(crate) fn room_of(s: &Shared, thread: &RecordId) -> Option<(RecordId, String)> {
-  let chain: Vec<RecordId> = crate::fork::lineage(s, thread)
-    .into_iter()
-    .chain(std::iter::once(thread.clone()))
-    .collect();
   let index = s.state().index.lock().expect("index lock");
+  // Back to the thread first compacted too (the one the roster and
+  // `in_room` name; `fork::lineage` only goes forward), with `thread`
+  // itself last, a newer sibling compaction having taken its place going
+  // forward or not (issue 2026-12-24T153734Z-gamer-63a6).
+  let mut chain = index.compaction_lineage(thread);
+  if !chain.contains(thread) {
+    chain.push(thread.clone());
+  }
   let marked: Option<RecordId> = chain.iter().rev().find_map(|t| {
     index
       .record(t)

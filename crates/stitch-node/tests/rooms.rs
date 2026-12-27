@@ -865,16 +865,34 @@ async fn a_participants_reply_to_a_report_reaches_the_room() {
 /// capped by `hop_cap`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_woken_participants_mentions_trigger_a_handoff_round() {
+  woken_mentions_hand_off(false).await;
+}
+
+/// The same after the participant's thread was compacted: the roster and
+/// `in_room` still name the thread it was compacted from (issue
+/// 2026-12-24T153734Z-gamer-63a6).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compacted_participants_woken_mentions_trigger_a_handoff_round() {
+  woken_mentions_hand_off(true).await;
+}
+
+async fn woken_mentions_hand_off(compacted: bool) {
   let spawn = format!(
     "TOOL:spawn:{}",
     json!({"goal": "Check the build.", "model": "anthropic/claude-haiku-5-5", "tools": false})
   );
   let woken = "All done. @sonnet @haiku please review.";
+  let mut opus_says = vec![spawn.as_str(), "On it."];
+  let mut plain_says = vec!["Build green.", woken];
+  if compacted {
+    opus_says.insert(0, "Hello.");
+    plain_says.insert(0, "Summary: hellos.");
+  }
   let s = scripts(&[
-    ("opus", &[&spawn, "On it."]),
+    ("opus", &opus_says),
     ("sonnet", &["LGTM. @opus go ahead."]),
     ("haiku", &["Looks good to me too."]),
-    ("plain", &["Build green.", woken]),
+    ("plain", &plain_says),
   ]);
   let (base, seen) = serve(s).await;
   let node = Node::start(&base).await;
@@ -896,6 +914,26 @@ async fn a_woken_participants_mentions_trigger_a_handoff_round() {
   )
   .await;
   let r = info["room"].as_str().unwrap().to_owned();
+  if compacted {
+    say(&mut c, &r, "@opus hello.").await;
+    let thread = info["participants"][0]["thread"]
+      .as_str()
+      .unwrap()
+      .to_owned();
+    let forked = c
+      .request(&Request::Fork {
+        thread,
+        upto: None,
+        last: Some(1),
+        no_attachments: false,
+        no_tools: false,
+        summarize: true,
+        as_chat: false,
+      })
+      .await
+      .unwrap();
+    assert!(matches!(forked, Reply::Forked(_)), "{forked:?}");
+  }
   say(&mut c, &r, "@opus kick off a check and ask the room.").await;
   assert_eq!(of(&seen, "sonnet").len(), 0, "not addressed in round 1");
   assert_eq!(of(&seen, "haiku").len(), 0, "not addressed in round 1");
@@ -933,11 +971,12 @@ async fn a_woken_participants_mentions_trigger_a_handoff_round() {
     haiku_u.contains("[Sonnet · anthropic/claude-sonnet-5-5]: LGTM. @opus go ahead."),
     "{haiku_u}"
   );
+  let opus_calls = 2 + usize::from(compacted);
   // Give a brief moment to be sure @opus is not woken past hop_cap.
   tokio::time::sleep(Duration::from_millis(300)).await;
   assert_eq!(
     of(&seen, "opus").len(),
-    2,
+    opus_calls,
     "hop_cap = 2 exhausted by @sonnet + @haiku; @opus must not run again"
   );
   node.stop().await;
