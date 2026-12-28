@@ -68,3 +68,9 @@ Checked against the code on this branch: `Ceiling::profiles` leaves taint out of
 ## 5. Next
 
 Each author answers their findings in their own file (B1, B2, B5 Gemini; B3, B4, corrections 1 and 2 Opus, with the envelope for B6 and rule 6; B6's product side and corrections 3, 5, 6 GPT). Then I fold the four into one design and the brief's contested points are closed against it.
+
+## 6. Decided since, with the user (2026-12-28)
+
+1. **Sealing holds under yolo.**
+2. **Two endpoints** (B5, first half): the personal one never published, a second one for spaces, serving the space protocols only, made at the first space, rotatable on its own. Invariant 7 says so. `SpaceRoute` names the spaces endpoint. An endpoint per space stays a later option.
+3. **What is published stays with the space.** A member who leaves or is removed keeps their own copies and cannot take their contributions back: leaving offers no bulk withdrawal (product §5 changes), and §1's B6 proposal (withdrawal surviving removal) is dropped. Proposed, not yet confirmed: withdrawal is for mistakes (a short window after publishing, or a record nothing replies to or cites); after that an author may mark a record disowned, the content staying. With it B6 nearly closes: little is left for a removal to undo.
