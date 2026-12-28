@@ -36,7 +36,7 @@ struct Header {
 
 `{ salt: [u8; 32], bytes }`, stored and fetched apart from the header; at most 64 KiB, larger content being a blob the payload names with its hash and size.
 
-- With `epoch = 0`: `hash = blake3::derive_key("stitch space payload 1", salt ‖ bytes)`, `len` the length of `bytes`. The salt is random per record: a header left after a withdrawal cannot be used to test a guess at what it said.
+- With `epoch = 0`: `hash = blake3::derive_key("stitch space payload 1", salt ‖ bytes)`, `len` the length of `bytes`. The salt is random per record: a header left after an erasure cannot be used to test a guess at what it said.
 - **Blob hashes stay in the payload, not the header**, for the same reason: they are unsalted.
 - `replies_to`, `supersedes`, `disputes`, `derived_from`, the claimed time and the commit concerned are payload fields. `after` says what the writer had seen, never that they agree with it.
 - A payload may say that a private source exists. What the source is stays on the author's nodes.
@@ -61,7 +61,7 @@ The range gives the class, so an older build knows whose word a kind it has neve
 |---|---|---|
 | 1–63 | Contribution | Any member. It says something and changes nothing else |
 | 64–95 | The author's act on their own record (64 = `withdraw`) | The `member` of the record it names |
-| 96–127 | The space's act (policy, promotion, projects) | Whom the roster lets, at the `roster` it names |
+| 96–127 | The space's act (policy, promotion, projects, `erase`, `restore`) | Whom the roster lets, at the `roster` it names |
 | others | None | Nobody: kept so the chain holds, no effect |
 
 `product.md` assigns the numbers in 1–63 and 65–127. An unknown kind is kept, relayed and shown as "written by a newer version", with no effect. **There is no class for what is a member's alone** (approvals, grants, thread mode, deletions, budget, trusted devices), and none may be added.
@@ -81,11 +81,17 @@ v1 writes `epoch = 0` and does not read others (the header is kept, the content 
 4. **A removal pins a tip hash per log.** Only the pinned entry and its ancestors stay; a log it does not name keeps nothing. Removals made without knowledge of each other keep what all of them cover, until a roster entry that has them all as ancestors states the pins anew **(new: the last clause)**.
    - **Taking a power from a member who stays pins their logs too (new)**, for the space's acts alone (§5): only those up to the pins count. Otherwise a member who is no longer an admin goes on naming the old roster head and acts under it for ever: rule 2 forbids going back, not staying.
 5. **A device revocation ends a log; it does not erase it.** Entries past its pin that others already hold stay, marked as disowned by their author. Otherwise a member could rewrite what others built on by "losing" a device.
-6. **A fork closes the log and hides nothing.** Its records stay, marked. A device restored from a backup forks honestly: it starts a new log under a new delegation.
-7. **A withdrawal is checked against `member`, not `log`**, holds whichever arrives first, and cannot be withdrawn. The payload, its salt and the blobs only it names are dropped; the header stays. This is cooperative: a member who kept a copy has it.
+6. **A fork marks the log and hides nothing.** Every branch stands, marked. What ends a forked log is its member's device revocation, with a pin; a node may stop fetching it meanwhile, which is local and changes no view. A device restored from a backup forks honestly: it starts a new log under a new delegation.
+7. **The author hides, the space erases (proposed after review; waits for the user's yes).** What is published stays with the space (decided 2026-12-28), and a mistake must still go.
+   - `withdraw` is the author's, checked against `member`, not `log`, and holds whichever arrives first. The target is folded away for everyone at once: out of search, recall, triage and a newcomer's fetch. Its bytes stay where they are.
+   - `erase` is the space's act (96–127), by an admin **other than the record's author**; where the author is the only admin, any other member; alone in a space, the author. Then the payload, its salt and the blobs only it names are dropped, and the header stays. It stands by itself, so it is also how an admin takes down what should not be there, under their name.
+   - `restore` is the space's act too, by the same people: a withdrawal it names no longer hides. A restore and an erase that do not know of each other: erased.
+   - So a member who withdraws everything and leaves has hidden it until someone restores it, and destroyed nothing. If their removal pins earlier than the withdrawals, these never stood, and nothing was lost by it.
+   - Erasing is cooperative: a member who kept a copy has it.
+   - What remains of the review's B6: an admin's `erase` cut off by a later pin on that admin no longer stands, and some nodes have dropped the bytes. The pinning admin's node lists such erasures, to be made again under their own name.
 8. **A blob is served only if it entered this space's own blob store**, by this node's publication or from this space's peers. That a hash is held elsewhere on the node counts for nothing and is never said.
 
-A reader can therefore tell four states apart: content **here**, **not fetched yet**, **unavailable** (nobody reached has it) and **withdrawn** (a valid `withdraw` names it).
+A reader can therefore tell these states apart: content **here**, **not fetched yet**, **unavailable** (nobody reached has it), **withdrawn** (hidden by its author) and **erased** (by the space, naming who).
 
 ## 8. Size
 

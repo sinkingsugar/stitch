@@ -34,6 +34,7 @@ Scoping each query is possible. But `index.rs` and `purge.rs` have about 50 `SEL
   payloads/         by record
   blobs/            this space's own BlobStore
   index.sqlite      derived: rebuilt from the rest
+<data>/sealed/<space>/   my own sealed threads (§3.7)
 ```
 
 - **A crate of its own, `stitch-space`**, which does not depend on `stitch-store`'s `Index` or `RecordRoot`. Its record is a `SpaceRecord` with a `RecordHash`; there is no conversion to `Record`, `IndexedRecord` or `RecordId`. It never becomes one of `NodeState::roots()`, so record sync, purging, schedules, grants and settings do not see it. `BlobStore` is reused with a directory of its own.
@@ -41,20 +42,29 @@ Scoping each query is possible. But `index.rs` and `purge.rs` have about 50 `SEL
 - **What is mine about a space stays mine**, as ordinary records in my home workspace: that I am in it, what I have seen, muted, adopted, approved for publication, and the private sources of what I published. These sync between my nodes as today and never enter the space.
 - **My own nodes** replicate a space through the space protocol like any member's, never through `stitch/node/*`. So there is one path in, with one set of checks.
 - **Not writable by a sandboxed shell**: `spaces/` is not among `DATA_WRITABLE` (`stitch-node/sandbox.rs`), and must not be added. **Not readable either**: otherwise any thread could `cat` a peer's text and skip the seal. That needs the masking of §3.4 in every sandboxed session. A session outside the sandbox (yolo, `outside: true`) still reads it; said in §5.
-- **Leaving** is removing one directory, after the user has chosen what to keep.
+- **Nor read through the node:** a confined caller on the node's socket (`peer::confined`) is refused a space's text and a sealed thread's transcript. Otherwise `stitch show` in an ordinary thread's shell is the `cat` just closed.
+- **Leaving** is removing `spaces/<space>`, after the user has chosen what to keep; their sealed threads are a separate choice (§3.7).
 
 The cost: a blob in both a space and a project is stored twice, and a search over everything asks several indexes.
 
 ### 1.3 Limits, so that a member cannot fill a disk
 
-Counted per member and per space, on each node, before anything is fetched (the header gives the payload's size). Defaults to be tuned, all settable by the member for their own node:
+Counted per member and per space, on each node, before anything is fetched (the header gives the payload's size). Defaults to be tuned, all settable by the member for their own node.
+
+**The daily limits are on what is new, not on what was there.** Otherwise a newcomer would wait 50 days for 10,000 records of one author.
+
+- **Backlog** is everything up to the tips the welcome carried when this node joined. It is fetched at once, under the per-space total alone, newest payloads first, members in turn. It is searchable as it lands and never announced as news. Its headers come first and whole: 10,000 are about 2.2 MB.
+- **New** is what is past those tips. The daily allowance **accrues while a node is away**, up to 60 days, so someone back from two months off catches up at once and a flood of one day still meets one day's limit.
+- The tips are the inviter's word and only decide this node's pace. A lie changes no view, and costs at most the per-space total.
+- Memory takes the backlog in the background, newest first; text search does not wait for it.
 
 | | Default |
 |---|---|
-| Payloads fetched unasked | 32 MiB per member per day |
+| Payloads fetched unasked, new | 32 MiB per member per day |
 | Kept per member | 512 MiB, headers and checkpoints included |
 | Blobs | never unasked above 1 MiB each |
-| Records shown and handed to triage and memory | 200 per member per day; the rest wait, counted |
+| Records shown as new and handed to triage and memory | 200 per member per day; the rest wait, counted |
+| Everything of one space | 4 GiB |
 
 Past a limit the node stops fetching from that member's logs, says so once, and goes on from the same place later. Nothing is refused for ever, so members still converge. These are each node's own; no member can raise another's.
 
@@ -77,7 +87,7 @@ For a log `(m, l)`, in this order:
 3. **The roster it names** is known, and `m` is a member at it. Not known yet: *waiting*.
 4. **Removals of `m`** in the current roster. The entry stands only if, for each, it is the pinned tip of `l` or an ancestor of it. A log a removal does not name keeps nothing.
 5. **Revocations of the device** by `m`. Past the pin: it stands, marked *disowned*.
-6. **Forks.** Every branch that passes 1–5 stands, marked *forked*. No branch is chosen: choosing would let the order of arrival, or the forger, decide.
+6. **Forks.** Every branch that passes 1–5 stands, marked *forked*, and goes on standing as it grows, until its member revokes that device with a pin. No branch is chosen: choosing would let the order of arrival, or the forger, decide.
 
 If this node does not hold the pinned tip yet, entries it cannot place are *waiting* and hidden, until the headers from the tip backwards arrive.
 
@@ -86,12 +96,14 @@ If this node does not hold the pinned tip yet, entries it cannot place are *wait
 | Act | Counts when |
 |---|---|
 | A contribution, and its `supersedes`, `disputes`, `replies_to` | The entry stands. These are the author's statements: superseding someone's decision shows a disagreement beside it, it does not hide it |
-| `withdraw` | The entry stands, and its `member` is the target's `member` |
+| `withdraw` (hides) | The entry stands, and its `member` is the target's `member` |
+| `erase` (drops the bytes), `restore` | As a space's act, by an admin who is not the target's author (envelope §7, rule 7, proposed) |
 | The space's acts | The entry stands; its author had the power at the roster it names; and, if the power was taken since, the entry is within the pins of that change |
 | Admission, removal, roles | Trust statements only, never a log entry |
 | Anything about a member's own node | Never. No kind exists for it |
 
 - **Two acts of the space that do not know of each other** (two policies written offline): both stand, and are shown as unresolved until one supersedes both. Meanwhile, for a policy the node applies, **the stricter value holds**.
+- **No rule here uses time.** "Withdrawal within an hour" cannot be computed: the view has no clock, and a time is its author's claim. "Unless someone cites it" can, but it blocks the case that matters most, a key posted by mistake and a reply saying so, and a citation arriving late would bring back what was dropped.
 - **A withdrawn record's place in a thread stays**, so replies to it still make sense.
 
 ### 2.4 Removal, for the member who was offline
@@ -123,10 +135,11 @@ So the rule must be the node's, hold whoever typed the turn, and leave a shell t
 **A thread is sealed from the moment a peer's text is about to enter its context**, by any path: a tool that reads the space, an attached scope, recall from the space, a sealed thread's report. The node seals first, then returns the text.
 
 - **It holds in every turn**, the user's own included, and **yolo does not lift it**: yolo is the user's trust in their own agent, and here someone else is speaking.
+- **To one space.** A sealed thread reads that space only; reading a second is refused, saying to start another thread. Otherwise a thread is a pipe from one space to another.
 - **It never comes off.** To go on without it, the user starts a thread from a brief they have read (§3.6).
 - **It is not a setting that can be written off.** A thread is sealed if its transcript holds a peer's text, or a local list the node keeps outside `DATA_WRITABLE` names it. Either is enough; no record unseals.
 - **Sessions already running are outside the box.** They are started again inside it, as sessions already are when the sandbox mode changes (design §2.3). If one has a program running, the read is refused, saying so.
-- **It marks what is derived.** A sealed thread's digests, memory and report are peer-derived: kept with the space's memory, never recalled unasked in a private thread. A thread it spawns is born sealed. A report from a sealed thread seals its parent.
+- **It marks what is derived.** A sealed thread's transcript, digests and report are peer-derived, and are stored apart (§3.7); its memory is kept with the space's, never recalled unasked in a private thread. A thread it spawns is born sealed. A report from a sealed thread seals its parent.
 - The user's own records are not a peer's text: reading what I published does not seal.
 
 ### 3.3 What a sealed thread can do
@@ -153,7 +166,7 @@ An "always" answer is not offered on these. The usual job (read, fix, build, tes
 
 What the box has: the project's working copy (§3.5) writable; system programs and toolchains read-only; package caches read-only with a private writable layer over them; a temporary directory and a home of its own, empty. What it lacks: the user's home, the node's data directory, other checkouts, the network, and the sockets of the node, the SSH agent, the session bus and containers. The environment is built from a short list, not inherited.
 
-- **Linux:** user, mount, network, PID and IPC namespaces made by the shell helper, then Landlock as today. Landlock alone cannot do it: it only allows, and an existing comment in `confine` notes that connecting to the node's socket stays allowed. Identity v2 already plans a mount namespace per session (§2.6, step 5, custody); nothing in `stitch-shell` makes one yet. Tried by hand on one Linux 7.3 machine: an unprivileged user namespace had no network and a masked data directory. Some distributions turn unprivileged user namespaces off.
+- **Linux:** user, mount, network, PID and IPC namespaces made by the shell helper, then Landlock as today. Landlock alone cannot do it: it does not cut the network, and an existing comment in `confine` notes that connecting to the node's socket stays allowed. Identity v2 already plans a mount namespace per session (§2.6, step 5, custody); nothing in `stitch-shell` makes one yet. Tried by hand on one Linux 7.3 machine: an unprivileged user namespace had no network and a masked data directory. Some distributions turn unprivileged user namespaces off.
 - **macOS:** a Seatbelt profile that denies by default instead of allowing. Two limits: loopback cannot be told apart from the machine's own services, so it is denied unless the user allows it for the project; and there is no overlay, so caches are copied (copy-on-write).
 - **Where neither can be had** (no namespaces, a phone): the thread has **no shell**, and says why. The Linux guest (§2.32) is the likely answer there, but it reaches the network and the LAN today, so it needs a mode without them first.
 
@@ -168,6 +181,17 @@ A sealed thread does not write the user's checkout. A build script it changed wo
 ### 3.6 The other way: a brief
 
 For work that needs what the box lacks, a sealed reader thread reads the space and writes a brief. The user reads it, edits it and starts an ordinary thread from it; the text is then the user's own message. This is the only way peer text enters an unsealed thread, and it is as good as the reading. The brief is plain text, short enough to be read whole, and hidden or control characters are shown.
+
+### 3.7 Where a sealed thread is kept
+
+Its transcript holds the peer's text word for word. In `home` or `projects` it would be readable by every shell, writable by sandboxed ones, and in `index.sqlite`, which is both.
+
+- **A store of its own, `<data>/sealed/<space>/`**: a record root, a blob store and an index of its own. Masked and not writable exactly as `spaces/`. These are my records, written by my node, so they use the ordinary types; no peer's record is ever in it.
+- **From the moment of sealing.** What was said before stays where it was, having no peer text in it. Segments, attachments, tool outputs, digests, the open journal and a title made after it go to the sealed store. The ordinary index keeps a stub: the thread's ID, its space, that it is sealed, and the title it had or "Sealed thread".
+- **To my other nodes** by record sync, as a kind of repository of its own that is offered only to a node that says it masks it. An older build is never sent one, rather than storing it in the open. A node not in the space can hold it; the seal is on the thread, wherever it goes on.
+- **Reading it** from another thread (`read_thread`, a scope, a digest) is a peer's text: it seals the reader. A room with a sealed participant would be sealed too; until rooms are designed for spaces, a sealed thread cannot join one.
+- **On leaving** the space the user chooses: keep the archive (the default: it is their private reasoning) or delete it. Kept, it stays masked and out of recall, and going on with one of its threads is still sealed.
+- **What is not covered:** the diff taken out (§3.5) and the brief (§3.6) are ordinary from then on. The user read them; that is the crossing.
 
 ## 4. The traces
 
@@ -202,22 +226,24 @@ Time claims decide nothing in any row. **The window is real:** until C hears of 
 
 *500 records an hour, each as large as allowed.*
 
-- **Headers and payloads:** 500 × (4 KiB + 64 KiB) ≈ 33 MiB an hour. The 32 MiB daily limit is met in the first hour; then nothing more is fetched from that member that day. Honest records are far smaller: 500 of 2 KiB are about 1 MiB.
+- **Headers and payloads:** 500 × (4 KiB + 64 KiB) ≈ 33 MiB an hour. The 32 MiB daily limit is met in the first hour (a node back after a month has a month's, and is then limited as the others); then nothing more is fetched from that member that day. Honest records are far smaller: 500 of 2 KiB are about 1 MiB.
 - **A checkpoint per record** adds about 1.7 MiB an hour of traffic if each is sent apart. Only the newest is kept, and signature checks count against the member's limit too.
 - **A log of millions of headers:** each is authenticated by the hash before it is stored, so it counts against that member's share. Reaching it stops that log, and nobody else's.
 - **Model spend: none.** No path leads from an arriving record to a paid turn; `stitch-space` has no access to providers or to starting turns.
 - **Memory and triage** see 200 records of that member a day. How they are weighed is Gemini's part.
 - **People:** one line saying that the member is over the limit, with mute and, for an admin, remove.
-- **Many members made by one admin** multiply the limits. A per-space total (default 4 GiB) bounds that.
+- **Many members made by one admin** multiply the limits. The per-space total bounds that.
+- **To a newcomer the flood is backlog.** It is bounded by the per-space total, taken in turn with the other members' records, and never announced. An admin who has removed the flooder has cut it from the newcomer's view altogether.
 
 ## 5. The worst a legitimate member can do
 
 - **Lie**, plausibly and at length. Signatures say who said it. This is the main risk and no store fixes it.
-- **Keep everything** they ever read, after withdrawal and after removal.
+- **Keep everything** they ever read, after erasure and after removal.
+- **Hide all they wrote** before leaving, until someone restores it. Not destroy it.
 - **Fork their log** to tell two members different things. It is proven and shown as soon as the two compare; until then it is not.
 - **Hijack a sealed thread** of mine: waste my tokens on work I started, spoil its working copy, write a misleading diff or brief.
 - **Fill their share** of my disk, once.
-- **As an admin:** remove others with early pins, cutting their history from everyone's view. The record of who did it stays, and the content can be published again by those who hold it.
+- **As an admin:** erase what others wrote, or remove them with early pins, cutting their history from everyone's view. The record of who did it stays, and the content can be published again by those who hold it.
 
 They cannot, by anything they put in a space: change or delete a record outside it, read a file or a blob not published there, start a turn, spend my money unasked, run code outside the box, or act as another member.
 
@@ -231,13 +257,16 @@ They cannot, by anything they put in a space: change or delete a record outside 
 
 Each lands with its tests; none needs the ones after it to be useful.
 
-1. **Masking** `identity/`, `node.key`, credentials and `spaces/` in every sandboxed session (the mount namespace on Linux, Seatbelt on macOS). Worth having without spaces.
+1. **Masking** `identity/`, `node.key`, credentials, `spaces/` and `sealed/` in every sandboxed session. Worth having without spaces.
+   - **The mechanism exists:** `Sandbox::unreadable`, used for a fixer's credentials: Seatbelt on macOS, Landlock on Linux by granting everything beside the hidden paths (`readable_beside`). So this is a list of paths, and works wherever Landlock does.
+   - **On Linux it has a price for ordinary threads**, written on that field: directories above a hidden path cannot be listed (`ls ~` fails), and what appears in them later is not readable in a running session. A mount namespace hides without either, so it is preferred where it can be made, with Landlock's way as the fallback.
 2. **`stitch-space`:** the envelope, the chain, checkpoints, `view`, the store. No network. Tests: the order property, by generated histories with forks, removals, revocations and withdrawals; each row of §4.2; a crate-graph check that `stitch-store`'s index is not reachable.
 3. **The box**, with trace 1 as a test: a scripted hostile "model" tries every step of §4.1, and more: sockets, `/proc`, links out of the working copy, a poisoned cache.
 4. **Sealing**, the file tools' path list, the asks of §3.3, the working copy and taking work out.
-5. **Reading a space from a thread**, only once 1–4 hold. Until then the clients can show a space to people, which is safe.
+5. **The sealed store** (§3.7), before any thread can be sealed for real.
+6. **Reading a space from a thread**, only once 1–5 hold, and once a trial has counted the questions a real sealed job asks (review §3.4). Until then the clients can show a space to people, which is safe.
 
-So a space **people** can use needs steps 1 and 2 with Gemini's protocol. A space **agents** can read needs all five.
+So a space **people** can use needs steps 1 and 2 with Gemini's protocol. A space **agents** can read needs all six.
 
 ## 7. Open
 
