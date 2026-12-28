@@ -63,6 +63,7 @@ The answer to a prompt injection in a colleague's text, and the costliest part.
 
 - **`withdraw`** is the author's: the record is hidden at once for everyone (search, recall, triage, a newcomer's fetch). Its bytes stay.
 - **`erase`** is another member's acceptance: an admin other than the author; any other member when the author is the only admin. Then the bytes go. **`restore`** undoes a withdrawal, by the same people. An admin may also erase what others wrote, under their own name.
+- **Alone in a space, the author erases their own.** That ends with the first admission of someone else, which pins the founder's logs (`solo_pins`): a solo erasure counts only at or before those pins, so a device that still thinks its member alone erases nothing afterwards, and the rule of two holds from then on, even if the space is one member again.
 - **A person accepts every erasure in v1**, in batches, on a screen that counts what looks unusual: how many are waiting, what share of all that member wrote is hidden or erased so far, how many are cited. The count is advice; only the signed `erase` decides, which every node reads alike. Automatic acceptance can come later as a member's node signing for them, with no change of format.
 - **Leaving** offers no bulk withdrawal. A member who hides everything and leaves has erased nothing. They keep their own copies, their private reasoning and, by default, their sealed threads as a hidden archive; the space's directory and its memory go from their devices.
 - Erasing is cooperative: a member who kept a copy has it. Nothing here promises otherwise.
@@ -73,8 +74,8 @@ Two milestones. Each step lands with its tests.
 
 **A. A space people can use** (no model needed, nothing sealed yet):
 
-1. **Masking** identity keys, credentials and the spaces' stores from every sandboxed shell, on the mechanism the fixer already uses. Worth having without spaces.
-2. **`stitch-space`**: the envelope, chains, checkpoints, the trust evaluation, the view, the store. No network. The order property by generated histories; every row of the offline-removal trace; a check that the node's index is not reachable from the crate.
+1. **Masking** Stitch's own secrets from every sandboxed shell: `identity/`, `node.key`, its credential, secret and sign-in files, and later the spaces' stores. Not the fixer's list, which also hides `~/.ssh` and the GitHub login and would break `git push` in ordinary threads. On Linux by a mount namespace: the fixer's Landlock way makes directories above a hidden path unlistable (`ls ~` fails), fine for a fixer and not for daily work; it stays the fallback where no namespace can be made. Worth having without spaces, and lands on main by itself. **It does nothing where shells run unsandboxed** (yolo): a light wrapper that hides only these files and restricts nothing else is a separate decision, after this step.
+2. **`stitch-space`**: first the envelope, the trust evaluation and the view, pure and tested on generated histories, before any storage (if the order property fails, that is the cheapest place to learn it); then chains on disk, checkpoints and the store. No network. The histories include departure, demotion and the solo erasure below from the first day. The order property by generated histories; every row of the offline-removal trace; a check that the node's index is not reachable from the crate.
 3. **The spaces endpoint, joining, sync.** Two nodes, then three with one offline: removal, a fork, a flood.
 4. **The product for people**, CLI then web client: make a space, the founding brief (drafted from the user's own threads, which seals nothing), the publication gate, invite and admit, read, search, reply, `attempt`, designate, withdraw, erase and restore, leave. Its test is the one GPT set: two laptops sync once, disconnect, models off, and the second can still find what failed, where and why.
 5. **Memory per space and triage**, where the encoder is installed.
@@ -100,7 +101,7 @@ In milestone A the friend of the first ten minutes searches and reads; their age
 Accepted by the user, 2026-12-28:
 
 1. **A person accepts every erasure in v1.**
-2. **A departure with no admin online** leaves entries past the member's own pins standing, marked disowned, until an admin seals the removal (so that pinning early wipes nothing). Until then a departed member's device could still write such entries; peers stop fetching from it, which is local.
+2. **A departure with no admin online** leaves entries past the member's own pins standing, marked disowned, until an admin seals the removal (so that pinning early wipes nothing). Such entries **can speak and not act** (corrected the same day): a post past the pins stands, disowned; a `withdraw`, an `erase` or any other act past them counts for nothing, for a departure and for a revoked device alike. Otherwise someone who left, or a stolen device already revoked, goes on hiding and erasing.
 3. **An admin's erasure cut off by a later pin on that admin** no longer stands while some nodes dropped the bytes; the pinning admin's node lists them to be made again. Rare, written down, accepted as it is.
 4. **Whether one question per sealed job is true** is answered by the trial of step 8, before reading from a thread ships.
 
