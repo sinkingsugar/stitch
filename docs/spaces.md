@@ -50,7 +50,7 @@ What does not fit, and is the work:
 4. **A space's records affect nothing outside that space, and the store enforces it**, not the protocol or the prompt. What is the user's alone is never read from a space: approvals, grants, thread mode, deletions, budget, trust of devices. Memory too: a space's text is observed by each member's own node into memory kept apart per space (no gist across the boundary, no unasked recall across it), and `memory` records do not sync between users.
 5. **Private content leaves only through a publication gate** the member sees, built on §2.31's redaction and leak scan. A thread working in a space recalls that space by default; private memory enters by promotion, as a copy.
 6. **Space sync is a protocol of its own**, apart from `stitch/node/*`: it carries that space's reconciliation and blobs and nothing else (no questions, no home workspace, no spawns, no screens, no services), so a fault in a space's trust cannot reach a personal node's calls.
-7. **A member's device list is not visible to other members**, nor their device names. Provenance that points at private material stays on the author's node; the published record says only that a private source exists (so its author can still find what they derived, and nobody else learns what it was).
+7. **A member's device names, node IDs and anything linkable across spaces are never visible to other members.** The number of logs a member publishes from in a space may be (reworded 2026-12-28: a log per publishing device is what tells an honest offline fork from equivocation). Provenance that points at private material stays on the author's node; the published record says only that a private source exists (so its author can still find what they derived, and nobody else learns what it was).
 8. **No server is required.** Two people with a laptop each can make and use a space; it then syncs when both are online, which is said. An always-on member node may hold the mail; a hosted one is optional, never assumed.
 9. **Personal first:** a space is useful with no agent running, and an agent is useful with no space.
 10. **Generic:** it works on a public build for any two unrelated users, with no operator provisioning (AGENTS.md).
@@ -105,6 +105,8 @@ Entries are judged on: the trust and authority model; the leak story; revocation
 | 5. Synthesis | One minimal plan for space v1, its steps and tests, what is left out and said |
 
 The synthesis becomes design §2.x and this file is replaced by the design.
+
+**As run** (decided 2026-12-28, with the user): the substrate is not competed on, the code constrains it. It is written in parts under `docs/spaces/`, each against one shared record envelope (`envelope.md`, first), reviewed against §3 and the six traces, then folded into one design. The competition is kept for the product round.
 
 ## 7. Later, and what v1 must not close off
 
