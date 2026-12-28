@@ -86,7 +86,7 @@ For a log `(m, l)`, in this order:
 2. **The chain.** From a checkpoint signed by that bundle back to `seq` 0 by exact `prev`, with roster heads only moving forward.
 3. **The roster it names** is known, and `m` is a member at it. Not known yet: *waiting*.
 4. **Removals of `m`** in the current roster. The entry stands only if, for each, it is the pinned tip of `l` or an ancestor of it. A log a removal does not name keeps nothing.
-5. **Revocations of the device** by `m`. Past the pin: it stands, marked *disowned*.
+5. **Revocations of the device** by `m`, and `m`'s departure. Past the pin: a contribution stands, marked *disowned*; an act (64–127) does not.
 6. **Forks.** Every branch that passes 1–5 stands, marked *forked*, and goes on standing as it grows, until its member revokes that device with a pin. No branch is chosen: choosing would let the order of arrival, or the forger, decide.
 
 If this node does not hold the pinned tip yet, entries it cannot place are *waiting* and hidden, until the headers from the tip backwards arrive.
@@ -260,9 +260,11 @@ They cannot, by anything they put in a space: change or delete a record outside 
 
 Each lands with its tests; none needs the ones after it to be useful.
 
-1. **Masking** `identity/`, `node.key`, credentials, `spaces/` and `sealed/` in every sandboxed session. Worth having without spaces.
+1. **Masking** in every sandboxed session: the node's own `identity/`, `node.key`, `credentials.toml`, `secrets.toml` and `oauth-*.json`, later `spaces/` and `sealed/`. Worth having without spaces.
+   - **Not the user's** `~/.ssh` or `~/.config/gh`, which a fixer's list has: ordinary threads push with them. The box (§3.4) hides those.
+   - **It does nothing under yolo**, whose shells have no sandbox.
    - **The mechanism exists:** `Sandbox::unreadable`, used for a fixer's credentials: Seatbelt on macOS, Landlock on Linux by granting everything beside the hidden paths (`readable_beside`). So this is a list of paths, and works wherever Landlock does.
-   - **On Linux it has a price for ordinary threads**, written on that field: directories above a hidden path cannot be listed (`ls ~` fails), and what appears in them later is not readable in a running session. A mount namespace hides without either, so it is preferred where it can be made, with Landlock's way as the fallback.
+   - **On Linux it has a price for ordinary threads**, written on that field: directories above a hidden path cannot be listed (`ls ~` fails), and what appears in them later is not readable in a running session. A mount namespace hides without either. So this step makes the namespace first, and what to do where it cannot be made (Landlock's way with its price, or no masking, said) is to be decided on a trial, not by default.
 2. **`stitch-space`:** the envelope, the chain, checkpoints, `view`, the store. No network. Tests: the order property, by generated histories with forks, removals, revocations and withdrawals; each row of §4.2; a crate-graph check that `stitch-store`'s index is not reachable.
 3. **The box**, with trace 1 as a test: a scripted hostile "model" tries every step of §4.1, and more: sockets, `/proc`, links out of the working copy, a poisoned cache.
 4. **Sealing**, the file tools' path list, the asks of §3.3, the working copy and taking work out.
