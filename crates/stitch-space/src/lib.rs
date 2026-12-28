@@ -15,6 +15,9 @@
 //! The same bytes in any order give the same space: that is the property
 //! the tests are built on (`tests/order.rs`).
 //!
+//! Where the design left a choice, the reading taken is in `READINGS.md`,
+//! beside this crate's manifest.
+//!
 //! Nothing here can be mistaken for one of the node's own records: the
 //! types are this crate's, and the node's store is not reachable from it
 //! (`tests/graph.rs`).

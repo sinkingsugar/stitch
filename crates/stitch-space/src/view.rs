@@ -24,8 +24,7 @@
 //! erasures and restores, and the power behind the space's other acts.
 //!
 //! Where the documents left a choice, the reading here is the one that
-//! lets less count; each is marked `Reading:` below and listed in the
-//! crate's notes.
+//! lets less count; each is listed in the crate's `READINGS.md`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -566,7 +565,7 @@ pub fn view_with(
       Ok((t, Some(of))) => {
         let author = of.member;
         let power = roster.power_at(&h.member, &h.roster);
-        // Reading: an erasure or a restore needs an admin (envelope §7
+        // READINGS.md 18: an erasure or a restore needs an admin (envelope §7
         // rule 7, store §2.3), not `can_act` alone (identity §1.2 lists
         // them under it).
         let admin = power
@@ -577,7 +576,7 @@ pub fn view_with(
           .admins_at(&h.roster)
           .is_some_and(|a| a.len() == 1 && a.contains(&author));
         if h.member != author {
-          // Reading: where the author is the only admin, another member
+          // READINGS.md 19: where the author is the only admin, another member
           // accepts an erasure the author asked for (a withdrawal that
           // counts), and does not erase on their own.
           let accepts = sole_admin && (!erase || withdrawn.values().any(|x| *x == t));
