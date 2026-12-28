@@ -14,6 +14,8 @@ Two friends making a game, two laptops, no server. Both are online.
 
 **Pass condition:** disconnect after sync. The second laptop can still answer *what failed, where, and why?* with a source I can open. Repeat with models off: search, reading, writing and following the reply still work. With only a phone, membership, review, publishing and approval work; building the game needs a suitable local execution environment. No promise of continuous availability.
 
+Before join, show **Your chosen name stays in the admission history, even after leaving. Members may recognise this device across spaces by its spaces address. Your personal address isn't shared.** New members default to `can_act = false`: they can post and reply but cannot name a project or designate a start post. The founder does those in this example.
+
 ## 2. Daily use
 
 A space opens on **Start here** (a designated post, if any), **Changed since I looked** and **Search**. Changes group under the record they concern; show corrections, disputes and unavailable sources before counting replies. Read position, filters, mutes and checkout bindings are mine. No read receipts. Show *Last sync with a member* and partial history separately; a successful sync with one peer doesn't establish completeness.
@@ -39,7 +41,9 @@ Assignments within [envelope §5](envelope.md#5-kinds). Other numbers reserved. 
 |---|---|
 | 1 `post` | Text, optionally titled. Also a reply, founding brief, proposal, test report or claimed decision. No classification required. |
 | 2 `attempt` | What was tried, conditions, observed result. Optional reproduction steps and commit. Indexed under *What we tried*, including negative results. |
-| 64 `withdraw` | One target hash, no free text. Author only, across logs. Irrevocable in the standing view; never targets another withdrawal. |
+| 64 `withdraw` | Author requests deletion of one contribution by hash, across logs. Hides it, retains bytes. |
+| 98 `erase` | Space act naming one contribution hash. Drops the body; preserves the audit trail. |
+| 99 `restore` | Space act naming one withdrawal hash. Cancels that hide only; never overrides an erase. |
 | 96 `project` | Create a space-local project label; the creation hash is its ID. A later act names that ID to rename or archive it. No path, URL, credentials or local project ID. |
 | 97 `designate` | Mark an exact contribution as `start_here` or `decision`, for the space or one project. May supersede earlier designations. Neither promotion into instructions nor proof that a claim is true. |
 
@@ -58,17 +62,21 @@ Contribution payloads may include project reference, claimed time, commit, attac
 
 **Trace 3, semantic leak.** A private founding draft mentions another client's launch month. The scan finds nothing. No bytes are offered to peers, even by hash. The reviewer removes the sentence; the old preview cannot authorise the edit. Test with a unique sentence and compare the receiver's entire payload and blobs, not just its rendered text. If the user approves the original, it leaks. No scanner recognises every confidential fact. Minimise the inputs and show the actual output. This gate governs space publication, not what a user independently sends to a model provider or commits to Git.
 
-## 5. Leaving after six months
+## 5. Deletion and leaving after six months
 
-**Review before leaving.** List my standing contributions and designations, their replies and known dependants. Default keep. Offer withdrawal while I'm still a member. For each selected target publish 64 through the gate. Show separately *local only*, *seen by a remaining member* and *included in the departure pins*. Check the last against the effective removal, not a timestamp or a delivery receipt. If nobody is reachable, offer to wait or stop locally with a warning that withdrawals may never reach the team. Do not claim a completed departure until the roster reflects it. Arrange a remaining administrator first if the team continues.
+**Request deletion** (64) hides my contribution on each node as soon as it sees the valid request, even if the body comes later. Keep the bytes but exclude them from search, agent context, triage and newcomer downloads. Show **Hidden · awaiting review** without excerpts. For a leaked credential, tell the author to rotate it now. Offline peers and anyone who kept a copy may still have it.
 
-**At the remaining member.** A valid withdrawal suppresses its target even if received first. Retain the header and withdrawal evidence; drop the target body, salt and uniquely referenced blobs. A citation shows **Withdrawn**, distinct from **Not fetched**, **Unavailable** and **Outside accepted history**. A reply still stands; if its parent link lived only in a dropped payload, don't reconstruct that link from private caches. Other people's quotations, independent publications, clones and backups aren't erased.
+**Review deletions** groups requests by author. Example: *14 pending · 140 of 170 known contributions hidden or erased to date · 12 pending targets cited by decisions · history incomplete*. Count distinct targets, not clicks. Flag even a single cited target, unusual volume or a high cumulative fraction; show others' replies too. These are local warnings, not accusations or authority checks. Never skip this screen for a batch. Bind approval to the exact selected hashes, not the queue; new arrivals are not included. Recommend human approval for each erase in v1, no automatic acceptance.
+
+**Erase** (98) or **Restore** (99) follows [envelope rule 7](envelope.md#7-rules-every-node-applies): another admin, or another member if the author is sole admin; only a solo member may self-erase. Show direct moderation without a request as such. Restore cancels a specific hide. A standing erase wins even against a concurrent restore: drop the body, salt and uniquely referenced blobs, keep headers and evidence. Show **Erased by …**, distinct from **Not fetched**, **Unavailable** and **Outside accepted history**. Replies and independent quotations survive. If a removal pin invalidates a hide, re-evaluate visibility. If it invalidates an erase, warn the removing admin before signing and list affected targets for fresh erasure; missing bytes may still exist elsewhere.
+
+**Leave** is not a deletion screen. Published work stays; pending requests are not accepted by departure. Remaining reviewers can restore a mass hide. Leaving or removal ends the ability to issue new requests. Show remaining admins and arrange succession before voluntary exit if needed. Distinguish locally stopped from departure known to peers. In a two-laptop test, hide every post then leave: the other person must still be able to restore every retained contribution without the departing laptop.
 
 **On my devices.** Stop serving and pulling on departure, cancel drafts' publication permissions and jobs scoped to the space, detach local bindings and purge the space cache and derived recall. Apply on offline devices when they learn of departure. My checkout, private reasoning and deliberately saved copies remain mine, including text already in transcripts. Keep affected transcripts readable as sealed archives, out of ambient recall and automatic continuation; start new work from a reviewed extract. Previously adopted local versions stay pinned, flagged *source unavailable*, with no updates or new grants. No remote uninstall.
 
 **Invalidate before rebuilding.** Maintain local dependencies from every generated summary, embedding, answer cache and gist to its actual input records, not merely the citations the model emitted. Private-plus-space work stays isolated too. On withdrawal or loss of standing, suppress dependent results transitively before the next query, then rebuild from remaining inputs. If coverage is uncertain disable the whole affected partition until rebuilt. A peer's separately published derivative is not a local cache: flag broken provenance where declared, never silently delete it. No recall guarantee extends to a member who kept a copy.
 
-**Review issue for synthesis:** a withdrawal can itself fall outside a later removal pin. The target's bytes may already be gone. Keep a local no-refetch marker for previously honoured withdrawals; show *Unavailable after history change*, not a fresh claim of verified withdrawal. A newcomer with a different history may still obtain a copy. Do not promise globally irreversible erasure.
+**Trace 5 in v1:** nothing from a space is installed or run as a skill or tool. Instructions in a post read by a model are still peer text: apply trace 1 before delivery, even under yolo. Testing adoption itself is deferred.
 
 ## 6. Remaining acceptance checks
 
