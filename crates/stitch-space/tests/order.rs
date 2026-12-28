@@ -1,0 +1,830 @@
+//! The design's main property (docs/spaces/store-authority-airlock.md
+//! §2.1): any order of delivery, any split into batches and any
+//! duplicates give the same view.
+//!
+//! Histories are generated from a seed (the workspace's way: a small
+//! seeded generator, no dependency): members admitted, removed and
+//! departed, admins added, demoted and removing each other (two and
+//! three), devices delegated and revoked, keys rotated, forks, entries
+//! past pins, logs nobody had seen, withdrawals, erasures and restores,
+//! the founder erasing alone before and after the first admission. What
+//! is generated is not always legitimate, on purpose: the view decides.
+//! A failure names its seed.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::{Bag, Item, Key, LogW, Reissue, World, key};
+use stitch_space::statement::Pins;
+use stitch_space::{
+  ActMark, Content, Hash, MemberId, RecordHash, Refused, Signed, Status, View, Waiting, kind,
+};
+
+/// SplitMix64: small, seeded, the same everywhere.
+struct Rng(u64);
+
+impl Rng {
+  fn next(&mut self) -> u64 {
+    self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = self.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+  }
+  fn below(&mut self, n: usize) -> usize {
+    (self.next() % n.max(1) as u64) as usize
+  }
+  fn chance(&mut self, percent: u64) -> bool {
+    self.next() % 100 < percent
+  }
+  fn pick<'a, T>(&mut self, v: &'a [T]) -> Option<&'a T> {
+    (!v.is_empty()).then(|| &v[self.below(v.len())])
+  }
+  fn shuffle<T>(&mut self, v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+      v.swap(i, self.below(i + 1));
+    }
+  }
+}
+
+struct Mem {
+  /// The first bundle: what admins and admissions name.
+  key: Key,
+  /// The current one: what signs delegations.
+  cur: Key,
+  id: MemberId,
+  seq: u64,
+  can_act: bool,
+  rotations: u64,
+  logs: Vec<usize>,
+}
+
+/// A history being made. It tracks what an honest writer would believe
+/// (the head, the admins), and now and then writes otherwise.
+struct Sim {
+  w: World,
+  rng: Rng,
+  mems: Vec<Mem>,
+  logs: Vec<LogW>,
+  owner: Vec<usize>,
+  /// Earlier states of logs: to fork from, and to pin at.
+  snaps: Vec<(usize, LogW)>,
+  heads: Vec<Hash>,
+  head: Hash,
+  admins: Vec<usize>,
+  posts: Vec<(RecordHash, usize)>,
+  withdrawals: Vec<RecordHash>,
+  solo: Option<Pins>,
+}
+
+impl Sim {
+  fn new(seed: u64) -> Sim {
+    let w = World::new(key(0));
+    let founder = Mem {
+      key: key(0),
+      cur: key(0),
+      id: w.founder,
+      seq: 0,
+      can_act: true,
+      rotations: 0,
+      logs: vec![],
+    };
+    let mut s = Sim {
+      head: w.genesis,
+      heads: vec![w.genesis],
+      w,
+      rng: Rng(seed),
+      mems: vec![founder],
+      logs: vec![],
+      owner: vec![],
+      snaps: vec![],
+      admins: vec![0],
+      posts: vec![],
+      withdrawals: vec![],
+      solo: None,
+    };
+    s.new_log(0);
+    s
+  }
+
+  fn new_log(&mut self, m: usize) -> usize {
+    let device = key(6 + self.logs.len() % 10);
+    let log = self.w.delegate(self.mems[m].cur, self.mems[m].id, device);
+    self.logs.push(log);
+    self.owner.push(m);
+    self.mems[m].logs.push(self.logs.len() - 1);
+    self.logs.len() - 1
+  }
+
+  /// The roster head an entry names: mostly the current one.
+  fn roster(&mut self) -> Hash {
+    match self.rng.below(100) {
+      0..=1 => Hash([self.rng.below(4) as u8; 32]),
+      2..=11 => *self.rng.pick(&self.heads).expect("the genesis"),
+      _ => self.head,
+    }
+  }
+
+  fn any_log(&mut self) -> usize {
+    self.rng.below(self.logs.len())
+  }
+
+  fn log_of(&mut self, m: usize) -> usize {
+    if self.mems[m].logs.is_empty() || self.rng.chance(4) {
+      return self.new_log(m);
+    }
+    *self.rng.pick(&self.mems[m].logs).expect("a log")
+  }
+
+  fn wrote(&mut self, li: usize) {
+    if self.rng.chance(35) {
+      self.snaps.push((li, self.logs[li].clone()));
+    }
+    if self.rng.chance(12) {
+      self.w.checkpoint(&self.logs[li]);
+    }
+  }
+
+  fn post(&mut self, li: usize) -> RecordHash {
+    let roster = self.roster();
+    let mut log = self.logs[li].clone();
+    let h = match self.rng.below(100) {
+      0..=2 => self.w.entry(&mut log, roster, 40, vec![1]),
+      3..=4 => self.w.entry(&mut log, roster, 300, vec![]),
+      5..=6 => self
+        .w
+        .entry_with(&mut log, roster, kind::POST, vec![2], |h| h.epoch = 1),
+      7..=9 => self.w.entry(&mut log, roster, kind::ATTEMPT, vec![3]),
+      _ => self.w.post(&mut log, roster),
+    };
+    self.logs[li] = log;
+    self.posts.push((h, self.owner[li]));
+    self.wrote(li);
+    h
+  }
+
+  fn act(&mut self, li: usize, kind: u16, target: RecordHash) -> RecordHash {
+    let roster = self.roster();
+    let mut log = self.logs[li].clone();
+    let h = self.w.act(&mut log, roster, kind, target);
+    self.logs[li] = log;
+    self.wrote(li);
+    h
+  }
+
+  /// Pins of `m`'s logs: tips, earlier states, a log left out.
+  fn pins(&mut self, m: usize) -> Pins {
+    let mut pins = Vec::new();
+    for li in self.mems[m].logs.clone() {
+      if self.rng.chance(12) {
+        continue;
+      }
+      let earlier: Vec<&LogW> = self
+        .snaps
+        .iter()
+        .filter(|(l, _)| *l == li)
+        .map(|(_, s)| s)
+        .collect();
+      let at = if self.rng.chance(40) && !earlier.is_empty() {
+        earlier[self.rng.below(earlier.len())].tip
+      } else {
+        self.logs[li].tip
+      };
+      match at {
+        Some((h, _)) => pins.push((self.logs[li].id, h)),
+        None if self.rng.chance(3) => pins.push((self.logs[li].id, RecordHash([5; 32]))),
+        None => {}
+      }
+    }
+    pins
+  }
+
+  fn admin_keys(&self, without: Option<usize>) -> Vec<Key> {
+    self
+      .admins
+      .iter()
+      .filter(|a| Some(**a) != without)
+      .map(|a| self.mems[*a].key)
+      .collect()
+  }
+
+  fn admit(&mut self, can_act: bool) -> Option<usize> {
+    if self.mems.len() >= 6 {
+      return None;
+    }
+    let who = key(self.mems.len());
+    let by = if self.rng.chance(92) {
+      self.admins[self.rng.below(self.admins.len())]
+    } else {
+      self.rng.below(self.mems.len())
+    };
+    // The first admission pins the founder's logs; later ones say the same.
+    let solo = match &self.solo {
+      Some(p) if self.rng.chance(85) => p.clone(),
+      Some(_) => vec![],
+      None => {
+        let p = self.pins(0);
+        self.solo = Some(p.clone());
+        p
+      }
+    };
+    let (by, head) = (self.mems[by].key, self.head);
+    self
+      .w
+      .admit_with(by, head, who, 1, can_act, |a| a.solo_pins = solo);
+    let m = self.mems.len();
+    self.mems.push(Mem {
+      key: who,
+      cur: who,
+      id: self.w.id(who),
+      seq: 1,
+      can_act,
+      rotations: 0,
+      logs: vec![],
+    });
+    self.new_log(m);
+    Some(m)
+  }
+
+  fn reissues(&mut self, members: &[usize], source: bool) -> Vec<Reissue> {
+    let genesis = self.w.genesis;
+    members
+      .iter()
+      .map(|m| {
+        let mem = &mut self.mems[*m];
+        mem.seq += 1;
+        (
+          mem.key,
+          mem.seq,
+          mem.can_act,
+          source.then_some((genesis, mem.seq - 1)),
+        )
+      })
+      .collect()
+  }
+
+  fn authority(
+    &mut self,
+    by: usize,
+    parents: &[Hash],
+    admins: &[Key],
+    edit: impl FnOnce(&mut stitch_space::statement::Authority),
+  ) -> Hash {
+    let h = self
+      .w
+      .authority_with(self.mems[by].key, parents, admins, edit);
+    self.heads.push(h);
+    h
+  }
+
+  /// An admin joins, or one is dropped (with pins for their acts).
+  fn change_admins(&mut self) {
+    let by = self.admins[self.rng.below(self.admins.len())];
+    let outside: Vec<usize> = (0..self.mems.len())
+      .filter(|m| !self.admins.contains(m))
+      .collect();
+    let head = self.head;
+    if !outside.is_empty() && (self.admins.len() < 2 || self.rng.chance(60)) {
+      let m = outside[self.rng.below(outside.len())];
+      self.admins.push(m);
+      let admins = self.admin_keys(None);
+      self.head = self.authority(by, &[head], &admins, |_| {});
+    } else if self.admins.len() > 1 {
+      let m = self.admins[self.rng.below(self.admins.len())];
+      let admins = self.admin_keys(Some(m));
+      let pins = self.pins(m);
+      let (id, stated) = (self.mems[m].id, self.rng.chance(75));
+      let batch = if self.rng.chance(50) {
+        let everyone: Vec<usize> = (0..self.mems.len()).collect();
+        let source = self.rng.chance(60);
+        let items = self.reissues(&everyone, source);
+        Some(self.w.batch(&items))
+      } else {
+        None
+      };
+      self.head = self.authority(by, &[head], &admins, |e| {
+        e.reissued = batch;
+        if stated {
+          e.demoted_pins = vec![(id, pins)];
+        }
+      });
+      self.admins.retain(|a| *a != m);
+    } else {
+      let admins = self.admin_keys(None);
+      self.head = self.authority(by, &[head], &admins, |e| e.issued_at = 7);
+    }
+  }
+
+  /// Two admins remove each other, each offline from the other.
+  fn mutual_removal(&mut self) {
+    if self.admins.len() < 2 {
+      return self.change_admins();
+    }
+    let mut two = self.admins.clone();
+    self.rng.shuffle(&mut two);
+    let (x, y) = (two[0], two[1]);
+    let head = self.head;
+    let (x_key, y_key) = (self.mems[x].key, self.mems[y].key);
+    let (x_id, y_id) = (self.mems[x].id, self.mems[y].id);
+    let without_y = self.admin_keys(Some(y));
+    let without_x = self.admin_keys(Some(x));
+    let h_x = self.authority(x, &[head], &without_y, |_| {});
+    let y_pins = self.pins(y);
+    self.w.remove(x_key, h_x, y_id, y_pins.clone());
+    let h_y = self.authority(y, &[head], &without_x, |_| {});
+    let x_pins = self.pins(x);
+    self.w.remove(y_key, h_y, x_id, x_pins);
+    let third: Vec<usize> = self
+      .admins
+      .iter()
+      .copied()
+      .filter(|a| *a != x && *a != y)
+      .collect();
+    if let Some(&z) = self.rng.pick(&third) {
+      // Three or more: the rest merge, or not yet.
+      if self.rng.chance(70) {
+        let items = self.reissues(&[x], false);
+        let batch = self.w.batch(&items);
+        let stated = self.rng.chance(70);
+        self.head = self.authority(z, &[h_x, h_y], &without_y, |e| {
+          e.reissued = Some(batch);
+          if stated {
+            e.pin_resolutions = vec![(y_id, y_pins)];
+          }
+        });
+        self.admins.retain(|a| *a != y);
+        return;
+      }
+    } else if self.rng.chance(50) {
+      // Exactly two: frozen, until both sign.
+      let items = self.reissues(&[x, y], false);
+      let batch = self.w.batch(&items);
+      let mut body = self.w.authority_body(x_key, &[h_x, h_y], &[x_key, y_key]);
+      body.reissued = Some(batch);
+      body.endorser = Some(y_key.key_id());
+      let merge = if self.rng.chance(85) {
+        Signed::sign_endorsed(x_key, y_key, &body)
+      } else {
+        Signed::sign(x_key, &body)
+      };
+      self.head = self.w.push(merge);
+      self.heads.push(self.head);
+      return;
+    }
+    // Left forked: this writer goes on from one side.
+    self.head = h_x;
+    self.admins.retain(|a| *a != y);
+  }
+
+  fn remove(&mut self) {
+    if self.mems.len() < 2 {
+      return;
+    }
+    let m = 1 + self.rng.below(self.mems.len() - 1);
+    let by = self.admins[self.rng.below(self.admins.len())];
+    let pins = self.pins(m);
+    let (id, head) = (self.mems[m].id, self.head);
+    self.w.remove(self.mems[by].key, head, id, pins);
+    if self.rng.chance(30) {
+      // Another admin removes them too, having seen something else.
+      let by = self.admins[self.rng.below(self.admins.len())];
+      let pins = self.pins(m);
+      let at = *self.rng.pick(&self.heads).expect("the genesis");
+      self.w.remove(self.mems[by].key, at, id, pins);
+    }
+    if self.rng.chance(20) {
+      let pins = self.pins(m);
+      let by = self.admins[self.rng.below(self.admins.len())];
+      let admins = self.admin_keys(None);
+      self.head = self.authority(by, &[head], &admins, |e| {
+        e.pin_resolutions = vec![(id, pins)];
+      });
+    }
+  }
+
+  fn rotate(&mut self) {
+    let m = self.rng.below(self.mems.len());
+    let new = key(6 + self.rng.below(10));
+    if new.key_id() == self.mems[m].cur.key_id() {
+      return;
+    }
+    let mem = &mut self.mems[m];
+    mem.rotations += 1;
+    let (id, prev, seq) = (mem.id, mem.cur, mem.rotations);
+    self.w.rotate(id, prev, new, seq);
+    if self.rng.chance(15) {
+      // The old key rotates again, to another bundle: a conflict.
+      self.w.rotate(id, prev, key(6 + self.rng.below(10)), seq);
+      return;
+    }
+    self.mems[m].cur = new;
+    for li in self.mems[m].logs.clone() {
+      if self.rng.chance(80) {
+        let log = self.logs[li].clone();
+        self.w.redelegate(new, &log, log.device);
+      }
+    }
+  }
+
+  fn step(&mut self) {
+    match self.rng.below(100) {
+      0..=33 => {
+        let m = self.rng.below(self.mems.len());
+        let li = self.log_of(m);
+        self.post(li);
+      }
+      34..=41 => {
+        let li = self.any_log();
+        if self.logs[li].tip.is_some() {
+          self.w.checkpoint(&self.logs[li]);
+        }
+      }
+      42..=48 => {
+        // A withdrawal: the author's, now and then someone else's.
+        if let Some(&(post, author)) = self.rng.pick(&self.posts) {
+          let li = if self.rng.chance(85) {
+            self.log_of(author)
+          } else {
+            self.any_log()
+          };
+          let w = self.act(li, kind::WITHDRAW, post);
+          self.withdrawals.push(w);
+        }
+      }
+      49..=56 => {
+        if let Some(&(post, _)) = self.rng.pick(&self.posts) {
+          let li = if self.rng.chance(60) {
+            let a = self.admins[self.rng.below(self.admins.len())];
+            self.log_of(a)
+          } else {
+            self.any_log()
+          };
+          self.act(li, kind::ERASE, post);
+        }
+      }
+      57..=59 => {
+        if let Some(&w) = self.rng.pick(&self.withdrawals) {
+          let li = self.any_log();
+          self.act(li, kind::RESTORE, w);
+        }
+      }
+      60..=62 => {
+        if let Some(&(post, _)) = self.rng.pick(&self.posts) {
+          let li = self.any_log();
+          self.act(li, kind::DESIGNATE, post);
+        }
+      }
+      63..=68 => {
+        let can_act = self.rng.chance(50);
+        self.admit(can_act);
+      }
+      69..=71 => {
+        let m = self.rng.below(self.mems.len());
+        self.new_log(m);
+      }
+      72..=75 => {
+        // A fork: a log goes on from an earlier state too.
+        if let Some((li, at)) = self.rng.pick(&self.snaps).cloned() {
+          self.logs.push(at);
+          self.owner.push(self.owner[li]);
+          let fork = self.logs.len() - 1;
+          self.post(fork);
+          self.w.checkpoint(&self.logs[fork]);
+        }
+      }
+      76..=78 => {
+        let li = self.any_log();
+        let m = self.owner[li];
+        let pin = match self.rng.below(10) {
+          0 => None,
+          1..=4 => self.logs[li].tip.map(|t| t.0),
+          _ => {
+            let snaps: Vec<_> = self.snaps.iter().filter(|(l, _)| *l == li).collect();
+            self
+              .rng
+              .pick(&snaps)
+              .and_then(|(_, s)| s.tip)
+              .or(self.logs[li].tip)
+              .map(|t| t.0)
+          }
+        };
+        let log = self.logs[li].clone();
+        self.w.revoke(self.mems[m].cur, &log, pin);
+      }
+      79..=81 => self.remove(),
+      82..=83 => {
+        if self.mems.len() > 1 {
+          let m = 1 + self.rng.below(self.mems.len() - 1);
+          let pins = self.pins(m);
+          let (k, id, head) = (self.mems[m].cur, self.mems[m].id, self.head);
+          self.w.depart(k, id, head, pins);
+        }
+      }
+      84..=88 => self.change_admins(),
+      89..=91 => self.mutual_removal(),
+      92..=94 => {
+        // `can_act` given or taken by an admission.
+        if self.mems.len() > 1 {
+          let m = 1 + self.rng.below(self.mems.len() - 1);
+          let by = self.admins[self.rng.below(self.admins.len())];
+          let pins = self.pins(m);
+          let mem = &mut self.mems[m];
+          mem.seq += 1;
+          mem.can_act = !mem.can_act;
+          let (who, seq, can_act) = (mem.key, mem.seq, mem.can_act);
+          let (by, head) = (self.mems[by].key, self.head);
+          self.w.admit_with(by, head, who, seq, can_act, |a| {
+            if !can_act {
+              a.demoted_pins = pins;
+            }
+          });
+        }
+      }
+      95..=96 => self.rotate(),
+      _ => {
+        // The founder erases their own.
+        let own: Vec<RecordHash> = self
+          .posts
+          .iter()
+          .filter(|(_, m)| *m == 0)
+          .map(|(h, _)| *h)
+          .collect();
+        if let Some(&post) = self.rng.pick(&own) {
+          let li = self.log_of(0);
+          self.act(li, kind::ERASE, post);
+        }
+      }
+    }
+  }
+
+  /// The founder with two devices, erasing alone; someone is admitted;
+  /// the device that has not seen it erases again.
+  fn open_solo(&mut self) {
+    let offline = self.new_log(0);
+    let a = self.post(0);
+    let b = self.post(0);
+    let c = self.post(offline);
+    self.act(0, kind::ERASE, a);
+    self.w.checkpoint(&self.logs[0]);
+    self.w.checkpoint(&self.logs[offline]);
+    self.admit(true);
+    self.act(offline, kind::ERASE, b);
+    self.act(0, kind::ERASE, c);
+  }
+
+  /// Members with logs, and `n` admins, who then remove each other.
+  fn open_admins(&mut self, n: usize) {
+    for _ in 1..n.max(3) {
+      self.admit(true);
+    }
+    for m in 0..self.mems.len() {
+      let li = self.log_of(m);
+      self.post(li);
+      self.post(li);
+    }
+    while self.admins.len() < n {
+      self.change_admins();
+    }
+    self.mutual_removal();
+  }
+
+  fn finish(mut self) -> (World, Vec<Item>) {
+    for li in 0..self.logs.len() {
+      if self.logs[li].tip.is_some() && self.rng.chance(93) {
+        self.w.checkpoint(&self.logs[li]);
+      }
+    }
+    // A statement arrives once more with a broken signature; a few
+    // things never arrive.
+    let mut items = self.w.items.clone();
+    for _ in 0..self.rng.below(3) {
+      let i = self.rng.below(items.len());
+      if let Item::S(s) = &items[i] {
+        let mut bad = s.clone();
+        if let Some(b) = bad.sig.ed25519.first_mut() {
+          *b ^= 1;
+        }
+        items.push(Item::S(bad));
+      }
+    }
+    if self.rng.chance(35) {
+      for _ in 0..1 + self.rng.below(3) {
+        let i = self.rng.below(items.len());
+        if i > 0 || self.rng.chance(5) {
+          items.remove(i);
+        }
+      }
+    }
+    (self.w, items)
+  }
+}
+
+fn history(seed: u64) -> (World, Vec<Item>) {
+  let mut s = Sim::new(seed);
+  match seed % 5 {
+    1 => s.open_solo(),
+    2 => s.open_admins(3),
+    3 => s.open_admins(2),
+    _ => {}
+  }
+  for _ in 0..20 + s.rng.below(40) {
+    s.step();
+  }
+  s.finish()
+}
+
+/// What every view holds, whatever it was given.
+fn sane(v: &View) {
+  assert_eq!(
+    v.records.keys().collect::<Vec<_>>(),
+    v.marks.keys().collect::<Vec<_>>()
+  );
+  for h in v.records.keys() {
+    assert!(!v.waiting.contains_key(h) && !v.refused.contains_key(h));
+  }
+  assert!(v.waiting.keys().all(|h| !v.refused.contains_key(h)));
+  for (h, m) in &v.marks {
+    let r = &v.records[h];
+    assert_eq!(m.act.is_some(), r.class().acts());
+    // A disowned entry speaks and does not act.
+    if m.disowned && r.class().acts() {
+      assert_eq!(m.act, Some(ActMark::Disowned));
+    }
+    // What hides or erases is a standing act that counts, of the kind.
+    let by = match &m.content {
+      Content::Shown => continue,
+      Content::Withdrawn { by } => by.iter().map(|w| (w, kind::WITHDRAW)).collect::<Vec<_>>(),
+      Content::Erased { by } => by.iter().map(|e| (e, kind::ERASE)).collect(),
+    };
+    assert!(!by.is_empty());
+    for (act, k) in by {
+      assert_eq!(v.records[act].kind, k);
+      assert_eq!(v.marks[act].act, Some(ActMark::Counts));
+      if k == kind::WITHDRAW {
+        assert_eq!(v.records[act].member, r.member, "only the author hides");
+      }
+    }
+  }
+}
+
+/// What the histories reached, so that a generator gone quiet is noticed.
+#[derive(Default)]
+struct Reached(BTreeSet<&'static str>);
+
+impl Reached {
+  fn see(&mut self, v: &View) {
+    let mut put = |what: &'static str, yes: bool| {
+      if yes {
+        self.0.insert(what);
+      }
+    };
+    put("a fork of the roster", v.roster.forked());
+    put("a frozen roster", v.roster.frozen());
+    put("pins for the founder alone", v.roster.solo.is_some());
+    for m in v.roster.members.values() {
+      put("a removed member", m.status == Status::Removed);
+      put("a departed member", m.status == Status::Departed);
+      put("removals made apart", m.cuts.len() > 1);
+      put("a key conflict", m.key_conflict);
+    }
+    for m in v.marks.values() {
+      put("a forked log", m.forked);
+      put("a disowned entry", m.disowned);
+      put(
+        "a withdrawn record",
+        matches!(m.content, Content::Withdrawn { .. }),
+      );
+      put(
+        "an erased record",
+        matches!(m.content, Content::Erased { .. }),
+      );
+      put("an act that counts", m.act == Some(ActMark::Counts));
+      put("an act with no power", m.act == Some(ActMark::NoPower));
+      put("a disowned act", m.act == Some(ActMark::Disowned));
+      put("a withdrawal by another", m.act == Some(ActMark::NotAuthor));
+    }
+    for (h, r) in &v.records {
+      let counts = v.marks[h].act == Some(ActMark::Counts);
+      put("a restore that counts", counts && r.kind == kind::RESTORE);
+      put(
+        "the founder's own erasure",
+        counts && r.kind == kind::ERASE && Some(r.member) == v.roster.founder,
+      );
+    }
+    for w in v.waiting.values() {
+      put("waiting for a roster head", *w == Waiting::Roster);
+      put("waiting for a pin", *w == Waiting::Pin);
+      put("waiting for an entry", *w == Waiting::Gap);
+      put("waiting for a delegation", *w == Waiting::Delegation);
+      put("not covered", *w == Waiting::Uncovered);
+    }
+    for r in v.refused.values() {
+      put("outside the pins", *r == Refused::OutsidePins);
+      put("a roster going back", *r == Refused::RosterBackwards);
+    }
+  }
+}
+
+/// Signing is what costs (two signatures a statement, ML-DSA's the slow
+/// one): fewer histories, each delivered more ways.
+const HISTORIES: u64 = 72;
+const ORDERS: usize = 6;
+
+#[test]
+fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
+  let mut reached = Reached::default();
+  for seed in 0..HISTORIES {
+    let (w, items) = history(seed);
+    let expected = Bag::of(&items).view(&w.space);
+    sane(&expected);
+    reached.see(&expected);
+    let mut rng = Rng(seed ^ 0x5eed);
+    for order in 0..ORDERS {
+      let mut delivery: Vec<&Item> = items.iter().collect();
+      // Duplicates: some things arrive twice, a few three times.
+      for item in &items {
+        while rng.chance(12) {
+          delivery.push(item);
+        }
+      }
+      match order {
+        // As written, and as written backwards (headers before their
+        // checkpoints and their statements, children before parents).
+        0 => {}
+        1 => delivery.reverse(),
+        _ => rng.shuffle(&mut delivery),
+      }
+      // Batches: the view is taken after each, as a node would.
+      let mut bag = Bag::default();
+      let mut rest = delivery.as_slice();
+      while !rest.is_empty() {
+        let n = match rng.below(4) {
+          0 => 1,
+          1 => rest.len(),
+          _ => 1 + rng.below(rest.len()),
+        };
+        let (batch, after) = rest.split_at(n.min(rest.len()));
+        bag.take(batch.iter().copied());
+        rest = after;
+        // Not every partial view (their number is what costs): the
+        // last, and some on the way.
+        if rest.is_empty() || rng.chance(25) {
+          let v = bag.view(&w.space);
+          sane(&v);
+          if rest.is_empty() {
+            assert!(
+              v == expected,
+              "seed {seed}, order {order}: the view depends on the delivery"
+            );
+          }
+        }
+      }
+    }
+  }
+  let all = [
+    "a fork of the roster",
+    "a frozen roster",
+    "pins for the founder alone",
+    "a removed member",
+    "a departed member",
+    "removals made apart",
+    "a key conflict",
+    "a forked log",
+    "a disowned entry",
+    "a withdrawn record",
+    "an erased record",
+    "an act that counts",
+    "an act with no power",
+    "a disowned act",
+    "a withdrawal by another",
+    "a restore that counts",
+    "the founder's own erasure",
+    "waiting for a roster head",
+    "waiting for a pin",
+    "waiting for an entry",
+    "waiting for a delegation",
+    "not covered",
+    "outside the pins",
+    "a roster going back",
+  ];
+  let missing: Vec<_> = all.iter().filter(|x| !reached.0.contains(*x)).collect();
+  assert!(missing.is_empty(), "no history reached: {missing:?}");
+}
+
+/// The same history read twice is the same view, and a view does not
+/// depend on the signature memo.
+#[test]
+fn a_view_is_a_function_of_what_is_held() {
+  for seed in [1, 2, 3, 7] {
+    let (w, items) = history(seed);
+    let bag = Bag::of(&items);
+    let fresh = stitch_space::view(&w.space, &bag.statements, &bag.logs, &bag.checkpoints).unwrap();
+    assert!(fresh == bag.view(&w.space), "seed {seed}");
+    // The generator is seeded: the same history, signed afresh (ML-DSA's
+    // signatures are hedged), is the same view.
+    let (w2, items2) = history(seed);
+    assert_eq!(w.space, w2.space);
+    assert!(fresh == Bag::of(&items2).view(&w2.space), "seed {seed}");
+  }
+}

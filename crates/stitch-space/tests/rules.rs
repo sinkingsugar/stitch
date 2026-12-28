@@ -65,7 +65,7 @@ fn trace_entries_after_the_pin_stand_until_the_removal_arrives() {
   let g = t.w.genesis;
   let at = t.w.items.len();
   t.w.remove(t.a, g, t.b_id, vec![(t.log.id, t.entries[1])]);
-  let before = t.w.view_without(&[at..at + 1]);
+  let before = t.w.view_without(at..at + 1);
   assert!(t.entries.iter().all(|e| stands(&before, e)));
   assert_eq!(before.roster.members[&t.b_id].status, Status::Member);
   let after = t.w.view();
@@ -90,7 +90,7 @@ fn trace_a_fork_at_40_shows_both_branches_marked_then_only_the_pinned_one() {
   t.w.checkpoint(&fork);
   let at = t.w.items.len();
   t.w.remove(t.a, g, t.b_id, vec![(t.log.id, t.entries[42])]);
-  let before = t.w.view_without(&[at..at + 1]);
+  let before = t.w.view_without(at..at + 1);
   assert!(t.entries.iter().all(|e| stands(&before, e)));
   assert!(stands(&before, &f41) && stands(&before, &f42));
   for e in [&t.entries[41], &t.entries[42], &f41, &f42] {
@@ -114,7 +114,7 @@ fn trace_a_log_from_an_unseen_device_stands_until_a_removal_does_not_name_it() {
   t.w.checkpoint(&unseen);
   let at = t.w.items.len();
   t.w.remove(t.a, g, t.b_id, vec![t.log.pin()]);
-  let before = t.w.view_without(&[at..at + 1]);
+  let before = t.w.view_without(at..at + 1);
   assert!(stands(&before, &u0) && stands(&before, &u1));
   let after = t.w.view();
   assert!(t.entries.iter().all(|e| stands(&after, e)));
@@ -132,7 +132,7 @@ fn trace_entries_naming_a_roster_head_not_held_wait_hidden_then_are_out() {
   t.w.checkpoint(&t.log);
   let at = t.w.items.len();
   t.w.remove(t.a, g, t.b_id, vec![pin]);
-  let before = t.w.view_without(&[at..at + 1]);
+  let before = t.w.view_without(at..at + 1);
   assert_eq!(before.waiting[&ahead], Waiting::Roster);
   assert_eq!(before.waiting[&next], Waiting::After);
   assert!(!stands(&before, &ahead) && !stands(&before, &next));
@@ -544,7 +544,7 @@ fn an_act_names_its_target_in_its_payload_and_waits_for_it() {
     .entry_with(&mut t.log, g, kind::POST, vec![], |h| h.epoch = 1);
   t.w.checkpoint(&t.log);
   // The header at `at`, its payload at `at + 1`.
-  let v = t.w.view_without(&[at + 1..at + 2]);
+  let v = t.w.view_without(at + 1..at + 2);
   assert_eq!(act(&v, &hide), ActMark::NoPayload);
   assert_eq!(v.marks[&t.entries[0]].content, Content::Shown);
   let v = t.w.view();
@@ -768,7 +768,7 @@ fn a_header_is_a_record_only_in_its_chain_under_a_checkpoint() {
   let t0 = t.w.post(&mut third, g);
   let t1 = t.w.post(&mut third, g);
   t.w.checkpoint(&third);
-  let v = t.w.view_without(&[at..at + 1]);
+  let v = t.w.view_without(at..at + 1);
   assert!(stands(&v, &o0));
   assert_eq!(v.refused[&skip], Refused::Link);
   assert_eq!(v.waiting[&t1], Waiting::Gap);

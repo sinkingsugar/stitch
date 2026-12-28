@@ -18,6 +18,10 @@ use stitch_space::{
 
 pub type Key = &'static SecretBundle;
 
+/// A member to re-issue: their key, the seq, `can_act`, and the admission
+/// carried forward (its authority and seq).
+pub type Reissue = (Key, u64, bool, Option<(Hash, u64)>);
+
 /// Sixteen bundles, made once.
 pub fn pool() -> &'static [SecretBundle] {
   static POOL: OnceLock<Vec<SecretBundle>> = OnceLock::new();
@@ -151,13 +155,13 @@ impl World {
     Bag::of(&self.items).view(&self.space)
   }
 
-  /// The view of the items but those at `without` (ranges of `items`).
-  pub fn view_without(&self, without: &[std::ops::Range<usize>]) -> View {
+  /// The view of the items but those at `without` (a range of `items`).
+  pub fn view_without(&self, without: std::ops::Range<usize>) -> View {
     let kept = self
       .items
       .iter()
       .enumerate()
-      .filter(|(i, _)| !without.iter().any(|r| r.contains(i)))
+      .filter(|(i, _)| !without.contains(i))
       .map(|(_, x)| x);
     Bag::of(kept).view(&self.space)
   }
@@ -205,7 +209,7 @@ impl World {
 
   /// A batch re-issuing `members` (carried forward from `source`), and
   /// its hash for an entry's `reissued`.
-  pub fn batch(&mut self, members: &[(Key, u64, bool, Option<(Hash, u64)>)]) -> Hash {
+  pub fn batch(&mut self, members: &[Reissue]) -> Hash {
     let batch = ReissuedBatch {
       version: VERSION,
       space: self.space,
