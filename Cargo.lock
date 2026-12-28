@@ -7949,6 +7949,7 @@ dependencies = [
  "serde",
  "sha2 0.11.1",
  "stitch-records",
+ "stitch-sig",
  "stitch-store",
  "tempfile",
  "thiserror 2.0.21",
@@ -8125,6 +8126,33 @@ dependencies = [
  "tokio",
  "vt100",
  "vte",
+]
+
+[[package]]
+name = "stitch-sig"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "data-encoding",
+ "ed25519-dalek",
+ "ml-dsa",
+ "rand 0.10.3",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "stitch-space"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "data-encoding",
+ "postcard",
+ "serde",
+ "serde_json",
+ "stitch-sig",
 ]
 
 [[package]]
