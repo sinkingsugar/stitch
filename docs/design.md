@@ -1824,6 +1824,18 @@ The time from the last look to the touch (some 0.7 s in the spike, nearly all th
 - Any of this when Xcode is not installed, or on other phones and versions.
 - Linux: it builds and its tests pass there, with no phone. A phone held sideways (touches are refused).
 
+### 2.38 Spaces: collaboration between users (designed, not built)
+
+Decided 2026-12-28, with the user, in a room of four models; the design is [spaces.md](spaces.md) and its chapters under `docs/spaces/`. In short:
+
+- **A space** is a set of members and the records they publish to each other, replicated by each member's own nodes. Nodes are federated, never shared: only records cross between users, effects stay local, and no record a peer wrote starts a paid turn. A space is not a project (it holds zero or more) and not chat. A space first; a room of several people and their agents second.
+- **Apart from everything personal:** a store, a crate and types of its own (the node's index resolves authority by target alone, whatever the repository, so a space is never a repository in it); memory folded per space; a second iroh endpoint that serves the space protocols only, the personal one never published; member, device and log identities made per space.
+- **Records** are entries in a hash-chained log per publishing device, the tip signed; their ID is the hash of the header. Who is in the space is a set of trust statements evaluated as identity v2's are. The view is a pure function of both. A removal pins a tip hash per log.
+- **Publishing** goes through a gate a person confirms every time, yolo included. The leak scan finds identifiers, not meaning.
+- **Sealing:** a thread that reads a peer's text is confined for good by the node, yolo included: a shell in a box with the project, no private files and no network; its work leaves once, as a diff or a brief the user approves; its own records live in a hidden store.
+- **Deleting:** the author hides, another member accepts the erasure; what is published stays with the space, and leaving wipes nothing.
+- **Order:** a space people can use (masking, the crate, the protocol, the product, memory), then a space agents can read (the box, sealing, a trial, reading from a thread).
+
 ## 3. Effect on the Otter requirements
 
 The node is a Rust host. That is the case Otter's `embedding.md` already supports, so the requirements shrink. Otter's §7 orders the work that remains into tracks; the table maps each requirement to Stitch's need, and §5 says which milestone waits on which track.
@@ -1858,7 +1870,7 @@ On the module list (§4):
 
 1. Delegation rules and lease semantics (§2.7); recursion was decided on 2026-10-19 ("Delegation does not recurse"), and so was a spawned thread the user chats in (its budget is lifted).
 2. Remotes on own machines over SSH only, or a hosted git service too? A hosted service means encrypting records at rest, for example per file with age.
-3. Multi-user: only the user's own devices, or shared tasks and repositories? Sharing changes the key and permission model. A first step decided 2026-11-23 (§2.31): a conversation handed to another user as a signed file, imported as a copy, foreign and untrusted; a hosted encrypted link and delivery between contacts' nodes over iroh stay open there. Direction decided 2026-12-28, with the user: **spaces** (members' own nodes federated around shared records, effects staying local), a space first and a room of several people and their agents second; not designed yet: [spaces.md](spaces.md) is the brief for a design competition (what is fixed, what is contested, the traces every entry must follow).
+3. Multi-user: only the user's own devices, or shared tasks and repositories? Sharing changes the key and permission model. A first step decided 2026-11-23 (§2.31): a conversation handed to another user as a signed file, imported as a copy, foreign and untrusted; a hosted encrypted link and delivery between contacts' nodes over iroh stay open there. Decided 2026-12-28, with the user: **spaces** (§2.38, [spaces.md](spaces.md)): designed, not built.
 4. Migration: import existing conversations, memories and actors into records, or start fresh? Partly answered on 2026-10-20: edge talk's chats and memories are readable in place, through the `edge-talk` skill (§2.17), on the Mac and the phone; importing them as threads (or into engram) is still open.
 5. The transport for remote clients (one node's CLI driving another node). Local clients and the protocol between nodes are decided (§2.1, §2.6).
 6. Which worker kinds besides Claude Code, Codex and the native loop.

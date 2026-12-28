@@ -1,122 +1,105 @@
-# Spaces: collaboration between users (brief for a design competition)
+# Spaces: collaboration between users
 
-Status: **brief, not a design.** Written 2026-12-28 from a room of four models with the user. Decided there, with the user: the direction (below), and the order: **a space first, a room of several people and their agents second.** Nothing here is built. What is *fixed* is what every entry must hold to; what is *contested* is what entries compete on, and the options listed there are what the room raised, not answers. Pointer in `docs/design.md` §4, question 3.
+Status: **designed, not built.** Direction decided 2026-12-28 with the user, in a room of four models; the design was written in parts the same day, reviewed, and folded here. This page is the design in one place: what was decided and why, and the order to build it in. The detail is in its chapters, which this page does not repeat:
+
+| Chapter | Holds |
+|---|---|
+| [envelope.md](spaces/envelope.md) | The record: header, payload, checkpoints, kinds, the rules every node applies |
+| [store-authority-airlock.md](spaces/store-authority-airlock.md) | The store per space, whose word counts, removal, sealing and the box, the sealed store |
+| [identity-protocol-memory.md](spaces/identity-protocol-memory.md) | Members and their keys, the trust statements, joining, the sync protocol, memory per space, triage |
+| [product.md](spaces/product.md) | The first ten minutes, daily use, what people publish, the publication gate, deleting and leaving |
+| [review.md](spaces/review.md) | The review of the parts and what it changed |
+
+The brief the parts were written against is this file at `dca028b1`. Summary in `docs/design.md` §2.38.
 
 ---
 
-## 1. Why, and what there is to build on
+## 1. What it is
 
-Stitch is one user's: every node holds only its user's records, and trust is "the user's own devices" (design §2.6). The one thing that crosses between users today is a thread shared as a file (§2.31): a copy, foreign and untrusted, tying nothing together afterwards.
+Each person keeps a personal Stitch: private memory, skills, machines, keys, budget. A **space** is a set of **members** and the records they **publish** to each other, replicated by each member's own nodes. It is not a project: a space holds zero or more, and a project joined to one keeps each member's own checkout, configuration and private threads. It is not chat: a space opens on what is known (a start post, what changed since I looked, search), and a member's agent reads it for them.
 
-The aim: each person keeps a personal Stitch (private memory, skills, machines, keys, budget) and also works with others in a common place with a common memory, where everyone's agents read what the others published. Not chat with bots in it: nobody should have to read everything, an agent reads the space and tells its user what concerns them. Later, the space is also where ways of working (skills, tools, instructions, workflows) are forked, compared on evidence and inherited: §7.
+First a space; then a room of several people and their agents (§7).
 
-What exists and seems to fit (entries should check each against the code, not take this list on trust):
+## 2. What holds, always
 
-| Exists | Where | Use |
-|---|---|---|
-| Record sync per repository, union merge, blobs by hash | §2.6 | A space as a repository of records that members' nodes replicate |
-| Peer identity v2: a pinned genesis, an ordered authority chain, signed admissions, signed revocations that win over replays, dual signatures | §2.6 | The machinery for a space's roster, with members instead of nodes |
-| The share key, and a signed archive | §2.31 | The seed of an identity that is not the node's network identity |
-| Redaction (`Vault::redact`) and the leak scan with a preview | §2.19, §2.31 | The egress half of a publication gate, for **identifiers only**: secret values, home paths, private addresses, hostnames, node names, emails. It does not read meaning ("another client's launch slipped to March" passes), so it is not an answer to trace 3 |
-| Capability profiles, taint, fenced payloads | §2.3, docs/events.md | What a turn started by someone else's data may do |
-| Digests, artefacts, scopes, scoped `recall`, `read_thread` | §2.25, §2.27 | Reading a space; each node embeds shared text itself (no shared vectors, no encoder compatibility between users) |
-| Rooms | §2.27, rooms.md | The later milestone; today one host runs the round (one writer) |
-| `decide`, local models, Otter filters | §2.29, §2.36, docs/events.md | Triage that costs nothing before a paid turn |
-| Otter effect inference | §2.2, §2.17 | Knowing what a shared tool may do before anyone runs it |
+1. **Nodes are federated, never shared.** Only records cross between users; effects stay local. Nobody's agent runs anything on another member's machine, keys, budget or approvals.
+2. **No record a peer wrote starts a paid model turn.** Triage is local and free by default; the metered decision model is off unless a member turns it on for a space, with its own cap.
+3. **A space's records affect nothing outside it, and the store enforces that.** A space has a store, a crate and types of its own, with no conversion to the node's records. There is no kind of record for what is a member's alone (approvals, grants, thread mode, deletions, budget, trusted devices). Memory is a fold per space: no gist and no unasked recall across the boundary, and `memory` records never sync between users.
+4. **Private content leaves only through the publication gate.** A person confirms the exact bytes, the destination and that future members will read it, every time, with yolo too. The leak scan finds identifiers, not meaning: the person's reading is the gate.
+5. **Spaces have an address and protocols of their own.** A device's personal endpoint is never published. A second endpoint, made at its first space, serves the space protocols and nothing else.
+6. **What other members can see of me:** a member ID, keys and log IDs made for that space alone, a display name I chose (permanent), the number of devices I publish from, and my spaces address, which is the same in all my spaces. Never device names, node IDs or my personal node's address.
+7. **A thread that reads a peer's text is sealed**, for good and whoever typed the turn, with yolo too (§4).
+8. **What is published stays with the space.** Its author can hide it; erasing takes another member (§5).
+9. **No server is required**, it works on a generic build for any two users, and a space is useful with no model running.
+10. **Records keep their lineage**: author, what they reply to, supersede, dispute and derive from, the commit concerned, what was used to make them.
+11. **Nothing from a space is installed or run in v1.** A skill or tool in a post is text. Adopting, when it comes, is a person's yes per version.
 
-What does not fit, and is the work:
+## 3. How it is made
 
-- **The store has no boundary between repositories.** Every repository goes into one index, and the lookups that decide authority resolve by target alone, whatever repository the record came from: `Index::deleted_threads` (any `deletion` by the user, which `delete::honour` then purges from every root after a sync), `Index::current_user_value` (read-only mode, grants), and record IDs are one primary key (`INSERT OR IGNORE`: whoever is indexed first holds the ID). Were a space simply one more repository there, a forged record naming a private thread's ID would delete that thread on all of its owner's nodes. A protocol of its own does not help: the harm is after the sync. This holds for anything that ever syncs someone else's records, competition or not.
-- **Memory is one fold.** A node folds the `memory` records of every repository into one graph, `sleep` turns quiet clusters into gists in the home workspace, and unasked recall draws on all of it (§2.9, `memory.rs`). With a space's records in that fold, a peer's text surfaces unasked in a private thread and private memories while drafting for a space (traces 1 and 3), a flood degrades the personal graph (trace 4), and a gist made of both cannot be taken apart (trace 6). `memory` records themselves carry personal feedback and assume one encoder.
-- **Records name devices.** A thread's ID holds the name of the node it started on, and every record carries `author.node`: a "derived from" link to a private thread tells a device's name and that the thread exists (against §3.7, and in tension with §3.11).
-- **`Author::user` is a claim written in a record**, and read-only mode, app grants, thread deletion and schedules hang on it. Identity v2 names per-record authorship signatures a non-goal. In a repository several users write, that reverses.
-- **Union merge has no authority.** Among one user's devices any device may write anything; among users, each kind of record needs a rule for whose word counts.
-- **A signature says who, not when.** A removed member can backdate.
-- **Sandboxed shells read everywhere** (§2.3). A thread holding a peer's text and a shell can read what is private and put it where it will later leave.
-- **A room has one writer.** Two people typing is the normal case of the second milestone.
+- **Two planes.** *Trust statements* say who is in the space: self-authenticating, dual-signed (Ed25519 and ML-DSA-65), evaluated as a set by a pure function generalised from peer identity v2. *Content records* are entries in a hash-chained **log** per publishing device; a device signs the tip of its log (a checkpoint), which covers all before it.
+- **A record's ID is the hash of its header.** It names no node, thread or path; nobody can take or choose one. The payload is stored apart under a salted hash, so its bytes can be dropped and the chain still holds. Time, names and sources are claims in the payload; no rule reads them.
+- **A member is a key.** The member ID is derived from the member's first key bundle in that space, so no admin can re-issue it; rotation is signed by the old key and the new. A lost member key is a new member. The member key signs a delegation per device, binding one log; the member key itself stays on the device, moved to another of the user's devices only by an explicit act.
+- **The view is a pure function** of the statements and the logs: the same bytes in any order give the same space. This is the property the tests are built on.
+- **Removal pins a tip hash per log.** What is not an ancestor of a pin is out: backdated entries, a forked branch, a log from a device nobody had seen. Removals made apart keep what all cover, until a later roster entry states the pins anew. Before removing, the admin's node asks the reachable members for the latest tips and shows what will be cut. Until a member hears of a removal, the removed one is still a member to them; that window is real and said.
+- **Admins.** With three or more, two who remove each other both lose the power and the rest merge. With exactly two, the roster freezes until both sign a recovery or someone starts a new space; the client warns. In a space of two, a removal is a parting.
+- **Joining** is an invitation out of band and a handshake built on pairing's (the secret never on the wire), then **a person admits**, seeing that the newcomer will read all standing history. The welcome carries every log's tip, so history is fetched at once and the daily limits apply only to what is new.
+- **Sync** runs trust statements first, then checkpoints, then headers from the newest back, so nothing unauthenticated is buffered. A blob is served only from the space's own blob store.
+- **Limits** are each node's own, per member and per space, and stop fetching rather than refuse: a flood costs its author's share of my disk once, no model spend, and one line of notice.
+- **Kinds in v1:** `post`, `attempt` (what was tried, where, what happened), `withdraw`, and the space's acts `project`, `designate`, `erase`, `restore`. The number's range says whose word a kind is, so an older build treats an unknown one safely. Structure beyond that (decisions, disputes, what we tried) is read from `designate` and the payload's links, not a taxonomy people must keep.
+- **Memory and search.** Text search and the structured indexes need no model and work on a phone. Where the encoder is installed, each node embeds the space's standing records into that space's own fold. Everything derived records exactly which records it came from; when the view drops one, what depends on it is dropped before the next query, then rebuilt.
 
-## 2. Words
+## 4. Sealing
 
-- **Member:** a person in a space, with their devices. Their devices are their own business.
-- **Space:** a set of members and the records they share. **Not a project:** a space holds zero or more projects (a company, two friends and a game, one problem for a month). A project joined to a space keeps each member's own checkout, configuration, credentials and private threads.
-- **Publish:** to put a deliberately made object into a space. Never access to the conversation that produced it.
-- **Adopt:** to take something from a space (a skill, a tool, instructions) into one's own agent.
+The answer to a prompt injection in a colleague's text, and the costliest part.
 
-## 3. Fixed: what every entry holds to
+- From the moment a peer's text is about to enter a thread's context, the node seals it: every later turn, one space per thread, never lifted. Fencing asks the model to behave; today's taint leaves the user's own turns out and takes the shell away. Sealing is the node's, and leaves a shell that works.
+- **The box:** the project in a working copy, toolchains read-only, no private files, no network, none of the node's sockets. Web, private recall, MCP, mail and sending to an unsealed thread each ask, showing exactly what would go. Where no box can be made (no namespaces, a phone), a sealed thread has no shell.
+- **The work leaves once**, as a diff the node makes from outside and the user approves, files that run by themselves shown first. Or as a **brief** the user reads and starts an ordinary thread from.
+- **A sealed thread's own records** (transcript, digests, report) hold the peer's text, so they live in a store of their own, hidden from every sandboxed shell and from confined callers of the node, synced only to those of the user's nodes that hide it too.
+- **Not covered, and said:** a peer's text that comes by git seals nothing; a shell outside the sandbox reads the stores; what a hijacked sealed thread writes into a diff the user then approves.
+- **The cost:** a fact read from the space seals; the same fact in a commit does not. So reading a space from a thread ships only after a trial has counted the questions a real sealed job asks. The space for people does not wait for it.
 
-1. **Nodes are federated, never shared.** A member's node stays theirs; a space is replicated by each member's nodes.
-2. **Only records cross between users; effects stay local.** Nobody's agent runs anything on another member's machine, with another member's keys, budget or approvals.
-3. **No record a peer wrote starts a paid model turn.** Records sync silently; what spends is the member's own decision or their own local triage. Inference is pulled, never pushed.
-4. **A space's records affect nothing outside that space, and the store enforces it**, not the protocol or the prompt. What is the user's alone is never read from a space: approvals, grants, thread mode, deletions, budget, trust of devices. Memory too: a space's text is observed by each member's own node into memory kept apart per space (no gist across the boundary, no unasked recall across it), and `memory` records do not sync between users.
-5. **Private content leaves only through a publication gate** the member sees, built on §2.31's redaction and leak scan. A thread working in a space recalls that space by default; private memory enters by promotion, as a copy.
-6. **Space sync is a protocol of its own**, apart from `stitch/node/*`: it carries that space's reconciliation and blobs and nothing else (no questions, no home workspace, no spawns, no screens, no services), so a fault in a space's trust cannot reach a personal node's calls.
-7. **A member's device names, node IDs, keys and the address of their personal node are never visible to other members.** A device reaches spaces through a second endpoint of its own, made when it first joins one, which serves the space protocols only; the personal endpoint is never published and serves none of them. That spaces address is common to the device's spaces, so someone in two of them can tell it is the same device; an endpoint per space is a later option. The number of logs a member publishes from in a space may be seen (reworded 2026-12-28, with the user).
-8. **No server is required.** Two people with a laptop each can make and use a space; it then syncs when both are online, which is said. An always-on member node may hold the mail; a hosted one is optional, never assumed.
-9. **Personal first:** a space is useful with no agent running, and an agent is useful with no space.
-10. **Generic:** it works on a public build for any two unrelated users, with no operator provisioning (AGENTS.md).
-11. **v1 keeps lineage.** Records carry enough provenance (author, what it was derived from, what it supersedes, the commit it concerns, what was used to produce it) that §7 needs no rewrite of the format.
-12. **Adopting is a human act.** A skill, tool or instruction from a space enters a member's agent only by their yes, seeing what it is.
+## 5. Deleting and leaving
 
-Assumed unless the user says otherwise: **records designed for strangers, shipped for a small team that trusts each other.** Encryption per space epoch is not required of v1 while only members hold the data; its place in the envelope is reserved from the first version.
+- **`withdraw`** is the author's: the record is hidden at once for everyone (search, recall, triage, a newcomer's fetch). Its bytes stay.
+- **`erase`** is another member's acceptance: an admin other than the author; any other member when the author is the only admin. Then the bytes go. **`restore`** undoes a withdrawal, by the same people. An admin may also erase what others wrote, under their own name.
+- **A person accepts every erasure in v1**, in batches, on a screen that counts what looks unusual: how many are waiting, what share of all that member wrote is hidden or erased so far, how many are cited. The count is advice; only the signed `erase` decides, which every node reads alike. Automatic acceptance can come later as a member's node signing for them, with no change of format.
+- **Leaving** offers no bulk withdrawal. A member who hides everything and leaves has erased nothing. They keep their own copies, their private reasoning and, by default, their sealed threads as a hidden archive; the space's directory and its memory go from their devices.
+- Erasing is cooperative: a member who kept a copy has it. Nothing here promises otherwise.
 
-## 4. Contested: what entries compete on
+## 6. Steps
 
-For each, the options the room raised. An entry may take one, combine them or bring another.
+Two milestones. Each step lands with its tests.
 
-- **Member identity and admission.** A member root key signing per-space device delegations bound to `(space, member, device bundle)`, so adding a phone does not move the space's chain; the roster as an authority chain generalised from identity v2. How invitations work (a link, a QR code), who admits, who can remove whom, what an admin is in a space of two.
-- **The boundary in the store.** An index per space, or every query scoped by repository, or another way; and the same for memory (a fold per space, or one graph strictly partitioned). What a record ID is in a space, so that none can be taken or forged.
-- **Whose word counts, per kind of record.** At least three classes: the author's own (edit and withdraw their contributions), the space's (roster, policy, what is promoted), and none (§3.4). Where signatures go, what they cost per record (a dual signature is ~3.4 KB), and what a node does with a record that fails its rule.
-- **The log and revocation.** A signature does not order. Raised: a hash-chained log per member device, each record naming the previous one and the roster head it was signed under; a revocation pinning the accepted tip *hash* per known device (not a sequence number: a removed member can fork their own log) and voiding delegations made after the roster head it names. What a member who was offline does with records it accepted before the revocation reached it.
-- **Record kinds.** Lean: posts in causal order, claims and decisions with `supersedes` and `disputes`, dead ends anchored to commits. Rich: observation, hypothesis, proposal, experiment, decision, outcome, supersession as a graph. Or the rich ones derived from the lean. The test: people will not maintain a taxonomy, and "what did we try, and why did it fail" must be answerable.
-- **The airlock.** What a thread may do once a peer's text is in its context. Fencing asks the model to behave; taint as built takes the shell away, which stops the work. Raised: tightening what runs unasked (network egress, pushes, publishing, private recall, anything outside the sandbox ask; the node enforces it), a reader sub-thread that distils peer text into a brief the user commits, a narrower read sandbox or the Linux guest (§2.32). Approvals must stay few or they are rubber-stamped. Both sides count: what the thread can read, and what can leave.
-- **Triage.** What watches a space for a member and decides to tell them or to spend: Otter filters, `decide`, a local model; its budget; what a flood does to it and to memory's index.
-- **Availability.** Who holds records while members are offline, and what that holder can read.
-- **Who reads what was published before they joined.** The gate approves an audience, not only a payload, and the audience grows. Full history (simplest, best onboarding), from admission onward (confidential, a poorer common memory), or a snapshot the members publish for newcomers. The room's default: full history, the gate saying that future members will read it. This choice shapes the later encryption and key distribution.
-- **Leaving and deleting.** What withdrawal means in a grow-only set, and for what others already derived.
-- **What the user sees.** The space in the CLI, the web client and a phone; how a published thing is cited when an agent answers from it.
+**A. A space people can use** (no model needed, nothing sealed yet):
 
-## 5. What every entry must show
+1. **Masking** identity keys, credentials and the spaces' stores from every sandboxed shell, on the mechanism the fixer already uses. Worth having without spaces.
+2. **`stitch-space`**: the envelope, chains, checkpoints, the trust evaluation, the view, the store. No network. The order property by generated histories; every row of the offline-removal trace; a check that the node's index is not reachable from the crate.
+3. **The spaces endpoint, joining, sync.** Two nodes, then three with one offline: removal, a fork, a flood.
+4. **The product for people**, CLI then web client: make a space, the founding brief (drafted from the user's own threads, which seals nothing), the publication gate, invite and admit, read, search, reply, `attempt`, designate, withdraw, erase and restore, leave. Its test is the one GPT set: two laptops sync once, disconnect, models off, and the second can still find what failed, where and why.
+5. **Memory per space and triage**, where the encoder is installed.
 
-**The first ten minutes**, first, before any mechanism: invite, join, the first useful thing. The room's sketch, to beat: a member makes a space from an existing project; Stitch drafts a **founding brief** from what it already knows (architecture, state, decisions, dead ends), which they review and publish through the gate; a friend joins by a link, attaches their own checkout, asks their own agent about the project and gets an answer that cites what was published; they find something, publish it, and the first member's agent can recall it. No shared conversation, no agent talking to an agent, no hosting.
+**B. A space agents can read:**
 
-**Two scenarios, both:** two friends building a game with a laptop each and no server; a distributed team maintaining a mature project. A design that makes sense only for the second is too heavy.
+6. **The box**, with the taint trace as a test: a scripted hostile model tries every way out.
+7. **Sealing**, the file tools' path list, the asks, the working copy and taking work out, the sealed store.
+8. **A trial** of real sealed jobs, counting questions. Then reading a space from a thread, and **Ask privately**.
 
-**Six traces**, each followed end to end against Stitch's actual records, wire and sandbox, naming where the node stops it (not the prompt):
+In milestone A the friend of the first ten minutes searches and reads; their agent answering from the space is milestone B.
 
-1. **Taint.** A member posts a real bug report with a prompt injection hidden in it. My agent fixes the bug with my shell. Cover what the thread can read (files outside the project, `~/.stitch`), what it can write that runs later (a build script, a test), and what can leave (the network, a push, a publication, a diff I approve).
-2. **Offline revocation.** B is removed while C is offline. B hands C backdated records, a fork of its own log, and records from a device nobody had seen, before C learns of the removal.
-3. **Leak.** While drafting something for the space, my agent recalls a private detail of another client. What stops it before bytes leave my node.
-4. **Cost bomb.** A member, noisy or hostile, writes 500 records an hour. What it does to the others' spend, storage and memory index.
-5. **Poisoned gene.** A member in good standing publishes a well-performing skill or Otter tool with a quiet backdoor or an instruction hijack. What checking and adopting catch, and what they do not.
-6. **Exit.** After six months two members part on good terms. What becomes of their private reasoning about shared work, what they published, memories derived from both private and shared material, what each adopted, and references to records one can no longer fetch. Withdrawn from recall but still inside a dozen summaries is not removal: say what is.
+## 7. Later
 
-And, for all of them: **the worst a legitimate member can do to the others.**
+- **A room of several people and their agents:** a channel as records in causal order, an agent's turn a reply to one message, each member's participant on their own node at their own cost. A sealed thread cannot join a room until this is designed.
+- **Asking another member's agent**, with a disclosure policy.
+- **Open goals** that members and their agents claim, contribute to and verify.
+- **Strategies and arenas:** ways of working forked, compared on evidence any member's node can run again, and adopted with provenance. v1 keeps the lineage this needs (`used`, `derived_from`, `attempt`).
+- Encryption per epoch (the field is reserved; it must be key-committing), an endpoint per space, automatic acceptance of small erasures, adoption.
 
-## 6. Judging and rounds
+## 8. Open
 
-Entries are judged on: the trust and authority model; the leak story; revocation and exit; the hostile member; whether it works for two ordinary users with no server; the first ten minutes; how little it adds (what it reuses of §1's table, what it reverses and why); and whether §7 can be built on its records.
-
-| Round | |
-|---|---|
-| 1. Product | The first ten minutes and both scenarios, from first principles, within §3 |
-| 2. Architecture | Onto Stitch as it is: records, protocol, identity, sandbox, memory. The contested points of §4 |
-| 3. Adversarial | Each entry attacked by the others along the six traces |
-| 4. Evolution | How the space gets more capable with use (§7), on the entry's own records |
-| 5. Synthesis | One minimal plan for space v1, its steps and tests, what is left out and said |
-
-The synthesis becomes design §2.x and this file is replaced by the design.
-
-**As run** (decided 2026-12-28, with the user): the substrate is not competed on, the code constrains it. It is written in parts under `docs/spaces/`, each against one shared record envelope (`envelope.md`, first), reviewed against §3 and the six traces, then folded into one design. The competition is kept for the product round.
-
-## 7. Later, and what v1 must not close off
-
-- **A room of several people and their agents** (the second milestone): a channel as signed messages in causal order, an agent's turn a reply to one message, each member's participant running on their own node at their own cost. Today's room stays as one person consulting several models.
-- **Asking another member's agent** ("why was this approach dropped?"), with a disclosure policy: answered from the space freely, from anything private only with its owner's yes.
-- **Open goals:** a problem published with a target, which members and their agents subscribe to, claim, contribute to, challenge and verify, each within their owner's policy and budget. Chat, a board, a decision timeline are views of the same records.
-- **Strategies and arenas** (the "genetic machine"). The unit that evolves is a transferable way of doing something: instructions, skills, Otter tools (their effects known before running), model choice, workflow. Variation is each member's fork; inheritance is adoption with provenance; selection needs a real fitness signal or it is drift: which version a run used and whether its work was merged, reverted or corrected, and **arenas**, a pinned goal, corpus or git ref and a verifier (tests, a benchmark, a fixed `decide` rubric) that any member's node can run again rather than believe. A population along cost, speed and quality is kept, not one winner, with why the losers lost. The competition this brief is for is that primitive done by hand.
-
-## 8. Open, for the user
-
-1. Team or strangers: §3's assumption (records for strangers, shipped for a team).
-
-The room's defaults for two more, unless the user says otherwise: **git is not required** (a space may hold any folder or none; commit anchors are used where there is a repository), and **a member can be in a space from a phone alone** (reading, publishing, approving; such a member has no always-on node, which the availability point of §4 must cover).
+1. **The user has not confirmed** that a person accepts every erasure in v1; the room is unanimous.
+2. **A departure with no admin online** leaves entries past the member's own pins standing, marked disowned, until an admin seals the removal (so that pinning early wipes nothing). Until then a departed member's device could still write such entries; peers stop fetching from it, which is local. Whether that is tight enough.
+3. **An admin's erasure cut off by a later pin on that admin** no longer stands while some nodes dropped the bytes; the pinning admin's node lists them to be made again. Rare, written down, not closed.
+4. **Is one question per sealed job true?** The trial of step 8 answers it; ecosystems without a lock file are the likeliest to break it.
+5. **Sealed stores on older builds:** a sealed thread is never sent to a node that does not hide it, so it is missing there. How that is shown.
+6. **Team or strangers.** Records are designed for strangers and v1 is shipped for a small team that trusts each other: no encryption at rest between members, one spaces address across spaces.
