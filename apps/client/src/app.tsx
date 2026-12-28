@@ -10,7 +10,7 @@ import { render as md } from "./markdown";
 import * as S from "./store";
 import type { Entry, ThreadItem } from "./model";
 import { Sidebar } from "./sidebar/Sidebar";
-import { Home } from "./home/Home";
+import { Home } from "./home/Overview";
 import { SpawnPanel } from "./panel/SpawnPanel";
 import { Files, Images, Lightbox, ToolEntry } from "./transcript/Rich";
 import { now, spoken, useTick } from "./home/util";

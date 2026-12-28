@@ -304,6 +304,46 @@ async fn start(dir: &Path) -> (stitch_node::NodeHandle, Client, u16, std::path::
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dashboard_availability_is_shared_but_read_only_sessions_cannot_set_it() {
+  let dir = tempfile::tempdir().unwrap();
+  let (_node, mut c, port, _) = start(dir.path()).await;
+  for read_only in [false, true] {
+    let (cookie, _) = signed_in(port, &mut c, read_only).await;
+    let mut ws = open(port, ORIGIN, &cookie).await.unwrap();
+    let mode = if read_only { "always" } else { "portable" };
+    for (id, request) in [
+      (1, json!({"Hello":{"version":stitch_node::VERSION}})),
+      (2, json!({"SetAvailability":{"node":"desk","mode":mode}})),
+      (3, json!({"Live":{"what":"availability"}})),
+    ] {
+      ws.send(Message::text(
+        json!({"id":id,"request":request}).to_string(),
+      ))
+      .await
+      .unwrap();
+      let r = reply(&mut ws, id).await;
+      if id == 1 {
+        assert!(r["reply"]["Hello"].is_object());
+      } else if id == 2 && read_only {
+        assert_eq!(
+          r["reply"]["Error"],
+          "this remote browser session is read-only"
+        );
+      } else {
+        let rows: Value = serde_json::from_str(
+          r["reply"]["Lines"][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("{r}")),
+        )
+        .unwrap();
+        assert_eq!(rows[0]["mode"], "portable");
+        assert_eq!(rows[0]["portable"], true);
+      }
+    }
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_remote_browser_signs_in_with_a_qr_code_once() {
   let dir = tempfile::tempdir().unwrap();
   let (_node, mut c, port, data) = start(dir.path()).await;
@@ -815,6 +855,10 @@ async fn a_remote_browser_is_denied_read_only_or_signs_out() {
   let r = reply(&mut ws, 2).await;
   assert!(r["reply"].get("Error").is_none(), "{r}");
   for (id, request) in [
+    (
+      7,
+      json!({"SetAvailability": {"node":"desk", "mode":"always"}}),
+    ),
     (3, json!({"Rename": {"thread": "t", "title": "x"}})),
     (4, json!({"Cancel": {"thread": "t"}})),
     (5, json!("Interrupt")),

@@ -1,7 +1,7 @@
 // The dashboard's Threads lanes (src/dashboard/lanes.ts): a lane per
 // conversation, spawn trees under it, working and waiting lanes first.
 import { expect, test } from "bun:test";
-import { lanesOf } from "../src/dashboard/lanes";
+import { lanesOf } from "../src/home/lanes";
 import type { ThreadItem } from "../src/model";
 
 const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();

@@ -2,6 +2,7 @@
 // `stitch.live`, bundled by `just client` into dist/dashboard/.
 import { render } from "preact";
 import "../style.css";
+import "../home/overview.css";
 import "./dashboard.css";
 import { Dashboard } from "./Dashboard";
 import { initDashboard } from "./source";

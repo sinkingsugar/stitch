@@ -1,13 +1,27 @@
-// The dashboard's per-node availability (src/dashboard/availability.ts): what
-// it says of a node, and its reads and writes of /_stitch/live/availability.
-import { afterEach, expect, test } from "bun:test";
-import { effectiveOf, failed, nodes, powerOf, readAvailability, saving, setMode, type NodeAvailability } from "../src/dashboard/availability";
+// Per-node availability (src/home/availability.ts): what it says of a node, its
+// reads and writes through each host's source (the dashboard's
+// /_stitch/live/availability, the client's Live and SetAvailability), and who
+// may write.
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { effectiveOf, failed, nodes, powerOf, readAvailability, saving, setMode, type NodeAvailability } from "../src/home/availability";
+import { Refused, setSource, src } from "../src/home/source";
+import { availability } from "../src/dashboard/http";
+import { clientSource } from "../src/home/state";
+import { remoteSession } from "../src/remote";
+import { MockConn } from "../src/mock";
 
 const n = (node: string, over: Partial<NodeAvailability> = {}): NodeAvailability =>
   ({ node, mode: "auto", portable: false, power: "ac", percent: null, local: false, ...over });
 
 const real = globalThis.fetch;
-afterEach(() => { globalThis.fetch = real; nodes.value = []; failed.value = null; });
+const dashboard = () => setSource({
+  live: <T,>() => availability() as Promise<T>,
+  looseEnds: async () => {},
+  setAvailability: (node, mode) => availability({ node, mode }),
+});
+let before: typeof src;
+beforeEach(() => { before = src; dashboard(); });
+afterEach(() => { globalThis.fetch = real; nodes.value = []; failed.value = null; remoteSession.value = null; setSource(before); });
 const serve = (f: (init: RequestInit) => Response | Promise<Response>) => {
   globalThis.fetch = (async (_: unknown, init: RequestInit) => f(init)) as unknown as typeof fetch;
 };
@@ -59,4 +73,27 @@ test("a node with no availability state shows nothing", async () => {
   serve(() => new Response("no such live state", { status: 404 }));
   await readAvailability();
   expect(nodes.value).toEqual([]);
+});
+
+test("a read the node refuses is told apart from a failed poll", async () => {
+  serve(() => Response.json({ error: "not allowed" }, { status: 403 }));
+  await expect(availability()).rejects.toThrow(Refused);
+  nodes.value = [n("a")];
+  serve(() => new Response("busy", { status: 500 }));
+  await readAvailability();
+  expect(nodes.value.length).toBe(1);
+});
+
+test("the client reads and writes over its connection; a read-only session only reads", async () => {
+  // Do not install the application's long-lived refresh effects in the test process.
+  setSource(clientSource(new MockConn(), { open: () => {}, answer: async () => {} }));
+  await readAvailability();
+  expect(nodes.value.map((x) => x.node)).toEqual(["desk", "devbox-1", "laptop"]);
+  await setMode("desk", "portable");
+  expect(nodes.value[0]).toMatchObject({ mode: "portable", portable: true });
+  await setMode("desk", "auto");
+  remoteSession.value = { remote: true, id: "s", label: "l", expires_at: "", read_only: true };
+  expect(src.setAvailability).toBeUndefined();
+  await setMode("desk", "portable");
+  expect(nodes.value[0]!.mode).toBe("auto");
 });

@@ -3,7 +3,7 @@
 // parent not in the list (a chat, or an older thread), and the threads it
 // spawned hang under it.
 import type { ThreadItem } from "../model";
-import { dotOf, lastOf, titleOf, type Dot } from "../home/util";
+import { dotOf, lastOf, titleOf, type Dot } from "./util";
 
 export interface Stack { t: ThreadItem; kids: Stack[] }
 export interface Lane {

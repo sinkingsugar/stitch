@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import { canOpen, src, threads } from "./source";
+import { canOpen, DAYS, recentThreads, src, threads } from "./source";
 import type { ThreadItem } from "../model";
 import * as H from "./state";
 import type { AutoMode, LiveJob, LooseAuto, Schedule, Question } from "./payload";
@@ -392,12 +392,11 @@ export function Loose() {
 }
 
 interface Ev { at: string; dot: Dot; what: string; how: string }
-const DAYS = 3;
 
 export function Timeline() {
   const [all, setAll] = useState(false);
   const ev: Ev[] = [];
-  for (const t of threads.value) {
+  for (const t of recentThreads(threads.value, now.value)) {
     const what = titleOf(t);
     if (!t.started && !t.last_step) continue;
     if (t.state === "working") ev.push({ at: t.started ?? lastOf(t), dot: "working", what, how: `started on ${t.node}, working` });
@@ -427,24 +426,5 @@ export function Timeline() {
       {!ev.length && <Quiet>Nothing moved yet.</Quiet>}
       {ev.length > shown.length && <button class="link" onClick={() => setAll(true)}>Show all {ev.length}</button>}
     </Section>
-  );
-}
-
-export function Home({ lead }: { lead?: preact.ComponentChildren } = {}) {
-  useClock();
-  const ts = threads.value;
-  return (
-    <main class="home">
-      <header class={lead ? "withswitch" : undefined}><h1>Stitch</h1>{lead}<span class="meta">{ts.filter((t) => t.state === "working").length} working · {H.needsCount.value} need you</span></header>
-      <div class="homebody">
-        {H.liveError.value && <div class="err" onClick={() => (H.liveError.value = null)}>{H.liveError.value}</div>}
-        <Needs />
-        <NodeCpu />
-        <Working />
-        <Scheduled />
-        <Loose />
-        <Timeline />
-      </div>
-    </main>
   );
 }

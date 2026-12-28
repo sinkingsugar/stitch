@@ -5,7 +5,8 @@
 // dashboard: no approvals answered, no schedules moved, no
 // auto-handling set here (any local process could imitate this page).
 import { signal } from "@preact/signals";
-import { setSource, threads } from "../home/source";
+import { DAYS, setSource, threads } from "../home/source";
+import { availability } from "./http";
 import { refreshLive } from "../home/state";
 import { coalesced } from "../coalesce";
 import type { ThreadList } from "../payload";
@@ -26,8 +27,6 @@ declare global {
   interface Window { stitch?: { live: LiveBridge }; webkit?: { messageHandlers?: unknown } }
 }
 
-/** Threads of the last three days, and those working or waiting. */
-export const DAYS = 3;
 /** Whether the page shows live data; when it read last. */
 export const live = signal<{ ok: boolean; at: Date | null }>({ ok: false, at: null });
 /** Why the threads could not be read: consent asked or denied, or an error. */
@@ -44,11 +43,13 @@ export function initDashboard() {
   }
   setSource({
     live: <T,>(what: string) => {
+      if (what === "availability") return availability() as Promise<T>;
       const f = what === "cpu" ? L.cpu : what === "attention" ? L.attention : what === "jobs" ? L.jobs : what === "schedules" ? L.schedules : what === "loose-ends" ? L.looseEnds : undefined;
       // A node older than schedules or loose ends in live state answers 404: the rest shows.
       return f ? (f.call(L) as Promise<T>) : Promise.reject(new Error("this node does not say " + what));
     },
     looseEnds: (op) => (op.check ? L.checkLooseEnds() : L.dismissLooseEnd(op.dismiss!)),
+    setAvailability: (node, mode) => availability({ node, mode }),
     href: NATIVE ? (id) => `stitch://thread?id=${encodeURIComponent(id)}` : undefined,
   });
   let timer: ReturnType<typeof setTimeout> | undefined;

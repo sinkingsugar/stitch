@@ -1,8 +1,8 @@
-// Per-node availability (`/_stitch/live/availability`): the built-in
-// dashboard's own read and write, fetched from the page itself since the apps
-// bridge has no method for it, with the bridge's conventions (same origin,
-// never cached, a 403 refusal in JSON, other errors as text).
+// Per-node availability, read and written through the home source: the
+// dashboard's `/_stitch/live/availability`, the client's `Live` and
+// `SetAvailability`.
 import { signal } from "@preact/signals";
+import { Refused, src } from "./source";
 
 export type Mode = "always" | "portable" | "auto";
 export interface NodeAvailability {
@@ -24,8 +24,6 @@ export function powerOf(n: NodeAvailability): string {
   return n.percent === null ? source : `${source} · ${Math.round(n.percent)}%`;
 }
 
-const PATH = "/_stitch/live/availability";
-
 /** The nodes, this one first; empty until read, and on a node that has no such state. */
 export const nodes = signal<NodeAvailability[]>([]);
 /** The choices being saved, by node. */
@@ -38,18 +36,9 @@ export const failed = signal<string | null>(null);
 let sent = 0;
 let applied = 0;
 
-async function request(init?: RequestInit): Promise<void> {
+async function request(ask: () => Promise<NodeAvailability[]>): Promise<void> {
   const seq = ++sent;
-  const r = await fetch(PATH, { cache: "no-store", credentials: "same-origin", ...init });
-  if (!r.ok) {
-    const text = await r.text();
-    // Refused or gone: nothing stale stays on the screen.
-    if (!init && (r.status === 403 || r.status === 404)) nodes.value = [];
-    let said = text;
-    try { said = (JSON.parse(text) as { error?: string }).error ?? text; } catch { /* plain text */ }
-    throw new Error(said || `HTTP ${r.status}`);
-  }
-  const data = (await r.json()) as NodeAvailability[];
+  const data = await ask();
   if (seq < applied) return;
   applied = seq;
   nodes.value = [...data].sort((a, b) => Number(b.local) - Number(a.local) || a.node.localeCompare(b.node));
@@ -59,15 +48,24 @@ let reading = false;
 export async function readAvailability(): Promise<void> {
   if (reading) return;
   reading = true;
-  // A failed poll says nothing: the page's live pill and problem panel do.
-  try { await request(); } catch { /* the next poll tries again */ } finally { reading = false; }
+  try {
+    await request(() => src.live<NodeAvailability[]>("availability"));
+  } catch (e) {
+    // Refused or gone: nothing stale stays on the screen. Any other failed
+    // poll says nothing, and the next one tries again.
+    if (e instanceof Refused) nodes.value = [];
+  } finally {
+    reading = false;
+  }
 }
 
 export async function setMode(node: string, mode: Mode): Promise<void> {
+  const write = src.setAvailability;
+  if (!write) return;
   failed.value = null;
   saving.value = { ...saving.value, [node]: mode };
   try {
-    await request({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ node, mode }) });
+    await request(() => write(node, mode));
   } catch (e) {
     failed.value = `${node}: availability not changed: ${(e as Error).message}`;
   } finally {

@@ -4,7 +4,9 @@ import { computed, effect, signal } from "@preact/signals";
 import type { Api } from "../conn";
 import type { ThreadItem } from "../model";
 import { coalesced } from "../coalesce";
+import { readOnly } from "../remote";
 import { homeView, setSource, src, threads } from "./source";
+import type { Mode } from "./availability";
 import type { Attention, AutoMode, AutoSetting, Jobs, LooseEnds, Schedules, Question, LooseItem } from "./payload";
 
 export const attention = signal<Attention | null>(null);
@@ -18,15 +20,23 @@ const dismissed = signal<Set<string>>(new Set());
 
 /** The web client's source: the WebSocket, and the user's reach (the store's
  * `select` and `answer`). The dashboard sets its own (dashboard/source.ts). */
-export function initLive(a: Api, user: { open(id: string): void; answer(q: string, allow: boolean, always: boolean): Promise<unknown> }) {
-  setSource({
+type User = { open(id: string): void; answer(q: string, allow: boolean, always: boolean): Promise<unknown> };
+export function clientSource(a: Api, user: User): import("./source").Source {
+  return {
     live: (what) => a.live(what),
     looseEnds: (op) => a.looseEnds(op),
     open: user.open,
     answer: user.answer,
     looseAuto: (set) => a.looseAuto(set),
     schedule: (input) => a.schedule(input),
-  });
+    get setAvailability() {
+      return readOnly.value ? undefined : (node: string, mode: Mode) => a.setAvailability(node, mode);
+    },
+  };
+}
+
+export function initLive(a: Api, user: User) {
+  setSource(clientSource(a, user));
   a.onState((s) => { if (s === "open") void refreshLive(); });
   // The home view shown reads its four lists at once.
   effect(() => { if (homeView.value) void refreshLive(); });

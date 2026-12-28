@@ -198,6 +198,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::Rename { .. }
     | Request::Pin { .. }
     | Request::SetExpiry { .. }
+    | Request::SetAvailability { .. }
     | Request::Press { .. }
     | Request::Read { .. }
     | Request::ReadAll { .. }

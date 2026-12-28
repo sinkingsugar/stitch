@@ -952,7 +952,7 @@ pub enum Request {
   /// `Answer`'s IDs), `jobs`, `schedules` (`query` `all=1`: the ended ones
   /// too) or `loose-ends` (`crate::loose::live`). `Reply::Lines`: the one
   /// line, JSON. Loose ends are checked and dismissed with `LooseEnds`.
-  /// Any change to these moves the socket's `changed` push.
+  /// `cpu` and `availability` are polled; their samples don't push `changed`.
   Live {
     what: String,
     #[serde(default)]
@@ -1219,6 +1219,12 @@ pub enum Request {
   /// `Reply::Lines`.
   AppPublish {
     input: String,
+  },
+  /// Set a known machine's placement policy (always, portable or auto) as
+  /// the user. Same single JSON line as `Live` with `what = availability`.
+  SetAvailability {
+    node: String,
+    mode: String,
   },
 }
 
@@ -2209,6 +2215,10 @@ mod wire_tests {
       Live {
         what: s("schedules"),
         query: some("all=1"),
+      },
+      SetAvailability {
+        node: s("desk"),
+        mode: s("auto"),
       },
       Hello {
         version: s("0.1.0/local-1"),

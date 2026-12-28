@@ -52,6 +52,9 @@ Bun.serve({
       }
       return json(availability);
     }
+    if (p === "/_stitch/live/cpu") {
+      return json({ nodes: [{ node: "desk", sample: { cores: 16, working: 2, busy: 34.5, daemon: 2.4, children: 24.1, top: [] } }, { node: "laptop", sample: null }] });
+    }
     if (p.startsWith("/_stitch/live/")) {
       const kind = p.slice("/_stitch/live/".length).replace("-", "_");
       if (req.method === "POST") return json({ ok: true });

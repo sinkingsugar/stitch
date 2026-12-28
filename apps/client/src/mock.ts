@@ -2,6 +2,7 @@
 import type { Api, ConnState } from "./conn";
 import type { Request } from "./api/Request";
 import type { Reply } from "./api/Reply";
+import type { Mode, NodeAvailability } from "./home/availability";
 import type { Attention, AutoMode, AutoSetting, Jobs, LooseEnds, Schedules } from "./home/payload";
 import { MOCK_APP_URL, richEntries } from "./transcript/mockdata";
 import type { Entry, Followed, LiveEvent, ThreadItem } from "./model";
@@ -356,6 +357,16 @@ const toolSet = {
   ],
 };
 
+const availability: NodeAvailability[] = [
+  { node: "desk", mode: "auto", portable: false, power: "ac", percent: null, local: true },
+  { node: "laptop", mode: "auto", portable: true, power: "battery", percent: 64, local: false },
+  { node: "devbox-1", mode: "always", portable: false, power: "unknown", percent: null, local: false },
+];
+const cpuNow = () => ({ nodes: [
+  { node: "desk", sample: { cores: 24, working: 2, busy: 38.2, daemon: 3.1, children: 26.4, top: [{ thread: threads[1]!.id, cpu: 21.5 }] } },
+  { node: "laptop", sample: null },
+] });
+
 export class MockConn implements Api {
   private changed: (() => void)[] = [];
   private unpinned = new Set<string>();
@@ -667,6 +678,8 @@ export class MockConn implements Api {
   }
   async live<T>(what: string): Promise<T> {
     if (what === "places") return { node: "gamer", places: [{ key: "project:stitch", label: "stitch" }, { key: "folder:~/notes", label: "~/notes" }] } as T;
+    if (what === "cpu") return cpuNow() as T;
+    if (what === "availability") return structuredClone(availability) as T;
     const v = what === "attention" ? attention() : what === "jobs" ? jobsNow() : what === "schedules" ? schedulesNow() : looseNow();
     return v as T;
   }
@@ -675,6 +688,13 @@ export class MockConn implements Api {
     if (input.action === "resume") { const s = schedulesNow().schedules.find((x) => x.id === input.schedule); if (s) s.state = "active"; }
     this.changed.forEach((f) => f());
     return [input.action + "d"];
+  }
+  async setAvailability(node: string, mode: Mode) {
+    const n = availability.find((x) => x.node === node);
+    if (!n) throw new Error("no such node");
+    n.mode = mode;
+    n.portable = mode === "portable" || (mode === "auto" && n.power === "battery");
+    return structuredClone(availability);
   }
   private pinned = new Map<string, string>();
   async runsOn(thread: string) { return this.pinned.get(thread) ?? null; }

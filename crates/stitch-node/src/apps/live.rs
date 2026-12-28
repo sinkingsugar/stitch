@@ -1118,7 +1118,7 @@ pub(crate) const DASHBOARD: &[(&str, &str)] = &[
 ];
 /// Raised when the dashboard changes: a node with a newer one moves the
 /// pin to it, never back.
-pub(crate) const DASHBOARD_VERSION: u64 = 10;
+pub(crate) const DASHBOARD_VERSION: u64 = 11;
 /// Its `builtin` on the pin.
 pub(crate) const DASHBOARD_KEY: &str = "dashboard";
 
@@ -1190,7 +1190,7 @@ pub(crate) const CLIENT: &[(&str, &str)] = &[
 ];
 /// Raised when the client changes: a node with a newer one moves the pin
 /// to it, never back.
-pub(crate) const CLIENT_VERSION: u64 = 2;
+pub(crate) const CLIENT_VERSION: u64 = 3;
 /// Its `builtin` on the pin.
 pub(crate) const CLIENT_KEY: &str = "client";
 

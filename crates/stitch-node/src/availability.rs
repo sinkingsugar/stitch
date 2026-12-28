@@ -42,6 +42,14 @@ pub(crate) struct Change {
   mode: Mode,
 }
 
+impl Change {
+  pub(crate) fn new(node: String, mode: String) -> Result<Self> {
+    let mode = serde_json::from_value(Value::String(mode))
+      .map_err(|_| Error::Config("expected availability mode always, portable or auto".into()))?;
+    Ok(Self { node, mode })
+  }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Source {

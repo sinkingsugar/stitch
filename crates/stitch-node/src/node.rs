@@ -7262,6 +7262,7 @@ where
           "attention" => s.list_read(|s| crate::apps::live::attention(&s)).await?,
           "jobs" => crate::apps::live::jobs(s).await,
           "cpu" => crate::cpu::fleet(s).await,
+          "availability" => crate::availability::dashboard(s, None).await?,
           "schedules" => {
             s.list_read(move |s| crate::apps::live::schedules(&s, &q))
               .await?
@@ -7271,7 +7272,7 @@ where
           "events" => crate::events::live(s, &q),
           other => {
             return Err(Error::Config(format!(
-              "live `{other}`: attention, jobs, schedules, loose-ends, places or events"
+              "live `{other}`: attention, jobs, cpu, availability, schedules, loose-ends, places or events"
             )));
           }
         };
@@ -7293,6 +7294,15 @@ where
         let pinned = crate::meta::runs_on(&s.state().index.lock().expect("index lock"), &t);
         Reply::Lines(pinned.into_iter().collect())
       }),
+      Request::SetAvailability { node, mode } => {
+        if !crate::peer::is_the_user(s, peer).await {
+          Err(Error::Config("only the user can set node availability".into()))
+        } else {
+          let change = crate::availability::Change::new(node, mode)?;
+          let rows = crate::availability::dashboard(s, Some(change)).await?;
+          Ok(Reply::Lines(vec![rows.to_string()]))
+        }
+      }
       Request::Pin { thread, on } => {
         async {
           if !crate::peer::is_the_user(s, peer).await {

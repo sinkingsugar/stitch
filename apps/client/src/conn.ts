@@ -5,6 +5,7 @@ import type { Request } from "./api/Request";
 import type { Reply } from "./api/Reply";
 import type { Followed, LiveEvent, ThreadItem, Entry, TurnStatus } from "./model";
 import type { ForkedFrom, PlaceCount, RoomInfo, ThreadList, Transcript } from "./payload";
+import type { Mode, NodeAvailability } from "./home/availability";
 import type { AutoMode, AutoSetting } from "./home/payload";
 import { CLIENT_VERSION } from "./version";
 import type { ListPush } from "./deltas";
@@ -50,7 +51,7 @@ export interface Api {
    * many entries before `before` (one window, `start` its first entry's `n`,
    * `earlier` whether more precede it); else from `after` on, paged to the end. */
   transcript(thread: string, at?: TranscriptAt): Promise<TranscriptRead>;
-  /** `Request::Live`: `attention`, `jobs`, `schedules` or `loose-ends`. */
+  /** `Request::Live`: `attention`, `jobs`, `schedules`, `loose-ends`, `cpu` or `availability`. */
   live<T>(what: string, query?: string): Promise<T>;
   /** `Request::LooseEnds`: a check pass, or a dismissal. */
   looseEnds(op: { check?: boolean; dismiss?: string }): Promise<void>;
@@ -58,6 +59,8 @@ export interface Api {
   looseAuto(set?: { mode?: AutoMode; rules?: string }): Promise<AutoSetting>;
   /** `Request::Schedule` as the user (`pause`, `resume`, …): the lines it says. */
   schedule(input: { action: string; schedule: string }): Promise<string[]>;
+  /** `Request::SetAvailability`: every node's availability after it. */
+  setAvailability(node: string, mode: Mode): Promise<NodeAvailability[]>;
   /** `Request::RunsOn`: the node the user had the thread run on, if any. */
   runsOn(thread: string): Promise<string | null>;
   /** `Request::Runners`: the other nodes, `runs`: yes / no / not reached (null); `otherBuild`: reached, but on a build whose answers this node cannot read. */
@@ -386,6 +389,9 @@ export class WsConn implements Api {
   }
   looseAuto(set?: { mode?: AutoMode; rules?: string }) {
     return this.lines<AutoSetting>({ LooseEndsAuto: { mode: set?.mode ?? null, rules: set?.rules ?? null } });
+  }
+  setAvailability(node: string, mode: Mode) {
+    return this.lines<NodeAvailability[]>({ SetAvailability: { node, mode } });
   }
   private async said(request: Request): Promise<string[]> {
     const r = await this.one(request);
