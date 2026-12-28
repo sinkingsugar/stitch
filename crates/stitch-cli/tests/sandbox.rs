@@ -28,10 +28,10 @@ async fn sandboxed(cwd: &Path, sandbox: Sandbox) -> Option<Session> {
     eprintln!("not sandboxed here: {why}");
     return None;
   }
-  // With paths unreadable, everything else is granted by listing `/` down;
+  // With paths unreadable or masked, everything else is granted by listing `/` down;
   // inside another sandbox that cannot list `/` (a fixer's), no program
   // starts. Try one the way such a shell starts.
-  if cfg!(target_os = "linux") && !sandbox.unreadable.is_empty() {
+  if cfg!(target_os = "linux") && !(sandbox.unreadable.is_empty() && sandbox.masked.is_empty()) {
     let tried = std::process::Command::new(helper())
       .arg("--sandbox")
       .arg(format!("--write={}", cwd.display()))
@@ -326,5 +326,208 @@ async fn unreadable_paths_are_not_read() {
     "{out}"
   );
   eprintln!("unreadable paths: the sandbox ran");
+  s.close().await;
+}
+
+/// A data directory as a node keeps it, in `data`: its secrets (each
+/// holding `SECRET`), and what a thread's commands use.
+fn a_nodes_data(data: &Path) -> Vec<PathBuf> {
+  for d in [
+    "identity",
+    "vault",
+    "vault-v4",
+    "vault.off-1",
+    "home",
+    "blobs",
+  ] {
+    std::fs::create_dir_all(data.join(d)).unwrap();
+  }
+  let secrets: Vec<PathBuf> = [
+    "identity/bundle.key",
+    "node.key",
+    "credentials.toml",
+    "secrets.toml",
+    "oauth-anthropic.json",
+    "oauth-other.json",
+    "apps.token",
+    "vault/device.key",
+    "vault-v4/device.key",
+    "vault.off-1/device.key",
+  ]
+  .iter()
+  .map(|f| data.join(f))
+  .collect();
+  for f in &secrets {
+    std::fs::write(f, "KEY-SECRET").unwrap();
+  }
+  std::fs::write(data.join("config.toml"), "node_name = \"x\"\n").unwrap();
+  std::fs::write(data.join("home/record"), "a record").unwrap();
+  secrets
+}
+
+/// Every thread's sandbox, writable and read-only (design §2.3, masking):
+/// the node's own secrets in its data directory are not read, those there
+/// when the shell starts, those made later and those written anew (a
+/// temporary file renamed over the old one, as the node writes them).
+/// The rest is as before: the home and data directories are listed, the
+/// configuration and the records read, the socket connected to, the
+/// records written (by a writable thread), git and the network work.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_nodes_own_secrets_are_masked() {
+  for read_only in [false, true] {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (home, work) = (root.join("home"), root.join("work"));
+    let data = home.join(".stitch");
+    std::fs::create_dir_all(&work).unwrap();
+    let secrets = a_nodes_data(&data);
+    std::fs::write(home.join(".gitconfig"), "[user]\n").unwrap();
+    std::os::unix::fs::symlink(&data, work.join("link")).unwrap();
+    // The node's socket, and a server on the network.
+    let socket = std::os::unix::net::UnixListener::bind(data.join("node.sock")).unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+
+    let sandbox = stitch_node::sandbox::sandbox(Some(&work), &work, &data, &[], &[], read_only);
+    for secret in &secrets {
+      assert!(
+        sandbox.masked.iter().any(|m| secret.starts_with(m)),
+        "{} in {:?}",
+        secret.display(),
+        sandbox.masked
+      );
+    }
+    assert!(sandbox.unreadable.is_empty());
+    let Some(s) = sandboxed(&work, sandbox).await else {
+      return;
+    };
+    let (h, d) = (home.display(), data.display());
+
+    // No secret is read, by its path or through a link.
+    let mut line = String::new();
+    for secret in &secrets {
+      line.push_str(&format!("cat '{}' 2>/dev/null; ", secret.display()));
+    }
+    line.push_str(
+      "cat link/node.key 2>/dev/null; cat link/identity/bundle.key 2>/dev/null; \
+       python3 -c 'print(open(\"link/credentials.toml\").read())' 2>/dev/null; \
+       cp link/node.key copied 2>/dev/null; cat copied 2>/dev/null; echo checked",
+    );
+    assert_eq!(run(&s, &line).await, "checked");
+
+    // The rest is as before.
+    let out = run(
+      &s,
+      &format!(
+        "ls -a '{h}' | grep -cx -e .stitch -e .gitconfig; ls '{d}' | grep -cx -e home -e config.toml; \
+         cat '{d}/config.toml'; cat '{d}/home/record'; echo; cat '{h}/.gitconfig'; \
+         python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); \
+         s.connect(\"{d}/node.sock\"); print(\"socket\")'; \
+         (exec 3<>/dev/tcp/127.0.0.1/{port}) && echo network"
+      ),
+    )
+    .await;
+    assert_eq!(
+      out, "2\n2\nnode_name = \"x\"\na record\n[user]\nsocket\nnetwork",
+      "read-only {read_only}"
+    );
+    drop((socket.accept().unwrap(), server.accept().unwrap()));
+    let out = run(
+      &s,
+      &format!(
+        "touch '{d}/home/new' 2>/dev/null && echo records-written; \
+         g=$(mktemp -d) && cd $g && git init -q && echo a > a && git add a && \
+         git -c user.name=t -c user.email=t@t commit -qm a && echo committed; cd - >/dev/null"
+      ),
+    )
+    .await;
+    let expected = if read_only {
+      "committed"
+    } else {
+      "records-written\ncommitted"
+    };
+    assert_eq!(out, expected, "read-only {read_only}");
+
+    // Made while the session runs: a key made on first use, a sign-in, and
+    // the credentials written anew as the node writes them.
+    std::fs::write(data.join("share.key"), "KEY-SECRET").unwrap();
+    std::fs::write(data.join("oauth-openai.json"), "KEY-SECRET").unwrap();
+    std::fs::write(data.join("credentials.toml.tmp"), "KEY-SECRET").unwrap();
+    let out = run(
+      &s,
+      &format!(
+        "cat '{d}/share.key' '{d}/oauth-openai.json' '{d}/credentials.toml.tmp' 2>/dev/null; echo checked"
+      ),
+    )
+    .await;
+    assert_eq!(out, "checked");
+    std::fs::rename(
+      data.join("credentials.toml.tmp"),
+      data.join("credentials.toml"),
+    )
+    .unwrap();
+    let out = run(
+      &s,
+      &format!("cat '{d}/credentials.toml' link/credentials.toml 2>/dev/null; echo checked"),
+    )
+    .await;
+    assert_eq!(out, "checked");
+
+    // Linux's price (Landlock has no exception to a rule; a mount namespace
+    // would not have it): what is made or written anew, while the session
+    // runs, in a directory holding a masked path is not read by it.
+    // macOS denies paths, and reads it.
+    std::fs::write(data.join("config.toml.tmp"), "node_name = \"y\"\n").unwrap();
+    std::fs::rename(data.join("config.toml.tmp"), data.join("config.toml")).unwrap();
+    let out = run(
+      &s,
+      &format!("cat '{d}/config.toml' 2>/dev/null || echo not-read"),
+    )
+    .await;
+    if cfg!(target_os = "linux") {
+      assert_eq!(out, "not-read");
+    } else {
+      assert_eq!(out, "node_name = \"y\"");
+    }
+    s.close().await;
+  }
+}
+
+/// A sandbox that writes a directory holding the data directory (a place
+/// that is the home directory, `[shell] writable`) still reads no masked
+/// path: not moved or linked to where it reads, nor by moving a directory
+/// above it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_masked_path_is_not_read_under_another_name() {
+  let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+  let root = root.path().canonicalize().unwrap();
+  let home = root.join("home");
+  let data = home.join(".stitch");
+  std::fs::create_dir_all(home.join("work")).unwrap();
+  a_nodes_data(&data);
+  let Some(s) = sandboxed(
+    &home,
+    Sandbox {
+      writable: vec![home.clone()],
+      masked: stitch_node::sandbox::masked(&data),
+      ..Sandbox::default()
+    },
+  )
+  .await
+  else {
+    return;
+  };
+  let out = run(
+    &s,
+    "mv .stitch/node.key moved 2>/dev/null; cat moved 2>/dev/null; \
+     ln .stitch/node.key linked 2>/dev/null; cat linked 2>/dev/null; \
+     mv .stitch/identity dir 2>/dev/null; cat dir/bundle.key 2>/dev/null; \
+     mv .stitch elsewhere 2>/dev/null; cat elsewhere/node.key elsewhere/identity/bundle.key 2>/dev/null; \
+     echo w > work/written && cat work/written",
+  )
+  .await;
+  // Written and read in a directory that was there (on Linux a new entry
+  // of the directory holding the data directory is not read: the price).
+  assert_eq!(out, "w");
   s.close().await;
 }

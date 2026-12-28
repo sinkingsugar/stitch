@@ -563,7 +563,9 @@ impl NodeTools {
         } else {
           Vec::new()
         };
-        match crate::viewer::unreadable(input, &self.shell.cwd, &unreadable) {
+        let kept = crate::viewer::unreadable(input, &self.shell.cwd, &unreadable)
+          .or_else(|| crate::viewer::masked(input, &self.shell.cwd, self.shell.masked()));
+        match kept {
           Some(why) => Box::pin(async move { ToolOutcome::err(why) }),
           None => Box::pin(crate::viewer::view(
             input,
@@ -581,8 +583,10 @@ impl NodeTools {
         } else {
           Vec::new()
         };
-        let path = input.get("attachment").cloned().unwrap_or_default();
-        match crate::viewer::unreadable(&json!({ "path": path }), &self.shell.cwd, &unreadable) {
+        let path = json!({ "path": input.get("attachment").cloned().unwrap_or_default() });
+        let kept = crate::viewer::unreadable(&path, &self.shell.cwd, &unreadable)
+          .or_else(|| crate::viewer::masked(&path, &self.shell.cwd, self.shell.masked()));
+        match kept {
           Some(why) => Box::pin(async move { ToolOutcome::err(why) }),
           None => {
             let (shared, model, input) = (self.shared.clone(), self.model.clone(), input.clone());
@@ -2200,6 +2204,18 @@ fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
 }
 
 impl ShellTools {
+  /// What the thread's sandboxed shells do not read (`Sandbox::masked`:
+  /// the node's own secrets), which `view_file` does not read for it
+  /// either; nothing for a thread whose shells are not sandboxed.
+  pub(crate) fn masked(&self) -> &[PathBuf] {
+    self
+      .sandbox
+      .as_ref()
+      .or(self.read_only_sandbox.as_ref())
+      .map(|s| s.masked.as_slice())
+      .unwrap_or_default()
+  }
+
   /// The guest, when it is offered (its plugin installed, its host
   /// ready).
   fn guest(&self) -> Option<&Arc<crate::guest::Guest>> {

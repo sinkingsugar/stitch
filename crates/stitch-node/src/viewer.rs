@@ -385,6 +385,27 @@ fn cut(text: String) -> String {
 /// its sandbox keeps from being read (`Sandbox::unreadable`: the
 /// credentials), however it is spelled (links followed).
 pub(crate) fn unreadable(input: &Value, base: &Path, unreadable: &[PathBuf]) -> Option<String> {
+  let path = kept(input, base, unreadable)?;
+  Some(format!(
+    "{} is not read for a fixer of Stitch (credentials: docs/self-improve.md §5)",
+    path.display()
+  ))
+}
+
+/// Why `view_file` does not read what `input` names in a sandboxed
+/// thread: one of the node's own secrets, which its shells do not read
+/// either (`Sandbox::masked`, design §2.3).
+pub(crate) fn masked(input: &Value, base: &Path, masked: &[PathBuf]) -> Option<String> {
+  let path = kept(input, base, masked)?;
+  Some(format!(
+    "{} is not read by a sandboxed thread (the node's own secrets)",
+    path.display()
+  ))
+}
+
+/// The path `input` names when it is one of `unreadable` or under one,
+/// however it is spelled (links followed).
+fn kept(input: &Value, base: &Path, unreadable: &[PathBuf]) -> Option<PathBuf> {
   if unreadable.is_empty() {
     return None;
   }
@@ -425,12 +446,7 @@ pub(crate) fn unreadable(input: &Value, base: &Path, unreadable: &[PathBuf]) -> 
       let u_real = real(u);
       got.starts_with(&u_real) || lexical.starts_with(u) || real(&lexical).starts_with(&u_real)
     })
-    .then(|| {
-      format!(
-        "{} is not read for a fixer of Stitch (credentials: docs/self-improve.md §5)",
-        path.display()
-      )
-    })
+    .then_some(path)
 }
 
 pub(crate) fn resolve(path: &str, base: &Path) -> PathBuf {

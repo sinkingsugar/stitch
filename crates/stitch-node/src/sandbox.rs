@@ -6,7 +6,8 @@
 //! stay read-only), and what `[shell] writable` adds.
 //! Everything else is read-only to them; writing there takes a command
 //! run outside the sandbox, which asks. A read-only thread's shells write
-//! only temporary directories (design §2.2).
+//! only temporary directories (design §2.2). None reads the node's own
+//! secrets (`MASKED`; design §2.3, masking).
 
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,87 @@ const DATA_WRITABLE: &[&str] = &[
   "index.sqlite-journal",
 ];
 
+/// The node's own secrets in its data directory, which no sandboxed shell
+/// reads (design §2.3, masking): a thread's commands have no use for
+/// them, and what reads them is the node, or the user's own `stitch`.
+/// Every file here that holds a key, a token or a credential is in this
+/// list, and nothing else of the data directory: the socket, the records,
+/// the index and the configuration stay as they were.
+const MASKED: &[&str] = &[
+  // The fleet identity (Peer identity v2): the node's bundle key
+  // (`bundle.key`, and `bundle.key.old`), the fleet's pin and statements.
+  "identity",
+  // The node's endpoint key: who has it is this node to its peers.
+  "node.key",
+  // The key that signs the threads this node shares as files.
+  "share.key",
+  // Provider keys and secrets' values where there is no keychain, the
+  // node's sealing key among them; `.tmp` while one is written.
+  "credentials.toml",
+  "credentials.toml.tmp",
+  // Which secrets this node has (names and scopes, no values); `.tmp`
+  // while it is written.
+  "secrets.toml",
+  "secrets.toml.tmp",
+  // The token of the node's apps and web client (`?k=`): with it a local
+  // process is the user's browser.
+  "apps.token",
+  // The vaults' device keys, and an unfinished creation's recovery kit.
+  "vault",
+  "vault-v4",
+  // Reserved: the spaces' stores, and sealed threads (not made yet).
+  "spaces",
+  "sealed",
+];
+
+/// Names in the data directory that are masked by how they start and end:
+/// the subscription sign-ins (`oauth-<service>.json`: access and refresh
+/// tokens), and a vault turned off, kept aside with its device key
+/// (`vault.off-<time>`, `vault-v4.off-<time>`).
+const MASKED_LIKE: &[(&str, &str)] = &[
+  ("oauth-", ".json"),
+  ("vault.off-", ""),
+  ("vault-v4.off-", ""),
+];
+
+/// The sign-ins `MASKED_LIKE` names that may be made while a session
+/// runs: Seatbelt denies a path not there yet, so these are listed
+/// whether or not they are there.
+const SIGN_INS: &[&str] = &["anthropic", "openai", "grok"];
+
+/// What no sandboxed shell reads in the data directory `data`: `MASKED`,
+/// and what is there now of `MASKED_LIKE`.
+pub fn masked(data: &Path) -> Vec<PathBuf> {
+  // A relative path would name nothing to the sandbox.
+  let data = std::path::absolute(data).unwrap_or_else(|_| data.to_owned());
+  let mut out: Vec<PathBuf> = MASKED.iter().map(|name| data.join(name)).collect();
+  out.extend(
+    SIGN_INS
+      .iter()
+      .map(|service| data.join(format!("oauth-{service}.json"))),
+  );
+  let mut like: Vec<PathBuf> = std::fs::read_dir(&data)
+    .into_iter()
+    .flatten()
+    .flatten()
+    .filter(|e| {
+      let name = e.file_name();
+      let name = name.to_string_lossy();
+      MASKED_LIKE
+        .iter()
+        .any(|(start, end)| name.starts_with(start) && name.ends_with(end))
+    })
+    .map(|e| e.path())
+    .collect();
+  like.sort();
+  for path in like {
+    if !out.contains(&path) {
+      out.push(path);
+    }
+  }
+  out
+}
+
 /// The sandbox of a thread whose place is `place` (none: a global
 /// thread), its shells starting in `start`, with `env` the environment
 /// they get (its `CARGO_TARGET_DIR` and the like). A read-only thread's
@@ -49,6 +131,7 @@ pub fn sandbox(
   if read_only {
     return Sandbox {
       writable: temporary(),
+      masked: masked(data),
       ..Sandbox::default()
     };
   }
@@ -115,6 +198,7 @@ pub fn sandbox(
   Sandbox {
     writable,
     siblings,
+    masked: masked(data),
     ..Sandbox::default()
   }
 }
@@ -323,6 +407,110 @@ mod tests {
       );
       assert!(s.writable.contains(&crate::place::expand_home("~/extra")));
     }
+  }
+
+  /// Every thread's sandbox, writable or read-only, masks the node's own
+  /// secrets and nothing a thread's commands use; a fixer's keeps its own
+  /// list of what it does not read, and is masked as any other.
+  #[test]
+  fn every_sandbox_masks_the_nodes_own_secrets() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().canonicalize().unwrap().join("data");
+    std::fs::create_dir_all(data.join("vault.off-1700000000")).unwrap();
+    for f in ["oauth-future.json", "oauth-openai.lock", "config.toml"] {
+      std::fs::write(data.join(f), "").unwrap();
+    }
+    let place = Path::new("/somewhere/checkout");
+    for read_only in [false, true] {
+      let s = sandbox(Some(place), place, &data, &[], &[], read_only);
+      for name in [
+        "identity",
+        "node.key",
+        "share.key",
+        "credentials.toml",
+        "credentials.toml.tmp",
+        "secrets.toml",
+        "secrets.toml.tmp",
+        "apps.token",
+        "vault",
+        "vault-v4",
+        "vault.off-1700000000",
+        "spaces",
+        "sealed",
+        // Whether or not signed in yet, and one this build does not know.
+        "oauth-anthropic.json",
+        "oauth-openai.json",
+        "oauth-grok.json",
+        "oauth-future.json",
+      ] {
+        assert!(
+          s.masked.contains(&data.join(name)),
+          "{name}: {:?}",
+          s.masked
+        );
+      }
+      // What a thread's commands use stays: the socket, the records, the
+      // index, the configuration, the sign-ins' locks.
+      for name in [
+        "node.sock",
+        "home",
+        "projects",
+        "blobs",
+        "folders",
+        "downloads",
+        "index.sqlite",
+        "config.toml",
+        "oauth-openai.lock",
+      ] {
+        let p = data.join(name);
+        assert!(
+          !s.masked
+            .iter()
+            .any(|m| p.starts_with(m) || m.starts_with(&p)),
+          "{name}: {:?}",
+          s.masked
+        );
+      }
+      // Not the user's own credentials (a fixer's list): `git push` works.
+      assert!(s.unreadable.is_empty());
+      let mut fixers = s.clone();
+      crate::fixer::confine_sandbox(true, &mut fixers, &data, &[]);
+      assert_eq!(fixers.unreadable, crate::fixer::unreadable(&[]));
+      assert_eq!(fixers.masked, s.masked);
+    }
+    // A relative data directory names absolute paths.
+    assert!(masked(Path::new("data")).iter().all(|p| p.is_absolute()));
+  }
+
+  /// `view_file` reads no masked path for a sandboxed thread, however it
+  /// is spelled, and the rest of the data directory as before.
+  #[test]
+  fn view_file_reads_no_masked_path() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let data = root.join("data");
+    std::fs::create_dir_all(data.join("identity")).unwrap();
+    std::fs::write(data.join("node.key"), "key").unwrap();
+    std::os::unix::fs::symlink(data.join("node.key"), root.join("link")).unwrap();
+    let masked = masked(&data);
+    let view =
+      |path: &str| crate::viewer::masked(&serde_json::json!({ "path": path }), &root, &masked);
+    for path in [
+      "data/node.key",
+      "link",
+      "data/home/../identity/bundle.key",
+      "data/credentials.toml",
+      "data/spaces/x/log",
+    ] {
+      assert!(view(path).is_some(), "{path}");
+    }
+    for path in ["data/config.toml", "data/home/record", "elsewhere"] {
+      assert!(view(path).is_none(), "{path}");
+    }
+    // An unsandboxed thread's: nothing is masked.
+    assert!(
+      crate::viewer::masked(&serde_json::json!({"path": "data/node.key"}), &root, &[]).is_none()
+    );
   }
 
   #[test]

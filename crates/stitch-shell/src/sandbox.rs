@@ -5,7 +5,8 @@
 //! What it starts outside it (a server it asks over a socket, an app
 //! `open` launches) is not confined: the node asks before those. A
 //! sandbox may also keep paths from being read at all
-//! (`Sandbox::unreadable`: a fixer's, the credentials).
+//! (`Sandbox::unreadable`: a fixer's, the credentials; `Sandbox::masked`:
+//! every thread's, the node's own secrets).
 //!
 //! macOS: the shell is executed by `sandbox-exec` with a Seatbelt profile.
 //! Linux: by the shell helper (`helper`), which restricts itself with
@@ -36,6 +37,16 @@ pub struct Sandbox {
   /// (`readable_beside`): the directories holding one of them are not
   /// listed (`ls ~` fails), and what appears in them later is not read.
   pub unreadable: Vec<PathBuf>,
+  /// Files and directories it does not read either, nor anything under
+  /// them, there now or made later: the node's own secrets, in every
+  /// thread's sandbox (design §2.3, masking). macOS denies them as
+  /// `unreadable`. On Linux they are kept from being read the same way
+  /// (`readable_beside`), with the same price: what appears later (a new
+  /// file, one replaced by a rename) in a directory holding one of them,
+  /// up to `/`, is not read by a session already running. With nothing
+  /// `unreadable`, directories stay listed, all of them (`ls ~` works):
+  /// the names in a masked directory show, nothing in it is read.
+  pub masked: Vec<PathBuf>,
 }
 
 #[cfg(target_os = "macos")]
@@ -157,13 +168,38 @@ impl Sandbox {
     );
     // Last: a later rule wins over `(allow default)`.
     let mut denied = String::new();
-    for path in &self.unreadable {
+    for path in self.unreadable.iter().chain(&self.masked) {
       for path in spellings(path) {
         denied.push_str(&format!(" (subpath \"{}\")", quoted(&path)));
       }
     }
     if !denied.is_empty() {
       profile.push_str(&format!("(deny file-read* file-write*{denied})\n"));
+    }
+    // Seatbelt matches paths: a masked path under another name is read.
+    // So no directory above one is renamed or removed, even where the
+    // sandbox writes it (a place that holds the data directory).
+    let mut above: Vec<String> = Vec::new();
+    for path in &self.masked {
+      for path in spellings(path) {
+        for dir in Path::new(&path).ancestors().skip(1) {
+          // Not `/`.
+          if dir.parent().is_none() {
+            break;
+          }
+          let dir = dir.to_string_lossy().into_owned();
+          if !above.contains(&dir) {
+            above.push(dir);
+          }
+        }
+      }
+    }
+    if !above.is_empty() {
+      let literals: String = above
+        .iter()
+        .map(|d| format!(" (literal \"{}\")", quoted(d)))
+        .collect();
+      profile.push_str(&format!("(deny file-write-unlink{literals})\n"));
     }
     profile
   }
@@ -205,6 +241,11 @@ impl Sandbox {
       }
       for path in &self.unreadable {
         let mut r = OsString::from("--unreadable=");
+        r.push(path);
+        args.push(r);
+      }
+      for path in &self.masked {
+        let mut r = OsString::from("--masked=");
         r.push(path);
         args.push(r);
       }
@@ -289,11 +330,11 @@ exec REAL "$@"
 #[cfg(target_os = "macos")]
 fn spellings(path: &Path) -> Vec<String> {
   let mut out = vec![path.to_string_lossy().trim_end_matches('/').to_owned()];
-  if let Ok(real) = std::fs::canonicalize(path) {
-    let real = real.to_string_lossy().trim_end_matches('/').to_owned();
-    if !out.contains(&real) {
-      out.push(real);
-    }
+  // One not there yet (a masked path made later) by where it will be.
+  let real = resolved(path);
+  let real = real.to_string_lossy().trim_end_matches('/').to_owned();
+  if !out.contains(&real) {
+    out.push(real);
   }
   out.retain(|p| !p.is_empty());
   out
@@ -319,13 +360,14 @@ fn quoted(s: &str) -> String {
   s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// The shell helper's `--sandbox` mode: `--write=<path>`… and
-/// `--unreadable=<path>`…, `--`, the program's path, its `argv[0]`, its
-/// arguments. Confines this process and executes the program in its place;
-/// returns only on failure, saying why.
+/// The shell helper's `--sandbox` mode: `--write=<path>`…,
+/// `--unreadable=<path>`… and `--masked=<path>`…, `--`, the program's
+/// path, its `argv[0]`, its arguments. Confines this process and executes
+/// the program in its place; returns only on failure, saying why.
 pub(crate) fn exec(args: &[OsString]) -> String {
   let mut writable = Vec::new();
   let mut unreadable = Vec::new();
+  let mut masked = Vec::new();
   let mut rest = args.iter();
   for a in rest.by_ref() {
     if a == "--" {
@@ -336,9 +378,11 @@ pub(crate) fn exec(args: &[OsString]) -> String {
       writable.push(PathBuf::from(p));
     } else if let Some(p) = s.strip_prefix("--unreadable=") {
       unreadable.push(PathBuf::from(p));
+    } else if let Some(p) = s.strip_prefix("--masked=") {
+      masked.push(PathBuf::from(p));
     } else {
       return format!(
-        "--sandbox: {} is no --write=<path> nor --unreadable=<path>",
+        "--sandbox: {} is no --write=<path>, --unreadable=<path> nor --masked=<path>",
         a.display()
       );
     }
@@ -346,7 +390,7 @@ pub(crate) fn exec(args: &[OsString]) -> String {
   let (Some(program), Some(argv0)) = (rest.next(), rest.next()) else {
     return "--sandbox: no program to start".into();
   };
-  if let Err(e) = confine(&writable, &unreadable) {
+  if let Err(e) = confine(&writable, &unreadable, &masked) {
     return e;
   }
   use std::os::unix::process::CommandExt;
@@ -358,7 +402,7 @@ pub(crate) fn exec(args: &[OsString]) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn confine(writable: &[PathBuf], unreadable: &[PathBuf]) -> Result<(), String> {
+fn confine(writable: &[PathBuf], unreadable: &[PathBuf], masked: &[PathBuf]) -> Result<(), String> {
   use landlock::{
     ABI, AccessFs, BitFlags, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
     path_beneath_rules,
@@ -366,18 +410,28 @@ fn confine(writable: &[PathBuf], unreadable: &[PathBuf]) -> Result<(), String> {
   // Not ABI 9's ResolveUnix: connecting to the node's socket stays allowed.
   let abi = ABI::V6;
   let write = AccessFs::from_write(abi);
-  // Reading is handled only when something is unreadable: then what is
-  // readable is every entry beside those, down from `/` (executing stays
-  // unhandled: a program is read to run it).
-  let read: BitFlags<AccessFs> = if unreadable.is_empty() {
+  // Reading is handled only when something is unreadable or masked: then
+  // what is readable is every entry beside those, down from `/`
+  // (executing stays unhandled: a program is read to run it).
+  let hidden: Vec<PathBuf> = unreadable.iter().chain(masked).cloned().collect();
+  let read: BitFlags<AccessFs> = if hidden.is_empty() {
     BitFlags::empty()
   } else {
     AccessFs::ReadFile | AccessFs::ReadDir
   };
-  let readable = if unreadable.is_empty() {
+  let readable = if hidden.is_empty() {
     Vec::new()
   } else {
-    readable_beside(unreadable)
+    readable_beside(&hidden)
+  };
+  // Masked paths alone: every directory is listed (a rule on `/`, for
+  // listing only), so the directories above a masked path work as before;
+  // files are still read entry by entry. With unreadable paths (a
+  // fixer's), as before: the directories above them are not listed.
+  let listed: &[&str] = if unreadable.is_empty() && !masked.is_empty() {
+    &["/"]
+  } else {
+    &[]
   };
   let gpus = gpu_devices(Path::new("/dev"));
   let status = Ruleset::default()
@@ -406,7 +460,8 @@ fn confine(writable: &[PathBuf], unreadable: &[PathBuf]) -> Result<(), String> {
           .chain(gpus.iter().map(PathBuf::as_path)),
         read,
       ))?
-      .add_rules(path_beneath_rules(&readable, read))
+      .add_rules(path_beneath_rules(&readable, read))?
+      .add_rules(path_beneath_rules(listed, AccessFs::ReadDir))
     })
     .and_then(|r| r.restrict_self())
     .map_err(|e| format!("--sandbox: Landlock: {e}"))?;
@@ -451,7 +506,7 @@ fn gpu_devices(dev: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn confine(_: &[PathBuf], _: &[PathBuf]) -> Result<(), String> {
+fn confine(_: &[PathBuf], _: &[PathBuf], _: &[PathBuf]) -> Result<(), String> {
   Err("--sandbox: the helper confines shells on Linux only".into())
 }
 
@@ -537,7 +592,7 @@ mod tests {
     let s = Sandbox {
       writable: vec![PathBuf::from("/x/a \"b\"")],
       siblings: vec![PathBuf::from("/x/stitch.v2")],
-      unreadable: Vec::new(),
+      ..Sandbox::default()
     };
     let p = s.profile();
     assert!(p.contains(r#"(subpath "/x/a \"b\"")"#), "{p}");
@@ -554,6 +609,40 @@ mod tests {
         .ends_with(r#"(deny file-read* file-write* (subpath "/x/.ssh"))"#),
       "{p}"
     );
+  }
+
+  /// Masked paths are denied as the unreadable ones, there or not yet,
+  /// and no directory above one is renamed away (Seatbelt matches paths).
+  #[test]
+  fn the_profile_denies_masked_paths_and_renaming_what_holds_them() {
+    let s = Sandbox {
+      writable: vec![PathBuf::from("/x")],
+      unreadable: vec![PathBuf::from("/x/.ssh")],
+      masked: vec![
+        PathBuf::from("/x/data/node.key"),
+        PathBuf::from("/x/data/spaces"),
+      ],
+      ..Sandbox::default()
+    };
+    let p = s.profile();
+    assert!(
+      p.contains(
+        r#"(deny file-read* file-write* (subpath "/x/.ssh") (subpath "/x/data/node.key") (subpath "/x/data/spaces"))"#
+      ),
+      "{p}"
+    );
+    assert!(
+      p.trim_end()
+        .ends_with(r#"(deny file-write-unlink (literal "/x/data") (literal "/x"))"#),
+      "{p}"
+    );
+    // None masked: no such rule.
+    let p = Sandbox {
+      masked: Vec::new(),
+      ..s
+    }
+    .profile();
+    assert!(!p.contains("file-write-unlink"), "{p}");
   }
 }
 

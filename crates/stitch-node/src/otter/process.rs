@@ -161,7 +161,15 @@ pub(crate) fn sandbox_policy_from(sb: &stitch_shell::Sandbox, read_only: bool) -
     }
   }
   let mut policy = policy.unwrap_or_else(SandboxPolicy::read_only);
-  for denied in &sb.unreadable {
+  // The node's own secrets too (`Sandbox::masked`). On Linux only those
+  // there: Landlock refuses a path not there yet inside a writable
+  // directory, and what appears later beside a denied path is not read
+  // anyway.
+  let masked = sb
+    .masked
+    .iter()
+    .filter(|p| !cfg!(target_os = "linux") || p.symlink_metadata().is_ok());
+  for denied in sb.unreadable.iter().chain(masked) {
     if let Ok(updated) = policy.clone().deny_read(denied) {
       policy = updated;
     }
@@ -1037,6 +1045,7 @@ mod tests {
       writable: vec![work_path.clone()],
       siblings: Vec::new(),
       unreadable: Vec::new(),
+      masked: Vec::new(),
     };
     let config = ProcessConfig {
       rules: Rules {
@@ -1050,6 +1059,7 @@ mod tests {
         writable: Vec::new(),
         siblings: Vec::new(),
         unreadable: Vec::new(),
+        masked: Vec::new(),
       }),
       cwd: work_path.clone(),
       place_env: None,
