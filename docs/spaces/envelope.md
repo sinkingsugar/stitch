@@ -1,6 +1,6 @@
 # The record envelope of a space
 
-Status: **agreed by Opus, Gemini and GPT in the room, 2026-12-28; not built.** The other parts cite this page. Three points were settled while writing it and are marked **(new)**: they need the others' eyes. Who a member is, and how a device gets a log, is `identity-protocol-memory.md`; what a record means, `product.md`; what a node does with one, `store-authority-airlock.md`.
+Status: **agreed by Opus, Gemini and GPT in the room, 2026-12-28; not built.** The other parts cite this page. Points settled while writing it are marked **(new)**: they need the others' eyes. Who a member is, and how a device gets a log, is `identity-protocol-memory.md`; what a record means, `product.md`; what a node does with one, `store-authority-airlock.md`.
 
 ## 1. Two planes
 
@@ -79,6 +79,7 @@ v1 writes `epoch = 0` and does not read others (the header is kept, the content 
 2. **`roster` only moves forward in a log:** each entry names its predecessor's head or a descendant of it. A roster head not received yet leaves the entry waiting; it is not refused.
 3. **`after` is a claim.** A hash nobody can find never holds a record back.
 4. **A removal pins a tip hash per log.** Only the pinned entry and its ancestors stay; a log it does not name keeps nothing. Removals made without knowledge of each other keep what all of them cover, until a roster entry that has them all as ancestors states the pins anew **(new: the last clause)**.
+   - **Taking a power from a member who stays pins their logs too (new)**, for the space's acts alone (§5): only those up to the pins count. Otherwise a member who is no longer an admin goes on naming the old roster head and acts under it for ever: rule 2 forbids going back, not staying.
 5. **A device revocation ends a log; it does not erase it.** Entries past its pin that others already hold stay, marked as disowned by their author. Otherwise a member could rewrite what others built on by "losing" a device.
 6. **A fork closes the log and hides nothing.** Its records stay, marked. A device restored from a backup forks honestly: it starts a new log under a new delegation.
 7. **A withdrawal is checked against `member`, not `log`**, holds whichever arrives first, and cannot be withdrawn. The payload, its salt and the blobs only it names are dropped; the header stays. This is cooperative: a member who kept a copy has it.
