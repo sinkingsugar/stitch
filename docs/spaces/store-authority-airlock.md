@@ -97,13 +97,16 @@ If this node does not hold the pinned tip yet, entries it cannot place are *wait
 |---|---|
 | A contribution, and its `supersedes`, `disputes`, `replies_to` | The entry stands. These are the author's statements: superseding someone's decision shows a disagreement beside it, it does not hide it |
 | `withdraw` (hides) | The entry stands, and its `member` is the target's `member` |
-| `erase` (drops the bytes), `restore` | As a space's act, by an admin who is not the target's author (envelope §7, rule 7, proposed) |
+| `erase` (drops the bytes), `restore` | As a space's act, by an admin who is not the target's author (envelope §7, rule 7) |
 | The space's acts | The entry stands; its author had the power at the roster it names; and, if the power was taken since, the entry is within the pins of that change |
 | Admission, removal, roles | Trust statements only, never a log entry |
 | Anything about a member's own node | Never. No kind exists for it |
 
 - **Two acts of the space that do not know of each other** (two policies written offline): both stand, and are shown as unresolved until one supersedes both. Meanwhile, for a policy the node applies, **the stricter value holds**.
 - **No rule here uses time.** "Withdrawal within an hour" cannot be computed: the view has no clock, and a time is its author's claim. "Unless someone cites it" can, but it blocks the case that matters most, a key posted by mistake and a reply saying so, and a citation arriving late would bring back what was dropped.
+- **Unusual deletions are flagged to whoever accepts them**, by a count and no model: how many are waiting from that member, what share of all they wrote is hidden or erased **so far** (not only now: a slow wipe, a few at a time, is the way around a limit on one batch), and how many are cited by designations or by other members. A flagged set is not accepted in bulk without that screen.
+- **The flag is advice, not a rule of the view.** Two nodes that hold different records may count differently, and a citation can arrive late. Nothing depends on it: a record is erased because a signed `erase` names it, which every node reads the same way.
+- **Automatic acceptance, if a space may choose it (open),** follows from that: it is never "unflagged, so erased", computed by each node. It is an accepting member's own node writing the `erase`, under that member's name and marked automatic, for requests its count does not flag. No such node online, no erasure: the record stays hidden.
 - **A withdrawn record's place in a thread stays**, so replies to it still make sense.
 
 ### 2.4 Removal, for the member who was offline
