@@ -95,11 +95,18 @@ In milestone A the friend of the first ten minutes searches and reads; their age
 - **Strategies and arenas:** ways of working forked, compared on evidence any member's node can run again, and adopted with provenance. v1 keeps the lineage this needs (`used`, `derived_from`, `attempt`).
 - Encryption per epoch (the field is reserved; it must be key-committing), an endpoint per space, automatic acceptance of small erasures, adoption.
 
-## 8. Open
+## 8. Open, and accepted
 
-1. **The user has not confirmed** that a person accepts every erasure in v1; the room is unanimous.
-2. **A departure with no admin online** leaves entries past the member's own pins standing, marked disowned, until an admin seals the removal (so that pinning early wipes nothing). Until then a departed member's device could still write such entries; peers stop fetching from it, which is local. Whether that is tight enough.
-3. **An admin's erasure cut off by a later pin on that admin** no longer stands while some nodes dropped the bytes; the pinning admin's node lists them to be made again. Rare, written down, not closed.
-4. **Is one question per sealed job true?** The trial of step 8 answers it; ecosystems without a lock file are the likeliest to break it.
+Accepted by the user, 2026-12-28:
+
+1. **A person accepts every erasure in v1.**
+2. **A departure with no admin online** leaves entries past the member's own pins standing, marked disowned, until an admin seals the removal (so that pinning early wipes nothing). Until then a departed member's device could still write such entries; peers stop fetching from it, which is local.
+3. **An admin's erasure cut off by a later pin on that admin** no longer stands while some nodes dropped the bytes; the pinning admin's node lists them to be made again. Rare, written down, accepted as it is.
+4. **Whether one question per sealed job is true** is answered by the trial of step 8, before reading from a thread ships.
+
+Open:
+
 5. **Sealed stores on older builds:** a sealed thread is never sent to a node that does not hide it, so it is missing there. How that is shown.
 6. **Team or strangers.** Records are designed for strangers and v1 is shipped for a small team that trusts each other: no encryption at rest between members, one spaces address across spaces.
+
+The branch `spaces` stays off main until there is working code on it (the user, 2026-12-28).
