@@ -857,7 +857,7 @@ impl Memory {
     Ok(false)
   }
 
-  async fn embed(&self, text: &str, query: bool) -> Option<Vec<f32>> {
+  pub(crate) async fn embed(&self, text: &str, query: bool) -> Option<Vec<f32>> {
     let enc = self.encoder.clone()?;
     let text = text.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1964,7 +1964,7 @@ impl Memory {
         "type": "object", "additionalProperties": false,
         "properties": {
           "query": {"type": "string", "description": "What to remember, as a phrase or question."},
-          "scope": {"type": "array", "items": {"type": "string"}, "description": "Search only these threads or efforts: `effort:<id>` (a conversation and every thread spawned under it), `thread:<id>` or a thread's ID. Adds an exact keyword search of their messages and artefacts, which also covers threads memory does not ([memory: off])."}
+          "scope": {"type": "array", "items": {"type": "string"}, "description": "Search only these threads, efforts, or shared spaces: `effort:<id>`, `thread:<id>`, `space:<space>`, or `space:<space>/<conversation>`. Adds an exact keyword search covering threads memory does not ([memory: off])."}
         },
         "required": ["query"]
       }),

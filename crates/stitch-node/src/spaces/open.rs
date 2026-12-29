@@ -102,13 +102,26 @@ fn lineage(s: &Arc<Shared>, thread: &RecordId) -> Vec<RecordId> {
 /// Whether `thread` is open to a space now: private memory stays out of
 /// it, since what it says goes to others.
 pub(crate) fn is_open(s: &Arc<Shared>, thread: &RecordId) -> bool {
+  open_space(s, thread).is_some()
+}
+
+/// Which space `thread` is currently open to, if any.
+pub(crate) fn open_space(
+  s: &Arc<Shared>,
+  thread: &RecordId,
+) -> Option<(stitch_space::SpaceId, String)> {
   let open = s.spaces.open.lock().expect("open lock").clone();
   if open.is_empty() {
-    return false;
+    return None;
   }
-  lineage(s, thread)
+  let dir = lineage(s, thread)
     .iter()
-    .any(|t| open.contains_key(t.as_str()))
+    .find_map(|t| open.get(t.as_str()).cloned())?;
+  let id_hex = dir.file_name()?.to_str()?;
+  let bytes = data_encoding::HEXLOWER.decode(id_hex.as_bytes()).ok()?;
+  let id = stitch_space::SpaceId(bytes.try_into().ok()?);
+  let local: super::Local = read_json(&dir.join("local/space.json")).ok()?;
+  Some((id, local.name))
 }
 
 fn remember(spaces: &Spaces, dir: &Path, list: &[Shown]) {

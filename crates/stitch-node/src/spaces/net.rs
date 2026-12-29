@@ -31,7 +31,7 @@ use crate::{Error, Result};
 /// Between two rounds of syncing with nothing published here.
 const EVERY: Duration = Duration::from_secs(60);
 /// After something is published here: what is published at once goes once.
-const SETTLE: Duration = Duration::from_millis(500);
+const SETTLE: Duration = Duration::from_millis(250);
 /// One peer, dialed and synced with.
 const PEER_TIME: Duration = Duration::from_secs(120);
 /// People dialed in a round, besides the space's storage machines: what
@@ -600,7 +600,7 @@ async fn sync_with(
       endpoint,
       addrs: vec![],
     });
-  let done = async { ep.sync_peer_tracked(space, hint.to_addr()?).await };
+  let done = async { ep.sync_peer_kept(space, hint.to_addr()?).await };
   match tokio::time::timeout(PEER_TIME, done).await {
     Ok(Ok(r)) => Ok((r.payloads_in, r.complete)),
     Ok(Err(e)) => Err(e.to_string()),
