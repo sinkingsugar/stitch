@@ -1463,3 +1463,179 @@ fn a_view_is_a_function_of_what_is_held() {
     assert!(fresh == Bag::of(&items2).view(&w2.space), "seed {seed}");
   }
 }
+
+// ---- the store, fed the same histories -------------------------------------
+
+use stitch_space::store::Error;
+use stitch_space::{Caps, Local, Store};
+
+fn local() -> Local {
+  Local {
+    secret: Some([0x51; 32]),
+    index: None,
+  }
+}
+
+/// Gives a store what came, and what it would not take before: a store
+/// takes nothing it cannot prove yet (a header no checkpoint leads to, a
+/// statement of nobody it knows), so those are offered again, as a peer
+/// would. What it still does not take.
+fn offer(store: &mut Store, items: Vec<Item>) -> Result<Vec<Item>, Error> {
+  let (left, _) = store.batch(|t| {
+    let mut waiting = items;
+    loop {
+      let mut left = Vec::new();
+      let before = waiting.len();
+      for item in waiting {
+        let taken = match &item {
+          Item::S(s) => {
+            let r = t.ingest_statements(std::slice::from_ref(s))?;
+            r.dropped == 0
+          }
+          Item::C(c) => match t.ingest_checkpoint(c) {
+            Ok(_) => true,
+            Err(Error::Refused(_) | Error::Limit(_)) => false,
+            Err(e) => return Err(e),
+          },
+          Item::H(bytes) => {
+            let hash = stitch_space::record_hash(bytes);
+            let wanted = t.wanted_headers();
+            match wanted.iter().find(|(_, _, h)| *h == hash) {
+              Some((m, l, _)) => match t.ingest_headers(*m, *l, std::slice::from_ref(bytes)) {
+                Ok(n) => n == 1,
+                Err(Error::Refused(_) | Error::Limit(_)) => false,
+                Err(e) => return Err(e),
+              },
+              None => false,
+            }
+          }
+        };
+        if !taken {
+          left.push(item);
+        }
+      }
+      if left.len() == before || left.is_empty() {
+        return Ok(left);
+      }
+      waiting = left;
+    }
+  })?;
+  Ok(left)
+}
+
+/// A store fed a history in shuffled small batches: after every batch
+/// its index is what its files make (`audit`: the pure view of the
+/// statements, packs and checkpoints on disk). Now and then it is
+/// closed and opened, dies (and is opened), or a batch's commit fails
+/// (with the process dying, or going on).
+fn stores(seeds: std::ops::Range<u64>) {
+  let mut events: BTreeSet<&'static str> = BTreeSet::new();
+  let mut batches = 0;
+  for seed in seeds {
+    let (w, items, _) = history(seed);
+    let mut rng = Rng(seed ^ 0x570e);
+    let mut delivery: Vec<Item> = items.clone();
+    for item in &items {
+      if rng.chance(8) {
+        delivery.push(item.clone());
+      }
+    }
+    if seed % 3 != 0 {
+      rng.shuffle(&mut delivery);
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut store = Store::join_with(dir.path(), w.space, Caps::default(), local()).unwrap();
+    let open = |events: &mut BTreeSet<&'static str>| {
+      let s = Store::open_with(dir.path(), Caps::default(), local()).unwrap();
+      if s.opened().repaired > 0 {
+        events.insert("an opening that took in what the index did not know");
+      }
+      assert!(!s.opened().rebuilt, "seed {seed}: the index was made again");
+      s
+    };
+    let mut left: Vec<Item> = Vec::new();
+    let mut rest = delivery.as_slice();
+    while !rest.is_empty() {
+      let n = (1 + rng.below(4)).min(rest.len());
+      let (batch, after) = rest.split_at(n);
+      rest = after;
+      batches += 1;
+      let mut given = std::mem::take(&mut left);
+      given.extend(batch.iter().cloned());
+      let what = format!("seed {seed}, batch {batches}");
+      match rng.below(100) {
+        0..=5 => {
+          // The commit fails, and the store goes on: nothing of the
+          // batch is in it, and the same things are taken when they
+          // come again.
+          let before = store.view().clone();
+          store.fail_commits(1);
+          assert!(offer(&mut store, given.clone()).is_err());
+          assert!(
+            *store.view() == before,
+            "{what}: a failed batch left something"
+          );
+          left = offer(&mut store, given).unwrap();
+          events.insert("a commit that failed");
+        }
+        6..=11 => {
+          // The commit fails and the process dies: what the batch
+          // wrote is on the disk, and the next opening takes it in.
+          store.fail_commits(1);
+          assert!(offer(&mut store, given.clone()).is_err());
+          store.crash();
+          store = open(&mut events);
+          assert!(store.audit().unwrap(), "{what}: after a crash");
+          left = offer(&mut store, given).unwrap();
+          events.insert("a crash before the commit");
+        }
+        12..=17 => {
+          left = offer(&mut store, given).unwrap();
+          store.crash();
+          store = open(&mut events);
+          events.insert("a crash after the commit");
+        }
+        18..=25 => {
+          left = offer(&mut store, given).unwrap();
+          drop(store);
+          store = open(&mut events);
+          assert_eq!(store.opened().verified, 0, "{what}: verified twice");
+          events.insert("closed and opened");
+        }
+        _ => left = offer(&mut store, given).unwrap(),
+      }
+      assert!(
+        store.audit().unwrap(),
+        "{what}: the index is not what the files make"
+      );
+    }
+    // What it holds is a function of the files: opened with no index,
+    // and with nothing remembered, it is the same.
+    let v = store.view().clone();
+    assert!(
+      !v.records.is_empty() || items.len() < 8,
+      "seed {seed}: nothing stands"
+    );
+    drop(store);
+    std::fs::remove_file(dir.path().join("index.sqlite")).unwrap();
+    let again = Store::open(dir.path(), Caps::default()).unwrap();
+    assert!(
+      *again.view() == v,
+      "seed {seed}: the index made again is another"
+    );
+  }
+  eprintln!("{batches} batches through stores; {events:?}");
+  assert_eq!(events.len(), 5, "{events:?}");
+}
+
+#[test]
+fn a_store_fed_a_history_is_what_its_files_make_after_every_batch() {
+  stores(0..6);
+}
+
+/// The same, over every history of the long run.
+#[test]
+#[ignore = "minutes: with the long run"]
+fn stores_fed_every_history() {
+  stores(0..3 * HISTORIES);
+}

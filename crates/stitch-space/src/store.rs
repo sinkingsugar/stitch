@@ -575,6 +575,8 @@ pub struct Store {
   unclean: bool,
   /// How many times each log's route changed since `refill_routes`.
   route_changes: BTreeMap<LogKey, u32>,
+  /// Signature checks made and not yet written to the index.
+  unsaved: Vec<[u8; 32]>,
   /// What the open batch changed in memory, to put back if it cannot end.
   undo: Undo,
   fail_commits: usize,
@@ -787,6 +789,7 @@ impl Store {
       dirty: false,
       unclean: false,
       route_changes: BTreeMap::new(),
+      unsaved: Vec::new(),
       undo: Undo::default(),
       fail_commits: 0,
       crashed: false,
@@ -1379,10 +1382,14 @@ impl Store {
       let end = append_pack(&dir.join(PACK), at, &records, self.sync)?;
       self.set_pack(&key, Some(end), None, None)?;
     }
+    // The checks made since the last commit that held (one that failed
+    // lost none of them: they are remembered in memory, and written with
+    // the next).
     let fresh = self.cache.take_fresh();
     if let Some(secret) = self.local.secret {
-      for key in fresh {
-        let mac = vouch(&secret, &self.space, &key);
+      self.unsaved.extend(fresh);
+      for key in &self.unsaved {
+        let mac = vouch(&secret, &self.space, key);
         self
           .db()
           .prepare_cached("INSERT OR REPLACE INTO verified (key, mac) VALUES (?1, ?2)")?
@@ -1394,6 +1401,7 @@ impl Store {
       return Err(Error::Corrupt("a commit made to fail".into()));
     }
     self.db().execute_batch("COMMIT")?;
+    self.unsaved.clear();
     // Committed: what the index no longer knows goes from the disk. A
     // failure here loses nothing: the marker stays (it goes only when
     // the store is closed, the index forced to disk), and the next
