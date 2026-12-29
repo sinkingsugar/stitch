@@ -7409,36 +7409,41 @@ fn text_arg(v: &str) -> Result<String> {
 fn print_trust(cli: &Cli, what: &str) -> Result<()> {
   let data = data_dir(cli)?;
   let asked = runtime()?.block_on(async {
-    let mut c = Client::connect(&data).await.ok()?;
+    let mut c = match Client::connect(&data).await {
+      Ok(c) => c,
+      // No node: read here.
+      Err(stitch_node::Error::NotRunning) => return Ok(None),
+      // A node of another version, or one restarting: said, not read
+      // around.
+      Err(e) => return Err(e.to_string()),
+    };
     let req = Request::Trust {
       what: what.to_owned(),
     };
-    Some(match c.request(&req).await {
-      Ok(Reply::Lines(lines)) => Ok(lines),
+    match c.request(&req).await {
+      Ok(Reply::Lines(lines)) => Ok(Some(lines)),
+      // What the node said stands: nothing is read here after it.
       Ok(Reply::Error(e)) => Err(e),
       Ok(other) => Err(format!("unexpected reply: {other:?}")),
       Err(e) => Err(e.to_string()),
-    })
-  });
-  let lines = match asked {
-    Some(Ok(lines)) => lines,
-    refused => {
-      let here = || -> Result<Vec<String>> {
-        Ok(match what {
-          trustview::ID => vec![trustview::endpoint(&data)?],
-          trustview::IDENTITY => trustview::identity(&data, &trustview::endpoint(&data)?)?,
-          trustview::PEERS => trustview::peers(&trust(cli)?)?,
-          _ => trustview::fleet(&trust(cli)?)?,
-        })
-      };
-      match (here(), refused) {
-        (Ok(lines), _) => lines,
-        // What the node said, when it answered: this command may be kept
-        // from the keys.
-        (Err(_), Some(Err(said))) => return Err(said.into()),
-        (Err(e), _) => return Err(e),
-      }
     }
+  })?;
+  let lines = match asked {
+    Some(lines) => lines,
+    None if stitch_node::sandbox::masked_here(&data) => {
+      return Err(
+        "no node runs for this data directory, and this shell's sandbox masks the node's keys, \
+         which this command would read itself: the running node answers it"
+          .into(),
+      );
+    }
+    None => match what {
+      trustview::ID => vec![trustview::endpoint(&data)?],
+      trustview::IDENTITY => trustview::identity(&data, &trustview::endpoint(&data)?)?,
+      trustview::PEERS => trustview::peers(&trust(cli)?)?,
+      trustview::MIGRATE => trustview::migrate(&data),
+      _ => trustview::fleet(&trust(cli)?)?,
+    },
   };
   for l in lines {
     println!("{l}");
@@ -7632,7 +7637,9 @@ fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
           println!("not paused");
         }
       }
-      println!("{}", stitch_node::fleet_migrate::status(&data));
+      // The journal is in `identity/`, which a thread's sandbox may mask:
+      // the running node says where it stands.
+      print_trust(cli, trustview::MIGRATE)?;
     }
     FleetCommand::Legacy(FleetLegacyCommand::Disable { force }) => {
       user_only("disabling the legacy list")?;

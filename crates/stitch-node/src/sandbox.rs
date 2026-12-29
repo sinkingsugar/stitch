@@ -111,10 +111,17 @@ fn masked_like_for(data: &Path) -> Vec<(PathBuf, String, String)> {
 }
 
 /// Whether this process runs in a sandbox that masks the secrets of
-/// `data`: one of them is refused to it (macOS refuses one not there too;
-/// Linux one that is). For the commands that read a key themselves, to
-/// say so, or ask the node instead.
+/// `data`: it is confined (`confined_here`), and one of them is refused
+/// to it (macOS refuses one not there too; Linux one that is). A file
+/// the user's own terminal cannot open (its permissions) is no mask. For
+/// the commands that read a key themselves, to say so, or ask the node
+/// instead.
 pub fn masked_here(data: &Path) -> bool {
+  confined_here() && refused_here(data)
+}
+
+/// Whether one of the secrets of `data` is refused to this process.
+fn refused_here(data: &Path) -> bool {
   masked(data).iter().any(|p| {
     matches!(std::fs::File::open(p), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
   })
@@ -562,6 +569,26 @@ mod tests {
       assert!(kept.refuses(&data.join(name)).is_some(), "{name}");
     }
     assert!(kept.refuses(&data.join("oauth-openai.lock")).is_none());
+  }
+
+  /// A key this process cannot open is a mask only in a sandbox: the
+  /// user's own terminal, with a file's permissions wrong, is told of the
+  /// file, not of a sandbox.
+  #[test]
+  fn a_file_that_cannot_be_opened_is_no_mask_outside_a_sandbox() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("node.key"), "key").unwrap();
+    assert!(!refused_here(&data) && !masked_here(&data));
+    std::fs::set_permissions(data.join("node.key"), std::fs::Permissions::from_mode(0)).unwrap();
+    // (Root opens anything.)
+    if std::fs::File::open(data.join("node.key")).is_ok() {
+      return;
+    }
+    assert!(refused_here(&data));
+    assert_eq!(masked_here(&data), confined_here());
   }
 
   /// What a masked sandbox keeps from the thread's tools (`Kept`) is its

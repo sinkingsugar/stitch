@@ -16,6 +16,9 @@ pub const ID: &str = "id";
 pub const IDENTITY: &str = "identity";
 pub const PEERS: &str = "peers";
 pub const FLEET: &str = "fleet";
+/// Where the migration to Peer identity v2 stands (`stitch fleet
+/// migrate`): its journal is in `identity/`.
+pub const MIGRATE: &str = "migrate";
 
 /// The lines of `what` for the running node: its `state`, its data
 /// directory `data` and its endpoint ID (none: no network, read from
@@ -35,8 +38,9 @@ pub(crate) fn lines(
     IDENTITY => identity(data, &endpoint(data)?),
     PEERS => peers(state),
     FLEET => fleet(state),
+    MIGRATE => Ok(migrate(data)),
     other => Err(crate::Error::Config(format!(
-      "`{other}` is no view of the node's trust ({ID}, {IDENTITY}, {PEERS}, {FLEET})"
+      "`{other}` is no view of the node's trust ({ID}, {IDENTITY}, {PEERS}, {FLEET}, {MIGRATE})"
     ))),
   }
 }
@@ -48,6 +52,14 @@ pub fn endpoint(data: &Path) -> Result<String> {
       .public()
       .to_string(),
   )
+}
+
+/// `stitch fleet migrate`: where the migration stands.
+pub fn migrate(data: &Path) -> Vec<String> {
+  crate::fleet_migrate::status(data)
+    .lines()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// `stitch fleet status`.

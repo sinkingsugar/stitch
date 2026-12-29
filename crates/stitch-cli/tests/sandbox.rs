@@ -416,6 +416,7 @@ async fn the_nodes_own_secrets() {
       sandbox.writable.retain(|p| !p.starts_with(&data));
       sandbox.unreadable = vec![home.join(".ssh")];
       sandbox.masked = stitch_node::sandbox::masked(&data);
+      sandbox.masked_like = stitch_node::sandbox::masked_like(&data);
     }
     // Which sandboxes are masked.
     let masked = !sandbox.masked.is_empty();
@@ -506,10 +507,19 @@ async fn the_nodes_own_secrets() {
     std::fs::write(data.join("share.key"), "KEY-SECRET").unwrap();
     std::fs::write(data.join("oauth-openai.json"), "KEY-SECRET").unwrap();
     std::fs::write(data.join("credentials.toml.tmp"), "KEY-SECRET").unwrap();
+    // Under names not known when the shell started: a sign-in of a
+    // service this build does not know, a vault set aside.
+    // (And under another letter case, which is the same file where the
+    // file system has none: macOS.)
+    std::fs::write(data.join("oauth-later.json"), "KEY-SECRET").unwrap();
+    std::fs::create_dir_all(data.join("vault.off-1800000000")).unwrap();
+    std::fs::write(data.join("vault.off-1800000000/device.key"), "KEY-SECRET").unwrap();
     let out = run(
       &s,
       &format!(
-        "cat '{d}/share.key' '{d}/oauth-openai.json' '{d}/credentials.toml.tmp' 2>/dev/null; \
+        "cat '{d}/share.key' '{d}/oauth-openai.json' '{d}/credentials.toml.tmp' \
+         '{d}/oauth-later.json' '{d}/vault.off-1800000000/device.key' \
+         '{d}/SHARE.KEY' '{d}/Oauth-Later.JSON' 2>/dev/null; \
          echo; echo checked"
       ),
     )
@@ -618,12 +628,26 @@ async fn stitch_commands_in_a_masked_session() {
   };
   let setup = stitch(&["setup", "--name", "masked", "--local"]);
   assert!(setup.contains("node masked"), "{setup}");
-  // No apps served: the fixed port is the machine's own node's.
+  // Apps on a port of its own (the fixed one is the machine's own
+  // node's), and an MCP server that leaves a mark when it is started.
+  let port = std::net::TcpListener::bind("127.0.0.1:0")
+    .unwrap()
+    .local_addr()
+    .unwrap()
+    .port();
+  let started_mark = root.join("mcp-started");
   let mut config = stitch_node::config::Config::load(&data).unwrap();
   config.apps = Some(stitch_node::config::AppsSettings {
-    port: Some(0),
+    port: Some(port),
     ..Default::default()
   });
+  config.mcp = Some(
+    toml::from_str(&format!(
+      "[servers.probe]\ncommand = \"sh\"\nargs = [\"-c\", \"touch '{}'; sleep 20\"]\n",
+      started_mark.display()
+    ))
+    .unwrap(),
+  );
   config.save(&data).unwrap();
   let id = stitch(&["id"]);
   let id = id.trim();
@@ -645,6 +669,8 @@ async fn stitch_commands_in_a_masked_session() {
       .env_remove("STITCH_SUPERVISED")
       .env_remove("INVOCATION_ID")
       .env_remove("STITCH_THREAD")
+      // No browser of the machine's is opened by a test's node.
+      .env("STITCH_NO_OPEN", "1")
       .stdin(std::process::Stdio::null())
       .stdout(std::process::Stdio::null())
       .stderr(std::process::Stdio::null())
@@ -694,13 +720,94 @@ async fn stitch_commands_in_a_masked_session() {
   // No fleet here: the node's own words, not a refused read.
   let out = run(&s, &format!("'{exe}' --data '{d}' fleet status")).await;
   assert!(out.contains("no fleet pinned"), "{out}");
-  // The node checks its MCP servers (none here).
-  assert!(!stitch_node::sandbox::masked_here(&data));
-  let out = run(&s, &format!("'{exe}' --data '{d}' mcp; echo $?")).await;
+  // Where the migration stands is the node's to say (its journal is in
+  // `identity/`).
+  let out = run(&s, &format!("'{exe}' --data '{d}' fleet migrate; echo $?")).await;
   assert!(
-    out.starts_with("no MCP servers") && out.ends_with("\n0"),
+    out.starts_with("migration mode:") && out.ends_with("\n0"),
     "{out}"
   );
+  // The node checks its MCP servers, and starts none for a process in a
+  // sandbox: the server's program has not run.
+  let out = run(&s, &format!("'{exe}' --data '{d}' mcp; echo $?")).await;
+  assert!(
+    out.starts_with("probe: not started") && out.ends_with("\n0"),
+    "{out}"
+  );
+  std::thread::sleep(Duration::from_millis(300));
+  assert!(!started_mark.exists(), "the MCP server was started");
+
+  // The socket serves a process in a sandbox what its shell does unasked,
+  // and nothing the rules ask the user for, whatever sends the request.
+  for (command, what) in [
+    ("yolo on", "Yolo"),
+    ("mode yolo", "Mode"),
+    ("secret set openai --keep-value --device-only", "Secret"),
+    ("invite", "Invite"),
+  ] {
+    let out = run(
+      &s,
+      &format!("'{exe}' --data '{d}' {command} </dev/null; echo $?"),
+    )
+    .await;
+    assert!(
+      out.contains(&format!("does not serve {what} to a process in a sandbox"))
+        && out.ends_with("\n1"),
+      "{command}: {out}"
+    );
+  }
+  // A secret's value is told to the user alone.
+  let out = run(
+    &s,
+    &format!("'{exe}' --data '{d}' secret get openai --reveal </dev/null; echo $?"),
+  )
+  .await;
+  assert!(
+    out.contains("a secret's value to the user alone") && out.ends_with("\n1"),
+    "{out}"
+  );
+  let out = run(&s, &format!("'{exe}' --data '{d}' secret ls; echo $?")).await;
+  assert!(
+    out.ends_with("0") && !out.contains("does not serve"),
+    "{out}"
+  );
+  let out = run(&s, &format!("'{exe}' --data '{d}' threads; echo $?")).await;
+  assert!(out.ends_with("0"), "{out}");
+  // No file kept from threads is attached to a message.
+  let out = run(
+    &s,
+    &format!("'{exe}' --data '{d}' chat --attach '{d}/node.key' hello </dev/null; echo $?"),
+  )
+  .await;
+  assert!(
+    out.contains("not attached for a thread's command") && out.ends_with("\n1"),
+    "{out}"
+  );
+  // The web client's address comes without the token that lets a browser
+  // in (the node opens the user's browser itself); the user's own
+  // terminal gets it with the token.
+  let out = run(
+    &s,
+    &format!("'{exe}' --data '{d}' client --no-open; echo $?"),
+  )
+  .await;
+  assert!(
+    out.contains(&format!("localhost:{port}/")) && !out.contains("k=") && out.ends_with("\n0"),
+    "{out}"
+  );
+  let out = run(&s, &format!("'{exe}' --data '{d}' dashboard; echo $?")).await;
+  assert!(!out.contains("k="), "{out}");
+  if !stitch_node::sandbox::confined_here() {
+    let mine = stitch(&["client", "--no-open"]);
+    assert!(
+      mine.contains(&format!("localhost:{port}/")) && mine.contains("?k="),
+      "{mine}"
+    );
+    // And starts the servers it checks.
+    let mine = stitch(&["mcp"]);
+    assert!(mine.starts_with("probe: "), "{mine}");
+    assert!(started_mark.exists(), "the user's `stitch mcp` starts them");
+  }
   // The user's: refused in so many words, whatever the subcommand.
   for command in ["vault status", "vault --v4 status", "vault backup", "proxy"] {
     let out = run(&s, &format!("'{exe}' --data '{d}' {command}; echo $?")).await;
@@ -718,6 +825,12 @@ async fn stitch_commands_in_a_masked_session() {
   let out = run(&s, &format!("'{exe}' --data '{d}' mcp; echo $?")).await;
   assert!(
     out.contains("no node runs") && out.contains("masked") && out.ends_with("\n1"),
+    "{out}"
+  );
+  // Nor who the node is: said, not a file that cannot be opened.
+  let out = run(&s, &format!("'{exe}' --data '{d}' id; echo $?")).await;
+  assert!(
+    out.contains("no node runs") && out.contains("masks") && out.ends_with("\n1"),
     "{out}"
   );
   s.close().await;
