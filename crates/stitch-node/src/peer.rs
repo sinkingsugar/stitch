@@ -281,7 +281,6 @@ fn classify(
     return Some(Caller::User);
   }
   let mut cur = pid;
-  let mut first = true;
   for _ in 0..128 {
     if let Some(t) = thread_of(cur) {
       return Some(Caller::Thread(t));
@@ -290,14 +289,17 @@ fn classify(
       return Some(Caller::Node);
     }
     let Some((parent, sid)) = lookup(cur) else {
-      // Gone, or not to be read: not the user's for sure only when it is
-      // the caller itself we cannot read.
-      return (!first).then_some(Caller::User);
+      // Gone, or not to be read, the caller or one above it: not told.
+      // Not the user's for sure, and not taken for theirs (a thread's
+      // command whose parent is gone would otherwise be), nor for the
+      // node's own child where a thread's limits are asked (`told`).
+      // Best effort all the same: an unconfined process arranges its
+      // own ancestry (`standing`).
+      return None;
     };
     if let Some(t) = thread_of(sid) {
       return Some(Caller::Thread(t));
     }
-    first = false;
     if parent <= 1 {
       return Some(Caller::User);
     }
@@ -330,6 +332,8 @@ mod tests {
       // The user's terminal.
       900 => Some((850, 850)),
       850 => Some((1, 850)),
+      // A process whose parent (851) cannot be read: gone meanwhile.
+      910 => Some((851, 910)),
       _ => None,
     };
     let who = |p: i32| classify(p, 100, &shells, table);
@@ -342,6 +346,9 @@ mod tests {
     // is not told: neither the user nor the node's own.
     assert_eq!(who(999), None);
     assert_eq!(classify(5, 100, &shells, |p| Some((p, 5))), None);
+    // Nor is one whose ancestor is gone: what it came from is not known
+    // (`identify` takes it for the node's, never for the user).
+    assert_eq!(who(910), None);
     // The node's own code, in its process.
     assert_eq!(who(100), Some(Caller::User));
   }

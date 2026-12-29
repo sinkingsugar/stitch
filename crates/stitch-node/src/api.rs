@@ -213,6 +213,14 @@ pub enum Request {
   Trust {
     what: String,
   },
+  /// Opens an address of this node's apps in the user's browser (`stitch
+  /// client`, `dashboard`, `app open`): the node hands the opener a nonce
+  /// taken once, never the token, which a command line would show to
+  /// every process of the user. The user's own terminal alone.
+  /// `Reply::Ok`, or `Reply::Lines` saying why nothing was opened.
+  OpenInBrowser {
+    url: String,
+  },
   /// `stitch mcp` from a shell whose sandbox masks the servers' keys: the
   /// node's own servers started, their tools listed as lines, those a
   /// thread in `cwd` gets marked (`mcp::check`). `Reply::Lines`.
@@ -2325,6 +2333,7 @@ mod wire_tests {
       Status,
       Trust { what: s("id") },
       McpCheck { cwd: some("/") },
+      OpenInBrowser { url: s("http://x") },
       Restart {
         now: true,
         successor: false,

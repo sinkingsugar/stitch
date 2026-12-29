@@ -3084,10 +3084,8 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
 /// A client of this data directory's node, started if needed.
 /// Opens `url` in the user's browser; where none can be started, prints it.
 fn open_in_browser(url: &str) {
-  if node_opened(url) {
-    println!(
-      "{url}\n(the node opened it in your browser: this command runs in a thread's shell, which is not told the address that lets a browser in)"
-    );
+  if untokened(url) {
+    println!("{url}\n{NOT_LET_IN}");
     return;
   }
   if !launch_browser(url) {
@@ -3095,25 +3093,65 @@ fn open_in_browser(url: &str) {
   }
 }
 
-/// Whether `url` is an address of the node's apps without its token: what
-/// the node tells a thread's command, having opened the user's browser
-/// itself (design §2.3, the node's socket). Opened here it would only
-/// show the sign-in refused.
-fn node_opened(url: &str) -> bool {
-  let Some(rest) = url.strip_prefix("http://") else {
-    return false;
-  };
+/// Said with an address of the node's apps that lets no browser in.
+const NOT_LET_IN: &str = "(this command runs as a thread's: it is not told the address that lets a \
+  browser in, and the node opens no browser for it. Run it in a terminal of your own.)";
+
+/// Whether `url` is an address of the node's apps (`http://…localhost…`).
+fn app_address(url: &str) -> Option<(&str, &str)> {
+  let rest = url.strip_prefix("http://")?;
   let (at, after) = rest.split_once('/').unwrap_or((rest, ""));
   let host = at.rsplit_once(':').map_or(at, |(h, _)| h);
-  let query = after
-    .split_once('?')
-    .map_or("", |(_, q)| q.split('#').next().unwrap_or(""));
-  (host == "localhost" || host.ends_with(".localhost"))
-    && !query.split('&').any(|p| p.starts_with("k="))
+  (host == "localhost" || host.ends_with(".localhost")).then_some((at, after))
 }
 
+/// Whether `url` is an address of the node's apps without its token: what
+/// the node tells a thread's command (design §2.3, the node's socket).
+/// Opened, it would only show the sign-in refused.
+fn untokened(url: &str) -> bool {
+  app_address(url).is_some_and(|(_, after)| {
+    let query = after
+      .split_once('?')
+      .map_or("", |(_, q)| q.split('#').next().unwrap_or(""));
+    !query.split('&').any(|p| p.starts_with("k="))
+  })
+}
+
+/// The data directory of this run, for what opens a browser from where
+/// the command line is not at hand (the TUI).
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// Opens `url` in the user's browser, printing nothing: whether it could.
+/// An address of the node's apps is opened by the node
+/// (`Request::OpenInBrowser`), which hands the opener a nonce taken once:
+/// this command's own command line for an opener would show the token to
+/// every process of the user, a sandboxed one too.
 fn launch_browser(url: &str) -> bool {
+  if app_address(url).is_some() {
+    let (Some(data), url) = (DATA_DIR.get().cloned(), url.to_owned()) else {
+      return false;
+    };
+    // On a thread of its own: this may be called inside a runtime.
+    return std::thread::spawn(move || {
+      let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+      else {
+        return false;
+      };
+      rt.block_on(async {
+        let Ok(mut c) = Client::connect(&data).await else {
+          return false;
+        };
+        matches!(
+          c.request(&Request::OpenInBrowser { url }).await,
+          Ok(Reply::Ok)
+        )
+      })
+    })
+    .join()
+    .unwrap_or(false);
+  }
   let opener = if cfg!(target_os = "macos") {
     Some("open")
   } else if cfg!(target_os = "linux") {
@@ -3649,6 +3687,9 @@ fn tui(cli: &Cli) -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
   stitch_node::set_build(env!("STITCH_BUILD"));
+  if let Ok(data) = data_dir(&cli) {
+    let _ = DATA_DIR.set(data);
+  }
   let Some(command) = &cli.command else {
     return tui(&cli);
   };
@@ -3993,9 +4034,12 @@ fn run(cli: Cli) -> Result<()> {
       if text.trim().is_empty() {
         return Err("nothing to send".into());
       }
+      // By its whole path, not looked at here: the node reads it, and
+      // says so when it does not (a file kept from a thread's command,
+      // which this command's own sandbox would refuse with less words).
       let attachments = attachments
         .iter()
-        .map(|p| std::fs::canonicalize(p).map(|p| p.display().to_string()))
+        .map(|p| std::path::absolute(p).map(|p| p.display().to_string()))
         .collect::<std::io::Result<Vec<_>>>()?;
       if *detach {
         if !attachments.is_empty() || thread.is_some() {
@@ -4053,7 +4097,14 @@ fn run(cli: Cli) -> Result<()> {
           .ok()
           .map(|d| d.display().to_string()),
         global: *global,
-        env: stitch_node::client::client_env(),
+        // The terminal's environment, for the turn's shells. Not a
+        // sandboxed shell's: a thread's command gives the turn it starts
+        // no environment of its own (the node refuses it).
+        env: if stitch_node::sandbox::confined_here() {
+          Vec::new()
+        } else {
+          stitch_node::client::client_env()
+        },
         tools: tools.clone(),
         skills: skills.clone(),
         place: None,
@@ -5810,10 +5861,8 @@ fn run(cli: Cli) -> Result<()> {
           // carries it over), and the client reads it at start.
           let url = format!("{url}{route}");
           println!("{url}");
-          if node_opened(&url) {
-            eprintln!(
-              "(the node opened it in your browser: this command runs in a thread's shell, which is not told the address that lets a browser in)"
-            );
+          if untokened(&url) {
+            eprintln!("{NOT_LET_IN}");
           } else if !*no_open && !launch_browser(&url) {
             eprintln!("(no browser could be started here: open the address above)");
           }

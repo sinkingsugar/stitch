@@ -1372,7 +1372,9 @@ fn copy_local_direct(
     if let Err(e) = ensure_safe_parent(&root, target) {
       return Err(partial_error(e, written_count, targets.len(), &root));
     }
-    let src = match fs::File::open(&src_file.full) {
+    // Judged as it is opened: a link put there since the walk opens
+    // nothing kept.
+    let src = match kept.open(&src_file.full) {
       Ok(f) => f,
       Err(e) => {
         return Err(partial_error(

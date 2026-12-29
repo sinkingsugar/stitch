@@ -29,12 +29,23 @@ pub struct Kept {
 }
 
 /// A path with what exists of it resolved (links, `..`), the rest as
-/// written, `..` taken lexically: never left with a `..`.
+/// written, `..` taken lexically: never left with a `..`. A link whose
+/// target is not there yet (one to a key made on first use) is followed
+/// too: what is written through it lands where it points.
 pub(crate) fn real(path: &Path) -> PathBuf {
+  real_hops(path, 0)
+}
+
+/// Links followed by hand at most, where the system resolves none (a
+/// target not there).
+const HOPS: usize = 40;
+
+fn real_hops(path: &Path, hops: usize) -> PathBuf {
   use std::path::Component;
   let mut out = PathBuf::new();
   let mut exists = true;
-  for c in path.components() {
+  let mut comps = path.components();
+  while let Some(c) = comps.next() {
     match c {
       Component::Prefix(_) | Component::RootDir => out.push(c.as_os_str()),
       Component::CurDir => {}
@@ -43,13 +54,28 @@ pub(crate) fn real(path: &Path) -> PathBuf {
       }
       Component::Normal(n) => out.push(n),
     }
-    if exists || out.symlink_metadata().is_ok() {
+    let meta = out.symlink_metadata();
+    if exists || meta.is_ok() {
       match std::fs::canonicalize(&out) {
         Ok(r) => {
           out = r;
           exists = true;
         }
-        Err(_) => exists = false,
+        Err(_) => {
+          exists = false;
+          // A link to what is not there: where it points, then the rest.
+          if meta.is_ok_and(|m| m.file_type().is_symlink())
+            && hops < HOPS
+            && let Ok(to) = std::fs::read_link(&out)
+          {
+            let to = match out.parent() {
+              Some(dir) if to.is_relative() => dir.join(to),
+              _ => to,
+            };
+            let rest: PathBuf = comps.collect();
+            return real_hops(&to.join(rest), hops + 1);
+          }
+        }
       }
     }
   }
@@ -177,11 +203,14 @@ impl Kept {
     if let Some(why) = self.refuses(dir) {
       return Some(why);
     }
+    // What is kept under it, there or not yet (it may be made while the
+    // directory is walked), and what is kept by its name in it or below.
     let on_disk = real(dir);
     self
       .paths
       .iter()
-      .find(|k| within(k, &on_disk) && k.symlink_metadata().is_ok())
+      .chain(self.like.iter().map(|(d, _, _)| d))
+      .find(|k| within(k, &on_disk))
       .map(|k| {
         format!(
           "{} holds {}, which this thread's tools do not read (the node's own secrets, or \
@@ -257,7 +286,15 @@ fn opened_at(file: &std::fs::File) -> Option<PathBuf> {
   use std::os::fd::AsRawFd;
   #[cfg(target_os = "linux")]
   {
-    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+    // A file replaced since it was opened reads `<path> (deleted)`: the
+    // path it was opened at is what is judged.
+    let at = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    Some(
+      match at.to_str().and_then(|t| t.strip_suffix(" (deleted)")) {
+        Some(t) => PathBuf::from(t),
+        None => at,
+      },
+    )
   }
   #[cfg(any(target_os = "macos", target_os = "ios", target_os = "visionos"))]
   {
@@ -350,6 +387,56 @@ mod tests {
     }
     std::fs::remove_file(dir.join("work/dir")).unwrap();
     assert!(kept.refuses_tree(&dir.join("work")).is_none());
+  }
+
+  /// A link to a kept path that is not there yet (a key made on first
+  /// use) is the kept path: nothing is written or made through it.
+  #[test]
+  fn a_link_to_what_is_not_there_yet_is_followed() {
+    let (_root, dir, kept) = tree();
+    assert!(!dir.join("data/share.key").exists());
+    std::os::unix::fs::symlink(dir.join("data/share.key"), dir.join("work/dangling")).unwrap();
+    std::os::unix::fs::symlink("../data/share.key", dir.join("work/relative")).unwrap();
+    std::os::unix::fs::symlink("dangling", dir.join("work/twice")).unwrap();
+    std::os::unix::fs::symlink(dir.join("data/later"), dir.join("work/dir")).unwrap();
+    std::os::unix::fs::symlink("loop", dir.join("work/loop")).unwrap();
+    for p in ["work/dangling", "work/relative", "work/twice"] {
+      assert_eq!(real(&dir.join(p)), dir.join("data/share.key"), "{p}");
+      assert!(kept.refuses(&dir.join(p)).is_some(), "{p}");
+    }
+    // A link to a directory not there: what is under it, there.
+    assert_eq!(real(&dir.join("work/dir/x/y")), dir.join("data/later/x/y"));
+    // A link to itself ends.
+    let _ = real(&dir.join("work/loop/x"));
+    assert!(kept.refuses(&dir.join("work/loop/x")).is_none());
+  }
+
+  /// A directory is not taken whole when a kept path would be under it,
+  /// there or not yet, or one kept by its name.
+  #[test]
+  fn a_directory_that_would_hold_a_kept_path_is_not_taken_whole() {
+    let (_root, dir, _) = tree();
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    let kept = Kept::paths([dir.join("other/not-yet.key")]);
+    assert!(kept.refuses_tree(&dir.join("other")).is_some());
+    assert!(kept.refuses_tree(&dir.join("work")).is_none());
+    let kept = Kept::default().like([(dir.join("other"), "oauth-".into(), ".json".into())]);
+    assert!(kept.refuses_tree(&dir.join("other")).is_some());
+    assert!(kept.refuses_tree(&dir).is_some());
+    assert!(kept.refuses_tree(&dir.join("work")).is_none());
+  }
+
+  /// Linux says `<path> (deleted)` of an open file that was replaced: it
+  /// is judged by the path it was opened at.
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn an_open_file_replaced_since_is_judged_where_it_was() {
+    let (_root, dir, _) = tree();
+    let key = dir.join("data/node.key");
+    let f = std::fs::File::open(&key).unwrap();
+    std::fs::write(dir.join("data/new"), "NEW").unwrap();
+    std::fs::rename(dir.join("data/new"), &key).unwrap();
+    assert_eq!(opened_at(&f), Some(key));
   }
 
   /// Kept by its name: what is made later under a name not known before.

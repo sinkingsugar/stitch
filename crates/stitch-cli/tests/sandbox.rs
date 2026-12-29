@@ -704,38 +704,51 @@ async fn stitch_commands_in_a_masked_session() {
   };
   let exe = env!("CARGO_BIN_EXE_stitch");
   let d = data.display();
+  // Every check runs, whatever fails before it: one run on a system
+  // shows all that is wrong there.
+  let mut failed: Vec<String> = Vec::new();
+  let mut check = |ok: bool, what: &str, out: &str| {
+    if !ok {
+      failed.push(format!("{what}:\n{out}"));
+    }
+  };
+  let stitch_in = |args: &str| format!("'{exe}' --data '{d}' {args} </dev/null; echo $?");
+
   let out = run(
     &s,
     &format!("cat '{d}/node.key' >/dev/null 2>&1 || echo key-denied; '{exe}' --data '{d}' id"),
   )
   .await;
-  assert_eq!(out, format!("key-denied\n{id}"));
-  let out = run(&s, &format!("'{exe}' --data '{d}' identity")).await;
-  assert!(
+  check(out == format!("key-denied\n{id}"), "stitch id", &out);
+  let out = run(&s, &stitch_in("identity")).await;
+  check(
     out.contains("node ID:") && out.contains(&format!("endpoint:     {id}")),
-    "{out}"
+    "stitch identity",
+    &out,
   );
-  let out = run(&s, &format!("'{exe}' --data '{d}' peer ls && echo listed")).await;
-  assert!(out.ends_with("listed"), "{out}");
+  let out = run(&s, &stitch_in("peer ls")).await;
+  check(out.ends_with("0"), "stitch peer ls", &out);
   // No fleet here: the node's own words, not a refused read.
-  let out = run(&s, &format!("'{exe}' --data '{d}' fleet status")).await;
-  assert!(out.contains("no fleet pinned"), "{out}");
+  let out = run(&s, &stitch_in("fleet status")).await;
+  check(out.contains("no fleet pinned"), "stitch fleet status", &out);
   // Where the migration stands is the node's to say (its journal is in
   // `identity/`).
-  let out = run(&s, &format!("'{exe}' --data '{d}' fleet migrate; echo $?")).await;
-  assert!(
+  let out = run(&s, &stitch_in("fleet migrate")).await;
+  check(
     out.starts_with("migration mode:") && out.ends_with("\n0"),
-    "{out}"
+    "stitch fleet migrate",
+    &out,
   );
   // The node checks its MCP servers, and starts none for a process in a
   // sandbox: the server's program has not run.
-  let out = run(&s, &format!("'{exe}' --data '{d}' mcp; echo $?")).await;
-  assert!(
+  let out = run(&s, &stitch_in("mcp")).await;
+  check(
     out.starts_with("probe: not started") && out.ends_with("\n0"),
-    "{out}"
+    "stitch mcp",
+    &out,
   );
   std::thread::sleep(Duration::from_millis(300));
-  assert!(!started_mark.exists(), "the MCP server was started");
+  check(!started_mark.exists(), "the MCP server was started", "");
 
   // The socket serves a process in a sandbox what its shell does unasked,
   // and nothing the rules ask the user for, whatever sends the request.
@@ -744,94 +757,113 @@ async fn stitch_commands_in_a_masked_session() {
     ("mode yolo", "Mode"),
     ("secret set openai --keep-value --device-only", "Secret"),
     ("invite", "Invite"),
+    ("issue settings --on", "Issue"),
+    // The address that lets a browser in is the user's own terminal's.
+    ("client --no-open", "Client"),
+    ("client", "Client"),
+    ("dashboard", "Dashboard"),
   ] {
-    let out = run(
-      &s,
-      &format!("'{exe}' --data '{d}' {command} </dev/null; echo $?"),
-    )
-    .await;
-    assert!(
-      out.contains(&format!("does not serve {what} to a process in a sandbox"))
+    let out = run(&s, &stitch_in(command)).await;
+    check(
+      out.contains(&format!(
+        "does not serve {what} to a process that runs in a sandbox"
+      )) && !out.contains("k=")
         && out.ends_with("\n1"),
-      "{command}: {out}"
+      command,
+      &out,
     );
   }
   // A secret's value is told to the user alone.
-  let out = run(
-    &s,
-    &format!("'{exe}' --data '{d}' secret get openai --reveal </dev/null; echo $?"),
-  )
-  .await;
-  assert!(
+  let out = run(&s, &stitch_in("secret get openai --reveal")).await;
+  check(
     out.contains("a secret's value to the user alone") && out.ends_with("\n1"),
-    "{out}"
+    "secret get --reveal",
+    &out,
   );
-  let out = run(&s, &format!("'{exe}' --data '{d}' secret ls; echo $?")).await;
-  assert!(
-    out.ends_with("0") && !out.contains("does not serve"),
-    "{out}"
-  );
-  let out = run(&s, &format!("'{exe}' --data '{d}' threads; echo $?")).await;
-  assert!(out.ends_with("0"), "{out}");
-  // No file kept from threads is attached to a message.
+  // What reads is served: names of secrets, the threads, the mode.
+  for command in ["secret ls", "threads", "yolo", "issue list"] {
+    let out = run(&s, &stitch_in(command)).await;
+    check(
+      out.ends_with("0") && !out.contains("does not serve"),
+      command,
+      &out,
+    );
+  }
+  // No file kept from threads is attached to a message: the node says so
+  // (this command does not look at the file itself).
   let out = run(
     &s,
-    &format!("'{exe}' --data '{d}' chat --attach '{d}/node.key' hello </dev/null; echo $?"),
+    &stitch_in(&format!("chat --attach '{d}/node.key' hello")),
   )
   .await;
-  assert!(
+  check(
     out.contains("not attached for a thread's command") && out.ends_with("\n1"),
-    "{out}"
+    "chat --attach a key",
+    &out,
   );
-  // The web client's address comes without the token that lets a browser
-  // in (the node opens the user's browser itself); the user's own
-  // terminal gets it with the token.
-  let out = run(
-    &s,
-    &format!("'{exe}' --data '{d}' client --no-open; echo $?"),
-  )
-  .await;
-  assert!(
-    out.contains(&format!("localhost:{port}/")) && !out.contains("k=") && out.ends_with("\n0"),
-    "{out}"
+  // This shell is no thread's: its commands start no thread.
+  let out = run(&s, &stitch_in("chat hello")).await;
+  check(
+    out.contains("no thread's command") && out.ends_with("\n1"),
+    "chat from no thread's shell",
+    &out,
   );
-  let out = run(&s, &format!("'{exe}' --data '{d}' dashboard; echo $?")).await;
-  assert!(!out.contains("k="), "{out}");
+  let out = run(&s, &stitch_in("chat --detach hello")).await;
+  check(
+    out.contains("no thread's command") && out.ends_with("\n1"),
+    "chat --detach from no thread's shell",
+    &out,
+  );
+  // The user's own terminal gets the address with the token, and its
+  // `stitch mcp` starts the servers it checks.
   if !stitch_node::sandbox::confined_here() {
     let mine = stitch(&["client", "--no-open"]);
-    assert!(
+    check(
       mine.contains(&format!("localhost:{port}/")) && mine.contains("?k="),
-      "{mine}"
+      "the user's stitch client --no-open",
+      &mine,
     );
-    // And starts the servers it checks.
     let mine = stitch(&["mcp"]);
-    assert!(mine.starts_with("probe: "), "{mine}");
-    assert!(started_mark.exists(), "the user's `stitch mcp` starts them");
+    check(mine.starts_with("probe: "), "the user's stitch mcp", &mine);
+    check(
+      started_mark.exists(),
+      "the user's stitch mcp starts servers",
+      "",
+    );
   }
   // The user's: refused in so many words, whatever the subcommand.
   for command in ["vault status", "vault --v4 status", "vault backup", "proxy"] {
-    let out = run(&s, &format!("'{exe}' --data '{d}' {command}; echo $?")).await;
+    let out = run(&s, &stitch_in(command)).await;
     let name = command.split(' ').next().unwrap();
-    assert!(
+    check(
       out.contains(&format!("`stitch {name}` does not run in this shell"))
         && out.contains("outside the sandbox")
         && !out.contains("os error")
         && out.ends_with("\n1"),
-      "{command}: {out}"
+      command,
+      &out,
     );
   }
   // With no node to ask, `stitch mcp` says why it cannot check.
   drop(node);
-  let out = run(&s, &format!("'{exe}' --data '{d}' mcp; echo $?")).await;
-  assert!(
+  let out = run(&s, &stitch_in("mcp")).await;
+  check(
     out.contains("no node runs") && out.contains("masked") && out.ends_with("\n1"),
-    "{out}"
+    "stitch mcp with no node",
+    &out,
   );
   // Nor who the node is: said, not a file that cannot be opened.
-  let out = run(&s, &format!("'{exe}' --data '{d}' id; echo $?")).await;
-  assert!(
+  let out = run(&s, &stitch_in("id")).await;
+  check(
     out.contains("no node runs") && out.contains("masks") && out.ends_with("\n1"),
-    "{out}"
+    "stitch id with no node",
+    &out,
   );
   s.close().await;
+  assert!(
+    failed.is_empty(),
+    "{} check(s) failed:\n\n{}",
+    failed.len(),
+    failed.join("\n\n")
+  );
 }

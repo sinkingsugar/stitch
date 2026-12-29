@@ -179,7 +179,29 @@ pub(crate) fn sandbox_policy_from(sb: &stitch_shell::Sandbox, read_only: bool) -
     .masked
     .iter()
     .filter(|p| !cfg!(target_os = "linux") || p.symlink_metadata().is_ok());
-  for denied in sb.unreadable.iter().chain(masked) {
+  // What is masked by its name (`masked_like`), as it is there now:
+  // Otter's policy knows paths, no patterns, so a name that appears while
+  // one process runs is not kept from that process (the next one's
+  // policy has it).
+  let like: Vec<PathBuf> = sb
+    .masked_like
+    .iter()
+    .flat_map(|(dir, start, end)| {
+      std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(move |e| {
+          let n = e.file_name();
+          let n = n.to_string_lossy();
+          n.len() >= start.len() + end.len()
+            && n.starts_with(start.as_str())
+            && n.ends_with(end.as_str())
+        })
+        .map(|e| e.path())
+    })
+    .collect();
+  for denied in sb.unreadable.iter().chain(masked).chain(&like) {
     if let Ok(updated) = policy.clone().deny_read(denied) {
       policy = updated;
     }
@@ -1490,6 +1512,15 @@ mod tests {
       policy.deny_read.contains(&data.join("node.key")),
       "{policy:?}"
     );
+    // A name masked by how it starts and ends, made since the sandbox
+    // was: in the policy of a process started now.
+    assert!(!policy.deny_read.contains(&data.join("oauth-later.json")));
+    std::fs::write(data.join("oauth-later.json"), "KEY-SECRET").unwrap();
+    let policy = sandbox_policy_from(&sb, false);
+    assert!(
+      policy.deny_read.contains(&data.join("oauth-later.json")),
+      "{policy:?}"
+    );
     assert!(holds_hidden(&sb, &home) && !holds_hidden(&sb, &work));
     assert_eq!(
       policy.write.contains(&home),
@@ -1549,7 +1580,7 @@ mod tests {
     };
     let d = data.display();
     let out = run(format!(
-      "cat {d}/config.toml; cat {d}/node.key 2>/dev/null; echo done"
+      "cat {d}/config.toml; cat {d}/node.key {d}/oauth-later.json 2>/dev/null; echo done"
     ))
     .await
     .unwrap();

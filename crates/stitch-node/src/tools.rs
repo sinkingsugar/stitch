@@ -272,24 +272,6 @@ pub(crate) struct NodeTools {
   pub host: Option<std::sync::Arc<dyn ToolRunner>>,
 }
 
-/// Why a browser call's `files` (an upload's paths, from `cwd`) are not
-/// taken: one is kept from the thread (`Kept`).
-fn kept_upload(kept: &crate::kept::Kept, cwd: &Path, input: &Value) -> Option<String> {
-  input
-    .get("files")?
-    .as_array()?
-    .iter()
-    .filter_map(Value::as_str)
-    .find_map(|f| {
-      let p = Path::new(f);
-      kept.refuses(&if p.is_absolute() {
-        p.to_owned()
-      } else {
-        cwd.join(p)
-      })
-    })
-}
-
 impl NodeTools {
   /// An app's thread's call (design §2.22): its guard decides first,
   /// before anything of it runs; what it lets run is dispatched here,
@@ -891,15 +873,13 @@ impl NodeTools {
         let (started, attended, scratch) = (self.started, self.attended, self.scratch.clone());
         let cwd = self.edits.cwd.clone();
         let (thread, name, input) = (thread.clone(), name.to_owned(), input.clone());
-        // An upload's files are read by the node: none kept from the thread.
+        // An upload's files are read by the node: none kept from the thread
+        // (`browser::engine`, as it is asked for and as its copy is made).
         let kept = self.shell.kept();
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
           };
-          if let Some(why) = kept_upload(&kept, &cwd, &input) {
-            return ToolOutcome::err(why);
-          }
           let key = thread.to_string();
           // The tab group is named after the thread.
           let title = s
@@ -935,6 +915,7 @@ impl NodeTools {
             title,
             place,
             cwd: Some(cwd),
+            kept,
             asker: &asker,
             thread_id: Some(&thread),
             started,
@@ -4215,8 +4196,7 @@ mod tests {
         )
         .await;
       assert!(!out.ok && out.output.contains("not read"), "{}", out.output);
-      let files = json!({"ref": "e1", "files": [path]});
-      assert!(kept_upload(&tools.kept(), &d, &files).is_some(), "{path}");
+      assert!(tools.kept().refuses(&d.join(path)).is_some(), "{path}");
     }
     let out = tools
       .call(
@@ -4227,8 +4207,7 @@ mod tests {
       )
       .await;
     assert!(out.ok, "{}", out.output);
-    let files = json!({"files": ["plain.log"]});
-    assert!(kept_upload(&tools.kept(), &d, &files).is_none());
+    assert!(tools.kept().refuses(&d.join("plain.log")).is_none());
     // An unmasked thread's: nothing is kept.
     tools.sandbox = None;
     assert!(tools.kept().is_empty());

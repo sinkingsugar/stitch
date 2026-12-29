@@ -161,6 +161,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::Trust { .. }
     // Starts the node's MCP servers.
     | Request::McpCheck { .. }
+    | Request::OpenInBrowser { .. }
     | Request::AppThreads { .. }
     | Request::WebSessions { .. }
     | Request::Chat { .. }
@@ -315,6 +316,8 @@ pub fn remote_allows(r: &Request) -> bool {
       // MCP servers started: a terminal's, not a remote browser's.
       | Request::Trust { .. }
       | Request::McpCheck { .. }
+      // The node's own machine's browser.
+      | Request::OpenInBrowser { .. }
   ) && !matches!(r, Request::Mode { mode: Some(_), .. })
 }
 

@@ -704,45 +704,69 @@ pub(crate) fn sync_home(s: &Arc<Shared>) {
   });
 }
 
-/// Opens `url` (an address of this node's apps, with its token) in the
-/// user's browser, for a thread's command, which is told the address
-/// without the token (`standing`). At most once in a few seconds, so a
-/// command cannot fill the screen with tabs. Not where `STITCH_NO_OPEN`
-/// is set (a test's node), nor where no programs start.
-pub(crate) fn open_for_user(url: &str) {
-  use std::sync::atomic::{AtomicU64, Ordering};
-  static LAST: AtomicU64 = AtomicU64::new(0);
+/// Opens `url` (an address of this node's apps) in the user's browser,
+/// for the user's own terminal (`Request::OpenInBrowser`). What the
+/// opener is handed is on a command line, which every process of the
+/// user reads, a sandboxed one too: never the token, a nonce taken once
+/// within seconds (`Desktop::opening`). On macOS not even that: the
+/// address goes to `osascript` on its input. `Ok(false)`: no browser is
+/// opened here (`STITCH_NO_OPEN`, a test's node; no opener).
+#[cfg(not(mobile))]
+pub(crate) fn open_for_user(s: &Shared, url: &str) -> Result<bool> {
+  let Some(handed) = s.apps.desktop.get().and_then(|d| d.opening(url)) else {
+    return Err(Error::Config(format!(
+      "{url} is no address of this node's apps: nothing opened"
+    )));
+  };
   if std::env::var_os("STITCH_NO_OPEN").is_some() {
-    return;
+    return Ok(false);
   }
-  let now = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .map_or(0, |d| d.as_secs());
-  if now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) < 5 {
-    return;
+  open_url(&handed)
+}
+
+#[cfg(mobile)]
+pub(crate) fn open_for_user(_: &Shared, _: &str) -> Result<bool> {
+  Ok(false)
+}
+
+/// Starts the system's opener on `url`; whether one was started.
+#[cfg(not(mobile))]
+fn open_url(url: &str) -> Result<bool> {
+  use std::io::Write;
+  use std::process::{Command, Stdio};
+  let quiet = |cmd: &mut Command| {
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+  };
+  if cfg!(target_os = "macos") {
+    // On its input, not its command line.
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.arg("-").stdin(Stdio::piped());
+    quiet(&mut cmd);
+    if let Ok(mut child) = cmd.spawn() {
+      let script = format!(
+        "open location \"{}\"\n",
+        url.replace('\\', "\\\\").replace('"', "\\\"")
+      );
+      let wrote = child
+        .stdin
+        .take()
+        .is_some_and(|mut i| i.write_all(script.as_bytes()).is_ok());
+      if child.wait().is_ok_and(|st| st.success()) && wrote {
+        return Ok(true);
+      }
+    }
   }
   let opener = if cfg!(target_os = "macos") {
     "open"
   } else if cfg!(target_os = "linux") {
     "xdg-open"
   } else {
-    return;
+    return Ok(false);
   };
-  #[cfg(any(target_os = "macos", target_os = "linux"))]
-  {
-    let mut cmd = std::process::Command::new(opener);
-    cmd
-      .arg(url)
-      .stdin(std::process::Stdio::null())
-      .stdout(std::process::Stdio::null())
-      .stderr(std::process::Stdio::null());
-    // Waited for on a thread of its own: the opener ends at once.
-    std::thread::spawn(move || {
-      let _ = cmd.status();
-    });
-  }
-  #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-  let _ = (opener, url);
+  let mut cmd = Command::new(opener);
+  cmd.arg(url).stdin(Stdio::null());
+  quiet(&mut cmd);
+  Ok(cmd.status().is_ok_and(|st| st.success()))
 }
 
 /// A version of an app, as a client is told of it: its name, and its
@@ -1219,6 +1243,9 @@ pub(crate) mod http {
     }
     pub(crate) fn admit(&self, _: &str) -> Option<String> {
       None
+    }
+    pub(crate) fn secret(&self) -> &str {
+      ""
     }
   }
 }

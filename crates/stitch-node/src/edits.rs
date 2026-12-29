@@ -148,36 +148,11 @@ fn in_sibling(file: &Path, base: &Path) -> bool {
     })
 }
 
-/// A path with what exists of it resolved (links, `..`), so a path cannot
-/// seem inside the place while it is not.
+/// A path with what exists of it resolved (links, `..`, a link to what
+/// is not there yet), so a path cannot seem inside the place while it is
+/// not, nor a write land elsewhere than it is judged (`kept::real`).
 fn real(path: &Path) -> PathBuf {
-  use std::path::Component;
-  // Component by component: what exists is resolved by the file system
-  // (links included); a `..` after what does not exist goes up lexically,
-  // as creating the missing directories and going back up would. A path
-  // never keeps a `..`, so it cannot seem inside a directory it leaves.
-  let mut out = PathBuf::new();
-  let mut exists = true;
-  for c in path.components() {
-    match c {
-      Component::Prefix(_) | Component::RootDir => out.push(c.as_os_str()),
-      Component::CurDir => {}
-      Component::ParentDir => {
-        out.pop();
-      }
-      Component::Normal(n) => out.push(n),
-    }
-    if exists || out.exists() {
-      match std::fs::canonicalize(&out) {
-        Ok(r) => {
-          out = r;
-          exists = true;
-        }
-        Err(_) => exists = false,
-      }
-    }
-  }
-  out
+  crate::kept::real(path)
 }
 
 impl Editing {
@@ -547,6 +522,22 @@ mod tests {
       std::fs::read_to_string(place.join("key")).unwrap(),
       "token=abc\n"
     );
+    // Nor made through a link to a kept path that is not there yet.
+    kept.kept = crate::kept::Kept::paths([place.join("key"), place.join("later.key")]);
+    std::os::unix::fs::symlink(place.join("later.key"), place.join("dangling")).unwrap();
+    let o = kept
+      .call(
+        &thread(),
+        "write_file",
+        &json!({"path": "dangling", "content": "x"}),
+      )
+      .await;
+    assert!(
+      !o.ok && o.output.contains("not read or written"),
+      "{}",
+      o.output
+    );
+    assert!(!place.join("later.key").exists());
   }
 
   fn thread() -> RecordId {

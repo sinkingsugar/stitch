@@ -206,13 +206,14 @@ impl Sandbox {
       }
     }
     for (dir, start, end) in &self.masked_like {
-      // A regex literal takes no `"`.
-      for dir in spellings(dir).into_iter().filter(|p| !p.contains('"')) {
+      for dir in spellings(dir) {
+        // A regex literal takes no `"`: any one character stands for it,
+        // which masks a little more, never less.
         denied.push_str(&format!(
           " (regex #\"^{}/{}[^/]*{}(/|$)\")",
-          escaped(&dir),
-          escaped(start),
-          escaped(end)
+          escaped(&dir).replace('"', "."),
+          escaped(start).replace('"', "."),
+          escaped(end).replace('"', ".")
         ));
         // The directory itself too: its entries are named by it.
         hold(&format!("{dir}/x"));
@@ -664,6 +665,17 @@ mod seatbelt_tests {
     .seatbelt_denies();
     assert!(
       p.ends_with("(deny file-write-unlink (literal \"/x\"))\n"),
+      "{p}"
+    );
+    // A directory with a `"` in its name keeps its names masked (any
+    // character stands for the quote: a regex literal takes none).
+    let p = Sandbox {
+      masked_like: vec![(PathBuf::from("/x/a\"b"), "oauth-".into(), ".json".into())],
+      ..Sandbox::default()
+    }
+    .seatbelt_denies();
+    assert!(
+      p.contains(r#"(regex #"^/x/a.b/oauth-[^/]*\.json(/|$)")"#),
       "{p}"
     );
     // Nothing hidden: no rule.

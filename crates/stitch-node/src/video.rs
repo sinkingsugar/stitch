@@ -228,6 +228,34 @@ pub(crate) async fn read(
       .file_name()
       .map(|n| n.to_string_lossy().into_owned())
       .unwrap_or_else(|| wanted.to_owned());
+    // Read from a copy made through `kept` when anything is kept from the
+    // thread: the path is handed on (a decoder, a connector's upload) and
+    // opened later, and a link put there meanwhile would be followed.
+    let p = if kept.is_empty() {
+      p
+    } else {
+      let (from, kept, scratch) = (p.clone(), kept.clone(), scratch.to_owned());
+      let copied = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
+        let err = |e: std::io::Error| format!("{}: {e}", from.display());
+        let mut src = kept.open(&from).map_err(err)?;
+        std::fs::create_dir_all(&scratch).map_err(err)?;
+        let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+        let tmp = tempfile::Builder::new()
+          .prefix("video-")
+          .suffix(&format!(".{ext}"))
+          .tempfile_in(&scratch)
+          .map_err(err)?;
+        let (mut file, path) = tmp.keep().map_err(|e| err(e.error))?;
+        std::io::copy(&mut src, &mut file).map_err(err)?;
+        Ok(path)
+      })
+      .await;
+      match copied {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return ToolOutcome::err(e),
+        Err(e) => return ToolOutcome::err(e.to_string()),
+      }
+    };
     (p, format!("`{name}`"), false)
   };
   let mut failed = None;

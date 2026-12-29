@@ -15,6 +15,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -46,7 +47,13 @@ pub(crate) struct Desktop {
   token: String,
   /// `[apps] remote_host`, normalized: the remote web client's name.
   remote_host: Option<String>,
+  /// Addresses given to a browser's opener (`opening`): each lets one
+  /// browser in, once, for a short while.
+  nonces: Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>,
 }
+
+/// How long an address handed to a browser's opener lets it in.
+const NONCE_TTL: Duration = Duration::from_secs(30);
 
 impl Desktop {
   /// A link that lets the browser in: on `host` (an app's, or `""` for
@@ -54,6 +61,59 @@ impl Desktop {
   pub(crate) fn url(&self, host: &str, path: &str) -> String {
     let sep = if path.contains('?') { '&' } else { '?' };
     format!("{}{path}{sep}k={}", self.origin(host), self.token)
+  }
+
+  /// `url` (an address of this server's, with the token or without) as
+  /// it is handed to a browser's opener: on a command line, which every
+  /// process of the user reads (`ps`), so never with the token. It
+  /// carries a nonce instead (`?n=`), taken once, within `NONCE_TTL`,
+  /// for the cookie. None for an address that is not this server's.
+  pub(crate) fn opening(&self, url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    let ours = u.scheme() == "http"
+      && u.port() == Some(self.port)
+      && (host == "localhost" || host.ends_with(".localhost"));
+    if !ours {
+      return None;
+    }
+    let mut bytes = [0u8; 20];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).ok()?;
+    let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let kept: Vec<(String, String)> = u
+      .query_pairs()
+      .filter(|(k, _)| k != "k" && k != "n")
+      .map(|(k, v)| (k.into_owned(), v.into_owned()))
+      .collect();
+    let mut u = u;
+    u.set_query(None);
+    {
+      let mut q = u.query_pairs_mut();
+      for (k, v) in &kept {
+        q.append_pair(k, v);
+      }
+      q.append_pair("n", &nonce);
+    }
+    let mut nonces = self.nonces.lock().expect("nonces lock");
+    let now = std::time::Instant::now();
+    nonces.retain(|(_, made)| now.duration_since(*made) < NONCE_TTL);
+    nonces.push((nonce, now));
+    Some(u.to_string())
+  }
+
+  /// Takes a nonce of `opening`: whether it was one, not taken yet, and
+  /// not too old.
+  fn redeem(&self, nonce: &str) -> bool {
+    let mut nonces = self.nonces.lock().expect("nonces lock");
+    let now = std::time::Instant::now();
+    nonces.retain(|(_, made)| now.duration_since(*made) < NONCE_TTL);
+    match nonces.iter().position(|(n, _)| n == nonce) {
+      Some(i) => {
+        nonces.remove(i);
+        true
+      }
+      None => false,
+    }
   }
 
   /// The node's token, to keep it out of what a remote browser gets.
@@ -141,6 +201,7 @@ pub(crate) async fn start(
     port,
     token: token(&s.data)?,
     remote_host,
+    nonces: Arc::default(),
   };
   let v4 = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
     .await
@@ -263,7 +324,8 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
   // The token, once in the address: a cookie of this host from then on.
   let (bare, given) = without_token(&path);
   if let Some(k) = given {
-    if k != d.token {
+    // The token, or a nonce handed to a browser's opener (`opening`).
+    if k.0 != d.token && !(k.1 && d.redeem(&k.0)) {
       return to_http(denied());
     }
     return to_http(Response {
@@ -614,20 +676,25 @@ async fn remote_request(
   to_http(r)
 }
 
-/// The path without `k=`, and the token it had.
-fn without_token(path: &str) -> (String, Option<String>) {
+/// The path without `k=` or `n=`, and the token or the nonce (true) it
+/// had.
+fn without_token(path: &str) -> (String, Option<(String, bool)>) {
   let Some((p, q)) = path.split_once('?') else {
     return (path.to_owned(), None);
   };
   let mut token = None;
   let rest: Vec<&str> = q
     .split('&')
-    .filter(|kv| match kv.strip_prefix("k=") {
-      Some(t) => {
-        token = Some(t.to_owned());
+    .filter(|kv| {
+      if let Some(t) = kv.strip_prefix("k=") {
+        token = Some((t.to_owned(), false));
         false
+      } else if let Some(t) = kv.strip_prefix("n=") {
+        token.get_or_insert((t.to_owned(), true));
+        false
+      } else {
+        !kv.is_empty()
       }
-      None => !kv.is_empty(),
     })
     .collect();
   let bare = if rest.is_empty() {
@@ -687,14 +754,22 @@ mod tests {
   fn the_token_leaves_the_address() {
     assert_eq!(
       without_token("/x?k=abc&y=1"),
-      ("/x?y=1".into(), Some("abc".into()))
+      ("/x?y=1".into(), Some(("abc".into(), false)))
     );
-    assert_eq!(without_token("/?k=abc"), ("/".into(), Some("abc".into())));
+    assert_eq!(
+      without_token("/?k=abc"),
+      ("/".into(), Some(("abc".into(), false)))
+    );
+    assert_eq!(
+      without_token("/x?y=1&n=once"),
+      ("/x?y=1".into(), Some(("once".into(), true)))
+    );
     assert_eq!(without_token("/x?y=1"), ("/x?y=1".into(), None));
     let d = Desktop {
       port: 7177,
       token: "t".into(),
       remote_host: None,
+      nonces: Arc::default(),
     };
     assert_eq!(d.url("", "/"), "http://localhost:7177/?k=t");
     assert_eq!(
@@ -710,5 +785,38 @@ mod tests {
     assert_eq!(d.admit("http://pab.localhost:7178/"), None);
     assert_eq!(d.admit("https://example.com/"), None);
     assert_eq!(d.admit("http://evil.com:7177/"), None);
+  }
+
+  /// What a browser's opener is handed (a command line, which every
+  /// process of the user reads) never carries the token: a nonce, taken
+  /// once.
+  #[test]
+  fn an_opener_is_handed_a_nonce_never_the_token() {
+    let d = Desktop {
+      port: 7177,
+      token: "long-lived-token".into(),
+      remote_host: None,
+      nonces: Arc::default(),
+    };
+    let handed = d
+      .opening("http://pab.localhost:7177/a?b=1&k=long-lived-token#/t/x")
+      .unwrap();
+    assert!(!handed.contains("long-lived-token"), "{handed}");
+    let (start, rest) = handed.split_once("&n=").expect("a nonce");
+    assert_eq!(start, "http://pab.localhost:7177/a?b=1");
+    let (nonce, fragment) = rest.split_once('#').unwrap();
+    assert_eq!(fragment, "/t/x");
+    // Once, and only what was made here.
+    assert!(d.redeem(nonce));
+    assert!(!d.redeem(nonce));
+    assert!(!d.redeem("long-lived-token") && !d.redeem(""));
+    // Not for an address that is not this server's.
+    assert_eq!(d.opening("https://example.com/?k=x"), None);
+    assert_eq!(d.opening("http://localhost:7178/"), None);
+    // Too old: not taken.
+    let old = d.opening("http://localhost:7177/").unwrap();
+    let nonce = old.split_once("n=").unwrap().1.to_owned();
+    d.nonces.lock().unwrap()[0].1 -= NONCE_TTL + Duration::from_secs(1);
+    assert!(!d.redeem(&nonce));
   }
 }

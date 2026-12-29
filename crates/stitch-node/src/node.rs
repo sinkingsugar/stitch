@@ -1249,6 +1249,7 @@ impl Shared {
       kept: crate::kept::Kept::of(sandbox.as_ref(), fixer, &env),
     };
     let mut otter = self.otter_tools(place, selection);
+    otter.kept = edits.kept.clone();
     if app.is_some() {
       // No code of its own (the language's tools).
       otter.language = false;
@@ -3233,7 +3234,7 @@ impl Shared {
 /// that mode first, then the node's.
 async fn set_mode(
   s: &Arc<Shared>,
-  peer: crate::peer::Peer,
+  caller: &crate::peer::Caller,
   to: Option<&str>,
   cwd: Option<&str>,
 ) -> Result<Reply> {
@@ -3246,12 +3247,12 @@ async fn set_mode(
         return Err(Error::Config(format!("mode `{other}`: ask, auto or yolo")));
       }
     };
-    match crate::peer::identify(s, peer).await {
+    match caller {
       crate::peer::Caller::User => {}
       crate::peer::Caller::Thread(t) => {
         crate::hazard::ask_user(
           s,
-          &t,
+          t,
           &format!("stitch mode {to}: the approval mode of every thread here"),
         )
         .await?;
@@ -5262,9 +5263,16 @@ async fn stop_job(s: &Arc<Shared>, id: &str, peer: crate::peer::Peer) -> Result<
   }
 }
 
-/// A file on this machine, put in the blob store.
-pub(crate) fn attachment(s: &Shared, path: &Path) -> Result<Attachment> {
-  let (hash, bytes) = s.state().blobs.put_file(path)?;
+/// A file on this machine, put in the blob store. `kept`: what is not
+/// read for who attaches it (a thread's command: the node's own secrets),
+/// judged as the file is opened, by where the open file really is.
+pub(crate) fn attachment(s: &Shared, path: &Path, kept: &crate::kept::Kept) -> Result<Attachment> {
+  let (hash, bytes) = if kept.is_empty() {
+    s.state().blobs.put_file(path)?
+  } else {
+    let data = kept.read(path).map_err(Error::io(path.display()))?;
+    (s.state().blobs.put_bytes(&data)?, data.len() as u64)
+  };
   Ok(Attachment {
     hash,
     media_type: media_type_of(path).to_owned(),
@@ -5276,7 +5284,9 @@ pub(crate) fn attachment(s: &Shared, path: &Path) -> Result<Attachment> {
 /// An attachment as a client names it: a file on this machine, or an
 /// image already in the blob store (`blake3:…`, what the web client's
 /// `POST /_stitch/blob` answered), which a paste or a drop is.
-pub(crate) fn attachment_arg(s: &Shared, arg: &str) -> Result<Attachment> {
+/// `user`: who attaches is the user (a terminal of theirs, their app);
+/// else a thread's command, for which the node reads none of its secrets.
+pub(crate) fn attachment_arg(s: &Shared, arg: &str, user: bool) -> Result<Attachment> {
   // `blake3:<hex>#<percent-encoded file name>`: a file the web client
   // uploaded (`POST /_stitch/blob`), with the name it had.
   let (arg, name) = arg.split_once('#').map_or((arg, None), |(a, n)| {
@@ -5299,7 +5309,12 @@ pub(crate) fn attachment_arg(s: &Shared, arg: &str) -> Result<Attachment> {
       bytes: bytes.len() as u64,
     });
   }
-  attachment(s, Path::new(arg))
+  let kept = if user {
+    crate::kept::Kept::default()
+  } else {
+    crate::kept::Kept::secrets(&s.data)
+  };
+  attachment(s, Path::new(arg), &kept)
 }
 
 /// The media type of an uploaded file that is no image: its name's
@@ -5478,7 +5493,7 @@ async fn chat_steered(
     }
     let atts = attachments
       .iter()
-      .map(|p| attachment_arg(s, p))
+      .map(|p| attachment_arg(s, p, user))
       .collect::<Result<Vec<_>>>()?;
     let said = crate::rooms::Said {
       text,
@@ -5564,7 +5579,7 @@ async fn chat_steered(
     // client picked, which that node uses if it runs it.
     let atts = attachments
       .iter()
-      .map(|p| attachment_arg(s, p))
+      .map(|p| attachment_arg(s, p, user))
       .collect::<Result<Vec<_>>>()?;
     // Refused here when one names no thread; resolved again there.
     crate::scopes::scoped(s, &scopes).await?;
@@ -5599,7 +5614,7 @@ async fn chat_steered(
   }
   let atts = attachments
     .iter()
-    .map(|p| attachment_arg(s, p))
+    .map(|p| attachment_arg(s, p, user))
     .collect::<Result<Vec<_>>>()?;
   // The threads and efforts attached, resolved once: the briefing written
   // with the message (`Part::Scope`).
@@ -7088,7 +7103,8 @@ where
   }
   // Who connects, told from its process, once: what it is served follows
   // from that (`standing`).
-  let standing = crate::standing::of(s, peer).await;
+  let who = crate::standing::who(s, peer).await;
+  let standing = who.standing;
   // No address with the apps' token to a connection that is not the
   // user's own: whatever the reply, whatever asked for it.
   let token = match standing {
@@ -7135,7 +7151,9 @@ where
       // a service stays (the service starts only its own binary: the
       // client's is elsewhere), and one outside stops for the client to
       // start its own.
-      let handover = if !newer {
+      // Only the user's own client makes the node give way to a newer
+      // version: a thread's command saying it is one does not stop it.
+      let handover = if !newer || standing != crate::standing::Standing::User {
         None
       } else if tokio::task::spawn_blocking(installed_differs)
         .await
@@ -7183,7 +7201,7 @@ where
   }
   // A fixer's commands (told from their process, not from what they
   // say) are served only what is a fixer's (docs/self-improve.md §5).
-  let who = crate::fixer::connection(s, peer).await;
+  let fixers = crate::fixer::connection(s, peer).await;
   let waiting: Waiting = Arc::default();
   let mut running: Option<JoinHandle<()>> = None;
   // It ended, as its reply says, which its client may answer with the next
@@ -7216,9 +7234,9 @@ where
       },
       _ = stopping.wait_for(|stopped| *stopped) => break,
     };
-    let refused = crate::fixer::refuses(s, &who, &req)
+    let refused = crate::fixer::refuses(s, &fixers, &req)
       .or_else(|| crate::embedded::refuses(s, &req))
-      .or_else(|| crate::standing::refuses(standing, &s.data, &req));
+      .or_else(|| crate::standing::refuses(s, &who, &req));
     // What ends the connection (and the node) now.
     if refused.is_none() {
       match &req {
@@ -7929,7 +7947,7 @@ where
       Request::Secret { op, cwd } => crate::secrets::request(s, op, cwd).await,
       Request::Gmail { op } => crate::gmail::request(s, op).await,
       Request::Decide { input } => {
-        let caller = crate::peer::identify(s, peer).await;
+        let caller = who.caller();
         let input: serde_json::Value =
           serde_json::from_str(&input).map_err(|e| Error::Config(e.to_string()))?;
         crate::decide::request(s, &caller, input)
@@ -8045,7 +8063,7 @@ where
         // and hears why then.
         let atts: Result<Vec<_>> = attachments
           .iter()
-          .map(|p| attachment_arg(s, p))
+          .map(|p| attachment_arg(s, p, standing == crate::standing::Standing::User))
           .collect();
         let scope = crate::scopes::scoped(s, &scopes).await;
         if let (Ok(attachments), Ok(scope)) = (atts, scope) {
@@ -8524,36 +8542,30 @@ where
       | Request::AppStorage { .. }
       | Request::AppExport { .. }
       | Request::Dashboard
-      | Request::Client) => {
-        async {
-          let opens = matches!(
-            r,
-            Request::Client | Request::Dashboard | Request::AppOpen { .. }
-          );
-          let reply = crate::apps::request(s, r).await?;
-          // A thread's command is told the address without the token
-          // (the writer takes it out), so the node opens the user's
-          // browser itself, with it.
-          if opens && standing != crate::standing::Standing::User {
-            let url = match &reply {
-              Reply::App { url, .. } => url.clone(),
-              Reply::Apps { apps, .. } => apps.first().and_then(|a| a.url.clone()),
-              _ => None,
-            };
-            if let Some(url) = url {
-              crate::apps::open_for_user(&url);
-            }
+      | Request::Client) => crate::apps::request(s, r).await,
+      Request::OpenInBrowser { url } => {
+        // The user's own terminal alone (`standing`): no thread's command
+        // has the node open a browser.
+        if standing != crate::standing::Standing::User {
+          Err(Error::Config(
+            "the node opens a browser for the user's own terminal alone".into(),
+          ))
+        } else {
+          let s2 = s.clone();
+          match tokio::task::spawn_blocking(move || crate::apps::open_for_user(&s2, &url)).await {
+            Ok(Ok(true)) => Ok(Reply::Ok),
+            Ok(Ok(false)) => Ok(Reply::Lines(vec!["no browser is opened here".into()])),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(Error::Config(e.to_string())),
           }
-          Ok(reply)
         }
-        .await
       }
       Request::AppPublish { input } => {
         async {
           // The user's own word, or a thread's asked of them: who asks is
           // the connection's process. One that left its thread but runs in
           // a sandbox is no user's terminal.
-          let caller = crate::peer::identify(s, peer).await;
+          let caller = who.caller();
           if caller.is_user() && let Err(why) = crate::peer::the_user_alone(s, peer).await {
             return Err(Error::Config(
               why.replace("answers this question", "publishes an app"),
@@ -8632,8 +8644,9 @@ where
       }
       Request::Issue { input, thread: _ } => {
         // Who asks is the connection's process, not what it says
-        // (`STITCH_THREAD` is the caller's to set).
-        let caller = crate::peer::identify(s, peer).await;
+        // (`STITCH_THREAD` is the caller's to set), as it was told once
+        // for the connection: the user only from no sandbox.
+        let caller = who.caller();
         let input: serde_json::Value =
           serde_json::from_str(&input).map_err(|e| Error::Config(e.to_string()))?;
         crate::selfimprove::request(s, &caller, input)
@@ -8698,7 +8711,7 @@ where
       Request::FleetInvite { ttl_secs, existing } => {
         // The user's alone (design §2.6, Peer identity v2 §6): never a
         // thread's own process, whatever it says it is.
-        if !matches!(crate::peer::identify(s, peer).await, crate::peer::Caller::User) {
+        if !who.caller().is_user() {
           Err(Error::Config(
             "fleet invitations are the user's alone: refused from a thread's process".into(),
           ))
@@ -8798,9 +8811,11 @@ where
       }
       Request::Yolo { on } => {
         let to = on.map(|on| if on { "yolo" } else { "ask" });
-        set_mode(s, peer, to, None).await
+        set_mode(s, &who.caller(), to, None).await
       }
-      Request::Mode { mode, cwd } => set_mode(s, peer, mode.as_deref(), cwd.as_deref()).await,
+      Request::Mode { mode, cwd } => {
+        set_mode(s, &who.caller(), mode.as_deref(), cwd.as_deref()).await
+      }
       Request::Remember { thread, on, cwd } => remember(s, &thread, on, cwd.as_deref()).await,
       Request::Toolset {
         thread,
@@ -9019,6 +9034,11 @@ where
           scratch: &scratch,
           place: None,
           cwd: cwd.map(PathBuf::from),
+          // A thread's command uploads none of the node's secrets.
+          kept: match standing {
+            crate::standing::Standing::User => Default::default(),
+            _ => crate::kept::Kept::secrets(&s.data),
+          },
         };
         let out = s
           .browsers

@@ -438,21 +438,17 @@ pub struct OtterTools {
   /// and `Shell.*` shards (`super::process`). When `None` (app threads,
   /// unconfigured loops), process execution is denied fail-closed.
   pub(crate) process: Option<super::process::ProcessConfig>,
+  /// What the thread's tools neither read nor write (`Kept`), as the
+  /// thread's other tools have it: set where the tools are made, with
+  /// the thread's sandbox, mode and environment.
+  pub(crate) kept: crate::kept::Kept,
 }
 
 impl OtterTools {
-  /// What the thread's tools neither read nor write (`Kept`), from its
-  /// shells' sandbox: Otter's files (`FS.*`, `@read`, `@include`) are
-  /// kept from the same paths.
+  /// What the thread's tools neither read nor write (`Kept`): Otter's
+  /// files (`FS.*`, `@read`, `@include`) are kept from the same paths.
   pub(crate) fn kept(&self) -> crate::kept::Kept {
-    match &self.process {
-      Some(p) => crate::kept::Kept::of(
-        p.sandbox.as_ref().or(p.read_only_sandbox.as_ref()),
-        p.rules.fixer,
-        &[],
-      ),
-      None => crate::kept::Kept::default(),
-    }
+    self.kept.clone()
   }
 
   /// The tools of `scripts`, compiled (or taken compiled) by `compiled`.
