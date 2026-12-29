@@ -2633,9 +2633,6 @@ pub(crate) async fn builtin_check(
           .collect::<Vec<_>>()
           .join("\n")
       );
-      if settings(s).delivery() == "report" {
-        out.push_str(upstream::REPORT_TRIAGE);
-      }
       let places = places(s);
       if places.len() > 1 {
         out.push_str(&format!(
@@ -4196,6 +4193,14 @@ mod xyui_tests {
     assert_eq!(schedule_input(s)["goal"], upstream::REPORT_TRIAGE);
     upstream::authorize(s, &chat, &issue(), false).unwrap();
     assert!(upstream::authorize(s, &chat, &issue(), true).is_err());
+    // Authorized but invalid input: no credentials or HTTP are needed,
+    // and a failure before review is not an invitation to try again.
+    let stale = issue();
+    let invalid = json!({"title":"invalid", "body":"gho_secret"});
+    assert!(upstream::propose(s, &chat, &stale, &invalid).await.is_err());
+    assert_eq!(issue().state, "paused");
+    assert!(!issue().is_live());
+    assert!(upstream::pause(s, &chat, &stale, false, "second claim").is_err());
     for delivery in ["report", "contribute"] {
       set_settings(s, &json!({"delivery":delivery})).unwrap();
       set_settings(s, &json!({"mode":"auto","auto_land":true})).unwrap();
@@ -4212,7 +4217,13 @@ mod xyui_tests {
     upstream::authorize(s, &root, &issue(), true).unwrap();
     assert!(upstream::authorize(s, &child, &issue(), true).is_err());
     assert!(upstream::authorize(s, &root, &issue(), false).is_err());
+    let stale = issue();
+    upstream::pause(s, &root, &stale, true, "first claim").unwrap();
+    assert!(upstream::pause(s, &root, &stale, true, "second claim").is_err());
+    assert_eq!(issue().note.as_deref(), Some("first claim"));
     crate::issues::set(s, &id, "state", "submitted", author).unwrap();
+    assert!(upstream::pause(s, &root, &stale, true, "late failure").is_err());
+    assert_eq!(issue().state, "submitted");
     assert!(!issue().is_live());
     assert!(upstream::authorize(s, &root, &issue(), true).is_err());
   }

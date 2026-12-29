@@ -742,7 +742,7 @@ reproduction for an open issue. `stitch issue propose ID --title TITLE
 --body BODY` is a thread command so the node can ask you for review. The
 optional schedule chooses one actionable report at a time.
 
-For **contribute**, first fork [Stitch](https://github.com/sinkingsugar/stitch/fork)
+For **contribute** (experimental; sync the fork before each attempt), first fork [Stitch](https://github.com/sinkingsugar/stitch/fork)
 to your own public `stitch` repository. Use a clean clone of the **upstream**
 core (`origin/main`, not a private checkout); install its build tools. Keep
 your fork free of secrets; pushes can trigger workflows. In your terminal:
@@ -775,7 +775,10 @@ not ordinary shell commands run with your own credentials.
 
 A successful submission records `submitted` and its URL in the note (`stitch
 issue show ID`), not `fixed`; there is no automatic upstream merge or status
-tracking. Check GitHub after interruptions or partial failures, especially
+tracking. A refused or failed proposal is `paused`, as is a publication in
+progress. Neither `paused` nor `submitted` is automatically retried. Reopen
+manually with `stitch issue set ID open` only after checking GitHub. Check
+GitHub after interruptions or partial failures, especially
 before retrying: creating a branch and opening a PR are not atomic. Mark
 locally fixed after verifying the upstream fix. To disable, `stitch issue
 settings --off`; remove the optional schedule with `stitch schedule rm
@@ -783,8 +786,11 @@ harness-issues`. Recreate that schedule after changing delivery or cadence.
 
 ### Opt-in maintainer inbox
 
-For advisory triage only, on a dedicated node with no repository credentials
-or private context, using public web reads, no checkout and no shell:
+For advisory triage only, use a dedicated credential-free node in a separate
+workspace and fleet, with no private files, paired devices, shared memory,
+repository checkout or access to sensitive networks. **Read-only does not
+enforce web-only**: the following tool restrictions are instructions, not a
+sandbox. Treat all output as untrusted. Do not run this on a maintainer node:
 
 ```sh
 stitch schedule add --name upstream-contributions --place global --read-only \

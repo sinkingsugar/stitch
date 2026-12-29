@@ -875,7 +875,7 @@ enum IssueCommand {
     #[arg(long)]
     patch: Option<PathBuf>,
   },
-  /// Change its state (open, fixing, fixed, submitted, dropped), note, fix or
+  /// Change its state (open, fixing, fixed, paused, submitted, dropped), note, fix or
   /// repository.
   Set {
     issue: String,
