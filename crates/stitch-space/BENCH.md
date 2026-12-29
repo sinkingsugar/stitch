@@ -75,6 +75,28 @@ One admin's 16,384 statements (the bound of a signer), evaluated with every sign
 - What is left of the 0.65 s is in proportion to the entries: a bit set of ancestors per entry (33 MiB at this size, which a copy of the roster also copies: 7 ms), and the 0.22 s every 16,384 statements cost (decoding, and the hash each remembered signature check is found by).
 - A route no longer evaluates anything (READINGS.md 60).
 
+### After the review (2026-12-29, late)
+
+The same benchmark after the review's changes (keyset pages, two more indexes on the headers, files deleted after the commit, the marker, acts judged by what decides them, pinned logs judged from a seq), opened with a secret (`Local::secret`: without one every opening verifies the 1,944 statements again, about 0.6 s). **The machine was not quiet** (other builds; load average between 3 and 300 during these runs, system time above user time), so wall times here are upper bounds, and single samples:
+
+| 200,000 records | open | +1 entry | +100 entries | a removal | another admin | search | a join | a join after a flood | built | index made again |
+|---|---|---|---|---|---|---|---|---|---|---|
+| before (above) | 56 ms | 23 ms | 102 ms | 226 ms | 84 ms | 5.1 ms | 67 s | 91 s | 62 s | 30 s |
+| after | 226 ms | 64 ms | 234 ms | 277 ms | 173 ms | 75 ms | 88 s | 117 s | 78 s | 25 s |
+
+- At 50,000 records, old and new code run one after the other under the same load: the whole run took 65 s of user CPU before and 35 s after (system time the same), while its wall times were the other way (+100 entries 126 ms before, 238 ms after). So the work done went down and the waiting went up; which part of the waiting is the review's (two more indexes on the headers, a marker file a batch, each act's row read in both passes) and which the machine's is **not settled: to be measured again on a quiet machine**.
+- An opening measured again right after another, files in the cache: 69 ms.
+- A removal now judges that member's logs from their bases (4 logs whole) as before; the flooder's removal (50,000 entries cut): 2.4 s.
+
+**Memory, each in a process that did nothing else** (`memory_of_an_opening_and_what_it_takes`, `memory_of_a_join_in_batches`, on a space kept with `SPACE_BENCH_KEEP=1`):
+
+| at 200,000 records | resident | peak |
+|---|---|---|
+| opened, then +1 and +100 entries | 26 MiB | 26 MiB |
+| a join in batches of 5,000 headers (198,110 headers, 183,487 payloads), with the store it takes from open in the same process (26 MiB of it) | 107 MiB | 113 MiB (105 MiB when the headers were in) |
+
+The join in one batch of all headers peaked at 262 MiB in the benchmark's own process (322 MiB before).
+
 ### Where it still judges whole
 
 - A log that pins bound (its member removed or departed, its device revoked) is judged whole when its basis in the roster changes, or when an entry a pin names arrives or changes its place; otherwise from the seq touched, like any other (since the review).
