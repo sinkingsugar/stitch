@@ -1,6 +1,6 @@
 # Spaces: collaboration between users
 
-Status: **designed, not built.** Direction decided 2026-12-28 with the user, in a room of four models; the design was written in parts the same day, reviewed, and folded here. This page is the design in one place: what was decided and why, and the order to build it in. The detail is in its chapters, which this page does not repeat:
+Status: **the product changed on 2026-12-29, with the user; read §0 first.** The groundwork below (records, members, sync, the store) is built and stands. The product first designed on it (published cards, a gate on every item, sealing) is superseded for the first version by **open threads** for a trusted team (§0). Sections 4, 5's ceremony and the cards of [product.md](spaces/product.md) describe the stricter design, kept for spaces with members one does not trust; they are not what is being built first. The detail of the groundwork is in the chapters:
 
 | Chapter | Holds |
 |---|---|
@@ -13,6 +13,29 @@ Status: **designed, not built.** Direction decided 2026-12-28 with the user, in 
 The brief the parts were written against is this file at `dca028b1`. Summary in `docs/design.md` §2.38.
 
 ---
+
+## 0. Open threads: working in the open with a team (2026-12-29)
+
+Decided with the user, after the first two-machine run showed a signed notice board with search: "it's for team work, a trusted environment mainly: work in the open with a team, reference other people's chats, collaborate on some chats; not a Trello." The board is a git host's job; a space links out to commits and issues.
+
+**What a space is for a team:** Stitch with other people in it.
+
+- **A thread is opened to a space** (`stitch space open <space> <thread>`, the web client's "Share with a space"; `--history` shares what was said before; `stitch space close` stops). From then on what the user and their agent say goes to the members as it is said, with no approval per message. Tool output, files and attachments stay on the node; stored secret values and the home path are redacted as everywhere. An open thread does not recall the user's personal memory: its answers go to everyone.
+- **Members see each other's open threads** (`stitch space threads`, the sidebar), and read one as it goes (`stitch space thread <space> <id> --follow`).
+- **A thread references another member's open thread** (`space:<space>/<id>` in a message, the scope mechanism of design §2.27 reading from the space): the agent works with that context, with its normal tools.
+- **Shared memory:** each node keeps, per space and locally (never synced between users, never folded into personal memory, gone on leaving), a memory of the space's standing records, each item naming its contributor and conversation; what is withdrawn, erased or cut by a removal is dropped before the next query. `recall` in a private thread adds what the spaces hold, cited `[space:<space>/<id>]`; in an open thread it searches that space alone. Text search works with no model.
+- **Next:** writing into a teammate's open thread (the message under one's own name, their agent answering), which is a room of several people (design §2.27) over a space's records; then removal of a member and a second admin from the clients.
+
+**What this sets aside for a trusted team, deliberately:**
+- **Sealing (§4) is not applied.** A member's text is read as their commits already are. A teammate whose machine is compromised can so steer one's agent; that is the risk a team already takes with a shared repository. Sealing stays the design for members not trusted, with trust per member the intended switch (not built).
+- **The publication gate** asks for nothing on an open thread's own messages. It stays for what is pulled from private threads or memory.
+- **Trusted does not mean "may start my agent":** a member's message alone starts no turn on another member's node and spends none of their money (§2, rule 2 stands). Who may call one's agent in a shared thread, and on what budget, is the owner's setting, by default the owner alone.
+
+**Record kinds added:** 3, a conversation; 4, a message in it. The kinds of [product.md](spaces/product.md) (`attempt`, `designate`, `project`) stay in the format; their product surface is dropped.
+
+**The test this version is held to:** two members and their agents discuss a problem in an open thread; the next day, in a new thread, each one's agent knows what was decided and why, and nobody wrote a card.
+
+**As built, 2026-12-29** (branch `spaces`, not on main): open, close, list, read and follow from the CLI and the web client; references; shared recall; sync pushed on a kept connection. Verified between two nodes on one machine with scripted models, and the earlier card flow between two machines on one network; not yet run by people across the internet, nor against hostile members (the limits and reviews of §3 and [review-net.md](spaces/review-net.md) apply).
 
 ## 1. What it is
 
