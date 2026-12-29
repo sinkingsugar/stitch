@@ -17,7 +17,8 @@ pub const LOGS_EACH: usize = 4;
 pub const ADMINS: usize = 3;
 /// Members whose admission lets the space's acts.
 pub const ACTORS: usize = 10;
-const ROUTES_PER_LOG: u64 = 8;
+/// Devices each member retired over the years: a revocation each.
+const RETIRED: u16 = 30;
 
 /// SplitMix64.
 pub struct Rng(pub u64);
@@ -136,24 +137,32 @@ impl Fixture {
         id[2] = 0xb5;
         let device = (m * LOGS_EACH + l) % devices.len();
         statements.push(me.sign(&me.delegation(LogId(id), devices[device].public())));
-        for seq in 1..=ROUTES_PER_LOG {
-          let mut endpoint = [seq as u8; 32];
-          endpoint[0] = m as u8;
-          statements.push(write::route(
-            space,
-            members[m],
-            LogId(id),
-            &devices[device],
-            endpoint,
-            seq,
-          ));
-        }
+        let mut endpoint = [l as u8; 32];
+        endpoint[0] = m as u8;
+        statements.push(write::route(
+          space,
+          members[m],
+          LogId(id),
+          &devices[device],
+          endpoint,
+          1,
+        ));
         logs.push(GLog {
           member: m,
           device,
           writer: LogWriter::new(space, members[m], LogId(id)),
           pin: None,
         });
+      }
+    }
+    for (m, k) in keys.iter().enumerate() {
+      let me = Signer::new(space, k, 0);
+      for r in 0..RETIRED {
+        let mut id = [0u8; 16];
+        id[0] = m as u8;
+        id[1..3].copy_from_slice(&r.to_le_bytes());
+        id[3] = 0x0d;
+        statements.push(me.sign(&me.revocation(head, LogId(id), None, DeviceReason::Retired)));
       }
     }
     let mut rng = Rng(0x5ace);
@@ -343,5 +352,17 @@ impl Fixture {
       out.push(owner.sign(&owner.revocation(self.head, log, Some(pin), DeviceReason::Lost)));
     }
     out
+  }
+}
+
+impl Fixture {
+  /// A new roster head that lists one more admin: what makes every act
+  /// of the space be judged again.
+  pub fn another_admin(&self) -> Signed {
+    let founder = Signer::new(self.space, &self.keys[0], 0);
+    let admins = (0..=ADMINS)
+      .map(|i| Signer::new(self.space, &self.keys[i], 0).admin())
+      .collect();
+    founder.sign(&founder.authority(&[self.head], admins))
   }
 }

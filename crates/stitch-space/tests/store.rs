@@ -194,6 +194,7 @@ fn give(from: &Store, to: &mut Store, allowance: &Allowance) -> Plan {
       }
     }
   }
+  assert!(to.audit().unwrap(), "the index is not what the files make");
   plan
 }
 
@@ -977,4 +978,265 @@ fn an_act_is_drafted_shown_and_then_published_as_it_was_drafted() {
   assert_eq!(a.store.publish(&d, Some(&p), &[]).unwrap(), d.hash);
   a.seal();
   assert_eq!(text_of(&a.store, &d.hash).as_deref(), Some("drafted"));
+}
+
+/// A copy of a store's index as it is on disk now (the store closed).
+fn index_files(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+  ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"]
+    .iter()
+    .map(|n| dir.join(n))
+    .filter(|p| p.exists())
+    .map(|p| (p.clone(), std::fs::read(&p).unwrap()))
+    .collect()
+}
+
+fn put_back(dir: &Path, files: &[(std::path::PathBuf, Vec<u8>)]) {
+  for n in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+    let _ = std::fs::remove_file(dir.join(n));
+  }
+  for (p, bytes) in files {
+    std::fs::write(p, bytes).unwrap();
+  }
+}
+
+#[test]
+fn the_index_is_kept_and_an_opening_makes_nothing_again() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  let first = b.post("kept in the index");
+  let hide = b.post("to be hidden");
+  b.act(kind::WITHDRAW, hide);
+  give(&b.store, &mut a.store, &plenty());
+  let v = a.store.view().clone();
+  let work = a.store.work();
+  assert!(work.entries > 0);
+  // Opened again: nothing rebuilt, nothing judged, no signature verified.
+  a.reopen();
+  let o = a.store.opened();
+  assert_eq!((o.rebuilt, o.repaired, o.verified), (false, 0, 0));
+  assert_eq!(a.store.work(), stitch_space::engine::Work::default());
+  assert!(*a.store.view() == v && a.store.audit().unwrap());
+  assert_eq!(a.store.search("kept index", 5).unwrap(), [first]);
+  assert!(a.store.search("hidden", 5).unwrap().is_empty());
+  // And it goes on from there, one entry at a time.
+  let next = b.post("after the opening");
+  give(&b.store, &mut a.store, &plenty());
+  let work = a.store.work();
+  assert!(work.logs_whole == 0 && work.entries <= 4, "{work:?}");
+  assert_eq!(a.store.search("opening", 5).unwrap(), [next]);
+  // Without its index, or with one of another format: made again, the same.
+  let v = a.store.view().clone();
+  drop(std::mem::replace(
+    &mut a.store,
+    Store::open(b.dir.path(), Caps::default()).unwrap(),
+  ));
+  std::fs::remove_file(a.dir.path().join("index.sqlite")).unwrap();
+  a.reopen();
+  assert!(a.store.opened().rebuilt);
+  assert!(*a.store.view() == v && a.store.audit().unwrap());
+  assert_eq!(a.store.search("opening", 5).unwrap(), [next]);
+  assert_eq!(a.store.search("kept index", 5).unwrap(), [first]);
+  assert!(matches!(
+    a.store.read(&hide).unwrap(),
+    Some(Reading::Withdrawn { .. })
+  ));
+  a.reopen();
+  assert!(!a.store.opened().rebuilt);
+}
+
+#[test]
+fn a_crash_between_the_files_and_the_index_is_found_and_repaired() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  b.post("before");
+  give(&b.store, &mut a.store, &plenty());
+  let dir = a.dir.path().to_owned();
+  // The index as it was; then a sync, whose files are written; then the
+  // process dies before the index is committed.
+  let closed = Store::open(b.dir.path(), Caps::default()).unwrap();
+  drop(std::mem::replace(&mut a.store, closed));
+  let before = index_files(&dir);
+  a.reopen();
+  let late = b.post("written, and the index not committed");
+  let c = admitted(&mut b, 2, Caps::default());
+  let _ = &c;
+  b.act(kind::WITHDRAW, late);
+  let again = b.post("and one more");
+  give(&b.store, &mut a.store, &plenty());
+  let mine = a.post("the founder's own, too");
+  let v = a.store.view().clone();
+  let closed = Store::open(b.dir.path(), Caps::default()).unwrap();
+  drop(std::mem::replace(&mut a.store, closed));
+  put_back(&dir, &before);
+  a.reopen();
+  let o = a.store.opened();
+  assert!(!o.rebuilt && o.repaired >= 5, "{o:?}");
+  assert!(*a.store.view() == v, "what the files hold is what is shown");
+  assert!(a.store.audit().unwrap());
+  assert_eq!(
+    text_of(&a.store, &again).as_deref(),
+    None,
+    "its payload's place is not known"
+  );
+  assert!(matches!(
+    a.store.read(&late).unwrap(),
+    Some(Reading::Withdrawn { .. })
+  ));
+  // The log published here goes on from its tip.
+  let next = a.post("after the crash");
+  assert_eq!(a.store.record(&next).unwrap().unwrap().0.prev, Some(mine));
+  assert!(a.store.audit().unwrap());
+  // An index that knows more than the files hold is made again.
+  let closed = Store::open(b.dir.path(), Caps::default()).unwrap();
+  drop(std::mem::replace(&mut a.store, closed));
+  let log = dir
+    .join("logs")
+    .join(data_encoding::HEXLOWER.encode(&b.me.0))
+    .join(data_encoding::HEXLOWER.encode(&b.log.0));
+  let pack = std::fs::read(log.join("headers.pack")).unwrap();
+  std::fs::write(log.join("headers.pack"), &pack[..pack.len() - 10]).unwrap();
+  a.reopen();
+  assert!(a.store.opened().rebuilt);
+  assert!(a.store.audit().unwrap());
+  assert!(a.store.record(&again).unwrap().is_none());
+  assert!(a.store.record(&next).unwrap().is_some());
+}
+
+#[test]
+fn a_sync_is_one_batch_and_says_what_changed() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  let posts: Vec<RecordHash> = (0..30)
+    .map(|i| b.post(&format!("post number {i}")))
+    .collect();
+  let gone = b.act(kind::WITHDRAW, posts[3]);
+  let _ = gone;
+  let from = &b.store;
+  let before = a.store.work();
+  // Everything a sync brings, as one batch.
+  let ((), changes) = a
+    .store
+    .batch(|t| {
+      t.ingest_statements(&from.statements())?;
+      for c in from.checkpoints() {
+        t.ingest_checkpoint(&c)?;
+      }
+      loop {
+        let wanted = t.wanted_headers();
+        if wanted.is_empty() {
+          break;
+        }
+        for (member, log, hash) in wanted {
+          let headers = from.headers_from(member, log, hash, 7);
+          t.ingest_headers(member, log, &headers)?;
+        }
+      }
+      for f in t.store()?.plan(&plenty()).payloads {
+        if let Some(p) = from.payload_for_peer(&f.record)? {
+          t.ingest_payload(f.record, &p)?;
+        }
+      }
+      Ok(())
+    })
+    .unwrap();
+  assert!(a.store.audit().unwrap());
+  let after = a.store.work();
+  // The headers came in five rounds, newest first, and were judged once.
+  assert_eq!(
+    after.logs_from_seq + after.logs_whole - before.logs_from_seq - before.logs_whole,
+    1
+  );
+  assert_eq!(after.entries - before.entries, 31);
+  // What changed, without comparing views.
+  assert!(changes.roster);
+  let mut appeared = changes.appeared.clone();
+  appeared.sort();
+  let mut shown: Vec<RecordHash> = posts.iter().copied().filter(|p| *p != posts[3]).collect();
+  shown.sort();
+  assert_eq!(appeared, shown);
+  assert_eq!(changes.hidden, [posts[3]]);
+  assert_eq!(changes.acts.len(), 1);
+  assert!(changes.erased.is_empty() && changes.fell.is_empty());
+  assert_eq!(a.store.search("number", 100).unwrap().len(), 29);
+  assert!(a.store.take_changes().is_empty());
+  // A call outside a batch is a batch of its own; its changes wait.
+  let s = a.signer();
+  let wipe = a.act(kind::ERASE, posts[5]);
+  let _ = (s, wipe);
+  let changes = a.store.take_changes();
+  assert_eq!(changes.erased, [posts[5]]);
+  assert!(!has_file(a.dir.path(), "payloads", &posts[5].0));
+  // The cheap questions.
+  let tips = a.store.tips().unwrap();
+  assert_eq!(tips.len(), 2);
+  let tip = tips.iter().find(|t| t.member == b.me).unwrap();
+  assert_eq!((tip.seq, tip.record), (30, gone));
+  assert_eq!(
+    a.store.pins(&b.me, false).unwrap(),
+    a.store.view().pins(&b.me)
+  );
+  assert_eq!(
+    a.store.pins(&b.me, true).unwrap(),
+    a.store.view().own_pins(&b.me)
+  );
+  let (stand, wait, refused) = a.store.counts().unwrap();
+  assert_eq!((stand, wait, refused), (32, 0, 0));
+  let (h, marks) = a.store.record(&posts[3]).unwrap().unwrap();
+  assert_eq!(h.seq, 3);
+  assert!(matches!(marks.content, Content::Withdrawn { .. }));
+}
+
+#[test]
+fn a_blob_is_streamed_in_and_out() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  let big: Vec<u8> = (0..300_000u32).flat_map(|i| i.to_le_bytes()).collect();
+  let (hash, len) = b.store.add_blob_from(&mut big.as_slice()).unwrap();
+  assert_eq!(
+    (hash, len),
+    (*blake3::hash(&big).as_bytes(), big.len() as u64)
+  );
+  // Not served until a record names it.
+  assert!(b.store.open_blob(&hash).unwrap().is_none());
+  let mut post = Post::text("with a file");
+  post.attachments.push(Attachment {
+    name: "big.bin".into(),
+    media: "application/octet-stream".into(),
+    hash,
+    len,
+  });
+  b.write(&post, &[]);
+  b.seal();
+  give(&b.store, &mut a.store, &plenty());
+  // Over the unasked size: asked for, and streamed from one store's file
+  // to the other's.
+  assert!(a.store.blob_for_peer(&hash).unwrap().is_none());
+  assert_eq!(a.store.wanted_blobs(true).unwrap(), [(hash, len)]);
+  let (mut file, n) = b.store.open_blob(&hash).unwrap().unwrap();
+  assert_eq!(n, len);
+  // Not the blob asked for; a stream cut short; then the blob.
+  let wrong = vec![7u8; big.len()];
+  assert!(
+    a.store
+      .ingest_blob_from(&hash, &mut wrong.as_slice(), true)
+      .is_err()
+  );
+  assert!(
+    a.store
+      .ingest_blob_from(&hash, &mut &big[..1000], true)
+      .is_err()
+  );
+  assert!(a.store.ingest_blob_from(&hash, &mut file, true).unwrap());
+  assert!(
+    !a.store
+      .ingest_blob_from(&hash, &mut big.as_slice(), true)
+      .unwrap()
+  );
+  assert_eq!(a.store.blob_for_peer(&hash).unwrap().unwrap(), big);
+  assert_eq!(
+    std::fs::read_dir(a.dir.path().join("blobs"))
+      .unwrap()
+      .count(),
+    1
+  );
 }

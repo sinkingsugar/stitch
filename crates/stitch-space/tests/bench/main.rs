@@ -10,14 +10,13 @@
 mod fixture;
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use data_encoding::HEXLOWER;
 use fixture::{Fixture, LogBatch, MEMBERS};
+use stitch_space::engine::Work;
 use stitch_space::store::Error;
-use stitch_space::{Allowance, Caps, Signed, Store};
+use stitch_space::{Allowance, Batch, Caps, SpaceId, Store};
 
 /// What the store is meant to do on a space of 50 members, 200 logs,
 /// 200,000 records and 2,000 statements.
@@ -75,90 +74,82 @@ fn plenty() -> Allowance {
   }
 }
 
-/// Writes a store's files as `Store` lays them out (store.rs), without
-/// going through it: with the store as first built, taking 200,000
-/// records one call at a time would not end.
-mod raw {
-  use super::*;
-
-  fn hex(b: &[u8]) -> String {
-    HEXLOWER.encode(b)
-  }
-
-  pub fn begin(dir: &Path, f: &Fixture) {
-    for sub in ["statements", "logs", "payloads", "blobs"] {
-      fs::create_dir_all(dir.join(sub)).unwrap();
-    }
-    fs::write(dir.join("space"), f.space.to_string()).unwrap();
-  }
-
-  pub fn statements(dir: &Path, statements: &[Signed]) {
-    for s in statements {
-      let bytes = postcard::to_stdvec(&vec![s.clone()]).unwrap();
-      fs::write(dir.join("statements").join(hex(&s.hash().0)), bytes).unwrap();
-    }
-  }
-
-  pub fn log(dir: &Path, f: &Fixture, b: &LogBatch) {
-    let d = dir.join("logs").join(hex(&b.member.0)).join(hex(&b.log.0));
-    fs::create_dir_all(d.join("checkpoints")).unwrap();
-    let mut pack = Vec::new();
-    for (_, bytes) in &b.headers {
-      pack.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-      pack.extend_from_slice(bytes);
-    }
-    fs::File::create(d.join("headers.pack"))
-      .unwrap()
-      .write_all(&pack)
-      .unwrap();
-    for c in &b.checkpoints {
-      let device = f.device_of(b.member, b.log);
-      let name = format!("{}-{}", hex(&device.0[..8]), hex(&c.head.0));
-      let bytes = postcard::to_stdvec(&(device, c)).unwrap();
-      fs::write(d.join("checkpoints").join(name), bytes).unwrap();
-    }
-    for (hash, p) in &b.payloads {
-      let mut bytes = p.salt.to_vec();
-      bytes.extend_from_slice(&p.bytes);
-      fs::write(dir.join("payloads").join(hex(&hash.0)), bytes).unwrap();
-    }
-  }
-}
-
-/// One sync's worth of one log, through the store's calls; of its
-/// payloads at most `payloads` (as first built each one re-reads the
-/// space). The time the payloads took.
-fn ingest(store: &mut Store, b: &LogBatch, payloads: usize) -> Duration {
+/// One sync's worth of one log, within a batch: its checkpoints, its
+/// headers newest first in pages, its payloads.
+fn ingest(t: &mut Batch<'_>, b: &LogBatch) -> Result<(), Error> {
   for c in &b.checkpoints {
-    store.ingest_checkpoint(c).unwrap();
+    t.ingest_checkpoint(c)?;
   }
-  let newest_first: Vec<Vec<u8>> = b.headers.iter().rev().map(|h| h.1.clone()).collect();
-  for chunk in newest_first.chunks(64) {
-    store.ingest_headers(b.member, b.log, chunk).unwrap();
-  }
-  let t = Instant::now();
-  for (hash, p) in b.payloads.iter().take(payloads) {
-    match store.ingest_payload(*hash, p) {
-      Ok(_) | Err(Error::Refused(_)) => {}
-      Err(e) => panic!("{e}"),
+  let by_hash: std::collections::HashMap<_, _> = b.headers.iter().map(|h| (h.0, &h.1)).collect();
+  loop {
+    let mut page = Vec::new();
+    for (member, log, hash) in t.wanted_headers() {
+      if (member, log) == (b.member, b.log)
+        && let Some(bytes) = by_hash.get(&hash)
+      {
+        page.push((*bytes).clone());
+      }
+    }
+    if page.is_empty() {
+      break;
+    }
+    // Each wanted header, and what is before it, as a peer would page it.
+    for first in page {
+      let mut run = vec![first];
+      while run.len() < 256 {
+        let prev = stitch_space::Header::decode(run.last().expect("one"))
+          .ok()
+          .and_then(|h| h.prev);
+        match prev.and_then(|p| by_hash.get(&p)) {
+          Some(bytes) => run.push((*bytes).clone()),
+          None => break,
+        }
+      }
+      t.ingest_headers(b.member, b.log, &run)?;
     }
   }
-  t.elapsed()
+  for (hash, p) in &b.payloads {
+    match t.ingest_payload(*hash, p) {
+      Ok(_) | Err(Error::Refused(_)) => {}
+      Err(e) => return Err(e),
+    }
+  }
+  Ok(())
 }
 
+fn delta(after: Work, before: Work) -> String {
+  format!(
+    "{} logs whole, {} from a seq, {} entries, {} acts{}",
+    after.logs_whole - before.logs_whole,
+    after.logs_from_seq - before.logs_from_seq,
+    after.entries - before.entries,
+    after.acts - before.acts,
+    if after.all_space_acts > before.all_space_acts {
+      ", every act of the space"
+    } else {
+      ""
+    }
+  )
+}
+
+#[derive(Default)]
 struct Row {
   records: usize,
   build: Duration,
   open: Duration,
-  open_again: Duration,
   one: Duration,
   hundred: Duration,
   removal: Duration,
+  admin: Duration,
   search: Duration,
-  hits: usize,
+  rebuild: Duration,
   rss: u64,
   peak: u64,
   disk: u64,
+  join: Duration,
+  join_search: Duration,
+  join_headers: u64,
+  join_peak: u64,
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -174,79 +165,182 @@ fn dir_size(dir: &Path) -> u64 {
   n
 }
 
+/// A new member's node takes the whole space from one that has it,
+/// through the store's calls, as a protocol would carry them: the trust
+/// statements, the checkpoints, every header from each tip back, then the
+/// payloads `plan` names, the newest first.
+fn join(space: SpaceId, from: &Store, dir: &Path, row: &mut Row, word: &str) {
+  reset_peak();
+  let t0 = Instant::now();
+  let mut to = Store::join(dir, space, roomy()).unwrap();
+  let ((), _) = to
+    .batch(|t| {
+      t.ingest_statements(&from.statements())?;
+      for c in from.checkpoints() {
+        t.ingest_checkpoint(&c)?;
+      }
+      loop {
+        let wanted = t.wanted_headers();
+        if wanted.is_empty() {
+          break;
+        }
+        for (member, log, hash) in wanted {
+          let page = from.headers_from(member, log, hash, 512);
+          row.join_headers += page.iter().map(|h| h.len() as u64).sum::<u64>();
+          t.ingest_headers(member, log, &page)?;
+        }
+      }
+      Ok(())
+    })
+    .unwrap();
+  let headers = t0.elapsed();
+  // Everything there is backlog: fetched newest first, members in turn.
+  let tips: Vec<_> = to
+    .tips()
+    .unwrap()
+    .iter()
+    .map(|t| (t.member, t.log, t.seq))
+    .collect();
+  to.set_backlog(&tips).unwrap();
+  let mut fetched = 0usize;
+  loop {
+    let plan = to.plan_some(&plenty(), 1000);
+    if plan.payloads.is_empty() {
+      break;
+    }
+    to.batch(|t| {
+      for f in &plan.payloads {
+        match from.payload_for_peer(&f.record)? {
+          Some(p) => drop(t.ingest_payload(f.record, &p)?),
+          None => t.mark_unavailable(f.record)?,
+        }
+      }
+      Ok(())
+    })
+    .unwrap();
+    if fetched == 0 {
+      // The newest thousand are here: can they be found?
+      assert!(!to.search(word, 5).unwrap().is_empty());
+      row.join_search = t0.elapsed();
+    }
+    fetched += plan.payloads.len();
+  }
+  row.join = t0.elapsed();
+  row.join_peak = rss().1;
+  let (stand, wait, refused) = to.counts().unwrap();
+  eprintln!(
+    "[{}] joined: headers in {}, {fetched} payloads, {stand} standing, {wait} waiting, {refused} refused; {:?}",
+    row.records,
+    ms(headers),
+    to.work()
+  );
+  // (What a removal cut off of a log of which nothing stays is not offered.)
+  assert_eq!(to.counts().unwrap().0, from.counts().unwrap().0);
+}
+
 fn run(records: usize, at: &Path) -> Row {
   let dir = at.join(format!("space-{records}"));
+  let joiner = at.join(format!("joiner-{records}"));
   let _ = fs::remove_dir_all(&dir);
+  let _ = fs::remove_dir_all(&joiner);
+  let mut row = Row {
+    records,
+    ..Row::default()
+  };
   let ((mut f, statements), signing) = timed(|| Fixture::new(records));
   eprintln!(
     "[{records}] {} trust statements signed in {}",
     statements.len(),
     ms(signing)
   );
-  let ((), build) = timed(|| {
-    raw::begin(&dir, &f);
-    raw::statements(&dir, &statements);
+  // The space, taken log by log as from its members: a batch a log.
+  let (store, build) = timed(|| {
+    let mut store = Store::join(&dir, f.space, roomy()).unwrap();
+    // In a batch, as a sync brings them: a call alone forces each file
+    // to disk.
+    store
+      .batch(|t| t.ingest_statements(&statements).map(drop))
+      .unwrap();
     for i in 0..f.logs() {
       let b = f.log(i);
-      raw::log(&dir, &f, &b);
+      store.batch(|t| ingest(t, &b)).unwrap();
     }
-    raw::statements(&dir, &f.endings());
+    store.ingest_statements(&f.endings()).unwrap();
+    store
   });
+  row.build = build;
   // What the measured calls will bring, made before the clock starts.
   let one = f.more(9, 1);
   let hundred: Vec<LogBatch> = (0..10).map(|i| f.more(20 + i * 7, 10)).collect();
   let removal = f.removal(MEMBERS - 6);
+  let admin = f.another_admin();
   let word = f.common_word().to_owned();
+  let space = f.space;
   drop(f);
   drop(statements);
-
-  // The first opening settles what the files say (erasures drop bytes).
-  let (store, first) = timed(|| Store::open(&dir, roomy()).unwrap());
   eprintln!(
-    "[{records}] built in {}, first opening {}",
+    "[{records}] built in {}: {} statements kept, {:?}",
     ms(build),
-    ms(first)
+    store.statements().len(),
+    store.work()
   );
   drop(store);
+
   reset_peak();
   let (mut store, open) = timed(|| Store::open(&dir, roomy()).unwrap());
-  let standing = store.view().records.len();
-  let (payload, t_one) = timed(|| ingest(&mut store, &one, 1));
-  let (_, t_hundred) = timed(|| {
-    hundred.iter().for_each(|b| {
-      ingest(&mut store, b, 0);
-    })
+  row.open = open;
+  let o = store.opened();
+  assert!(!o.rebuilt && o.repaired == 0 && o.verified == 0, "{o:?}");
+  let before = store.counts().unwrap();
+  let w0 = store.work();
+  let (_, t) = timed(|| store.batch(|t| ingest(t, &one)).unwrap());
+  row.one = t;
+  let w1 = store.work();
+  let (_, t) = timed(|| {
+    store
+      .batch(|t| hundred.iter().try_for_each(|b| ingest(t, b)))
+      .unwrap()
   });
-  eprintln!("[{records}] one payload: {}", ms(payload));
-  let (r, t_removal) = timed(|| store.ingest_statements(&[removal]).unwrap());
+  row.hundred = t;
+  let w2 = store.work();
+  let (r, t) = timed(|| store.ingest_statements(&[removal]).unwrap());
   assert_eq!(r.kept, 1);
-  let (found, t_search) = timed(|| store.search(&word, 20).unwrap());
-  let _ = store.plan(&plenty());
+  row.removal = t;
+  let w3 = store.work();
+  let (found, t) = timed(|| store.search(&word, 20).unwrap());
+  row.search = t;
   let (now, peak) = rss();
+  row.rss = now;
+  row.peak = peak;
+  let (r, t) = timed(|| store.ingest_statements(&[admin]).unwrap());
+  assert_eq!(r.kept, 1);
+  row.admin = t;
+  let w4 = store.work();
   eprintln!(
-    "[{records}] {standing} standing, {} after; search {} hits",
-    store.view().records.len(),
+    "[{records}] {:?} standing/waiting/refused, {:?} after; search {} hits",
+    before,
+    store.counts().unwrap(),
     found.len()
   );
+  eprintln!("[{records}] +1 entry: {}", delta(w1, w0));
+  eprintln!("[{records}] +100 entries: {}", delta(w2, w1));
+  eprintln!("[{records}] a removal: {}", delta(w3, w2));
+  eprintln!("[{records}] another admin: {}", delta(w4, w3));
+  row.disk = dir_size(&dir);
+
+  join(space, &store, &joiner, &mut row, &word);
   drop(store);
-  let (store, open_again) = timed(|| Store::open(&dir, roomy()).unwrap());
+  fs::remove_dir_all(&joiner).unwrap();
+
+  // The index made again from the files: what a lost or doubted index,
+  // or one of another version, costs.
+  fs::remove_file(dir.join("index.sqlite")).unwrap();
+  let (store, t) = timed(|| Store::open(&dir, roomy()).unwrap());
+  assert!(store.opened().rebuilt);
+  row.rebuild = t;
   drop(store);
-  let disk = dir_size(&dir);
   fs::remove_dir_all(&dir).unwrap();
-  Row {
-    records,
-    build,
-    open,
-    open_again,
-    one: t_one,
-    hundred: t_hundred,
-    removal: t_removal,
-    search: t_search,
-    hits: found.len(),
-    rss: now,
-    peak,
-    disk,
-  }
+  row
 }
 
 #[test]
@@ -263,24 +357,37 @@ fn the_store_on_big_spaces() {
   let rows: Vec<Row> = sizes.iter().map(|n| run(*n, &at)).collect();
   eprintln!();
   eprintln!(
-    "| records | build | open | open again | +1 entry | +100 entries | a removal | search | RSS | peak RSS | on disk |"
+    "| records | open | +1 entry | +100 entries | a removal | another admin | search | RSS | peak RSS | on disk | built | index made again |"
   );
-  eprintln!("|---|---|---|---|---|---|---|---|---|---|---|");
-  for r in rows {
+  eprintln!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+  for r in &rows {
     eprintln!(
-      "| {} | {} | {} | {} | {} | {} | {} | {} ({} hits) | {} MiB | {} MiB | {} MiB |",
+      "| {} | {} | {} | {} | {} | {} | {} | {} MiB | {} MiB | {} MiB | {} | {} |",
       r.records,
-      ms(r.build),
       ms(r.open),
-      ms(r.open_again),
       ms(r.one),
       ms(r.hundred),
       ms(r.removal),
+      ms(r.admin),
       ms(r.search),
-      r.hits,
       r.rss,
       r.peak,
       r.disk >> 20,
+      ms(r.build),
+      ms(r.rebuild),
+    );
+  }
+  eprintln!();
+  eprintln!("| records | a join | until the newest 1,000 are searched | header bytes | peak RSS |");
+  eprintln!("|---|---|---|---|---|");
+  for r in &rows {
+    eprintln!(
+      "| {} | {} | {} | {} MiB | {} MiB |",
+      r.records,
+      ms(r.join),
+      ms(r.join_search),
+      r.join_headers >> 20,
+      r.join_peak,
     );
   }
 }

@@ -11,45 +11,66 @@
 //!     checkpoints/      for each device of the log, those of its tips
 //!   payloads/<record>   salt and bytes
 //!   blobs/<hash>        this space's own blobs
-//!   index.sqlite        derived: rebuilt from the rest
+//!   index.sqlite        derived: the view, kept; what is wanted; search
 //! ```
 //!
 //! Nothing here is one of the node's own records, and nothing of the
 //! node's store is reachable from here. No network: what a protocol
 //! carries goes in and out through plain calls (`ingest_*`, `statements`,
 //! `checkpoints`, `headers_from`, `payload_for_peer`, `blob_for_peer`).
-//! No clock: what may be fetched now is the caller's to say (`Allowance`).
+//! No clock and no timer: what may be fetched now is the caller's to say
+//! (`Allowance`), and so is when a batch ends.
 //!
 //! **Nothing unauthenticated is stored.** A checkpoint is taken only when
 //! a device the roster binds to its log signed it; a header only when
 //! its hash is a checkpoint's head or the `prev` of a header held (so
 //! from the newest back); a payload only against its header's salted
-//! reference; a blob only when a payload held names it. A statement that
-//! cannot be verified yet (its roster head is not held) or cannot be read
-//! (a kind not known) is kept within small bounds.
+//! reference; a blob only when a payload held names it; a statement only
+//! when someone of the space signed it.
 //!
-//! **The view is a cache**, recomputed whole from what is held after
-//! every change (`View` is a pure function of it); the index is rebuilt
-//! from the view. Both sit behind `refresh`, so that an incremental
-//! update can replace them without a change of this API.
+//! **The view is kept, not made again** (`engine`): a batch costs what it
+//! touches, and an opening costs the roster (the trust statements, whose
+//! signatures are not verified twice) and a look at each log's files.
+//! `index.sqlite` is derived: it carries a format version and, for every
+//! file it was built from, its name and length; an opening that finds
+//! files it does not know (a crash between writing them and committing
+//! the index) takes them in, and one that finds the index ahead of the
+//! files, or of another version, makes it again from the files.
+//!
+//! **Batches.** Every call that takes something is a batch of its own:
+//! one transaction, the engine applied once, files synced. A sync session
+//! should use `Store::batch`: many calls, one transaction and one
+//! application at its end, and one account of what changed (`Changes`),
+//! from which a node updates what it derives (memory, triage, a client's
+//! lists) without comparing views. There is no timer here: to coalesce in
+//! time (a batch a second, say) is the caller's. Inside `batch` files are
+//! written and not forced to disk: what a power failure loses of a peer's
+//! is fetched again. What this node publishes is forced.
+//!
+//! **What is in memory:** the trust statements and the roster (bounded by
+//! their signers), the signature memo, and what one batch touches. No
+//! header of the space is held to answer a query, except by `view`, which
+//! makes the whole `View` and is for tests and small spaces.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use data_encoding::HEXLOWER;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use stitch_sig::{Cache, Hash, KeyId, SecretBundle};
 
 use crate::content::Post;
+use crate::engine::{self, Changes, Engine, Work};
 use crate::envelope::{
-  Checkpoint, Header, KindClass, MAX_HEADER, Payload, decode_exact, record_hash,
+  Checkpoint, Header, KindClass, MAX_HEADER, Payload, PayloadRef, decode_exact, record_hash,
 };
 use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 use crate::statement::{MAX_STATEMENT, Signed};
-use crate::trust::{Limits, Overflow};
-use crate::view::{Content, View, view_with};
+use crate::trust::{Limits, Overflow, SpaceRoster};
+use crate::view::{Content, Marks, View};
 use crate::write::{LogWriter, Written};
 
 #[derive(Debug, thiserror::Error)]
@@ -87,12 +108,15 @@ fn refused<T>(why: &str) -> Result<T> {
   Err(Error::Refused(why.to_owned()))
 }
 
-/// Writes a file whole: a temporary beside it, synced, renamed.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Writes a file whole: a temporary beside it, renamed; forced to disk
+/// first when `sync`.
+fn write_whole(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
   let tmp = path.with_extension("tmp");
   let mut f = fs::File::create(&tmp).map_err(io(&tmp))?;
   f.write_all(bytes).map_err(io(&tmp))?;
-  f.sync_all().map_err(io(&tmp))?;
+  if sync {
+    f.sync_all().map_err(io(&tmp))?;
+  }
   fs::rename(&tmp, path).map_err(io(path))
 }
 
@@ -108,6 +132,14 @@ fn remove(path: &Path) -> Result<()> {
   match fs::remove_file(path) {
     Ok(()) => Ok(()),
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(e) => Err(io(path)(e)),
+  }
+}
+
+fn len_of(path: &Path) -> Result<u64> {
+  match fs::metadata(path) {
+    Ok(m) => Ok(m.len()),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
     Err(e) => Err(io(path)(e)),
   }
 }
@@ -150,10 +182,11 @@ pub struct Caps {
   pub space_total: u64,
   /// The largest blob taken without the user asking.
   pub blob_unasked: u64,
-  /// Statements kept that cannot be verified yet (their roster head is
-  /// not held).
+  /// Statements kept of one signer that cannot be verified yet (their
+  /// roster head is not held).
   pub pending_statements: usize,
-  /// Statements kept of a kind or version this build does not know.
+  /// Statements kept of one signer of a kind or version this build does
+  /// not know.
   pub newer_statements: usize,
 }
 
@@ -239,22 +272,140 @@ pub struct Ingested {
   /// Set aside, and why (a bad signature, another space, not by whom it
   /// must be). Not kept.
   pub rejected: BTreeMap<Hash, String>,
-  /// Not kept: the bound on what cannot be verified or read yet is
-  /// reached. They can be offered again.
+  /// Not kept: its signer is over their bound, or nobody of the space is
+  /// known to have signed it. They can be offered again.
   pub dropped: usize,
+}
+
+/// A log's standing tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tip {
+  pub member: MemberId,
+  pub log: LogId,
+  pub seq: u64,
+  pub record: RecordHash,
+}
+
+/// What an opening found and did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Opened {
+  /// The index was made again from the files (none, another version, or
+  /// ahead of the files).
+  pub rebuilt: bool,
+  /// Files the index did not know (written, and the index not committed):
+  /// taken in.
+  pub repaired: usize,
+  /// Signatures verified by the opening: none when nothing is new, since
+  /// what was verified once is remembered in the index.
+  pub verified: usize,
 }
 
 type LogKey = (MemberId, LogId);
 
+/// The index's format: another is made again.
+const VERSION: i64 = 3;
+
+const SCHEMA: &str = "
+CREATE TABLE meta (k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+CREATE TABLE stmts (hash BLOB PRIMARY KEY, size INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE packs (
+  member BLOB NOT NULL, log BLOB NOT NULL,
+  peer_len INTEGER NOT NULL DEFAULT 0, own_len INTEGER NOT NULL DEFAULT 0, own_tip BLOB,
+  PRIMARY KEY (member, log)
+) WITHOUT ROWID;
+CREATE TABLE ck (
+  name TEXT NOT NULL, member BLOB NOT NULL, log BLOB NOT NULL, device BLOB NOT NULL,
+  head BLOB NOT NULL, seq INTEGER NOT NULL,
+  PRIMARY KEY (member, log, name)
+) WITHOUT ROWID;
+CREATE TABLE wanted (
+  hash BLOB NOT NULL, member BLOB NOT NULL, log BLOB NOT NULL,
+  PRIMARY KEY (hash, member, log)
+) WITHOUT ROWID;
+CREATE INDEX wanted_log ON wanted (member, log);
+CREATE TABLE p (record BLOB PRIMARY KEY, len INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE unavailable (record BLOB PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE need (
+  record BLOB PRIMARY KEY, member BLOB NOT NULL, log BLOB NOT NULL, seq INTEGER NOT NULL,
+  len INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE blobs (hash BLOB PRIMARY KEY, len INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE names (record BLOB NOT NULL, blob BLOB NOT NULL, len INTEGER NOT NULL);
+CREATE INDEX names_blob ON names (blob);
+CREATE INDEX names_record ON names (record);
+CREATE TABLE replies (record BLOB PRIMARY KEY, target BLOB NOT NULL) WITHOUT ROWID;
+CREATE INDEX replies_target ON replies (target, record);
+CREATE VIRTUAL TABLE texts USING fts5 (title, text);
+CREATE TABLE indexed (id INTEGER PRIMARY KEY);
+CREATE TABLE kept (member BLOB PRIMARY KEY, bytes INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE verified (key BLOB PRIMARY KEY) WITHOUT ROWID;
+CREATE INDEX h_kind ON h (kind, hash) WHERE st = 0;
+CREATE INDEX h_cut ON h (member, log) WHERE st = 25;
+";
+
+const PACK: &str = "headers.pack";
+const OWN_PACK: &str = "own.pack";
+
+/// The records of a pack from `from`: `[u32 length, little-endian][bytes]`,
+/// one after the other, and where the last whole one ends. A torn last
+/// record (a crash while appending) is not one.
+fn read_pack(path: &Path, from: u64) -> Result<(Vec<Vec<u8>>, u64)> {
+  let mut f = match fs::File::open(path) {
+    Ok(f) => f,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], from)),
+    Err(e) => return Err(io(path)(e)),
+  };
+  f.seek(std::io::SeekFrom::Start(from)).map_err(io(path))?;
+  let mut bytes = Vec::new();
+  f.read_to_end(&mut bytes).map_err(io(path))?;
+  let mut out = Vec::new();
+  let mut at = 0usize;
+  while bytes.len() - at >= 4 {
+    let n = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes")) as usize;
+    if n > MAX_HEADER || bytes.len() - at < 4 + n {
+      break;
+    }
+    out.push(bytes[at + 4..at + 4 + n].to_vec());
+    at += 4 + n;
+  }
+  Ok((out, from + at as u64))
+}
+
+/// Appends records to a pack at `at` (what is past it is a torn write);
+/// where it then ends.
+fn append_pack(path: &Path, at: u64, records: &[Vec<u8>], sync: bool) -> Result<u64> {
+  let mut f = fs::OpenOptions::new()
+    .create(true)
+    .truncate(false)
+    .write(true)
+    .open(path)
+    .map_err(io(path))?;
+  f.set_len(at).map_err(io(path))?;
+  let mut buf = Vec::new();
+  for r in records {
+    buf.extend_from_slice(&(r.len() as u32).to_le_bytes());
+    buf.extend_from_slice(r);
+  }
+  f.seek(std::io::SeekFrom::End(0)).map_err(io(path))?;
+  f.write_all(&buf).map_err(io(path))?;
+  if sync {
+    f.sync_all().map_err(io(path))?;
+  }
+  Ok(at + buf.len() as u64)
+}
+
+/// What a batch has taken that the engine has not been given yet.
 #[derive(Default)]
-struct LogData {
-  /// Header bytes by ID, from peers and (for a log published here) own.
-  headers: BTreeMap<RecordHash, Vec<u8>>,
-  decoded: HashMap<RecordHash, Header>,
-  /// By the device that signed each.
-  checkpoints: Vec<(KeyId, Checkpoint)>,
-  /// A log this node publishes: its tip, from `own.pack` alone.
-  writer: Option<LogWriter>,
+struct Pending {
+  roster: bool,
+  /// Every log is to be judged again: the statements are not those the
+  /// index was judged under.
+  whole: bool,
+  headers: Vec<Vec<u8>>,
+  held: HashSet<RecordHash>,
+  checkpoints: Vec<Checkpoint>,
+  /// Headers to append to each log's pack at the batch's end.
+  packs: BTreeMap<LogKey, Vec<Vec<u8>>>,
 }
 
 /// One space's store.
@@ -264,60 +415,22 @@ pub struct Store {
   caps: Caps,
   /// Each statement held, with every signature seen for it.
   statements: BTreeMap<Hash, Vec<Signed>>,
-  logs: BTreeMap<LogKey, LogData>,
-  /// Records whose payload is held, with its size on disk.
-  payloads: HashMap<RecordHash, u64>,
-  unavailable: HashSet<RecordHash>,
-  blobs: HashMap<[u8; 32], u64>,
+  roster: SpaceRoster,
+  engine: Engine,
+  /// The logs this node publishes, as far as it wrote them.
+  writers: BTreeMap<LogKey, LogWriter>,
+  kept: BTreeMap<MemberId, u64>,
+  blob_bytes: u64,
   backlog: BTreeMap<LogKey, u64>,
   cache: Cache,
-  view: View,
-  index: Connection,
-}
-
-const PACK: &str = "headers.pack";
-const OWN_PACK: &str = "own.pack";
-
-/// The records of a pack: `[u32 length, little-endian][bytes]`, one after
-/// the other. A torn last record (a crash while appending) is not one.
-fn read_pack(path: &Path) -> Result<Vec<Vec<u8>>> {
-  let Some(bytes) = read_opt(path)? else {
-    return Ok(vec![]);
-  };
-  let mut out = Vec::new();
-  let mut rest = bytes.as_slice();
-  while rest.len() >= 4 {
-    let n = u32::from_le_bytes(rest[..4].try_into().expect("four bytes")) as usize;
-    if n > MAX_HEADER || rest.len() < 4 + n {
-      break;
-    }
-    out.push(rest[4..4 + n].to_vec());
-    rest = &rest[4 + n..];
-  }
-  Ok(out)
-}
-
-/// Appends records to a pack, synced before it returns.
-fn append_pack(path: &Path, records: &[&[u8]]) -> Result<()> {
-  // What a crash left of a torn record goes first, or what follows would
-  // be read as part of it.
-  let good: usize = read_pack(path)?.iter().map(|r| 4 + r.len()).sum();
-  let mut f = fs::OpenOptions::new()
-    .create(true)
-    .truncate(false)
-    .write(true)
-    .open(path)
-    .map_err(io(path))?;
-  f.set_len(good as u64).map_err(io(path))?;
-  let mut buf = Vec::new();
-  for r in records {
-    buf.extend_from_slice(&(r.len() as u32).to_le_bytes());
-    buf.extend_from_slice(r);
-  }
-  use std::io::Seek;
-  f.seek(std::io::SeekFrom::End(0)).map_err(io(path))?;
-  f.write_all(&buf).map_err(io(path))?;
-  f.sync_all().map_err(io(path))
+  view: OnceCell<View>,
+  pending: Pending,
+  changes: Changes,
+  /// Open batches (a call inside `batch` is one inside another).
+  depth: usize,
+  /// Whether files are forced to disk as they are written.
+  sync: bool,
+  opened: Opened,
 }
 
 impl Store {
@@ -339,12 +452,14 @@ impl Store {
     let pin = dir.join("space");
     match read_opt(&pin)? {
       Some(_) => return refused("a space is already kept there"),
-      None => write_whole(&pin, space.to_string().as_bytes())?,
+      None => write_whole(&pin, space.to_string().as_bytes(), true)?,
     }
     Store::open(dir, caps)
   }
 
-  /// The space kept in `dir`. The index is made again from the rest.
+  /// The space kept in `dir`. The index is taken as it is when it is of
+  /// this version and knows every file there; files it does not know are
+  /// taken in; otherwise it is made again from the files.
   pub fn open(dir: &Path, caps: Caps) -> Result<Store> {
     let pin = dir.join("space");
     let text = read_opt(&pin)?.ok_or_else(|| Error::Corrupt("no space is kept there".into()))?;
@@ -353,9 +468,162 @@ impl Store {
       .and_then(|t| unhex::<32>(t.trim()))
       .map(SpaceId)
       .ok_or_else(|| Error::Corrupt("the pin is not a space's ID".into()))?;
+    let (db, fresh) = Store::index(dir, &space, false)?;
+    let mut store = Store::over(dir, space, caps, db)?;
+    store.opened.rebuilt = fresh;
+    match store.catch_up(fresh) {
+      Ok(true) => Ok(store),
+      // The index is ahead of the files: made again.
+      Ok(false) => {
+        drop(store);
+        let (db, _) = Store::index(dir, &space, true)?;
+        let mut store = Store::over(dir, space, caps, db)?;
+        store.opened.rebuilt = true;
+        if !store.catch_up(true)? {
+          return Err(Error::Corrupt(
+            "the files changed while they were read".into(),
+          ));
+        }
+        Ok(store)
+      }
+      Err(e) => Err(e),
+    }
+  }
 
-    let mut statements: BTreeMap<Hash, Vec<Signed>> = BTreeMap::new();
+  /// The index's database: as it is when it is this version's and this
+  /// space's, else (or when `anew`) made empty.
+  fn index(dir: &Path, space: &SpaceId, anew: bool) -> Result<(Connection, bool)> {
+    let path = dir.join("index.sqlite");
+    let open = |path: &Path| -> Result<Connection> {
+      let db = Connection::open(path)?;
+      db.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -32000;
+         PRAGMA temp_store = MEMORY;",
+      )?;
+      db.set_prepared_statement_cache_capacity(256);
+      Ok(db)
+    };
+    if !anew && path.exists() {
+      let db = open(&path)?;
+      let version: Option<(i64, Vec<u8>)> = db
+        .query_row(
+          "SELECT (SELECT v FROM meta WHERE k = 'version'), (SELECT v FROM meta WHERE k = 'space')",
+          [],
+          |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+      if version == Some((VERSION, space.0.to_vec())) {
+        return Ok((db, false));
+      }
+    }
+    for suffix in ["", "-wal", "-shm"] {
+      remove(&dir.join(format!("index.sqlite{suffix}")))?;
+    }
+    let db = open(&path)?;
+    db.execute_batch("BEGIN")?;
+    db.execute_batch(engine::SCHEMA)?;
+    db.execute_batch(SCHEMA)?;
+    db.execute(
+      "INSERT INTO meta (k, v) VALUES ('version', ?1), ('space', ?2), ('blob_bytes', 0)",
+      params![VERSION, space.0],
+    )?;
+    db.execute_batch("COMMIT")?;
+    Ok((db, true))
+  }
+
+  fn over(dir: &Path, space: SpaceId, caps: Caps, db: Connection) -> Result<Store> {
+    let engine = Engine::over(db, space)?;
+    let roster = engine.roster().clone();
+    Ok(Store {
+      dir: dir.to_owned(),
+      space,
+      caps,
+      statements: BTreeMap::new(),
+      roster,
+      engine,
+      writers: BTreeMap::new(),
+      kept: BTreeMap::new(),
+      blob_bytes: 0,
+      backlog: BTreeMap::new(),
+      cache: Cache::default(),
+      view: OnceCell::new(),
+      pending: Pending::default(),
+      changes: Changes::default(),
+      depth: 0,
+      sync: true,
+      opened: Opened::default(),
+    })
+  }
+
+  fn db(&self) -> &Connection {
+    self.engine.db()
+  }
+
+  /// Holds the files against the index, and takes in what it does not
+  /// know. False: the index knows of something the files lack.
+  fn catch_up(&mut self, fresh: bool) -> Result<bool> {
+    let dir = self.dir.clone();
+    // What was verified once is not verified again. (Whoever can write
+    // this directory can write this table, and the pin beside it.)
+    {
+      let mut q = self.engine.db().prepare("SELECT key FROM verified")?;
+      let keys: Vec<[u8; 32]> = q
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+      for k in keys {
+        self.cache.remember(k);
+      }
+    }
+    let (kept, blob_bytes) = {
+      let db = self.db();
+      let mut q = db.prepare("SELECT member, bytes FROM kept")?;
+      let rows = q.query_map([], |r| {
+        Ok((MemberId(r.get(0)?), r.get::<_, i64>(1)? as u64))
+      })?;
+      let kept: BTreeMap<MemberId, u64> = rows.collect::<rusqlite::Result<_>>()?;
+      let blob_bytes: i64 = db.query_row("SELECT v FROM meta WHERE k = 'blob_bytes'", [], |r| {
+        r.get(0)
+      })?;
+      (kept, blob_bytes as u64)
+    };
+    self.kept = kept;
+    self.blob_bytes = blob_bytes;
+    self.backlog = match read_opt(&dir.join("backlog"))? {
+      Some(bytes) => decode_exact::<Vec<(MemberId, LogId, u64)>>(&bytes)
+        .map_err(Error::Corrupt)?
+        .into_iter()
+        .map(|(m, l, s)| ((m, l), s))
+        .collect(),
+      None => BTreeMap::new(),
+    };
+    self.begin()?;
+    let ok = self.catch_up_in(fresh);
+    match ok {
+      Ok(true) => {
+        self.opened.verified = self.cache.fresh();
+        self.end()?;
+        self.changes = Changes::default();
+        Ok(true)
+      }
+      other => {
+        self.depth = 0;
+        self.pending = Pending::default();
+        let _ = self.db().execute_batch("ROLLBACK");
+        other
+      }
+    }
+  }
+
+  fn catch_up_in(&mut self, fresh: bool) -> Result<bool> {
+    let dir = self.dir.clone();
+    // The statements: those the index was judged under, or not.
+    let known: BTreeMap<Hash, u64> = {
+      let mut q = self.db().prepare("SELECT hash, size FROM stmts")?;
+      let rows = q.query_map([], |r| Ok((Hash(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
+      rows.collect::<rusqlite::Result<_>>()?
+    };
     let sdir = dir.join("statements");
+    let mut on_disk: BTreeMap<Hash, u64> = BTreeMap::new();
     for name in names(&sdir)? {
       let path = sdir.join(&name);
       let bytes = fs::read(&path).map_err(io(&path))?;
@@ -363,11 +631,33 @@ impl Store {
         continue; // a torn file: offered again by a peer
       };
       if let Some(first) = variants.first() {
-        statements.insert(first.hash(), variants);
+        on_disk.insert(first.hash(), bytes.len() as u64);
+        self.statements.insert(first.hash(), variants);
+      }
+    }
+    if known.keys().any(|h| !on_disk.contains_key(h)) {
+      return Ok(false);
+    }
+    self.roster = self.evaluate()?;
+    if known == on_disk && !fresh {
+      self.engine.adopt(self.roster.clone());
+    } else {
+      // Statements the index was not judged under: everything is judged
+      // again, under the roster they make.
+      self.opened.repaired += on_disk.len() - known.len().min(on_disk.len());
+      self.pending.roster = true;
+      self.pending.whole = true;
+      for (h, size) in &on_disk {
+        self
+          .db()
+          .prepare_cached("INSERT OR REPLACE INTO stmts (hash, size) VALUES (?1, ?2)")?
+          .execute(params![h.0, *size as i64])?;
       }
     }
 
-    let mut logs: BTreeMap<LogKey, LogData> = BTreeMap::new();
+    // The logs: each pack no shorter than the index knows, each
+    // checkpoint it knows there.
+    let mut seen: BTreeSet<LogKey> = BTreeSet::new();
     let ldir = dir.join("logs");
     for m in names(&ldir)? {
       let Some(member) = unhex::<16>(&m).map(MemberId) else {
@@ -377,117 +667,555 @@ impl Store {
         let Some(log) = unhex::<16>(&l).map(LogId) else {
           continue;
         };
+        let key = (member, log);
+        seen.insert(key);
         let d = ldir.join(&m).join(&l);
-        let mut data = LogData::default();
-        for bytes in read_pack(&d.join(PACK))? {
-          data.put(bytes);
+        let (peer_len, own_len) = self.pack_lens(&key)?;
+        let (peer_at, own_at) = (len_of(&d.join(PACK))?, len_of(&d.join(OWN_PACK))?);
+        if peer_at < peer_len || own_at < own_len {
+          return Ok(false);
         }
-        let own = d.join(OWN_PACK);
-        if own.exists() {
-          // The tip of a log published here is the last header this node
-          // wrote, checkpointed or not: a crash between the two must not
-          // make the next entry a fork.
-          let mut writer = LogWriter::new(space, member, log);
-          for bytes in read_pack(&own)? {
-            let hash = record_hash(&bytes);
-            if let Ok(h) = Header::decode(&bytes) {
-              writer = LogWriter::resume(hash, &h);
-            }
-            data.put(bytes);
+        if peer_at > peer_len {
+          let (tail, end) = read_pack(&d.join(PACK), peer_len)?;
+          self.opened.repaired += tail.len();
+          for bytes in tail {
+            self.take_header(key, bytes, false)?;
           }
-          data.writer = Some(writer);
+          self.set_pack(&key, Some(end), None, None)?;
+        }
+        if own_at > own_len {
+          let (tail, end) = read_pack(&d.join(OWN_PACK), own_len)?;
+          self.opened.repaired += tail.len();
+          let mut tip = None;
+          for bytes in tail {
+            tip = Some(record_hash(&bytes));
+            self.take_header(key, bytes, false)?;
+          }
+          self.set_pack(&key, None, Some(end), tip)?;
         }
         let cdir = d.join("checkpoints");
-        for name in names(&cdir)? {
-          let path = cdir.join(&name);
+        let have: BTreeSet<String> = {
+          let mut q = self
+            .db()
+            .prepare_cached("SELECT name FROM ck WHERE member = ?1 AND log = ?2")?;
+          let rows = q.query_map(params![member.0, log.0], |r| r.get(0))?;
+          rows.collect::<rusqlite::Result<_>>()?
+        };
+        let there: BTreeSet<String> = names(&cdir)?.into_iter().collect();
+        if have.iter().any(|n| !there.contains(n)) {
+          return Ok(false);
+        }
+        for name in there.difference(&have) {
+          let path = cdir.join(name);
           let bytes = fs::read(&path).map_err(io(&path))?;
-          if let Ok(pair) = decode_exact::<(KeyId, Checkpoint)>(&bytes) {
-            data.checkpoints.push(pair);
+          if let Ok((device, c)) = decode_exact::<(KeyId, Checkpoint)>(&bytes) {
+            self.opened.repaired += 1;
+            self.note_checkpoint(key, device, &c, name)?;
           }
         }
-        logs.insert((member, log), data);
       }
     }
+    let indexed: Vec<LogKey> = {
+      let mut q = self.db().prepare("SELECT member, log FROM packs")?;
+      let rows = q.query_map([], |r| Ok((MemberId(r.get(0)?), LogId(r.get(1)?))))?;
+      rows.collect::<rusqlite::Result<_>>()?
+    };
+    if indexed.iter().any(|k| !seen.contains(k)) {
+      return Ok(false);
+    }
+    self.settle()?;
+    if fresh {
+      self.scan_content()?;
+    }
+    Ok(true)
+  }
 
-    let mut payloads = HashMap::new();
-    let mut unavailable = HashSet::new();
-    let pdir = dir.join("payloads");
+  /// An index made again: the payloads and blobs the files hold.
+  fn scan_content(&mut self) -> Result<()> {
+    let pdir = self.dir.join("payloads");
     for name in names(&pdir)? {
-      let path = pdir.join(&name);
       if let Some(h) = name.strip_suffix(".none").and_then(unhex::<32>) {
-        unavailable.insert(RecordHash(h));
+        self
+          .db()
+          .prepare_cached("INSERT OR IGNORE INTO unavailable (record) VALUES (?1)")?
+          .execute(params![h])?;
       } else if let Some(h) = unhex::<32>(&name) {
-        let len = fs::metadata(&path).map_err(io(&path))?.len();
-        payloads.insert(RecordHash(h), len);
+        let record = RecordHash(h);
+        let len = len_of(&pdir.join(&name))?;
+        self.note_payload(&record, len)?;
       }
     }
-    let mut blobs = HashMap::new();
-    let bdir = dir.join("blobs");
+    let bdir = self.dir.join("blobs");
     for name in names(&bdir)? {
       if let Some(h) = unhex::<32>(&name) {
-        let path = bdir.join(&name);
-        blobs.insert(h, fs::metadata(&path).map_err(io(&path))?.len());
+        let len = len_of(&bdir.join(&name))?;
+        self.note_blob(&h, len)?;
       }
     }
-    let backlog = match read_opt(&dir.join("backlog"))? {
-      Some(bytes) => decode_exact::<Vec<(MemberId, LogId, u64)>>(&bytes)
-        .map_err(Error::Corrupt)?
-        .into_iter()
-        .map(|(m, l, s)| ((m, l), s))
-        .collect(),
-      None => BTreeMap::new(),
-    };
-
-    // The index is derived: whatever is there is replaced.
-    let ipath = dir.join("index.sqlite");
-    remove(&ipath)?;
-    let index = Connection::open(&ipath)?;
-    index.execute_batch(
-      "PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF;
-       CREATE TABLE records (
-         hash BLOB PRIMARY KEY, member BLOB NOT NULL, log BLOB NOT NULL, seq INTEGER NOT NULL,
-         kind INTEGER NOT NULL, target BLOB, replies_to BLOB, shown INTEGER NOT NULL
-       ) WITHOUT ROWID;
-       CREATE INDEX records_kind ON records (kind);
-       CREATE INDEX records_member ON records (member);
-       CREATE INDEX records_target ON records (target);
-       CREATE INDEX records_replies ON records (replies_to);
-       CREATE TABLE names (record BLOB NOT NULL, blob BLOB NOT NULL, len INTEGER NOT NULL);
-       CREATE INDEX names_blob ON names (blob);
-       CREATE VIRTUAL TABLE texts USING fts5 (title, text, hash UNINDEXED);",
-    )?;
-
-    let mut cache = Cache::default();
-    let view = view_with(&space, &[], &[], &[], &mut cache, &Limits::LOCAL)?;
-    let mut store = Store {
-      dir: dir.to_owned(),
-      space,
-      caps,
-      statements,
-      logs,
-      payloads,
-      unavailable,
-      blobs,
-      backlog,
-      cache,
-      view,
-      index,
-    };
-    store.refresh()?;
-    Ok(store)
+    Ok(())
   }
 
   pub fn space(&self) -> SpaceId {
     self.space
   }
 
-  /// The space, as what is held makes it.
-  pub fn view(&self) -> &View {
-    &self.view
-  }
-
   pub fn caps(&self) -> &Caps {
     &self.caps
+  }
+
+  /// What the opening found.
+  pub fn opened(&self) -> Opened {
+    self.opened
+  }
+
+  /// The roster: who is in the space, as the statements held make it.
+  pub fn roster(&self) -> &SpaceRoster {
+    &self.roster
+  }
+
+  /// What the engine did since the store was opened: how much was judged,
+  /// and how often whole.
+  pub fn work(&self) -> Work {
+    self.engine.work()
+  }
+
+  /// The whole space in memory, as `view::view` gives it of what is held.
+  /// **In proportion to the space** (every header is read), and made
+  /// again after every change: for tests and small spaces. What a
+  /// protocol or a client needs is asked for instead: `roster`, `record`,
+  /// `read`, `tips`, `pins`, `counts`, `search`, `by_kind`, `by_member`,
+  /// `naming`, `replies`, `plan`, `wanted_headers`.
+  pub fn view(&self) -> &View {
+    self
+      .view
+      .get_or_init(|| self.engine.view().expect("the index is read"))
+  }
+
+  /// Holds the index against the files: makes the view again from the
+  /// statements, packs and checkpoints on disk (`view::view`) and says
+  /// whether what is kept is that. In proportion to the space: for
+  /// tests, and for a node that doubts its index (which it then deletes:
+  /// the next opening makes it again).
+  pub fn audit(&self) -> Result<bool> {
+    let statements = self.statements();
+    let mut headers = Vec::new();
+    let mut checkpoints = Vec::new();
+    let ldir = self.dir.join("logs");
+    for m in names(&ldir)? {
+      for l in names(&ldir.join(&m))? {
+        let d = ldir.join(&m).join(&l);
+        headers.extend(read_pack(&d.join(PACK), 0)?.0);
+        headers.extend(read_pack(&d.join(OWN_PACK), 0)?.0);
+        for name in names(&d.join("checkpoints"))? {
+          let path = d.join("checkpoints").join(&name);
+          let bytes = fs::read(&path).map_err(io(&path))?;
+          checkpoints.extend(
+            decode_exact::<(KeyId, Checkpoint)>(&bytes)
+              .ok()
+              .map(|x| x.1),
+          );
+        }
+      }
+    }
+    let made = crate::view::view(&self.space, &statements, &headers, &checkpoints)?;
+    Ok(made == self.engine.view()?)
+  }
+
+  /// A standing record: its header and its marks.
+  pub fn record(&self, hash: &RecordHash) -> Result<Option<(Header, Marks)>> {
+    self.engine.record(hash)
+  }
+
+  /// A header held that is no record: why it waits, or why it is refused.
+  pub fn held_back(
+    &self,
+    hash: &RecordHash,
+  ) -> Result<Option<std::result::Result<crate::view::Waiting, crate::view::Refused>>> {
+    self.engine.held_back(hash)
+  }
+
+  /// How many records stand, wait, and are refused.
+  pub fn counts(&self) -> Result<(u64, u64, u64)> {
+    self.engine.counts()
+  }
+
+  /// Each log's standing tip (of a forked log, the greatest).
+  pub fn tips(&self) -> Result<Vec<Tip>> {
+    let db = self.db();
+    let mut logs = db.prepare_cached("SELECT member, log FROM l")?;
+    let keys: Vec<LogKey> = logs
+      .query_map([], |r| Ok((MemberId(r.get(0)?), LogId(r.get(1)?))))?
+      .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (member, log) in keys {
+      let tip: Option<(i64, [u8; 32])> = db
+        .prepare_cached(
+          "SELECT seq, hash FROM h WHERE member = ?1 AND log = ?2 AND st = 0
+           ORDER BY seq DESC, hash DESC LIMIT 1",
+        )?
+        .query_row(params![member.0, log.0], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+      if let Some((seq, hash)) = tip {
+        out.push(Tip {
+          member,
+          log,
+          seq: seq as u64,
+          record: RecordHash(hash),
+        });
+      }
+    }
+    Ok(out)
+  }
+
+  /// The pins a statement about `member` states, as this node has their
+  /// logs (`View::pins`, without the view): of each log its standing tip;
+  /// of a forked log the last entry before its branches part; and, when
+  /// `own`, no further than what the member still owns.
+  pub fn pins(&self, member: &MemberId, own: bool) -> Result<crate::statement::Pins> {
+    let db = self.db();
+    let mut logs =
+      db.prepare_cached("SELECT log, forks_at FROM l WHERE member = ?1 ORDER BY log")?;
+    let rows: Vec<([u8; 16], Option<i64>)> = logs
+      .query_map(params![member.0], |r| Ok((r.get(0)?, r.get(1)?)))?
+      .collect::<rusqlite::Result<_>>()?;
+    let mut pins = Vec::new();
+    for (log, forks_at) in rows {
+      let mut below = forks_at.unwrap_or(i64::MAX);
+      if own {
+        let disowned: Option<i64> = db
+          .prepare_cached(
+            "SELECT min(seq) FROM h WHERE member = ?1 AND log = ?2 AND st = 0 AND own = 2",
+          )?
+          .query_row(params![member.0, log], |r| r.get(0))?;
+        below = below.min(disowned.unwrap_or(i64::MAX));
+      }
+      let tip: Option<[u8; 32]> = db
+        .prepare_cached(
+          "SELECT hash FROM h WHERE member = ?1 AND log = ?2 AND st = 0 AND seq < ?3
+           ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row(params![member.0, log, below], |r| r.get(0))
+        .optional()?;
+      if let Some(h) = tip {
+        pins.push((LogId(log), RecordHash(h)));
+      }
+    }
+    Ok(pins)
+  }
+
+  // ---- batches ----------------------------------------------------------
+
+  /// Many calls as one: one transaction, the engine applied once at the
+  /// end (and before anything in it reads the view), files written and
+  /// not forced to disk, and one account of what changed. What `f` took
+  /// before it failed is kept all the same. There is no timer here: a
+  /// node coalesces what arrives into batches as it sees fit (one a sync
+  /// session; one a second while a flood lasts).
+  pub fn batch<T>(&mut self, f: impl FnOnce(&mut Batch<'_>) -> Result<T>) -> Result<(T, Changes)> {
+    let nested = self.depth > 0;
+    let sync = self.sync;
+    if !nested {
+      // What single calls changed before is not this batch's.
+      self.changes = Changes::default();
+    }
+    self.begin()?;
+    self.sync = false;
+    let out = f(&mut Batch { store: self });
+    self.sync = sync;
+    self.end()?;
+    let changes = if nested {
+      Changes::default()
+    } else {
+      std::mem::take(&mut self.changes)
+    };
+    out.map(|t| (t, changes))
+  }
+
+  /// What changed since this was last asked (or the last `batch`), by
+  /// calls made outside one.
+  pub fn take_changes(&mut self) -> Changes {
+    std::mem::take(&mut self.changes)
+  }
+
+  fn begin(&mut self) -> Result<()> {
+    if self.depth == 0 {
+      self.db().execute_batch("BEGIN IMMEDIATE")?;
+    }
+    self.depth += 1;
+    Ok(())
+  }
+
+  fn end(&mut self) -> Result<()> {
+    self.depth -= 1;
+    if self.depth > 0 {
+      return Ok(());
+    }
+    let done = self.finish();
+    if done.is_err() {
+      // What the files hold and the index lacks is taken in when the
+      // store is next opened.
+      self.pending = Pending::default();
+      let _ = self.db().execute_batch("ROLLBACK");
+    }
+    done
+  }
+
+  fn finish(&mut self) -> Result<()> {
+    self.settle()?;
+    // The files first, then the index that knows of them.
+    for (key, records) in std::mem::take(&mut self.pending.packs) {
+      let dir = self.log_dir(&key);
+      fs::create_dir_all(&dir).map_err(io(&dir))?;
+      let (at, _) = self.pack_lens(&key)?;
+      let end = append_pack(&dir.join(PACK), at, &records, self.sync)?;
+      self.set_pack(&key, Some(end), None, None)?;
+    }
+    let fresh = self.cache.take_fresh();
+    for key in fresh {
+      self
+        .db()
+        .prepare_cached("INSERT OR IGNORE INTO verified (key) VALUES (?1)")?
+        .execute(params![key])?;
+    }
+    self.db().execute_batch("COMMIT")?;
+    Ok(())
+  }
+
+  /// A call of its own batch.
+  fn once<T>(&mut self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    self.begin()?;
+    let out = f(self);
+    let ended = self.end();
+    let out = out?;
+    ended?;
+    Ok(out)
+  }
+
+  /// Gives the engine what was taken since it was last applied, and does
+  /// what the changes ask: the search index, what is wanted, and the
+  /// bytes of what is erased.
+  fn settle(&mut self) -> Result<()> {
+    let p = &mut self.pending;
+    if !p.roster && p.headers.is_empty() && p.checkpoints.is_empty() {
+      return Ok(());
+    }
+    let roster = std::mem::take(&mut p.roster).then(|| self.roster.clone());
+    let whole = std::mem::take(&mut p.whole);
+    let headers = std::mem::take(&mut p.headers);
+    let checkpoints = std::mem::take(&mut p.checkpoints);
+    p.held.clear();
+    let changes = if whole {
+      self
+        .engine
+        .apply_whole(self.roster.clone(), &headers, &checkpoints, &mut self.cache)?
+    } else {
+      self
+        .engine
+        .apply(roster, &headers, &checkpoints, &mut self.cache)?
+    };
+    self.view.take();
+    for h in &changes.appeared {
+      self.show(h)?;
+    }
+    for h in changes.hidden.iter().chain(&changes.fell) {
+      self.hide(h)?;
+    }
+    for h in &changes.erased {
+      self.hide(h)?;
+      self.drop_payload(h)?;
+    }
+    self.changes.absorb(changes);
+    Ok(())
+  }
+
+  fn row<T>(
+    &self,
+    sql: &str,
+    params: impl rusqlite::Params,
+    f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+  ) -> Result<Option<T>> {
+    Ok(
+      self
+        .db()
+        .prepare_cached(sql)?
+        .query_row(params, f)
+        .optional()?,
+    )
+  }
+
+  /// A standing contribution: its place, and what fetching it needs.
+  fn standing(&self, record: &RecordHash) -> Result<Option<Standing>> {
+    self.row(
+      "SELECT id, member, log, seq, kind, content, epoch, plen FROM h WHERE hash = ?1 AND st = 0",
+      params![record.0],
+      |r| {
+        Ok(Standing {
+          id: r.get(0)?,
+          member: MemberId(r.get(1)?),
+          log: LogId(r.get(2)?),
+          seq: r.get::<_, i64>(3)? as u64,
+          kind: r.get::<_, i64>(4)? as u16,
+          content: r.get(5)?,
+          epoch: r.get(6)?,
+          plen: r.get::<_, i64>(7)? as u32,
+        })
+      },
+    )
+  }
+
+  fn holds_payload(&self, record: &RecordHash) -> Result<bool> {
+    Ok(
+      self
+        .row(
+          "SELECT 1 FROM p WHERE record = ?1",
+          params![record.0],
+          |r| r.get::<_, i64>(0),
+        )?
+        .is_some(),
+    )
+  }
+
+  /// A contribution is standing and shown: searched if its bytes are
+  /// here, wanted if not.
+  fn show(&mut self, record: &RecordHash) -> Result<()> {
+    let Some(s) = self.standing(record)? else {
+      return Ok(());
+    };
+    if KindClass::of(s.kind) != KindClass::Contribution || s.content != engine::SHOWN {
+      return Ok(());
+    }
+    if self.holds_payload(record)? {
+      let already = self
+        .row("SELECT 1 FROM indexed WHERE id = ?1", params![s.id], |r| {
+          r.get::<_, i64>(0)
+        })?
+        .is_some();
+      if already {
+        return Ok(());
+      }
+      let Some(post) = self.post_of(record)? else {
+        return Ok(());
+      };
+      let db = self.db();
+      db.prepare_cached("INSERT INTO indexed (id) VALUES (?1)")?
+        .execute(params![s.id])?;
+      db.prepare_cached("INSERT INTO texts (rowid, title, text) VALUES (?1, ?2, ?3)")?
+        .execute(params![
+          s.id,
+          post.title.as_deref().unwrap_or(""),
+          post.text
+        ])?;
+      if let Some(to) = post.replies_to {
+        db.prepare_cached("INSERT OR REPLACE INTO replies (record, target) VALUES (?1, ?2)")?
+          .execute(params![record.0, to.0])?;
+      }
+    } else if s.epoch == 0 && s.plen > 0 {
+      self
+        .db()
+        .prepare_cached(
+          "INSERT OR REPLACE INTO need (record, member, log, seq, len) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![record.0, s.member.0, s.log.0, s.seq as i64, s.plen])?;
+    }
+    Ok(())
+  }
+
+  /// A record is no longer standing and shown: out of search at once,
+  /// and not wanted.
+  fn hide(&mut self, record: &RecordHash) -> Result<()> {
+    let db = self.db();
+    db.prepare_cached("DELETE FROM need WHERE record = ?1")?
+      .execute(params![record.0])?;
+    let id: Option<i64> = db
+      .prepare_cached("SELECT h.id FROM h JOIN indexed i ON i.id = h.id WHERE h.hash = ?1")?
+      .query_row(params![record.0], |r| r.get(0))
+      .optional()?;
+    if let Some(id) = id {
+      db.prepare_cached("DELETE FROM texts WHERE rowid = ?1")?
+        .execute(params![id])?;
+      db.prepare_cached("DELETE FROM indexed WHERE id = ?1")?
+        .execute(params![id])?;
+      db.prepare_cached("DELETE FROM replies WHERE record = ?1")?
+        .execute(params![record.0])?;
+    }
+    Ok(())
+  }
+
+  /// The payload of a record goes, with its salt and the blobs only it
+  /// named. The header stays.
+  fn drop_payload(&mut self, record: &RecordHash) -> Result<bool> {
+    // Whatever the index says: no byte of it may stay.
+    remove(&self.payload_path(record))?;
+    let len: Option<i64> = self.row(
+      "SELECT len FROM p WHERE record = ?1",
+      params![record.0],
+      |r| r.get(0),
+    )?;
+    let blobs: Vec<[u8; 32]> = {
+      let mut q = self
+        .db()
+        .prepare_cached("SELECT DISTINCT blob FROM names WHERE record = ?1")?;
+      let rows = q.query_map(params![record.0], |r| r.get(0))?;
+      rows.collect::<rusqlite::Result<_>>()?
+    };
+    self
+      .db()
+      .prepare_cached("DELETE FROM names WHERE record = ?1")?
+      .execute(params![record.0])?;
+    for blob in blobs {
+      let named = self
+        .row(
+          "SELECT 1 FROM names WHERE blob = ?1 LIMIT 1",
+          params![blob],
+          |r| r.get::<_, i64>(0),
+        )?
+        .is_some();
+      if !named {
+        self.drop_blob(&blob)?;
+      }
+    }
+    let Some(len) = len else {
+      return Ok(false);
+    };
+    self
+      .db()
+      .prepare_cached("DELETE FROM p WHERE record = ?1")?
+      .execute(params![record.0])?;
+    let member: Option<[u8; 16]> = self.row(
+      "SELECT member FROM h WHERE hash = ?1",
+      params![record.0],
+      |r| r.get(0),
+    )?;
+    if let Some(m) = member {
+      self.count(&MemberId(m), -len)?;
+    }
+    Ok(true)
+  }
+
+  fn drop_blob(&mut self, blob: &[u8; 32]) -> Result<()> {
+    remove(&self.blob_path(blob))?;
+    let len: Option<i64> = self.row(
+      "SELECT len FROM blobs WHERE hash = ?1",
+      params![blob],
+      |r| r.get(0),
+    )?;
+    if let Some(len) = len {
+      self
+        .db()
+        .prepare_cached("DELETE FROM blobs WHERE hash = ?1")?
+        .execute(params![blob])?;
+      self.blob_bytes = self.blob_bytes.saturating_sub(len as u64);
+      self.save_blob_bytes()?;
+    }
+    Ok(())
+  }
+
+  fn save_blob_bytes(&self) -> Result<()> {
+    self
+      .db()
+      .prepare_cached("UPDATE meta SET v = ?1 WHERE k = 'blob_bytes'")?
+      .execute(params![self.blob_bytes as i64])?;
+    Ok(())
   }
 
   fn log_dir(&self, key: &LogKey) -> PathBuf {
@@ -506,160 +1234,73 @@ impl Store {
     self.dir.join("blobs").join(hex(hash))
   }
 
-  /// The view and the index again, from what is held; then what the view
-  /// says to do: statements it set aside go, and so do the bytes of what
-  /// is erased, with the blobs only they named.
-  fn refresh(&mut self) -> Result<()> {
-    loop {
-      let statements: Vec<Signed> = self.statements.values().flatten().cloned().collect();
-      let headers: Vec<Vec<u8>> = self
-        .logs
-        .values()
-        .flat_map(|l| l.headers.values().cloned())
-        .collect();
-      let checkpoints: Vec<Checkpoint> = self
-        .logs
-        .values()
-        .flat_map(|l| l.checkpoints.iter().map(|(_, c)| c.clone()))
-        .collect();
-      self.view = view_with(
-        &self.space,
-        &statements,
-        &headers,
-        &checkpoints,
-        &mut self.cache,
-        &Limits::LOCAL,
-      )?;
-      // What the roster set aside is not kept: every store then holds the
-      // same statements, whatever it was offered first.
-      let gone: Vec<Hash> = self.view.roster.rejected.keys().copied().collect();
-      if gone.is_empty() {
-        break;
-      }
-      for h in gone {
-        self.statements.remove(&h);
-        remove(&self.dir.join("statements").join(hex(&h.0)))?;
-      }
-    }
-    // Erased: the payload and its salt go; the header stays.
-    let erased: Vec<RecordHash> = self
-      .view
-      .marks
-      .iter()
-      .filter(|(h, m)| matches!(m.content, Content::Erased { .. }) && self.payloads.contains_key(h))
-      .map(|(h, _)| *h)
-      .collect();
-    let mut orphans: BTreeSet<[u8; 32]> = BTreeSet::new();
-    for record in erased {
-      if let Some(post) = self.post_of(&record)? {
-        orphans.extend(post.attachments.iter().map(|a| a.hash));
-      }
-      remove(&self.payload_path(&record))?;
-      self.payloads.remove(&record);
-    }
-    self.reindex()?;
-    // The blobs only an erased record named.
-    for blob in orphans {
-      let named: i64 = self.index.query_row(
-        "SELECT count(*) FROM names WHERE blob = ?1",
-        params![blob.as_slice()],
-        |r| r.get(0),
-      )?;
-      if named == 0 && self.blobs.remove(&blob).is_some() {
-        remove(&self.blob_path(&blob))?;
-      }
-    }
-    Ok(())
-  }
-
-  fn reindex(&mut self) -> Result<()> {
-    let tx = self.index.unchecked_transaction()?;
-    tx.execute_batch("DELETE FROM records; DELETE FROM names; DELETE FROM texts;")?;
-    {
-      let mut record = tx.prepare(
-        "INSERT INTO records (hash, member, log, seq, kind, target, replies_to, shown)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-      )?;
-      let mut name = tx.prepare("INSERT INTO names (record, blob, len) VALUES (?1, ?2, ?3)")?;
-      let mut text = tx.prepare("INSERT INTO texts (title, text, hash) VALUES (?1, ?2, ?3)")?;
-      for (hash, h) in &self.view.records {
-        let shown = self.view.marks[hash].content == Content::Shown;
-        // A payload is read only for what stands and is shown: what is
-        // withdrawn is out of search at once.
-        let post = if shown && h.class() == KindClass::Contribution {
-          read_post(&self.payload_path(hash), self.payloads.contains_key(hash))?
-        } else {
-          None
-        };
-        record.execute(params![
-          hash.0.as_slice(),
-          h.member.0.as_slice(),
-          h.log.0.as_slice(),
-          h.seq as i64,
-          h.kind as i64,
-          h.target.map(|t| t.0.to_vec()),
-          post
-            .as_ref()
-            .and_then(|p| p.replies_to)
-            .map(|t| t.0.to_vec()),
-          shown as i64,
-        ])?;
-        if let Some(post) = post {
-          text.execute(params![
-            post.title.as_deref().unwrap_or(""),
-            post.text,
-            hash.0.as_slice()
-          ])?;
-          for a in &post.attachments {
-            name.execute(params![hash.0.as_slice(), a.hash.as_slice(), a.len as i64])?;
-          }
-        }
-      }
-    }
-    tx.commit()?;
-    Ok(())
-  }
-
-  fn post_of(&self, record: &RecordHash) -> Result<Option<Post>> {
-    read_post(
-      &self.payload_path(record),
-      self.payloads.contains_key(record),
+  fn pack_lens(&self, key: &LogKey) -> Result<(u64, u64)> {
+    Ok(
+      self
+        .row(
+          "SELECT peer_len, own_len FROM packs WHERE member = ?1 AND log = ?2",
+          params![key.0.0, key.1.0],
+          |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+        )?
+        .unwrap_or((0, 0)),
     )
+  }
+
+  fn set_pack(
+    &self,
+    key: &LogKey,
+    peer: Option<u64>,
+    own: Option<u64>,
+    tip: Option<RecordHash>,
+  ) -> Result<()> {
+    let db = self.db();
+    db.prepare_cached("INSERT OR IGNORE INTO packs (member, log) VALUES (?1, ?2)")?
+      .execute(params![key.0.0, key.1.0])?;
+    if let Some(n) = peer {
+      db.prepare_cached("UPDATE packs SET peer_len = ?3 WHERE member = ?1 AND log = ?2")?
+        .execute(params![key.0.0, key.1.0, n as i64])?;
+    }
+    if let Some(n) = own {
+      db.prepare_cached("UPDATE packs SET own_len = ?3 WHERE member = ?1 AND log = ?2")?
+        .execute(params![key.0.0, key.1.0, n as i64])?;
+    }
+    if let Some(t) = tip {
+      db.prepare_cached("UPDATE packs SET own_tip = ?3 WHERE member = ?1 AND log = ?2")?
+        .execute(params![key.0.0, key.1.0, t.0])?;
+    }
+    Ok(())
   }
 
   // ---- limits ---------------------------------------------------------
 
   /// What is kept of `member`: headers, checkpoints and payloads, in bytes.
   pub fn kept(&self, member: &MemberId) -> u64 {
-    let mut n = 0;
-    for ((m, _), l) in &self.logs {
-      if m != member {
-        continue;
-      }
-      n += l.headers.values().map(|h| h.len() as u64 + 4).sum::<u64>();
-      n += l.checkpoints.len() as u64 * 3500;
-      n += l
-        .headers
-        .keys()
-        .filter_map(|h| self.payloads.get(h))
-        .sum::<u64>();
-    }
-    n
+    self.kept.get(member).copied().unwrap_or(0)
   }
 
   /// The content kept of the space, in bytes: headers, checkpoints,
   /// payloads and blobs. Trust statements are not in it: they are
   /// bounded by their signers and take nothing from this.
   pub fn total(&self) -> u64 {
-    let members: BTreeSet<MemberId> = self.logs.keys().map(|k| k.0).collect();
-    members.iter().map(|m| self.kept(m)).sum::<u64>() + self.blobs.values().sum::<u64>()
+    self.kept.values().sum::<u64>() + self.blob_bytes
+  }
+
+  fn count(&mut self, member: &MemberId, by: i64) -> Result<()> {
+    let of = self.kept.entry(*member).or_default();
+    *of = of.saturating_add_signed(by);
+    let now = *of as i64;
+    self
+      .db()
+      .prepare_cached("INSERT OR REPLACE INTO kept (member, bytes) VALUES (?1, ?2)")?
+      .execute(params![member.0, now])?;
+    Ok(())
   }
 
   /// An equal share of the space's total: when the total is full, the
   /// members who hold more than this are stopped, and nobody below it.
   /// (So what is kept can pass the total, by less than as much again.)
   fn share(&self) -> u64 {
-    self.caps.space_total / self.view.roster.members.len().max(1) as u64
+    self.caps.space_total / self.roster.members.len().max(1) as u64
   }
 
   fn room(&self, member: &MemberId, more: u64) -> Result<()> {
@@ -679,53 +1320,66 @@ impl Store {
   pub fn set_backlog(&mut self, tips: &[(MemberId, LogId, u64)]) -> Result<()> {
     self.backlog = tips.iter().map(|(m, l, s)| ((*m, *l), *s)).collect();
     let bytes = postcard::to_stdvec(&tips.to_vec()).expect("tips serialize");
-    write_whole(&self.dir.join("backlog"), &bytes)
+    write_whole(&self.dir.join("backlog"), &bytes, true)
   }
 
   /// Whether a standing record is backlog: at or before its log's tip at
   /// joining.
   pub fn is_backlog(&self, record: &RecordHash) -> bool {
-    self.view.records.get(record).is_some_and(|h| {
+    self.standing(record).ok().flatten().is_some_and(|s| {
       self
         .backlog
-        .get(&(h.member, h.log))
-        .is_some_and(|tip| h.seq <= *tip)
+        .get(&(s.member, s.log))
+        .is_some_and(|tip| s.seq <= *tip)
     })
   }
 
   /// The payloads to fetch now: of standing contributions that are shown
   /// (never of what is withdrawn or erased), not held. The backlog first,
   /// newest first, members in turn, under the space's total; then what is
-  /// new, each member's in order, within `allowance`.
+  /// new, each member's in order, within `allowance`. In proportion to
+  /// what is missing, not to the space.
   pub fn plan(&self, allowance: &Allowance) -> Plan {
+    self.plan_some(allowance, usize::MAX)
+  }
+
+  /// `plan`, of at most `most` payloads: a join fetches in rounds.
+  pub fn plan_some(&self, allowance: &Allowance, most: usize) -> Plan {
     let mut plan = Plan::default();
-    let mut old: BTreeMap<MemberId, Vec<Fetch>> = BTreeMap::new();
+    let mut old: BTreeMap<MemberId, Vec<(u64, Fetch)>> = BTreeMap::new();
     let mut new: BTreeMap<MemberId, Vec<(u64, Fetch)>> = BTreeMap::new();
-    for (hash, h) in &self.view.records {
-      if h.class() != KindClass::Contribution
-        || h.epoch != 0
-        || h.payload.len == 0
-        || self.view.marks[hash].content != Content::Shown
-        || self.payloads.contains_key(hash)
-      {
-        continue;
-      }
-      let fetch = Fetch {
-        record: *hash,
-        member: h.member,
-        len: h.payload.len,
-        backlog: self.is_backlog(hash),
-      };
-      if fetch.backlog {
-        old.entry(h.member).or_default().push(fetch);
-      } else {
-        new.entry(h.member).or_default().push((h.seq, fetch));
-      }
+    let rows: Vec<(Fetch, LogId, u64)> = (|| -> Result<_> {
+      let mut q = self
+        .db()
+        .prepare_cached("SELECT record, member, log, seq, len FROM need")?;
+      let rows = q.query_map([], |r| {
+        let member = MemberId(r.get(1)?);
+        let fetch = Fetch {
+          record: RecordHash(r.get(0)?),
+          member,
+          len: r.get::<_, i64>(4)? as u32,
+          backlog: false,
+        };
+        Ok((fetch, LogId(r.get(2)?), r.get::<_, i64>(3)? as u64))
+      })?;
+      Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })()
+    .unwrap_or_default();
+    for (mut fetch, log, seq) in rows {
+      fetch.backlog = self
+        .backlog
+        .get(&(fetch.member, log))
+        .is_some_and(|tip| seq <= *tip);
+      let lists = if fetch.backlog { &mut old } else { &mut new };
+      lists.entry(fetch.member).or_default().push((seq, fetch));
     }
     let mut total = self.total();
     let mut kept: BTreeMap<MemberId, u64> = BTreeMap::new();
     let share = self.share();
     let mut take = |f: Fetch, plan: &mut Plan| -> bool {
+      if plan.payloads.len() >= most {
+        return false;
+      }
       let len = f.len as u64 + 32;
       let of = kept.entry(f.member).or_insert_with(|| self.kept(&f.member));
       if total + len > self.caps.space_total {
@@ -748,13 +1402,13 @@ impl Store {
     };
     // Backlog: the newest of each member, in turn.
     for list in old.values_mut() {
-      list.sort_by_key(|f| std::cmp::Reverse(self.view.records[&f.record].seq));
+      list.sort_by_key(|(seq, f)| (std::cmp::Reverse(*seq), f.record));
     }
     let mut turn = 0;
     loop {
       let mut any = false;
       for list in old.values() {
-        if let Some(f) = list.get(turn) {
+        if let Some((_, f)) = list.get(turn) {
           any = true;
           take(*f, &mut plan);
         }
@@ -795,8 +1449,19 @@ impl Store {
     self.statements.values().flatten().cloned().collect()
   }
 
+  /// The roster of the statements held.
+  fn evaluate(&mut self) -> Result<SpaceRoster> {
+    let all: Vec<&Signed> = self.statements.values().flatten().collect();
+    Ok(crate::trust::evaluate_with(
+      &self.space,
+      all,
+      &mut self.cache,
+      &Limits::LOCAL,
+    )?)
+  }
+
   /// How many statements a member may have signed of those kept here.
-  fn quota(roster: &crate::trust::SpaceRoster, member: &MemberId) -> usize {
+  fn quota(roster: &SpaceRoster, member: &MemberId) -> usize {
     if roster.ever_admin(member) {
       Limits::ADMIN
     } else {
@@ -805,10 +1470,7 @@ impl Store {
   }
 
   /// The statements kept that each member signed (their devices' too).
-  fn signed_by_members(
-    &self,
-    roster: &crate::trust::SpaceRoster,
-  ) -> BTreeMap<MemberId, BTreeSet<Hash>> {
+  fn signed_by_members(&self, roster: &SpaceRoster) -> BTreeMap<MemberId, BTreeSet<Hash>> {
     let mut out: BTreeMap<MemberId, BTreeSet<Hash>> = BTreeMap::new();
     for (h, variants) in &self.statements {
       for s in variants {
@@ -822,7 +1484,7 @@ impl Store {
 
   /// What is always taken of a member, whatever they have filled: their
   /// departure, and the delegation of a log a removal of them pins.
-  fn always(roster: &crate::trust::SpaceRoster, s: &Signed, member: &MemberId) -> bool {
+  fn always(roster: &SpaceRoster, s: &Signed, member: &MemberId) -> bool {
     use crate::statement::{Delegation, Departure, Kind};
     match s.kind() {
       Some(Kind::Departure) => s.decode::<Departure>().is_ok_and(|d| d.member == *member),
@@ -842,13 +1504,24 @@ impl Store {
     match self.statements.get(h).filter(|v| !v.is_empty()) {
       Some(variants) => {
         let bytes = postcard::to_stdvec(variants).expect("statements serialize");
-        write_whole(&path, &bytes)
+        write_whole(&path, &bytes, self.sync)?;
+        self
+          .db()
+          .prepare_cached("INSERT OR REPLACE INTO stmts (hash, size) VALUES (?1, ?2)")?
+          .execute(params![h.0, bytes.len() as i64])?;
       }
       None => {
         self.statements.remove(h);
-        remove(&path)
+        // The index first forgets it: an opening that finds a file the
+        // index does not know takes it in; the reverse is an index ahead.
+        self
+          .db()
+          .prepare_cached("DELETE FROM stmts WHERE hash = ?1")?
+          .execute(params![h.0])?;
+        remove(&path)?;
       }
     }
+    Ok(())
   }
 
   /// Takes trust statements, in any order.
@@ -868,12 +1541,16 @@ impl Store {
   /// be offered again once its signer is known), a route that is not its
   /// log's newest.
   pub fn ingest_statements(&mut self, batch: &[Signed]) -> Result<Ingested> {
+    self.once(|s| s.ingest_statements_in(batch))
+  }
+
+  fn ingest_statements_in(&mut self, batch: &[Signed]) -> Result<Ingested> {
     let mut out = Ingested::default();
     let mut added: Vec<Signed> = Vec::new();
-    let mut trial = self.statements.clone();
+    let mut trial: BTreeMap<Hash, Vec<&Signed>> = BTreeMap::new();
     {
       // Before any signature is checked: who is over their bound.
-      let roster = &self.view.roster;
+      let roster = &self.roster;
       let mut signed = self.signed_by_members(roster);
       for s in batch {
         if s.size() > MAX_STATEMENT {
@@ -881,12 +1558,13 @@ impl Store {
           continue;
         }
         let h = s.hash();
-        let variants = trial.entry(h).or_default();
-        if variants.contains(s) {
+        let held = self.statements.get(&h).map_or(&[][..], |v| v);
+        let new = trial.entry(h).or_default();
+        if held.contains(s) || new.contains(&s) {
           continue;
         }
-        let same = variants.iter().filter(|v| v.signer == s.signer).count();
-        if same >= Limits::LOCAL.sigs_per_body {
+        let same = held.iter().chain(new.iter().copied());
+        if same.filter(|v| v.signer == s.signer).count() >= Limits::LOCAL.sigs_per_body {
           out.dropped += 1;
           continue;
         }
@@ -902,24 +1580,21 @@ impl Store {
           }
           of.insert(h);
         }
-        variants.push(s.clone());
+        new.push(s);
         added.push(s.clone());
       }
     }
     if added.is_empty() {
       return Ok(out);
     }
-    let all: Vec<&Signed> = trial.values().flatten().collect();
-    let roster = crate::trust::evaluate_with(
-      &self.space,
-      all.iter().copied(),
-      &mut self.cache,
-      &Limits::LOCAL,
-    )?;
-    drop(trial);
+    let roster = {
+      let all = self.statements.values().flatten().chain(added.iter());
+      crate::trust::evaluate_with(&self.space, all, &mut self.cache, &Limits::LOCAL)?
+    };
     let waits = |h: &Hash| !roster.used.contains(h) && !roster.newer.contains(h);
     let mut signed = self.signed_by_members(&roster);
     let mut changed = false;
+    let mut displaced = false;
     added.sort_by_key(|s| (s.hash(), s.signer));
     for s in added {
       let h = s.hash();
@@ -983,6 +1658,7 @@ impl Store {
           }
           self.save_statement(&victim)?;
           of.remove(&victim);
+          displaced = true;
         }
         of.insert(h);
       }
@@ -991,10 +1667,22 @@ impl Store {
       out.kept += fresh as usize;
       changed = true;
     }
-    if changed {
-      self.refresh()?;
-      // Of a log's routes only the newest is kept.
-      let mut old = Vec::new();
+    if !changed {
+      return Ok(out);
+    }
+    // When what is kept is exactly what was judged, the roster that made
+    // is the roster.
+    let exact = out.dropped == 0 && out.rejected.is_empty() && !displaced;
+    let mut judged = exact.then_some(roster);
+    // The roster of what is kept; what it sets aside is not kept, so that
+    // every store holds the same, whatever it was offered first. Of a
+    // log's routes only the newest is.
+    loop {
+      let roster = match judged.take() {
+        Some(r) => r,
+        None => self.evaluate()?,
+      };
+      let mut gone: Vec<Hash> = roster.rejected.keys().copied().collect();
       for (h, variants) in &self.statements {
         let Some(Ok(r)) = variants
           .first()
@@ -1002,20 +1690,24 @@ impl Store {
         else {
           continue;
         };
-        let newest = self.view.roster.logs.get(&(r.member, r.log));
+        let newest = roster.logs.get(&(r.member, r.log));
         let newest = newest.and_then(|l| l.route.as_ref());
-        if self.view.roster.used.contains(h)
+        if roster.used.contains(h)
           && newest.is_some_and(|n| (n.seq, n.endpoint) != (r.seq, r.endpoint))
         {
-          old.push(*h);
+          gone.push(*h);
         }
       }
-      for h in &old {
-        self.statements.remove(h);
-        self.save_statement(h)?;
+      if gone.is_empty() {
+        if roster != self.roster {
+          self.roster = roster;
+          self.pending.roster = true;
+        }
+        break;
       }
-      if !old.is_empty() {
-        self.refresh()?;
+      for h in gone {
+        self.statements.remove(&h);
+        self.save_statement(&h)?;
       }
     }
     Ok(out)
@@ -1023,112 +1715,42 @@ impl Store {
 
   // ---- checkpoints and headers ------------------------------------------
 
-  /// Whether an entry is cut off by a removal's pins.
-  fn cut(&self, hash: &RecordHash) -> bool {
-    self.view.refused.get(hash) == Some(&crate::view::Refused::OutsidePins)
-  }
-
   /// Whether `from`, cut off, still leads to an entry within the pins:
   /// then it and what is between are the proof of that entry (a
   /// checkpoint signs a tip, and the pin is below it), and are handed
   /// over as that, headers alone.
-  fn links(&self, l: &LogData, from: &RecordHash) -> bool {
+  fn links(&self, from: &RecordHash) -> Result<bool> {
     let mut at = Some(*from);
     while let Some(h) = at {
-      if !self.cut(&h) {
-        return self.view.records.contains_key(&h);
+      if !self.engine.cut(&h)? {
+        return Ok(self.standing(&h)?.is_some());
       }
-      at = l.decoded.get(&h).and_then(|x| x.prev);
+      at = self.engine.header(&h)?.and_then(|x| x.2);
     }
-    false
+    Ok(false)
   }
 
   /// The checkpoints to offer a peer: for each device of each log, those
   /// of its tips. Not those over entries a removal's pins cut off, unless
   /// nothing else proves what stays of that log.
   pub fn checkpoints(&self) -> Vec<Checkpoint> {
-    let mut out = Vec::new();
-    for l in self.logs.values() {
-      let within = l.checkpoints.iter().any(|(_, c)| !self.cut(&c.head));
-      for (_, c) in &l.checkpoints {
-        if !self.cut(&c.head) || (!within && self.links(l, &c.head)) {
-          out.push(c.clone());
-        }
-      }
-    }
-    out
+    self.offered().unwrap_or_default()
   }
 
-  /// What entries a removal's pins cut off are kept before `purge` drops
-  /// them: 30 days, for the user to look at (store §1.3).
-  pub const CUT_KEPT_SECS: i64 = 30 * 24 * 3600;
-
-  /// Drops what removals' pins cut off and has been kept long enough.
-  /// `now` is the caller's clock, in seconds: there is none here. A log's
-  /// time starts at the first call that finds entries of it cut off, so
-  /// this is to be called now and then (daily), and after a removal.
-  /// Dropped: the payloads of entries cut off, with the blobs only they
-  /// named; and of a log of which nothing stays, the headers and
-  /// checkpoints too. Headers between a pinned entry and the checkpoint
-  /// over it stay: they are what proves the entry.
-  pub fn purge(&mut self, now: i64) -> Result<Purged> {
-    let mut out = Purged::default();
-    let keys: Vec<LogKey> = self.logs.keys().copied().collect();
-    let mut changed = false;
-    for key in keys {
-      let l = &self.logs[&key];
-      let cut: Vec<RecordHash> = l.headers.keys().filter(|h| self.cut(h)).copied().collect();
-      let mark = self.log_dir(&key).join("cut-since");
-      if cut.is_empty() {
-        remove(&mark)?;
-        continue;
-      }
-      let since = read_opt(&mark)?
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|t| t.trim().parse::<i64>().ok());
-      let Some(since) = since else {
-        fs::create_dir_all(self.log_dir(&key)).map_err(io(&mark))?;
-        write_whole(&mark, now.to_string().as_bytes())?;
-        out.marked += 1;
-        continue;
-      };
-      if now.saturating_sub(since) < Store::CUT_KEPT_SECS {
-        continue;
-      }
-      let mut orphans: BTreeSet<[u8; 32]> = BTreeSet::new();
-      for record in &cut {
-        if self.payloads.contains_key(record) {
-          if let Some(post) = self.post_of(record)? {
-            orphans.extend(post.attachments.iter().map(|a| a.hash));
-          }
-          remove(&self.payload_path(record))?;
-          self.payloads.remove(record);
-          out.payloads += 1;
-        }
-      }
-      // Nothing of the log stays: its headers prove nothing any more.
-      let l = &self.logs[&key];
-      if cut.len() == l.headers.len() && l.writer.is_none() {
-        out.headers += cut.len();
-        let dir = self.log_dir(&key);
-        fs::remove_dir_all(&dir).map_err(io(&dir))?;
-        self.logs.remove(&key);
-        changed = true;
-      }
-      self.reindex()?;
-      for blob in orphans {
-        let named: i64 = self.index.query_row(
-          "SELECT count(*) FROM names WHERE blob = ?1",
-          params![blob.as_slice()],
-          |r| r.get(0),
-        )?;
-        if named == 0 && self.blobs.remove(&blob).is_some() {
-          remove(&self.blob_path(&blob))?;
-        }
-      }
+  fn offered(&self) -> Result<Vec<Checkpoint>> {
+    let mut by_log: BTreeMap<LogKey, Vec<(Checkpoint, bool)>> = BTreeMap::new();
+    for c in self.engine.checkpoints()? {
+      let cut = self.engine.cut(&c.head)?;
+      by_log.entry((c.member, c.log)).or_default().push((c, cut));
     }
-    if changed {
-      self.refresh()?;
+    let mut out = Vec::new();
+    for list in by_log.into_values() {
+      let within = list.iter().any(|(_, cut)| !cut);
+      for (c, cut) in list {
+        if !cut || (!within && self.links(&c.head)?) {
+          out.push(c);
+        }
+      }
     }
     Ok(out)
   }
@@ -1138,12 +1760,15 @@ impl Store {
   /// through `prev` every header before, can be taken (`wanted_headers`).
   /// True when it is new here.
   pub fn ingest_checkpoint(&mut self, c: &Checkpoint) -> Result<bool> {
+    self.once(|s| s.ingest_checkpoint_in(c))
+  }
+
+  fn ingest_checkpoint_in(&mut self, c: &Checkpoint) -> Result<bool> {
     if c.space != self.space {
       return refused("a checkpoint of another space");
     }
     let key = (c.member, c.log);
     let Some(device) = self
-      .view
       .roster
       .logs
       .get(&key)
@@ -1154,7 +1779,7 @@ impl Store {
     };
     // Of a removed member, a log the removal does not name keeps nothing:
     // nothing of it is fetched again.
-    let unnamed = self.view.roster.members.get(&c.member).is_some_and(|m| {
+    let unnamed = self.roster.members.get(&c.member).is_some_and(|m| {
       let mut sets = m.cuts.iter();
       sets.any(|pins| !pins.iter().any(|(l, _)| *l == c.log))
     });
@@ -1162,64 +1787,127 @@ impl Store {
       return refused("its member was removed, and nothing of that log is kept");
     }
     self.room(&c.member, 3500)?;
-    if !self.keep_checkpoint(key, device, c.clone())? {
-      return Ok(false);
+    // What the same device's checkpoints here cover is read from the
+    // headers: those taken so far are judged first.
+    self.settle()?;
+    let name = format!("{}-{}", hex(&device.0[..8]), hex(&c.head.0));
+    let theirs: Vec<(String, RecordHash, u64)> = {
+      let mut q = self.db().prepare_cached(
+        "SELECT name, head, seq FROM ck WHERE member = ?1 AND log = ?2 AND device = ?3",
+      )?;
+      let rows = q.query_map(params![key.0.0, key.1.0, device.0], |r| {
+        Ok((r.get(0)?, RecordHash(r.get(1)?), r.get::<_, i64>(2)? as u64))
+      })?;
+      rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (_, head, seq) in &theirs {
+      if *head == c.head || self.reaches(head, &c.head, c.seq.min(*seq))? {
+        return Ok(false);
+      }
     }
-    self.refresh()?;
+    let dir = self.log_dir(&key).join("checkpoints");
+    fs::create_dir_all(&dir).map_err(io(&dir))?;
+    let bytes = postcard::to_stdvec(&(device, c)).expect("a checkpoint serializes");
+    write_whole(&dir.join(&name), &bytes, self.sync)?;
+    self.note_checkpoint(key, device, c, &name)?;
+    // Those of that device it covers are let go: only when it is its
+    // head's (seq and roster), so that what they covered stays covered.
+    let whole = match self.engine.header(&c.head)? {
+      Some((bytes, true, _)) => {
+        Header::decode(&bytes).is_ok_and(|h| h.seq == c.seq && h.roster == c.roster)
+      }
+      _ => false,
+    };
+    for (old, head, seq) in theirs {
+      if whole && self.reaches(&c.head, &head, seq)? {
+        if let Some(stale) = self.checkpoint_named(&key, &old)? {
+          self.engine.forget_checkpoint(&stale)?;
+        }
+        self
+          .db()
+          .prepare_cached("DELETE FROM ck WHERE member = ?1 AND log = ?2 AND name = ?3")?
+          .execute(params![key.0.0, key.1.0, old])?;
+        remove(&dir.join(&old))?;
+        self.count(&c.member, -3500)?;
+      }
+    }
     Ok(true)
   }
 
-  /// Keeps `c` unless the same device's checkpoints already cover its
-  /// head, and lets go of those of that device it covers.
-  fn keep_checkpoint(&mut self, key: LogKey, device: KeyId, c: Checkpoint) -> Result<bool> {
-    let dir = self.log_dir(&key).join("checkpoints");
-    let data = self.logs.entry(key).or_default();
-    // Only a checkpoint that is its head's (seq and roster) covers what
-    // is before it.
-    let whole = data
-      .decoded
-      .get(&c.head)
-      .is_some_and(|h| h.seq == c.seq && h.roster == c.roster);
-    let covers = |tip: &RecordHash, other: &RecordHash| {
-      (*tip != c.head || whole) && data.ancestors(tip).contains(other)
-    };
-    if data
-      .checkpoints
-      .iter()
-      .any(|(d, k)| *d == device && (k.head == c.head || covers(&k.head, &c.head)))
-    {
-      return Ok(false);
+  fn checkpoint_named(&self, key: &LogKey, name: &str) -> Result<Option<Checkpoint>> {
+    let path = self.log_dir(key).join("checkpoints").join(name);
+    Ok(
+      read_opt(&path)?
+        .and_then(|b| decode_exact::<(KeyId, Checkpoint)>(&b).ok())
+        .map(|x| x.1),
+    )
+  }
+
+  /// A checkpoint whose file is there: the index learns of it.
+  fn note_checkpoint(
+    &mut self,
+    key: LogKey,
+    device: KeyId,
+    c: &Checkpoint,
+    name: &str,
+  ) -> Result<()> {
+    let n = self
+      .db()
+      .prepare_cached(
+        "INSERT OR IGNORE INTO ck (name, member, log, device, head, seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+      )?
+      .execute(params![name, key.0.0, key.1.0, device.0, c.head.0, c.seq as i64])?;
+    if n == 0 {
+      return Ok(());
     }
-    let name = |d: &KeyId, head: &RecordHash| format!("{}-{}", hex(&d.0[..8]), hex(&head.0));
-    let stale: Vec<RecordHash> = data
-      .checkpoints
-      .iter()
-      .filter(|(d, k)| *d == device && covers(&c.head, &k.head))
-      .map(|(_, k)| k.head)
-      .collect();
-    fs::create_dir_all(&dir).map_err(io(&dir))?;
-    let bytes = postcard::to_stdvec(&(device, &c)).expect("a checkpoint serializes");
-    write_whole(&dir.join(name(&device, &c.head)), &bytes)?;
-    data.checkpoints.push((device, c));
-    for head in stale {
-      data
-        .checkpoints
-        .retain(|(d, k)| !(*d == device && k.head == head));
-      remove(&dir.join(name(&device, &head)))?;
+    self.count(&key.0, 3500)?;
+    if !self.holds(&c.head)? {
+      self
+        .db()
+        .prepare_cached("INSERT OR IGNORE INTO wanted (hash, member, log) VALUES (?1, ?2, ?3)")?
+        .execute(params![c.head.0, key.0.0, key.1.0])?;
     }
-    Ok(true)
+    self.pending.checkpoints.push(c.clone());
+    Ok(())
+  }
+
+  fn holds(&self, hash: &RecordHash) -> Result<bool> {
+    Ok(self.pending.held.contains(hash) || self.engine.holds(hash)?)
+  }
+
+  /// Whether walking back from `tip` along `prev` reaches `other` (at
+  /// `seq`): by the headers judged so far.
+  fn reaches(&self, tip: &RecordHash, other: &RecordHash, seq: u64) -> Result<bool> {
+    let mut at = Some(*tip);
+    while let Some(h) = at {
+      if h == *other {
+        return Ok(true);
+      }
+      let Some((bytes, true, prev)) = self.engine.header(&h)? else {
+        return Ok(false);
+      };
+      // The seq is the third field's: read from the header itself.
+      if Header::decode(&bytes).is_ok_and(|x| x.seq <= seq) {
+        return Ok(false);
+      }
+      at = prev;
+    }
+    Ok(false)
   }
 
   /// The headers that can be taken now and are not held: for each, its
   /// log and its ID (a checkpoint's head, or the `prev` of a header held).
   pub fn wanted_headers(&self) -> Vec<(MemberId, LogId, RecordHash)> {
-    let mut out = Vec::new();
-    for (key, l) in &self.logs {
-      for h in l.expected() {
-        out.push((key.0, key.1, h));
-      }
-    }
-    out
+    (|| -> Result<_> {
+      let mut q = self
+        .db()
+        .prepare_cached("SELECT member, log, hash FROM wanted ORDER BY member, log, hash")?;
+      let rows = q.query_map([], |r| {
+        Ok((MemberId(r.get(0)?), LogId(r.get(1)?), RecordHash(r.get(2)?)))
+      })?;
+      Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })()
+    .unwrap_or_default()
   }
 
   /// Headers of a log held here, from `from` back along `prev`: what a
@@ -1231,27 +1919,28 @@ impl Store {
     from: RecordHash,
     limit: usize,
   ) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let Some(l) = self.logs.get(&(member, log)) else {
-      return out;
-    };
-    // What a removal's pins cut off is not offered, but as the proof of
-    // what is within them.
-    if self.cut(&from) && !self.links(l, &from) {
-      return out;
-    }
-    let mut at = Some(from);
-    while let Some(h) = at {
-      let Some(bytes) = l.headers.get(&h) else {
-        break;
-      };
-      if out.len() >= limit {
-        break;
+    let _ = (member, log);
+    (|| -> Result<_> {
+      let mut out = Vec::new();
+      // What a removal's pins cut off is not offered, but as the proof of
+      // what is within them.
+      if self.engine.cut(&from)? && !self.links(&from)? {
+        return Ok(out);
       }
-      out.push(bytes.clone());
-      at = l.decoded.get(&h).and_then(|x| x.prev);
-    }
-    out
+      let mut at = Some(from);
+      while let Some(h) = at {
+        if out.len() >= limit {
+          break;
+        }
+        let Some((bytes, _, prev)) = self.engine.header(&h)? else {
+          break;
+        };
+        out.push(bytes);
+        at = prev;
+      }
+      Ok(out)
+    })()
+    .unwrap_or_default()
   }
 
   /// Takes headers of a log, each only if it is expected: its hash a
@@ -1264,49 +1953,89 @@ impl Store {
     log: LogId,
     headers: &[Vec<u8>],
   ) -> Result<usize> {
+    self.once(|s| s.ingest_headers_in(member, log, headers))
+  }
+
+  fn ingest_headers_in(
+    &mut self,
+    member: MemberId,
+    log: LogId,
+    headers: &[Vec<u8>],
+  ) -> Result<usize> {
     let key = (member, log);
-    let dir = self.log_dir(&key);
-    let mut taken: Vec<&[u8]> = Vec::new();
-    let mut result = Ok(());
-    // Room is counted once, then as the batch grows.
-    let mut of_member = self.kept(&member);
+    let mut taken = 0;
     let share = self.share();
-    let mut total = self.total();
-    // The next expected is most often the `prev` of the one just taken.
-    let mut next: Option<RecordHash> = None;
     for bytes in headers {
       let hash = record_hash(bytes);
-      let expected = next == Some(hash)
-        || self
-          .logs
-          .get(&key)
-          .is_some_and(|l| l.expected().contains(&hash));
+      let expected = self
+        .row(
+          "SELECT 1 FROM wanted WHERE hash = ?1 AND member = ?2 AND log = ?3",
+          params![hash.0, member.0, log.0],
+          |r| r.get::<_, i64>(0),
+        )?
+        .is_some();
       if !expected || bytes.len() > MAX_HEADER {
-        result = refused("a header nothing held leads to");
-        break;
+        // One held already ends the page (a branch has met its trunk);
+        // one nothing leads to is refused.
+        return match taken {
+          0 if !self.holds(&hash)? => refused("a header nothing held leads to"),
+          n => Ok(n),
+        };
       }
       let len = bytes.len() as u64 + 4;
-      if of_member + len > self.caps.kept_per_member {
-        result = Err(Error::Limit(format!("what is kept of {member}")));
-        break;
+      let of = self.kept(&member) + len;
+      let limit = if of > self.caps.kept_per_member {
+        Some(format!("what is kept of {member}"))
+      } else if self.total() + len > self.caps.space_total && of > share {
+        Some("the space's total".into())
+      } else {
+        None
+      };
+      if let Some(why) = limit {
+        return match taken {
+          0 => Err(Error::Limit(why)),
+          n => Ok(n),
+        };
       }
-      if total + len > self.caps.space_total && of_member + len > share {
-        result = Err(Error::Limit("the space's total".into()));
-        break;
-      }
-      of_member += len;
-      total += len;
-      let data = self.logs.get_mut(&key).expect("expected");
-      data.put(bytes.clone());
-      next = data.decoded.get(&hash).and_then(|h| h.prev);
-      taken.push(bytes);
+      self.take_header(key, bytes.clone(), true)?;
+      taken += 1;
     }
-    if !taken.is_empty() {
-      fs::create_dir_all(&dir).map_err(io(&dir))?;
-      append_pack(&dir.join(PACK), &taken)?;
-      self.refresh()?;
+    Ok(taken)
+  }
+
+  /// A header proven (or read back from a pack): the engine is to be
+  /// given it, its `prev` is wanted, and (`pack`) it goes to its log's
+  /// pack at the batch's end.
+  fn take_header(&mut self, key: LogKey, bytes: Vec<u8>, pack: bool) -> Result<()> {
+    let hash = record_hash(&bytes);
+    self
+      .db()
+      .prepare_cached("DELETE FROM wanted WHERE hash = ?1")?
+      .execute(params![hash.0])?;
+    if self.holds(&hash)? {
+      return Ok(());
     }
-    result.map(|()| taken.len())
+    self.count(&key.0, bytes.len() as i64 + 4)?;
+    self.pending.held.insert(hash);
+    if let Ok(h) = Header::decode(&bytes)
+      && let Some(prev) = h.prev
+      && !self.holds(&prev)?
+    {
+      self
+        .db()
+        .prepare_cached("INSERT OR IGNORE INTO wanted (hash, member, log) VALUES (?1, ?2, ?3)")?
+        .execute(params![prev.0, key.0.0, key.1.0])?;
+    }
+    if pack {
+      self
+        .pending
+        .packs
+        .entry(key)
+        .or_default()
+        .push(bytes.clone());
+    }
+    self.pending.headers.push(bytes);
+    Ok(())
   }
 
   // ---- payloads and blobs -------------------------------------------------
@@ -1315,77 +2044,157 @@ impl Store {
   /// is shown (not of what is withdrawn or erased), and only the one its
   /// header names. True when it is new here.
   pub fn ingest_payload(&mut self, record: RecordHash, payload: &Payload) -> Result<bool> {
-    let Some(h) = self.view.records.get(&record) else {
+    self.once(|s| s.ingest_payload_in(record, payload))
+  }
+
+  fn ingest_payload_in(&mut self, record: RecordHash, payload: &Payload) -> Result<bool> {
+    self.settle()?;
+    let Some((header, marks)) = self.engine.record(&record)? else {
       return refused("not a standing record");
     };
-    if self.view.marks[&record].content != Content::Shown {
+    if marks.content != Content::Shown {
       return refused("withdrawn or erased");
     }
-    if !payload.is(&h.payload) {
+    if !payload.is(&header.payload) {
       return refused("not the payload its header names");
     }
-    if self.payloads.contains_key(&record) {
+    if self.holds_payload(&record)? {
       return Ok(false);
     }
-    let member = h.member;
-    self.room(&member, payload.bytes.len() as u64 + 32)?;
+    self.room(&header.member, payload.bytes.len() as u64 + 32)?;
     self.put_payload(record, payload)?;
-    self.reindex()?;
+    self.show(&record)?;
     Ok(true)
   }
 
   fn put_payload(&mut self, record: RecordHash, payload: &Payload) -> Result<()> {
     let mut bytes = payload.salt.to_vec();
     bytes.extend_from_slice(&payload.bytes);
-    write_whole(&self.payload_path(&record), &bytes)?;
-    self.payloads.insert(record, bytes.len() as u64);
-    if self.unavailable.remove(&record) {
-      remove(&self.payload_path(&record).with_extension("none"))?;
+    write_whole(&self.payload_path(&record), &bytes, self.sync)?;
+    self.note_payload(&record, bytes.len() as u64)
+  }
+
+  /// A payload whose file is there: the index learns of it, of the blobs
+  /// it names, and counts it.
+  fn note_payload(&mut self, record: &RecordHash, len: u64) -> Result<()> {
+    let n = self
+      .db()
+      .prepare_cached("INSERT OR IGNORE INTO p (record, len) VALUES (?1, ?2)")?
+      .execute(params![record.0, len as i64])?;
+    if n == 0 {
+      return Ok(());
     }
-    Ok(())
+    let db = self.db();
+    db.prepare_cached("DELETE FROM need WHERE record = ?1")?
+      .execute(params![record.0])?;
+    db.prepare_cached("DELETE FROM unavailable WHERE record = ?1")?
+      .execute(params![record.0])?;
+    remove(&self.payload_path(record).with_extension("none"))?;
+    if let Some(post) = self.post_of(record)? {
+      for a in &post.attachments {
+        self
+          .db()
+          .prepare_cached("INSERT INTO names (record, blob, len) VALUES (?1, ?2, ?3)")?
+          .execute(params![record.0, a.hash, a.len as i64])?;
+      }
+    }
+    // Counted against its member, once its header is known (a payload
+    // written here comes before its header).
+    let member: Option<[u8; 16]> = self.row(
+      "SELECT member FROM h WHERE hash = ?1",
+      params![record.0],
+      |r| r.get(0),
+    )?;
+    if let Some(m) = member {
+      self.count(&MemberId(m), len as i64)?;
+    }
+    self.show(record)
   }
 
   fn payload(&self, record: &RecordHash) -> Result<Option<Payload>> {
-    if !self.payloads.contains_key(record) {
+    if !self.holds_payload(record)? {
       return Ok(None);
     }
-    read_payload(&self.payload_path(record))
+    Ok(
+      read_opt(&self.payload_path(record))?
+        .filter(|b| b.len() >= 32)
+        .map(|b| {
+          let mut salt = [0u8; 32];
+          salt.copy_from_slice(&b[..32]);
+          Payload {
+            salt,
+            bytes: b[32..].to_vec(),
+          }
+        }),
+    )
+  }
+
+  fn post_of(&self, record: &RecordHash) -> Result<Option<Post>> {
+    Ok(self.payload(record)?.and_then(|p| Post::decode(&p.bytes)))
   }
 
   /// A payload for a peer's fetch: of a standing record that is shown.
   /// What its author withdrew is kept and not handed over.
   pub fn payload_for_peer(&self, record: &RecordHash) -> Result<Option<Payload>> {
-    match self.view.marks.get(record) {
-      Some(m) if m.content == Content::Shown => self.payload(record),
+    match self.standing(record)? {
+      Some(s) if s.content == engine::SHOWN => self.checked(record),
       _ => Ok(None),
     }
   }
 
+  /// The payload held, if it is still the one its header names (a file
+  /// written and not forced to disk may not have outlived a power
+  /// failure).
+  fn checked(&self, record: &RecordHash) -> Result<Option<Payload>> {
+    let Some(p) = self.payload(record)? else {
+      return Ok(None);
+    };
+    let named = self
+      .engine
+      .header(record)?
+      .and_then(|(b, ..)| Header::decode(&b).ok());
+    Ok(named.is_some_and(|h| p.is(&h.payload)).then_some(p))
+  }
+
   /// Nobody reached had this payload: said to the reader until it comes.
   pub fn mark_unavailable(&mut self, record: RecordHash) -> Result<()> {
-    if self.view.records.contains_key(&record) && !self.payloads.contains_key(&record) {
-      write_whole(&self.payload_path(&record).with_extension("none"), b"")?;
-      self.unavailable.insert(record);
-    }
-    Ok(())
+    self.once(|s| {
+      if s.standing(&record)?.is_some() && !s.holds_payload(&record)? {
+        write_whole(&s.payload_path(&record).with_extension("none"), b"", false)?;
+        s.db()
+          .prepare_cached("INSERT OR IGNORE INTO unavailable (record) VALUES (?1)")?
+          .execute(params![record.0])?;
+      }
+      Ok(())
+    })
   }
 
   /// What a reader finds of a record: none when it is not a standing
   /// contribution.
   pub fn read(&self, record: &RecordHash) -> Result<Option<Reading>> {
-    let Some(h) = self.view.records.get(record) else {
+    let Some((h, marks)) = self.engine.record(record)? else {
       return Ok(None);
     };
     if h.class() != KindClass::Contribution {
       return Ok(None);
     }
-    Ok(Some(match &self.view.marks[record].content {
-      Content::Erased { by } => Reading::Erased { by: by.clone() },
-      Content::Withdrawn { by } => Reading::Withdrawn { by: by.clone() },
-      Content::Shown => match self.payload(record)? {
+    Ok(Some(match marks.content {
+      Content::Erased { by } => Reading::Erased { by },
+      Content::Withdrawn { by } => Reading::Withdrawn { by },
+      Content::Shown => match self.checked(record)? {
         Some(p) => Reading::Here(p),
-        None if self.unavailable.contains(record) => Reading::Unavailable,
-        None => Reading::NotFetched,
+        None => {
+          let said = self.row(
+            "SELECT 1 FROM unavailable WHERE record = ?1",
+            params![record.0],
+            |r| r.get::<_, i64>(0),
+          )?;
+          if said.is_some() {
+            Reading::Unavailable
+          } else {
+            Reading::NotFetched
+          }
+        }
       },
     }))
   }
@@ -1393,39 +2202,42 @@ impl Store {
   /// The blobs named by shown records held and not here, with their
   /// sizes: those no larger than `Caps::blob_unasked`, or all of them.
   pub fn wanted_blobs(&self, asked: bool) -> Result<Vec<([u8; 32], u64)>> {
-    let mut q = self
-      .index
-      .prepare("SELECT DISTINCT blob, len FROM names ORDER BY blob")?;
-    let rows = q.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
+    let mut q = self.db().prepare_cached(
+      "SELECT DISTINCT n.blob, n.len FROM names n JOIN h ON h.hash = n.record
+       WHERE h.st = 0 AND h.content = 0 AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.hash = n.blob)
+       ORDER BY n.blob",
+    )?;
+    let rows = q.query_map([], |r| {
+      Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, i64>(1)? as u64))
+    })?;
     let mut out = Vec::new();
     for row in rows {
-      let (blob, len) = row?;
-      let Ok(hash) = <[u8; 32]>::try_from(blob) else {
-        continue;
-      };
-      if !self.blobs.contains_key(&hash) && (asked || len as u64 <= self.caps.blob_unasked) {
-        out.push((hash, len as u64));
+      let (hash, len) = row?;
+      if asked || len <= self.caps.blob_unasked {
+        out.push((hash, len));
       }
     }
     Ok(out)
   }
 
   /// Whether a shown record held names this blob, and with what size.
-  fn named(&self, hash: &[u8; 32]) -> Result<Option<(RecordHash, u64)>> {
-    let mut q = self
-      .index
-      .prepare("SELECT record, len FROM names WHERE blob = ?1 ORDER BY record LIMIT 1")?;
-    let mut rows = q.query(params![hash.as_slice()])?;
-    Ok(match rows.next()? {
-      Some(r) => {
-        let record: Vec<u8> = r.get(0)?;
-        let len: i64 = r.get(1)?;
-        <[u8; 32]>::try_from(record)
-          .ok()
-          .map(|h| (RecordHash(h), len as u64))
-      }
-      None => None,
-    })
+  fn named(&self, hash: &[u8; 32]) -> Result<Option<(MemberId, u64)>> {
+    self.row(
+      "SELECT h.member, n.len FROM names n JOIN h ON h.hash = n.record
+       WHERE n.blob = ?1 AND h.st = 0 AND h.content = 0 ORDER BY n.record LIMIT 1",
+      params![hash],
+      |r| Ok((MemberId(r.get(0)?), r.get::<_, i64>(1)? as u64)),
+    )
+  }
+
+  fn holds_blob(&self, hash: &[u8; 32]) -> Result<bool> {
+    Ok(
+      self
+        .row("SELECT 1 FROM blobs WHERE hash = ?1", params![hash], |r| {
+          r.get::<_, i64>(0)
+        })?
+        .is_some(),
+    )
   }
 
   /// Takes a blob from a peer: only one a shown record held names, with
@@ -1433,27 +2245,93 @@ impl Store {
   /// and publishing here are the only ways into the space's blob store.
   pub fn ingest_blob(&mut self, bytes: &[u8], asked: bool) -> Result<bool> {
     let hash = *blake3::hash(bytes).as_bytes();
-    let Some((record, len)) = self.named(&hash)? else {
-      return refused("no record held names that blob");
-    };
-    if len != bytes.len() as u64 {
-      return refused("not the size its record names");
-    }
-    if !asked && len > self.caps.blob_unasked {
-      return Err(Error::Limit("a blob nobody asked for".into()));
-    }
-    if self.blobs.contains_key(&hash) {
-      return Ok(false);
-    }
-    let member = self.view.records[&record].member;
-    self.room(&member, len)?;
-    self.put_blob(hash, bytes)?;
-    Ok(true)
+    self.ingest_blob_from(&hash, &mut &bytes[..], asked)
   }
 
-  fn put_blob(&mut self, hash: [u8; 32], bytes: &[u8]) -> Result<()> {
-    write_whole(&self.blob_path(&hash), bytes)?;
-    self.blobs.insert(hash, bytes.len() as u64);
+  /// `ingest_blob`, from a stream: `hash` is what was asked for. The
+  /// bytes go to a file as they come, never whole into memory, and are
+  /// kept only if they are that blob, of the size its record names.
+  pub fn ingest_blob_from(
+    &mut self,
+    hash: &[u8; 32],
+    from: &mut dyn Read,
+    asked: bool,
+  ) -> Result<bool> {
+    self.once(|s| {
+      s.settle()?;
+      let Some((member, len)) = s.named(hash)? else {
+        return refused("no record held names that blob");
+      };
+      if !asked && len > s.caps.blob_unasked {
+        return Err(Error::Limit("a blob nobody asked for".into()));
+      }
+      if s.holds_blob(hash)? {
+        return Ok(false);
+      }
+      s.room(&member, len)?;
+      match s.stream_blob(from, Some(len))? {
+        Some((got, tmp)) if got == *hash => {
+          fs::rename(&tmp, s.blob_path(hash)).map_err(io(&tmp))?;
+          s.note_blob(hash, len)?;
+          Ok(true)
+        }
+        Some((_, tmp)) => {
+          remove(&tmp)?;
+          refused("not the blob that was asked for")
+        }
+        None => refused("not the size its record names"),
+      }
+    })
+  }
+
+  /// Copies a stream to a temporary file in the blob store, hashing it:
+  /// its hash and where it is. None (and no file) when it is not `len`
+  /// bytes.
+  fn stream_blob(
+    &mut self,
+    from: &mut dyn Read,
+    len: Option<u64>,
+  ) -> Result<Option<([u8; 32], PathBuf)>> {
+    let tmp = self
+      .dir
+      .join("blobs")
+      .join(format!("incoming-{}.tmp", std::process::id()));
+    let mut f = fs::File::create(&tmp).map_err(io(&tmp))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 << 10];
+    let mut n = 0u64;
+    loop {
+      let got = from.read(&mut buf).map_err(io(&tmp))?;
+      if got == 0 {
+        break;
+      }
+      n += got as u64;
+      if len.is_some_and(|l| n > l) {
+        break;
+      }
+      hasher.update(&buf[..got]);
+      f.write_all(&buf[..got]).map_err(io(&tmp))?;
+    }
+    if len.is_some_and(|l| n != l) {
+      drop(f);
+      remove(&tmp)?;
+      return Ok(None);
+    }
+    if self.sync {
+      f.sync_all().map_err(io(&tmp))?;
+    }
+    Ok(Some((*hasher.finalize().as_bytes(), tmp)))
+  }
+
+  fn note_blob(&mut self, hash: &[u8; 32], len: u64) -> Result<()> {
+    let n = self
+      .db()
+      .prepare_cached("INSERT OR IGNORE INTO blobs (hash, len) VALUES (?1, ?2)")?
+      .execute(params![hash, len as i64])?;
+    if n > 0 {
+      self.blob_bytes += len;
+      self.save_blob_bytes()?;
+    }
     Ok(())
   }
 
@@ -1461,10 +2339,44 @@ impl Store {
   /// blob store and that a shown record names. A hash held anywhere else
   /// on the node is nothing here, and is never said.
   pub fn blob_for_peer(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-    if !self.blobs.contains_key(hash) || self.named(hash)?.is_none() {
+    let Some((mut f, len)) = self.open_blob(hash)? else {
+      return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(len as usize);
+    let path = self.blob_path(hash);
+    f.read_to_end(&mut bytes).map_err(io(&path))?;
+    Ok(Some(bytes))
+  }
+
+  /// `blob_for_peer`, as a file to read from (and seek in, to resume)
+  /// and its length: no blob is read whole into memory to be served.
+  pub fn open_blob(&self, hash: &[u8; 32]) -> Result<Option<(fs::File, u64)>> {
+    if !self.holds_blob(hash)? || self.named(hash)?.is_none() {
       return Ok(None);
     }
-    read_opt(&self.blob_path(hash))
+    let path = self.blob_path(hash);
+    match fs::File::open(&path) {
+      Ok(f) => {
+        let len = f.metadata().map_err(io(&path))?.len();
+        Ok(Some((f, len)))
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+      Err(e) => Err(io(&path)(e)),
+    }
+  }
+
+  /// Puts a file of this node's into the space's blob store, from a
+  /// stream, before the contribution that names it is published: its
+  /// hash and length, for the `Attachment`. One no record comes to name
+  /// is never served.
+  pub fn add_blob_from(&mut self, from: &mut dyn Read) -> Result<([u8; 32], u64)> {
+    self.once(|s| {
+      let (hash, tmp) = s.stream_blob(from, None)?.expect("any length");
+      let len = len_of(&tmp)?;
+      fs::rename(&tmp, s.blob_path(&hash)).map_err(io(&tmp))?;
+      s.note_blob(&hash, len)?;
+      Ok((hash, len))
+    })
   }
 
   // ---- publishing here ----------------------------------------------------
@@ -1473,7 +2385,7 @@ impl Store {
   /// is the last entry's or a descendant of it. While the roster is
   /// forked a device goes on naming its own side.
   fn head_for(&self, last: Option<Hash>) -> Result<Hash> {
-    let roster = &self.view.roster;
+    let roster = &self.roster;
     roster
       .heads
       .iter()
@@ -1483,27 +2395,45 @@ impl Store {
       .ok_or_else(|| Error::Refused("no roster head is held".into()))
   }
 
-  fn writer(&mut self, key: LogKey) -> Result<&mut LogWriter> {
-    if !self.view.roster.logs.contains_key(&key) {
-      return refused("no delegation of that log is held");
+  /// The writer of a log this node publishes, as far as it wrote: from
+  /// the last header of its own pack, checkpointed or not, so that a
+  /// crash between the two forks nothing.
+  fn writer(&self, key: &LogKey) -> Result<LogWriter> {
+    if let Some(w) = self.writers.get(key) {
+      return Ok(w.clone());
     }
-    let space = self.space;
-    let data = self.logs.entry(key).or_default();
-    Ok(
-      data
-        .writer
-        .get_or_insert_with(|| LogWriter::new(space, key.0, key.1)),
-    )
+    let tip: Option<Option<[u8; 32]>> = self.row(
+      "SELECT own_tip FROM packs WHERE member = ?1 AND log = ?2",
+      params![key.0.0, key.1.0],
+      |r| r.get(0),
+    )?;
+    let header = match tip.flatten() {
+      Some(t) => self.own_header(&RecordHash(t))?.map(|h| (RecordHash(t), h)),
+      None => None,
+    };
+    Ok(match header {
+      Some((hash, h)) => LogWriter::resume(hash, &h),
+      None => LogWriter::new(self.space, key.0, key.1),
+    })
   }
 
-  fn wrote(&mut self, key: LogKey, bytes: Vec<u8>) -> Result<()> {
-    let dir = self.log_dir(&key);
-    fs::create_dir_all(&dir).map_err(io(&dir))?;
-    // On disk before anything else knows of it: the tip of a log
-    // published here is the last header in this file.
-    append_pack(&dir.join(OWN_PACK), &[&bytes])?;
-    self.logs.get_mut(&key).expect("a writer").put(bytes);
-    Ok(())
+  /// A header this node wrote: judged already, or about to be.
+  fn own_header(&self, hash: &RecordHash) -> Result<Option<Header>> {
+    if let Some(bytes) = self
+      .pending
+      .headers
+      .iter()
+      .rev()
+      .find(|b| record_hash(b) == *hash)
+    {
+      return Ok(Header::decode(bytes).ok());
+    }
+    Ok(
+      self
+        .engine
+        .header(hash)?
+        .and_then(|(b, ..)| Header::decode(&b).ok()),
+    )
   }
 
   /// The next entry of a log this node publishes, not written: its exact
@@ -1514,18 +2444,18 @@ impl Store {
     &self,
     key: LogKey,
     kind: u16,
-    payload: crate::envelope::PayloadRef,
+    payload: PayloadRef,
     target: Option<RecordHash>,
   ) -> Result<Written> {
-    if !self.view.roster.logs.contains_key(&key) {
+    if !self.roster.logs.contains_key(&key) {
       return refused("no delegation of that log is held");
     }
-    let roster = self.head_for(self.last_roster(&key))?;
-    let mut writer = self
-      .logs
-      .get(&key)
-      .and_then(|l| l.writer.clone())
-      .unwrap_or_else(|| LogWriter::new(self.space, key.0, key.1));
+    let mut writer = self.writer(&key)?;
+    let last = match writer.tip() {
+      Some((tip, _)) => self.own_header(&tip)?.map(|h| h.roster),
+      None => None,
+    };
+    let roster = self.head_for(last)?;
     let mut header = writer.draft(roster, kind, payload);
     header.target = target;
     writer
@@ -1556,8 +2486,7 @@ impl Store {
     kind: u16,
     target: RecordHash,
   ) -> Result<Written> {
-    let empty = crate::envelope::PayloadRef::EMPTY;
-    self.drafted((member, log), kind, empty, Some(target))
+    self.drafted((member, log), kind, PayloadRef::EMPTY, Some(target))
   }
 
   /// Writes exactly what was drafted, byte for byte: refused when the
@@ -1571,30 +2500,66 @@ impl Store {
     payload: Option<&Payload>,
     blobs: &[&[u8]],
   ) -> Result<RecordHash> {
+    self.once(|s| s.publish_in(drafted, payload, blobs))
+  }
+
+  fn publish_in(
+    &mut self,
+    drafted: &Written,
+    payload: Option<&Payload>,
+    blobs: &[&[u8]],
+  ) -> Result<RecordHash> {
     let h = &drafted.header;
     let key = (h.member, h.log);
-    if payload.map_or(h.payload != crate::envelope::PayloadRef::EMPTY, |p| {
-      !p.is(&h.payload)
-    }) {
+    if payload.map_or(h.payload != PayloadRef::EMPTY, |p| !p.is(&h.payload)) {
       return refused("not the payload the draft names");
+    }
+    if !self.roster.logs.contains_key(&key) {
+      return refused("no delegation of that log is held");
     }
     let size = payload.map_or(0, |p| p.bytes.len() as u64 + 32);
     self.room(&h.member, size + 300)?;
-    let mut writer = self.writer(key)?.clone();
+    let mut writer = self.writer(&key)?;
     let w = writer
       .commit(h.clone())
       .map_err(|e| Error::Refused(format!("the log moved since the draft: {e:?}")))?;
     if w.hash != drafted.hash || w.bytes != drafted.bytes {
       return refused("not the bytes that were drafted");
     }
-    for b in blobs {
-      self.put_blob(*blake3::hash(b).as_bytes(), b)?;
-    }
+    // What this node publishes is forced to disk, whatever the batch.
+    let sync = std::mem::replace(&mut self.sync, true);
+    let done = (|| {
+      for b in blobs {
+        let hash = *blake3::hash(b).as_bytes();
+        if !self.holds_blob(&hash)? {
+          write_whole(&self.blob_path(&hash), b, true)?;
+          self.note_blob(&hash, b.len() as u64)?;
+        }
+      }
+      if let Some(p) = payload {
+        self.put_payload(w.hash, p)?;
+      }
+      // On disk before anything else knows of it: the tip of a log
+      // published here is the last header in this file.
+      let dir = self.log_dir(&key);
+      fs::create_dir_all(&dir).map_err(io(&dir))?;
+      let (_, at) = self.pack_lens(&key)?;
+      let end = append_pack(
+        &dir.join(OWN_PACK),
+        at,
+        std::slice::from_ref(&w.bytes),
+        true,
+      )?;
+      self.set_pack(&key, None, Some(end), Some(w.hash))
+    })();
+    self.sync = sync;
+    done?;
+    self.take_header(key, w.bytes, false)?;
     if let Some(p) = payload {
-      self.put_payload(w.hash, p)?;
+      // Its header is known now: counted against its member.
+      self.count(&h.member, p.bytes.len() as i64 + 32)?;
     }
-    self.wrote(key, w.bytes)?;
-    self.logs.get_mut(&key).expect("a writer").writer = Some(writer);
+    self.writers.insert(key, writer);
     Ok(w.hash)
   }
 
@@ -1626,12 +2591,6 @@ impl Store {
     self.publish(&drafted, None, &[])
   }
 
-  fn last_roster(&self, key: &LogKey) -> Option<Hash> {
-    let l = self.logs.get(key)?;
-    let (tip, _) = l.writer.as_ref()?.tip()?;
-    l.decoded.get(&tip).map(|h| h.roster)
-  }
-
   /// Signs the tip of a log this node publishes, with a device the log
   /// is delegated to: what was written since the last checkpoint becomes
   /// records, here and for whoever is given it. One signature a batch.
@@ -1643,13 +2602,13 @@ impl Store {
   ) -> Result<Checkpoint> {
     let key = (member, log);
     let c = self
-      .logs
-      .get(&key)
-      .and_then(|l| l.writer.as_ref())
-      .and_then(|w| w.checkpoint(device))
+      .writer(&key)?
+      .checkpoint(device)
       .ok_or_else(|| Error::Refused("nothing was written to that log here".into()))?;
-    self.ingest_checkpoint(&c)?;
-    // What it shows may hide or erase: the view was made again.
+    let sync = std::mem::replace(&mut self.sync, true);
+    let done = self.once(|s| s.ingest_checkpoint_in(&c));
+    self.sync = sync;
+    done?;
     Ok(c)
   }
 
@@ -1661,15 +2620,10 @@ impl Store {
     param: &dyn rusqlite::ToSql,
     limit: usize,
   ) -> Result<Vec<RecordHash>> {
-    let mut q = self.index.prepare(sql)?;
-    let rows = q.query_map(params![param, limit as i64], |r| r.get::<_, Vec<u8>>(0))?;
-    let mut out = Vec::new();
-    for row in rows {
-      if let Ok(h) = <[u8; 32]>::try_from(row?) {
-        out.push(RecordHash(h));
-      }
-    }
-    Ok(out)
+    let mut q = self.db().prepare_cached(sql)?;
+    let limit = limit.min(i64::MAX as usize) as i64;
+    let rows = q.query_map(params![param, limit], |r| Ok(RecordHash(r.get(0)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
   }
 
   /// The standing, shown contributions whose title or text has every
@@ -1684,7 +2638,8 @@ impl Store {
       return Ok(vec![]);
     }
     self.hashes(
-      "SELECT hash FROM texts WHERE texts MATCH ?1 ORDER BY rank, hash LIMIT ?2",
+      "SELECT h.hash FROM texts JOIN h ON h.id = texts.rowid WHERE texts MATCH ?1
+       ORDER BY rank, h.hash LIMIT ?2",
       &words.join(" "),
       limit,
     )
@@ -1693,7 +2648,7 @@ impl Store {
   /// Standing records of a kind, shown or not, in the order of their IDs.
   pub fn by_kind(&self, kind: u16, limit: usize) -> Result<Vec<RecordHash>> {
     self.hashes(
-      "SELECT hash FROM records WHERE kind = ?1 ORDER BY hash LIMIT ?2",
+      "SELECT hash FROM h WHERE kind = ?1 AND st = 0 ORDER BY hash LIMIT ?2",
       &(kind as i64),
       limit,
     )
@@ -1702,8 +2657,8 @@ impl Store {
   /// Standing records of a member, by log and seq.
   pub fn by_member(&self, member: &MemberId, limit: usize) -> Result<Vec<RecordHash>> {
     self.hashes(
-      "SELECT hash FROM records WHERE member = ?1 ORDER BY log, seq, hash LIMIT ?2",
-      &member.0.as_slice(),
+      "SELECT hash FROM h WHERE member = ?1 AND st = 0 ORDER BY log, seq, hash LIMIT ?2",
+      &member.0,
       limit,
     )
   }
@@ -1712,8 +2667,8 @@ impl Store {
   /// designations; for a withdrawal, its restores).
   pub fn naming(&self, target: &RecordHash, limit: usize) -> Result<Vec<RecordHash>> {
     self.hashes(
-      "SELECT hash FROM records WHERE target = ?1 ORDER BY hash LIMIT ?2",
-      &target.0.as_slice(),
+      "SELECT hash FROM h WHERE target = ?1 AND st = 0 ORDER BY hash LIMIT ?2",
+      &target.0,
       limit,
     )
   }
@@ -1721,62 +2676,185 @@ impl Store {
   /// Shown contributions held that say they reply to `record`.
   pub fn replies(&self, record: &RecordHash, limit: usize) -> Result<Vec<RecordHash>> {
     self.hashes(
-      "SELECT hash FROM records WHERE replies_to = ?1 AND shown = 1 ORDER BY hash LIMIT ?2",
-      &record.0.as_slice(),
+      "SELECT record FROM replies WHERE target = ?1 ORDER BY record LIMIT ?2",
+      &record.0,
       limit,
     )
   }
-}
 
-fn read_payload(path: &Path) -> Result<Option<Payload>> {
-  Ok(read_opt(path)?.filter(|b| b.len() >= 32).map(|b| {
-    let mut salt = [0u8; 32];
-    salt.copy_from_slice(&b[..32]);
-    Payload {
-      salt,
-      bytes: b[32..].to_vec(),
-    }
-  }))
-}
+  // ---- what a removal cut off -------------------------------------------
 
-fn read_post(path: &Path, held: bool) -> Result<Option<Post>> {
-  if !held {
-    return Ok(None);
-  }
-  Ok(read_payload(path)?.and_then(|p| Post::decode(&p.bytes)))
-}
+  /// What entries a removal's pins cut off are kept before `purge` drops
+  /// them: 30 days, for the user to look at (store §1.3).
+  pub const CUT_KEPT_SECS: i64 = 30 * 24 * 3600;
 
-impl LogData {
-  fn put(&mut self, bytes: Vec<u8>) {
-    let hash = record_hash(&bytes);
-    if let Ok(h) = Header::decode(&bytes) {
-      self.decoded.insert(hash, h);
-    }
-    self.headers.insert(hash, bytes);
+  /// Drops what removals' pins cut off and has been kept long enough.
+  /// `now` is the caller's clock, in seconds: there is none here. A log's
+  /// time starts at the first call that finds entries of it cut off, so
+  /// this is to be called now and then (daily), and after a removal.
+  /// Dropped: the payloads of entries cut off, with the blobs only they
+  /// named; and of a log of which nothing stays, the headers and
+  /// checkpoints too. Headers between a pinned entry and the checkpoint
+  /// over it stay: they are what proves the entry.
+  pub fn purge(&mut self, now: i64) -> Result<Purged> {
+    self.once(|s| s.purge_in(now))
   }
 
-  /// `tip` and every header held before it.
-  fn ancestors(&self, tip: &RecordHash) -> HashSet<RecordHash> {
-    let mut set = HashSet::new();
-    let mut at = Some(*tip);
-    while let Some(h) = at {
-      if !self.headers.contains_key(&h) || !set.insert(h) {
-        break;
+  fn purge_in(&mut self, now: i64) -> Result<Purged> {
+    self.settle()?;
+    let mut out = Purged::default();
+    let cut_logs: BTreeSet<LogKey> = {
+      let mut q = self
+        .db()
+        .prepare_cached("SELECT DISTINCT member, log FROM h WHERE st = 25")?;
+      let rows = q.query_map([], |r| Ok((MemberId(r.get(0)?), LogId(r.get(1)?))))?;
+      rows.collect::<rusqlite::Result<_>>()?
+    };
+    // A log no longer cut off (the pins were widened) starts again.
+    let ldir = self.dir.join("logs");
+    for key in &cut_logs {
+      let mark = self.log_dir(key).join("cut-since");
+      let since = read_opt(&mark)?
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| t.trim().parse::<i64>().ok());
+      let Some(since) = since else {
+        fs::create_dir_all(self.log_dir(key)).map_err(io(&mark))?;
+        write_whole(&mark, now.to_string().as_bytes(), true)?;
+        out.marked += 1;
+        continue;
+      };
+      if now.saturating_sub(since) < Store::CUT_KEPT_SECS {
+        continue;
       }
-      at = self.decoded.get(&h).and_then(|x| x.prev);
+      let cut: Vec<RecordHash> = {
+        let mut q = self
+          .db()
+          .prepare_cached("SELECT hash FROM h WHERE member = ?1 AND log = ?2 AND st = 25")?;
+        let rows = q.query_map(params![key.0.0, key.1.0], |r| Ok(RecordHash(r.get(0)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+      };
+      for record in &cut {
+        out.payloads += self.drop_payload(record)? as usize;
+      }
+      // Nothing of the log stays: its headers prove nothing any more.
+      let all: i64 = self
+        .row(
+          "SELECT count(*) FROM h WHERE member = ?1 AND log = ?2",
+          params![key.0.0, key.1.0],
+          |r| r.get(0),
+        )?
+        .unwrap_or(0);
+      let (_, own) = self.pack_lens(key)?;
+      if all as usize == cut.len() && own == 0 {
+        out.headers += cut.len();
+        let bytes: i64 = self
+          .row(
+            "SELECT coalesce(sum(length(bytes) + 4), 0) FROM h WHERE member = ?1 AND log = ?2",
+            params![key.0.0, key.1.0],
+            |r| r.get(0),
+          )?
+          .unwrap_or(0);
+        let seals: i64 = self
+          .row(
+            "SELECT count(*) FROM ck WHERE member = ?1 AND log = ?2",
+            params![key.0.0, key.1.0],
+            |r| r.get(0),
+          )?
+          .unwrap_or(0);
+        self.count(&key.0, -(bytes + seals * 3500))?;
+        // The index first: an index that knows of files that are gone is
+        // one ahead of them.
+        for sql in [
+          "DELETE FROM packs WHERE member = ?1 AND log = ?2",
+          "DELETE FROM ck WHERE member = ?1 AND log = ?2",
+          "DELETE FROM wanted WHERE member = ?1 AND log = ?2",
+        ] {
+          self
+            .db()
+            .prepare_cached(sql)?
+            .execute(params![key.0.0, key.1.0])?;
+        }
+        self.engine.forget_log(key)?;
+        self.view.take();
+        let dir = self.log_dir(key);
+        fs::remove_dir_all(&dir).map_err(io(&dir))?;
+      }
     }
-    set
+    let _ = ldir;
+    Ok(out)
+  }
+}
+
+struct Standing {
+  id: i64,
+  member: MemberId,
+  log: LogId,
+  seq: u64,
+  kind: u16,
+  content: i64,
+  epoch: i64,
+  plen: u32,
+}
+
+/// A batch being taken (`Store::batch`): what a sync session calls. Each
+/// call is the store's of the same name; the engine is applied when one
+/// of them needs the view (a payload is taken only of a standing record),
+/// and at the end.
+pub struct Batch<'a> {
+  store: &'a mut Store,
+}
+
+impl Batch<'_> {
+  pub fn ingest_statements(&mut self, batch: &[Signed]) -> Result<Ingested> {
+    self.store.ingest_statements_in(batch)
   }
 
-  /// What can be taken next: checkpoints' heads and the `prev` of headers
-  /// held, not held themselves.
-  fn expected(&self) -> BTreeSet<RecordHash> {
-    self
-      .checkpoints
-      .iter()
-      .map(|(_, c)| c.head)
-      .chain(self.decoded.values().filter_map(|h| h.prev))
-      .filter(|h| !self.headers.contains_key(h))
-      .collect()
+  pub fn ingest_checkpoint(&mut self, c: &Checkpoint) -> Result<bool> {
+    self.store.ingest_checkpoint_in(c)
+  }
+
+  pub fn ingest_headers(
+    &mut self,
+    member: MemberId,
+    log: LogId,
+    headers: &[Vec<u8>],
+  ) -> Result<usize> {
+    self.store.ingest_headers_in(member, log, headers)
+  }
+
+  pub fn ingest_payload(&mut self, record: RecordHash, payload: &Payload) -> Result<bool> {
+    self.store.ingest_payload_in(record, payload)
+  }
+
+  pub fn ingest_blob(&mut self, bytes: &[u8], asked: bool) -> Result<bool> {
+    self.store.ingest_blob(bytes, asked)
+  }
+
+  pub fn ingest_blob_from(
+    &mut self,
+    hash: &[u8; 32],
+    from: &mut dyn Read,
+    asked: bool,
+  ) -> Result<bool> {
+    self.store.ingest_blob_from(hash, from, asked)
+  }
+
+  pub fn mark_unavailable(&mut self, record: RecordHash) -> Result<()> {
+    self.store.settle()?;
+    self.store.mark_unavailable(record)
+  }
+
+  /// The headers that can be taken next (`Store::wanted_headers`): known
+  /// at once, with nothing judged, so that a log's headers are fetched
+  /// round after round and judged once.
+  pub fn wanted_headers(&self) -> Vec<(MemberId, LogId, RecordHash)> {
+    self.store.wanted_headers()
+  }
+
+  /// The store, with everything this batch took so far applied: to read
+  /// in the middle of a batch (what is wanted next, what to fetch).
+  pub fn store(&mut self) -> Result<&Store> {
+    self.store.settle()?;
+    Ok(self.store)
   }
 }

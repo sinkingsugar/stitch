@@ -10,6 +10,8 @@ pub struct Cache {
   seen: HashMap<[u8; 32], bool>,
   order: VecDeque<[u8; 32]>,
   capacity: usize,
+  /// Successful checks made since `take_fresh`, for whoever keeps them.
+  fresh: Vec<[u8; 32]>,
   /// A scratch cache's base: read through (only what it verified), never
   /// written; what the scratch verified joins it only through `absorb`
   /// (design §2.6, §4: an unauthenticated handshake's checks must not
@@ -32,6 +34,7 @@ impl Cache {
       seen: HashMap::new(),
       order: VecDeque::new(),
       capacity,
+      fresh: Vec::new(),
       base: None,
     }
   }
@@ -55,6 +58,27 @@ impl Cache {
       if other.seen.get(&key) == Some(&true) && !self.seen.contains_key(&key) {
         self.insert(key, true);
       }
+    }
+  }
+
+  /// How many successful checks were made since `take_fresh`.
+  pub fn fresh(&self) -> usize {
+    self.fresh.len()
+  }
+
+  /// The successful checks made (not remembered from elsewhere) since
+  /// this was last called: what a store adds to the set it keeps, so
+  /// that a signature verified once is not verified at every start.
+  pub fn take_fresh(&mut self) -> Vec<[u8; 32]> {
+    std::mem::take(&mut self.fresh)
+  }
+
+  /// Takes a check as made and successful: one `take_fresh` gave, kept
+  /// where only this node writes. Whoever can write there can make any
+  /// signature pass.
+  pub fn remember(&mut self, key: [u8; 32]) {
+    if !self.seen.contains_key(&key) {
+      self.insert(key, true);
     }
   }
 
@@ -113,6 +137,9 @@ impl Cache {
     }
     let v = bundle.verify(domain, body, sig);
     self.insert(key, v);
+    if v && self.capacity > 0 {
+      self.fresh.push(key);
+    }
     v
   }
 }

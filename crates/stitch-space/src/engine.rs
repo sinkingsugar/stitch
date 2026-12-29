@@ -44,7 +44,6 @@ use crate::store::Result;
 use crate::trust::SpaceRoster;
 use crate::view::{ActMark, Content, Marks, Refused, View, Waiting};
 
-#[allow(dead_code)]
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE h (
   id INTEGER PRIMARY KEY,
@@ -52,7 +51,7 @@ CREATE TABLE h (
   bytes BLOB NOT NULL,
   dec INTEGER NOT NULL,
   member BLOB, log BLOB, seq INTEGER, prev BLOB, roster BLOB,
-  kind INTEGER, target BLOB,
+  kind INTEGER, target BLOB, epoch INTEGER, plen INTEGER,
   newer INTEGER NOT NULL DEFAULT 0,
   covered INTEGER NOT NULL DEFAULT 0,
   placed INTEGER NOT NULL DEFAULT 0,
@@ -176,6 +175,10 @@ impl Fit {
   }
 }
 
+/// A header held: its bytes, whether it decoded as one of this space,
+/// its `prev`.
+pub(crate) type Held = (Vec<u8>, bool, Option<RecordHash>);
+
 /// What a batch changed, for whoever keeps something derived (memory,
 /// triage, a client's lists): no view is to be compared with another.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -295,6 +298,7 @@ struct Run {
   act_logs: BTreeSet<LogKey>,
   all_space_acts: bool,
   touched: HashMap<i64, Was>,
+  work: Work,
 }
 
 impl Run {
@@ -327,7 +331,6 @@ impl Engine {
   }
 
   /// An engine over tables already made (`SCHEMA`), as they are.
-  #[allow(dead_code)] // The store's, once it is built on this.
   pub(crate) fn over(db: Connection, space: SpaceId) -> Result<Engine> {
     let roster = crate::trust::evaluate(&space, std::iter::empty())?;
     Ok(Engine {
@@ -339,7 +342,6 @@ impl Engine {
     })
   }
 
-  #[allow(dead_code)] // The store's, once it is built on this.
   pub(crate) fn db(&self) -> &Connection {
     &self.db
   }
@@ -354,7 +356,6 @@ impl Engine {
 
   /// Takes `roster` as the one the tables were last judged under, with no
   /// judging: for a store opening an index it finds whole.
-  #[allow(dead_code)] // The store's, once it is built on this.
   pub(crate) fn adopt(&mut self, roster: SpaceRoster) {
     self.tips = roster.pin_tips();
     self.roster = roster;
@@ -374,7 +375,30 @@ impl Engine {
     if own {
       self.db.execute_batch("BEGIN")?;
     }
-    let out = self.apply_in(roster, headers, checkpoints, cache);
+    let out = self.apply_in(roster, false, headers, checkpoints, cache);
+    if own {
+      self
+        .db
+        .execute_batch(if out.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+    }
+    out
+  }
+
+  /// `apply`, judging every log and every act again under `roster`: for
+  /// tables judged under statements that are not known any more (a
+  /// store that finds statements its index was not built from).
+  pub(crate) fn apply_whole(
+    &mut self,
+    roster: SpaceRoster,
+    headers: &[Vec<u8>],
+    checkpoints: &[Checkpoint],
+    cache: &mut Cache,
+  ) -> Result<Changes> {
+    let own = self.db.is_autocommit();
+    if own {
+      self.db.execute_batch("BEGIN")?;
+    }
+    let out = self.apply_in(Some(roster), true, headers, checkpoints, cache);
     if own {
       self
         .db
@@ -385,7 +409,6 @@ impl Engine {
 
   /// Forgets a checkpoint: only one whose head another valid checkpoint
   /// held covers, so that nothing it covered is left uncovered.
-  #[allow(dead_code)] // The store's, once it is built on this.
   pub(crate) fn forget_checkpoint(&mut self, c: &Checkpoint) -> Result<()> {
     self
       .db
@@ -403,6 +426,7 @@ impl Engine {
   fn apply_in(
     &mut self,
     roster: Option<SpaceRoster>,
+    whole: bool,
     headers: &[Vec<u8>],
     checkpoints: &[Checkpoint],
     cache: &mut Cache,
@@ -412,9 +436,9 @@ impl Engine {
     let mut changes = Changes::default();
 
     // The roster: which logs it judges otherwise.
-    if let Some(new) = roster.filter(|r| *r != self.roster) {
+    if let Some(new) = roster.filter(|r| whole || *r != self.roster) {
       for key in self.log_keys()? {
-        if self.roster.basis(&key) != new.basis(&key) {
+        if whole || self.roster.basis(&key) != new.basis(&key) {
           run.whole.insert(key);
         }
       }
@@ -430,7 +454,7 @@ impl Engine {
           run.dirty(key, seq);
         }
       }
-      run.all_space_acts = !self.roster.acts_alike(&new);
+      run.all_space_acts = whole || !self.roster.acts_alike(&new);
       self.tips = new.pin_tips();
       self.roster = new;
       changes.roster = true;
@@ -475,8 +499,8 @@ impl Engine {
           self
             .db
             .prepare_cached(
-              "INSERT INTO h (hash, bytes, dec, member, log, seq, prev, roster, kind, target, newer, st)
-               VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+              "INSERT INTO h (hash, bytes, dec, member, log, seq, prev, roster, kind, target, newer, st, epoch, plen)
+               VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?
             .execute(params![
               hash.0,
@@ -490,6 +514,8 @@ impl Engine {
               h.target.map(|t| t.0),
               (!known || h.epoch != 0) as i64,
               W_UNCOVERED,
+              h.epoch as i64,
+              h.payload.len as i64,
             ])?;
           self
             .db
@@ -548,6 +574,12 @@ impl Engine {
     }
     self.judge_acts(&mut run)?;
     self.classify(&run, &mut changes)?;
+    let w = run.work;
+    self.work.logs_whole += w.logs_whole;
+    self.work.logs_from_seq += w.logs_from_seq;
+    self.work.entries += w.entries;
+    self.work.acts += w.acts;
+    self.work.all_space_acts += w.all_space_acts;
     Ok(changes)
   }
 
@@ -698,7 +730,7 @@ impl Engine {
     )
   }
 
-  fn judge_log(&mut self, key: LogKey, run: &mut Run, cache: &mut Cache) -> Result<()> {
+  fn judge_log(&self, key: LogKey, run: &mut Run, cache: &mut Cache) -> Result<()> {
     if !self.exists(&key)? {
       return Ok(());
     }
@@ -775,9 +807,9 @@ impl Engine {
       return Ok(());
     };
     if whole {
-      self.work.logs_whole += 1;
+      run.work.logs_whole += 1;
     } else {
-      self.work.logs_from_seq += 1;
+      run.work.logs_from_seq += 1;
     }
     self.place(&key, from, !devices.is_empty(), run)?;
     self.stand(&key, from, run)
@@ -843,7 +875,7 @@ impl Engine {
 
   /// Step 2 of the view for a log, from a seq: which covered entries are
   /// chained to 0.
-  fn place(&mut self, key: &LogKey, from: i64, delegated: bool, run: &mut Run) -> Result<()> {
+  fn place(&self, key: &LogKey, from: i64, delegated: bool, run: &mut Run) -> Result<()> {
     const SPAN: i64 = 512;
     let Some((low, high)) = self.seq_bounds(key, from)? else {
       return Ok(());
@@ -865,7 +897,7 @@ impl Engine {
           };
           at_seq = Some(row.seq);
         }
-        self.work.entries += 1;
+        run.work.entries += 1;
         let (placed, st) = if !delegated {
           (false, W_DELEGATION)
         } else if !row.covered {
@@ -1023,12 +1055,12 @@ impl Engine {
   }
 
   /// Steps 3 to 6 of the view for a log's placed entries, from a seq.
-  fn stand(&mut self, key: &LogKey, from: i64, run: &mut Run) -> Result<()> {
+  fn stand(&self, key: &LogKey, from: i64, run: &mut Run) -> Result<()> {
     const SPAN: i64 = 512;
     let Some((low, high)) = self.seq_bounds(key, from)? else {
       return Ok(());
     };
-    let roster = self.roster.clone();
+    let roster = &self.roster;
     let member = roster.members.get(&key.0);
     let own: Vec<Pins> = member
       .map(|m| m.disowns.clone())
@@ -1065,7 +1097,7 @@ impl Engine {
         let mut verdicts: Vec<(i64, i64)> = Vec::with_capacity(n);
         for row in &rows[i..i + n] {
           let verdict = self.verdict(
-            key, row, member, &roster, &own, &below, &mut heads, &mut memo,
+            key, row, member, roster, &own, &below, &mut heads, &mut memo,
           )?;
           let state = match verdict.0 {
             STANDS => Some(true),
@@ -1197,10 +1229,10 @@ impl Engine {
   }
 
   /// Whose word counts, for what a batch could have changed of it.
-  fn judge_acts(&mut self, run: &mut Run) -> Result<()> {
+  fn judge_acts(&self, run: &mut Run) -> Result<()> {
     let mut start: BTreeSet<i64> = run.changed.clone();
     if run.all_space_acts {
-      self.work.all_space_acts += 1;
+      run.work.all_space_acts += 1;
       let mut q = self
         .db
         .prepare_cached("SELECT id FROM h WHERE kind >= 96 AND kind <= 127 AND st = 0")?;
@@ -1241,7 +1273,7 @@ impl Engine {
       }
       edge = next;
     }
-    self.work.acts += all.len() as u64;
+    run.work.acts += all.len() as u64;
 
     struct Act {
       row: Row,
@@ -1512,6 +1544,72 @@ impl Engine {
       } else {
         changes.marked.push(hash);
       }
+    }
+    Ok(())
+  }
+
+  // ---- for the store -----------------------------------------------------
+
+  /// A header held, as it came, with whether it decoded as one of this
+  /// space (then its `prev`).
+  pub(crate) fn header(&self, hash: &RecordHash) -> Result<Option<Held>> {
+    Ok(
+      self
+        .db
+        .prepare_cached("SELECT bytes, dec, prev FROM h WHERE hash = ?1")?
+        .query_row(params![hash.0], |r| {
+          Ok((r.get(0)?, r.get::<_, i64>(1)? == DEC_OK, h32(r.get(2)?)))
+        })
+        .optional()?,
+    )
+  }
+
+  pub(crate) fn holds(&self, hash: &RecordHash) -> Result<bool> {
+    Ok(
+      self
+        .db
+        .prepare_cached("SELECT 1 FROM h WHERE hash = ?1")?
+        .query_row(params![hash.0], |r| r.get::<_, i64>(0))
+        .optional()?
+        .is_some(),
+    )
+  }
+
+  /// Whether a header held is cut off by a removal's pins.
+  pub(crate) fn cut(&self, hash: &RecordHash) -> Result<bool> {
+    let st: Option<i64> = self
+      .db
+      .prepare_cached("SELECT st FROM h WHERE hash = ?1")?
+      .query_row(params![hash.0], |r| r.get(0))
+      .optional()?;
+    Ok(st == Some(R_OUTSIDE))
+  }
+
+  /// The checkpoints held, by log.
+  pub(crate) fn checkpoints(&self) -> Result<Vec<Checkpoint>> {
+    let mut q = self
+      .db
+      .prepare_cached("SELECT bytes FROM c ORDER BY member, log, id")?;
+    let rows = q.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for bytes in rows {
+      out.extend(decode_exact::<Checkpoint>(&bytes?).ok());
+    }
+    Ok(out)
+  }
+
+  /// Forgets a log whole: its headers and checkpoints. Only one of which
+  /// nothing stands.
+  pub(crate) fn forget_log(&mut self, key: &LogKey) -> Result<()> {
+    for sql in [
+      "DELETE FROM h WHERE member = ?1 AND log = ?2",
+      "DELETE FROM c WHERE member = ?1 AND log = ?2",
+      "DELETE FROM l WHERE member = ?1 AND log = ?2",
+    ] {
+      self
+        .db
+        .prepare_cached(sql)?
+        .execute(params![key.0.0, key.1.0])?;
     }
     Ok(())
   }
