@@ -78,6 +78,9 @@ struct Sim {
   posts: Vec<(RecordHash, usize)>,
   withdrawals: Vec<RecordHash>,
   solo: Option<Pins>,
+  /// What this history wrote that no view shows by itself (a statement
+  /// that is not read leaves no trace).
+  wrote: BTreeSet<&'static str>,
 }
 
 impl Sim {
@@ -106,6 +109,7 @@ impl Sim {
       posts: vec![],
       withdrawals: vec![],
       solo: None,
+      wrote: BTreeSet::new(),
     };
     s.new_log(0);
     s
@@ -436,6 +440,7 @@ impl Sim {
       && let Some(&(old, seq)) = self.rng.pick(&self.mems[m].past)
     {
       self.w.rotate(id, old, new, seq);
+      self.wrote.insert("an old key rotates again");
       return;
     }
     let pins = self.pins(m);
@@ -445,11 +450,71 @@ impl Sim {
     mem.past.push((prev, seq));
     mem.cur = new;
     self.w.rotate_with(id, prev, new, seq, pins);
+    if self.rng.chance(12) {
+      // The same key rotates to a second bundle too: two successors, and
+      // nothing tells which is the member's.
+      let other = key(6 + self.rng.below(10));
+      if other.key_id() != new.key_id() && other.key_id() != prev.key_id() {
+        let pins = self.pins(m);
+        self.w.rotate_with(id, prev, other, seq, pins);
+        self.wrote.insert("two successors of one key");
+      }
+    }
     // The new bundle delegates the logs again, or some of them.
     for li in self.mems[m].logs.clone() {
       if self.rng.chance(70) {
         let log = self.logs[li].clone();
         self.w.redelegate(new, &log, log.device);
+      }
+    }
+  }
+
+  /// Whoever holds a bundle a member rotated away from signs with it: a
+  /// revocation, a departure, a delegation of a log the member still
+  /// writes to a device of their own, from which they then post, hide
+  /// and erase.
+  fn old_key_speaks(&mut self) {
+    let with_past: Vec<usize> = (0..self.mems.len())
+      .filter(|m| !self.mems[*m].past.is_empty() && !self.mems[*m].logs.is_empty())
+      .collect();
+    let Some(&m) = self.rng.pick(&with_past) else {
+      return self.rotate();
+    };
+    let (old, _) = *self.rng.pick(&self.mems[m].past).expect("a past key");
+    let id = self.mems[m].id;
+    let li = *self.rng.pick(&self.mems[m].logs).expect("a log");
+    match self.rng.below(4) {
+      0 => {
+        let log = self.logs[li].clone();
+        let pin = self.rng.chance(50).then(|| log.writer.tip().map(|t| t.0));
+        self.w.revoke(old, &log, pin.flatten());
+        self.wrote.insert("an old key revokes");
+      }
+      1 => {
+        let pins = self.pins(m);
+        let head = self.head;
+        self.w.depart(old, id, head, pins);
+        self.wrote.insert("an old key departs");
+      }
+      _ => {
+        let device = key(6 + self.rng.below(10));
+        let mut theirs = self.logs[li].clone();
+        self.w.redelegate(old, &theirs, device);
+        theirs.device = device;
+        self.logs.push(theirs);
+        self.owner.push(m);
+        let stolen = self.logs.len() - 1;
+        self.post(stolen);
+        if let Some(&(post, _)) = self.rng.pick(&self.posts) {
+          let k = if self.rng.chance(50) {
+            kind::ERASE
+          } else {
+            kind::WITHDRAW
+          };
+          self.act(stolen, k, post);
+        }
+        self.w.checkpoint(&self.logs[stolen]);
+        self.wrote.insert("an old key delegates a log to a device");
       }
     }
   }
@@ -592,6 +657,7 @@ impl Sim {
       }
       95..=96 => self.rotate(),
       97 => self.second_device(),
+      98 => self.old_key_speaks(),
       _ => {
         // The founder erases their own.
         let own: Vec<RecordHash> = self
@@ -659,9 +725,20 @@ impl Sim {
     self.mems[1].cur = new;
     self.new_log(1);
     self.post(li);
-    if self.rng.chance(60) {
-      self.w.rotate(id, old, thief, 1);
+    match self.rng.below(4) {
+      0 => {
+        self.w.rotate(id, old, thief, 1);
+        self.wrote.insert("an old key rotates again");
+      }
+      1 | 2 => self.old_key_speaks(),
+      _ => {}
     }
+    // The member goes on, hiding and naming things, whatever was signed
+    // with the old key.
+    let li2 = self.log_of(1);
+    let more = self.post(li2);
+    self.act(li2, kind::WITHDRAW, more);
+    self.act(li2, kind::DESIGNATE, post);
     let ghost = self.ghost();
     let log = self.logs[0].clone();
     self.w.revoke(key(0), &log, Some(ghost));
@@ -685,7 +762,7 @@ impl Sim {
     self.mutual_removal();
   }
 
-  fn finish(mut self) -> (World, Vec<Item>) {
+  fn finish(mut self) -> (World, Vec<Item>, BTreeSet<&'static str>) {
     for li in 0..self.logs.len() {
       if self.logs[li].has_tip() && self.rng.chance(93) {
         self.w.checkpoint(&self.logs[li]);
@@ -712,11 +789,11 @@ impl Sim {
         }
       }
     }
-    (self.w, items)
+    (self.w, items, self.wrote)
   }
 }
 
-fn history(seed: u64) -> (World, Vec<Item>) {
+fn history(seed: u64) -> (World, Vec<Item>, BTreeSet<&'static str>) {
   let mut s = Sim::new(seed);
   match seed % 8 {
     1 => s.open_solo(),
@@ -746,9 +823,12 @@ fn sane(v: &View) {
     let r = &v.records[h];
     assert_eq!(m.act.is_some(), r.class().acts());
     // A disowned entry speaks and does not act.
+    // In the disputed part of a disputed key, a withdrawal alone may count.
     if m.disowned && r.class().acts() {
-      assert_eq!(m.act, Some(ActMark::Disowned));
+      let hides = m.disputed && r.kind == kind::WITHDRAW;
+      assert!(m.act == Some(ActMark::Disowned) || hides, "{m:?}");
     }
+    assert!(!m.disputed || (m.disowned && v.roster.members[&r.member].key_conflict));
     // What hides or erases is a standing act that counts, of the kind.
     let by = match &m.content {
       Content::Shown => continue,
@@ -784,9 +864,22 @@ impl Reached {
       put("a removed member", m.status == Status::Removed);
       put("a departed member", m.status == Status::Departed);
       put("removals made apart", m.cuts.len() > 1);
-      put("a key split", m.key_conflict);
+      put("a disputed key", m.key_conflict);
     }
     for l in v.roster.logs.values() {
+      let until = |d: &stitch_space::trust::Device| {
+        d.holds
+          .iter()
+          .any(|h| matches!(h, stitch_space::trust::Hold::Until(_)))
+      };
+      put(
+        "a device held up to a rotation's pins",
+        l.devices.iter().any(until),
+      );
+      put(
+        "a replaced key's device on a log the current key delegates",
+        l.current && l.devices.iter().any(|d| until(d) && d.holds.len() == 1),
+      );
       put("a log of two devices", l.devices.len() > 1);
       put(
         "a log the current key does not delegate",
@@ -799,6 +892,14 @@ impl Reached {
         m.act == Some(ActMark::Unplaced),
       );
       put("a forked log", m.forked);
+      put(
+        "a withdrawal that counts under a disputed key",
+        m.disputed && m.act == Some(ActMark::Counts),
+      );
+      put(
+        "an act of the space that a disputed key stops",
+        m.disputed && m.act == Some(ActMark::Disowned),
+      );
       put("a disowned entry", m.disowned);
       put(
         "a withdrawn record",
@@ -862,7 +963,8 @@ const ORDERS: usize = 6;
 fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
   let mut reached = Reached::default();
   for seed in 0..HISTORIES {
-    let (w, items) = history(seed);
+    let (w, items, wrote) = history(seed);
+    reached.0.extend(wrote);
     let expected = Bag::of(&items).view(&w.space);
     sane(&expected);
     reached.see(&expected);
@@ -916,7 +1018,16 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
     "a removed member",
     "a departed member",
     "removals made apart",
-    "a key split",
+    "a disputed key",
+    "a device held up to a rotation's pins",
+    "a replaced key's device on a log the current key delegates",
+    "a withdrawal that counts under a disputed key",
+    "an act of the space that a disputed key stops",
+    "an old key revokes",
+    "an old key departs",
+    "an old key rotates again",
+    "an old key delegates a log to a device",
+    "two successors of one key",
     "a log of two devices",
     "a log the current key does not delegate",
     "an act paused by a pin not held",
@@ -950,14 +1061,14 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
 #[test]
 fn a_view_is_a_function_of_what_is_held() {
   for seed in [1, 2, 3, 7] {
-    let (w, items) = history(seed);
+    let (w, items, _) = history(seed);
     let bag = Bag::of(&items);
     let fresh =
       stitch_space::view(&w.space, &bag.statements, &bag.headers, &bag.checkpoints).unwrap();
     assert!(fresh == bag.view(&w.space), "seed {seed}");
     // The generator is seeded: the same history, signed afresh (ML-DSA's
     // signatures are hedged), is the same view.
-    let (w2, items2) = history(seed);
+    let (w2, items2, _) = history(seed);
     assert_eq!(w.space, w2.space);
     assert!(fresh == Bag::of(&items2).view(&w2.space), "seed {seed}");
   }

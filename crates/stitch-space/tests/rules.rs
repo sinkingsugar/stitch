@@ -297,17 +297,42 @@ fn a_rotation_needs_the_old_key_and_the_new_and_hides_nothing() {
   assert!(stands(&v, &s0) && v.marks[&s0].disowned);
   assert_eq!(act(&v, &s1), ActMark::Disowned);
   assert_eq!(v.marks[&late].content, Content::Shown);
-  // And it still revokes: a rotation never brings back what was given up.
+  // A key rotated away has had its last word: its revocation is not
+  // read (the rotation's pins carried what it had revoked), while the
+  // new key's is.
   w.revoke(b, &log, None);
+  let v = w.view();
+  assert!(!v.marks[&post].disowned);
+  assert_eq!(act(&v, &hide), ActMark::Counts);
+  let at = w.items.len();
+  w.revoke(b2, &log, None);
   assert!(w.view().marks[&post].disowned);
-  // A second rotation of the first key to another bundle: a split. The
-  // member is inactive; everything stands.
-  w.rotate(b_id, b, key(5), 1);
+  w.items.truncate(at);
+  // A second rotation of the first key to another bundle: the key is
+  // disputed. The member is inactive; everything stands; what is within
+  // the pins of both rotations is as it was, and past them a withdrawal
+  // still counts and nothing else does.
+  let mut b_log = w.delegate(b2, b_id, key(10));
+  let later = w.post(&mut b_log, g);
+  let hides = w.act(&mut b_log, g, kind::WITHDRAW, later);
+  let names = w.act(&mut b_log, g, kind::DESIGNATE, later);
+  w.checkpoint(&b_log);
+  w.rotate_with(b_id, b, key(5), 1, vec![pin]);
   let v = w.view();
   let m = &v.roster.members[&b_id];
   assert!(m.key_conflict && !m.active);
   assert_eq!(m.key.key_id(), b.key_id());
   assert!(stands(&v, &post) && stands(&v, &late) && stands(&v, &s0));
+  assert!(!v.marks[&post].disowned && !v.marks[&post].disputed);
+  assert_eq!(act(&v, &hide), ActMark::Counts);
+  assert!(v.marks[&later].disowned && v.marks[&later].disputed);
+  assert_eq!(act(&v, &hides), ActMark::Counts);
+  assert!(withdrawn(&v, &later));
+  assert_eq!(act(&v, &names), ActMark::Disowned);
+  // A revocation by either claimant is not read.
+  w.revoke(b2, &log, None);
+  w.revoke(key(5), &log, None);
+  assert!(!w.view().marks[&post].disowned);
 }
 
 // ---- disowned entries speak and do not act -----------------------------
@@ -344,6 +369,10 @@ fn past_a_revocation_a_post_stands_disowned_and_an_act_counts_for_nothing() {
   assert_eq!(act(&v, &wipe), ActMark::Disowned);
   assert_eq!(v.marks[&p0].content, Content::Shown);
   assert_eq!(v.marks[&a_post].content, Content::Shown);
+  // What the member would state of their own logs stops at the pin; what
+  // an admin would pin does not.
+  assert_eq!(v.own_pins(&b_id), vec![(log.id, pin)]);
+  assert_eq!(v.pins(&b_id), vec![log.pin()]);
   // A revocation with no pin owns nothing of the log.
   w.revoke(b, &log, None);
   let v = w.view();

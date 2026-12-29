@@ -1,5 +1,4 @@
-//! Opus's review of the view, 2026-12-29: what must hold. What is ignored
-//! does not yet; when it passes, it loses its `ignore`.
+//! Opus's review of the view, 2026-12-29: what must hold, and now does.
 //! The rule is in docs/spaces/envelope.md §7 (1, 5, 7) and
 //! docs/spaces/store-authority-airlock.md §2.2.
 
@@ -144,7 +143,6 @@ fn rotated() -> Rotated {
 }
 
 #[test]
-#[ignore = "a superseded key's revocation counts"]
 fn an_old_key_s_revocation_does_not_bring_back_what_was_hidden() {
   let mut r = rotated();
   r.w.revoke(key(1), &r.log, None);
@@ -157,7 +155,6 @@ fn an_old_key_s_revocation_does_not_bring_back_what_was_hidden() {
 }
 
 #[test]
-#[ignore = "a superseded key's departure, or second rotation, un-counts withdrawals"]
 fn a_disputed_key_leaves_hidden_what_was_hidden() {
   for departs in [false, true] {
     let mut r = rotated();
@@ -177,7 +174,6 @@ fn a_disputed_key_leaves_hidden_what_was_hidden() {
 }
 
 #[test]
-#[ignore = "a superseded key's delegation binds a live log to another device"]
 fn an_old_key_does_not_give_a_live_log_to_another_device() {
   let mut r = rotated();
   r.w.redelegate(key(1), &r.log, key(10));

@@ -40,8 +40,8 @@ pub struct PayloadRef {
 }
 
 impl PayloadRef {
-  /// No payload: what a withdrawal, an erasure and a restore carry. (Any
-  /// reference of length 0 is read as none; this is the one written.)
+  /// No payload: what a withdrawal, an erasure and a restore carry.
+  /// Length 0 and a zero hash: no salt, nothing stored or fetched.
   pub const EMPTY: PayloadRef = PayloadRef {
     hash: [0; 32],
     len: 0,
@@ -117,7 +117,9 @@ impl Header {
       return Err(HeaderError::PrevAndSeq);
     }
     let shaped = match h.kind {
-      kind::WITHDRAW | kind::ERASE | kind::RESTORE => h.target.is_some() && h.payload.len == 0,
+      kind::WITHDRAW | kind::ERASE | kind::RESTORE => {
+        h.target.is_some() && h.payload == PayloadRef::EMPTY
+      }
       _ => h.class() != KindClass::Contribution || h.target.is_none(),
     };
     if !shaped {
@@ -321,7 +323,7 @@ mod tests {
     let mut act = h.clone();
     act.kind = kind::WITHDRAW;
     act.target = Some(RecordHash([9; 32]));
-    act.payload.len = 0;
+    act.payload = PayloadRef::EMPTY;
     assert_eq!(
       act.encode().len(),
       bytes.len() + 32,
@@ -363,6 +365,8 @@ mod tests {
       a.target = Some(RecordHash([9; 32]));
       assert_eq!(Header::decode(&a.encode()), Err(HeaderError::Target));
       a.payload.len = 0;
+      assert_eq!(Header::decode(&a.encode()), Err(HeaderError::Target));
+      a.payload = PayloadRef::EMPTY;
       assert!(Header::decode(&a.encode()).is_ok());
     }
     for k in [kind::DESIGNATE, kind::PROJECT, 70, 300] {

@@ -131,8 +131,10 @@ impl<'k> Signer<'k> {
     }
   }
 
-  /// This member leaving by their own word: past `pins` what they wrote
-  /// is disowned.
+  /// This member leaving by their own word: past `pins`
+  /// (`View::own_pins`) what they wrote is disowned. Signed by the
+  /// current bundle: by one since replaced it is no departure, and
+  /// disputes the key.
   pub fn departure(&self, authority: Hash, pins: Pins) -> Departure {
     Departure {
       version: VERSION,
@@ -159,7 +161,8 @@ impl<'k> Signer<'k> {
     }
   }
 
-  /// Ends `log`: past `pin` its entries are disowned (none: all).
+  /// Ends `log`: past `pin` its entries are disowned (none: all). Read
+  /// from the current bundle only.
   pub fn revocation(
     &self,
     authority: Hash,
@@ -181,9 +184,11 @@ impl<'k> Signer<'k> {
   }
 
   /// This member's next bundle, signed by the current one and by `new`.
-  /// `rotation_seq` is 1 for the first rotation. `pins` are the tips of
-  /// this member's logs (`View::pins`): a log the new bundle does not
-  /// delegate again is disowned past its pin.
+  /// `rotation_seq` is 1 for the first rotation. `pins` are how far each
+  /// of this member's logs is still owned (`View::own_pins`): they are
+  /// the old bundle's last word. Its revocations are not read afterwards,
+  /// and what it delegated is owned up to them unless the new bundle
+  /// delegates the device again.
   pub fn rotation(
     &self,
     authority: Hash,
@@ -387,6 +392,18 @@ impl View {
   /// out, and keeps nothing). A removal by these keeps what this node
   /// shows; ask the others for their tips first (identity §1.5).
   pub fn pins(&self, member: &MemberId) -> Pins {
+    self.pins_while(member, |_| true)
+  }
+
+  /// The pins a member states of their own logs (a rotation, a
+  /// departure): as `pins`, and no further than what they still own. A
+  /// rotation's pins are all that remains of the revocations its old key
+  /// signed (envelope §7, rule 5), so they must not reach past them.
+  pub fn own_pins(&self, member: &MemberId) -> Pins {
+    self.pins_while(member, |hash| !self.marks[hash].disowned)
+  }
+
+  fn pins_while(&self, member: &MemberId, keep: impl Fn(&RecordHash) -> bool) -> Pins {
     use std::collections::BTreeMap;
     // Per log: the standing entries by seq; a seq with two is the fork.
     let mut logs: BTreeMap<LogId, BTreeMap<u64, Vec<RecordHash>>> = BTreeMap::new();
@@ -402,8 +419,11 @@ impl View {
     }
     let mut pins = Pins::new();
     for (log, seqs) in logs {
-      let single = seqs.values().take_while(|at| at.len() == 1).last();
-      if let Some(at) = single {
+      let last = seqs
+        .values()
+        .take_while(|at| at.len() == 1 && keep(&at[0]))
+        .last();
+      if let Some(at) = last {
         pins.push((log, at[0]));
       }
     }
