@@ -124,6 +124,14 @@ If this node does not hold the tip a **removal** pins, entries it cannot place a
 - **Automatic acceptance, if a space may choose it (open),** follows from that: it is never "unflagged, so erased", computed by each node. It is an accepting member's own node writing the `erase`, under that member's name and marked automatic, for requests its count does not flag. No such node online, no erasure: the record stays hidden.
 - **A withdrawn record's place in a thread stays**, so replies to it still make sense.
 
+**A person or a machine** (2026-12-29). The admission says which, and what a machine is for (storage, compute). In the view:
+
+- **A machine speaks, and decides nothing.** Its contributions stand, and it may withdraw them. It has no `can_act`; its `erase`, `restore` and designations never count, not by the exception for a sole admin either; a roster entry listing it as an admin is not valid.
+- **It is not company:** admitting it does not end the founder's being alone, and its admission carries no `solo_pins` and is not looked at for them.
+- **The kind is for good.** A second admission of the same member with another kind is a conflict, like two under one head that differ. Roles can change, by a later admission.
+- **On the wire the kind and the roles are numbers, not a closed list.** A kind this build does not know counts as a machine with no role, a role it does not know is ignored: the reading that lets least.
+- **A machine without the storage role is served no headers, payloads or blobs**, and of the statements only what it needs to know whom to answer. That is the protocol's to keep, not the view's: a record it was sent anyway it can read.
+
 ### 2.4 Removal, for the member who was offline
 
 When C learns that B was removed:
