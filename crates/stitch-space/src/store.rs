@@ -2591,6 +2591,54 @@ impl Store {
     self.publish(&drafted, None, &[])
   }
 
+  /// The entry of a log published here that names this payload, sealed
+  /// or not. A payload's salt is its own, so its reference tells whether
+  /// what was consented to is appended already: a caller that asks first
+  /// never appends it twice, whatever stopped it.
+  pub fn own_entry(
+    &self,
+    member: MemberId,
+    log: LogId,
+    payload: &PayloadRef,
+  ) -> Result<Option<RecordHash>> {
+    // Only a log this node writes has a tip of its own.
+    if self.writer(&(member, log))?.tip().is_none() {
+      return Ok(None);
+    }
+    let mut q = self
+      .db()
+      .prepare_cached("SELECT bytes FROM h WHERE member = ?1 AND log = ?2 AND plen = ?3")?;
+    let rows = q.query_map(params![member.0, log.0, payload.len], |r| {
+      r.get::<_, Vec<u8>>(0)
+    })?;
+    for bytes in rows {
+      let bytes = bytes?;
+      if Header::decode(&bytes).is_ok_and(|h| h.payload == *payload) {
+        return Ok(Some(record_hash(&bytes)));
+      }
+    }
+    Ok(None)
+  }
+
+  /// The standing contributions whose ID is from `first` to `last`, at
+  /// most `limit`: what the start of an ID names.
+  pub fn contributions_between(
+    &self,
+    first: &RecordHash,
+    last: &RecordHash,
+    limit: usize,
+  ) -> Result<Vec<RecordHash>> {
+    let mut q = self.db().prepare_cached(
+      "SELECT hash FROM h WHERE hash BETWEEN ?1 AND ?2 AND st = 0 AND kind BETWEEN 1 AND 63
+       ORDER BY hash LIMIT ?3",
+    )?;
+    let limit = limit.min(i64::MAX as usize) as i64;
+    let rows = q.query_map(params![first.0, last.0, limit], |r| {
+      Ok(RecordHash(r.get(0)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+  }
+
   /// Signs the tip of a log this node publishes, with a device the log
   /// is delegated to: what was written since the last checkpoint becomes
   /// records, here and for whoever is given it. One signature a batch.

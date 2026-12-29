@@ -1072,6 +1072,12 @@ pub enum Request {
     bundle: Vec<u8>,
     preview: bool,
   },
+  /// The user's spaces (design §2.38), local only so far. Every
+  /// operation is the user's alone: refused to a thread's commands.
+  /// `Reply::Lines`: one JSON line, by the operation (`spaces`).
+  Space {
+    op: SpaceOp,
+  },
   /// Syncs one repository with one peer now (a call answered: the thread
   /// that rang, from the node that rang, before anything else); one not
   /// held here is the whole sync with that peer. `Reply::Synced`.
@@ -1751,6 +1757,57 @@ pub struct VarInfo {
   pub value: String,
   pub updated: String,
   pub from: String,
+}
+
+/// What `Request::Space` asks. A space is named by its name here or the
+/// start of its ID; a record by the start of its ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceOp {
+  /// A space of one: nothing is shared. `as_name` is the user's name in
+  /// it, for good.
+  Create {
+    name: String,
+    as_name: String,
+  },
+  List,
+  Show {
+    space: String,
+  },
+  /// Freezes a contribution for review. Nothing is signed or published.
+  Draft {
+    space: String,
+    text: String,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    title: Option<String>,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    reply_to: Option<String>,
+    attempt: bool,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    commit: Option<String>,
+  },
+  Preview {
+    draft: String,
+  },
+  /// Publishes a draft as a preview showed it: `confirm` is that
+  /// preview's, which a person said yes to.
+  Publish {
+    draft: String,
+    confirm: String,
+  },
+  Discard {
+    draft: String,
+  },
+  Search {
+    space: String,
+    query: String,
+    limit: usize,
+  },
+  Read {
+    space: String,
+    record: String,
+  },
 }
 
 /// What `Request::Secret` asks.
@@ -2731,6 +2788,12 @@ mod wire_tests {
         preview: true,
       },
       Gmail { op: GmailOp::List },
+      Space {
+        op: SpaceOp::Publish {
+          draft: s("d"),
+          confirm: s("c"),
+        },
+      },
     ]
   }
 

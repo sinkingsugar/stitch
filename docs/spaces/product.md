@@ -33,7 +33,11 @@ A mature team links engine and editor as two projects. A maintainer filters by e
 
 Start **Ask** in a fresh space-scoped thread, with no personal history or ambient personal recall. Show **Private · sources: S** and, before reading peer material, the effects of [sealing](store-authority-airlock.md#32-sealing). Private here means not posted to members; the user's selected model provider still processes its input. Offer a fresh thread rather than silently sealing an ongoing private job. Sealing follows provenance, including one's own republication of peer material. A diff approval is not a publication approval or vice versa.
 
+**Key loss.** Suggest a second admin early: losing the only admin key leaves existing content readable but membership frozen. A member key is fixed for this space. If lost or stolen, another admin removes that identity and admits a new one. Previous contributions remain attributed to the old identity. The replacement cannot hide them; ask an admin to erase sensitive material. Hidden is not erased: a stolen key can expose hidden content.
+
 ## 3. What people publish
+
+**Encoding (reading 40, accepted).** Kinds 1 and 2 use the exact postcard `content::Post` layout in `stitch-space` (leading `u16` version 1); attempts put their conditions, result and reproduction steps in `text`. Search indexes title and text, not attachments. Preserve unsupported or malformed payloads as opaque bytes subject to visibility rules, not as searchable posts or attachment manifests. Kinds 64, 98 and 99 use the header target and empty payload. The publication gate must bind the target itself, since the empty payload cannot distinguish two deletions.
 
 Assignments within [envelope §5](envelope.md#5-kinds). Other numbers reserved. A contribution says what a member claims; a space act requires the power checked by [store §2.3](store-authority-airlock.md#23-whose-word-counts). Trust statements are neither.
 
@@ -52,6 +56,8 @@ Contribution payloads may include project reference, claimed time, commit, attac
 **Edit** publishes a replacement with `supersedes`; show both versions. A peer's competing replacement is a disagreement, never an edit on my behalf. Concurrent replacements remain side by side until explicitly reconciled. A designation sticks to the cited version, not its author's next edit. For conflicting project names or start posts show both pending resolution; a resolving act names both. Independent decisions can coexist. A missing, withdrawn or invalid target cannot supply a title or text to a designation. Never substitute the newest similar result. Show forked or disowned status wherever the source appears, including citations.
 
 ## 4. Publication is a separate action
+
+**Local CLI slice (2026-12-29).** The node refuses all space operations, even reads, to identified thread commands until sealing exists. This caller check is not isolation from unsandboxed processes or shells with access to the keys. `publish` asks at the terminal and binds the preview to the exact next log entry. Publishing another draft on the same log makes earlier approvals stale: review again. Retrying an already published draft returns its record rather than appending a duplicate.
 
 **Full standing history in v1.** Every member, including future admissions, may fetch all surviving content. No per-post ACL, private project channel or exception for a reply. Say this even to the founder publishing alone. Changing that contract needs a new review, not a silent policy migration.
 

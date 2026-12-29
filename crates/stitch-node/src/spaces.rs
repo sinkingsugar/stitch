@@ -1,0 +1,840 @@
+//! Spaces on this node (design §2.38, docs/spaces.md): the user's side of
+//! `stitch-space`. Local only: nothing here reaches the network.
+//!
+//! ```text
+//! <data>/spaces/<space>/
+//!   store/    what the space's members may be given (`stitch_space::Store`)
+//!   local/    this node's alone, never synced or served
+//!     space.json   the name it is called by here
+//!     member.key   the member's key in this space, and no other
+//!     device.key   this device's, in this space
+//!     log          the log this device publishes
+//!     drafts/      what was frozen for review
+//! ```
+//!
+//! **The publication gate** (docs/spaces/product.md §4). A draft freezes
+//! the payload's exact bytes; a preview shows them and names a token over
+//! them, the destination, the member, the roster as known, the leak scan's
+//! findings and the ID of the entry that would be written
+//! (`Store::draft`); publishing takes that token and writes that entry
+//! (`Store::publish`) only while it still is the one. So one publication
+//! makes the approval of every other draft of the space stale.
+//!
+//! The header names the payload's salted hash, which no other draft has:
+//! it is what consumes the approval, so a retry finds it and appends
+//! nothing (`Store::own_entry`). Nothing is signed for a draft before it is
+//! published.
+//!
+//! **The user's alone.** Every operation, reading included, is refused to
+//! a thread's commands (`peer::the_user_alone`, `node.rs`): a thread that
+//! reads a peer's text must be sealed (spaces §4), which is not built.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use stitch_space::store::Reading;
+use stitch_space::view::{Content, Marks};
+use stitch_space::{
+  Caps, Header, LogId, MemberId, Payload, Post, RecordHash, SecretBundle, Signer, SpaceId, Status,
+  Store, Written, found, kind,
+};
+
+use crate::api::SpaceOp;
+use crate::node::Shared;
+use crate::share::{Finding, ScanContext};
+use crate::{Error, Result};
+
+/// The most hits or replies one answer holds.
+const MAX_HITS: usize = 50;
+/// The least characters of an ID that name it.
+const MIN_PREFIX: usize = 4;
+/// A name (of a space, of a member in it), at most, in bytes.
+const MAX_NAME: usize = 64;
+/// A search hit's excerpt, at most (characters).
+const EXCERPT: usize = 160;
+
+const HISTORY: &str = "All members, current and future, can read it: the space keeps its whole \
+                       history.";
+
+/// The spaces this node keeps open: one store per space, opened once
+/// (opening reads the whole space), and used by one caller at a time.
+#[derive(Default)]
+pub(crate) struct Spaces {
+  open: Mutex<HashMap<SpaceId, Arc<Mutex<Store>>>>,
+  /// Held over a publication (and a draft's removal).
+  publishing: Mutex<()>,
+}
+
+impl Spaces {
+  /// The store of `space` under `root`: the one handle every user of it
+  /// in this process shares.
+  pub(crate) fn store(&self, root: &Path, space: SpaceId) -> Result<Arc<Mutex<Store>>> {
+    let mut open = self.open.lock().expect("spaces lock");
+    if let Some(s) = open.get(&space) {
+      return Ok(s.clone());
+    }
+    let store =
+      Store::open(&root.join(space.to_string()).join("store"), Caps::default()).map_err(failed)?;
+    let store = Arc::new(Mutex::new(store));
+    open.insert(space, store.clone());
+    Ok(store)
+  }
+}
+
+/// Who a member is, as shown.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemberLine {
+  pub id: String,
+  pub name: String,
+  /// A machine of the space, not a person.
+  pub machine: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpaceLine {
+  pub id: String,
+  pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpaceInfo {
+  pub id: String,
+  pub name: String,
+  pub you: MemberLine,
+  pub members: Vec<MemberLine>,
+  pub notes: Vec<String>,
+}
+
+/// What would be published, exactly, or was.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Preview {
+  pub draft: String,
+  pub space: String,
+  pub destination: String,
+  pub member: MemberLine,
+  /// `post` or `attempt`.
+  pub kind: String,
+  pub title: Option<String>,
+  pub text: String,
+  pub commit: Option<String>,
+  pub reply_to: Option<String>,
+  pub claimed_at: Option<i64>,
+  pub roster: Vec<MemberLine>,
+  pub notice: String,
+  pub findings: Vec<Finding>,
+  /// Secret values replaced when it was frozen.
+  pub redactions: usize,
+  /// What `publish` takes to publish this, as shown.
+  pub confirm: String,
+  /// The record it became.
+  pub published: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Published {
+  pub record: String,
+  pub space: String,
+  pub destination: String,
+  /// It was published by an earlier call.
+  pub already: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Hit {
+  pub record: String,
+  pub author: MemberLine,
+  pub title: Option<String>,
+  pub excerpt: String,
+  pub marks: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Record {
+  pub record: String,
+  pub author: MemberLine,
+  pub kind: String,
+  /// `here`, or why it cannot be read.
+  pub state: String,
+  pub title: Option<String>,
+  pub text: Option<String>,
+  pub commit: Option<String>,
+  pub reply_to: Option<String>,
+  pub claimed_at: Option<i64>,
+  pub marks: Vec<String>,
+  pub replies: Vec<Hit>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Local {
+  name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Draft {
+  space: String,
+  kind: u16,
+  /// The frozen bytes: what was reviewed is what is published.
+  payload: Payload,
+  redactions: usize,
+  published: Option<String>,
+}
+
+fn failed(e: stitch_space::store::Error) -> Error {
+  Error::Config(format!("space: {e}"))
+}
+
+fn refuse<T>(why: impl Into<String>) -> Result<T> {
+  Err(Error::Config(why.into()))
+}
+
+fn root(s: &Shared) -> PathBuf {
+  s.data.join("spaces")
+}
+
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+  move |e| Error::Config(format!("{}: {e}", path.display()))
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+  let mut b = std::fs::DirBuilder::new();
+  b.recursive(true);
+  #[cfg(unix)]
+  std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+  b.create(path).map_err(io(path))
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+  let tmp = path.with_extension("tmp");
+  let _ = std::fs::remove_file(&tmp);
+  let bytes = serde_json::to_vec(value).map_err(|e| Error::Config(e.to_string()))?;
+  stitch_sig::create_private(&tmp, &bytes).map_err(|e| Error::Config(e.to_string()))?;
+  std::fs::rename(&tmp, path).map_err(io(path))
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+  let bytes = std::fs::read(path).map_err(io(path))?;
+  serde_json::from_slice(&bytes).map_err(|e| Error::Config(format!("{}: {e}", path.display())))
+}
+
+fn random<const N: usize>() -> [u8; N] {
+  let mut out = [0; N];
+  rand::fill(&mut out[..]);
+  out
+}
+
+fn hex(bytes: &[u8]) -> String {
+  data_encoding::HEXLOWER.encode(bytes)
+}
+
+fn now() -> i64 {
+  jiff::Timestamp::now().as_second()
+}
+
+fn short(id: &MemberId) -> String {
+  id.to_string()[..12].to_owned()
+}
+
+/// Every space kept here: its ID and the name it has here.
+fn all(root: &Path) -> Result<Vec<(SpaceId, String)>> {
+  let entries = match std::fs::read_dir(root) {
+    Ok(e) => e,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+    Err(e) => return Err(io(root)(e)),
+  };
+  let mut out = Vec::new();
+  for e in entries {
+    let e = e.map_err(io(root))?;
+    let name = e.file_name();
+    let Some(id) = name
+      .to_str()
+      .and_then(|n| data_encoding::HEXLOWER.decode(n.as_bytes()).ok())
+      .and_then(|b| b.try_into().ok())
+      .map(SpaceId)
+    else {
+      continue;
+    };
+    let local: Local = read_json(&e.path().join("local/space.json"))?;
+    out.push((id, local.name));
+  }
+  out.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+  Ok(out)
+}
+
+/// The space `what` names: its name here, or the start of its ID.
+fn resolve(root: &Path, what: &str) -> Result<(SpaceId, String)> {
+  let spaces = all(root)?;
+  let mut hits: Vec<_> = spaces.iter().filter(|(_, n)| n == what).collect();
+  if hits.is_empty() && what.len() >= MIN_PREFIX {
+    hits = spaces
+      .iter()
+      .filter(|(id, _)| id.to_string().starts_with(what))
+      .collect();
+  }
+  match hits.as_slice() {
+    [one] => Ok((one.0, one.1.clone())),
+    [] => refuse(format!("no space `{what}` here (`stitch space ls`)")),
+    _ => refuse(format!(
+      "`{what}` names several spaces: use more of the ID (`stitch space ls`)"
+    )),
+  }
+}
+
+/// One space, open: what an operation on it needs.
+struct Open {
+  id: SpaceId,
+  name: String,
+  dir: PathBuf,
+  member: MemberId,
+}
+
+impl Open {
+  fn new(root: &Path, id: SpaceId, name: String) -> Result<Open> {
+    let dir = root.join(id.to_string());
+    let key = SecretBundle::load_or_create(&existing(&dir.join("local/member.key"))?)
+      .map_err(|e| Error::Config(e.to_string()))?;
+    let member = Signer::new(id, &key, 0).member;
+    Ok(Open {
+      id,
+      name,
+      dir,
+      member,
+    })
+  }
+
+  fn log(&self) -> Result<LogId> {
+    read_json::<[u8; 16]>(&self.dir.join("local/log")).map(LogId)
+  }
+
+  fn device(&self) -> Result<SecretBundle> {
+    SecretBundle::load_or_create(&existing(&self.dir.join("local/device.key"))?)
+      .map_err(|e| Error::Config(e.to_string()))
+  }
+}
+
+/// A key that is gone is never made again here: it would be another's.
+fn existing(path: &Path) -> Result<PathBuf> {
+  if path.is_file() {
+    Ok(path.to_owned())
+  } else {
+    refuse(format!("{}: the key is not there", path.display()))
+  }
+}
+
+fn member_line(store: &Store, id: MemberId) -> MemberLine {
+  let member = store.roster().members.get(&id);
+  MemberLine {
+    id: short(&id),
+    name: member.map(|m| m.name.clone()).unwrap_or_default(),
+    machine: member.is_some_and(|m| !m.kind.is_person()),
+  }
+}
+
+fn members(store: &Store) -> Vec<MemberLine> {
+  store
+    .roster()
+    .members
+    .iter()
+    .filter(|(_, m)| m.status == Status::Member)
+    .map(|(id, _)| member_line(store, *id))
+    .collect()
+}
+
+fn check_name(what: &str, name: &str) -> Result<()> {
+  if name.is_empty()
+    || name.len() > MAX_NAME
+    || name.trim() != name
+    || name.chars().any(char::is_control)
+  {
+    return refuse(format!(
+      "{what}: 1 to {MAX_NAME} bytes, no control characters, no space at either end"
+    ));
+  }
+  Ok(())
+}
+
+fn create(s: &Shared, name: &str, as_name: &str) -> Result<SpaceInfo> {
+  check_name("the space's name", name)?;
+  check_name("your name in it", as_name)?;
+  if s.vault.redact(name) != name || s.vault.redact(as_name) != as_name {
+    return refuse("a name holds a secret's value");
+  }
+  let root = root(s);
+  if all(&root)?.iter().any(|(_, n)| n == name) {
+    return refuse(format!("there is a space `{name}` here already"));
+  }
+  private_dir(&root)?;
+  // Made beside, then renamed: what is under an ID is whole.
+  let tmp = root.join(format!(".new-{}", hex(&random::<8>())));
+  let local = tmp.join("local");
+  private_dir(&local.join("drafts"))?;
+  let made = (|| {
+    let keys = |f: &str| {
+      SecretBundle::load_or_create(&local.join(f)).map_err(|e| Error::Config(e.to_string()))
+    };
+    let key = keys("member.key")?;
+    let device = keys("device.key")?;
+    let log = LogId(random());
+    write_json(&local.join("log"), &log.0)?;
+    write_json(&local.join("space.json"), &Local { name: name.into() })?;
+    let genesis = found(&key, as_name, random(), now());
+    let mut store = Store::create(&tmp.join("store"), &genesis, Caps::default()).map_err(failed)?;
+    let id = store.space();
+    let signer = Signer::new(id, &key, now());
+    let delegation = signer.sign(&signer.delegation(log, device.public()));
+    store.ingest_statements(&[delegation]).map_err(failed)?;
+    Ok::<_, Error>(id)
+  })();
+  let id = match made {
+    Ok(id) => id,
+    Err(e) => {
+      let _ = std::fs::remove_dir_all(&tmp);
+      return Err(e);
+    }
+  };
+  let dir = root.join(id.to_string());
+  std::fs::rename(&tmp, &dir).map_err(io(&dir))?;
+  show(s, &id.to_string())
+}
+
+fn show(s: &Shared, space: &str) -> Result<SpaceInfo> {
+  let root = root(s);
+  let (id, name) = resolve(&root, space)?;
+  let open = Open::new(&root, id, name)?;
+  let store = s.spaces.store(&root, id)?;
+  let store = store.lock().expect("space lock");
+  let roster = &store.roster();
+  let members = members(&store);
+  let mut notes = Vec::new();
+  if members.len() == 1 {
+    notes.push("Only you. Nothing shared.".to_owned());
+  }
+  if roster.forked() {
+    notes.push("The roster is forked.".to_owned());
+  }
+  if roster.frozen() {
+    notes.push("The roster is frozen: no admin.".to_owned());
+  }
+  if !roster.newer.is_empty() {
+    notes.push("A newer version of Stitch is in use here: some of it is not shown.".to_owned());
+  }
+  Ok(SpaceInfo {
+    id: id.to_string(),
+    name: open.name,
+    you: member_line(&store, open.member),
+    members,
+    notes,
+  })
+}
+
+/// The record of a standing contribution `what` starts.
+fn record_of(store: &Store, what: &str) -> Result<RecordHash> {
+  let what = what.to_ascii_lowercase();
+  if what.len() < MIN_PREFIX || what.len() > 64 || !what.bytes().all(|b| b.is_ascii_hexdigit()) {
+    return refuse(format!(
+      "`{what}`: a record is named by {MIN_PREFIX} to 64 hex digits of its ID"
+    ));
+  }
+  // The IDs are ordered: those with a prefix are one range.
+  let bound = |fill: char| {
+    let full: String = what
+      .chars()
+      .chain(std::iter::repeat(fill))
+      .take(64)
+      .collect();
+    let bytes = data_encoding::HEXLOWER
+      .decode(full.as_bytes())
+      .expect("hex");
+    RecordHash(bytes.try_into().expect("32 bytes"))
+  };
+  let hits = store
+    .contributions_between(&bound('0'), &bound('f'), 2)
+    .map_err(failed)?;
+  match hits.as_slice() {
+    [one] => Ok(*one),
+    [] => refuse(format!("no record `{what}` in this space")),
+    _ => refuse(format!(
+      "`{what}` names several records: use more of the ID"
+    )),
+  }
+}
+
+/// A standing record's header and marks.
+fn standing(store: &Store, record: &RecordHash) -> Result<(Header, Marks)> {
+  store
+    .record(record)
+    .map_err(failed)?
+    .ok_or_else(|| Error::Config(format!("{record} is not in this space")))
+}
+
+fn kind_name(k: u16) -> String {
+  match k {
+    kind::POST => "post".into(),
+    kind::ATTEMPT => "attempt".into(),
+    k => format!("kind {k}"),
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draft(
+  s: &Shared,
+  space: &str,
+  text: &str,
+  title: Option<&str>,
+  reply_to: Option<&str>,
+  attempt: bool,
+  commit: Option<&str>,
+) -> Result<Preview> {
+  let root = root(s);
+  let (id, name) = resolve(&root, space)?;
+  let open = Open::new(&root, id, name)?;
+  if text.trim().is_empty() {
+    return refuse("nothing to publish: the text is empty");
+  }
+  let mut redactions = 0;
+  let mut redact = |t: &str| {
+    let out = s.vault.redact(t);
+    redactions += usize::from(out != t);
+    out
+  };
+  let mut post = Post::text(&redact(text));
+  post.title = title.filter(|t| !t.is_empty()).map(&mut redact);
+  post.commit = commit.filter(|t| !t.is_empty()).map(&mut redact);
+  post.claimed_at = Some(now());
+  if let Some(to) = reply_to {
+    let store = s.spaces.store(&root, id)?;
+    let store = store.lock().expect("space lock");
+    let to = record_of(&store, to)?;
+    if standing(&store, &to)?.1.content != Content::Shown {
+      return refuse("what it replies to was withdrawn or erased");
+    }
+    post.replies_to = Some(to);
+  }
+  let payload = Payload {
+    salt: random(),
+    bytes: post.encode(),
+  };
+  if !payload.is(&payload.reference()) {
+    return refuse(format!(
+      "too long: {} KB at most, nothing is cut off",
+      stitch_space::envelope::MAX_PAYLOAD >> 10
+    ));
+  }
+  let draft = Draft {
+    space: id.to_string(),
+    kind: if attempt { kind::ATTEMPT } else { kind::POST },
+    payload,
+    redactions,
+    published: None,
+  };
+  let draft_id = hex(&random::<8>());
+  let store = s.spaces.store(&root, id)?;
+  let (preview, _) = frozen(
+    s,
+    &store.lock().expect("space lock"),
+    &open,
+    &draft_id,
+    &draft,
+  )?;
+  write_json(&open.dir.join("local/drafts").join(&draft_id), &draft)?;
+  Ok(preview)
+}
+
+/// The draft `id` of whatever space has it.
+fn load(root: &Path, id: &str) -> Result<(Open, PathBuf, Draft)> {
+  if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    return refuse(format!("`{id}` is not a draft's ID"));
+  }
+  for (space, name) in all(root)? {
+    let path = root.join(space.to_string()).join("local/drafts").join(id);
+    if path.is_file() {
+      let draft: Draft = read_json(&path)?;
+      if draft.space != space.to_string() {
+        return refuse("that draft is another space's");
+      }
+      return Ok((Open::new(root, space, name)?, path, draft));
+    }
+  }
+  refuse(format!("no draft `{id}` here"))
+}
+
+/// The draft as it would go out now, by `store` as it stands: refused
+/// when it cannot, and with a token that changes with anything a person
+/// was shown.
+fn frozen(
+  s: &Shared,
+  store: &Store,
+  open: &Open,
+  draft_id: &str,
+  draft: &Draft,
+) -> Result<(Preview, Written)> {
+  let post = Post::decode(&draft.payload.bytes)
+    .ok_or_else(|| Error::Config("the draft cannot be read: make a new one".into()))?;
+  let fields = [
+    ("title", post.title.as_deref()),
+    ("text", Some(post.text.as_str())),
+    ("commit", post.commit.as_deref()),
+  ];
+  let fields: Vec<(&str, &str)> = fields
+    .into_iter()
+    .filter_map(|(at, t)| Some((at, t?)))
+    .collect();
+  if fields.iter().any(|(_, t)| s.vault.redact(t) != *t) {
+    return refuse("a secret's value is in this draft now: make a new one");
+  }
+  let findings = crate::share::scan_fields(&fields, &ScanContext::of(s));
+  let roster = &store.roster();
+  if !roster.members.get(&open.member).is_some_and(|m| m.active) {
+    return refuse("you cannot publish in this space now: not an active member");
+  }
+  // The roster as this node knows it: an admission or a removal moves no
+  // head, so the members are named one by one.
+  let known: BTreeMap<String, (String, bool, bool)> = roster
+    .members
+    .iter()
+    .map(|(id, m)| {
+      (
+        id.to_string(),
+        (m.name.clone(), m.status == Status::Member, m.active),
+      )
+    })
+    .collect();
+  let heads: Vec<String> = roster.heads.iter().map(|h| hex(&h.0)).collect();
+  // The entry as it would be written: its ID covers the kind, the
+  // payload's reference, the roster head and the log's place.
+  let entry = store
+    .draft(open.member, open.log()?, draft.kind, &draft.payload)
+    .map_err(failed)?;
+  let bound = serde_json::to_vec(&(
+    open.id.to_string(),
+    &open.name,
+    open.member.to_string(),
+    draft_id,
+    draft.kind,
+    "full history",
+    &draft.payload,
+    entry.hash.to_string(),
+    heads,
+    known,
+    &findings,
+  ))
+  .map_err(|e| Error::Config(e.to_string()))?;
+  let confirm = hex(&blake3::derive_key("stitch space approval 1", &bound));
+  let preview = Preview {
+    draft: draft_id.to_owned(),
+    space: open.id.to_string(),
+    destination: open.name.clone(),
+    member: member_line(store, open.member),
+    kind: kind_name(draft.kind),
+    title: post.title,
+    text: post.text,
+    commit: post.commit,
+    reply_to: post.replies_to.map(|h| h.to_string()),
+    claimed_at: post.claimed_at,
+    roster: members(store),
+    notice: HISTORY.to_owned(),
+    findings,
+    redactions: draft.redactions,
+    confirm,
+    published: draft.published.clone(),
+  };
+  Ok((preview, entry))
+}
+
+fn publish(s: &Shared, draft_id: &str, confirm: &str) -> Result<Published> {
+  let root = root(s);
+  // One publication at a time: two calls for one draft must not both see
+  // it unpublished.
+  let _one = s.spaces.publishing.lock().expect("publishing lock");
+  let (open, path, mut draft) = load(&root, draft_id)?;
+  let done = |record: String, already| Published {
+    record,
+    space: open.id.to_string(),
+    destination: open.name.clone(),
+    already,
+  };
+  if let Some(record) = &draft.published {
+    return Ok(done(record.clone(), true));
+  }
+  let log = open.log()?;
+  let device = open.device()?;
+  let store = s.spaces.store(&root, open.id)?;
+  // One lock from the check to the append: nothing comes in between.
+  let mut store = store.lock().expect("space lock");
+  let appended = store
+    .own_entry(open.member, log, &draft.payload.reference())
+    .map_err(failed)?;
+  let record = match appended {
+    // Appended by a call that did not finish: the approval is spent.
+    Some(record) => record,
+    None => {
+      let (preview, entry) = frozen(s, &store, &open, draft_id, &draft)?;
+      if preview.confirm != confirm {
+        return refuse(
+          "what was approved is not what would be published now (the draft, the space, its \
+           members or your log changed): preview it again",
+        );
+      }
+      store
+        .publish(&entry, Some(&draft.payload), &[])
+        .map_err(failed)?
+    }
+  };
+  if store.record(&record).map_err(failed)?.is_none() {
+    store.seal(open.member, log, &device).map_err(failed)?;
+  }
+  if store.record(&record).map_err(failed)?.is_none() {
+    return refuse("written, but the space does not take it: it is not published");
+  }
+  draft.published = Some(record.to_string());
+  write_json(&path, &draft)?;
+  Ok(done(record.to_string(), appended.is_some()))
+}
+
+fn marks(m: &Marks) -> Vec<String> {
+  [
+    (m.forked, "forked"),
+    (m.disowned, "disowned"),
+    (m.newer, "newer"),
+  ]
+  .into_iter()
+  .filter(|(on, _)| *on)
+  .map(|(_, w)| w.to_owned())
+  .collect()
+}
+
+fn post_of(store: &Store, record: &RecordHash) -> Result<(String, Option<Post>)> {
+  let reading = store.read(record).map_err(failed)?;
+  Ok(match reading {
+    Some(Reading::Here(p)) => match Post::decode(&p.bytes) {
+      Some(post) => ("here".into(), Some(post)),
+      None => ("in a form this build cannot read".into(), None),
+    },
+    Some(Reading::NotFetched) | None => ("not fetched".into(), None),
+    Some(Reading::Unavailable) => ("unavailable".into(), None),
+    Some(Reading::Withdrawn { .. }) => ("hidden by its author".into(), None),
+    Some(Reading::Erased { .. }) => ("erased".into(), None),
+  })
+}
+
+fn hit(store: &Store, record: &RecordHash) -> Result<Hit> {
+  let (state, post) = post_of(store, record)?;
+  let (header, m) = standing(store, record)?;
+  let author = member_line(store, header.member);
+  let excerpt = post.as_ref().map_or(state, |p| {
+    let mut e: String = p.text.chars().take(EXCERPT).collect();
+    if e.len() < p.text.len() {
+      e.push('…');
+    }
+    e
+  });
+  Ok(Hit {
+    record: record.to_string(),
+    author,
+    title: post.and_then(|p| p.title),
+    excerpt,
+    marks: marks(&m),
+  })
+}
+
+fn search(s: &Shared, space: &str, query: &str, limit: usize) -> Result<Vec<Hit>> {
+  let root = root(s);
+  let (id, _) = resolve(&root, space)?;
+  let store = s.spaces.store(&root, id)?;
+  let store = store.lock().expect("space lock");
+  let found = store
+    .search(query, limit.clamp(1, MAX_HITS))
+    .map_err(failed)?;
+  found.iter().map(|r| hit(&store, r)).collect()
+}
+
+fn read(s: &Shared, space: &str, record: &str) -> Result<Record> {
+  let root = root(s);
+  let (id, _) = resolve(&root, space)?;
+  let store = s.spaces.store(&root, id)?;
+  let store = store.lock().expect("space lock");
+  let record = record_of(&store, record)?;
+  let (header, m) = standing(&store, &record)?;
+  let (state, post) = post_of(&store, &record)?;
+  let replies = store
+    .replies(&record, MAX_HITS)
+    .map_err(failed)?
+    .iter()
+    .map(|r| hit(&store, r))
+    .collect::<Result<_>>()?;
+  let post = post.unwrap_or_default();
+  let here = state == "here";
+  Ok(Record {
+    record: record.to_string(),
+    author: member_line(&store, header.member),
+    kind: kind_name(header.kind),
+    state,
+    title: post.title,
+    text: here.then_some(post.text),
+    commit: post.commit,
+    reply_to: post.replies_to.map(|h| h.to_string()),
+    claimed_at: post.claimed_at,
+    marks: marks(&m),
+    replies,
+  })
+}
+
+fn discard(s: &Shared, draft_id: &str) -> Result<String> {
+  let _one = s.spaces.publishing.lock().expect("publishing lock");
+  let (_, path, _) = load(&root(s), draft_id)?;
+  std::fs::remove_file(&path).map_err(io(&path))?;
+  Ok(draft_id.to_owned())
+}
+
+/// `Request::Space`, for the user (the caller checked that it is them):
+/// one JSON line.
+pub(crate) fn serve(s: &Shared, op: SpaceOp) -> Result<String> {
+  fn line<T: Serialize>(v: T) -> Result<String> {
+    serde_json::to_string(&v).map_err(|e| Error::Config(e.to_string()))
+  }
+  match op {
+    SpaceOp::Create { name, as_name } => line(create(s, &name, &as_name)?),
+    SpaceOp::List => line(
+      all(&root(s))?
+        .into_iter()
+        .map(|(id, name)| SpaceLine {
+          id: id.to_string(),
+          name,
+        })
+        .collect::<Vec<_>>(),
+    ),
+    SpaceOp::Show { space } => line(show(s, &space)?),
+    SpaceOp::Draft {
+      space,
+      text,
+      title,
+      reply_to,
+      attempt,
+      commit,
+    } => line(draft(
+      s,
+      &space,
+      &text,
+      title.as_deref(),
+      reply_to.as_deref(),
+      attempt,
+      commit.as_deref(),
+    )?),
+    SpaceOp::Preview { draft } => {
+      let root = root(s);
+      let (open, _, d) = load(&root, &draft)?;
+      let store = s.spaces.store(&root, open.id)?;
+      let store = store.lock().expect("space lock");
+      line(frozen(s, &store, &open, &draft, &d)?.0)
+    }
+    SpaceOp::Publish { draft, confirm } => line(publish(s, &draft, &confirm)?),
+    SpaceOp::Discard { draft } => line(discard(s, &draft)?),
+    SpaceOp::Search {
+      space,
+      query,
+      limit,
+    } => line(search(s, &space, &query, limit)?),
+    SpaceOp::Read { space, record } => line(read(s, &space, &record)?),
+  }
+}

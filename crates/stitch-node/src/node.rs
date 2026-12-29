@@ -598,6 +598,8 @@ pub(crate) struct Shared {
   /// The secrets' values this node holds and the variables (design
   /// §2.19): for redaction and for shells' environments.
   pub(crate) vault: Arc<crate::secrets::Vault>,
+  /// Spaces open here (design §2.38).
+  pub(crate) spaces: Arc<crate::spaces::Spaces>,
   /// Gmail OAuth token cache and account resolver (design §2.17).
   pub(crate) gmail: Arc<crate::gmail::GmailStore>,
   /// SSH: connections, remote sessions' far ends, this device's key
@@ -3632,6 +3634,7 @@ async fn start_inner(
     vault.reload(data, &config, Some(&index));
   }
   let shared = Arc::new(Shared {
+    spaces: Arc::default(),
     data: data.to_owned(),
     config,
     net,
@@ -7495,6 +7498,19 @@ where
         Ok(Reply::Lines(vec![
           serde_json::to_string(&i).expect("an import serializes"),
         ]))
+      }
+      .await,
+      // Reading too: a thread that reads a peer's text must be sealed,
+      // which is not built (docs/spaces.md §4).
+      Request::Space { op } => async {
+        crate::peer::the_user_alone(s, peer).await.map_err(|e| {
+          Error::Config(format!("spaces are the user's alone in this version: {e}"))
+        })?;
+        let s2 = s.clone();
+        let line = tokio::task::spawn_blocking(move || crate::spaces::serve(&s2, op))
+          .await
+          .map_err(|e| Error::Config(e.to_string()))??;
+        Ok(Reply::Lines(vec![line]))
       }
       .await,
       Request::Quote { thread } => thread
