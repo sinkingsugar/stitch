@@ -87,6 +87,20 @@ Two milestones. Each step lands with its tests.
 
 In milestone A the friend of the first ten minutes searches and reads; their agent answering from the space is milestone B.
 
+## 6a. Space nodes: machines the space owns (direction decided 2026-12-29, with the user; high priority; not designed)
+
+A **space node** is a Stitch node that belongs to a space, not to a person: a shared GPU box, a build machine, an always-on server. It has no personal domain: no home workspace, no private memory, none of anyone's keys.
+
+- **In the roster as a node, not a person:** admitted and removed by the space's admins, with a key of its own. It holds a full copy of the space, so it is also the always-on peer members sync through when they are not online together.
+- **The one place where the space's records start work.** On a personal node nothing a peer wrote runs or spends (§2). A space node is the deliberate exception: it runs what the space's policy allows, for whom, up to what limits; the policy is the space's act, set by its admins. Personal nodes are unchanged: a member sends a request, never a login, and no member's node ever runs another's job.
+- **Requests and results are records:** a signed request, pulled by the space node under its policy, run isolated, answered by a signed result with what was used and what it cost.
+- **Compute is granted apart from membership:** joining a space gives no compute; a space node need not be given the right to act in the space beyond answering.
+- **Said to users:** whoever hosts the machine can read what is sent to it and what it holds of the space; a signature says which node answered, not that the answer is right.
+
+Order: (1) a space node as an always-on replica (needs only milestone A's sync, and big teams need it anyway); (2) shared local inference (the local model worker exists, design §2.36; no code of a member's runs); (3) declared jobs (builds, tests, benchmarks), each in a VM or container; (4) an agent of the space's own, with the room milestone.
+
+Open: who pays for and holds provider keys on a space node; limits per member (time, memory, disk); whether jobs may be arbitrary code or only declared ones at first; a pool of members' own machines (later, a scheduler over the same records); how a space node is set up by someone who is not an operator (AGENTS.md: it must work on a generic build).
+
 ## 7. Later
 
 - **A room of several people and their agents:** a channel as records in causal order, an agent's turn a reply to one message, each member's participant on their own node at their own cost. A sealed thread cannot join a room until this is designed.
