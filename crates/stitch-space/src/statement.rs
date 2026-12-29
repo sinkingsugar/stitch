@@ -191,6 +191,10 @@ pub struct KeyRotation {
   pub new_bundle: KeyBundle,
   /// 1 for the first rotation.
   pub rotation_seq: u64,
+  /// The tips of the logs the bundle before delegated: on one the new
+  /// bundle does not delegate again, entries past its pin are disowned
+  /// (a log not named: every entry).
+  pub pins: Pins,
   pub authority: Hash,
   pub issued_at: i64,
 }
@@ -229,7 +233,8 @@ pub struct Departure {
   pub signer: KeyId,
 }
 
-/// Binds one log to one device bundle.
+/// Binds a log to a device bundle. A log bound to two devices is both's:
+/// checkpoints of either count, and where they part it is a fork.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delegation {
   pub version: u32,
@@ -237,8 +242,6 @@ pub struct Delegation {
   pub member: MemberId,
   pub log: LogId,
   pub device_bundle: KeyBundle,
-  pub authority: Hash,
-  pub seq: u64,
   pub issued_at: i64,
   pub signer: KeyId,
 }

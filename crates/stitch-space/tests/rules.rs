@@ -81,10 +81,7 @@ fn trace_entries_after_the_pin_stand_until_the_removal_arrives() {
 fn trace_a_fork_at_40_shows_both_branches_marked_then_only_the_pinned_one() {
   let mut t = trio(43);
   let g = t.w.genesis;
-  let mut fork = LogW {
-    tip: Some((t.entries[40], 40)),
-    ..t.log.clone()
-  };
+  let mut fork = t.w.fork_at(&t.log, t.entries[40]);
   let f41 = t.w.post(&mut fork, g);
   let f42 = t.w.post(&mut fork, g);
   t.w.checkpoint(&fork);
@@ -248,17 +245,20 @@ fn an_admin_cannot_act_as_another_member() {
 }
 
 #[test]
-fn a_rotation_needs_the_old_key_and_the_new_and_moves_the_delegations() {
+fn a_rotation_needs_the_old_key_and_the_new_and_hides_nothing() {
   let (a, b, b2) = (key(0), key(1), key(4));
   let mut w = World::new(a);
   let g = w.genesis;
   let b_id = w.admit(a, g, b, 1, false);
   let mut log = w.delegate(b, b_id, key(8));
   let post = w.post(&mut log, g);
+  let hide = w.act(&mut log, g, kind::WITHDRAW, post);
+  let pin = log.pin();
+  let late = w.post(&mut log, g);
   w.checkpoint(&log);
   // Signed by the old key alone (no proof of possession of the new).
   let at = w.items.len();
-  w.rotate(b_id, b, b2, 1);
+  w.rotate_with(b_id, b, b2, 1, vec![pin]);
   let Item::S(full) = w.items[at].clone() else {
     unreachable!()
   };
@@ -267,30 +267,47 @@ fn a_rotation_needs_the_old_key_and_the_new_and_moves_the_delegations() {
   w.items[at] = Item::S(half);
   let v = w.view();
   assert_eq!(v.roster.members[&b_id].key.key_id(), b.key_id());
-  assert!(stands(&v, &post));
-  // Signed by both: B's bundle is the new one; the old one's delegation
-  // lapses until the new one delegates the log again.
+  assert!(stands(&v, &late) && !v.marks[&late].disowned);
+  assert!(v.roster.logs[&(b_id, log.id)].current);
+  // Signed by both: B's bundle is the new one. The log the old one
+  // delegated stands; past the rotation's pin it is disowned, and no
+  // connection is served by it, until the new bundle delegates it again.
   w.items[at] = Item::S(full);
   let v = w.view();
   assert_eq!(v.roster.members[&b_id].key.key_id(), b2.key_id());
-  assert_eq!(v.waiting[&post], Waiting::Delegation);
+  assert!(v.roster.members[&b_id].active);
+  assert!(!v.roster.logs[&(b_id, log.id)].current);
+  assert!(stands(&v, &post) && !v.marks[&post].disowned);
+  assert_eq!(act(&v, &hide), ActMark::Counts);
+  assert!(stands(&v, &late) && v.marks[&late].disowned);
+  let at = w.items.len();
   w.redelegate(b2, &log, log.device);
   let v = w.view();
-  assert!(stands(&v, &post));
-  // The old key delegates nothing more, and still revokes.
+  assert!(v.roster.logs[&(b_id, log.id)].current);
+  assert!(!v.marks[&late].disowned);
+  w.items.truncate(at);
+  // The old key still delegates (a member's keys hide nothing), and what
+  // it delegates after the rotation is disowned whole: it speaks, and
+  // does not act.
   let mut stolen = w.delegate(b, b_id, key(9));
   let s0 = w.post(&mut stolen, g);
+  let s1 = w.act(&mut stolen, g, kind::WITHDRAW, late);
   w.checkpoint(&stolen);
-  assert_eq!(w.view().waiting[&s0], Waiting::Delegation);
+  let v = w.view();
+  assert!(stands(&v, &s0) && v.marks[&s0].disowned);
+  assert_eq!(act(&v, &s1), ActMark::Disowned);
+  assert_eq!(v.marks[&late].content, Content::Shown);
+  // And it still revokes: a rotation never brings back what was given up.
   w.revoke(b, &log, None);
   assert!(w.view().marks[&post].disowned);
-  // A second rotation of the first key to another bundle: a conflict;
-  // the chain stops at the first key.
+  // A second rotation of the first key to another bundle: a split. The
+  // member is inactive; everything stands.
   w.rotate(b_id, b, key(5), 1);
   let v = w.view();
   let m = &v.roster.members[&b_id];
   assert!(m.key_conflict && !m.active);
   assert_eq!(m.key.key_id(), b.key_id());
+  assert!(stands(&v, &post) && stands(&v, &late) && stands(&v, &s0));
 }
 
 // ---- disowned entries speak and do not act -----------------------------
@@ -452,7 +469,7 @@ fn the_author_hides_and_another_member_accepts_the_erasure() {
   let own = w.act(&mut a_log, g, kind::ERASE, a_post);
   let unasked = w.act(&mut b_log, g, kind::ERASE, a_post);
   for l in [&a_log, &b_log, &c_log] {
-    if l.tip.is_some() {
+    if l.has_tip() {
       w.checkpoint(l);
     }
   }
@@ -528,33 +545,56 @@ fn a_restore_undoes_a_withdrawal_and_an_erasure_wins_over_it() {
 }
 
 #[test]
-fn an_act_names_its_target_in_its_payload_and_waits_for_it() {
+fn an_act_names_its_target_in_its_header_and_needs_no_payload() {
   let mut t = trio(1);
   let g = t.w.genesis;
-  let at = t.w.items.len();
+  // No payload is ever given to the view: a node with headers alone
+  // shows what is hidden.
   let hide = t.w.act(&mut t.log, g, kind::WITHDRAW, t.entries[0]);
-  let junk = t
-    .w
-    .entry(&mut t.log, g, kind::WITHDRAW, b"not a hash".to_vec());
   let ahead = t.w.act(&mut t.log, g, kind::WITHDRAW, RecordHash([7; 32]));
-  let unknown = t.w.entry(&mut t.log, g, 70, vec![]);
-  let none = t.w.entry(&mut t.log, g, 300, vec![]);
-  let future = t
-    .w
-    .entry_with(&mut t.log, g, kind::POST, vec![], |h| h.epoch = 1);
+  let unknown = t.w.entry(&mut t.log, g, 70);
+  let none = t.w.entry(&mut t.log, g, 300);
+  let future = t.w.entry_with(&mut t.log, g, kind::POST, |h| h.epoch = 1);
   t.w.checkpoint(&t.log);
-  // The header at `at`, its payload at `at + 1`.
-  let v = t.w.view_without(at + 1..at + 2);
-  assert_eq!(act(&v, &hide), ActMark::NoPayload);
-  assert_eq!(v.marks[&t.entries[0]].content, Content::Shown);
   let v = t.w.view();
   assert_eq!(act(&v, &hide), ActMark::Counts);
-  assert_eq!(act(&v, &junk), ActMark::BadPayload);
+  assert!(withdrawn(&v, &t.entries[0]));
   assert_eq!(act(&v, &ahead), ActMark::NoTarget);
   assert_eq!(act(&v, &unknown), ActMark::Unknown);
   assert!(v.marks[&unknown].newer && v.marks[&none].newer && v.marks[&future].newer);
   assert_eq!(v.marks[&none].act, None);
   assert!(stands(&v, &none) && stands(&v, &future));
+
+  // A withdrawal that names nothing, and a contribution that names
+  // something, are refused with what builds on them.
+  let mut second = t.w.delegate(t.b, t.b_id, key(9));
+  let bare = t.w.entry(&mut second, g, kind::WITHDRAW);
+  let on_it = t.w.post(&mut second, g);
+  t.w.checkpoint(&second);
+  let mut third = t.w.delegate(t.b, t.b_id, key(10));
+  let target = t.entries[0];
+  let aimed = t
+    .w
+    .entry_with(&mut third, g, kind::POST, |h| h.target = Some(target));
+  let loaded = t
+    .w
+    .entry_with(&mut third, g, kind::ERASE, |h| h.target = Some(target));
+  t.w.checkpoint(&third);
+  // A version this build does not know waits, with what follows it.
+  let mut fourth = t.w.delegate(t.b, t.b_id, key(11));
+  let newer = t
+    .w
+    .entry_with(&mut fourth, g, kind::POST, |h| h.version = 2);
+  let after = t.w.post(&mut fourth, g);
+  t.w.checkpoint(&fourth);
+  let v = t.w.view();
+  let shape = Refused::Malformed(stitch_space::HeaderError::Target);
+  assert_eq!(v.refused[&bare], shape);
+  assert_eq!(v.refused[&on_it], Refused::BuildsOnRefused);
+  assert_eq!(v.refused[&aimed], shape);
+  assert_eq!(v.refused[&loaded], shape, "an erasure carries no payload");
+  assert_eq!(v.waiting[&newer], Waiting::Version);
+  assert_eq!(v.waiting[&after], Waiting::Gap);
 }
 
 #[test]
@@ -759,9 +799,7 @@ fn a_header_is_a_record_only_in_its_chain_under_a_checkpoint() {
   // `seq` exact; another space; a missing entry.
   let mut other = t.w.delegate(t.b, t.b_id, key(9));
   let o0 = t.w.post(&mut other, g);
-  let skip = t
-    .w
-    .entry_with(&mut other, g, kind::POST, vec![], |h| h.seq = 5);
+  let skip = t.w.entry_with(&mut other, g, kind::POST, |h| h.seq = 5);
   t.w.checkpoint(&other);
   let mut third = t.w.delegate(t.b, t.b_id, key(10));
   let at = t.w.items.len();
@@ -776,11 +814,7 @@ fn a_header_is_a_record_only_in_its_chain_under_a_checkpoint() {
   assert!(stands(&v, &t0) && stands(&v, &t1));
   // The same log ID under another member is another log.
   let c_id = t.w.id(key(2));
-  let mut theirs = LogW {
-    member: c_id,
-    tip: None,
-    ..third.clone()
-  };
+  let mut theirs = t.w.log_as(&third, c_id);
   let x = t.w.post(&mut theirs, g);
   t.w.checkpoint(&theirs);
   assert_eq!(t.w.view().waiting[&x], Waiting::Delegation);
@@ -814,4 +848,117 @@ fn bounds_come_first_and_fail_closed() {
   let roster = evaluate(&other.space, &statements).unwrap();
   assert!(roster.members.is_empty() && roster.heads.is_empty());
   assert!(statements.iter().all(|s| s.kind != Kind::Route));
+}
+
+// ---- a member's own devices and keys ----------------------------------
+
+#[test]
+fn a_log_of_two_devices_is_both_s_and_forks_where_they_part() {
+  let mut t = trio(2);
+  let g = t.w.genesis;
+  let second = key(9);
+  t.w.redelegate(t.b, &t.log, second);
+  // The second device goes on from the first entry; the first from the tip.
+  let mut other = t.w.fork_at(&t.log, t.entries[0]);
+  other.device = second;
+  let o1 = t.w.post(&mut other, g);
+  t.w.checkpoint(&other);
+  let mine = t.w.post(&mut t.log, g);
+  t.w.checkpoint(&t.log);
+  let v = t.w.view();
+  assert_eq!(v.roster.logs[&(t.b_id, t.log.id)].devices.len(), 2);
+  assert!(stands(&v, &o1) && stands(&v, &mine) && stands(&v, &t.entries[1]));
+  assert!(v.marks[&o1].forked && v.marks[&t.entries[1]].forked && v.marks[&mine].forked);
+  assert!(!v.marks[&t.entries[0]].forked);
+  // What a writer pins of a forked log: the last entry before the fork.
+  assert_eq!(v.pins(&t.b_id), vec![(t.log.id, t.entries[0])]);
+}
+
+#[test]
+fn a_rotation_s_pins_bound_only_the_logs_its_old_bundle_delegated() {
+  let (a, k0, k1, k2) = (key(0), key(1), key(4), key(5));
+  let mut w = World::new(a);
+  let g = w.genesis;
+  let id = w.admit(a, g, k0, 1, false);
+  let mut old = w.delegate(k0, id, key(8));
+  let o0 = w.post(&mut old, g);
+  let pin = old.pin();
+  let o1 = w.post(&mut old, g);
+  w.checkpoint(&old);
+  w.rotate_with(id, k0, k1, 1, vec![pin]);
+  let mut mid = w.delegate(k1, id, key(9));
+  let m0 = w.post(&mut mid, g);
+  w.checkpoint(&mid);
+  // The second rotation names the second log only, and need not restate
+  // the first's pin.
+  w.rotate_with(id, k1, k2, 2, vec![mid.pin()]);
+  let m1 = w.post(&mut mid, g);
+  w.checkpoint(&mid);
+  let v = w.view();
+  let m = &v.roster.members[&id];
+  assert!(m.active && !m.key_conflict);
+  assert_eq!(m.key.key_id(), k2.key_id());
+  assert!([o0, o1, m0, m1].iter().all(|h| stands(&v, h)));
+  let disowned: Vec<bool> = [o0, o1, m0, m1]
+    .iter()
+    .map(|h| v.marks[h].disowned)
+    .collect();
+  assert_eq!(disowned, [false, true, false, true]);
+  // The pin of a rotation not held: nothing hidden, acts paused.
+  let mut w2 = World::new(a);
+  let g = w2.genesis;
+  let id = w2.admit(a, g, k0, 1, false);
+  let mut log = w2.delegate(k0, id, key(8));
+  let p = w2.post(&mut log, g);
+  let hide = w2.act(&mut log, g, kind::WITHDRAW, p);
+  w2.checkpoint(&log);
+  w2.rotate_with(id, k0, k1, 1, vec![(log.id, RecordHash([3; 32]))]);
+  let v = w2.view();
+  assert!(stands(&v, &p) && !v.marks[&p].disowned);
+  assert_eq!(act(&v, &hide), ActMark::Unplaced);
+}
+
+// ---- the writer -----------------------------------------------------------
+
+#[test]
+fn the_writer_makes_only_what_every_node_takes() {
+  use stitch_space::{HeaderError, LogId, LogWriter, PayloadRef};
+  let t = trio(3);
+  let g = t.w.genesis;
+  let v = t.w.view();
+  // Pins are the tips the view has.
+  assert_eq!(v.pins(&t.b_id), vec![(t.log.id, t.entries[2])]);
+  assert!(v.pins(&t.w.founder).is_empty());
+  let mut log = LogWriter::new(t.w.space, t.b_id, LogId([1; 16]));
+  assert!(log.checkpoint(key(8)).is_none());
+  let some = PayloadRef {
+    hash: [1; 32],
+    len: 4,
+  };
+  // A contribution names nothing; a withdrawal names something; the log
+  // is unchanged by what is refused.
+  let mut aimed = log.draft(g, kind::POST, some);
+  aimed.target = Some(t.entries[0]);
+  assert_eq!(log.commit(aimed), Err(HeaderError::Target));
+  let bare = log.draft(g, kind::WITHDRAW, PayloadRef::EMPTY);
+  assert_eq!(log.commit(bare), Err(HeaderError::Target));
+  assert_eq!(log.tip(), None);
+  let first = log.contribution(g, kind::POST, some).unwrap();
+  assert_eq!((first.header.seq, first.header.prev), (0, None));
+  assert_eq!(first.hash, stitch_space::record_hash(&first.bytes));
+  // A header that is not the next one is not written.
+  let mut skipped = log.draft(g, kind::POST, some);
+  skipped.seq = 7;
+  assert_eq!(log.commit(skipped), Err(HeaderError::PrevAndSeq));
+  let hide = log.withdraw(g, first.hash).unwrap();
+  assert_eq!(hide.header.target, Some(first.hash));
+  assert_eq!(hide.header.payload, PayloadRef::EMPTY);
+  assert_eq!((hide.header.seq, hide.header.prev), (1, Some(first.hash)));
+  let c = log.checkpoint(key(8)).unwrap();
+  assert_eq!((c.head, c.seq, c.roster), (hide.hash, 1, g));
+  // A writer resumed from its tip goes on from it.
+  let mut again = LogWriter::resume(hide.hash, &hide.header);
+  assert_eq!(again, log);
+  let next = again.erase(g, first.hash).unwrap();
+  assert_eq!(next.header.seq, 2);
 }

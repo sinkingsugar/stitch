@@ -12,8 +12,8 @@
 //! 2. Key chains. A member's ID is derived from their first bundle, so
 //!    a bundle proves by itself whose first it is; rotations follow from
 //!    it, each signed by the bundle before and by the new one. Two
-//!    rotations of one bundle to different ones are a conflict: the chain
-//!    stops at the bundle before them.
+//!    rotations of one bundle to different ones are a split: the member
+//!    is not active, and the current bundle is the one they part from.
 //! 3. The authority chain: an entry is valid when its parents are, every
 //!    admin it lists signs with a bundle of that member's own key chain,
 //!    its signer is in `A*` of the history it names, any endorser is an
@@ -37,9 +37,12 @@
 //!    logs, each on its own (so removals made apart keep what all cover)
 //!    until an authority entry descending from a removal's restates them.
 //!    A departure's pins bound what the member owns.
-//! 6. Logs: a delegation counts when signed by the member's current
-//!    bundle; a device revocation or a departure, being restrictions,
-//!    when signed by any bundle of the member's key tree.
+//! 6. Logs: a delegation, a device revocation and a departure count
+//!    from any bundle of the member's key tree. Nothing a member signs
+//!    about their own devices and keys hides what they wrote: a log
+//!    bound to two devices is both's, and a rotation, a revocation or a
+//!    split only bound what the member still owns (past the pins an entry
+//!    speaks and does not act).
 //!
 //! What the view needs of the past is kept: membership, the admins and
 //! the power to make the space's acts at any roster head a header names.
@@ -50,7 +53,7 @@ use std::fmt;
 use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId};
 
 use crate::envelope::decode_exact;
-use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
+use crate::ids::{LogId, MemberId, SpaceId};
 use crate::statement::{
   AUTHORITY_ENDORSEMENT, Admission, Authority, Body, Delegation, Departure, DeviceRevocation,
   KeyRotation, Kind, MAX_STATEMENT, Pins, ROTATION_ENDORSEMENT, ReissuedBatch, Removal, Route,
@@ -162,9 +165,10 @@ pub struct Member {
   pub conflict: bool,
   /// The candidate admissions all let the space's acts.
   pub can_act: bool,
-  /// The current bundle of the member's key chain.
+  /// The current bundle of the member's key chain (with a split: the
+  /// one it parts from).
   pub key: KeyBundle,
-  /// Two rotations of one bundle: the chain stopped before them.
+  /// A bundle of the member's was rotated to two different ones.
   pub key_conflict: bool,
   /// For a removed member: pin sets, each of which an entry must be
   /// within to stay.
@@ -180,16 +184,22 @@ pub struct RouteHint {
   pub seq: u64,
 }
 
-/// One device's log, as the statements make it.
+/// One log, as the statements make it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Log {
-  /// The bundle its delegation binds; none without a valid delegation, or
-  /// when valid delegations bind different bundles.
-  pub device: Option<KeyBundle>,
-  /// Valid delegations bind different bundles: nothing of the log stands.
-  pub conflict: bool,
-  /// The pins of its revocations (none: no entry is owned).
-  pub revoked: Vec<Option<RecordHash>>,
+  /// The bundles its delegations bind it to: a checkpoint of any counts.
+  /// A delegation holds from any bundle a valid rotation of its member's
+  /// key ever reached: nothing a member signs about their keys hides
+  /// what they wrote.
+  pub devices: Vec<KeyBundle>,
+  /// Whether the member's current bundle (no split) delegates it: what a
+  /// connection is served by. Not read by the view.
+  pub current: bool,
+  /// Pin sets of the member's own word on this log, past any of which an
+  /// entry is disowned: each revocation's (one without a pin: every
+  /// entry); a rotation's, where the new bundle did not delegate the log
+  /// again; none at all for a log only bundles past a split delegate.
+  pub disowns: Vec<Pins>,
   pub route: Option<RouteHint>,
 }
 
@@ -457,8 +467,40 @@ impl Bits {
 /// current one.
 struct KeyChain {
   tree: BTreeMap<KeyId, KeyBundle>,
+  /// The current bundle: the last before a split, or the last.
   head: KeyBundle,
+  /// Some bundle was rotated to two different ones.
   conflict: bool,
+  /// The bundle each was rotated from.
+  parent: BTreeMap<KeyId, KeyId>,
+  /// The valid rotations away from each bundle: the new one, and the pins
+  /// each statement of it states.
+  rotations: BTreeMap<KeyId, BTreeMap<KeyId, BTreeSet<Pins>>>,
+}
+
+impl KeyChain {
+  fn new(first: &KeyBundle) -> KeyChain {
+    KeyChain {
+      tree: BTreeMap::from([(first.key_id(), first.clone())]),
+      head: first.clone(),
+      conflict: false,
+      parent: BTreeMap::new(),
+      rotations: BTreeMap::new(),
+    }
+  }
+
+  /// `k`, then the bundle it was rotated from, and so on.
+  fn up(&self, k: KeyId) -> impl Iterator<Item = KeyId> + '_ {
+    std::iter::successors(Some(k), |k| self.parent.get(k).copied())
+  }
+
+  /// Past a split: an ancestor was rotated to two different bundles.
+  fn contested(&self, k: KeyId) -> bool {
+    self
+      .up(k)
+      .skip(1)
+      .any(|a| self.rotations.get(&a).is_some_and(|r| r.len() > 1))
+  }
 }
 
 fn key_chains(pin: &SpaceId, bodies: &Bodies, cache: &mut Cache) -> BTreeMap<MemberId, KeyChain> {
@@ -468,11 +510,7 @@ fn key_chains(pin: &SpaceId, bodies: &Bodies, cache: &mut Cache) -> BTreeMap<Mem
     if b.check().is_ok() {
       chains
         .entry(MemberId::derive(pin, b))
-        .or_insert_with(|| KeyChain {
-          tree: BTreeMap::from([(b.key_id(), b.clone())]),
-          head: b.clone(),
-          conflict: false,
-        });
+        .or_insert_with(|| KeyChain::new(b));
     }
   };
   for p in bodies.authority.values() {
@@ -495,37 +533,48 @@ fn key_chains(pin: &SpaceId, bodies: &Bodies, cache: &mut Cache) -> BTreeMap<Mem
   for (member, chain) in chains.iter_mut() {
     // Every bundle a valid rotation reaches, each once.
     let root = chain.head.clone();
-    let mut kids: BTreeMap<KeyId, Vec<KeyBundle>> = BTreeMap::new();
     let mut frontier = vec![(root.clone(), 0u64)];
     while let Some((bundle, depth)) = frontier.pop() {
-      let mut children: BTreeMap<KeyId, KeyBundle> = BTreeMap::new();
+      let from = bundle.key_id();
       for p in rotations
-        .get(&(*member, bundle.key_id(), depth + 1))
+        .get(&(*member, from, depth + 1))
         .into_iter()
         .flatten()
       {
         let new = &p.body.new_bundle;
+        let to = new.key_id();
+        let known = chain.parent.get(&to) == Some(&from);
         if new.check().is_ok()
-          && !chain.tree.contains_key(&new.key_id())
+          && (known || !chain.tree.contains_key(&to))
           && p.signed_by(&bundle, cache)
           && p.endorsed_by(new, ROTATION_ENDORSEMENT, cache)
         {
-          children.insert(new.key_id(), new.clone());
+          if !known {
+            chain.tree.insert(to, new.clone());
+            chain.parent.insert(to, from);
+            frontier.push((new.clone(), depth + 1));
+          }
+          chain
+            .rotations
+            .entry(from)
+            .or_default()
+            .entry(to)
+            .or_default()
+            .insert(sorted(p.body.pins.clone()));
         }
       }
-      for (k, b) in &children {
-        chain.tree.insert(*k, b.clone());
-        frontier.push((b.clone(), depth + 1));
-      }
-      kids.insert(bundle.key_id(), children.into_values().collect());
     }
     // The chain: from the first bundle while exactly one rotation follows.
     let mut at = root;
     loop {
-      match kids.get(&at.key_id()).map(Vec::as_slice) {
-        Some([one]) => at = one.clone(),
-        Some([]) | None => break,
-        Some(_) => {
+      let next = chain.rotations.get(&at.key_id());
+      match next.map_or(0, |n| n.len()) {
+        0 => break,
+        1 => {
+          let to = next.and_then(|n| n.keys().next()).expect("one");
+          at = chain.tree[to].clone();
+        }
+        _ => {
           chain.conflict = true;
           break;
         }
@@ -884,6 +933,10 @@ impl History {
     self.anc[b].contains(a)
   }
 }
+
+/// A log's delegations: the device bundles they bind, and the member's
+/// bundles that signed them.
+type Bound = (BTreeMap<KeyId, KeyBundle>, BTreeSet<KeyId>);
 
 fn sorted(mut pins: Pins) -> Pins {
   pins.sort();
@@ -1253,41 +1306,52 @@ pub fn evaluate_with<'s>(
       .collect()
   });
 
-  // Logs. A delegation is a grant: the member's current bundle only. A
-  // revocation is a restriction: any bundle of the member's key tree.
-  let mut devices: BTreeMap<(MemberId, LogId), BTreeMap<KeyId, KeyBundle>> = BTreeMap::new();
+  // Logs. A delegation holds from any bundle of the member's key tree,
+  // and so does a revocation: nothing a member signs about their own
+  // devices and keys hides what they wrote, and no rotation brings back
+  // what was given up.
+  let mut bound: BTreeMap<(MemberId, LogId), Bound> = BTreeMap::new();
   for (h, p) in &bodies.delegation {
     let d = &p.body;
-    let Some(key) = keys.get(&d.member) else {
-      continue;
+    let Some(by) = keys.get(&d.member).and_then(|c| c.tree.get(&d.signer)) else {
+      continue; // by no bundle of the member (yet)
     };
-    if d.signer != key.head.key_id() {
-      continue; // by a bundle that is not, or is no longer, the current one
-    }
-    if d.device_bundle.check().is_err() || !p.signed_by(&key.head, cache) {
+    if d.device_bundle.check().is_err() || !p.signed_by(by, cache) {
       rejected.insert(*h, "bad signature".into());
       continue;
     }
-    devices
-      .entry((d.member, d.log))
-      .or_default()
-      .insert(d.device_bundle.key_id(), d.device_bundle.clone());
+    let (devices, signers) = bound.entry((d.member, d.log)).or_default();
+    devices.insert(d.device_bundle.key_id(), d.device_bundle.clone());
+    signers.insert(d.signer);
   }
-  let mut logs: BTreeMap<(MemberId, LogId), Log> = devices
-    .into_iter()
-    .map(|(k, set)| {
-      let conflict = set.len() > 1;
-      let device = (!conflict).then(|| set.into_values().next()).flatten();
-      let log = Log {
-        device,
-        conflict,
-        revoked: vec![],
+  let mut logs: BTreeMap<(MemberId, LogId), Log> = BTreeMap::new();
+  for ((member, log), (devices, signers)) in bound {
+    let key = &keys[&member];
+    let mut disowns: BTreeSet<Pins> = BTreeSet::new();
+    // A rotation away from a bundle that delegated the log, to one under
+    // which nothing delegates it again: its pins bound what is owned.
+    for from in &signers {
+      for (to, pins) in key.rotations.get(from).into_iter().flatten() {
+        if !signers.iter().any(|s| key.up(*s).any(|k| k == *to)) {
+          disowns.extend(pins.iter().cloned());
+        }
+      }
+    }
+    // Only bundles past a split delegate it: whose they are is in doubt.
+    if signers.iter().all(|s| key.contested(*s)) {
+      disowns.insert(vec![]);
+    }
+    logs.insert(
+      (member, log),
+      Log {
+        devices: devices.into_values().collect(),
+        current: !key.conflict && signers.contains(&key.head.key_id()),
+        disowns: disowns.into_iter().collect(),
         route: None,
-      };
-      (k, log)
-    })
-    .collect();
-  let mut revoked: BTreeMap<(MemberId, LogId), BTreeSet<Option<RecordHash>>> = BTreeMap::new();
+      },
+    );
+  }
+  let mut revoked: BTreeMap<(MemberId, LogId), BTreeSet<Pins>> = BTreeMap::new();
   for (h, p) in &bodies.revocation {
     let r = &p.body;
     let ok = keys
@@ -1298,26 +1362,25 @@ pub fn evaluate_with<'s>(
       rejected.insert(*h, "not signed by a bundle of the member".into());
       continue;
     }
-    revoked.entry((r.member, r.log)).or_default().insert(r.pin);
+    let pins = r.pin.iter().map(|pin| (r.log, *pin)).collect();
+    revoked.entry((r.member, r.log)).or_default().insert(pins);
   }
   for (k, pins) in revoked {
     let log = logs.entry(k).or_insert(Log {
-      device: None,
-      conflict: false,
-      revoked: vec![],
+      devices: vec![],
+      current: false,
+      disowns: vec![],
       route: None,
     });
-    log.revoked = pins.into_iter().collect();
+    let all: BTreeSet<Pins> = log.disowns.drain(..).chain(pins).collect();
+    log.disowns = all.into_iter().collect();
   }
   for (h, p) in &bodies.route {
     let r = &p.body;
     let Some(log) = logs.get_mut(&(r.member, r.log)) else {
       continue;
     };
-    let Some(device) = &log.device else {
-      continue;
-    };
-    if !p.signed_by(device, cache) {
+    if !log.devices.iter().any(|d| p.signed_by(d, cache)) {
       rejected.insert(*h, "bad signature".into());
       continue;
     }

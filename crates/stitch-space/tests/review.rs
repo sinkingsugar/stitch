@@ -1,8 +1,6 @@
-//! Opus's review of the view, 2026-12-29: what must hold and does not yet.
-//! Each is ignored until the crate follows; the rule is in
-//! docs/spaces/envelope.md §7 (1, 5, 7) and
-//! docs/spaces/store-authority-airlock.md §2.2. When one passes, it loses
-//! its `ignore`.
+//! Opus's review of the view, 2026-12-29: what must hold, and now does.
+//! The rule is in docs/spaces/envelope.md §7 (1, 5, 7) and
+//! docs/spaces/store-authority-airlock.md §2.2.
 
 mod common;
 
@@ -12,7 +10,6 @@ use stitch_space::{ActMark, Content, kind};
 /// What is published stays with the space: a member's own statement about
 /// their own log never hides what they wrote.
 #[test]
-#[ignore = "a second delegation of a log hides all of it"]
 fn delegating_a_log_twice_does_not_wipe_it() {
   let (a, b) = (key(0), key(1));
   let mut w = World::new(a);
@@ -27,7 +24,6 @@ fn delegating_a_log_twice_does_not_wipe_it() {
 }
 
 #[test]
-#[ignore = "a revocation or a departure pinning a header nobody holds hides the log"]
 fn a_pin_nobody_holds_does_not_wipe_the_member_s_own_log() {
   let (a, b) = (key(0), key(1));
   for departs in [false, true] {
@@ -58,7 +54,6 @@ fn a_pin_nobody_holds_does_not_wipe_the_member_s_own_log() {
 /// Whoever holds a key the member rotated away from years ago must not be
 /// able to hide what was written since.
 #[test]
-#[ignore = "a second rotation of an old key hides every log delegated since"]
 fn an_old_key_rotated_again_does_not_wipe_what_came_after() {
   let (a, b, b2, thief) = (key(0), key(1), key(4), key(5));
   let mut w = World::new(a);
@@ -78,7 +73,6 @@ fn an_old_key_rotated_again_does_not_wipe_what_came_after() {
 /// The exception for a sole admin is not for a member whose log still
 /// names the head from when there was one.
 #[test]
-#[ignore = "the sole-admin exception is read only at the head the act names"]
 fn a_stale_head_does_not_let_a_plain_member_restore() {
   let (a, b, c) = (key(0), key(1), key(2));
   let mut w = World::new(a);

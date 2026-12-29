@@ -1,13 +1,15 @@
 //! `view` (docs/spaces/store-authority-airlock.md §2): what a space is, as
-//! a pure function of the trust statements, the headers, the payloads of
-//! acts and the checkpoints held. No clock, no I/O, and nothing of the
+//! a pure function of the trust statements, the headers and the
+//! checkpoints held. No payload is read: what an act names is in its
+//! header. No clock, no I/O, and nothing of the
 //! order they arrived in: every input is read as a set.
 //!
 //! For a log `(member, log)`, in this order (store §2.2):
 //!
-//! 1. **The delegation.** Without one valid delegation binding the log to
-//!    a device bundle, nothing of it is a record yet.
-//! 2. **The chain.** Only headers a checkpoint signed by that bundle
+//! 1. **The delegation.** Without a valid delegation binding the log to
+//!    a device bundle, nothing of it is a record yet. Two that bind it to
+//!    different devices both hold.
+//! 2. **The chain.** Only headers a checkpoint signed by such a bundle
 //!    covers are read at all (a store need keep no other). `prev` and
 //!    `seq` exact, back to 0.
 //! 3. **Removals** of the member: an entry stays only if every pin set of
@@ -16,8 +18,11 @@
 //!    an entry past the pins is out whatever it names.
 //! 4. **The roster it names** is a valid authority entry, the one before
 //!    or a descendant of it, and the member had been admitted at it.
-//! 5. **Revocations and the departure:** past their pins a contribution
-//!    stands marked disowned, and an act counts for nothing.
+//! 5. **The member's own word** (a revocation, a departure, a key
+//!    rotation, a split of their key): past its pins a contribution
+//!    stands marked disowned, and an act counts for nothing. It never
+//!    hides: where such a pin is not held, contributions stand and the
+//!    log's acts do not count until it is.
 //! 6. **Forks:** every branch stands, marked from where they part.
 //!
 //! Then whose word counts (store §2.3, envelope §7 rule 7): withdrawals,
@@ -30,21 +35,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use stitch_sig::Cache;
 
-use crate::envelope::{
-  Act, Checkpoint, Header, HeaderError, KindClass, Payload, PayloadRef, kind, record_hash,
-};
+use crate::envelope::{Checkpoint, Header, HeaderError, KindClass, kind, record_hash};
 use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 use crate::statement::{Pins, Signed};
 use crate::trust::{Limits, Overflow, SpaceRoster, evaluate_with};
-
-/// The content held: headers as carried (each one's bytes), and payloads.
-/// The view reads only the payloads of acts (what they name); a
-/// contribution's is never needed to decide anything.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Logs {
-  pub headers: Vec<Vec<u8>>,
-  pub payloads: Vec<Payload>,
-}
 
 /// What a reader is shown of a contribution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -73,13 +67,11 @@ pub enum ActMark {
   NoPower,
   /// A withdrawal of someone else's record.
   NotAuthor,
-  /// Its payload is not held, so what it names is not known yet.
-  NoPayload,
-  /// Its payload does not name a record.
-  BadPayload,
   /// What it names does not stand (yet), or is not what such an act names.
   NoTarget,
-  /// A pin it must be within is not held yet.
+  /// A pin it must be within is not held yet (a demotion's, the first
+  /// admission's, or one of its author's own on its log): it does not
+  /// count until that header is.
   Unplaced,
   /// A kind this build does not know, or another epoch: no effect.
   Unknown,
@@ -102,14 +94,16 @@ pub struct Marks {
 /// Why a header is held back, hidden: something not held yet may place it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Waiting {
-  /// No valid delegation binds its log to one device bundle.
+  /// A version of the header this build does not know: kept, with what
+  /// follows it, for the build that does.
+  Version,
+  /// No valid delegation binds its log to a device bundle.
   Delegation,
   /// No valid checkpoint covers it: not a record.
   Uncovered,
   /// An entry before it is not held.
   Gap,
-  /// A pin of its log (a removal's, a revocation's, a departure's) names
-  /// a header not held.
+  /// A removal's pin of its log names a header not held.
   Pin,
   /// The roster head it names is not a valid authority entry held.
   Roster,
@@ -248,13 +242,13 @@ impl Placed<'_> {
 pub fn view(
   genesis: &SpaceId,
   statements: &[Signed],
-  logs: &Logs,
+  headers: &[Vec<u8>],
   checkpoints: &[Checkpoint],
 ) -> Result<View, Overflow> {
   view_with(
     genesis,
     statements,
-    logs,
+    headers,
     checkpoints,
     &mut Cache::default(),
     &Limits::LOCAL,
@@ -266,7 +260,7 @@ pub fn view(
 pub fn view_with(
   genesis: &SpaceId,
   statements: &[Signed],
-  logs: &Logs,
+  headers: &[Vec<u8>],
   checkpoints: &[Checkpoint],
   cache: &mut Cache,
   limits: &Limits,
@@ -277,12 +271,15 @@ pub fn view_with(
 
   // Headers, each once, by the hash of the bytes carried.
   let mut held: BTreeMap<RecordHash, Header> = BTreeMap::new();
-  for bytes in &logs.headers {
+  for bytes in headers {
     let hash = record_hash(bytes);
     if held.contains_key(&hash) || refused.contains_key(&hash) {
       continue;
     }
     match Header::decode(bytes) {
+      Err(HeaderError::Version(_)) => {
+        waiting.insert(hash, Waiting::Version);
+      }
       Err(e) => {
         refused.insert(hash, Refused::Malformed(e));
       }
@@ -306,11 +303,11 @@ pub fn view_with(
     memo: HashMap::new(),
   };
   for (key, hashes) in &by_log {
-    let device = roster.logs.get(key).and_then(|l| l.device.as_ref());
-    let Some(device) = device else {
+    let devices = roster.logs.get(key).map_or(&[][..], |l| &l.devices);
+    if devices.is_empty() {
       waiting.extend(hashes.iter().map(|h| (*h, Waiting::Delegation)));
       continue;
-    };
+    }
     let mut covered: HashSet<RecordHash> = HashSet::new();
     for c in checkpoints {
       if (c.member, c.log) != *key || c.space != *genesis || covered.contains(&c.head) {
@@ -322,7 +319,7 @@ pub fn view_with(
       if (head.member, head.log) != *key
         || head.seq != c.seq
         || head.roster != c.roster
-        || !c.verify(device, cache)
+        || !devices.iter().any(|d| c.verify(d, cache))
       {
         continue;
       }
@@ -382,6 +379,8 @@ pub fn view_with(
   // Steps 3 to 5, log by log, in the order of the chain.
   let mut records: BTreeMap<RecordHash, Header> = BTreeMap::new();
   let mut marks: BTreeMap<RecordHash, Marks> = BTreeMap::new();
+  // Standing entries past one of their author's own pins not held yet.
+  let mut paused: HashSet<RecordHash> = HashSet::new();
   let keys: Vec<LogKey> = placed.logs.keys().copied().collect();
   for key in keys {
     let mut order: Vec<(u64, RecordHash)> = placed.logs[&key]
@@ -394,16 +393,11 @@ pub fn view_with(
       continue;
     };
     let log = &roster.logs[&key];
-    // What the member's own word bounds: each departure's pins, each
-    // revocation's (one without a pin owns nothing).
+    // What the member's own word bounds: each departure's pins, and the
+    // log's (a revocation's, a rotation's, a split).
     let mut own: Vec<Pins> = member.disowns.clone();
-    own.extend(
-      log
-        .revoked
-        .iter()
-        .map(|pin| pin.iter().map(|p| (key.1, *p)).collect()),
-    );
-    let mut standing: Vec<(RecordHash, bool)> = Vec::new();
+    own.extend(log.disowns.iter().cloned());
+    let mut standing: Vec<(RecordHash, Fit)> = Vec::new();
     let mut state: HashMap<RecordHash, bool> = HashMap::new(); // stands, or waits
     for (_, hash) in order {
       let h = &held[&hash];
@@ -438,15 +432,11 @@ pub fn view_with(
           waiting.insert(hash, why);
         }
         Ok(None) => {
+          // The member's own pins never hide (envelope §7, rule 5): past
+          // one it is disowned; where one is not held, it stands and its
+          // log's acts do not count yet.
           state.insert(hash, true);
-          let fit = placed.fit_all(&key, &hash, &own);
-          if fit == Fit::Unplaced {
-            // Whether its author still owned it cannot be told yet.
-            state.insert(hash, false);
-            waiting.insert(hash, Waiting::Pin);
-          } else {
-            standing.push((hash, fit == Fit::Out));
-          }
+          standing.push((hash, placed.fit_all(&key, &hash, &own)));
         }
       }
     }
@@ -456,8 +446,11 @@ pub fn view_with(
       *seqs.entry(held[hash].seq).or_default() += 1;
     }
     let forks_at = seqs.iter().find(|(_, n)| **n > 1).map(|(s, _)| *s);
-    for (hash, disowned) in standing {
+    for (hash, own) in standing {
       let h = &held[&hash];
+      if own == Fit::Unplaced {
+        paused.insert(hash);
+      }
       let known = matches!(
         h.kind,
         kind::POST
@@ -472,7 +465,7 @@ pub fn view_with(
         hash,
         Marks {
           forked: forks_at.is_some_and(|s| h.seq >= s),
-          disowned,
+          disowned: own == Fit::Out,
           newer: !known || h.epoch != 0,
           content: Content::Shown,
           act: None,
@@ -482,20 +475,7 @@ pub fn view_with(
     }
   }
 
-  // Whose word counts. What an act names is in its payload.
-  let mut payloads: HashMap<PayloadRef, &Payload> = HashMap::new();
-  for p in &logs.payloads {
-    let r = p.reference();
-    if p.is(&r) {
-      payloads.entry(r).or_insert(p);
-    }
-  }
-  let target = |h: &Header| -> Result<RecordHash, ActMark> {
-    let p = payloads.get(&h.payload).ok_or(ActMark::NoPayload)?;
-    Act::decode(&p.bytes)
-      .map(|a| a.target)
-      .ok_or(ActMark::BadPayload)
-  };
+  // Whose word counts. What an act names is in its header.
   let mut act_marks: BTreeMap<RecordHash, ActMark> = BTreeMap::new();
   let mut later: Vec<RecordHash> = Vec::new();
   for (hash, h) in &records {
@@ -509,14 +489,15 @@ pub fn view_with(
       ActMark::Disowned
     } else if m.newer {
       ActMark::Unknown
+    } else if paused.contains(hash) {
+      ActMark::Unplaced
     } else if h.kind == kind::WITHDRAW {
       // The author's, checked against `member`, never `log`.
-      match target(h).map(|t| records.get(&t)) {
-        Err(why) => why,
-        Ok(Some(t)) if t.class() != KindClass::Contribution => ActMark::NoTarget,
-        Ok(Some(t)) if t.member != h.member => ActMark::NotAuthor,
-        Ok(Some(_)) => ActMark::Counts,
-        Ok(None) => ActMark::NoTarget,
+      match h.target.and_then(|t| records.get(&t)) {
+        Some(t) if t.class() != KindClass::Contribution => ActMark::NoTarget,
+        Some(t) if t.member != h.member => ActMark::NotAuthor,
+        Some(_) => ActMark::Counts,
+        None => ActMark::NoTarget,
       }
     } else if matches!(h.kind, kind::ERASE | kind::RESTORE) {
       later.push(*hash);
@@ -548,7 +529,7 @@ pub fn view_with(
   let withdrawn: BTreeMap<RecordHash, RecordHash> = act_marks
     .iter()
     .filter(|(w, m)| **m == ActMark::Counts && records[*w].kind == kind::WITHDRAW)
-    .filter_map(|(w, _)| target(&records[w]).ok().map(|t| (*w, t)))
+    .filter_map(|(w, _)| records[w].target.map(|t| (*w, t)))
     .collect();
   for hash in later {
     let h = &records[&hash];
@@ -556,30 +537,38 @@ pub fn view_with(
     let erase = h.kind == kind::ERASE;
     // The record whose author may not be the one who accepts: for an
     // erasure the contribution, for a restore the withdrawal.
-    let named = target(h).map(|t| (t, records.get(&t)));
+    let named = h.target.and_then(|t| records.get(&t).map(|of| (t, of)));
     let mark = match named {
-      Err(why) => why,
-      Ok((_, None)) => ActMark::NoTarget,
-      Ok((_, Some(t))) if erase && t.class() != KindClass::Contribution => ActMark::NoTarget,
-      Ok((t, Some(_))) if !erase && !withdrawn.contains_key(&t) => ActMark::NoTarget,
-      Ok((t, Some(of))) => {
+      None => ActMark::NoTarget,
+      Some((_, t)) if erase && t.class() != KindClass::Contribution => ActMark::NoTarget,
+      Some((t, _)) if !erase && !withdrawn.contains_key(&t) => ActMark::NoTarget,
+      Some((t, of)) => {
         let author = of.member;
         let power = roster.power_at(&h.member, &h.roster);
-        // READINGS.md 18: an erasure or a restore needs an admin (envelope §7
-        // rule 7, store §2.3), not `can_act` alone (identity §1.2 lists
-        // them under it).
+        // An erasure or a restore needs an admin: `can_act` is not enough
+        // (envelope §7, rule 7).
         let admin = power
           .admin
           .as_ref()
           .map_or(Fit::Out, |sets| placed.fit_all(&key, &hash, sets));
-        let sole_admin = roster
-          .admins_at(&h.roster)
-          .is_some_and(|a| a.len() == 1 && a.contains(&author));
+        let sole = |head: &stitch_sig::Hash| {
+          roster
+            .admins_at(head)
+            .is_some_and(|a| a.len() == 1 && a.contains(&author))
+        };
         if h.member != author {
-          // READINGS.md 19: where the author is the only admin, another member
-          // accepts an erasure the author asked for (a withdrawal that
-          // counts), and does not erase on their own.
-          let accepts = sole_admin && (!erase || withdrawn.values().any(|x| *x == t));
+          // Where the author is the only admin, another member accepts
+          // an erasure the author asked for (a withdrawal that counts),
+          // never erasing on their own; the head the entry names is
+          // enough, since the author asked. A restore shows again what
+          // was hidden: the author must be the only admin at every
+          // current head too, or a log still naming an old head would do.
+          let accepts = sole(&h.roster)
+            && if erase {
+              withdrawn.values().any(|x| *x == t)
+            } else {
+              roster.heads.iter().all(sole)
+            };
           match admin {
             Fit::In => ActMark::Counts,
             _ if accepts => ActMark::Counts,
@@ -612,7 +601,7 @@ pub fn view_with(
   let mut restored: BTreeSet<RecordHash> = BTreeSet::new();
   let mut erased: BTreeMap<RecordHash, BTreeSet<RecordHash>> = BTreeMap::new();
   for hash in act_marks.keys() {
-    let Ok(t) = target(&records[hash]) else {
+    let Some(t) = records[hash].target else {
       continue;
     };
     if counts(hash, kind::RESTORE) {

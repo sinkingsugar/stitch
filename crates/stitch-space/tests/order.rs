@@ -57,6 +57,8 @@ struct Mem {
   seq: u64,
   can_act: bool,
   rotations: u64,
+  /// Bundles rotated away from, with the seq of the rotation that did.
+  past: Vec<(Key, u64)>,
   logs: Vec<usize>,
 }
 
@@ -88,6 +90,7 @@ impl Sim {
       seq: 0,
       can_act: true,
       rotations: 0,
+      past: vec![],
       logs: vec![],
     };
     let mut s = Sim {
@@ -150,12 +153,21 @@ impl Sim {
     let roster = self.roster();
     let mut log = self.logs[li].clone();
     let h = match self.rng.below(100) {
-      0..=2 => self.w.entry(&mut log, roster, 40, vec![1]),
-      3..=4 => self.w.entry(&mut log, roster, 300, vec![]),
+      0..=2 => self.w.entry(&mut log, roster, 40),
+      3..=4 => self.w.entry(&mut log, roster, 300),
       5..=6 => self
         .w
-        .entry_with(&mut log, roster, kind::POST, vec![2], |h| h.epoch = 1),
-      7..=9 => self.w.entry(&mut log, roster, kind::ATTEMPT, vec![3]),
+        .entry_with(&mut log, roster, kind::POST, |h| h.epoch = 1),
+      7..=9 => self.w.entry(&mut log, roster, kind::ATTEMPT),
+      // What no writer of this version makes: a later version, a
+      // contribution that names something, a withdrawal that names nothing.
+      10 => self
+        .w
+        .entry_with(&mut log, roster, kind::POST, |h| h.version = 2),
+      11 => self
+        .w
+        .entry_with(&mut log, roster, kind::POST, |h| h.target = h.prev),
+      12 => self.w.entry(&mut log, roster, kind::WITHDRAW),
       _ => self.w.post(&mut log, roster),
     };
     self.logs[li] = log;
@@ -187,17 +199,24 @@ impl Sim {
         .map(|(_, s)| s)
         .collect();
       let at = if self.rng.chance(40) && !earlier.is_empty() {
-        earlier[self.rng.below(earlier.len())].tip
+        earlier[self.rng.below(earlier.len())].writer.tip()
       } else {
-        self.logs[li].tip
+        self.logs[li].writer.tip()
       };
       match at {
+        // A real entry, or now and then one that nobody holds.
+        Some(_) if self.rng.chance(6) => pins.push((self.logs[li].id, self.ghost())),
         Some((h, _)) => pins.push((self.logs[li].id, h)),
-        None if self.rng.chance(3) => pins.push((self.logs[li].id, RecordHash([5; 32]))),
+        None if self.rng.chance(3) => pins.push((self.logs[li].id, self.ghost())),
         None => {}
       }
     }
     pins
+  }
+
+  /// The ID of an entry that was written and never sent to anyone.
+  fn ghost(&mut self) -> RecordHash {
+    RecordHash([0xa0 | self.rng.below(4) as u8; 32])
   }
 
   fn admin_keys(&self, without: Option<usize>) -> Vec<Key> {
@@ -241,6 +260,7 @@ impl Sim {
       seq: 1,
       can_act,
       rotations: 0,
+      past: vec![],
       logs: vec![],
     });
     self.new_log(m);
@@ -409,22 +429,50 @@ impl Sim {
     if new.key_id() == self.mems[m].cur.key_id() {
       return;
     }
-    let mem = &mut self.mems[m];
-    mem.rotations += 1;
-    let (id, prev, seq) = (mem.id, mem.cur, mem.rotations);
-    self.w.rotate(id, prev, new, seq);
-    if self.rng.chance(15) {
-      // The old key rotates again, to another bundle: a conflict.
-      self.w.rotate(id, prev, key(6 + self.rng.below(10)), seq);
+    let id = self.mems[m].id;
+    // Whoever holds a key the member rotated away from rotates it again,
+    // to a bundle of their own: a split.
+    if self.rng.chance(30)
+      && let Some(&(old, seq)) = self.rng.pick(&self.mems[m].past)
+    {
+      self.w.rotate(id, old, new, seq);
       return;
     }
-    self.mems[m].cur = new;
+    let pins = self.pins(m);
+    let mem = &mut self.mems[m];
+    mem.rotations += 1;
+    let (prev, seq) = (mem.cur, mem.rotations);
+    mem.past.push((prev, seq));
+    mem.cur = new;
+    self.w.rotate_with(id, prev, new, seq, pins);
+    // The new bundle delegates the logs again, or some of them.
     for li in self.mems[m].logs.clone() {
-      if self.rng.chance(80) {
+      if self.rng.chance(70) {
         let log = self.logs[li].clone();
         self.w.redelegate(new, &log, log.device);
       }
     }
+  }
+
+  /// A log bound to a second device, which goes on from where the first
+  /// is, or from before: a fork between two devices.
+  fn second_device(&mut self) {
+    let li = self.any_log();
+    let m = self.owner[li];
+    let device = key(6 + self.rng.below(10));
+    let log = self.logs[li].clone();
+    self.w.redelegate(self.mems[m].cur, &log, device);
+    let mut other = match self.rng.pick(&self.snaps) {
+      Some((l, at)) if *l == li => at.clone(),
+      _ => log,
+    };
+    other.device = device;
+    self.logs.push(other);
+    self.owner.push(m);
+    let second = self.logs.len() - 1;
+    self.mems[m].logs.push(second);
+    self.post(second);
+    self.w.checkpoint(&self.logs[second]);
   }
 
   fn step(&mut self) {
@@ -436,7 +484,7 @@ impl Sim {
       }
       34..=41 => {
         let li = self.any_log();
-        if self.logs[li].tip.is_some() {
+        if self.logs[li].has_tip() {
           self.w.checkpoint(&self.logs[li]);
         }
       }
@@ -498,14 +546,15 @@ impl Sim {
         let m = self.owner[li];
         let pin = match self.rng.below(10) {
           0 => None,
-          1..=4 => self.logs[li].tip.map(|t| t.0),
+          1 => Some(self.ghost()),
+          2..=4 => self.logs[li].writer.tip().map(|t| t.0),
           _ => {
             let snaps: Vec<_> = self.snaps.iter().filter(|(l, _)| *l == li).collect();
             self
               .rng
               .pick(&snaps)
-              .and_then(|(_, s)| s.tip)
-              .or(self.logs[li].tip)
+              .and_then(|(_, s)| s.writer.tip())
+              .or(self.logs[li].writer.tip())
               .map(|t| t.0)
           }
         };
@@ -542,6 +591,7 @@ impl Sim {
         }
       }
       95..=96 => self.rotate(),
+      97 => self.second_device(),
       _ => {
         // The founder erases their own.
         let own: Vec<RecordHash> = self
@@ -573,6 +623,52 @@ impl Sim {
     self.act(0, kind::ERASE, c);
   }
 
+  /// The only admin hides a record of theirs; a second admin is named;
+  /// a plain member whose log still names the old head restores it.
+  fn open_stale_restore(&mut self) {
+    self.admit(false);
+    self.admit(false);
+    let old = self.head;
+    let leaked = self.post(0);
+    let hide = self.act(0, kind::WITHDRAW, leaked);
+    self.withdrawals.push(hide);
+    self.w.checkpoint(&self.logs[0]);
+    self.admins.push(2);
+    let admins = self.admin_keys(None);
+    self.head = self.authority(0, &[old], &admins, |_| {});
+    let li = self.log_of(1);
+    let mut log = self.logs[li].clone();
+    self.w.act(&mut log, old, kind::RESTORE, hide);
+    self.logs[li] = log;
+    self.w.checkpoint(&self.logs[li]);
+  }
+
+  /// A member with two devices on one log, a key rotated and then
+  /// rotated again by its old holder, a departure whose pin nobody holds.
+  fn open_own_word(&mut self) {
+    self.admit(true);
+    let li = self.log_of(1);
+    let post = self.post(li);
+    self.act(li, kind::WITHDRAW, post);
+    self.w.checkpoint(&self.logs[li]);
+    let (id, old, new, thief) = (self.mems[1].id, self.mems[1].cur, key(14), key(15));
+    let pins = vec![self.logs[li].pin()];
+    self.w.rotate_with(id, old, new, 1, pins);
+    self.mems[1].rotations = 1;
+    self.mems[1].past.push((old, 1));
+    self.mems[1].cur = new;
+    self.new_log(1);
+    self.post(li);
+    if self.rng.chance(60) {
+      self.w.rotate(id, old, thief, 1);
+    }
+    let ghost = self.ghost();
+    let log = self.logs[0].clone();
+    self.w.revoke(key(0), &log, Some(ghost));
+    let own = self.post(0);
+    self.act(0, kind::WITHDRAW, own);
+  }
+
   /// Members with logs, and `n` admins, who then remove each other.
   fn open_admins(&mut self, n: usize) {
     for _ in 1..n.max(3) {
@@ -591,7 +687,7 @@ impl Sim {
 
   fn finish(mut self) -> (World, Vec<Item>) {
     for li in 0..self.logs.len() {
-      if self.logs[li].tip.is_some() && self.rng.chance(93) {
+      if self.logs[li].has_tip() && self.rng.chance(93) {
         self.w.checkpoint(&self.logs[li]);
       }
     }
@@ -622,10 +718,12 @@ impl Sim {
 
 fn history(seed: u64) -> (World, Vec<Item>) {
   let mut s = Sim::new(seed);
-  match seed % 5 {
+  match seed % 8 {
     1 => s.open_solo(),
     2 => s.open_admins(3),
     3 => s.open_admins(2),
+    4 => s.open_stale_restore(),
+    5 => s.open_own_word(),
     _ => {}
   }
   for _ in 0..20 + s.rng.below(40) {
@@ -686,9 +784,20 @@ impl Reached {
       put("a removed member", m.status == Status::Removed);
       put("a departed member", m.status == Status::Departed);
       put("removals made apart", m.cuts.len() > 1);
-      put("a key conflict", m.key_conflict);
+      put("a key split", m.key_conflict);
+    }
+    for l in v.roster.logs.values() {
+      put("a log of two devices", l.devices.len() > 1);
+      put(
+        "a log the current key does not delegate",
+        !l.current && !l.devices.is_empty(),
+      );
     }
     for m in v.marks.values() {
+      put(
+        "an act paused by a pin not held",
+        m.act == Some(ActMark::Unplaced),
+      );
       put("a forked log", m.forked);
       put("a disowned entry", m.disowned);
       put(
@@ -707,6 +816,19 @@ impl Reached {
     for (h, r) in &v.records {
       let counts = v.marks[h].act == Some(ActMark::Counts);
       put("a restore that counts", counts && r.kind == kind::RESTORE);
+      // A plain member's restore of what the only admin of the head it
+      // names hid, refused because that is no longer the only admin.
+      let stale = r.kind == kind::RESTORE
+        && v.marks[h].act == Some(ActMark::NoPower)
+        && r.target.and_then(|w| v.records.get(&w)).is_some_and(|w| {
+          w.member != r.member
+            && v.marks[&r.target.expect("a target")].act == Some(ActMark::Counts)
+            && v
+              .roster
+              .admins_at(&r.roster)
+              .is_some_and(|a| a.len() == 1 && a.contains(&w.member) && !a.contains(&r.member))
+        });
+      put("a restore refused on a stale head", stale);
       put(
         "the founder's own erasure",
         counts && r.kind == kind::ERASE && Some(r.member) == v.roster.founder,
@@ -718,10 +840,15 @@ impl Reached {
       put("waiting for an entry", *w == Waiting::Gap);
       put("waiting for a delegation", *w == Waiting::Delegation);
       put("not covered", *w == Waiting::Uncovered);
+      put("a later version", *w == Waiting::Version);
     }
     for r in v.refused.values() {
       put("outside the pins", *r == Refused::OutsidePins);
       put("a roster going back", *r == Refused::RosterBackwards);
+      put(
+        "an act that names nothing",
+        *r == Refused::Malformed(stitch_space::HeaderError::Target),
+      );
     }
   }
 }
@@ -789,7 +916,13 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
     "a removed member",
     "a departed member",
     "removals made apart",
-    "a key conflict",
+    "a key split",
+    "a log of two devices",
+    "a log the current key does not delegate",
+    "an act paused by a pin not held",
+    "a restore refused on a stale head",
+    "a later version",
+    "an act that names nothing",
     "a forked log",
     "a disowned entry",
     "a withdrawn record",
@@ -819,7 +952,8 @@ fn a_view_is_a_function_of_what_is_held() {
   for seed in [1, 2, 3, 7] {
     let (w, items) = history(seed);
     let bag = Bag::of(&items);
-    let fresh = stitch_space::view(&w.space, &bag.statements, &bag.logs, &bag.checkpoints).unwrap();
+    let fresh =
+      stitch_space::view(&w.space, &bag.statements, &bag.headers, &bag.checkpoints).unwrap();
     assert!(fresh == bag.view(&w.space), "seed {seed}");
     // The generator is seeded: the same history, signed afresh (ML-DSA's
     // signatures are hedged), is the same view.

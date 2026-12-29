@@ -1,19 +1,20 @@
 //! What the tests write histories with: a fixed pool of key bundles (key
-//! generation and ML-DSA signing are the slow part), a `World` that signs
-//! statements, headers and checkpoints into a list of items, and a `Bag`
-//! that holds items in the order they were delivered.
+//! generation and ML-DSA signing are the slow part), a `World` that keeps
+//! what the crate's writer (`stitch_space::write`) signs as a list of
+//! items, and a `Bag` that holds items in the order they were delivered.
+//! A `World` also writes what no honest writer would (a header out of
+//! place, a statement by the wrong key): the view is to refuse it.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use stitch_space::statement::{
-  Admin, Admission, Authority, Delegation, Departure, DeviceReason, DeviceRevocation, KeyRotation,
-  ReissuedBatch, ReissuedMember, Removal, RemovalReason, VERSION, Visibility,
+  Admin, Admission, Authority, DeviceReason, ReissuedBatch, ReissuedMember, VERSION,
 };
 use stitch_space::{
-  Act, Cache, Checkpoint, Hash, Header, Limits, LogId, Logs, MemberId, Payload, Pins, RecordHash,
-  SecretBundle, Signed, SpaceId, View, found, kind, record_hash, view_with,
+  Cache, Checkpoint, Hash, Header, Limits, LogId, LogWriter, MemberId, Payload, PayloadRef, Pins,
+  RecordHash, SecretBundle, Signed, Signer, SpaceId, View, found, kind, record_hash, view_with,
 };
 
 pub type Key = &'static SecretBundle;
@@ -41,7 +42,6 @@ pub fn key(i: usize) -> Key {
 pub enum Item {
   S(Signed),
   H(Vec<u8>),
-  P(Payload),
   C(Checkpoint),
 }
 
@@ -49,7 +49,7 @@ pub enum Item {
 #[derive(Clone, Debug, Default)]
 pub struct Bag {
   pub statements: Vec<Signed>,
-  pub logs: Logs,
+  pub headers: Vec<Vec<u8>>,
   pub checkpoints: Vec<Checkpoint>,
 }
 
@@ -64,8 +64,7 @@ impl Bag {
     for i in items {
       match i {
         Item::S(s) => self.statements.push(s.clone()),
-        Item::H(h) => self.logs.headers.push(h.clone()),
-        Item::P(p) => self.logs.payloads.push(p.clone()),
+        Item::H(h) => self.headers.push(h.clone()),
         Item::C(c) => self.checkpoints.push(c.clone()),
       }
     }
@@ -82,7 +81,7 @@ impl Bag {
     view_with(
       space,
       &self.statements,
-      &self.logs,
+      &self.headers,
       &self.checkpoints,
       &mut cache,
       &Limits::LOCAL,
@@ -91,19 +90,23 @@ impl Bag {
   }
 }
 
-/// A log being written: its member, its device, and the tip to write on.
-/// A clone of it at an earlier tip writes a fork.
+/// A log being written, and the device that signs its checkpoints. A
+/// clone of it at an earlier tip writes a fork.
 #[derive(Clone, Debug)]
 pub struct LogW {
   pub member: MemberId,
   pub id: LogId,
   pub device: Key,
-  pub tip: Option<(RecordHash, u64)>,
+  pub writer: LogWriter,
 }
 
 impl LogW {
+  pub fn has_tip(&self) -> bool {
+    self.writer.tip().is_some()
+  }
+
   pub fn tip(&self) -> RecordHash {
-    self.tip.expect("an entry").0
+    self.writer.tip().expect("an entry").0
   }
 
   pub fn pin(&self) -> (LogId, RecordHash) {
@@ -140,6 +143,19 @@ impl World {
     MemberId::derive(&self.space, member_key.public())
   }
 
+  /// `key` signing as the member its own first bundle makes.
+  pub fn signer(&self, key: Key) -> Signer<'static> {
+    Signer::first(self.space, key, 0)
+  }
+
+  /// `key` signing as `member`: a rotated key, or someone else's.
+  pub fn signer_as(&self, key: Key, member: MemberId) -> Signer<'static> {
+    Signer {
+      member,
+      ..self.signer(key)
+    }
+  }
+
   fn fresh(&mut self) -> [u8; 32] {
     self.counter += 1;
     *blake3::hash(&self.counter.to_le_bytes()).as_bytes()
@@ -166,33 +182,17 @@ impl World {
     Bag::of(kept).view(&self.space)
   }
 
+  pub fn admins(&self, admins: &[Key]) -> Vec<Admin> {
+    admins.iter().map(|k| self.signer(k).admin()).collect()
+  }
+
   pub fn authority_body(&self, by: Key, parents: &[Hash], admins: &[Key]) -> Authority {
-    Authority {
-      version: VERSION,
-      space: self.space,
-      parents: parents.to_vec(),
-      admins: admins
-        .iter()
-        .map(|k| Admin {
-          member: self.id(k),
-          bundle: k.public().clone(),
-        })
-        .collect(),
-      visibility: Visibility::FullHistory,
-      founding: None,
-      reissued: None,
-      demoted_pins: vec![],
-      pin_resolutions: vec![],
-      endorser: None,
-      issued_at: 0,
-      signer: by.key_id(),
-    }
+    self.signer(by).authority(parents, self.admins(admins))
   }
 
   /// A new roster head: `admins` by their first bundles.
   pub fn authority(&mut self, by: Key, parents: &[Hash], admins: &[Key]) -> Hash {
-    let body = self.authority_body(by, parents, admins);
-    self.push(Signed::sign(by, &body))
+    self.authority_with(by, parents, admins, |_| {})
   }
 
   pub fn authority_with(
@@ -228,33 +228,8 @@ impl World {
     self.push(Signed::batch(&batch))
   }
 
-  pub fn admission(
-    &self,
-    by: Key,
-    authority: Hash,
-    who: Key,
-    seq: u64,
-    can_act: bool,
-  ) -> Admission {
-    Admission {
-      version: VERSION,
-      space: self.space,
-      member: self.id(who),
-      name: "member".into(),
-      initial_bundle: who.public().clone(),
-      seq,
-      authority,
-      can_act,
-      demoted_pins: vec![],
-      solo_pins: vec![],
-      issued_at: 0,
-      signer: by.key_id(),
-    }
-  }
-
   pub fn admit(&mut self, by: Key, authority: Hash, who: Key, seq: u64, can_act: bool) -> MemberId {
-    let body = self.admission(by, authority, who, seq, can_act);
-    self.push(Signed::sign(by, &body));
+    self.admit_with(by, authority, who, seq, can_act, |_| {});
     self.id(who)
   }
 
@@ -267,42 +242,21 @@ impl World {
     can_act: bool,
     edit: impl FnOnce(&mut Admission),
   ) -> Hash {
-    let mut body = self.admission(by, authority, who, seq, can_act);
+    let mut body = self
+      .signer(by)
+      .admission(authority, who.public(), "member", seq, can_act);
     edit(&mut body);
     self.push(Signed::sign(by, &body))
   }
 
   pub fn remove(&mut self, by: Key, authority: Hash, member: MemberId, pins: Pins) -> Hash {
-    self.push(Signed::sign(
-      by,
-      &Removal {
-        version: VERSION,
-        space: self.space,
-        member,
-        through_seq: u64::MAX,
-        authority,
-        pins,
-        reason: RemovalReason::Removed,
-        issued_at: 0,
-        signer: by.key_id(),
-      },
-    ))
+    let s = self.signer(by);
+    self.push(s.sign(&s.removal(authority, member, pins)))
   }
 
   pub fn depart(&mut self, member_key: Key, member: MemberId, authority: Hash, pins: Pins) -> Hash {
-    self.push(Signed::sign(
-      member_key,
-      &Departure {
-        version: VERSION,
-        space: self.space,
-        member,
-        through_seq: u64::MAX,
-        authority,
-        pins,
-        issued_at: 0,
-        signer: member_key.key_id(),
-      },
-    ))
+    let s = self.signer_as(member_key, member);
+    self.push(s.sign(&s.departure(authority, pins)))
   }
 
   /// A new log of `member`, delegated by `member_key` to `device`.
@@ -313,7 +267,7 @@ impl World {
       member,
       id: LogId(id),
       device,
-      tip: None,
+      writer: LogWriter::new(self.space, member, LogId(id)),
     };
     self.redelegate(member_key, &log, device);
     log
@@ -321,104 +275,100 @@ impl World {
 
   /// A delegation of an existing log, signed by `member_key`, to `device`.
   pub fn redelegate(&mut self, member_key: Key, log: &LogW, device: Key) -> Hash {
-    self.push(Signed::sign(
-      member_key,
-      &Delegation {
-        version: VERSION,
-        space: self.space,
-        member: log.member,
-        log: log.id,
-        device_bundle: device.public().clone(),
-        authority: self.genesis,
-        seq: 1,
-        issued_at: 0,
-        signer: member_key.key_id(),
-      },
-    ))
+    let s = self.signer_as(member_key, log.member);
+    self.push(s.sign(&s.delegation(log.id, device.public())))
   }
 
   pub fn revoke(&mut self, member_key: Key, log: &LogW, pin: Option<RecordHash>) -> Hash {
-    self.push(Signed::sign(
-      member_key,
-      &DeviceRevocation {
-        version: VERSION,
-        space: self.space,
-        member: log.member,
-        log: log.id,
-        pin,
-        authority: self.genesis,
-        reason: DeviceReason::Lost,
-        issued_at: 0,
-        signer: member_key.key_id(),
-      },
-    ))
+    let s = self.signer_as(member_key, log.member);
+    self.push(s.sign(&s.revocation(self.genesis, log.id, pin, DeviceReason::Lost)))
   }
 
   pub fn rotate(&mut self, member: MemberId, prev: Key, new: Key, rotation_seq: u64) -> Hash {
-    self.push(Signed::sign_rotation(
-      prev,
-      new,
-      &KeyRotation {
-        version: VERSION,
-        space: self.space,
-        member,
-        prev_key: prev.key_id(),
-        new_bundle: new.public().clone(),
-        rotation_seq,
-        authority: self.genesis,
-        issued_at: 0,
-      },
-    ))
+    self.rotate_with(member, prev, new, rotation_seq, vec![])
   }
 
-  /// The next entry of `log`, with its payload; not yet covered.
-  pub fn entry(&mut self, log: &mut LogW, roster: Hash, kind: u16, bytes: Vec<u8>) -> RecordHash {
-    self.entry_with(log, roster, kind, bytes, |_| {})
+  pub fn rotate_with(
+    &mut self,
+    member: MemberId,
+    prev: Key,
+    new: Key,
+    rotation_seq: u64,
+    pins: Pins,
+  ) -> Hash {
+    let s = self.signer_as(prev, member);
+    self.push(s.rotation(self.genesis, new, rotation_seq, pins))
   }
 
+  /// The same log as `log`, from the entry `at` on: a fork.
+  pub fn fork_at(&self, log: &LogW, at: RecordHash) -> LogW {
+    LogW {
+      writer: LogWriter::resume(at, &self.headers[&at]),
+      ..log.clone()
+    }
+  }
+
+  /// The same log ID with no entry, under another member.
+  pub fn log_as(&self, log: &LogW, member: MemberId) -> LogW {
+    LogW {
+      member,
+      writer: LogWriter::new(self.space, member, log.id),
+      ..log.clone()
+    }
+  }
+
+  /// The next entry of `log` as the crate's writer makes it, edited:
+  /// written whatever it then is, valid or not. Not yet covered.
   pub fn entry_with(
     &mut self,
     log: &mut LogW,
     roster: Hash,
     kind: u16,
-    bytes: Vec<u8>,
     edit: impl FnOnce(&mut Header),
   ) -> RecordHash {
     let payload = Payload {
       salt: self.fresh(),
-      bytes,
+      bytes: format!("entry {}", self.counter).into_bytes(),
     };
-    let mut header = Header {
-      version: 1,
-      space: self.space,
-      member: log.member,
-      log: log.id,
-      seq: log.tip.map_or(0, |(_, s)| s + 1),
-      prev: log.tip.map(|(h, _)| h),
-      roster,
-      after: vec![],
-      kind,
-      epoch: 0,
-      payload: payload.reference(),
-    };
+    let mut header = log.writer.draft(roster, kind, payload.reference());
     edit(&mut header);
     let bytes = header.encode();
     let hash = record_hash(&bytes);
-    log.tip = Some((hash, header.seq));
+    log.writer = LogWriter::resume(hash, &header);
     self.headers.insert(hash, header);
     self.items.push(Item::H(bytes));
-    self.items.push(Item::P(payload));
     hash
   }
 
-  pub fn post(&mut self, log: &mut LogW, roster: Hash) -> RecordHash {
-    let text = format!("post {}", self.counter).into_bytes();
-    self.entry(log, roster, kind::POST, text)
+  pub fn entry(&mut self, log: &mut LogW, roster: Hash, kind: u16) -> RecordHash {
+    self.entry_with(log, roster, kind, |_| {})
   }
 
-  /// A withdrawal, an erasure or a restore of `target`.
+  /// A contribution, by the crate's writer.
+  pub fn post(&mut self, log: &mut LogW, roster: Hash) -> RecordHash {
+    let payload = Payload {
+      salt: self.fresh(),
+      bytes: format!("post {}", self.counter).into_bytes(),
+    };
+    let w = log
+      .writer
+      .contribution(roster, kind::POST, payload.reference())
+      .expect("a post is written");
+    self.headers.insert(w.hash, w.header);
+    self.items.push(Item::H(w.bytes));
+    w.hash
+  }
+
+  /// A withdrawal, an erasure or a restore of `target` (or another act
+  /// naming it), by the crate's writer.
   pub fn act(&mut self, log: &mut LogW, roster: Hash, kind: u16, target: RecordHash) -> RecordHash {
-    self.entry(log, roster, kind, Act { target }.encode())
+    let w = log
+      .writer
+      .act(roster, kind, target)
+      .expect("an act is written");
+    self.headers.insert(w.hash, w.header);
+    self.items.push(Item::H(w.bytes));
+    w.hash
   }
 
   /// Signs the tip of `log`.
@@ -427,8 +377,10 @@ impl World {
   }
 
   pub fn checkpoint_by(&mut self, log: &LogW, device: Key) {
-    let hash = log.tip();
-    let c = Checkpoint::sign(device, hash, &self.headers[&hash]);
+    let c = log.writer.checkpoint(device).expect("an entry");
     self.items.push(Item::C(c));
   }
 }
+
+/// No payload reference at all, for a header made by hand.
+pub const NO_PAYLOAD: PayloadRef = PayloadRef::EMPTY;

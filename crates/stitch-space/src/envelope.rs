@@ -39,6 +39,15 @@ pub struct PayloadRef {
   pub len: u32,
 }
 
+impl PayloadRef {
+  /// No payload: what a withdrawal, an erasure and a restore carry. (Any
+  /// reference of length 0 is read as none; this is the one written.)
+  pub const EMPTY: PayloadRef = PayloadRef {
+    hash: [0; 32],
+    len: 0,
+  };
+}
+
 /// A content record's header (envelope §2). No time, author name or source
 /// is here: those are claims, in the payload, and no rule reads them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +65,10 @@ pub struct Header {
   /// Heads of other logs the writer had seen: a claim, at most `MAX_AFTER`.
   pub after: Vec<RecordHash>,
   pub kind: u16,
+  /// What an act names: for a withdrawal and an erasure the contribution,
+  /// for a restore the withdrawal. These three must have it; a
+  /// contribution has none.
+  pub target: Option<RecordHash>,
   /// 0 in v1.
   pub epoch: u32,
   pub payload: PayloadRef,
@@ -70,6 +83,9 @@ pub enum HeaderError {
   TooManyAfter,
   /// `prev` is none at 0 only.
   PrevAndSeq,
+  /// A contribution with a target; or a withdrawal, an erasure or a
+  /// restore without one, or with a payload.
+  Target,
 }
 
 impl Header {
@@ -80,20 +96,32 @@ impl Header {
   }
 
   /// The header in `bytes`, if they are one whole header of this version
-  /// within the limits. Its space, chain and roster are the view's to judge.
+  /// within the limits, an act naming what it must. Its space, chain and
+  /// roster are the view's to judge.
   pub fn decode(bytes: &[u8]) -> Result<Header, HeaderError> {
     if bytes.len() > MAX_HEADER {
       return Err(HeaderError::TooLarge);
     }
-    let h: Header = decode_exact(bytes).map_err(HeaderError::Decode)?;
-    if h.version != HEADER_VERSION {
-      return Err(HeaderError::Version(h.version));
+    // The version first: a later one may not decode as this one does, and
+    // is to wait, not to be refused (envelope §7, rule 1).
+    match postcard::take_from_bytes::<u16>(bytes) {
+      Ok((HEADER_VERSION, _)) => {}
+      Ok((v, _)) => return Err(HeaderError::Version(v)),
+      Err(e) => return Err(HeaderError::Decode(e.to_string())),
     }
+    let h: Header = decode_exact(bytes).map_err(HeaderError::Decode)?;
     if h.after.len() > MAX_AFTER {
       return Err(HeaderError::TooManyAfter);
     }
     if h.prev.is_none() != (h.seq == 0) {
       return Err(HeaderError::PrevAndSeq);
+    }
+    let shaped = match h.kind {
+      kind::WITHDRAW | kind::ERASE | kind::RESTORE => h.target.is_some() && h.payload.len == 0,
+      _ => h.class() != KindClass::Contribution || h.target.is_none(),
+    };
+    if !shaped {
+      return Err(HeaderError::Target);
     }
     Ok(h)
   }
@@ -134,29 +162,6 @@ impl Payload {
   /// Whether this is the payload `r` names, within the size limit.
   pub fn is(&self, r: &PayloadRef) -> bool {
     self.bytes.len() <= MAX_PAYLOAD && self.reference() == *r
-  }
-}
-
-/// What an author's act or an erasure names (kinds `WITHDRAW`, `ERASE`,
-/// `RESTORE`): the payload's bytes are this, in postcard.
-///
-/// envelope.md puts no target in the header and product.md §3 gives no
-/// encoding, so the view reads it from the payload: an act whose payload
-/// is not held has no effect yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Act {
-  /// For a withdrawal and an erasure, the contribution; for a restore,
-  /// the withdrawal.
-  pub target: RecordHash,
-}
-
-impl Act {
-  pub fn encode(&self) -> Vec<u8> {
-    postcard::to_stdvec(self).expect("an act serializes")
-  }
-
-  pub fn decode(bytes: &[u8]) -> Option<Act> {
-    decode_exact(bytes).ok()
   }
 }
 
@@ -204,17 +209,23 @@ impl Checkpoint {
   }
 
   /// A checkpoint of the log whose head is `head` (with the ID `hash`),
-  /// signed by the device bundle the log's delegation binds.
+  /// signed by a device bundle the log is delegated to.
   pub fn sign(device: &SecretBundle, hash: RecordHash, head: &Header) -> Checkpoint {
-    let body = CheckpointBody {
-      space: head.space,
-      member: head.member,
-      log: head.log,
-      seq: head.seq,
-      head: hash,
-      roster: head.roster,
-    };
-    let sig = device.sign(CHECKPOINT_DOMAIN, &Checkpoint::signed_bytes(&body));
+    Checkpoint::sign_body(
+      device,
+      &CheckpointBody {
+        space: head.space,
+        member: head.member,
+        log: head.log,
+        seq: head.seq,
+        head: hash,
+        roster: head.roster,
+      },
+    )
+  }
+
+  pub fn sign_body(device: &SecretBundle, body: &CheckpointBody) -> Checkpoint {
+    let sig = device.sign(CHECKPOINT_DOMAIN, &Checkpoint::signed_bytes(body));
     Checkpoint {
       space: body.space,
       member: body.member,
@@ -293,6 +304,7 @@ mod tests {
       roster: Hash([5; 32]),
       after: vec![RecordHash([6; 32]), RecordHash([7; 32])],
       kind: kind::POST,
+      target: None,
       epoch: 0,
       payload: PayloadRef {
         hash: [8; 32],
@@ -306,6 +318,15 @@ mod tests {
     let h = header();
     let bytes = h.encode();
     assert!(bytes.len() < 260, "{}", bytes.len());
+    let mut act = h.clone();
+    act.kind = kind::WITHDRAW;
+    act.target = Some(RecordHash([9; 32]));
+    act.payload.len = 0;
+    assert_eq!(
+      act.encode().len(),
+      bytes.len() + 32,
+      "a target is 32 bytes more"
+    );
     assert_eq!(Header::decode(&bytes).unwrap(), h);
     assert_eq!(
       record_hash(&bytes),
@@ -328,6 +349,29 @@ mod tests {
     let mut v = h.clone();
     v.version = 2;
     assert_eq!(Header::decode(&v.encode()), Err(HeaderError::Version(2)));
+    // Whatever follows the version of a later format.
+    assert_eq!(Header::decode(&[3, 0xff]), Err(HeaderError::Version(3)));
+    // A contribution names nothing; a withdrawal, an erasure and a restore
+    // name a record and carry no payload; other acts may name one.
+    let mut c = h.clone();
+    c.target = Some(RecordHash([9; 32]));
+    assert_eq!(Header::decode(&c.encode()), Err(HeaderError::Target));
+    for k in [kind::WITHDRAW, kind::ERASE, kind::RESTORE] {
+      let mut a = h.clone();
+      a.kind = k;
+      assert_eq!(Header::decode(&a.encode()), Err(HeaderError::Target));
+      a.target = Some(RecordHash([9; 32]));
+      assert_eq!(Header::decode(&a.encode()), Err(HeaderError::Target));
+      a.payload.len = 0;
+      assert!(Header::decode(&a.encode()).is_ok());
+    }
+    for k in [kind::DESIGNATE, kind::PROJECT, 70, 300] {
+      let mut a = h.clone();
+      a.kind = k;
+      assert!(Header::decode(&a.encode()).is_ok());
+      a.target = Some(RecordHash([9; 32]));
+      assert!(Header::decode(&a.encode()).is_ok());
+    }
     let mut many = h.clone();
     many.after = vec![RecordHash([9; 32]); MAX_AFTER + 1];
     assert_eq!(

@@ -11,6 +11,8 @@
 //! - `view`: `view`, the space as a pure function of the statements, the
 //!   logs and the checkpoints: which records stand, how they are marked,
 //!   what waits and what is refused.
+//! - `write`: what signs a space: statements with their fields and pins
+//!   as the rules read them, the next header of a log, its checkpoint.
 //!
 //! The same bytes in any order give the same space: that is the property
 //! the tests are built on (`tests/order.rs`).
@@ -27,12 +29,14 @@ mod ids;
 pub mod statement;
 pub mod trust;
 pub mod view;
+pub mod write;
 
 pub use envelope::{
-  Act, Checkpoint, Header, HeaderError, KindClass, Payload, PayloadRef, kind, record_hash,
+  Checkpoint, Header, HeaderError, KindClass, Payload, PayloadRef, kind, record_hash,
 };
 pub use ids::{LogId, MemberId, RecordHash, SpaceId};
 pub use statement::{Kind, Pins, Signed, found};
 pub use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId, SecretBundle};
 pub use trust::{Limits, Overflow, SpaceRoster, Status, evaluate, evaluate_with};
-pub use view::{ActMark, Content, Logs, Marks, Refused, View, Waiting, view, view_with};
+pub use view::{ActMark, Content, Marks, Refused, View, Waiting, view, view_with};
+pub use write::{LogWriter, Signer, Written};
