@@ -797,3 +797,192 @@ async fn multiple_concurrent_invites_and_matching_sas_for_both_sides() {
   bob.ep.shutdown().await;
   carol.ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn headless_storage_replica_bridges_two_offline_laptops_and_preserves_solo_status() {
+  let alice = TestNode::new().await;
+  let bob = TestNode::new().await;
+  let replica_dir = TempDir::new().expect("replica tempdir");
+  let replica = stitch_space_net::SpaceReplica::open(replica_dir.path(), Discovery::Local)
+    .await
+    .expect("open replica");
+
+  let (space, _, _) = alice.create_space("Alice");
+
+  // Invite the headless storage replica as a machine (storage=true, compute=false).
+  let storage_kind = stitch_space::MemberKind::Node {
+    storage: true,
+    compute: false,
+  };
+  let saw_machine = Arc::new(AtomicBool::new(false));
+  let saw_c = saw_machine.clone();
+  let approver: JoinApprover = Arc::new(move |cand: JoinCandidate| {
+    let flag = saw_c.clone();
+    Box::pin(async move {
+      assert_eq!(cand.kind, storage_kind);
+      assert!(cand.reads_existing_history);
+      assert!(!cand.is_second_member);
+      flag.store(true, Ordering::SeqCst);
+      JoinDecision::Admit { can_act: false }
+    })
+  });
+  let t_replica = stitch_space_net::create_invite_for_kind(
+    &alice.manager,
+    space,
+    "Game".into(),
+    "Alice".into(),
+    storage_kind,
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approver,
+  )
+  .unwrap();
+  let joined_space = replica
+    .join_space(&t_replica, "home-storage-box".into())
+    .await
+    .expect("replica join");
+  assert_eq!(joined_space, space);
+  assert!(saw_machine.load(Ordering::SeqCst));
+
+  // Admitting a machine did NOT end Alice's solo status: Alice can still solo-erase a mistake!
+  let mistake = alice.publish_post(&space, None, "accidental secret", vec![]);
+  alice.publish_act(&space, kind::ERASE, mistake);
+  {
+    let entry = alice.manager.space_entry(&space).unwrap();
+    let g = entry.lock().unwrap();
+    assert!(matches!(
+      g.store.read(&mistake).unwrap(),
+      Some(Reading::Erased { .. })
+    ));
+  }
+
+  // Now invite Bob (a person) and sync Alice's post to the replica, then Alice goes OFFLINE.
+  let t_bob = create_invite(
+    &alice.manager,
+    space,
+    "Game".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approve_all(false, Arc::new(AtomicBool::new(false))),
+  )
+  .unwrap();
+  bob.join_by_ticket(&t_bob.to_string(), "Bob").await;
+
+  let p_alice = alice.publish_post(&space, None, "From Alice before closing laptop", vec![]);
+  alice
+    .ep
+    .sync_peer(space, replica.addr(), &default_allowance())
+    .await
+    .expect("alice sync to replica");
+
+  // Alice shuts down (completely offline); Bob syncs ONLY with the replica!
+  let alice_dir = alice._dir;
+  let alice_manager = alice.manager;
+  alice.ep.shutdown().await;
+
+  bob
+    .ep
+    .sync_peer(space, replica.addr(), &default_allowance())
+    .await
+    .expect("bob sync with replica while alice offline");
+  {
+    let entry = bob.manager.space_entry(&space).unwrap();
+    let g = entry.lock().unwrap();
+    assert!(matches!(
+      g.store.read(&p_alice).unwrap(),
+      Some(Reading::Here(_))
+    ));
+  }
+
+  // Bob publishes a reply to the replica, then Bob goes OFFLINE too.
+  let p_bob = bob.publish_post(&space, None, "From Bob while Alice asleep", vec![]);
+  bob
+    .ep
+    .sync_peer(space, replica.addr(), &default_allowance())
+    .await
+    .expect("bob push to replica");
+  bob.ep.shutdown().await;
+
+  // Restart the replica from disk to prove persistence across reboots!
+  replica.shutdown().await;
+  let replica_restarted =
+    stitch_space_net::SpaceReplica::open(replica_dir.path(), Discovery::Local)
+      .await
+      .expect("reopen replica from disk");
+
+  // Alice comes back online and syncs ONLY with the restarted replica -> gets Bob's reply!
+  let alice_ep2 = SpacesEndpoint::bind(
+    alice_dir.path().join("identity/spaces-endpoint.key"),
+    Discovery::Local,
+    alice_manager.clone(),
+  )
+  .await
+  .expect("rebind alice");
+  alice_ep2
+    .sync_peer(space, replica_restarted.addr(), &default_allowance())
+    .await
+    .expect("alice sync with restarted replica");
+  {
+    let entry = alice_manager.space_entry(&space).unwrap();
+    let g = entry.lock().unwrap();
+    assert!(matches!(
+      g.store.read(&p_bob).unwrap(),
+      Some(Reading::Here(_))
+    ));
+  }
+
+  alice_ep2.shutdown().await;
+  replica_restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn compute_only_machine_is_refused_content_sync_on_space_protocol() {
+  let alice = TestNode::new().await;
+  let gpu_box = TestNode::new().await;
+
+  let (space, _, _) = alice.create_space("Alice");
+  let compute_only = stitch_space::MemberKind::Node {
+    storage: false,
+    compute: true,
+  };
+  let approver: JoinApprover = Arc::new(move |cand: JoinCandidate| {
+    Box::pin(async move {
+      assert_eq!(cand.kind, compute_only);
+      assert!(!cand.reads_existing_history);
+      JoinDecision::Admit { can_act: false }
+    })
+  });
+  let ticket = stitch_space_net::create_invite_for_kind(
+    &alice.manager,
+    space,
+    "Team".into(),
+    "Alice".into(),
+    compute_only,
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approver,
+  )
+  .unwrap();
+
+  let (_, gpu_id, _) = gpu_box
+    .join_by_ticket(&ticket.to_string(), "gpu-worker")
+    .await;
+  {
+    let entry = alice.manager.space_entry(&space).unwrap();
+    let g = entry.lock().unwrap();
+    assert_eq!(g.store.view().roster.members[&gpu_id].kind, compute_only);
+  }
+
+  // Compute-only node MUST be refused content sync on `stitch/space/1`.
+  assert!(
+    gpu_box
+      .ep
+      .connect_space(space, alice.ep.addr())
+      .await
+      .is_err()
+  );
+
+  alice.ep.shutdown().await;
+  gpu_box.ep.shutdown().await;
+}

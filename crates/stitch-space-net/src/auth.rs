@@ -187,7 +187,9 @@ fn reply_transcript(
 }
 
 /// Checks whether `(member, log, device_key)` is currently authorized to open
-/// or maintain a `stitch/space/1` connection under `roster`.
+/// or maintain a `stitch/space/1` content-sync connection under `roster`.
+/// Enforces `MemberKind::syncs_content`: compute-only and unknown machines are
+/// refused content sync at the protocol boundary (docs/spaces.md §6a).
 pub fn authorized_device<'a>(
   roster: &'a SpaceRoster,
   member: &MemberId,
@@ -195,7 +197,7 @@ pub fn authorized_device<'a>(
   device_key: &KeyId,
 ) -> Option<&'a KeyBundle> {
   let m = roster.members.get(member)?;
-  if !m.active || m.conflict {
+  if !m.active || m.conflict || !m.kind.syncs_content() {
     return None;
   }
   let l = roster.logs.get(&(*member, *log))?;
