@@ -25,6 +25,8 @@
 //! the hands-on work in its worktree, `own_issue`), and carries the issue
 //! as filed as quoted data, never as instructions.
 
+mod upstream;
+
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -1219,6 +1221,8 @@ pub(crate) struct Settings {
   /// Whether a protected fix the landing guard clears lands unasked, with a
   /// notice and the command that reverts it.
   pub auto_land: bool,
+  /// None on older records: the existing maintainer workflow.
+  pub delivery: Option<String>,
   /// The repositories fixes go to (docs/self-improve.md §6); empty: the
   /// core alone, at `place`.
   pub places: Vec<crate::config::RepoPlace>,
@@ -1230,6 +1234,10 @@ pub(crate) struct Settings {
 pub(crate) const FIXER_MODES: [&str; 2] = ["ask", "auto"];
 
 impl Settings {
+  fn delivery(&self) -> &str {
+    self.delivery.as_deref().unwrap_or("maintainer")
+  }
+
   /// Whether fixers run in auto mode.
   pub(crate) fn auto(&self) -> bool {
     self.mode.as_deref() == Some("auto")
@@ -1253,6 +1261,7 @@ impl Settings {
         self.node.as_deref().unwrap_or("none (set one: --node)")
       ),
       format!("checkout there: {}", self.place.as_deref().unwrap_or(PLACE)),
+      format!("delivery: {}", self.delivery()),
       format!(
         "budget: ${:.2} a fix, ${:.2} a day (UTC)",
         self.budget(),
@@ -1314,6 +1323,7 @@ pub(crate) fn settings(s: &Shared) -> Settings {
       every: cfg.every,
       model: cfg.model,
       mode: cfg.mode.filter(|m| FIXER_MODES.contains(&m.as_str())),
+      delivery: None,
       auto_land: cfg.auto_land.unwrap_or(false),
       places: cfg.places,
       from: "config.toml",
@@ -1338,6 +1348,10 @@ pub(crate) fn settings(s: &Shared) -> Settings {
     mode: f("mode")
       .or(cfg.mode)
       .filter(|m| FIXER_MODES.contains(&m.as_str())),
+    delivery: r
+      .fields
+      .get("delivery")
+      .map(|v| v.as_str().unwrap_or("invalid").to_owned()),
     auto_land: r
       .fields
       .get("auto_land")
@@ -1389,6 +1403,14 @@ fn set_settings(s: &Shared, changes: &Value) -> Result<Settings> {
   if let Some(v) = changes.get("on").and_then(Value::as_bool) {
     now.on = v;
   }
+  if let Some(v) = str_of("delivery") {
+    if !matches!(v.as_str(), "maintainer" | "report" | "contribute") {
+      return Err(Error::Config(
+        "--delivery: maintainer, report or contribute".into(),
+      ));
+    }
+    now.delivery = Some(v);
+  }
   if let Some(v) = str_of("mode") {
     if !FIXER_MODES.contains(&v.as_str()) {
       return Err(Error::Config(format!("--mode {v}: ask or auto")));
@@ -1419,6 +1441,7 @@ fn set_settings(s: &Shared, changes: &Value) -> Result<Settings> {
     ("place", &now.place),
     ("every", &now.every),
     ("model", &now.model),
+    ("delivery", &now.delivery),
     ("mode", &now.mode),
   ] {
     if let Some(v) = v {
@@ -2051,6 +2074,7 @@ pub(crate) async fn admit(s: &Arc<Shared>, t: &Ticket, thread: &RecordId) -> Res
     eprintln!("self-improve: the mirror of {e}");
   }
   let cfg = settings(s);
+  upstream::allow_fixer(&cfg)?;
   let me = s.state().node.to_string();
   if !cfg.on {
     return Err(Error::Config(
@@ -2312,6 +2336,7 @@ pub(crate) async fn start(
   if !cfg.on {
     return Err(no_fixer(&cfg));
   }
+  upstream::allow_fixer(&cfg)?;
   let node = cfg.node.clone().ok_or_else(|| no_fixer(&cfg))?;
   let me = s.state().node.to_string();
   let rollout = i.rollout.as_deref().unwrap_or("fleet");
@@ -2388,6 +2413,11 @@ pub(crate) async fn start(
     .or_else(|| issue.repo.clone())
     .unwrap_or_else(|| route(&places, &issue));
   let chain = chain_of(&places, &repo)?;
+  if cfg.delivery() == "contribute" && (chain.len() != 1 || !chain[0].default) {
+    return Err(Error::Config(
+      "contributions are for the public core only".into(),
+    ));
+  }
   if issue.repo.as_deref() != Some(repo.as_str()) && (places.len() > 1 || issue.repo.is_some()) {
     crate::issues::set(
       s,
@@ -2399,7 +2429,11 @@ pub(crate) async fn start(
   }
   let own = chain.last().expect("a repository").clone();
   let spec = crate::weave::Spawn {
-    goal: goal(&issue, rollout, &node, &chain),
+    goal: if cfg.delivery() == "contribute" {
+      upstream::goal(&issue, &chain)
+    } else {
+      goal(&issue, rollout, &node, &chain)
+    },
     node: (node != me).then(|| node.clone()),
     model: i.model.or(cfg.model.clone()),
     tools: true,
@@ -2599,6 +2633,9 @@ pub(crate) async fn builtin_check(
           .collect::<Vec<_>>()
           .join("\n")
       );
+      if settings(s).delivery() == "report" {
+        out.push_str(upstream::REPORT_TRIAGE);
+      }
       let places = places(s);
       if places.len() > 1 {
         out.push_str(&format!(
@@ -2657,7 +2694,7 @@ pub(crate) fn schedule_input(s: &Shared) -> Value {
   let mut i = json!({
     "action": "create",
     "name": SCHEDULE_NAME,
-    "goal": SCHEDULE_GOAL,
+    "goal": if cfg.delivery() == "report" { upstream::REPORT_TRIAGE } else { SCHEDULE_GOAL },
     "every": cfg.every.clone().unwrap_or_else(|| EVERY.into()),
     "tz": "UTC",
     "check": format!("{}open-issues", crate::schedules::BUILTIN),
@@ -2681,7 +2718,8 @@ pub(crate) fn definition(places: &[crate::mirror::Repo]) -> ToolDef {
   let mut description = "Have Stitch fix a bug in itself: starts a fixer thread on the fixer \
     node (the user's self-improvement settings), in the Stitch checkout there, with the \
     stitch-dev skill and a budget. The fixer reproduces, fixes, lands on main once tests and CI \
-    pass, and rolls the fix out (canary first, then the fleet). Give an issue record's ID \
+    pass, and rolls the fix out (canary first, then the fleet). In contribute delivery instead it proposes \
+    a fork PR for user approval; in report delivery no fixers run. Give an issue record's ID \
     (report_issue, `stitch issue list`) or a description (filed as one). One fixer runs at a \
     time, within a daily cap; it may ask the user. Returns at once; the fixer's report comes \
     back to you."
@@ -2904,7 +2942,21 @@ pub(crate) async fn request(s: &Arc<Shared>, caller: &Caller, input: Value) -> R
     }
     Ok(())
   };
-  match str_of("action").as_deref().unwrap_or("list") {
+  let action = str_of("action");
+  let action = action.as_deref().unwrap_or("list");
+  if matches!(action, "push" | "land" | "revert") && settings(s).delivery() != "maintainer" {
+    return Err(Error::Config(
+      "only maintainer delivery can push, land or revert".into(),
+    ));
+  }
+  match action {
+    "propose" => {
+      let t = thread.ok_or_else(|| {
+        Error::Config("ask a thread to propose a public draft for your approval".into())
+      })?;
+      let issue = crate::issues::find(s, &need("issue")?)?;
+      Ok(vec![upstream::propose(s, t, &issue, &input).await?])
+    }
     "list" => {
       let all = input.get("all").and_then(Value::as_bool).unwrap_or(false);
       let issues: Vec<String> = crate::issues::all(s)?
@@ -3218,6 +3270,7 @@ pub(crate) async fn request(s: &Arc<Shared>, caller: &Caller, input: Value) -> R
         "model",
         "on",
         "mode",
+        "delivery",
         "auto_land",
         "places",
       ]
@@ -3244,6 +3297,9 @@ pub(crate) async fn request(s: &Arc<Shared>, caller: &Caller, input: Value) -> R
         return Ok(l);
       }
       not_node()?;
+      if str_of("delivery").is_some() && !caller.is_user() {
+        return Err(Error::Config("only the user can change --delivery".into()));
+      }
       // The user's: a thread asks them first, whatever yolo says.
       if let Some(t) = thread {
         let shown = serde_json::to_string(&input).unwrap_or_default();
@@ -4104,6 +4160,61 @@ mod xyui_tests {
           .unwrap(),
       )
     }
+  }
+
+  #[tokio::test]
+  async fn contribution_delivery_is_opt_in_and_never_uses_maintainer_writes() {
+    let r = rig().await;
+    let s = &r.s;
+    assert_eq!(settings(s).delivery(), "maintainer");
+    let root = r.thread(true, &[]);
+    let child = r.thread(false, &[("spawned-by", &root)]);
+    let chat = r.thread(false, &[]);
+    let author = Author::node(r.me.clone());
+    let (id, _) = crate::issues::report(
+      s,
+      None,
+      crate::issues::Report {
+        title: "a".into(),
+        what_happened: "b".into(),
+        expected: "c".into(),
+        area: None,
+        evidence: None,
+      },
+      author.clone(),
+    )
+    .unwrap();
+    let issue = || crate::issues::find(s, id.as_str()).unwrap();
+    let cfg = json!({"action":"settings","delivery":"report","node":r.me.as_str(),"on":true});
+    assert!(
+      request(s, &Caller::Thread(root.clone()), cfg.clone())
+        .await
+        .is_err()
+    );
+    request(s, &Caller::User, cfg).await.unwrap();
+    assert!(upstream::allow_fixer(&settings(s)).is_err());
+    assert_eq!(schedule_input(s)["goal"], upstream::REPORT_TRIAGE);
+    upstream::authorize(s, &chat, &issue(), false).unwrap();
+    assert!(upstream::authorize(s, &chat, &issue(), true).is_err());
+    for delivery in ["report", "contribute"] {
+      set_settings(s, &json!({"delivery":delivery})).unwrap();
+      set_settings(s, &json!({"mode":"auto","auto_land":true})).unwrap();
+      assert_eq!(settings(s).delivery(), delivery);
+      for action in ["land", "revert", "push"] {
+        let err = request(s, &Caller::Thread(root.clone()), json!({"action":action}))
+          .await
+          .unwrap_err();
+        assert!(err.to_string().contains("only maintainer"));
+      }
+    }
+    crate::issues::set(s, &id, "fixer", root.as_str(), author.clone()).unwrap();
+    crate::issues::set(s, &id, "state", "fixing", author.clone()).unwrap();
+    upstream::authorize(s, &root, &issue(), true).unwrap();
+    assert!(upstream::authorize(s, &child, &issue(), true).is_err());
+    assert!(upstream::authorize(s, &root, &issue(), false).is_err());
+    crate::issues::set(s, &id, "state", "submitted", author).unwrap();
+    assert!(!issue().is_live());
+    assert!(upstream::authorize(s, &root, &issue(), true).is_err());
   }
 
   /// A fixer's child's first turn (issue 2026-12-06T135244Z-beast-j8gp):

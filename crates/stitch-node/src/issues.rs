@@ -8,9 +8,9 @@
 //! was seen in, a `thread` reference to the thread that filed it (whose
 //! transcript the fixer reads), and the report as its body (what
 //! happened, what was expected, the evidence). Its state is `set`s on it:
-//! `state` (`open`, `fixing`, `fixed`, `dropped`; none is `open`), `fixer`
-//! (the thread fixing it), `fix` (the commit), `note`. Records only: no
-//! GitHub issues (§4, 3).
+//! `state` (`open`, `fixing`, `fixed`, `dropped`, `submitted`; none is `open`), `fixer`
+//! (the thread fixing it), `fix` (the commit), `note`. Filing stays local;
+//! optional publication is a separate, reviewed draft (§7).
 
 use std::collections::BTreeSet;
 
@@ -36,7 +36,7 @@ const MAX_TITLE: usize = 120;
 const MAX_TEXT: usize = 8000;
 
 /// The states an issue goes through.
-pub(crate) const STATES: [&str; 4] = ["open", "fixing", "fixed", "dropped"];
+pub(crate) const STATES: [&str; 5] = ["open", "fixing", "fixed", "dropped", "submitted"];
 
 /// What `report_issue` takes.
 #[derive(Debug, Deserialize)]
