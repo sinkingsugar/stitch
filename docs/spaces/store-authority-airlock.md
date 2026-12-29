@@ -68,6 +68,15 @@ Counted per member and per space, on each node, before anything is fetched (the 
 
 Past a limit the node stops fetching from that member's logs, says so once, and goes on from the same place later. Nothing is refused for ever, so members still converge. These are each node's own; no member can raise another's.
 
+**Every bound is someone's, never the space's alone** (2026-12-29, from review, with large teams in mind). A bound all members share is one that any member can use up for the others. As built, 16,384 trust statements for the whole space: a plain member signs that many about their own devices, and from then on every statement is refused, the admin's removal of that member too (`tests/flood.rs`).
+
+- **Trust statements count against who signed them** (a route, against the member whose device it is). A plain member: 256, enough for dozens of devices over the years. An admin: 16,384. There is no bound on the whole besides, and they take nothing from the space's total for content. For a route only the newest of a log is kept.
+- **One member's excess touches only that member.** Past it their further statements are not taken; a departure always is. Two nodes may then hold different ones of theirs, and show that member's logs differently, until an admin removes them: the delegations of the logs the removal pins are always taken, others of theirs giving way. Then all agree again.
+- **The space's total is shared out when it is full:** the members who hold the most are stopped first, never one below an equal share. Eight members at 512 MiB fill 4 GiB, and the ninth must still be heard.
+- **A flooded log waits whole** (reading 41): the honest entries just before the flood wait with it, on nodes that had not fetched them. Accepted: it is the flooder's own log.
+
+**Entries past a removal's pins** (reading 44) are not offered to peers. They are kept 30 days, by the node's clock, for the user to look at, then dropped, headers and payloads. If a later roster entry widens the pins they are wanted again, and fetched from whoever has them: at least the admin who pinned them.
+
 ## 2. Authority
 
 ### 2.1 One function

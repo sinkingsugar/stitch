@@ -9,7 +9,9 @@ Status: **agreed by Opus, Gemini and GPT in the room, 2026-12-28; not built.** T
 
 A content record names the roster head it was written under. That is the only link between the planes.
 
-**A kind of statement this build does not know** must be carried, not choked on: the kind is a number on the wire, and an unknown one is kept within a small bound, passed on, given no effect, and said ("this space uses something newer"). As first built the kind is a closed enum, so one new statement would make a whole page of them undecodable for every older build. Ignoring is not always harmless (a new restriction unread shows more), which is why it is said.
+**A kind of statement this build does not know** must be carried, not choked on: the kind is a number on the wire, and an unknown one is kept, passed on, given no effect, and said ("this space uses something newer"). Ignoring is not always harmless (a new restriction unread shows more), which is why it is said.
+
+**It must still be possible to check who signed it (proposed, reading 39; with Gemini).** As built it is not: the signer is inside the body and the signing domain is the kind's name, neither known to an older build. So anyone can hand over any number of made-up ones and crowd out the real. Two changes, cheap only before the first space exists: the signer's key ID goes beside the kind, outside the body; and all statements sign `kind ‖ signer ‖ body` under one domain, the number keeping the kinds apart. Then an older build refuses what no member signed, and counts the rest against its signer like any other.
 
 ## 2. The header
 
