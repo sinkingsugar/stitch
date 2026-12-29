@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use fixture::{Fixture, LogBatch, MEMBERS};
 use stitch_space::engine::Work;
 use stitch_space::store::Error;
-use stitch_space::{Allowance, Batch, Caps, SpaceId, Store};
+use stitch_space::{Allowance, Batch, Caps, Local, SpaceId, Store};
 
 /// What the store is meant to do on a space of 50 members, 200 logs,
 /// 200,000 records and 2,000 statements.
@@ -64,6 +64,15 @@ fn roomy() -> Caps {
     kept_per_member: 64 << 30,
     space_total: 256 << 30,
     ..Caps::default()
+  }
+}
+
+/// What a node gives its stores: a secret, so that signatures verified
+/// once are not verified at every opening.
+fn local() -> Local {
+  Local {
+    secret: Some([0xbe; 32]),
+    index: None,
   }
 }
 
@@ -176,7 +185,7 @@ fn join(space: SpaceId, from: &Store, dir: &Path, row: &mut Row, word: &str) -> 
   let before = row.join_headers;
   reset_peak();
   let t0 = Instant::now();
-  let mut to = Store::join(dir, space, roomy()).unwrap();
+  let mut to = Store::join_with(dir, space, roomy(), local()).unwrap();
   let ((), _) = to
     .batch(|t| {
       t.ingest_statements(&from.statements())?;
@@ -283,7 +292,7 @@ fn run(records: usize, at: &Path) -> Row {
   );
   // The space, taken log by log as from its members: a batch a log.
   let (store, build) = timed(|| {
-    let mut store = Store::join(&dir, f.space, roomy()).unwrap();
+    let mut store = Store::join_with(&dir, f.space, roomy(), local()).unwrap();
     // In a batch, as a sync brings them: a call alone forces each file
     // to disk.
     store
@@ -319,9 +328,35 @@ fn run(records: usize, at: &Path) -> Row {
     store.work()
   );
   drop(store);
+  if std::env::var("SPACE_BENCH_KEEP").is_ok() {
+    // For the measurements in a process of their own (below): the space
+    // as built, and what the measured calls bring.
+    let kept = at.join(format!("kept-{records}"));
+    let _ = fs::remove_dir_all(&kept);
+    let ok = std::process::Command::new("cp")
+      .args(["-r", "--reflink=auto"])
+      .arg(&dir)
+      .arg(&kept)
+      .status()
+      .unwrap();
+    assert!(ok.success());
+    let more: Vec<Carried> = std::iter::once(&one)
+      .chain(&hundred)
+      .map(|b| {
+        (
+          b.member,
+          b.log,
+          b.headers.clone(),
+          b.payloads.clone(),
+          b.checkpoints.clone(),
+        )
+      })
+      .collect();
+    fs::write(kept.join("more"), postcard::to_stdvec(&more).unwrap()).unwrap();
+  }
 
   reset_peak();
-  let (mut store, open) = timed(|| Store::open(&dir, roomy()).unwrap());
+  let (mut store, open) = timed(|| Store::open_with(&dir, roomy(), local()).unwrap());
   row.open = open;
   let o = store.opened();
   assert!(!o.rebuilt && o.repaired == 0 && o.verified == 0, "{o:?}");
@@ -386,7 +421,7 @@ fn run(records: usize, at: &Path) -> Row {
   // The index made again from the files: what a lost or doubted index,
   // or one of another version, costs.
   fs::remove_file(dir.join("index.sqlite")).unwrap();
-  let (store, t) = timed(|| Store::open(&dir, roomy()).unwrap());
+  let (store, t) = timed(|| Store::open_with(&dir, roomy(), local()).unwrap());
   assert!(store.opened().rebuilt);
   row.rebuild = t;
   drop(store);
@@ -446,4 +481,148 @@ fn the_store_on_big_spaces() {
       r.flood_headers as f64 / 1048576.0,
     );
   }
+}
+
+type Carried = (
+  stitch_space::MemberId,
+  stitch_space::LogId,
+  Vec<(stitch_space::RecordHash, Vec<u8>)>,
+  Vec<(stitch_space::RecordHash, stitch_space::Payload)>,
+  Vec<stitch_space::Checkpoint>,
+);
+
+fn kept() -> std::path::PathBuf {
+  let records = std::env::var("SPACE_BENCH").unwrap_or_else(|_| "200000".into());
+  Path::new(env!("CARGO_TARGET_TMPDIR"))
+    .join("space-bench")
+    .join(format!("kept-{records}"))
+}
+
+/// Memory, in a process that did nothing else: a space kept by a run
+/// with `SPACE_BENCH_KEEP=1 SPACE_BENCH=200000` is opened, and takes one
+/// entry and then a hundred. (It leaves them there: keep the space again
+/// to measure again.)
+#[test]
+#[ignore = "a measurement: after a run that kept its space"]
+fn memory_of_an_opening_and_what_it_takes() {
+  let dir = kept();
+  let more: Vec<Carried> = postcard::from_bytes(&fs::read(dir.join("more")).unwrap()).unwrap();
+  let batches: Vec<LogBatch> = more
+    .into_iter()
+    .map(|(member, log, headers, payloads, checkpoints)| LogBatch {
+      member,
+      log,
+      headers,
+      payloads,
+      checkpoints,
+    })
+    .collect();
+  let (start, _) = rss();
+  let (mut store, open) = timed(|| Store::open_with(&dir, roomy(), local()).unwrap());
+  let (opened, _) = rss();
+  let (_, one) = timed(|| store.batch(|t| ingest(t, &batches[0])).unwrap());
+  let (_, hundred) = timed(|| {
+    store
+      .batch(|t| batches[1..].iter().try_for_each(|b| ingest(t, b)))
+      .unwrap()
+  });
+  let (now, peak) = rss();
+  eprintln!(
+    "a fresh process: {start} MiB before; opened in {} ({opened} MiB); +1 in {}, +100 in {}; {now} MiB resident, {peak} MiB at its peak",
+    ms(open),
+    ms(one),
+    ms(hundred)
+  );
+}
+
+/// Memory of a join in batches of 5,000 headers, in a process that did
+/// nothing else but open the store it takes from (whose own memory is
+/// said first).
+#[test]
+#[ignore = "a measurement: after a run that kept its space"]
+fn memory_of_a_join_in_batches() {
+  let dir = kept();
+  let from = Store::open_with(&dir, roomy(), local()).unwrap();
+  let (serving, _) = rss();
+  let at = dir.with_extension("joiner");
+  let _ = fs::remove_dir_all(&at);
+  let t0 = Instant::now();
+  let mut to = Store::join_with(&at, from.space(), roomy(), local()).unwrap();
+  to.batch(|t| {
+    t.ingest_statements(&from.statements())?;
+    for c in from.checkpoints() {
+      t.ingest_checkpoint(&c)?;
+    }
+    Ok(())
+  })
+  .unwrap();
+  let mut headers = 0usize;
+  loop {
+    let (taken, _) = to
+      .batch(|t| {
+        let mut taken = 0;
+        while taken < 5_000 {
+          let wanted = t.wanted_headers();
+          let mut got = 0;
+          for (member, log, hash) in &wanted {
+            let page = from.headers_from(*member, *log, *hash, 512);
+            got += t.ingest_headers(*member, *log, &page)?;
+            if taken + got >= 5_000 {
+              break;
+            }
+          }
+          if got == 0 {
+            break;
+          }
+          taken += got;
+        }
+        Ok(taken)
+      })
+      .unwrap();
+    if taken == 0 {
+      break;
+    }
+    headers += taken;
+  }
+  let judged = t0.elapsed();
+  let (after_headers, peak_headers) = rss();
+  let tips: Vec<_> = to
+    .tips()
+    .unwrap()
+    .iter()
+    .map(|t| (t.member, t.log, t.seq))
+    .collect();
+  to.set_backlog(&tips).unwrap();
+  let mut fetched = 0usize;
+  loop {
+    let plan = to.plan_some(&plenty(), 1000);
+    if plan.payloads.is_empty() {
+      break;
+    }
+    let (got, _) = to
+      .batch(|t| {
+        let mut got = 0;
+        for f in &plan.payloads {
+          match from.payload_for_peer(&f.record)? {
+            Some(p) => got += t.ingest_payload(f.record, &p)? as usize,
+            None => t.mark_unavailable(f.record)?,
+          }
+        }
+        Ok(got)
+      })
+      .unwrap();
+    if got == 0 {
+      break;
+    }
+    fetched += got;
+  }
+  let (now, peak) = rss();
+  eprintln!(
+    "a join in batches of 5,000 headers, a fresh process: the serving store {serving} MiB; {headers} headers in {} ({after_headers} MiB, peak {peak_headers} MiB); {fetched} payloads, all in {}; {now} MiB resident, {peak} MiB at its peak (both stores)",
+    ms(judged),
+    ms(t0.elapsed())
+  );
+  assert_eq!(to.counts().unwrap().0, from.counts().unwrap().0);
+  drop(to);
+  fs::remove_dir_all(&at).unwrap();
 }
