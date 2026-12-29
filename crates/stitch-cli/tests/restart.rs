@@ -542,3 +542,41 @@ fn a_client_starts_a_node_when_the_service_stays_down() {
     node.log()
   );
 }
+
+/// A client waits for the node it started as long as that one's process
+/// lives, however late it takes its lock (its binary read from a disk that
+/// stalls: issue dps4); it said "no node runs" after 10 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_waits_for_the_node_it_started() {
+  let node = Node::new("slowstart");
+  let slow = node.data.parent().unwrap().join("slow");
+  std::fs::write(
+    &slow,
+    format!(
+      "#!/bin/sh\nsleep 12\n{}='{}' exec '{}' \"$@\"\n",
+      support::NO_AGY.0,
+      support::NO_AGY.1,
+      node.exe.display()
+    ),
+  )
+  .unwrap();
+  use std::os::unix::fs::PermissionsExt;
+  std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+  let mut tries = 0;
+  let mut client = loop {
+    match stitch_node::client::Client::connect_or_start(&node.data, &slow).await {
+      // Just written: another test's fork may hold it open still.
+      Err(e) if e.to_string().contains("Text file busy") && tries < 100 => {
+        tries += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+      }
+      other => break other.unwrap_or_else(|e| panic!("{e}\n{}", node.log())),
+    }
+  };
+  let said = client.request(&stitch_node::api::Request::Status).await;
+  assert!(
+    matches!(said, Ok(stitch_node::api::Reply::Status { .. })),
+    "{said:?}"
+  );
+  assert_eq!(node.log().matches("serving").count(), 1, "{}", node.log());
+}

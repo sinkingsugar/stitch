@@ -3231,7 +3231,7 @@ fn probe(data: &Path) -> Result<std::fs::File> {
 /// and never created, so a caller that may not write the data directory
 /// (a sandboxed shell: `stitch node builds` in a fixer's) still sees the
 /// node; a lock file that is not there means no node.
-fn holder(data: &Path) -> Option<String> {
+pub(crate) fn holder(data: &Path) -> Option<String> {
   let mut f = std::fs::File::open(data.join("node.lock")).ok()?;
   match f.try_lock() {
     // Free: no node. Dropping the file releases the lock at once, but
