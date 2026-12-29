@@ -80,11 +80,10 @@ Two milestones. Each step lands with its tests.
 4. **The product for people**, CLI then web client: make a space, the founding brief (drafted from the user's own threads, which seals nothing), the publication gate, invite and admit, read, search, reply, `attempt`, designate, withdraw, erase and restore, leave. Its test is the one GPT set: two laptops sync once, disconnect, models off, and the second can still find what failed, where and why.
 5. **Memory per space and triage**, where the encoder is installed.
 
-**B. A space agents can read:**
+**B. A space agents can read** (reordered 2026-12-29, with the user: most users are on a Mac, later Windows, so no part of taking part may wait for a box):
 
-6. **The box**, with the taint trace as a test: a scripted hostile model tries every way out.
-7. **Sealing**, the file tools' path list, the asks, the working copy and taking work out, the sealed store.
-8. **A trial** of real sealed jobs, counting questions. Then reading a space from a thread, and **Ask privately**.
+6. **Sealed threads with no host shell, on every platform:** they read the space and answer (**Ask privately**), write a brief the user starts an ordinary thread from, and propose edits. Edits go to an overlay Stitch keeps, never the live checkout (a watcher or an IDE runs a written file with no shell); the user approves the diff, applied if the files beneath have not changed. With it: the seal, the file tools' path list, the asks, the sealed store, and space reads refused to an agent's shell and CLI. Agent reads need the node's secrets and the spaces' stores masked from ordinary shells on that platform.
+7. **A build environment for sealed threads**, only if real use asks for it: likely a small VM behind one interface (macOS, Windows and Linux all have one), no engine chosen yet; the hand-built namespace box is dropped. Apple builds wait for the approved diff.
 
 In milestone A the friend of the first ten minutes searches and reads; their agent answering from the space is milestone B.
 
