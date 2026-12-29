@@ -57,6 +57,8 @@ Contribution payloads may include project reference, claimed time, commit, attac
 
 ## 4. Publication is a separate action
 
+**Local CLI slice (2026-12-29).** The node refuses all space operations, even reads, to identified thread commands until sealing exists. This caller check is not isolation from unsandboxed processes or shells with access to the keys. `publish` asks at the terminal and binds the preview to the exact next log entry. Publishing another draft on the same log makes earlier approvals stale: review again. Retrying an already published draft returns its record rather than appending a duplicate.
+
 **Full standing history in v1.** Every member, including future admissions, may fetch all surviving content. No per-post ACL, private project channel or exception for a reply. Say this even to the founder publishing alone. Changing that contract needs a new review, not a silent policy migration.
 
 1. **Draft locally.** Default blank. For a founding brief, select sources explicitly in private context. Do not feed peer instructions into a private summariser. A space draft gets only that space by default. Importing private text is a separately approved copy, not permission to search a private thread. Keep drafts, source labels, approval records and staging blobs outside space sync and its serving index.
