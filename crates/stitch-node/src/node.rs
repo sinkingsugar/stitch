@@ -852,15 +852,6 @@ impl Shared {
             "{why}: threads were held for it long enough: stopping now, cutting {}",
             busy.join("; ")
           );
-          crate::detached::suspend_unresumed(&s).await;
-          // Their clients hear how they ended before the connection goes:
-          // else they give the message back, which its thread has.
-          for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if s.chats.load(Ordering::SeqCst) == 0 {
-              break;
-            }
-          }
           s.shut_down();
           return;
         }
@@ -4050,6 +4041,18 @@ async fn start_inner(
     if let Some(sock) = &sock {
       let _ = std::fs::remove_file(sock);
     }
+    // All clean exits, including SIGTERM, meet here. Give turns no start
+    // resumes their last write before aborting loops or sealing the store.
+    if personal {
+      crate::detached::suspend_unresumed(&shared).await;
+      // Let clients hear how their chats ended before the runtime goes.
+      for _ in 0..20 {
+        if shared.chats.load(Ordering::SeqCst) == 0 {
+          break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+      }
+    }
     shared.detached.abort_all().await;
     // What the loops stopped had written, sealed.
     for root in shared.state().roots() {
@@ -5909,7 +5912,10 @@ async fn chat_steered(
       // be written with an `interrupted` and nothing after it, a message
       // with no reply and no word why (issue …-4kvb). A suspension still
       // writes it, to be resumed.
-      _ if !compacted && steer.interrupted() && !steer.suspended() => {
+      _ if !compacted
+        && !steer.suspended()
+        && (steer.interrupted() || s.detached.is_stopping()) =>
+      {
         return Ok(Reply::Unsent);
       }
       _ => crate::heap::on_heap(|| chat::send(&ctx, input, &tools, &mut on_event)).await,

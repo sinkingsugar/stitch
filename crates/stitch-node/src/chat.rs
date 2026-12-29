@@ -246,6 +246,8 @@ struct SteerInner {
   /// Stopped because the app hosting the node is being suspended (iOS):
   /// the turn is to be resumed, not ended by the user.
   suspended: AtomicBool,
+  /// Unlike an app suspension, no successor will pick this turn up.
+  cutting: AtomicBool,
   stop: tokio::sync::Notify,
   /// The client that sent the message left (its connection closed).
   left: AtomicBool,
@@ -310,6 +312,9 @@ impl Steer {
       }
     }
     let pushed = match self.0.queue.lock().expect("steer lock").as_mut() {
+      // Under the same lock as take: a send either reaches the final
+      // step or is refused, never queued after that step drained it.
+      Some(_) if i.asker.is_some() && self.0.cutting.load(Ordering::SeqCst) => false,
       Some(q) => {
         q.push(i);
         true
@@ -376,6 +381,11 @@ impl Steer {
     self.interrupt();
   }
 
+  pub(crate) fn cut(&self) {
+    self.0.cutting.store(true, Ordering::SeqCst);
+    self.suspend();
+  }
+
   pub fn suspended(&self) -> bool {
     self.0.suspended.load(Ordering::SeqCst)
   }
@@ -409,7 +419,15 @@ impl Steer {
       .lock()
       .expect("steer lock")
       .as_mut()
-      .map(std::mem::take)
+      .map(|q| {
+        if self.0.cutting.load(Ordering::SeqCst) {
+          // Only accepted sends. Client typing and relayed chats are
+          // still theirs; notes and reports retain their own delivery.
+          q.extract_if(.., |i| i.asker.is_some()).collect()
+        } else {
+          std::mem::take(q)
+        }
+      })
       .unwrap_or_default();
     self
       .0
@@ -4048,6 +4066,24 @@ impl Run<'_> {
     Ok(())
   }
 
+  fn interrupt_step(
+    &mut self,
+    messages: &mut Vec<Message>,
+    events: &mut Vec<Event>,
+    on_event: &mut (dyn FnMut(ChatEvent) + Send),
+  ) -> Result<bool> {
+    let suspended = self.steer.as_ref().is_some_and(Steer::suspended);
+    if self
+      .steer
+      .as_ref()
+      .is_some_and(|s| s.0.cutting.load(Ordering::SeqCst))
+    {
+      self.weave_in(messages, events, on_event)?;
+    }
+    events.push(interrupted(suspended));
+    Ok(suspended)
+  }
+
   /// At a step boundary, while the node waits to restart into a new build
   /// past its notice (`Steer::hold_when`; docs/self-improve.md §3, 5): the
   /// loop waits here, all it has written, until the node stops it (it
@@ -4227,8 +4263,7 @@ impl Run<'_> {
         };
         let Some(response) = response else {
           // Stopped while the model wrote: what it wrote is not kept.
-          let suspended = self.steer.as_ref().is_some_and(Steer::suspended);
-          events.push(interrupted(suspended));
+          let suspended = self.interrupt_step(&mut messages, &mut events, on_event)?;
           last_segment = self.write_step(std::mem::take(&mut events))?;
           end = End::Interrupted;
           let why = if suspended { SUSPENDED } else { "interrupted" };
@@ -4630,10 +4665,7 @@ impl Run<'_> {
           native: None,
         }));
       }
-      let suspended = self.steer.as_ref().is_some_and(Steer::suspended);
-      if cut {
-        events.push(interrupted(suspended));
-      }
+      let suspended = cut && self.interrupt_step(&mut messages, &mut events, on_event)?;
       // The conversation's size after this step, its results in: what the
       // next step sends, which lists show (`Index::context_tokens`).
       if let Some(u) = events.iter_mut().find_map(|e| match e {

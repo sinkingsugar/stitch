@@ -2047,6 +2047,11 @@ pub(crate) async fn send_as(
   {
     return Ok((owner, Sent::Woven));
   }
+  // The cut may have closed the queue while we were sending. Do not
+  // turn a refused interjection into a new turn on the next start.
+  if interject && s.detached.is_stopping() {
+    return Err(Error::Config("the node is stopping".into()));
+  }
   if crate::detached::try_turn_with(
     s.clone(),
     thread.clone(),

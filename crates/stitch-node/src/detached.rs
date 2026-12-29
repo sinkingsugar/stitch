@@ -4617,7 +4617,7 @@ pub(crate) async fn suspend_unresumed(s: &Shared) {
       return;
     }
     for (_, steer) in ending.iter().filter(|(_, st)| !st.suspended()) {
-      steer.suspend();
+      steer.cut();
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
   }
