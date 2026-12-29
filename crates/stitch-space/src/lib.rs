@@ -1,6 +1,6 @@
 //! A space: a set of members and the records they publish to each other
-//! (design §2.38, docs/spaces.md). This is its first part, pure code with
-//! no storage and no network:
+//! (design §2.38, docs/spaces.md). No network and no node here: the rules
+//! as pure code, and a store on disk under them.
 //!
 //! - `envelope`: the content record. A header whose hash is the record's
 //!   ID, the payload under a salted hash, the checkpoint a device signs
@@ -11,6 +11,10 @@
 //! - `view`: `view`, the space as a pure function of the statements, the
 //!   logs and the checkpoints: which records stand, how they are marked,
 //!   what waits and what is refused.
+//! - `content`: what a contribution's payload holds.
+//! - `store`: a space on disk: what is held, each thing proven before it
+//!   is stored; the view as a cache; an index to search; what to fetch
+//!   within this node's limits. No network.
 //! - `write`: what signs a space: statements with their fields and pins
 //!   as the rules read them, the next header of a log, its checkpoint.
 //!
@@ -24,19 +28,23 @@
 //! types are this crate's, and the node's store is not reachable from it
 //! (`tests/graph.rs`).
 
+pub mod content;
 pub mod envelope;
 mod ids;
 pub mod statement;
+pub mod store;
 pub mod trust;
 pub mod view;
 pub mod write;
 
+pub use content::{Attachment, Post};
 pub use envelope::{
   Checkpoint, Header, HeaderError, KindClass, Payload, PayloadRef, kind, record_hash,
 };
 pub use ids::{LogId, MemberId, RecordHash, SpaceId};
 pub use statement::{Kind, Pins, Signed, found};
 pub use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId, SecretBundle};
+pub use store::{Allowance, Caps, Reading, Store};
 pub use trust::{Limits, Overflow, SpaceRoster, Status, evaluate, evaluate_with};
 pub use view::{ActMark, Content, Marks, Refused, View, Waiting, view, view_with};
 pub use write::{LogWriter, Signer, Written};

@@ -8150,9 +8150,12 @@ dependencies = [
  "blake3",
  "data-encoding",
  "postcard",
+ "rusqlite",
  "serde",
  "serde_json",
  "stitch-sig",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

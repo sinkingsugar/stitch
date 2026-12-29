@@ -230,6 +230,11 @@ pub struct SpaceRoster {
   /// empty: the space uses something newer, and what this build shows of
   /// it may lack a restriction it cannot read.
   pub newer: BTreeSet<Hash>,
+  /// The statements that count: valid entries and the batches they
+  /// name, well-formed admissions, removals, departures, delegations,
+  /// revocations and routes. What is neither here, nor rejected, nor
+  /// newer, waits for something not held (a roster head, a member).
+  pub used: BTreeSet<Hash>,
   history: History,
 }
 
@@ -924,6 +929,7 @@ pub fn evaluate_with<'s>(
       .collect()
   };
   let (astar, _) = chain.astar(&all);
+  let mut used: BTreeSet<Hash> = chain.entries.iter().map(|e| e.hash).collect();
   let founder = chain
     .entries
     .first()
@@ -978,6 +984,7 @@ pub fn evaluate_with<'s>(
       rejected.insert(bh, why);
       continue;
     }
+    used.insert(bh);
     let by = e.body.attributor();
     for (r, source) in items {
       let c = Content {
@@ -1013,6 +1020,7 @@ pub fn evaluate_with<'s>(
       rejected.insert(*h, "bad signature".into());
       continue;
     }
+    used.insert(*h);
     let c = Content {
       name: a.name.clone(),
       can_act: a.can_act,
@@ -1042,6 +1050,7 @@ pub fn evaluate_with<'s>(
       rejected.insert(*h, "not signed by an admin of its authority".into());
       continue;
     }
+    used.insert(*h);
     removals.entry(r.member).or_default().push(Cover {
       through_seq: r.through_seq,
       authority: ri,
@@ -1062,6 +1071,7 @@ pub fn evaluate_with<'s>(
       rejected.insert(*h, "not signed by the member's key".into());
       continue;
     }
+    used.insert(*h);
     departures.entry(d.member).or_default().push(Cover {
       through_seq: d.through_seq,
       authority: di,
@@ -1223,6 +1233,7 @@ pub fn evaluate_with<'s>(
       rejected.insert(*h, "bad signature".into());
       continue;
     }
+    used.insert(*h);
     bound
       .entry((d.member, d.log))
       .or_default()
@@ -1249,6 +1260,7 @@ pub fn evaluate_with<'s>(
       rejected.insert(*h, "not signed by the member's key".into());
       continue;
     }
+    used.insert(*h);
     let pins = r.pin.iter().map(|pin| (r.log, *pin)).collect();
     revoked.entry((r.member, r.log)).or_default().insert(pins);
   }
@@ -1269,6 +1281,7 @@ pub fn evaluate_with<'s>(
       rejected.insert(*h, "bad signature".into());
       continue;
     }
+    used.insert(*h);
     let hint = RouteHint {
       endpoint: r.endpoint,
       seq: r.seq,
@@ -1340,6 +1353,7 @@ pub fn evaluate_with<'s>(
     solo,
     rejected,
     newer,
+    used,
     history,
   })
 }
