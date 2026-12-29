@@ -21,3 +21,45 @@ Every change made the whole view again and rebuilt the whole index, and so did e
 | 200,000 | 5.6 s | 22.0 s | 141.4 s | 5.7 s | 5.5 ms | 450 MiB | 542 MiB | 196 MiB |
 
 "+1 entry" is a checkpoint, a header and its payload; "+100 entries" is here **without** their payloads, each of which cost a further 27 ms, 179 ms, 2.2 s and 5.7 s at the four sizes (a payload re-read every payload of the space). About 600 ms of every opening is the verification of the trust statements' signatures.
+
+## After: the view kept (`engine`), the index kept, batches
+
+Measured 2026-12-29 on the same machine (which other builds were loading at the time), release build, on the format with the signer beside the kind; about 1,950 trust statements. Every number is through the store's own calls, in batches as a sync session would make them.
+
+| records | open | +1 entry | +100 entries | a removal | another admin | search | on disk | built | index made again |
+|---|---|---|---|---|---|---|---|---|---|
+| 1,000 | 55 ms | 20 ms | 88 ms | 54 ms | 39 ms | 0.16 ms | 11 MiB | 3.2 s | 0.8 s |
+| 10,000 | 57 ms | 20 ms | 90 ms | 46 ms | 41 ms | 0.25 ms | 24 MiB | 5.9 s | 1.8 s |
+| 100,000 | 56 ms | 29 ms | 128 ms | 165 ms | 71 ms | 2.2 ms | 154 MiB | 35 s | 13 s |
+| 200,000 | 56 ms | 23 ms | 102 ms | 226 ms | 84 ms | 5.1 ms | 302 MiB | 62 s | 30 s |
+
+- **Open** does not grow with the history: it reads the trust statements (about 2,000 files), evaluates the roster with no signature verified again, and compares each log's files with what the index knows of them by name and length.
+- **+1 entry** and **+100 entries** (ten logs, ten entries each, with their checkpoints and payloads) do not grow with the history: one entry judged per entry, the acts along its target, one row of the search index. "+1 entry" is the first thing done after the opening and pays for it (statements prepared, pages read); a hundred entries are about a millisecond each. At 200k: 23 ms and 102 ms, against 22 s and 141 s (without payloads) before.
+- **A removal** judges that member's logs whole: 4 logs, a fiftieth of the space (20, 200, 2,000 and 4,000 entries), and the acts that depended on what fell. 226 ms at 200k, against 5.7 s.
+- **Another admin** is the fallback that judges every act of the space again (kinds 96–127: 14, 61, 623 and 1,200 of them), since what they are judged by changed: 84 ms at 200k, half of it the roster.
+- **The index made again** from the files (none, another version, or one found ahead of the files): 30 s at 200k. Not paid at an ordinary opening, nor after a crash between the files and the index, which takes in what the index did not know.
+- **Search** is SQLite's FTS5 over what stands and is shown, 20 results, a word one post in a hundred has.
+- **Memory** was not measured cleanly here: the process that measures also built the space, and its allocator keeps that (209 MiB resident at 200k, 86 MiB at 100k, 58 MiB at 10k). What the store itself holds: the statements and the roster, a 32 MiB page cache, and what one batch touches.
+
+### Joining
+
+A new member's node takes the whole space from one that has it: the statements, the checkpoints, every header from each tip back in pages of 512 (one batch), then the payloads `plan` names, the newest first, a thousand a batch.
+
+| records | a join | until the newest 1,000 are searched | header bytes | peak RSS | after a flooder was removed | its header bytes |
+|---|---|---|---|---|---|---|
+| 1,000 | 2.3 s | 2.3 s | 0.2 MiB | 49 MiB | 2.3 s | 0.2 MiB |
+| 10,000 | 4.1 s | 2.9 s | 1.7 MiB | 58 MiB | 4.4 s (+2,500 entries) | 2.1 MiB |
+| 100,000 | 30 s | 9.2 s | 17.2 MiB | 198 MiB | 34 s (+25,000) | 21.2 MiB |
+| 200,000 | 67 s | 15.5 s | 33.3 MiB | 322 MiB | 91 s (+50,000) | 41.4 MiB |
+
+- About 2 s of every join is the verification of the trust statements' signatures, once.
+- The headers of 200,000 records are 33 MiB (about 175 bytes each), taken and judged in 15 s; the rest is the payloads, one file each.
+- **Peak memory grows with the join** because all the headers are one batch here, held until its end. A node should join in batches of a log or of some thousands of headers: nothing in the store asks for one batch.
+- **After a flooder was removed** (a member who added a quarter again to the space in one log, removed with the pins of before): the newcomer is still handed the flood's headers, 8 MiB of them at 200k, because they are the only proof of the pinned entry below them (READINGS.md 48); none of its payloads. They are judged (refused, past the pins) and kept.
+
+### Where it still judges whole
+
+- A log that pins bound (its member removed or departed, its device revoked) is judged whole whenever anything of it changes.
+- A change of the roster judges whole the logs whose basis changed, and, when what the space's acts are judged by changed (heads, admins, admissions, demotions, the founder's pins), every standing act of the space.
+- In the order test's histories (72 histories, 432 deliveries, 6,442 batches, small logs full of pins and roster changes): 6,707 logs judged whole against 1,851 from a seq, and every act of the space judged again after 805 batches. In the 200k space above: 14 logs whole of 214 judged while building, and every act of the space twice.
+- `Store::view()` makes the whole `View` (every header read), and `Store::audit()` makes the view again from the files: both in proportion to the space, neither on any path above.

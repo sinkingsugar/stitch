@@ -2715,7 +2715,7 @@ impl Store {
   /// designations; for a withdrawal, its restores).
   pub fn naming(&self, target: &RecordHash, limit: usize) -> Result<Vec<RecordHash>> {
     self.hashes(
-      "SELECT hash FROM h WHERE target = ?1 AND st = 0 ORDER BY hash LIMIT ?2",
+      "SELECT hash FROM h INDEXED BY h_target WHERE target = ?1 AND st = 0 ORDER BY hash LIMIT ?2",
       &target.0,
       limit,
     )

@@ -528,7 +528,7 @@ impl Engine {
       // What was waiting for it: its children, in whatever log.
       let mut q = self
         .db
-        .prepare_cached("SELECT member, log, seq FROM h WHERE prev = ?1")?;
+        .prepare_cached("SELECT member, log, seq FROM h INDEXED BY h_prev WHERE prev = ?1")?;
       let rows = q.query_map(params![hash.0], |r| {
         Ok(((MemberId(r.get(0)?), LogId(r.get(1)?)), r.get::<_, i64>(2)?))
       })?;
@@ -794,7 +794,7 @@ impl Engine {
         let child: Option<i64> = self
           .db
           .prepare_cached(
-            "SELECT 1 FROM h WHERE prev = ?1 AND member = ?2 AND log = ?3 AND covered = 1 LIMIT 1",
+            "SELECT 1 FROM h INDEXED BY h_prev WHERE prev = ?1 AND member = ?2 AND log = ?3 AND covered = 1 LIMIT 1",
           )?
           .query_row(params![hash.0, key.0.0, key.1.0], |r| r.get(0))
           .optional()?;
@@ -1255,7 +1255,7 @@ impl Engine {
     // Two steps up along `target`, then two down: a restore names a
     // withdrawal, which names a contribution.
     let up = "SELECT t.id FROM h x JOIN h t ON t.hash = x.target WHERE x.id = ?1";
-    let down = "SELECT a.id FROM h x JOIN h a ON a.target = x.hash WHERE x.id = ?1 AND a.st = 0";
+    let down = "SELECT a.id FROM h x JOIN h a INDEXED BY h_target ON a.target = x.hash WHERE x.id = ?1 AND a.st = 0";
     let mut all = start.clone();
     let mut edge: Vec<i64> = start.into_iter().collect();
     for sql in [up, up, down, down] {
@@ -1352,7 +1352,7 @@ impl Engine {
       let erased: Option<i64> = self
         .db
         .prepare_cached(
-          "SELECT 1 FROM h WHERE target = ?1 AND kind = 98 AND st = 0 AND act = 0 LIMIT 1",
+          "SELECT 1 FROM h INDEXED BY h_target WHERE target = ?1 AND kind = 98 AND st = 0 AND act = 0 LIMIT 1",
         )?
         .query_row(params![a.row.hash.0], |r| r.get(0))
         .optional()?;
@@ -1362,8 +1362,8 @@ impl Engine {
         let hidden: Option<i64> = self
           .db
           .prepare_cached(
-            "SELECT 1 FROM h w WHERE w.target = ?1 AND w.kind = 64 AND w.st = 0 AND w.act = 0
-               AND NOT EXISTS (SELECT 1 FROM h r WHERE r.target = w.hash AND r.kind = 99
+            "SELECT 1 FROM h w INDEXED BY h_target WHERE w.target = ?1 AND w.kind = 64 AND w.st = 0 AND w.act = 0
+               AND NOT EXISTS (SELECT 1 FROM h r INDEXED BY h_target WHERE r.target = w.hash AND r.kind = 99
                                AND r.st = 0 AND r.act = 0)
              LIMIT 1",
           )?
@@ -1474,7 +1474,7 @@ impl Engine {
           let asked: Option<i64> = self
             .db
             .prepare_cached(
-              "SELECT 1 FROM h WHERE target = ?1 AND kind = 64 AND st = 0 AND act = 0 LIMIT 1",
+              "SELECT 1 FROM h INDEXED BY h_target WHERE target = ?1 AND kind = 64 AND st = 0 AND act = 0 LIMIT 1",
             )?
             .query_row(params![t.0], |r| r.get(0))
             .optional()?;
@@ -1626,10 +1626,10 @@ impl Engine {
   /// not restored) or erased.
   fn by(&self, hash: &RecordHash, erased: bool) -> Result<BTreeSet<RecordHash>> {
     let sql = if erased {
-      "SELECT hash FROM h WHERE target = ?1 AND kind = 98 AND st = 0 AND act = 0"
+      "SELECT hash FROM h INDEXED BY h_target WHERE target = ?1 AND kind = 98 AND st = 0 AND act = 0"
     } else {
-      "SELECT w.hash FROM h w WHERE w.target = ?1 AND w.kind = 64 AND w.st = 0 AND w.act = 0
-         AND NOT EXISTS (SELECT 1 FROM h r WHERE r.target = w.hash AND r.kind = 99
+      "SELECT w.hash FROM h w INDEXED BY h_target WHERE w.target = ?1 AND w.kind = 64 AND w.st = 0 AND w.act = 0
+         AND NOT EXISTS (SELECT 1 FROM h r INDEXED BY h_target WHERE r.target = w.hash AND r.kind = 99
                          AND r.st = 0 AND r.act = 0)"
     };
     let mut q = self.db.prepare_cached(sql)?;

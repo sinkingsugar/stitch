@@ -126,6 +126,8 @@ pub struct Synced {
   pub member: MemberLine,
   /// Records' contents that came in.
   pub records: usize,
+  /// Nothing was left behind (a limit, something it did not have).
+  pub complete: bool,
   pub error: Option<String>,
 }
 
@@ -580,13 +582,13 @@ async fn others(
 }
 
 /// Syncs `space`, both ways, with one device: how many records' contents
-/// came in.
+/// came in, and whether that was all there is.
 async fn sync_with(
   spaces: &Spaces,
   ep: &SpacesEndpoint,
   space: SpaceId,
   endpoint: [u8; 32],
-) -> std::result::Result<usize, String> {
+) -> std::result::Result<(usize, bool), String> {
   let hint = spaces
     .net
     .hints
@@ -598,12 +600,9 @@ async fn sync_with(
       endpoint,
       addrs: vec![],
     });
-  let done = async {
-    let allowance = spaces.manager.responder_allowance(&space);
-    ep.sync_peer(space, hint.to_addr()?, &allowance).await
-  };
+  let done = async { ep.sync_peer_tracked(space, hint.to_addr()?).await };
   match tokio::time::timeout(PEER_TIME, done).await {
-    Ok(Ok(r)) => Ok(r.payloads_in),
+    Ok(Ok(r)) => Ok((r.payloads_in, r.complete)),
     Ok(Err(e)) => Err(e.to_string()),
     Err(_) => Err("no answer in time".into()),
   }
@@ -650,9 +649,11 @@ pub(crate) async fn sync(spaces: &Arc<Spaces>, place: &Place, space: &str) -> Re
     let ep = &ep;
     async move {
       let done = sync_with(spaces, ep, id, endpoint).await;
+      let (records, complete) = *done.as_ref().unwrap_or(&(0, false));
       Synced {
         member,
-        records: *done.as_ref().unwrap_or(&0),
+        records,
+        complete,
         error: done.err(),
       }
     }

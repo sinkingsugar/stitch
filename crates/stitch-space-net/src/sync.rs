@@ -1,19 +1,27 @@
 //! `stitch/space/1` bidirectional sync session and pre-removal `Tips` sweep
-//! (docs/spaces/identity-protocol-memory.md §1.5, §3.3; review-net.md Findings 1, 4, 10, 13).
+//! (docs/spaces/identity-protocol-memory.md §1.5, §3.3).
 //!
 //! Order on every pull pass:
 //! 1. Trust statements first (XOR fingerprint fast-path, else paged hash diff
-//!    and paged statement transfer ordered Authority/Batch -> Removal/Departure
-//!    -> Admission -> Delegation -> Route/unknown; Finding 4).
-//! 2. Paged log tips (checkpoints).
+//!    and page-by-page statement ingest ordered Authority/Batch ->
+//!    Removal/Departure -> Admission -> Delegation -> Route/unknown).
+//! 2. Paged log tips (checkpoints) ingested page-by-page.
 //! 3. Reverse headers from newest checkpoint back along `prev` (zero
 //!    unauthenticated buffering).
 //! 4. Payloads planned by `Store::plan(&allowance)` (backlog newest-first,
-//!    new entries within daily per-member limits; withdrawn/erased skipped).
+//!    new entries within daily per-member limits; non-backlog bytes deducted
+//!    from `SpaceManager`'s persistent `DailyAllowance`).
 //! 5. Space-scoped resumable blobs (`GetSpaceBlobAt`, streamed via
-//!    `Store::open_blob` without reading whole files into RAM; Finding 13).
+//!    `Store::open_blob` without reading whole files into RAM).
 //! 6. `SyncFrame::Flip` flips roles on the same stream so the responder pulls
-//!    from the dialer too (two-way sync over one connection; Finding 1).
+//!    from the dialer too (two-way sync over one connection).
+//!
+//! Error semantics:
+//! - Hard local errors (`StoreError::Io`, `Index`, `Corrupt`) and unexpected
+//!   stream drops abort and return `Err(...)` (never falsely reporting success).
+//! - Expected per-member caps (`StoreError::Limit`) and invalid peer items
+//!   (`StoreError::Refused`, `Overflow`) are counted in `SyncReport` and mark
+//!   `report.complete = false` without halting sync of other members.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -22,6 +30,7 @@ use std::time::{Duration, Instant};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use stitch_sig::Hash;
 use stitch_space::statement::Kind;
+use stitch_space::store::Error as StoreError;
 use stitch_space::{Allowance, Checkpoint, LogId, MemberId, Pins, RecordHash, Signed, SpaceId};
 
 use crate::auth::{PeerAuth, authorized_device};
@@ -45,7 +54,7 @@ pub fn default_allowance() -> Allowance {
   }
 }
 
-/// Stateful per-member daily new-payload allowance tracker (Finding 10).
+/// Stateful per-member daily new-payload allowance tracker.
 /// Accrues `daily_bytes` per 24h while away (up to 60 days), and deducts
 /// bytes as new (non-backlog) payloads arrive across sync sessions.
 #[derive(Clone, Debug)]
@@ -118,11 +127,35 @@ pub struct SyncReport {
   pub payloads_in: usize,
   pub blobs_in: usize,
   pub missing_payloads: Vec<RecordHash>,
+  /// Items deferred because a per-member or space quota was reached.
+  pub limit_hits: usize,
+  /// Invalid/refused items skipped from the peer (never fatal local I/O errors).
+  pub refused_items: usize,
+  /// True only when no items were missing, capped, or refused on this pass.
+  pub complete: bool,
 }
 
-/// Priority ordering for trust statements (Finding 4): roster entries and
-/// removals always ship before delegations and routes so removals converge
-/// even under flood.
+/// Classifies a `stitch_space::store::Error`: hard local failures propagate
+/// immediately as `Err(Error::Store(...))`; expected limits and peer refusals
+/// are recorded on `report` so other members keep syncing.
+fn classify_store_error(err: StoreError, report: &mut SyncReport) -> Result<()> {
+  match err {
+    StoreError::Limit(_) => {
+      report.limit_hits += 1;
+      Ok(())
+    }
+    StoreError::Refused(_) | StoreError::Overflow(_) => {
+      report.refused_items += 1;
+      Ok(())
+    }
+    StoreError::Io { .. } | StoreError::Index(_) | StoreError::Corrupt(_) => {
+      Err(Error::Store(err.to_string()))
+    }
+  }
+}
+
+/// Priority ordering for trust statements: roster entries and removals always
+/// ship before delegations and routes so removals converge even under flood.
 fn statement_priority(s: &Signed) -> u8 {
   match s.kind() {
     Some(Kind::Authority | Kind::Batch) => 0,
@@ -208,20 +241,42 @@ async fn send_statements_paged(send: &mut SendStream, mut stmts: Vec<Signed>) ->
   Ok(())
 }
 
-async fn read_statements_paged(recv: &mut RecvStream) -> Result<Vec<Signed>> {
-  let mut out = Vec::new();
-  for _ in 0..MAX_SYNC_PAGES {
-    let SyncFrame::TrustStatementsPage { statements, more } =
-      read_frame(recv, MAX_SYNC_FRAME).await?
-    else {
-      return Err(Error::Protocol("expected TrustStatementsPage".into()));
+/// Streams incoming `TrustStatementsPage` frames and ingests each page into
+/// `store` incrementally (never accumulating all pages in RAM at once).
+async fn recv_and_ingest_statements_paged(
+  recv: &mut RecvStream,
+  entry: &std::sync::Mutex<crate::SpaceEntry>,
+  first: Option<(Vec<Signed>, bool)>,
+  report: &mut SyncReport,
+) -> Result<()> {
+  let mut pages_seen = 0usize;
+  let mut next_first = first;
+  loop {
+    pages_seen += 1;
+    if pages_seen > MAX_SYNC_PAGES {
+      return Err(Error::Protocol("too many trust statement pages".into()));
+    }
+    let (statements, more) = match next_first.take() {
+      Some(pair) => pair,
+      None => match read_frame::<SyncFrame>(recv, MAX_SYNC_FRAME).await? {
+        SyncFrame::TrustStatementsPage { statements, more } => (statements, more),
+        _ => return Err(Error::Protocol("expected TrustStatementsPage".into())),
+      },
     };
-    out.extend(statements);
+    if !statements.is_empty() {
+      let mut g = entry.lock().expect("lock");
+      match g.store.ingest_statements(&statements) {
+        Ok(ing) => {
+          report.statements_in += ing.kept;
+          report.refused_items += ing.rejected.len();
+        }
+        Err(e) => classify_store_error(e, report)?,
+      }
+    }
     if !more {
-      return Ok(out);
+      return Ok(());
     }
   }
-  Err(Error::Protocol("too many trust statement pages".into()))
 }
 
 async fn send_checkpoints_paged(send: &mut SendStream, checkpoints: Vec<Checkpoint>) -> Result<()> {
@@ -252,26 +307,48 @@ async fn send_checkpoints_paged(send: &mut SendStream, checkpoints: Vec<Checkpoi
   Ok(())
 }
 
-async fn read_checkpoints_paged(recv: &mut RecvStream) -> Result<Vec<Checkpoint>> {
-  let mut out = Vec::new();
-  for _ in 0..MAX_SYNC_PAGES {
-    let SyncFrame::LogSummaryPage { checkpoints, more } = read_frame(recv, MAX_SYNC_FRAME).await?
-    else {
-      return Err(Error::Protocol("expected LogSummaryPage".into()));
+/// Streams incoming `LogSummaryPage` frames and ingests each page's
+/// checkpoints incrementally.
+async fn recv_and_ingest_checkpoints_paged(
+  recv: &mut RecvStream,
+  entry: &std::sync::Mutex<crate::SpaceEntry>,
+  first: Option<(Vec<Checkpoint>, bool)>,
+  report: &mut SyncReport,
+) -> Result<()> {
+  let mut pages_seen = 0usize;
+  let mut next_first = first;
+  loop {
+    pages_seen += 1;
+    if pages_seen > MAX_SYNC_PAGES {
+      return Err(Error::Protocol("too many checkpoint pages".into()));
+    }
+    let (checkpoints, more) = match next_first.take() {
+      Some(pair) => pair,
+      None => match read_frame::<SyncFrame>(recv, MAX_SYNC_FRAME).await? {
+        SyncFrame::LogSummaryPage { checkpoints, more } => (checkpoints, more),
+        _ => return Err(Error::Protocol("expected LogSummaryPage".into())),
+      },
     };
-    out.extend(checkpoints);
+    if !checkpoints.is_empty() {
+      let mut g = entry.lock().expect("lock");
+      for c in &checkpoints {
+        match g.store.ingest_checkpoint(c) {
+          Ok(true) => report.checkpoints_in += 1,
+          Ok(false) => {}
+          Err(e) => classify_store_error(e, report)?,
+        }
+      }
+    }
     if !more {
-      return Ok(out);
+      return Ok(());
     }
   }
-  Err(Error::Protocol("too many checkpoint pages".into()))
 }
 
 /// Responder loop for one sync stream on an authenticated `stitch/space/1`
 /// connection. Re-checks peer authorization before serving each frame.
-/// If the initiator sends `SyncFrame::Flip` (and `allow_flip` is true), the
-/// responder flips roles and pulls from the initiator on the same stream
-/// (Finding 1).
+/// Only returns `Ok(())` on an explicit `SyncFrame::Done` or clean `Flip`
+/// completion—never swallowing stream drops or local store errors.
 pub async fn serve_sync_stream(
   manager: &SpaceManager,
   peer: &PeerAuth,
@@ -280,11 +357,9 @@ pub async fn serve_sync_stream(
   allow_flip: bool,
 ) -> Result<()> {
   let space = peer.space;
+  let mut sink_report = SyncReport::default();
   loop {
-    let req: SyncFrame = match read_frame(recv, MAX_SYNC_FRAME).await {
-      Ok(f) => f,
-      Err(_) => return Ok(()),
-    };
+    let req: SyncFrame = read_frame(recv, MAX_SYNC_FRAME).await?;
 
     // Re-check authorization on every request so a freshly ingested removal
     // or device revocation stops serving immediately.
@@ -341,27 +416,21 @@ pub async fn serve_sync_stream(
         send_statements_paged(send, to_send).await?;
       }
       SyncFrame::TrustStatementsPage { statements, more } => {
-        let mut all = statements;
-        if more {
-          all.extend(read_statements_paged(recv).await?);
-        }
-        if !all.is_empty() {
-          let mut g = entry.lock().expect("lock");
-          let _ = g.store.ingest_statements(&all);
-        }
+        recv_and_ingest_statements_paged(recv, &entry, Some((statements, more)), &mut sink_report)
+          .await?;
         manager.enforce_cutoffs(&space);
         write_frame(send, &SyncFrame::TrustMatch, MAX_SYNC_FRAME).await?;
       }
       SyncFrame::LogSummaryPage { checkpoints, more } => {
-        let mut peer_cps = checkpoints;
-        if more {
-          peer_cps.extend(read_checkpoints_paged(recv).await?);
-        }
+        recv_and_ingest_checkpoints_paged(
+          recv,
+          &entry,
+          Some((checkpoints, more)),
+          &mut sink_report,
+        )
+        .await?;
         let local_checkpoints = {
-          let mut g = entry.lock().expect("lock");
-          for c in &peer_cps {
-            let _ = g.store.ingest_checkpoint(c);
-          }
+          let g = entry.lock().expect("lock");
           g.store.checkpoints()
         };
         send_checkpoints_paged(send, local_checkpoints).await?;
@@ -382,29 +451,38 @@ pub async fn serve_sync_stream(
       SyncFrame::GetPayloads(hashes) => {
         let payloads = {
           let g = entry.lock().expect("lock");
-          hashes
-            .into_iter()
-            .take(MAX_PAYLOADS_BATCH)
-            .map(|h| {
-              let p = g.store.payload_for_peer(&h).ok().flatten();
-              (h, p)
-            })
-            .collect()
+          let mut out = Vec::with_capacity(hashes.len().min(MAX_PAYLOADS_BATCH));
+          for h in hashes.into_iter().take(MAX_PAYLOADS_BATCH) {
+            let p = g
+              .store
+              .payload_for_peer(&h)
+              .map_err(|e| Error::Store(e.to_string()))?;
+            out.push((h, p));
+          }
+          out
         };
         write_frame(send, &SyncFrame::Payloads(payloads), MAX_SYNC_FRAME).await?;
       }
       SyncFrame::GetSpaceBlobAt { hash, offset } => {
-        // Streaming read via `Store::open_blob` (Finding 13): strictly serves
-        // from `<data>/spaces/<space>/blobs/` without reading whole files per chunk.
+        // Streaming read via `Store::open_blob`: strictly serves from
+        // `<data>/spaces/<space>/blobs/` without reading whole files per chunk.
         let resp = {
           let g = entry.lock().expect("lock");
-          match g.store.open_blob(&hash).ok().flatten() {
+          match g
+            .store
+            .open_blob(&hash)
+            .map_err(|e| Error::Store(e.to_string()))?
+          {
             Some((mut file, total)) => {
               let start = offset.min(total);
               let mut chunk = Vec::new();
-              if file.seek(SeekFrom::Start(start)).is_ok() {
-                let _ = file.take(BLOB_CHUNK as u64).read_to_end(&mut chunk);
-              }
+              file
+                .seek(SeekFrom::Start(start))
+                .map_err(|e| Error::Io(e.to_string()))?;
+              file
+                .take(BLOB_CHUNK as u64)
+                .read_to_end(&mut chunk)
+                .map_err(|e| Error::Io(e.to_string()))?;
               SyncFrame::SpaceBlob {
                 hash,
                 total: Some(total),
@@ -432,9 +510,10 @@ pub async fn serve_sync_stream(
         write_frame(send, &SyncFrame::MemberTips(tips), MAX_SYNC_FRAME).await?;
       }
       SyncFrame::Flip if allow_flip => {
-        // Finding 1: now responder pulls from the dialer over this same stream.
-        let allowance = manager.responder_allowance(&space);
-        let _ = pull_from_peer(send, recv, manager, space, &allowance).await?;
+        // Responder pulls from the dialer over this same stream, spending from
+        // its persistent per-member daily allowance.
+        let allowance = manager.allowance_snapshot(&space);
+        pull_from_peer(send, recv, manager, space, &allowance).await?;
         write_frame(send, &SyncFrame::Done, MAX_SYNC_FRAME).await?;
         let _ = send.finish();
         return Ok(());
@@ -462,7 +541,7 @@ async fn pull_from_peer(
   let mut report = SyncReport::default();
   let entry = manager.space_entry(&space)?;
 
-  // ---- 1. Trust plane (first, paged, removals/authorities first) ----------
+  // ---- 1. Trust plane (first, paged, ingested page-by-page) ---------------
   let (local_hashes, local_fp) = {
     let g = entry.lock().expect("lock");
     let hashes: Vec<Hash> = g.store.statements().iter().map(|s| s.hash()).collect();
@@ -487,15 +566,7 @@ async fn pull_from_peer(
       }
       send_hashes_paged(send, local_hashes, false).await?;
       let want = read_hashes_paged(recv, true).await?;
-      let incoming = read_statements_paged(recv).await?;
-      if !incoming.is_empty() {
-        let mut g = entry.lock().expect("lock");
-        let ing = g
-          .store
-          .ingest_statements(&incoming)
-          .map_err(|e| Error::Store(e.to_string()))?;
-        report.statements_in += ing.kept;
-      }
+      recv_and_ingest_statements_paged(recv, &entry, None, &mut report).await?;
       manager.enforce_cutoffs(&space);
       if !want.is_empty() {
         let to_send: Vec<Signed> = {
@@ -508,7 +579,10 @@ async fn pull_from_peer(
             .collect()
         };
         send_statements_paged(send, to_send).await?;
-        let _ack: SyncFrame = read_frame(recv, MAX_SYNC_FRAME).await?;
+        let ack: SyncFrame = read_frame(recv, MAX_SYNC_FRAME).await?;
+        if !matches!(ack, SyncFrame::TrustMatch) {
+          return Err(Error::Protocol("expected TrustMatch ack".into()));
+        }
       }
     }
     _ => {
@@ -518,21 +592,13 @@ async fn pull_from_peer(
     }
   }
 
-  // ---- 2. Log tips (paged checkpoints) ------------------------------------
+  // ---- 2. Log tips (paged checkpoints, ingested page-by-page) -------------
   let local_checkpoints = {
     let g = entry.lock().expect("lock");
     g.store.checkpoints()
   };
   send_checkpoints_paged(send, local_checkpoints).await?;
-  let peer_checkpoints = read_checkpoints_paged(recv).await?;
-  {
-    let mut g = entry.lock().expect("lock");
-    for c in &peer_checkpoints {
-      if g.store.ingest_checkpoint(c).unwrap_or(false) {
-        report.checkpoints_in += 1;
-      }
-    }
-  }
+  recv_and_ingest_checkpoints_paged(recv, &entry, None, &mut report).await?;
 
   // ---- 3. Reverse headers (newest-to-oldest, zero unauthenticated buffer) -
   let mut tried_headers: HashSet<(MemberId, LogId, RecordHash)> = HashSet::new();
@@ -574,7 +640,8 @@ async fn pull_from_peer(
           report.headers_in += n;
           progressed = true;
         }
-        Ok(_) | Err(_) => {}
+        Ok(_) => {}
+        Err(e) => classify_store_error(e, &mut report)?,
       }
     }
     if !progressed {
@@ -582,63 +649,80 @@ async fn pull_from_peer(
     }
   }
 
-  // ---- 4. Payloads (planned by Store::plan: backlog first, then new) ------
+  // ---- 4. Payloads (planned by Store::plan; non-backlog bytes spent) ------
   let plan = {
     let g = entry.lock().expect("lock");
     g.store.plan(allowance)
   };
-  // What is new counts against its author's day; the backlog does not.
-  let news: HashMap<RecordHash, (MemberId, u64)> = plan
+  if plan.full || !plan.over.is_empty() {
+    report.limit_hits += plan.over.len() + usize::from(plan.full);
+  }
+  let fetch_meta: HashMap<RecordHash, (MemberId, u32, bool)> = plan
     .payloads
     .iter()
-    .filter(|f| !f.backlog)
-    .map(|f| (f.record, (f.member, f.len as u64)))
+    .map(|f| (f.record, (f.member, f.len, f.backlog)))
     .collect();
+
   for chunk in plan.payloads.chunks(MAX_PAYLOADS_BATCH) {
     let ids: Vec<RecordHash> = chunk.iter().map(|f| f.record).collect();
     write_frame(send, &SyncFrame::GetPayloads(ids), MAX_SYNC_FRAME).await?;
     let SyncFrame::Payloads(items) = read_frame(recv, MAX_SYNC_FRAME).await? else {
       return Err(Error::Protocol("expected Payloads".into()));
     };
-    let mut g = entry.lock().expect("lock");
-    for (record, payload) in items {
-      match payload {
-        Some(p) => {
-          if g.store.ingest_payload(record, &p).unwrap_or(false) {
-            report.payloads_in += 1;
-            if let Some((author, len)) = news.get(&record) {
-              manager.spend(&space, *author, *len);
+    let mut spent: Vec<(MemberId, u64)> = Vec::new();
+    {
+      let mut g = entry.lock().expect("lock");
+      for (record, payload) in items {
+        match payload {
+          Some(p) => match g.store.ingest_payload(record, &p) {
+            Ok(true) => {
+              report.payloads_in += 1;
+              if let Some(&(member, len, backlog)) = fetch_meta.get(&record)
+                && !backlog
+              {
+                spent.push((member, len as u64));
+              }
             }
+            Ok(false) => {}
+            Err(e) => classify_store_error(e, &mut report)?,
+          },
+          None => {
+            report.missing_payloads.push(record);
           }
         }
-        None => {
-          report.missing_payloads.push(record);
-        }
       }
+    }
+    for (member, bytes) in spent {
+      manager.spend_allowance(&space, member, bytes);
     }
   }
 
   // ---- 5. Space-scoped blobs (resumable chunks, unasked cap enforced) -----
   let wanted_blobs = {
     let g = entry.lock().expect("lock");
-    g.store.wanted_blobs(false).unwrap_or_default()
+    g.store
+      .wanted_blobs(false)
+      .map_err(|e| Error::Store(e.to_string()))?
   };
   for (hash, expected_len) in wanted_blobs {
     if let Some(bytes) = fetch_space_blob(send, recv, hash, expected_len).await? {
       let mut g = entry.lock().expect("lock");
-      if g.store.ingest_blob(&bytes, false).unwrap_or(false) {
-        report.blobs_in += 1;
+      match g.store.ingest_blob(&bytes, false) {
+        Ok(true) => report.blobs_in += 1,
+        Ok(false) => {}
+        Err(e) => classify_store_error(e, &mut report)?,
       }
     }
   }
 
+  report.complete =
+    report.missing_payloads.is_empty() && report.limit_hits == 0 && report.refused_items == 0;
   Ok(report)
 }
 
 /// Initiator side: runs a **two-way** sync pass with an authenticated peer
-/// over `conn` (Finding 1). First pulls missing data from the responder, then
-/// flips roles on the same stream so the responder pulls anything the dialer
-/// wrote (critical for phones, NAT-bound laptops, and always-on replicas).
+/// over `conn`. First pulls missing data from the responder, then flips roles
+/// on the same stream so the responder pulls anything the dialer wrote.
 pub async fn sync_with_peer(
   conn: &Connection,
   peer: &PeerAuth,
@@ -653,7 +737,7 @@ pub async fn sync_with_peer(
 
   let report = pull_from_peer(&mut send, &mut recv, manager, space, allowance).await?;
   write_frame(&mut send, &SyncFrame::Flip, MAX_SYNC_FRAME).await?;
-  // Now serve the responder's pull pass on the exact same stream until `Done`.
+  // Serve the responder's pull pass on the exact same stream until `Done`.
   serve_sync_stream(manager, peer, &mut send, &mut recv, false).await?;
   Ok(report)
 }
@@ -729,12 +813,15 @@ pub async fn sweep_tips_from_peer(
     return Err(Error::Protocol("expected MemberTips".into()));
   };
 
+  let mut sink = SyncReport::default();
   let entry = manager.space_entry(&space)?;
   {
     let mut g = entry.lock().expect("lock");
     for c in &tips {
-      if c.member == member {
-        let _ = g.store.ingest_checkpoint(c);
+      if c.member == member
+        && let Err(e) = g.store.ingest_checkpoint(c)
+      {
+        classify_store_error(e, &mut sink)?;
       }
     }
   }
@@ -774,10 +861,10 @@ pub async fn sweep_tips_from_peer(
         continue;
       }
       let mut g = entry.lock().expect("lock");
-      if let Ok(n) = g.store.ingest_headers(member, log, &batch)
-        && n > 0
-      {
-        progressed = true;
+      match g.store.ingest_headers(member, log, &batch) {
+        Ok(n) if n > 0 => progressed = true,
+        Ok(_) => {}
+        Err(e) => classify_store_error(e, &mut sink)?,
       }
     }
     if !progressed {

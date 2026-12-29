@@ -608,7 +608,16 @@ pub(crate) async fn run(
       }
       for p in &with {
         match &p.error {
-          None => println!("{}: synced, {} new", who(&p.member), p.records),
+          None => println!(
+            "{}: synced, {} new{}",
+            who(&p.member),
+            p.records,
+            if p.complete {
+              ""
+            } else {
+              " (not all of it: a daily limit, or something it does not have)"
+            }
+          ),
           Some(e) => println!("{}: {}", who(&p.member), one(e)),
         }
       }

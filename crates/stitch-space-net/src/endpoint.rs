@@ -188,12 +188,17 @@ impl SpacesEndpoint {
     Err(last_err)
   }
 
-  /// Connect and authenticate on `stitch/space/1` for `space` to `peer_addr`.
+  /// Connect and authenticate on `stitch/space/1` for `space` to `peer_addr`,
+  /// reusing an already-open authenticated connection to `peer_addr.id` when
+  /// still live (never accumulating stale outbound handles).
   pub async fn connect_space(
     &self,
     space: stitch_space::SpaceId,
     peer_addr: EndpointAddr,
   ) -> Result<(Connection, PeerAuth)> {
+    if let Some((conn, auth)) = self.manager.reuse_connection(&space, peer_addr.id) {
+      return Ok((conn, auth));
+    }
     let conn = self
       .endpoint
       .connect(peer_addr, SPACE_ALPN_1)
@@ -215,11 +220,13 @@ impl SpacesEndpoint {
         return Err(Error::Net("space auth timed out".into()));
       }
     };
-    self.manager.register_connection(&auth, conn.clone());
+    self.manager.register_connection(&auth, conn.clone(), true);
     Ok((conn, auth))
   }
 
-  /// Connect, authenticate, run one bidirectional sync pass, and close cleanly.
+  /// Connect, authenticate, run one bidirectional sync pass with an explicit
+  /// `allowance` (still deducting ingested non-backlog bytes from the
+  /// manager's daily tracker), and cleanly close & unregister the connection.
   pub async fn sync_peer(
     &self,
     space: stitch_space::SpaceId,
@@ -228,8 +235,20 @@ impl SpacesEndpoint {
   ) -> Result<SyncReport> {
     let (conn, auth) = self.connect_space(space, peer_addr).await?;
     let report = sync_with_peer(&conn, &auth, &self.manager, space, allowance).await;
+    self.manager.unregister_connection(&auth, &conn);
     conn.close(0u32.into(), b"sync done");
     report
+  }
+
+  /// Bidirectional sync using `SpaceManager`'s persistent per-member
+  /// `DailyAllowance` (recommended entry point for node wiring & replicas).
+  pub async fn sync_peer_tracked(
+    &self,
+    space: stitch_space::SpaceId,
+    peer_addr: EndpointAddr,
+  ) -> Result<SyncReport> {
+    let allowance = self.manager.allowance_snapshot(&space);
+    self.sync_peer(space, peer_addr, &allowance).await
   }
 
   /// Pre-removal tip sweep (§1.5) against a reachable peer.
@@ -239,8 +258,9 @@ impl SpacesEndpoint {
     peer_addr: EndpointAddr,
     member: stitch_space::MemberId,
   ) -> Result<stitch_space::Pins> {
-    let (conn, _auth) = self.connect_space(space, peer_addr).await?;
+    let (conn, auth) = self.connect_space(space, peer_addr).await?;
     let pins = sweep_tips_from_peer(&conn, &self.manager, space, member).await;
+    self.manager.unregister_connection(&auth, &conn);
     conn.close(0u32.into(), b"tips done");
     pins
   }
@@ -283,7 +303,7 @@ impl ProtocolHandler for SpaceProtocolHandler {
         return Ok(());
       }
     };
-    self.manager.register_connection(&auth, conn.clone());
+    self.manager.register_connection(&auth, conn.clone(), false);
 
     while let Ok((mut s, mut r)) = conn.accept_bi().await {
       if serve_sync_stream(&self.manager, &auth, &mut s, &mut r, true)
