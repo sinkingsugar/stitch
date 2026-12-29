@@ -6,7 +6,9 @@
 mod common;
 
 use common::{Bag, Item, Kept, World, key};
-use stitch_space::{ActMark, Content, Refused, Waiting, kind};
+use stitch_space::engine::Work;
+use stitch_space::envelope::MAX_SEQ;
+use stitch_space::{ActMark, Content, RecordHash, Refused, Waiting, kind};
 
 /// Delivers `batches` one after the other, the engine held against the
 /// view of what was delivered so far after each.
@@ -148,4 +150,119 @@ fn a_removal_s_pin_brings_back_what_an_entry_past_it_had_hidden() {
   let v = deliver(&w, &[first, removal]);
   assert_eq!(v.refused[&hide], Refused::OutsidePins);
   assert_eq!(v.marks[&post].content, Content::Shown);
+}
+
+/// As `deliver`, giving the engine's work too.
+fn deliver_counted(w: &World, batches: &[Vec<Item>]) -> (stitch_space::View, Work) {
+  let mut bag = Bag::default();
+  let mut kept = Kept::new(&w.space);
+  let mut v = bag.view(&w.space);
+  for (i, batch) in batches.iter().enumerate() {
+    bag.take(batch);
+    v = bag.view(&w.space);
+    kept.step(&v, batch, &format!("batch {i}"));
+  }
+  (v, kept.engine.work())
+}
+
+/// Review C1: a seq is its header's word. One no chain reaches (far past
+/// the tip, the greatest a signed number holds, past that) is judged as
+/// one entry, never by counting up to it.
+#[test]
+fn a_seq_no_chain_reaches_costs_one_entry() {
+  let (a, b) = (key(0), key(1));
+  let mut w = World::new(a);
+  let g = w.genesis;
+  let b_id = w.admit(a, g, b, 1, false);
+  let mut log = w.delegate(b, b_id, key(8));
+  w.post(&mut log, g);
+  w.checkpoint(&log);
+  let mut batches = vec![w.items.clone()];
+  let mut far = Vec::new();
+  for seq in [
+    10_000_000,
+    10_000_000_000,
+    MAX_SEQ,
+    MAX_SEQ + 1,
+    i64::MAX as u64,
+    i64::MAX as u64 + 1,
+    u64::MAX,
+  ] {
+    let at = w.items.len();
+    let mut side = log.clone();
+    let h = w.entry_with(&mut side, g, kind::POST, |h| h.seq = seq);
+    w.checkpoint(&side);
+    // And one that builds on it, exactly.
+    let next = (seq < MAX_SEQ).then(|| {
+      let next = w.post(&mut side, g);
+      w.checkpoint(&side);
+      next
+    });
+    far.push((seq, h, next));
+    batches.push(w.items[at..].to_vec());
+  }
+  let (v, work) = deliver_counted(&w, &batches);
+  for (seq, h, next) in far {
+    if seq <= MAX_SEQ {
+      assert_eq!(v.refused[&h], Refused::Link, "{seq}");
+      if let Some(next) = next {
+        assert_eq!(v.refused[&next], Refused::BuildsOnRefused, "{seq}");
+      }
+    } else {
+      assert!(matches!(v.refused[&h], Refused::Malformed(_)), "{seq}");
+    }
+  }
+  assert!(work.pages < 64, "{work:?}");
+  assert!(work.entries < 64, "{work:?}");
+}
+
+/// Review H1: a `prev` in the same log at a higher seq (a link that does
+/// not hold). A checkpoint over the lower entry covers both, and the
+/// lower one is judged, not left as it was.
+#[test]
+fn a_checkpoint_over_an_entry_whose_prev_is_above_it_judges_both() {
+  let (a, b) = (key(0), key(1));
+  let mut w = World::new(a);
+  let g = w.genesis;
+  let b_id = w.admit(a, g, b, 1, false);
+  let log = w.delegate(b, b_id, key(8));
+  let trust = w.items.clone();
+  let at = w.items.len();
+  let ghost = RecordHash([7; 32]);
+  let mut side = log.clone();
+  let high = w.entry_with(&mut side, g, kind::POST, |h| {
+    h.seq = 10;
+    h.prev = Some(ghost);
+  });
+  let low = w.entry_with(&mut side, g, kind::POST, |h| h.seq = 5);
+  let headers = w.items[at..].to_vec();
+  let at = w.items.len();
+  w.checkpoint(&side);
+  let seal = w.items[at..].to_vec();
+  let v = deliver(&w, &[trust, headers, seal]);
+  assert_eq!(v.refused[&low], Refused::Link);
+  assert_eq!(v.waiting[&high], Waiting::Gap);
+}
+
+/// Review L1: a record of a kind of no class (kept so the chain holds) is
+/// no act, and is not told as one.
+#[test]
+fn a_record_of_no_class_is_not_told_as_an_act() {
+  let (a, b) = (key(0), key(1));
+  let mut w = World::new(a);
+  let g = w.genesis;
+  let b_id = w.admit(a, g, b, 1, false);
+  let mut log = w.delegate(b, b_id, key(8));
+  let post = w.post(&mut log, g);
+  let odd = w.entry(&mut log, g, 200);
+  let hide = w.act(&mut log, g, kind::WITHDRAW, post);
+  w.checkpoint(&log);
+  let mut bag = Bag::default();
+  let mut kept = Kept::new(&w.space);
+  bag.take(&w.items);
+  let v = bag.view(&w.space);
+  let changes = kept.step(&v, &w.items, "all");
+  assert!(v.records.contains_key(&odd) && v.marks[&odd].act.is_none());
+  assert_eq!(changes.acts, vec![hide]);
+  assert_eq!(changes.carried, vec![odd]);
 }

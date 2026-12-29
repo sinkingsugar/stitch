@@ -286,7 +286,7 @@ impl LogWriter {
       space: self.space,
       member: self.member,
       log: self.log,
-      seq: self.tip.as_ref().map_or(0, |t| t.seq + 1),
+      seq: self.tip.as_ref().map_or(0, |t| t.seq.saturating_add(1)),
       prev: self.tip.as_ref().map(|t| t.head),
       roster,
       after: vec![],

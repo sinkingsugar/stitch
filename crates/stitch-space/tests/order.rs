@@ -894,6 +894,13 @@ fn told(changes: &stitch_space::engine::Changes, before: &View, after: &View) {
   // Everything whose marks differ is told, one way or another.
   let mut all = set(&changes.marked);
   all.extend(set(&changes.acts));
+  all.extend(set(&changes.carried));
+  for h in &changes.acts {
+    assert!(after.records[h].class().acts(), "told as an act, and none");
+  }
+  for h in &changes.carried {
+    assert!(after.records[h].class() == stitch_space::KindClass::None);
+  }
   for l in [&changes.appeared, &changes.hidden, &changes.erased] {
     all.extend(l.iter().copied());
   }

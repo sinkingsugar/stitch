@@ -10,8 +10,8 @@ use common::{Key, key};
 use stitch_space::statement::DeviceReason;
 use stitch_space::store::{Error, Plan};
 use stitch_space::{
-  Allowance, Attachment, Caps, Content, Hash, LogId, MemberId, Payload, Post, Reading, RecordHash,
-  Signed, Signer, Status, Store, found, kind,
+  Allowance, Attachment, Caps, Checkpoint, Content, Hash, Header, LogId, MemberId, Payload, Post,
+  Reading, RecordHash, Signed, Signer, Status, Store, found, kind, record_hash,
 };
 use tempfile::TempDir;
 
@@ -1239,4 +1239,132 @@ fn a_blob_is_streamed_in_and_out() {
       .count(),
     1
   );
+}
+
+// ---- review, group 1 ------------------------------------------------------
+
+fn header_of(store: &Store, n: &Node, hash: RecordHash) -> Header {
+  let bytes = store.headers_from(n.me, n.log, hash, 1);
+  Header::decode(&bytes[0]).unwrap()
+}
+
+/// Review H2: `prev` may name an entry of another log. A checkpoint over
+/// an entry that leads back to this log through one covers nothing past
+/// it, so the checkpoint of what is past it is not let go.
+#[test]
+fn a_checkpoint_supersedes_only_within_its_log() {
+  let mut a = founder();
+  // The log is of two devices: the second's checkpoint is how the
+  // headers below come to be held before the first's arrives.
+  let s = a.signer();
+  let second = key(12);
+  let d = s.sign(&s.delegation(a.log, second.public()));
+  a.store.ingest_statements(&[d]).unwrap();
+  let p = a.post("the first entry");
+  let at = header_of(&a.store, &a, p);
+  // Q, of another log, whose `prev` is P; N, of this log, whose `prev` is Q.
+  let mut q = at.clone();
+  q.log = LogId([0x77; 16]);
+  q.seq = 1;
+  q.prev = Some(p);
+  let q_bytes = q.encode();
+  let mut n = at.clone();
+  n.seq = 2;
+  n.prev = Some(record_hash(&q_bytes));
+  let n_bytes = n.encode();
+  let n_hash = record_hash(&n_bytes);
+  let by_second = Checkpoint::sign(second, n_hash, &n);
+  let by_first = Checkpoint::sign(a.device, n_hash, &n);
+  assert!(a.store.ingest_checkpoint(&by_second).unwrap());
+  let taken = a
+    .store
+    .ingest_headers(a.me, a.log, &[n_bytes, q_bytes])
+    .unwrap();
+  assert_eq!(taken, 2);
+  assert!(a.store.ingest_checkpoint(&by_first).unwrap());
+  assert!(a.store.record(&p).unwrap().is_some());
+  assert!(
+    a.store.audit().unwrap(),
+    "a checkpoint still needed was let go"
+  );
+  a.reopen();
+  assert!(a.store.record(&p).unwrap().is_some());
+  assert!(a.store.audit().unwrap());
+}
+
+/// Review H2: a device's checkpoint that is not its head's (another seq)
+/// proves nothing; it neither keeps the head's true checkpoint out nor
+/// one of an entry below it.
+#[test]
+fn a_checkpoint_that_is_not_its_head_s_supersedes_nothing() {
+  let mut a = founder();
+  let p0 = a.post("zero");
+  let c0 = a.store.checkpoints().remove(0);
+  let p1 = a.post("one");
+  let c1 = a.store.checkpoints().remove(0);
+  assert_eq!((c0.head, c1.head), (p0, p1));
+  let lie = |c: &Checkpoint| {
+    let mut body = c.body();
+    body.seq += 7;
+    Checkpoint::sign_body(a.device, &body)
+  };
+  let headers = a.store.headers_from(a.me, a.log, p1, 8);
+  // The same head: the lie first, then the truth.
+  let mut b = admitted(&mut a, 1, Caps::default());
+  // (`admitted` gave it everything: a store of its own, from nothing.)
+  let dir = TempDir::new().unwrap();
+  let mut m = Store::join(dir.path(), a.store.space(), Caps::default()).unwrap();
+  m.ingest_statements(&a.store.statements()).unwrap();
+  assert!(m.ingest_checkpoint(&lie(&c1)).unwrap());
+  assert_eq!(m.ingest_headers(a.me, a.log, &headers).unwrap(), 2);
+  assert!(m.record(&p1).unwrap().is_none());
+  assert!(m.ingest_checkpoint(&c1).unwrap(), "kept out by a lie");
+  assert!(m.record(&p1).unwrap().is_some() && m.record(&p0).unwrap().is_some());
+  assert!(m.audit().unwrap());
+  // A lie over the head, then the truth over the entry below it.
+  let dir = TempDir::new().unwrap();
+  let mut m = Store::join(dir.path(), a.store.space(), Caps::default()).unwrap();
+  m.ingest_statements(&a.store.statements()).unwrap();
+  assert!(m.ingest_checkpoint(&lie(&c1)).unwrap());
+  assert_eq!(m.ingest_headers(a.me, a.log, &headers).unwrap(), 2);
+  assert!(
+    m.ingest_checkpoint(&c0).unwrap(),
+    "kept out by a lie above it"
+  );
+  assert!(m.record(&p0).unwrap().is_some());
+  assert!(m.record(&p1).unwrap().is_none());
+  assert!(m.audit().unwrap());
+  let v = m.view().clone();
+  drop(m);
+  let m = Store::open(dir.path(), Caps::default()).unwrap();
+  assert!(*m.view() == v);
+  let _ = &mut b;
+}
+
+/// Review L3: a space's act with both a target and a payload (a
+/// designation that says why) is drafted, published and fetched.
+#[test]
+fn an_act_with_a_target_and_a_payload_is_drafted_and_carried() {
+  let mut a = founder();
+  let post = a.post("what is designated");
+  let why = a.payload(&Post::text("the decision of the week"));
+  let d = a
+    .store
+    .draft_act_with(a.me, a.log, kind::DESIGNATE, post, &why)
+    .unwrap();
+  assert_eq!(d.header.target, Some(post));
+  assert_eq!(d.header.payload, why.reference());
+  assert!(a.store.publish(&d, None, &[]).is_err());
+  let act = a.store.publish(&d, Some(&why), &[]).unwrap();
+  a.seal();
+  assert_eq!(a.store.payload_of(&act).unwrap(), Some(why.clone()));
+  // The three acts that carry no payload take none.
+  assert!(
+    a.store
+      .draft_act_with(a.me, a.log, kind::WITHDRAW, post, &why)
+      .is_err()
+  );
+  let b = admitted(&mut a, 1, Caps::default());
+  assert_eq!(b.store.payload_of(&act).unwrap(), Some(why));
+  assert!(b.store.audit().unwrap());
 }

@@ -17,6 +17,11 @@ pub const MAX_HEADER: usize = 4 << 10;
 pub const MAX_AFTER: usize = 32;
 /// The largest payload (`bytes`, without the salt).
 pub const MAX_PAYLOAD: usize = 64 << 10;
+/// The greatest `seq` a header may carry (READINGS.md 54): a log of this
+/// many entries cannot be, and a store keeps a seq as a signed number.
+pub const MAX_SEQ: u64 = 1 << 62;
+/// What `HeaderError::Decode` says of a seq past `MAX_SEQ`.
+pub const SEQ_PAST_BOUND: &str = "seq past the bound";
 /// The domain of a checkpoint's signatures.
 pub const CHECKPOINT_DOMAIN: &str = "stitch/space-checkpoint/1";
 
@@ -115,6 +120,11 @@ impl Header {
     }
     if h.prev.is_none() != (h.seq == 0) {
       return Err(HeaderError::PrevAndSeq);
+    }
+    // Past the bound it is no header of this version (no variant of its
+    // own: the error's variants are part of the crate's API).
+    if h.seq > MAX_SEQ {
+      return Err(HeaderError::Decode(SEQ_PAST_BOUND.into()));
     }
     let shaped = match h.kind {
       kind::WITHDRAW | kind::ERASE | kind::RESTORE => {

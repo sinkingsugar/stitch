@@ -303,7 +303,7 @@ pub struct Opened {
 type LogKey = (MemberId, LogId);
 
 /// The index's format: another is made again.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (k TEXT PRIMARY KEY, v) WITHOUT ROWID;
@@ -315,7 +315,7 @@ CREATE TABLE packs (
 ) WITHOUT ROWID;
 CREATE TABLE ck (
   name TEXT NOT NULL, member BLOB NOT NULL, log BLOB NOT NULL, device BLOB NOT NULL,
-  head BLOB NOT NULL, seq INTEGER NOT NULL,
+  head BLOB NOT NULL, seq INTEGER NOT NULL, roster BLOB NOT NULL,
   PRIMARY KEY (member, log, name)
 ) WITHOUT ROWID;
 CREATE TABLE wanted (
@@ -1014,7 +1014,7 @@ impl Store {
         .apply(roster, &headers, &checkpoints, &mut self.cache)?
     };
     self.view.take();
-    for h in &changes.appeared {
+    for h in changes.appeared.iter().chain(&changes.acts) {
       self.show(h)?;
     }
     for h in changes.hidden.iter().chain(&changes.fell) {
@@ -1081,7 +1081,21 @@ impl Store {
     let Some(s) = self.standing(record)? else {
       return Ok(());
     };
-    if KindClass::of(s.kind) != KindClass::Contribution || s.content != engine::SHOWN {
+    let class = KindClass::of(s.kind);
+    if !(class == KindClass::Contribution || class.acts()) || s.content != engine::SHOWN {
+      return Ok(());
+    }
+    if class.acts() {
+      // An act's payload (a designation that says why) is fetched like a
+      // contribution's, and not searched.
+      if !self.holds_payload(record)? && s.epoch == 0 && s.plen > 0 {
+        self
+          .db()
+          .prepare_cached(
+            "INSERT OR REPLACE INTO need (record, member, log, seq, len) VALUES (?1, ?2, ?3, ?4, ?5)",
+          )?
+          .execute(params![record.0, s.member.0, s.log.0, s.seq as i64, s.plen])?;
+      }
       return Ok(());
     }
     if self.holds_payload(record)? {
@@ -1720,12 +1734,22 @@ impl Store {
   /// checkpoint signs a tip, and the pin is below it), and are handed
   /// over as that, headers alone.
   fn links(&self, from: &RecordHash) -> Result<bool> {
+    let Some((key, ..)) = self.engine.place_of(from)? else {
+      return Ok(false);
+    };
     let mut at = Some(*from);
     while let Some(h) = at {
+      // Within its log: what stands of another proves nothing of this.
+      let Some((log, _, prev)) = self.engine.place_of(&h)? else {
+        return Ok(false);
+      };
+      if log != key {
+        return Ok(false);
+      }
       if !self.engine.cut(&h)? {
         return Ok(self.standing(&h)?.is_some());
       }
-      at = self.engine.header(&h)?.and_then(|x| x.2);
+      at = prev;
     }
     Ok(false)
   }
@@ -1790,48 +1814,92 @@ impl Store {
     // What the same device's checkpoints here cover is read from the
     // headers: those taken so far are judged first.
     self.settle()?;
-    let name = format!("{}-{}", hex(&device.0[..8]), hex(&c.head.0));
-    let theirs: Vec<(String, RecordHash, u64)> = {
+    // Named by what it is, signature and all: two of one head that
+    // differ are two files.
+    let name = format!(
+      "{}-{}",
+      hex(&device.0[..8]),
+      hex(&engine::checkpoint_id(c)[..16])
+    );
+    let theirs: Vec<(String, RecordHash, u64, Hash)> = {
       let mut q = self.db().prepare_cached(
-        "SELECT name, head, seq FROM ck WHERE member = ?1 AND log = ?2 AND device = ?3",
+        "SELECT name, head, seq, roster FROM ck WHERE member = ?1 AND log = ?2 AND device = ?3",
       )?;
       let rows = q.query_map(params![key.0.0, key.1.0, device.0], |r| {
-        Ok((r.get(0)?, RecordHash(r.get(1)?), r.get::<_, i64>(2)? as u64))
+        Ok((
+          r.get(0)?,
+          RecordHash(r.get(1)?),
+          r.get::<_, i64>(2)? as u64,
+          Hash(r.get(3)?),
+        ))
       })?;
       rows.collect::<rusqlite::Result<_>>()?
     };
-    for (_, head, seq) in &theirs {
-      if *head == c.head || self.reaches(head, &c.head, c.seq.min(*seq))? {
+    // Only a checkpoint held against its head's header (its log, seq and
+    // roster) proves anything: only such a one makes another needless,
+    // or is made needless. One whose header is not held yet is kept; one
+    // that is not its header's is refused, or dropped when found here.
+    let mine = self.fits(&key, &c.head, c.seq, &c.roster)?;
+    if mine == Some(false) {
+      return refused("not its head's log, seq and roster");
+    }
+    let dir = self.log_dir(&key).join("checkpoints");
+    let mut kept = Vec::new();
+    for (old, head, seq, roster) in theirs {
+      if self.fits(&key, &head, seq, &roster)? == Some(false) {
+        self.drop_checkpoint(&key, &old)?;
+      } else {
+        kept.push((old, head, seq, roster));
+      }
+    }
+    for (old, head, seq, roster) in &kept {
+      // The same body signed again, or what a valid one of this device
+      // already covers.
+      let same = *old == name || (*head, *seq, *roster) == (c.head, c.seq, c.roster);
+      let covers = mine == Some(true)
+        && self.fits(&key, head, *seq, roster)? == Some(true)
+        && self.reaches(&key, head, &c.head, c.seq.min(*seq))?;
+      if same || covers {
         return Ok(false);
       }
     }
-    let dir = self.log_dir(&key).join("checkpoints");
     fs::create_dir_all(&dir).map_err(io(&dir))?;
     let bytes = postcard::to_stdvec(&(device, c)).expect("a checkpoint serializes");
     write_whole(&dir.join(&name), &bytes, self.sync)?;
     self.note_checkpoint(key, device, c, &name)?;
-    // Those of that device it covers are let go: only when it is its
-    // head's (seq and roster), so that what they covered stays covered.
-    let whole = match self.engine.header(&c.head)? {
-      Some((bytes, true, _)) => {
-        Header::decode(&bytes).is_ok_and(|h| h.seq == c.seq && h.roster == c.roster)
-      }
-      _ => false,
-    };
-    for (old, head, seq) in theirs {
-      if whole && self.reaches(&c.head, &head, seq)? {
-        if let Some(stale) = self.checkpoint_named(&key, &old)? {
-          self.engine.forget_checkpoint(&stale)?;
+    // Those of that device it covers are let go: what they covered stays
+    // covered.
+    if mine == Some(true) {
+      for (old, head, seq, _) in kept {
+        if self.reaches(&key, &c.head, &head, seq)? {
+          self.drop_checkpoint(&key, &old)?;
         }
-        self
-          .db()
-          .prepare_cached("DELETE FROM ck WHERE member = ?1 AND log = ?2 AND name = ?3")?
-          .execute(params![key.0.0, key.1.0, old])?;
-        remove(&dir.join(&old))?;
-        self.count(&c.member, -3500)?;
       }
     }
     Ok(true)
+  }
+
+  /// Whether a checkpoint's head is held and is its header's: of that
+  /// log, with that seq and roster. None while the header is not held.
+  fn fits(&self, key: &LogKey, head: &RecordHash, seq: u64, roster: &Hash) -> Result<Option<bool>> {
+    Ok(self.engine.header(head)?.map(|(bytes, ours, _)| {
+      ours
+        && Header::decode(&bytes)
+          .is_ok_and(|h| (h.member, h.log) == *key && h.seq == seq && h.roster == *roster)
+    }))
+  }
+
+  /// Lets a checkpoint held go: the engine, the index, its file.
+  fn drop_checkpoint(&mut self, key: &LogKey, name: &str) -> Result<()> {
+    if let Some(stale) = self.checkpoint_named(key, name)? {
+      self.engine.forget_checkpoint(&stale)?;
+    }
+    self
+      .db()
+      .prepare_cached("DELETE FROM ck WHERE member = ?1 AND log = ?2 AND name = ?3")?
+      .execute(params![key.0.0, key.1.0, name])?;
+    remove(&self.log_dir(key).join("checkpoints").join(name))?;
+    self.count(&key.0, -3500)
   }
 
   fn checkpoint_named(&self, key: &LogKey, name: &str) -> Result<Option<Checkpoint>> {
@@ -1854,9 +1922,18 @@ impl Store {
     let n = self
       .db()
       .prepare_cached(
-        "INSERT OR IGNORE INTO ck (name, member, log, device, head, seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR IGNORE INTO ck (name, member, log, device, head, seq, roster)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
       )?
-      .execute(params![name, key.0.0, key.1.0, device.0, c.head.0, c.seq as i64])?;
+      .execute(params![
+        name,
+        key.0.0,
+        key.1.0,
+        device.0,
+        c.head.0,
+        c.seq as i64,
+        c.roster.0
+      ])?;
     if n == 0 {
       return Ok(());
     }
@@ -1875,19 +1952,23 @@ impl Store {
     Ok(self.pending.held.contains(hash) || self.engine.holds(hash)?)
   }
 
-  /// Whether walking back from `tip` along `prev` reaches `other` (at
-  /// `seq`): by the headers judged so far.
-  fn reaches(&self, tip: &RecordHash, other: &RecordHash, seq: u64) -> Result<bool> {
+  /// Whether walking back from `tip` along `prev`, within the log `key`,
+  /// reaches `other` (at `seq`): by the headers judged so far. A `prev`
+  /// that leaves the log ends the walk, as it ends what a checkpoint
+  /// covers.
+  fn reaches(&self, key: &LogKey, tip: &RecordHash, other: &RecordHash, seq: u64) -> Result<bool> {
     let mut at = Some(*tip);
     while let Some(h) = at {
+      let Some((log, at_seq, prev)) = self.engine.place_of(&h)? else {
+        return Ok(false);
+      };
+      if log != *key {
+        return Ok(false);
+      }
       if h == *other {
         return Ok(true);
       }
-      let Some((bytes, true, prev)) = self.engine.header(&h)? else {
-        return Ok(false);
-      };
-      // The seq is the third field's: read from the header itself.
-      if Header::decode(&bytes).is_ok_and(|x| x.seq <= seq) {
+      if at_seq <= seq {
         return Ok(false);
       }
       at = prev;
@@ -2154,6 +2235,12 @@ impl Store {
       .header(record)?
       .and_then(|(b, ..)| Header::decode(&b).ok());
     Ok(named.is_some_and(|h| p.is(&h.payload)).then_some(p))
+  }
+
+  /// The payload held of a standing record that nothing hides, whatever
+  /// its kind (`read` is for contributions): what an act carries.
+  pub fn payload_of(&self, record: &RecordHash) -> Result<Option<Payload>> {
+    self.payload_for_peer(record)
   }
 
   /// Nobody reached had this payload: said to the reader until it comes.
@@ -2489,6 +2576,28 @@ impl Store {
     self.drafted((member, log), kind, PayloadRef::EMPTY, Some(target))
   }
 
+  /// A space's act naming `target` and carrying `payload` (a project, a
+  /// designation that says why), as `write_act_with` would write it now,
+  /// not written. Not for a withdrawal, an erasure or a restore, which
+  /// carry none.
+  pub fn draft_act_with(
+    &self,
+    member: MemberId,
+    log: LogId,
+    kind: u16,
+    target: RecordHash,
+    payload: &Payload,
+  ) -> Result<Written> {
+    let reference = payload.reference();
+    if !payload.is(&reference) {
+      return refused("a payload over the limit");
+    }
+    if !KindClass::of(kind).acts() {
+      return refused("not an act");
+    }
+    self.drafted((member, log), kind, reference, Some(target))
+  }
+
   /// Writes exactly what was drafted, byte for byte: refused when the
   /// log has moved since (draft again, and ask again). A contribution
   /// with its payload and the blobs it names, written first. It is a
@@ -2589,6 +2698,21 @@ impl Store {
   ) -> Result<RecordHash> {
     let drafted = self.draft_act(member, log, kind, target)?;
     self.publish(&drafted, None, &[])
+  }
+
+  /// Writes an act naming `target` with a payload of its own
+  /// (`draft_act_with`, then `publish`).
+  pub fn write_act_with(
+    &mut self,
+    member: MemberId,
+    log: LogId,
+    kind: u16,
+    target: RecordHash,
+    payload: &Payload,
+    blobs: &[&[u8]],
+  ) -> Result<RecordHash> {
+    let drafted = self.draft_act_with(member, log, kind, target, payload)?;
+    self.publish(&drafted, Some(payload), blobs)
   }
 
   /// Signs the tip of a log this node publishes, with a device the log

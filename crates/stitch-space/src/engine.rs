@@ -61,7 +61,7 @@ CREATE TABLE h (
   act INTEGER,
   content INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX h_log ON h (member, log, seq);
+CREATE INDEX h_log ON h (member, log, seq, hash);
 CREATE INDEX h_prev ON h (prev) WHERE prev IS NOT NULL;
 CREATE INDEX h_target ON h (target) WHERE target IS NOT NULL;
 CREATE INDEX h_waits_roster ON h (member, log, seq) WHERE st = 15;
@@ -151,6 +151,9 @@ fn waiting_of(st: i64) -> Option<Waiting> {
 
 type LogKey = (MemberId, LogId);
 
+/// How many of a log's entries are read at once to be judged.
+const PAGE: usize = 512;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fit {
   In,
@@ -200,6 +203,13 @@ pub struct Changes {
   /// Records still standing whose marks changed otherwise (forked,
   /// disowned, whether an act counts).
   pub marked: Vec<RecordHash>,
+  /// Records of a kind of no class (written by a newer version) that are
+  /// now standing, and were not: kept so the chain holds, no effect.
+  pub carried: Vec<RecordHash>,
+  /// Records standing before, whose payload came since (a store's to
+  /// say: `Store::batch`, `Store::take_changes`). What derives from the
+  /// bytes (memory, a client's page) reads them now.
+  pub arrived: Vec<RecordHash>,
 }
 
 impl Changes {
@@ -234,6 +244,8 @@ impl Changes {
     for (mine, theirs) in [
       (&mut self.acts, other.acts),
       (&mut self.marked, other.marked),
+      (&mut self.carried, other.carried),
+      (&mut self.arrived, other.arrived),
     ] {
       let have: HashSet<RecordHash> = mine.iter().copied().collect();
       mine.extend(theirs.into_iter().filter(|h| !have.contains(h)));
@@ -258,6 +270,9 @@ pub struct Work {
   pub acts: u64,
   /// Batches after which every act of the space was judged again.
   pub all_space_acts: u64,
+  /// Pages of a log's entries read to judge them (512 entries each): in
+  /// proportion to the entries judged, never to their seqs.
+  pub pages: u64,
 }
 
 /// A standing entry as a scan or the acts read it.
@@ -580,6 +595,7 @@ impl Engine {
     self.work.entries += w.entries;
     self.work.acts += w.acts;
     self.work.all_space_acts += w.all_space_acts;
+    self.work.pages += w.pages;
     Ok(changes)
   }
 
@@ -664,7 +680,10 @@ impl Engine {
         .db
         .prepare_cached("UPDATE h SET covered = 1 WHERE id = ?1")?
         .execute(params![row.id])?;
-      low = Some(row.seq as i64);
+      // The lowest, not the last: a `prev` may name a higher seq (a link
+      // that does not hold), and the entry below is still to be judged.
+      let seq = row.seq as i64;
+      low = Some(low.map_or(seq, |l: i64| l.min(seq)));
       at = row.prev;
     }
     Ok(low)
@@ -815,14 +834,18 @@ impl Engine {
     self.stand(&key, from, run)
   }
 
-  /// The entries of a log with seq in `[a, b)`, by seq.
-  fn rows(&self, key: &LogKey, a: i64, b: i64, placed: bool) -> Result<Vec<Row>> {
-    let mut q = self.db.prepare_cached(
-      "SELECT id, hash, seq, prev, roster, covered, placed, st, own, forked FROM h
-       WHERE member = ?1 AND log = ?2 AND seq >= ?3 AND seq < ?4 AND placed >= ?5
-       ORDER BY seq, hash",
-    )?;
-    let rows = q.query_map(params![key.0.0, key.1.0, a, b, placed as i64], |r| {
+  /// A page of a log's entries, by seq then hash: from `from` on, or
+  /// after the entry `after` (the last of the page before). Always over
+  /// the rows held, never over the seqs between them: a seq is its
+  /// header's word, and may be anything up to `MAX_SEQ`.
+  fn page(
+    &self,
+    key: &LogKey,
+    from: i64,
+    after: Option<(i64, RecordHash)>,
+    placed: bool,
+  ) -> Result<Vec<Row>> {
+    let read = |r: &rusqlite::Row| {
       Ok(Row {
         id: r.get(0)?,
         hash: RecordHash(r.get(1)?),
@@ -835,20 +858,44 @@ impl Engine {
         own: r.get(8)?,
         forked: r.get(9)?,
       })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let rows = match after {
+      None => self
+        .db
+        .prepare_cached(
+          "SELECT id, hash, seq, prev, roster, covered, placed, st, own, forked FROM h INDEXED BY h_log
+           WHERE member = ?1 AND log = ?2 AND seq >= ?3 AND placed >= ?4
+           ORDER BY seq, hash LIMIT ?5",
+        )?
+        .query_map(
+          params![key.0.0, key.1.0, from, placed as i64, PAGE as i64],
+          read,
+        )?
+        .collect::<rusqlite::Result<_>>()?,
+      Some((seq, hash)) => self
+        .db
+        .prepare_cached(
+          "SELECT id, hash, seq, prev, roster, covered, placed, st, own, forked FROM h INDEXED BY h_log
+           WHERE member = ?1 AND log = ?2 AND (seq, hash) > (?3, ?4) AND placed >= ?5
+           ORDER BY seq, hash LIMIT ?6",
+        )?
+        .query_map(
+          params![key.0.0, key.1.0, seq, hash.0, placed as i64, PAGE as i64],
+          read,
+        )?
+        .collect::<rusqlite::Result<_>>()?,
+    };
+    Ok(rows)
   }
 
-  fn seq_bounds(&self, key: &LogKey, from: i64) -> Result<Option<(i64, i64)>> {
-    let (low, high): (Option<i64>, Option<i64>) = self
-      .db
-      .prepare_cached(
-        "SELECT min(seq), max(seq) FROM h WHERE member = ?1 AND log = ?2 AND seq >= ?3",
-      )?
-      .query_row(params![key.0.0, key.1.0, from], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-      })?;
-    Ok(low.zip(high))
+  /// The lowest seq held of a log at or above `from`.
+  fn lowest(&self, key: &LogKey, from: i64) -> Result<Option<i64>> {
+    Ok(
+      self
+        .db
+        .prepare_cached("SELECT min(seq) FROM h WHERE member = ?1 AND log = ?2 AND seq >= ?3")?
+        .query_row(params![key.0.0, key.1.0, from], |r| r.get(0))?,
+    )
   }
 
   /// What the row was before this batch, kept at its first change.
@@ -876,18 +923,17 @@ impl Engine {
   /// Step 2 of the view for a log, from a seq: which covered entries are
   /// chained to 0.
   fn place(&self, key: &LogKey, from: i64, delegated: bool, run: &mut Run) -> Result<()> {
-    const SPAN: i64 = 512;
-    let Some((low, high)) = self.seq_bounds(key, from)? else {
-      return Ok(());
-    };
     // The entries one seq below: hash -> (placed, where).
     let mut below: HashMap<RecordHash, (bool, i64)> = HashMap::new();
     let mut level: HashMap<RecordHash, (bool, i64)> = HashMap::new();
     let mut at_seq: Option<u64> = None;
-    let mut a = low;
+    let mut after = None;
     loop {
-      let b = a.saturating_add(SPAN);
-      for row in self.rows(key, a, b, false)? {
+      run.work.pages += 1;
+      let rows = self.page(key, from, after, false)?;
+      let last = rows.len() < PAGE;
+      after = rows.last().map(|r| (r.seq as i64, r.hash)).or(after);
+      for row in rows {
         if at_seq != Some(row.seq) {
           below = if at_seq.and_then(|s| s.checked_add(1)) == Some(row.seq) {
             std::mem::take(&mut level)
@@ -955,10 +1001,9 @@ impl Engine {
             .execute(params![row.id, st])?;
         }
       }
-      if b > high {
+      if last {
         break;
       }
-      a = b;
     }
     Ok(())
   }
@@ -1056,8 +1101,7 @@ impl Engine {
 
   /// Steps 3 to 6 of the view for a log's placed entries, from a seq.
   fn stand(&self, key: &LogKey, from: i64, run: &mut Run) -> Result<()> {
-    const SPAN: i64 = 512;
-    let Some((low, high)) = self.seq_bounds(key, from)? else {
+    let Some(low) = self.lowest(key, from)? else {
       return Ok(());
     };
     let roster = &self.roster;
@@ -1085,10 +1129,21 @@ impl Engine {
     let mut heads: HashMap<Hash, (bool, bool)> = HashMap::new();
     // The entries one seq below: hash -> (stands or waits, roster).
     let mut below: HashMap<RecordHash, (Option<bool>, Hash)> = HashMap::new();
-    let mut a = low;
+    // A page may end inside a seq (a fork of many branches): its last
+    // seq is held over, and judged with the rest of it.
+    let mut carry: Vec<Row> = Vec::new();
+    let mut after = None;
     loop {
-      let b = a.saturating_add(SPAN);
-      let rows = self.rows(key, a, b, true)?;
+      run.work.pages += 1;
+      let page = self.page(key, from, after, true)?;
+      let last = page.len() < PAGE;
+      after = page.last().map(|r| (r.seq as i64, r.hash)).or(after);
+      let mut rows = std::mem::take(&mut carry);
+      rows.extend(page);
+      if !last && let Some(s) = rows.last().map(|r| r.seq) {
+        let whole = rows.iter().rposition(|r| r.seq != s).map_or(0, |i| i + 1);
+        carry = rows.split_off(whole);
+      }
       let mut i = 0;
       while i < rows.len() {
         let seq = rows[i].seq;
@@ -1138,10 +1193,9 @@ impl Engine {
         below = level;
         i += n;
       }
-      if b > high {
+      if last {
         break;
       }
-      a = b;
     }
     if forks_at != kept {
       self
@@ -1538,8 +1592,10 @@ impl Engine {
       } else if !contribution {
         if stood {
           changes.marked.push(hash);
-        } else {
+        } else if KindClass::of(k as u16).acts() {
           changes.acts.push(hash);
+        } else {
+          changes.carried.push(hash);
         }
       } else if now.content == ERASED && !(stood && was.content == ERASED) {
         changes.erased.push(hash);
@@ -1565,6 +1621,27 @@ impl Engine {
         .prepare_cached("SELECT bytes, dec, prev FROM h WHERE hash = ?1")?
         .query_row(params![hash.0], |r| {
           Ok((r.get(0)?, r.get::<_, i64>(1)? == DEC_OK, h32(r.get(2)?)))
+        })
+        .optional()?,
+    )
+  }
+
+  /// A header held that decoded as one of this space: its log, its seq
+  /// and its `prev`.
+  pub(crate) fn place_of(
+    &self,
+    hash: &RecordHash,
+  ) -> Result<Option<(LogKey, u64, Option<RecordHash>)>> {
+    Ok(
+      self
+        .db
+        .prepare_cached("SELECT member, log, seq, prev FROM h WHERE hash = ?1 AND dec = 0")?
+        .query_row(params![hash.0], |r| {
+          Ok((
+            (MemberId(r.get(0)?), LogId(r.get(1)?)),
+            r.get::<_, i64>(2)? as u64,
+            h32(r.get(3)?),
+          ))
         })
         .optional()?,
     )

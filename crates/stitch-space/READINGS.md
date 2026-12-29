@@ -68,6 +68,12 @@ Also changed with the chapters: a header of a version this build does not know *
 
 53. **What nobody reached has stays wanted** (envelope §7: "unavailable"). `Store::plan` names a payload again until it comes, whoever was asked: which peers were asked, and when to ask again, is the caller's. A peer may lack what it shows: it declined the bytes of what was withdrawn, and a restore came since.
 
+54. **A bound on `seq`** (envelope §2: `seq: u64`; from review, 2026-12-29). *Built:* a header whose `seq` is past 2^62 (`envelope::MAX_SEQ`) is no header of this version: `Header::decode` refuses it (`HeaderError::Decode`, "seq past the bound"), so the view, the engine and the store refuse it alike, as malformed. A store keeps a seq as a signed 64-bit number, and no log has that many entries. Below the bound a seq is still only its header's word: `prev` and `seq` are exact (envelope §7 rule 1), so a header whose seq is not its predecessor's plus one is refused (`Refused::Link`) at the cost of one entry; nothing counts over the seqs between two entries (the engine pages over the rows it holds). For the envelope's author: say the bound in §2.
+
+55. **Which checkpoints make another needless** (envelope §4: "a node keeps only a log's newest checkpoint"). *Built:* per device of a log, a checkpoint is dropped only when another of that device, held against its head's header (that log, that seq and roster), reaches its head by `prev` **within the log**; a checkpoint whose head is held and is not its header's is refused (and dropped when found), since it covers nothing in the view; one whose head is not held yet is kept, whatever it says. Files are named by the checkpoint's own hash (signature included).
+
+56. **An act's own payload** (product: a designation or a project that says why). *Built:* `Store::draft_act_with` / `write_act_with` write a space's act with a target and a payload; a standing act's payload is wanted, planned and fetched as a contribution's (`Store::payload_of` reads it), and is not searched. `withdraw`, `erase` and `restore` carry none (envelope §2).
+
 ## Not computable, and how it stands
 
 - **Any "before" or "since" between a log entry and a trust statement signed under the same roster head** (an admission, a `can_act` change, a revocation). Only pins order them; every rule that needs an order uses pins, and where none is stated nothing past the statement counts.
