@@ -582,7 +582,11 @@ mod tests {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("node.key"), "key").unwrap();
     assert!(!refused_here(&data) && !masked_here(&data));
-    std::fs::set_permissions(data.join("node.key"), std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(
+      data.join("node.key"),
+      std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
     // (Root opens anything.)
     if std::fs::File::open(data.join("node.key")).is_ok() {
       return;
