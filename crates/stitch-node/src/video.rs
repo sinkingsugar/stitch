@@ -200,6 +200,7 @@ pub(crate) async fn read(
   base: &Path,
   aliases: &crate::place::Aliases,
   connector: Option<Connector>,
+  kept: &crate::kept::Kept,
 ) -> ToolOutcome {
   let req: Read = match serde_json::from_value(input.clone()) {
     Ok(r) => r,
@@ -219,6 +220,10 @@ pub(crate) async fn read(
     let p = aliases
       .map(wanted)
       .unwrap_or_else(|| crate::viewer::resolve(wanted, base));
+    // The path as it is read, an alias's included.
+    if let Some(why) = kept.refuses(&p) {
+      return ToolOutcome::err(why);
+    }
     let name = p
       .file_name()
       .map(|n| n.to_string_lossy().into_owned())
@@ -915,6 +920,7 @@ mod tests {
       dir.path(),
       &Default::default(),
       None,
+      &Default::default(),
     )
     .await;
     assert!(out.ok, "{}", out.output);
@@ -965,6 +971,7 @@ mod tests {
       dir.path(),
       &Default::default(),
       None,
+      &Default::default(),
     )
     .await;
     assert!(out.ok, "{}", out.output);
@@ -988,6 +995,7 @@ mod tests {
       dir.path(),
       &Default::default(),
       None,
+      &Default::default(),
     )
     .await;
     assert!(!out.ok);
@@ -999,8 +1007,39 @@ mod tests {
       dir.path(),
       &Default::default(),
       None,
+      &Default::default(),
     )
     .await;
     assert!(!out.ok);
+  }
+
+  /// A path kept from the thread is no video to read, an alias's too.
+  #[tokio::test]
+  async fn what_is_kept_from_the_thread_is_no_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::fs::write(d.join("data/node.key"), "KEY-SECRET").unwrap();
+    std::os::unix::fs::symlink(d.join("data/node.key"), d.join("clip.mp4")).unwrap();
+    let blobs = BlobStore::open(&d.join("blobs")).unwrap();
+    let kept = crate::kept::Kept::paths([d.join("data/node.key")]);
+    let aliases = crate::place::Aliases::new(vec!["~/elsewhere".into()], &d.join("data"));
+    for path in ["clip.mp4", "data/node.key", "~/elsewhere/node.key"] {
+      let out = read(
+        &json!({ "attachment": path }),
+        &blobs,
+        &d.join("scratch"),
+        &d,
+        &aliases,
+        None,
+        &kept,
+      )
+      .await;
+      assert!(
+        !out.ok && out.output.contains("not read"),
+        "{path}: {}",
+        out.output
+      );
+    }
   }
 }

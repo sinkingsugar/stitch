@@ -109,6 +109,25 @@ pub fn masked_here(data: &Path) -> bool {
   })
 }
 
+/// What code that runs unattended for a thread (a schedule's check)
+/// keeps its hands off, whatever the mode its shells run in: what a
+/// sandbox of its would mask, and a fixer's credentials.
+pub(crate) fn kept_unattended(data: &Path, fixer: bool) -> crate::kept::Kept {
+  let masked = if fixer {
+    masked(data)
+  } else {
+    masked_for(data)
+  };
+  crate::kept::Kept::of(
+    Some(&Sandbox {
+      masked,
+      ..Sandbox::default()
+    }),
+    fixer,
+    &[],
+  )
+}
+
 /// The node's own secrets in the data directory `data`: `MASKED`, and
 /// what is there now of `MASKED_LIKE`.
 pub fn masked(data: &Path) -> Vec<PathBuf> {
@@ -508,19 +527,21 @@ mod tests {
     assert!(masked(Path::new("data")).iter().all(|p| p.is_absolute()));
   }
 
-  /// `view_file` reads no masked path for a sandboxed thread, however it
-  /// is spelled, and the rest of the data directory as before.
+  /// What a masked sandbox keeps from the thread's tools (`Kept`) is its
+  /// masked paths; an unmasked one's, nothing.
   #[test]
-  fn view_file_reads_no_masked_path() {
+  fn a_masked_sandbox_keeps_its_secrets_from_the_tools() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();
     let data = root.join("data");
     std::fs::create_dir_all(data.join("identity")).unwrap();
     std::fs::write(data.join("node.key"), "key").unwrap();
     std::os::unix::fs::symlink(data.join("node.key"), root.join("link")).unwrap();
-    let masked = masked(&data);
-    let view =
-      |path: &str| crate::viewer::masked(&serde_json::json!({ "path": path }), &root, &masked);
+    let sb = Sandbox {
+      masked: masked(&data),
+      ..Sandbox::default()
+    };
+    let kept = crate::kept::Kept::of(Some(&sb), false, &[]);
     for path in [
       "data/node.key",
       "link",
@@ -528,15 +549,13 @@ mod tests {
       "data/credentials.toml",
       "data/spaces/x/log",
     ] {
-      assert!(view(path).is_some(), "{path}");
+      assert!(kept.refuses(&root.join(path)).is_some(), "{path}");
     }
     for path in ["data/config.toml", "data/home/record", "elsewhere"] {
-      assert!(view(path).is_none(), "{path}");
+      assert!(kept.refuses(&root.join(path)).is_none(), "{path}");
     }
-    // An unsandboxed thread's: nothing is masked.
-    assert!(
-      crate::viewer::masked(&serde_json::json!({"path": "data/node.key"}), &root, &[]).is_none()
-    );
+    let kept = crate::kept::Kept::of(Some(&Sandbox::default()), false, &[]);
+    assert!(kept.refuses(&data.join("node.key")).is_none());
   }
 
   #[test]

@@ -1398,8 +1398,9 @@ pub(crate) async fn run_check(
   // untrusted/tainted contexts stay fail-closed.
   let process = (s.embedded.is_none() && payload.is_none() && app.is_none() && !untrusted)
     .then(|| check_process(s, sch, &place, &dir, thread, read_only, fixer));
+  let kept = crate::sandbox::kept_unattended(&s.data, fixer);
   let out = tokio::task::spawn_blocking(move || {
-    let mut req = crate::otter::language::Request::parse(&input, &dir)?;
+    let mut req = crate::otter::language::Request::parse_kept(&input, &dir, &kept)?;
     if rule.is_some() {
       req.shards = rule;
     }

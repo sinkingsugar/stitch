@@ -111,6 +111,9 @@ pub(crate) struct Editing {
   /// Capability profiles and live thread taint: a tainted or untrusted turn
   /// never raises a `RoomAsk`.
   pub ceiling: crate::profile::Ceiling,
+  /// What the thread's tools neither read nor write (the node's own
+  /// secrets where its sandbox masks them, a fixer's credentials).
+  pub kept: crate::kept::Kept,
 }
 
 fn resolve(cwd: &Path, path: &str, aliases: &crate::place::Aliases) -> PathBuf {
@@ -186,6 +189,8 @@ impl Editing {
     file: &Path,
     change: &str,
   ) -> Result<bool, String> {
+    // First of all: nothing is said of such a file, not that it is there.
+    self.kept.check(file)?;
     if file.components().any(|c| c.as_os_str() == ".git") {
       return Err("files inside .git are git's, not to be written".into());
     }
@@ -339,8 +344,22 @@ impl Editing {
       return Err("old_string and new_string are the same: nothing would change".into());
     }
     let file = real(&resolve(&self.cwd, &e.path, &self.aliases));
-    let text =
-      std::fs::read_to_string(&file).map_err(|err| format!("{}: {err}", file.display()))?;
+    // Whether the file may be written is settled before it is opened:
+    // what a file holds (that the text is there, how often) is not told
+    // of one the thread may not edit, nor of one kept from it.
+    let change = format!(
+      "replacing{}:\n{}\nwith:\n{}",
+      if e.replace_all { " every" } else { "" },
+      e.old_string,
+      e.new_string
+    );
+    let asked = self.may(thread, "edit_file", &file, &change).await?;
+    let text = self
+      .kept
+      .read(&file)
+      .map_err(|err| err.to_string())
+      .and_then(|b| String::from_utf8(b).map_err(|_| "it is not text (UTF-8)".to_owned()))
+      .map_err(|err| format!("{}: {err}", file.display()))?;
     let n = text.matches(&e.old_string).count();
     match n {
       0 => {
@@ -367,13 +386,6 @@ impl Editing {
     if new.len() > MAX_FILE {
       return Err(format!("{} bytes: more than this tool writes", new.len()));
     }
-    let change = format!(
-      "replacing{}:\n{}\nwith:\n{}",
-      if e.replace_all { " every" } else { "" },
-      e.old_string,
-      e.new_string
-    );
-    let asked = self.may(thread, "edit_file", &file, &change).await?;
     save(&file, new.as_bytes()).map_err(|err| format!("{}: {err}", file.display()))?;
     self.wrote(&file);
     let diff = similar::TextDiff::from_lines(&text, &new)
@@ -456,7 +468,85 @@ mod tests {
       sandbox: None,
       hazard: None,
       ceiling: Default::default(),
+      kept: Default::default(),
     }
+  }
+
+  /// Whether a file may be edited is settled before it is opened: of a
+  /// file outside the place that the user declines, or that nobody is
+  /// there to approve, of a read-only thread's, and of one kept from the
+  /// thread, nothing is told: not that the text is in it, nor how often.
+  #[tokio::test]
+  async fn nothing_is_told_of_a_file_that_may_not_be_edited() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().canonicalize().unwrap();
+    let (place, out) = (dir.join("place"), dir.join("outside"));
+    std::fs::create_dir_all(&place).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("secret"), "token=abc\ntoken=abc\n").unwrap();
+    std::fs::write(place.join("key"), "token=abc\n").unwrap();
+    std::os::unix::fs::symlink(place.join("key"), place.join("link")).unwrap();
+    let probes = [
+      json!({"path": out.join("secret"), "old_string": "token=abc", "new_string": "x"}),
+      json!({"path": out.join("secret"), "old_string": "not there", "new_string": "x"}),
+      json!({"path": out.join("missing"), "old_string": "a", "new_string": "x"}),
+    ];
+    let mut read_only = editing(&place, None);
+    read_only.read_only = true;
+    for e in [
+      editing(&place, Some(false)),
+      editing(&place, None),
+      read_only,
+    ] {
+      let said: Vec<String> = {
+        let mut v = Vec::new();
+        for p in &probes {
+          let o = e.call(&thread(), "edit_file", p).await;
+          assert!(!o.ok, "{}", o.output);
+          v.push(o.output.replace("missing", "secret"));
+        }
+        v
+      };
+      // The same answer whatever the file holds, or whether it is there.
+      assert!(said.iter().all(|s| s == &said[0]), "{said:?}");
+      assert!(!said[0].contains("occurs") && !said[0].contains("is not in"));
+    }
+    // Kept from the thread, inside its place: by its path or a link.
+    let mut kept = editing(&place, None);
+    kept.kept = crate::kept::Kept::paths([place.join("key")]);
+    for path in ["key", "link"] {
+      for old in ["token=abc", "not there"] {
+        let o = kept
+          .call(
+            &thread(),
+            "edit_file",
+            &json!({"path": path, "old_string": old, "new_string": "x"}),
+          )
+          .await;
+        assert!(
+          !o.ok && o.output.contains("not read or written"),
+          "{}",
+          o.output
+        );
+        assert!(!o.output.contains("is not in"), "{}", o.output);
+      }
+      let o = kept
+        .call(
+          &thread(),
+          "write_file",
+          &json!({"path": path, "content": "x"}),
+        )
+        .await;
+      assert!(
+        !o.ok && o.output.contains("not read or written"),
+        "{}",
+        o.output
+      );
+    }
+    assert_eq!(
+      std::fs::read_to_string(place.join("key")).unwrap(),
+      "token=abc\n"
+    );
   }
 
   fn thread() -> RecordId {

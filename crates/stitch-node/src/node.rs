@@ -1246,6 +1246,7 @@ impl Shared {
       aliases,
       hazard: hazard.clone(),
       ceiling: ceiling.clone(),
+      kept: crate::kept::Kept::of(sandbox.as_ref(), fixer, &env),
     };
     let mut otter = self.otter_tools(place, selection);
     if app.is_some() {
@@ -8630,6 +8631,8 @@ where
           cwd.as_deref().map(Path::new),
           overwrite,
           None,
+          // The user's own `stitch cp` (`the_user_alone`, above).
+          &crate::kept::Kept::default(),
         )
         .await?;
         let json = serde_json::to_string(&res).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -9822,6 +9825,7 @@ mod inline_approval_tests {
       crate::jobs::On::File {
         path: watched,
         until: crate::jobs::FileUntil::default(),
+        kept: Default::default(),
       },
       crate::jobs::Limit::default(),
     );

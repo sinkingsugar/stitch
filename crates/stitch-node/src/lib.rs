@@ -56,6 +56,7 @@ mod images;
 pub mod instructions;
 mod issues;
 mod jobs;
+pub mod kept;
 pub mod keys;
 mod live;
 pub mod local;

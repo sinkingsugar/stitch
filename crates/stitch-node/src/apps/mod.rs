@@ -139,7 +139,33 @@ pub fn snapshot(
   networking: bool,
   thread: Option<&RecordId>,
 ) -> Result<Version> {
+  snapshot_kept(
+    blobs,
+    path,
+    name,
+    networking,
+    thread,
+    &crate::kept::Kept::default(),
+  )
+}
+
+/// `snapshot` for a thread's `show_app`: nothing `kept` from the thread
+/// is taken, by its path, through a link, or with a directory holding it.
+pub(crate) fn snapshot_kept(
+  blobs: &BlobStore,
+  path: &Path,
+  name: &str,
+  networking: bool,
+  thread: Option<&RecordId>,
+  kept: &crate::kept::Kept,
+) -> Result<Version> {
+  kept.check(path).map_err(Error::Config)?;
   let meta = std::fs::metadata(path).map_err(Error::io(path.display()))?;
+  if meta.is_dir()
+    && let Some(why) = kept.refuses_tree(path)
+  {
+    return Err(Error::Config(why));
+  }
   let mut flat = Flat::new();
   let (mut bytes, mut all) = (0u64, Vec::new());
   let needs = if meta.is_dir() {
@@ -148,7 +174,14 @@ pub fn snapshot(
     None
   };
   let mut add = |rel: String, file: &Path, flat: &mut Flat| -> Result<()> {
-    let (hash, size) = blobs.put_file(file)?;
+    // Judged again as it is opened: a link put there since is not
+    // followed to what is kept.
+    let (hash, size) = if kept.is_empty() {
+      blobs.put_file(file)?
+    } else {
+      let data = kept.read(file).map_err(Error::io(file.display()))?;
+      (blobs.put_bytes(&data)?, data.len() as u64)
+    };
     bytes += size;
     if flat.len() >= MAX_FILES || bytes > MAX_BYTES {
       return Err(Error::Config(format!(
@@ -1452,6 +1485,7 @@ pub(crate) async fn show(
   cwd: PathBuf,
   thread: RecordId,
   input: Value,
+  kept: crate::kept::Kept,
 ) -> ToolOutcome {
   let Some(s) = s else {
     return ToolOutcome::err("the node is stopping");
@@ -1472,12 +1506,13 @@ pub(crate) async fn show(
   };
   let s2 = s.clone();
   let taken = tokio::task::spawn_blocking(move || {
-    snapshot(
+    snapshot_kept(
       &s2.state().blobs,
       &path,
       &name,
       show.networking,
       Some(&thread),
+      &kept,
     )
   })
   .await;
@@ -1901,5 +1936,27 @@ mod tests {
     );
     assert!(snapshot(&blobs, &app.join("js/main.js"), "No", false, None).is_err());
     assert!(snapshot(&blobs, &app.join("js"), "No", false, None).is_err());
+
+    // `show_app` takes nothing kept from the thread: a page that is a
+    // link to a key, the key under an app's name, a directory holding it.
+    let data = dir.path().canonicalize().unwrap().join("data");
+    std::fs::create_dir_all(data.join("site")).unwrap();
+    std::fs::write(data.join("node.key"), "KEY-SECRET").unwrap();
+    std::fs::write(data.join("index.html"), "<p>data</p>").unwrap();
+    std::fs::write(data.join("site/index.html"), "<p>fine</p>").unwrap();
+    let kept = crate::kept::Kept::paths([data.join("node.key")]);
+    let link = app.join("key.html");
+    std::os::unix::fs::symlink(data.join("node.key"), &link).unwrap();
+    for path in [&link, &data.join("node.key"), &data] {
+      let Err(e) = snapshot_kept(&blobs, path, "No", false, None, &kept) else {
+        panic!("{} was taken", path.display());
+      };
+      assert!(e.to_string().contains("not"), "{}: {e}", path.display());
+    }
+    // Without the check the link is taken: what the check is for.
+    assert!(snapshot(&blobs, &link, "Leak", false, None).is_ok());
+    std::fs::remove_file(&link).unwrap();
+    assert!(snapshot_kept(&blobs, &data.join("site"), "Yes", false, None, &kept).is_ok());
+    assert!(snapshot_kept(&blobs, &app, "Yes", false, None, &kept).is_ok());
   }
 }

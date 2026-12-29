@@ -39,7 +39,13 @@ pub(crate) enum On {
     until: Until,
   },
   /// A file.
-  File { path: PathBuf, until: FileUntil },
+  File {
+    path: PathBuf,
+    until: FileUntil,
+    /// What the thread's tools do not read: judged when the watch is
+    /// set, and each time the file is looked at or opened.
+    kept: crate::kept::Kept,
+  },
 }
 
 /// Conditions on a file; those given must all hold, and with none it
@@ -647,7 +653,7 @@ impl Shells {
           },
         )
       }
-      On::File { path, until } => (
+      On::File { path, until, .. } => (
         Target::File(path.clone()),
         String::new(),
         None,
@@ -678,12 +684,12 @@ impl Shells {
             Fired::Session(waited, screen)
           }
         }
-        On::File { path, until } => match limit.max {
-          Some(max) => match tokio::time::timeout(max, file_until(&path, &until)).await {
+        On::File { path, until, kept } => match limit.max {
+          Some(max) => match tokio::time::timeout(max, file_until(&path, &until, &kept)).await {
             Ok(f) => Fired::File(f),
             Err(_) => Fired::File(FileFired::TimedOut(max)),
           },
-          None => Fired::File(file_until(&path, &until).await),
+          None => Fired::File(file_until(&path, &until, &kept).await),
         },
       };
       let Some(job) = shells.take_job(id) else {
@@ -1819,7 +1825,16 @@ const LINE_MAX: usize = 1 << 20;
 /// inode) or shrunk (truncated) is read again from its start; one that is
 /// not there yet counts from when it appears. A rewrite to the very same
 /// length between two looks is seen as a change, not as new lines.
-async fn file_until(path: &std::path::Path, until: &FileUntil) -> FileFired {
+///
+/// Nothing `kept` from the thread is looked at: a path that names one
+/// when a look is due (a link put there since the watch was set) ends the
+/// watch, and the file is opened through `Kept::open`, judged by where
+/// the open file really is.
+async fn file_until(
+  path: &std::path::Path,
+  until: &FileUntil,
+  kept: &crate::kept::Kept,
+) -> FileFired {
   use std::os::unix::fs::MetadataExt;
   use tokio::io::{AsyncReadExt, AsyncSeekExt};
   type Stamp = (u64, u64, u64, Option<std::time::SystemTime>);
@@ -1831,7 +1846,24 @@ async fn file_until(path: &std::path::Path, until: &FileUntil) -> FileFired {
   let mut matched: Option<String> = None;
   loop {
     tokio::time::sleep(FILE_POLL).await;
-    let now = tokio::fs::metadata(path).await.ok().map(|m| stamp(&m));
+    if let Some(why) = kept.refuses(path) {
+      return FileFired::Failed(why);
+    }
+    // With paths kept from the thread, the look is at the file as opened
+    // (`Kept::open`): a link put there between the check and the look
+    // tells nothing, not even that what it leads to changed.
+    let now = if kept.is_empty() {
+      tokio::fs::metadata(path).await.ok().map(|m| stamp(&m))
+    } else {
+      match kept.open(path) {
+        Ok(f) => f.metadata().ok().map(|m| stamp(&m)),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => match kept.refuses(path) {
+          Some(why) => return FileFired::Failed(why),
+          None => None,
+        },
+        Err(_) => None,
+      }
+    };
     if now != last {
       let replaced = match (last, now) {
         (Some((d0, i0, ..)), Some((d1, i1, ..))) => (d0, i0) != (d1, i1),
@@ -1851,8 +1883,8 @@ async fn file_until(path: &std::path::Path, until: &FileUntil) -> FileFired {
           offset = 0;
           partial.clear();
         }
-        let mut file = match tokio::fs::File::open(path).await {
-          Ok(f) => f,
+        let mut file = match kept.open(path) {
+          Ok(f) => tokio::fs::File::from_std(f),
           Err(e) => return FileFired::Failed(e.to_string()),
         };
         if let Err(e) = file.seek(std::io::SeekFrom::Start(offset)).await {
@@ -2165,7 +2197,7 @@ mod tests {
 
   async fn fired(path: &std::path::Path, until: FileUntil, act: impl FnOnce()) -> FileFired {
     let path = path.to_owned();
-    let task = tokio::spawn(async move { file_until(&path, &until).await });
+    let task = tokio::spawn(async move { file_until(&path, &until, &Default::default()).await });
     tokio::time::sleep(Duration::from_millis(700)).await;
     act();
     tokio::time::timeout(Duration::from_secs(10), task)
@@ -2183,6 +2215,57 @@ mod tests {
       .unwrap()
       .write_all(text)
       .unwrap();
+  }
+
+  /// A watch reads nothing kept from the thread: a link to it put where
+  /// the watched file was, after the watch was set, ends the watch and
+  /// tells no line of it.
+  #[tokio::test]
+  async fn a_watch_follows_no_link_to_what_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let (log, key) = (d.join("log"), d.join("node.key"));
+    std::fs::write(&log, "start\n").unwrap();
+    std::fs::write(&key, "KEY-SECRET\n").unwrap();
+    let kept = crate::kept::Kept::paths([key.clone()]);
+    // In one step: the watched name is never missing.
+    let swap = || {
+      std::os::unix::fs::symlink(&key, d.join("new")).unwrap();
+      std::fs::rename(d.join("new"), &log).unwrap();
+    };
+    for until in [
+      line("KEY"),
+      FileUntil {
+        line: None,
+        quiet: Some(Duration::from_secs(5)),
+      },
+    ] {
+      std::fs::remove_file(&log).unwrap();
+      std::fs::write(&log, "start\n").unwrap();
+      let (path, k) = (log.clone(), kept.clone());
+      let task = tokio::spawn(async move { file_until(&path, &until, &k).await });
+      tokio::time::sleep(Duration::from_millis(700)).await;
+      swap();
+      let got = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("it ended")
+        .unwrap();
+      let said = match &got {
+        FileFired::Failed(why) => why.clone(),
+        FileFired::Line(l) => format!("line {l}"),
+        FileFired::Changed => "changed".into(),
+        _ => "other".into(),
+      };
+      assert!(
+        said.contains("not read") && !said.contains("SECRET"),
+        "it told of the key: {said}"
+      );
+    }
+    // Without the check the line is told: what the check is for.
+    std::fs::remove_file(&log).unwrap();
+    std::fs::write(&log, "start\n").unwrap();
+    let got = fired(&log, line("KEY"), swap).await;
+    assert!(matches!(got, FileFired::Line(l) if l == "KEY-SECRET"));
   }
 
   #[tokio::test]
@@ -2203,7 +2286,8 @@ mod tests {
     let f = dir.path().join("app.log");
     std::fs::write(&f, "old line\n".repeat(100)).unwrap();
     let path = f.clone();
-    let task = tokio::spawn(async move { file_until(&path, &line("BACK-DONE")).await });
+    let task =
+      tokio::spawn(async move { file_until(&path, &line("BACK-DONE"), &Default::default()).await });
     tokio::time::sleep(Duration::from_millis(700)).await;
     // Gone for a look or two, then back, longer than it was.
     std::fs::remove_file(&f).unwrap();

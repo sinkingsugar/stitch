@@ -268,16 +268,28 @@ pub(crate) struct Request {
   /// compiles against the catalog without the shards it denies, and a
   /// denied one is said as such.
   pub(crate) shards: Option<crate::profile::ShardRule>,
+  /// What the thread's tools neither read nor write (`Kept`): no file of
+  /// it is the code, included or read, and `FS.*` touches none.
+  pub(crate) kept: crate::kept::Kept,
 }
 
 impl Request {
   /// The arguments, a `file` read from `cwd`.
   pub(crate) fn parse(input: &Value, cwd: &Path) -> Result<Request, String> {
+    Request::parse_kept(input, cwd, &crate::kept::Kept::default())
+  }
+
+  /// `parse` for a thread that `kept` keeps paths from.
+  pub(crate) fn parse_kept(
+    input: &Value,
+    cwd: &Path,
+    kept: &crate::kept::Kept,
+  ) -> Result<Request, String> {
     let text = |k: &str| input.get(k).and_then(Value::as_str);
     let (name, code, file) = match (text("code"), text("file")) {
       (Some(code), None) => (CODE.to_owned(), code.to_owned(), false),
       (None, Some(path)) => {
-        let f = Confined::new(cwd).read("", path)?;
+        let f = Confined::new(cwd).keeping(kept).read("", path)?;
         let code = String::from_utf8(f.bytes).map_err(|_| format!("{path} is not UTF-8 text"))?;
         (f.name, code, true)
       }
@@ -297,6 +309,7 @@ impl Request {
       input_any,
       json: input.get("json").and_then(Value::as_bool) == Some(true),
       shards: None,
+      kept: kept.clone(),
     })
   }
 
@@ -322,14 +335,35 @@ impl Request {
 /// are relative to it.
 pub(super) struct Confined {
   root: Option<PathBuf>,
+  /// Kept from the thread, inside the directory or not: never read.
+  kept: crate::kept::Kept,
 }
 
 impl Confined {
   pub(super) fn new(dir: &Path) -> Confined {
     Confined {
       root: std::fs::canonicalize(dir).ok(),
+      kept: crate::kept::Kept::default(),
     }
   }
+
+  /// Reading nothing of `kept` (a thread whose directory holds the node's
+  /// data directory: a global thread in the home directory).
+  pub(super) fn keeping(mut self, kept: &crate::kept::Kept) -> Confined {
+    self.kept = kept.clone();
+    self
+  }
+}
+
+/// The files `FS.*` reaches for a thread in `cwd`: those under it. None
+/// at all when `cwd` holds something `kept` from the thread: Otter's
+/// access knows a directory, not what to leave out of it, so the whole
+/// directory is refused rather than the kept paths read through it.
+pub(crate) fn access(cwd: &Path, kept: &crate::kept::Kept) -> FsAccess {
+  if kept.refuses_tree(cwd).is_some() {
+    return FsAccess::denied();
+  }
+  FsAccess::within(cwd).unwrap_or_else(|_| FsAccess::denied())
 }
 
 impl Files for Confined {
@@ -348,7 +382,7 @@ impl Files for Confined {
         root.display()
       ));
     }
-    let bytes = std::fs::read(&real).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = self.kept.read(&real).map_err(|e| format!("{path}: {e}"))?;
     let name = real
       .strip_prefix(root)
       .unwrap_or(&real)
@@ -362,7 +396,7 @@ impl Files for Confined {
   }
 
   fn contents(&self, name: &str) -> Option<Vec<u8>> {
-    std::fs::read(self.root.as_ref()?.join(name)).ok()
+    self.kept.read(&self.root.as_ref()?.join(name)).ok()
   }
 }
 
@@ -425,7 +459,12 @@ fn load(req: &Request, cwd: &Path, approving: bool) -> Result<Program, (Source, 
       ));
     }
   };
-  load_held(source, catalog, req.shards.as_ref(), &Confined::new(cwd))
+  load_held(
+    source,
+    catalog,
+    req.shards.as_ref(),
+    &Confined::new(cwd).keeping(&req.kept),
+  )
 }
 
 /// Loads against `catalog`, or, held by a capability profile, against it
@@ -722,7 +761,7 @@ pub(crate) fn run(
   calls: Option<Arc<ToolCalls>>,
   process: Option<(otter_shell::ProcessSandbox, otter_shell::ProcessHostService)>,
 ) -> Result<String, String> {
-  let access = FsAccess::within(cwd).unwrap_or_else(|_| FsAccess::denied());
+  let access = access(cwd, &req.kept);
   let access = if read_only {
     access.read_only()
   } else {
@@ -760,7 +799,7 @@ pub(crate) fn check_value(
   cancel: &CancelToken,
   process: Option<(otter_shell::ProcessSandbox, otter_shell::ProcessHostService)>,
 ) -> Result<Option<String>, String> {
-  let access = FsAccess::within(cwd).unwrap_or_else(|_| FsAccess::denied());
+  let access = access(cwd, &req.kept);
   let access = if read_only {
     access.read_only()
   } else {
@@ -1129,6 +1168,56 @@ mod tests {
     assert!(err.contains("outside the thread's directory"), "{err}");
     assert!(Request::parse(&json!({"code": "1", "file": "x"}), &cwd).is_err());
     assert!(Request::parse(&json!({}), &cwd).is_err());
+  }
+
+  /// A thread whose directory holds the data directory (a global thread
+  /// in the home directory): what is kept from it is no code, is not
+  /// included nor read, and `FS.*` reaches no file there at all (Otter's
+  /// access knows no exception inside a directory). A thread whose
+  /// directory holds nothing kept reads its files as before.
+  #[test]
+  fn what_is_kept_from_the_thread_is_not_otters_to_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let (data, work) = (home.join("data"), home.join("work"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(data.join("node.key"), "KEY-SECRET").unwrap();
+    std::fs::write(data.join("credentials.otr"), "\"KEY-SECRET\"").unwrap();
+    std::fs::write(home.join("plain.txt"), "plain").unwrap();
+    std::fs::write(work.join("plain.txt"), "plain").unwrap();
+    std::os::unix::fs::symlink(data.join("node.key"), home.join("link")).unwrap();
+    let kept = crate::kept::Kept::paths([data.join("node.key"), data.join("credentials.otr")]);
+    let t = Duration::from_secs(5);
+    let run_kept = |v: Value, cwd: &Path, kept: &crate::kept::Kept| {
+      let req = Request::parse_kept(&v, cwd, kept)?;
+      run(&req, cwd, false, t, &CancelToken::new(), None, None)
+    };
+    for code in [
+      json!({"file": "data/credentials.otr"}),
+      json!({"code": "@read(\"data/node.key\")"}),
+      json!({"code": "@read(\"link\")"}),
+      json!({"code": "\"data/node.key\" | FS.Read"}),
+      json!({"code": "\"link\" | FS.Read"}),
+    ] {
+      let err = run_kept(code.clone(), &home, &kept).unwrap_err();
+      assert!(!err.contains("KEY-SECRET"), "{code}: {err}");
+      // Without the list it is read: what the list is for.
+      let read = run_kept(code.clone(), &home, &Default::default());
+      assert!(
+        read.as_ref().is_ok_and(|t| t.contains("KEY-SECRET")),
+        "{code} reads without the list: {read:?}"
+      );
+    }
+    // In a directory holding what is kept, `FS.*` reaches nothing…
+    let code = json!({"code": "\"plain.txt\" | FS.Read"});
+    assert!(run_kept(code.clone(), &home, &kept).is_err());
+    // …in one that holds none of it, as before.
+    assert_eq!(run_kept(code, &work, &kept).unwrap(), "root: \"plain\"");
+    assert_eq!(
+      run_kept(json!({"code": "@read(\"plain.txt\")"}), &home, &kept).unwrap(),
+      "root: \"plain\""
+    );
   }
 
   #[test]

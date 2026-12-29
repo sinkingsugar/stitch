@@ -272,6 +272,24 @@ pub(crate) struct NodeTools {
   pub host: Option<std::sync::Arc<dyn ToolRunner>>,
 }
 
+/// Why a browser call's `files` (an upload's paths, from `cwd`) are not
+/// taken: one is kept from the thread (`Kept`).
+fn kept_upload(kept: &crate::kept::Kept, cwd: &Path, input: &Value) -> Option<String> {
+  input
+    .get("files")?
+    .as_array()?
+    .iter()
+    .filter_map(Value::as_str)
+    .find_map(|f| {
+      let p = Path::new(f);
+      kept.refuses(&if p.is_absolute() {
+        p.to_owned()
+      } else {
+        cwd.join(p)
+      })
+    })
+}
+
 impl NodeTools {
   /// An app's thread's call (design §2.22): its guard decides first,
   /// before anything of it runs; what it lets run is dispatched here,
@@ -322,7 +340,14 @@ impl NodeTools {
       };
       match name {
         "view_file" => {
-          crate::viewer::view(&input, &self.shell.cwd, &self.edits.aliases, &self.scratch).await
+          crate::viewer::view(
+            &input,
+            &self.shell.cwd,
+            &self.edits.aliases,
+            &self.scratch,
+            &self.shell.kept(),
+          )
+          .await
         }
         "zoom_image" => crate::viewer::zoom(&input, &self.blobs, &self.scratch).await,
         "write_file" | "edit_file" => {
@@ -557,47 +582,29 @@ impl NodeTools {
         }
       }
       "view_file" => {
-        // A fixer's, sandboxed or not.
-        let unreadable = if self.shell.rules.fixer {
-          crate::fixer::unreadable(&self.shell.env)
-        } else {
-          Vec::new()
-        };
-        let kept = crate::viewer::unreadable(input, &self.shell.cwd, &unreadable)
-          .or_else(|| crate::viewer::masked(input, &self.shell.cwd, self.shell.masked()));
-        match kept {
-          Some(why) => Box::pin(async move { ToolOutcome::err(why) }),
-          None => Box::pin(crate::viewer::view(
+        let kept = self.shell.kept();
+        Box::pin(async move {
+          crate::viewer::view(
             input,
             &self.shell.cwd,
             &self.edits.aliases,
             &self.scratch,
-          )),
-        }
+            &kept,
+          )
+          .await
+        })
       }
       crate::video::TOOL => {
-        // A path is read as view_file reads it (a fixer's protected paths
-        // refused); a `vid:` ID names a stored attachment.
-        let unreadable = if self.shell.rules.fixer {
-          crate::fixer::unreadable(&self.shell.env)
-        } else {
-          Vec::new()
-        };
-        let path = json!({ "path": input.get("attachment").cloned().unwrap_or_default() });
-        let kept = crate::viewer::unreadable(&path, &self.shell.cwd, &unreadable)
-          .or_else(|| crate::viewer::masked(&path, &self.shell.cwd, self.shell.masked()));
-        match kept {
-          Some(why) => Box::pin(async move { ToolOutcome::err(why) }),
-          None => {
-            let (shared, model, input) = (self.shared.clone(), self.model.clone(), input.clone());
-            let (blobs, scratch) = (self.blobs.clone(), self.scratch.clone());
-            let (cwd, aliases) = (self.shell.cwd.clone(), self.edits.aliases.clone());
-            Box::pin(async move {
-              let connector = crate::video::connector(shared.upgrade(), &model).await;
-              crate::video::read(&input, &blobs, &scratch, &cwd, &aliases, connector).await
-            })
-          }
-        }
+        // A path is read as view_file reads it (what is kept from the
+        // thread refused); a `vid:` ID names a stored attachment.
+        let kept = self.shell.kept();
+        let (shared, model, input) = (self.shared.clone(), self.model.clone(), input.clone());
+        let (blobs, scratch) = (self.blobs.clone(), self.scratch.clone());
+        let (cwd, aliases) = (self.shell.cwd.clone(), self.edits.aliases.clone());
+        Box::pin(async move {
+          let connector = crate::video::connector(shared.upgrade(), &model).await;
+          crate::video::read(&input, &blobs, &scratch, &cwd, &aliases, connector, &kept).await
+        })
       }
       "write_file" | "edit_file" => Box::pin(self.edits.call(thread, name, input)),
       "commit_push" => {
@@ -615,6 +622,7 @@ impl NodeTools {
         self.edits.cwd.clone(),
         thread.clone(),
         input.clone(),
+        self.shell.kept(),
       )),
       "zoom_image" => Box::pin(crate::viewer::zoom(input, &self.blobs, &self.scratch)),
       "decide" => Box::pin(crate::decide::tool::call(
@@ -671,12 +679,23 @@ impl NodeTools {
         let strict_yolo = self.shell.rules.mode == "allow" || self.shell.rules.live.get().yolo;
         let fixer = self.shell.rules.fixer;
         let cwd = self.shell.cwd.clone();
+        let kept = self.shell.kept();
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
           };
           crate::weave::outcome(
-            crate::transfer::tool(&s, &thread, &asker, strict_yolo, fixer, Some(&cwd), input).await,
+            crate::transfer::tool(
+              &s,
+              &thread,
+              &asker,
+              strict_yolo,
+              fixer,
+              Some(&cwd),
+              input,
+              &kept,
+            )
+            .await,
           )
         })
       }
@@ -872,10 +891,15 @@ impl NodeTools {
         let (started, attended, scratch) = (self.started, self.attended, self.scratch.clone());
         let cwd = self.edits.cwd.clone();
         let (thread, name, input) = (thread.clone(), name.to_owned(), input.clone());
+        // An upload's files are read by the node: none kept from the thread.
+        let kept = self.shell.kept();
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
           };
+          if let Some(why) = kept_upload(&kept, &cwd, &input) {
+            return ToolOutcome::err(why);
+          }
           let key = thread.to_string();
           // The tab group is named after the thread.
           let title = s
@@ -2204,18 +2228,18 @@ fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
 }
 
 impl ShellTools {
-  /// What the thread's sandboxed shells do not read (`Sandbox::masked`:
-  /// the node's own secrets), which `view_file` does not read for it
-  /// either. Nothing for a thread whose shells are not masked (unsandboxed,
-  /// or an ordinary thread's on Linux): a refusal there would be no
-  /// boundary, `cat` reading the file.
-  pub(crate) fn masked(&self) -> &[PathBuf] {
-    self
-      .sandbox
-      .as_ref()
-      .or(self.read_only_sandbox.as_ref())
-      .map(|s| s.masked.as_slice())
-      .unwrap_or_default()
+  /// What the thread's own tools neither read nor write (`Kept`): what
+  /// its sandboxed shells do not read (the node's own secrets where the
+  /// sandbox masks them), and a fixer's credentials, sandboxed or not.
+  /// Nothing for a thread whose shells are not masked (unsandboxed, or an
+  /// ordinary thread's on Linux): a refusal there would be no boundary,
+  /// `cat` reading the file.
+  pub(crate) fn kept(&self) -> crate::kept::Kept {
+    crate::kept::Kept::of(
+      self.sandbox.as_ref().or(self.read_only_sandbox.as_ref()),
+      self.rules.fixer,
+      &self.env,
+    )
   }
 
   /// The guest, when it is offered (its plugin installed, its host
@@ -3384,6 +3408,12 @@ impl ShellTools {
         } else {
           self.cwd.join(path)
         };
+        // Not what is kept from the thread: said now, and judged again
+        // at every look (`jobs::file_until`).
+        let kept = self.kept();
+        if let Some(why) = kept.refuses(&path) {
+          return ToolOutcome::err(why);
+        }
         let line = match regex_of(input, "pattern") {
           Ok(r) => r,
           Err(e) => return ToolOutcome::err(e),
@@ -3399,7 +3429,9 @@ impl ShellTools {
           crate::jobs::limit_said(limit, false)
         );
         let shown = path.display().to_string();
-        let id = self.shells.watch(thread, On::File { path, until }, limit);
+        let id = self
+          .shells
+          .watch(thread, On::File { path, until, kept }, limit);
         ToolOutcome::ok(format!(
           "Watching {shown} as job {id}: {}.",
           what.replacen("tells when", "you are told when", 1)
@@ -4155,6 +4187,51 @@ mod tests {
 
   fn thread() -> RecordId {
     "2026-11-13T100000Z-gamer-abcd".parse().unwrap()
+  }
+
+  /// `watch_file` watches nothing kept from the thread (said as the watch
+  /// is asked for), and a browser upload takes none of it.
+  #[tokio::test]
+  async fn a_watch_and_an_upload_take_nothing_kept_from_the_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::fs::write(d.join("data/node.key"), "KEY-SECRET\n").unwrap();
+    std::fs::write(d.join("plain.log"), "x\n").unwrap();
+    std::os::unix::fs::symlink(d.join("data/node.key"), d.join("link")).unwrap();
+    let (mut tools, _) = guarded("sandbox", crate::hazard::Mode::Off, |_| Ok(0.0), true);
+    tools.cwd = d.clone();
+    tools.sandbox = Some(stitch_shell::Sandbox {
+      masked: vec![d.join("data/node.key")],
+      ..Default::default()
+    });
+    for path in ["data/node.key", "link"] {
+      let out = tools
+        .call(
+          &thread(),
+          "c",
+          "watch_file",
+          &json!({"path": path, "pattern": "KEY"}),
+        )
+        .await;
+      assert!(!out.ok && out.output.contains("not read"), "{}", out.output);
+      let files = json!({"ref": "e1", "files": [path]});
+      assert!(kept_upload(&tools.kept(), &d, &files).is_some(), "{path}");
+    }
+    let out = tools
+      .call(
+        &thread(),
+        "c",
+        "watch_file",
+        &json!({"path": "plain.log", "pattern": "x"}),
+      )
+      .await;
+    assert!(out.ok, "{}", out.output);
+    let files = json!({"files": ["plain.log"]});
+    assert!(kept_upload(&tools.kept(), &d, &files).is_none());
+    // An unmasked thread's: nothing is kept.
+    tools.sandbox = None;
+    assert!(tools.kept().is_empty());
   }
 
   /// Issue 86sm: where the app lent a web view for the Linux machine and

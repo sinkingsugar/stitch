@@ -350,7 +350,7 @@ impl Asker {
 
 #[cfg(test)]
 mod tests {
-  use std::path::{Path, PathBuf};
+  use std::path::PathBuf;
 
   use super::*;
 
@@ -519,32 +519,21 @@ mod tests {
     }
   }
 
+  /// A fixer's tools read no credential (`Kept`), sandboxed or not.
   #[test]
-  fn view_file_reads_no_credential_for_a_fixer() {
+  fn a_fixers_tools_read_no_credential() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let denied = unreadable(&[]);
+    let kept = crate::kept::Kept::of(None, true, &[]);
     for path in [
-      "~/.ssh/id_ed25519",
-      "~/.config/gh/hosts.yml",
-      "~/.config/gh",
+      home.join(".ssh/id_ed25519"),
+      home.join(".config/gh/hosts.yml"),
+      home.join(".config/gh"),
+      home.join("devel/../.ssh/config"),
     ] {
-      let why =
-        crate::viewer::unreadable(&serde_json::json!({"path": path}), Path::new("/"), &denied);
-      assert!(why.is_some(), "{path}");
+      assert!(kept.refuses(&path).is_some(), "{}", path.display());
     }
-    let why = crate::viewer::unreadable(
-      &serde_json::json!({"path": "../.ssh/config"}),
-      &home.join("devel"),
-      &denied,
-    );
-    assert!(why.is_some());
-    assert!(
-      crate::viewer::unreadable(
-        &serde_json::json!({"path": "~/.config/other.toml"}),
-        Path::new("/"),
-        &denied
-      )
-      .is_none()
-    );
+    assert!(kept.refuses(&home.join(".config/other.toml")).is_none());
+    // Anyone else's, unsandboxed: nothing kept.
+    assert!(crate::kept::Kept::of(None, false, &[]).is_empty());
   }
 }
