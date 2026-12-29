@@ -1314,6 +1314,30 @@ fn context_note(context: &str) -> String {
   }
 }
 
+/// The instructions a conversation's model goes by: the latest update sent
+/// (`context_note`, which replaces the earlier ones), else its system prompt.
+/// `None` for an update when `bridged`: a provider with a session of its own
+/// (Antigravity) may leave older messages out, the system prompt never.
+fn told_instructions<'a>(
+  system: Option<&'a str>,
+  messages: &'a [Message],
+  bridged: bool,
+) -> Option<&'a str> {
+  let update = messages
+    .iter()
+    .rev()
+    .flat_map(|m| m.content.iter().rev())
+    .find_map(|c| match c {
+      Content::Developer(t) => Some(t.as_str()),
+      _ => None,
+    });
+  match update {
+    Some(_) if bridged => None,
+    Some(u) => Some(u),
+    None => system,
+  }
+}
+
 /// Prefix identifying the divergent-continuation excerpt `fork_note` appends.
 /// Those excerpts quote arbitrary conversation messages and must never be
 /// promoted to `Content::Developer`.
@@ -4473,6 +4497,24 @@ impl Run<'_> {
             .output
             .push_str(crate::replies::reply_note(name, !text.trim().is_empty()));
         }
+        // A file its instructions hold as it is now is not sent again. Here,
+        // not in the tool: only the model's own reads (a script's
+        // `Tool.Call` wants the text), against what it was sent.
+        if outcome.ok
+          && had.is_none()
+          && name == "view_file"
+          && ["start_line", "lines"]
+            .iter()
+            .all(|k| call_input.get(k).is_none_or(Value::is_null))
+          && let Some(note) = told_instructions(
+            self.system.as_deref(),
+            &messages,
+            matches!(self.provider, Provider::External(_)),
+          )
+          .and_then(|told| crate::context::already_told(told, &outcome.output))
+        {
+          outcome.output = note;
+        }
         // No secret's value reaches the model or a record (design §2.19).
         outcome.output = self.tools.redact(std::mem::take(&mut outcome.output));
         // A model a tool asked counts like this loop's own steps, the
@@ -5800,6 +5842,20 @@ pub fn call_summary(name: &str, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_latest_update_is_what_the_model_goes_by() {
+    let update = |t: &str| Message::user(vec![Content::Developer(t.into())]);
+    let said = Message::user(vec![Content::Text("hi".into())]);
+    assert_eq!(
+      told_instructions(Some("sys"), std::slice::from_ref(&said), true),
+      Some("sys")
+    );
+    let m = [update("one"), update("two"), said];
+    assert_eq!(told_instructions(Some("sys"), &m, false), Some("two"));
+    // It may not have reached a bridged session: nothing is taken as told.
+    assert_eq!(told_instructions(Some("sys"), &m, true), None);
+  }
 
   #[test]
   fn changed_context_note_replaces_the_system_prompts() {

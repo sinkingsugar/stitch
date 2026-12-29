@@ -132,6 +132,33 @@ fn tool_use(id: &str, command: &str) -> String {
   ])
 }
 
+/// The model calls `view_file`.
+fn view(id: &str, input: Value) -> String {
+  sse(vec![
+    (
+      "message_start",
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50}}}),
+    ),
+    (
+      "content_block_start",
+      json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": id, "name": "view_file", "input": {}}}),
+    ),
+    (
+      "content_block_delta",
+      json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+    ),
+    (
+      "content_block_stop",
+      json!({"type": "content_block_stop", "index": 0}),
+    ),
+    (
+      "message_delta",
+      json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}),
+    ),
+    ("message_stop", json!({"type": "message_stop"})),
+  ])
+}
+
 fn answer(text: &str) -> String {
   sse(vec![
     (
@@ -290,11 +317,13 @@ async fn threads_are_told_their_instructions_and_skills() {
     .unwrap()
     .to_owned();
   assert!(
-    system.contains("## Yours (AGENTS.md in the home workspace)\n\nNever push unless asked."),
+    system.contains(
+      "## Yours (AGENTS.md in the home workspace) (24 bytes)\n\nNever push unless asked."
+    ),
     "{system}"
   );
   assert!(
-    system.contains("## CLAUDE.md\n\nRun cargo test before committing."),
+    system.contains("## CLAUDE.md (33 bytes)\n\nRun cargo test before committing."),
     "{system}"
   );
   assert!(system.contains("- release: Cut a release. ("), "{system}");
@@ -314,7 +343,7 @@ async fn threads_are_told_their_instructions_and_skills() {
     let second = last_user(&bodies[1]);
     assert_eq!(second.len(), 2, "{second:?}");
     assert!(second[0].starts_with("[Stitch: the instructions and skills for this thread changed"));
-    assert!(second[0].contains("## AGENTS.md\n\nUse rustfmt with two spaces."));
+    assert!(second[0].contains("## AGENTS.md (28 bytes)\n\nUse rustfmt with two spaces."));
     assert!(
       !second[0].contains("CLAUDE.md"),
       "AGENTS.md wins over CLAUDE.md"
@@ -365,6 +394,56 @@ async fn threads_are_told_their_instructions_and_skills() {
   assert_eq!(again.said, "[instructions updated]\nagain");
   assert_eq!(again.typed, "again");
   assert!(again.id.is_some());
+}
+
+/// `view_file` of a file the instructions hold says so instead of sending it
+/// again, after an update of them too; lines asked for are printed.
+#[tokio::test(flavor = "multi_thread")]
+async fn instructions_already_told_are_not_read_again() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let home = d.join("home");
+  std::fs::create_dir_all(&home).unwrap();
+  let file = home.join("AGENTS.md");
+  let old = "Never push unless asked.\n".repeat(40);
+  let new = "Always push when done.\n".repeat(40);
+  std::fs::write(&file, &old).unwrap();
+  let whole = json!({"path": file});
+  let (base, sent) = serve(vec![
+    view("v1", whole.clone()),
+    view("v2", json!({"path": file, "start_line": 1})),
+    answer("one"),
+    view("v3", whole.clone()),
+    answer("two"),
+  ])
+  .await;
+  let data = d.join("data");
+  setup(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let done = c.chat(&chat(None, "hello", &d), |_| None).await.unwrap();
+  let Reply::ChatDone { thread, .. } = done else {
+    panic!("{done:?}")
+  };
+  std::fs::write(&file, &new).unwrap();
+  c.chat(&chat(Some(&thread), "again", &d), |_| None)
+    .await
+    .unwrap();
+  {
+    let bodies = sent.lock().unwrap();
+    let result =
+      |n: usize| bodies[n]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(result(1).contains("not repeated here"), "{}", result(1));
+    assert!(!result(1).contains("Never push"), "{}", result(1));
+    assert!(result(2).contains("Never push"), "{}", result(2));
+    // The updated file, told with the message, is not repeated either.
+    assert!(result(4).contains("not repeated here"), "{}", result(4));
+  }
+  assert!(matches!(
+    c.request(&Request::Stop).await.unwrap(),
+    Reply::Ok
+  ));
+  node.wait().await.unwrap();
 }
 
 /// A message said in a voice call (design §2.26) tells the model, after
