@@ -165,13 +165,16 @@ So the rule must be the node's, hold whoever typed the turn, and leave a shell t
 
 An "always" answer is not offered on these. The usual job (read, fix, build, test, take the work out) should ask **once**, at its end. If real use asks more, the box is wrong and must be widened, not the questions repeated.
 
-### 3.4 The box
+### 3.4 The box is a container
 
-What the box has: the project's working copy (§3.5) writable; system programs and toolchains read-only; package caches read-only with a private writable layer over them; a temporary directory and a home of its own, empty. What it lacks: the user's home, the node's data directory, other checkouts, the network, and the sockets of the node, the SSH agent, the session bus and containers. The environment is built from a short list, not inherited.
+Revised 2026-12-29, after the user asked why not simply a container. The first version built the box by hand from namespaces, Landlock and Seatbelt. Design §2.23 had already weighed that for app commands, with two reviews, and refused it: it is security code Stitch would maintain on two systems, and the project's tools would still have to come from somewhere. The same holds here.
 
-- **Linux:** user, mount, network, PID and IPC namespaces made by the shell helper, then Landlock as today. Landlock alone cannot do it: it does not cut the network, and an existing comment in `confine` notes that connecting to the node's socket stays allowed. Identity v2 already plans a mount namespace per session (§2.6, step 5, custody); nothing in `stitch-shell` makes one yet. Tried by hand on one Linux 7.3 machine: an unprivileged user namespace had no network and a masked data directory. Some distributions turn unprivileged user namespaces off.
-- **macOS:** a Seatbelt profile that denies by default instead of allowing. Two limits: loopback cannot be told apart from the machine's own services, so it is denied unless the user allows it for the project; and there is no overlay, so caches are copied (copy-on-write).
-- **Where neither can be had** (no namespaces, a phone): the thread has **no shell**, and says why. The Linux guest (§2.32) is the likely answer there, but it reaches the network and the LAN today, so it needs a mode without them first.
+- **What it has:** an image with the project's toolchain, read-only; the working copy (§3.5), writable and executable; caches of its own; a temporary directory and an empty home. **What it lacks:** the network, and everything else of the machine. Nothing has to be hidden, because nothing is put in.
+- **On Linux:** rootless podman, with §2.23's engine checks, seccomp profile, limits and `--network=none`. **New work:** its code runs one command and ends, with its output folder not executable; a thread needs a container that stays, with interactive sessions in it, and a working copy where builds run.
+- **The image is the main work.** It comes from the project's definition at the commit the thread started from, or a default one, never from a file the sealed thread changed. Building it needs the network, so it is made before sealing or by the user's yes.
+- **On macOS** a container is a Linux VM, which §2.23 lists as not built, and its engine check refuses a remote podman, which is what podman on a Mac is. **What is lost for good is building for Apple's systems:** Xcode does not run in a Linux container. There a sealed thread can edit and run what is portable, and the Apple build happens after the diff is taken out.
+- **A microVM is the stronger form.** Rootless podman shares the kernel, so a kernel escape lands as a user of the machine. A VM-backed runtime under the same podman command would close that; the interface should leave room for it. Not required of the first version.
+- **No engine, no shell:** the thread reads and writes, says why it cannot run anything, and never falls back to the host's shell. Where unprivileged user namespaces are off, rootless podman does not work either.
 
 ### 3.5 The working copy, and taking work out
 
@@ -254,13 +257,13 @@ They cannot, by anything they put in a space: change or delete a record outside 
 
 - **Peer text that comes by another road does not seal.** Alice's commits, pulled with git, are read by ordinary threads as any repository's are today. Sealing on them would seal nearly all work on a shared project. The space must not be sold as covering this.
 - **A shell outside the sandbox** (yolo, `outside: true`) in an ordinary thread can read `<data>/spaces` and so skip the seal. The prompt cannot be the answer. Encrypting the store at rest with a key the shell also reaches would not be one either.
-- **Before any space ships, `identity/` must be masked from sandboxed shells.** `sandbox()` sets nothing unreadable for ordinary threads today, so a hijacked shell can copy the device's keys and sign as the member. Identity v2 plans this; spaces make it a precondition.
+- **Until step 1 is done, a hijacked shell in an ordinary thread can copy the member's key and sign as them.** The same is true of the node's identity today, spaces or not. A space for people may ship with this said; agents reading one may not.
 
 ## 6. Steps
 
 Each lands with its tests; none needs the ones after it to be useful.
 
-1. **Masking** in every sandboxed session: the node's own `identity/`, `node.key`, `credentials.toml`, `secrets.toml` and `oauth-*.json`, later `spaces/` and `sealed/`. Worth having without spaces.
+1. **Masking**, on its own schedule: not needed for a space people use, needed before step 6, since an ordinary thread's shell is not in the container and could read `spaces/` and `sealed/`. In every sandboxed session: the node's own `identity/`, `node.key`, `credentials.toml`, `secrets.toml` and `oauth-*.json`, later `spaces/` and `sealed/`. Worth having without spaces.
    - **Not the user's** `~/.ssh` or `~/.config/gh`, which a fixer's list has: ordinary threads push with them. The box (§3.4) hides those.
    - **It does nothing under yolo**, whose shells have no sandbox.
    - **The mechanism exists:** `Sandbox::unreadable`, used for a fixer's credentials: Seatbelt on macOS, Landlock on Linux by granting everything beside the hidden paths (`readable_beside`). So this is a list of paths, and works wherever Landlock does.
@@ -269,12 +272,12 @@ Each lands with its tests; none needs the ones after it to be useful.
    - **Covering the data directory does:** an empty tmpfs over it, and what shells need bound back in, by a list of what is shown and not of what is hidden. No rename in the real directory touches a mount point, and a secret made later is never there. Tried by hand: a key replaced and a key made during a session both stay hidden; a directory bound back stays live both ways. Nothing in the data directory has to move.
    - **What it still needs:** a file bound back alone goes stale when it is replaced (`config.toml`, tried), so commands should ask the node for it, or it is shown from a directory; `index.sqlite` with its `-wal` and `-shm` must be proven safe bound this way, or left out and asked of the node; the SSH configuration, whose root-owned files show as `nobody` in a user namespace.
 2. **`stitch-space`:** the envelope, the chain, checkpoints, `view`, the store. No network. Tests: the order property, by generated histories with forks, removals, revocations and withdrawals; each row of §4.2; a crate-graph check that `stitch-store`'s index is not reachable.
-3. **The box**, with trace 1 as a test: a scripted hostile "model" tries every step of §4.1, and more: sockets, `/proc`, links out of the working copy, a poisoned cache.
+3. **The box** (a container, §3.4), with trace 1 as a test: a scripted hostile "model" tries every step of §4.1, and more: sockets, `/proc`, links out of the working copy, a poisoned cache.
 4. **Sealing**, the file tools' path list, the asks of §3.3, the working copy and taking work out.
 5. **The sealed store** (§3.7), before any thread can be sealed for real.
 6. **Reading a space from a thread**, only once 1–5 hold, and once a trial has counted the questions a real sealed job asks (review §3.4). Until then the clients can show a space to people, which is safe.
 
-So a space **people** can use needs steps 1 and 2 with Gemini's protocol. A space **agents** can read needs all six.
+So a space **people** can use needs step 2 with Gemini's protocol. A space **agents** can read needs all six.
 
 ## 7. Open
 
