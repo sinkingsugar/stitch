@@ -1692,9 +1692,8 @@ mod tests {
       "Maybe({{fail: true} | Tool.Call(\"work\")} {\"caught\"} silent: true)",
     )
     .await;
-    // Maybe may log, which is I/O in Otter's contract: otter_run asks for
-    // that, as for any script with effects of its own.
-    assert_eq!(out.output, "(approved by the user)\nroot: \"caught\"");
+    // A silent Maybe logs nothing: the script has no effects of its own.
+    assert_eq!(out.output, "root: \"caught\"");
     // Refused, and unknown.
     for refused in [
       "otter_run",
@@ -1719,7 +1718,6 @@ mod tests {
       out.output
     );
     // Declined: the call fails, and the script can go on.
-    // otter_run's own question (Maybe's I/O) allowed, the call's declined.
     let asked = Arc::new(StdMutex::new(Vec::new()));
     let kept = asked.clone();
     s.tools.approver = Some(Arc::new(move |req: ApprovalRequest| {
@@ -1737,8 +1735,8 @@ mod tests {
       "Maybe({{write: true} | Tool.Call(\"work\")} {\"declined\"} silent: true)",
     )
     .await;
-    assert_eq!(out.output, "(approved by the user)\nroot: \"declined\"");
-    assert_eq!(asked.lock().unwrap().len(), 2);
+    assert_eq!(out.output, "root: \"declined\"");
+    assert_eq!(asked.lock().unwrap().len(), 1);
     // Without the thread's tools (a skill's tool, a check): none here.
     let out = s
       .tools
