@@ -13,7 +13,6 @@ use tempfile::TempDir;
 /// B, a plain member, delegates logs until the store takes no more; then
 /// the admin removes B.
 #[test]
-#[ignore = "a member who fills the statements' bound cannot be removed"]
 fn a_member_who_floods_statements_can_still_be_removed() {
   let (a, b) = (key(0), key(1));
   let genesis = found(a, "ada", [4; 32], 0);
@@ -27,7 +26,8 @@ fn a_member_who_floods_statements_can_still_be_removed() {
     .ingest_statements(&[admin.sign(&admin.admission(head, b.public(), "bob", 1, false))])
     .unwrap();
 
-  let n = Limits::LOCAL.statements;
+  // As many as an admin may sign: the bound that was the whole space's.
+  let n = Limits::LOCAL.per_signer;
   let threads = std::thread::available_parallelism().map_or(4, |p| p.get());
   let flood: Vec<Signed> = std::thread::scope(|s| {
     let parts: Vec<_> = (0..threads)

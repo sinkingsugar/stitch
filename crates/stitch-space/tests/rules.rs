@@ -157,7 +157,7 @@ fn trace_a_member_admitted_by_b_is_one_only_as_the_roster_says() {
     v.roster
       .rejected
       .values()
-      .any(|why| why.contains("not an admin"))
+      .any(|why| why.contains("by an admin"))
   );
   t.w.remove(t.a, g, t.b_id, vec![t.log.pin()]);
   assert!(!t.w.view().roster.members.contains_key(&d_id));
@@ -875,12 +875,13 @@ fn a_statement_of_a_kind_not_known_is_carried_and_changes_nothing() {
   let odder = t.w.unknown(u16::MAX, key(7));
   let later = t.w.newer_version(t.b);
   let mut after = t.w.view();
-  assert_eq!(
-    after.roster.newer,
-    [odd, odder, later].into_iter().collect()
-  );
+  // Carried when someone of the space signed it; refused when nobody
+  // did (anyone can make those up).
+  assert_eq!(after.roster.newer, [odd, later].into_iter().collect());
   assert!(!after.roster.rejected.contains_key(&odd));
-  after.roster.newer.clear();
+  assert!(after.roster.rejected.remove(&odder).is_some());
+  assert!(after.roster.counts(&odd, &t.b.key_id()));
+  after.roster = after.roster.without_unread();
   assert!(after == before, "no effect on the roster or the view");
   // It is kept and passed on byte for byte, and named as a build that
   // knows the kind would name it.
@@ -922,7 +923,7 @@ fn a_statement_of_a_kind_not_known_is_carried_and_changes_nothing() {
   assert_ne!(renumbered.hash(), removal.hash());
   t.w.push(renumbered);
   let mut v = t.w.view();
-  v.roster.newer.clear();
+  v.roster = v.roster.without_unread();
   v.roster.rejected.clear();
   let mut plain = before.clone();
   plain.roster.rejected.clear();

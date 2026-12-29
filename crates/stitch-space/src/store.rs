@@ -50,7 +50,7 @@ use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 use crate::statement::{MAX_STATEMENT, Signed};
 use crate::trust::{Limits, Overflow};
 use crate::view::{Content, View, view_with};
-use crate::write::LogWriter;
+use crate::write::{LogWriter, Written};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -217,6 +217,18 @@ pub enum Reading {
   Erased {
     by: BTreeSet<RecordHash>,
   },
+}
+
+/// What `Store::purge` did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Purged {
+  /// Logs found with entries cut off for the first time: their 30 days
+  /// start now.
+  pub marked: usize,
+  /// Payloads dropped.
+  pub payloads: usize,
+  /// Headers dropped (of logs of which nothing stays).
+  pub headers: usize,
 }
 
 /// What became of a batch of statements.
@@ -635,20 +647,27 @@ impl Store {
     n
   }
 
-  /// Everything kept of the space, in bytes.
+  /// The content kept of the space, in bytes: headers, checkpoints,
+  /// payloads and blobs. Trust statements are not in it: they are
+  /// bounded by their signers and take nothing from this.
   pub fn total(&self) -> u64 {
     let members: BTreeSet<MemberId> = self.logs.keys().map(|k| k.0).collect();
-    let statements: usize = self.statements.values().flatten().map(Signed::size).sum();
-    members.iter().map(|m| self.kept(m)).sum::<u64>()
-      + self.blobs.values().sum::<u64>()
-      + statements as u64
+    members.iter().map(|m| self.kept(m)).sum::<u64>() + self.blobs.values().sum::<u64>()
+  }
+
+  /// An equal share of the space's total: when the total is full, the
+  /// members who hold more than this are stopped, and nobody below it.
+  /// (So what is kept can pass the total, by less than as much again.)
+  fn share(&self) -> u64 {
+    self.caps.space_total / self.view.roster.members.len().max(1) as u64
   }
 
   fn room(&self, member: &MemberId, more: u64) -> Result<()> {
-    if self.kept(member) + more > self.caps.kept_per_member {
+    let of = self.kept(member) + more;
+    if of > self.caps.kept_per_member {
       return Err(Error::Limit(format!("what is kept of {member}")));
     }
-    if self.total() + more > self.caps.space_total {
+    if self.total() + more > self.caps.space_total && of > self.share() {
       return Err(Error::Limit("the space's total".into()));
     }
     Ok(())
@@ -705,12 +724,16 @@ impl Store {
     }
     let mut total = self.total();
     let mut kept: BTreeMap<MemberId, u64> = BTreeMap::new();
+    let share = self.share();
     let mut take = |f: Fetch, plan: &mut Plan| -> bool {
       let len = f.len as u64 + 32;
       let of = kept.entry(f.member).or_insert_with(|| self.kept(&f.member));
       if total + len > self.caps.space_total {
         plan.full = true;
-        return false;
+        // The heaviest are stopped first: nobody below an equal share.
+        if *of + len > share {
+          return false;
+        }
       }
       if *of + len > self.caps.kept_per_member {
         if !plan.over.contains(&f.member) {
@@ -772,31 +795,116 @@ impl Store {
     self.statements.values().flatten().cloned().collect()
   }
 
-  /// Takes trust statements, in any order. The whole batch is refused
-  /// when it would put the store over the bounds of one evaluation
-  /// (nothing is ever dropped from within a set: a dropped removal is a
-  /// grant). Kept: what the roster uses, and, within `Caps`, what waits
-  /// for a roster head not held or is of a kind not known. Not kept:
-  /// what the roster sets aside.
+  /// How many statements a member may have signed of those kept here.
+  fn quota(roster: &crate::trust::SpaceRoster, member: &MemberId) -> usize {
+    if roster.ever_admin(member) {
+      Limits::ADMIN
+    } else {
+      Limits::PLAIN
+    }
+  }
+
+  /// The statements kept that each member signed (their devices' too).
+  fn signed_by_members(
+    &self,
+    roster: &crate::trust::SpaceRoster,
+  ) -> BTreeMap<MemberId, BTreeSet<Hash>> {
+    let mut out: BTreeMap<MemberId, BTreeSet<Hash>> = BTreeMap::new();
+    for (h, variants) in &self.statements {
+      for s in variants {
+        if let Some(m) = s.signer.and_then(|k| roster.whose(&k)) {
+          out.entry(m).or_default().insert(*h);
+        }
+      }
+    }
+    out
+  }
+
+  /// What is always taken of a member, whatever they have filled: their
+  /// departure, and the delegation of a log a removal of them pins.
+  fn always(roster: &crate::trust::SpaceRoster, s: &Signed, member: &MemberId) -> bool {
+    use crate::statement::{Delegation, Departure, Kind};
+    match s.kind() {
+      Some(Kind::Departure) => s.decode::<Departure>().is_ok_and(|d| d.member == *member),
+      Some(Kind::Delegation) => s.decode::<Delegation>().is_ok_and(|d| {
+        d.member == *member
+          && roster.members.get(member).is_some_and(|m| {
+            let mut pins = m.cuts.iter().flatten();
+            pins.any(|(l, _)| *l == d.log)
+          })
+      }),
+      _ => false,
+    }
+  }
+
+  fn save_statement(&mut self, h: &Hash) -> Result<()> {
+    let path = self.dir.join("statements").join(hex(&h.0));
+    match self.statements.get(h).filter(|v| !v.is_empty()) {
+      Some(variants) => {
+        let bytes = postcard::to_stdvec(variants).expect("statements serialize");
+        write_whole(&path, &bytes)
+      }
+      None => {
+        self.statements.remove(h);
+        remove(&path)
+      }
+    }
+  }
+
+  /// Takes trust statements, in any order.
+  ///
+  /// **Every bound is its signer's** (store §1.3): a statement counts
+  /// against the member who signed it (a device's against its log's
+  /// member), 256 for a plain member and 16,384 for one who is or was an
+  /// admin, and there is no bound on the whole for one member to use up.
+  /// Past theirs, a member's further statements are not taken (and not
+  /// even verified), except their departure and the delegation of a log
+  /// a removal of them pins, for which another of theirs gives way.
+  ///
+  /// Kept: what the roster counts, what is of a kind not known and
+  /// verifies against its signer, and what a member of the space signed
+  /// that waits for a roster head (within `Caps`, per signer). Not kept:
+  /// what the roster sets aside, what nobody of the space signed (it can
+  /// be offered again once its signer is known), a route that is not its
+  /// log's newest.
   pub fn ingest_statements(&mut self, batch: &[Signed]) -> Result<Ingested> {
     let mut out = Ingested::default();
-    let mut added: Vec<Hash> = Vec::new();
+    let mut added: Vec<Signed> = Vec::new();
     let mut trial = self.statements.clone();
-    for s in batch {
-      if s.size() > MAX_STATEMENT {
-        out.rejected.insert(s.hash(), "too large".into());
-        continue;
+    {
+      // Before any signature is checked: who is over their bound.
+      let roster = &self.view.roster;
+      let mut signed = self.signed_by_members(roster);
+      for s in batch {
+        if s.size() > MAX_STATEMENT {
+          out.rejected.insert(s.hash(), "too large".into());
+          continue;
+        }
+        let h = s.hash();
+        let variants = trial.entry(h).or_default();
+        if variants.contains(s) {
+          continue;
+        }
+        let same = variants.iter().filter(|v| v.signer == s.signer).count();
+        if same >= Limits::LOCAL.sigs_per_body {
+          out.dropped += 1;
+          continue;
+        }
+        if let Some(m) = s.signer.and_then(|k| roster.whose(&k)) {
+          let of = signed.entry(m).or_default();
+          let mine = matches!(
+            s.kind(),
+            Some(crate::statement::Kind::Departure | crate::statement::Kind::Delegation)
+          );
+          if !of.contains(&h) && of.len() >= Store::quota(roster, &m) && !mine {
+            out.dropped += 1;
+            continue;
+          }
+          of.insert(h);
+        }
+        variants.push(s.clone());
+        added.push(s.clone());
       }
-      let variants = trial.entry(s.hash()).or_default();
-      if variants.contains(s) {
-        continue;
-      }
-      if variants.len() >= Limits::LOCAL.sigs_per_body {
-        out.dropped += 1;
-        continue;
-      }
-      variants.push(s.clone());
-      added.push(s.hash());
     }
     if added.is_empty() {
       return Ok(out);
@@ -808,59 +916,221 @@ impl Store {
       &mut self.cache,
       &Limits::LOCAL,
     )?;
-    // What is neither used nor set aside waits (or cannot be read): kept
-    // within bounds, those already held first.
+    drop(trial);
     let waits = |h: &Hash| !roster.used.contains(h) && !roster.newer.contains(h);
-    let mut pending = self.statements.keys().filter(|h| waits(h)).count();
-    let mut newer = self
-      .statements
-      .keys()
-      .filter(|h| roster.newer.contains(h))
-      .count();
+    let mut signed = self.signed_by_members(&roster);
     let mut changed = false;
-    added.sort();
-    added.dedup();
-    for h in added {
+    added.sort_by_key(|s| (s.hash(), s.signer));
+    for s in added {
+      let h = s.hash();
       if let Some(why) = roster.rejected.get(&h) {
         out.rejected.insert(h, why.clone());
         continue;
       }
       let fresh = !self.statements.contains_key(&h);
-      if fresh && roster.newer.contains(&h) {
-        if newer >= self.caps.newer_statements {
-          out.dropped += 1;
-          continue;
+      let Some(signer) = s.signer else {
+        // A re-issue batch: kept when a valid entry names it.
+        if roster.used.contains(&h) && fresh {
+          self.statements.insert(h, vec![s]);
+          self.save_statement(&h)?;
+          out.kept += 1;
+          changed = true;
+        } else {
+          out.dropped += fresh as usize;
         }
-        newer += 1;
-      } else if fresh && waits(&h) {
-        if pending >= self.caps.pending_statements {
-          out.dropped += 1;
-          continue;
-        }
-        pending += 1;
+        continue;
+      };
+      if !waits(&h) && !roster.counts(&h, &signer) {
+        out
+          .rejected
+          .insert(h, "not signed by whom it must be".into());
+        continue;
       }
-      let variants = trial.remove(&h).expect("added");
-      let bytes = postcard::to_stdvec(&variants).expect("statements serialize");
-      write_whole(&self.dir.join("statements").join(hex(&h.0)), &bytes)?;
-      self.statements.insert(h, variants);
+      let Some(member) = roster.whose(&signer) else {
+        // Nobody of the space vouches for it (yet).
+        out.dropped += 1;
+        continue;
+      };
+      let of = signed.entry(member).or_default();
+      if !of.contains(&h) {
+        let over = of.len() >= Store::quota(&roster, &member);
+        let waiting = of.iter().filter(|x| waits(x)).count();
+        let unread = of.iter().filter(|x| roster.newer.contains(x)).count();
+        if (waits(&h) && waiting >= self.caps.pending_statements)
+          || (roster.newer.contains(&h) && unread >= self.caps.newer_statements)
+        {
+          out.dropped += 1;
+          continue;
+        }
+        if over {
+          // Their departure, and the delegation of a log a removal pins,
+          // are always taken: another of theirs gives way.
+          let victim = if Store::always(&roster, &s, &member) {
+            let mut theirs = of.iter().rev().filter(|x| {
+              let held = self.statements.get(x).into_iter().flatten();
+              !held.clone().any(|v| Store::always(&roster, v, &member))
+            });
+            theirs.next().copied()
+          } else {
+            None
+          };
+          let Some(victim) = victim else {
+            out.dropped += 1;
+            continue;
+          };
+          if let Some(v) = self.statements.get_mut(&victim) {
+            v.retain(|x| x.signer.and_then(|k| roster.whose(&k)) != Some(member));
+          }
+          self.save_statement(&victim)?;
+          of.remove(&victim);
+        }
+        of.insert(h);
+      }
+      self.statements.entry(h).or_default().push(s);
+      self.save_statement(&h)?;
       out.kept += fresh as usize;
       changed = true;
     }
     if changed {
       self.refresh()?;
+      // Of a log's routes only the newest is kept.
+      let mut old = Vec::new();
+      for (h, variants) in &self.statements {
+        let Some(Ok(r)) = variants
+          .first()
+          .map(|s| s.decode::<crate::statement::Route>())
+        else {
+          continue;
+        };
+        let newest = self.view.roster.logs.get(&(r.member, r.log));
+        let newest = newest.and_then(|l| l.route.as_ref());
+        if self.view.roster.used.contains(h)
+          && newest.is_some_and(|n| (n.seq, n.endpoint) != (r.seq, r.endpoint))
+        {
+          old.push(*h);
+        }
+      }
+      for h in &old {
+        self.statements.remove(h);
+        self.save_statement(h)?;
+      }
+      if !old.is_empty() {
+        self.refresh()?;
+      }
     }
     Ok(out)
   }
 
   // ---- checkpoints and headers ------------------------------------------
 
-  /// The checkpoints kept: for each device of each log, those of its tips.
+  /// Whether an entry is cut off by a removal's pins.
+  fn cut(&self, hash: &RecordHash) -> bool {
+    self.view.refused.get(hash) == Some(&crate::view::Refused::OutsidePins)
+  }
+
+  /// Whether `from`, cut off, still leads to an entry within the pins:
+  /// then it and what is between are the proof of that entry (a
+  /// checkpoint signs a tip, and the pin is below it), and are handed
+  /// over as that, headers alone.
+  fn links(&self, l: &LogData, from: &RecordHash) -> bool {
+    let mut at = Some(*from);
+    while let Some(h) = at {
+      if !self.cut(&h) {
+        return self.view.records.contains_key(&h);
+      }
+      at = l.decoded.get(&h).and_then(|x| x.prev);
+    }
+    false
+  }
+
+  /// The checkpoints to offer a peer: for each device of each log, those
+  /// of its tips. Not those over entries a removal's pins cut off, unless
+  /// nothing else proves what stays of that log.
   pub fn checkpoints(&self) -> Vec<Checkpoint> {
-    self
-      .logs
-      .values()
-      .flat_map(|l| l.checkpoints.iter().map(|(_, c)| c.clone()))
-      .collect()
+    let mut out = Vec::new();
+    for l in self.logs.values() {
+      let within = l.checkpoints.iter().any(|(_, c)| !self.cut(&c.head));
+      for (_, c) in &l.checkpoints {
+        if !self.cut(&c.head) || (!within && self.links(l, &c.head)) {
+          out.push(c.clone());
+        }
+      }
+    }
+    out
+  }
+
+  /// What entries a removal's pins cut off are kept before `purge` drops
+  /// them: 30 days, for the user to look at (store §1.3).
+  pub const CUT_KEPT_SECS: i64 = 30 * 24 * 3600;
+
+  /// Drops what removals' pins cut off and has been kept long enough.
+  /// `now` is the caller's clock, in seconds: there is none here. A log's
+  /// time starts at the first call that finds entries of it cut off, so
+  /// this is to be called now and then (daily), and after a removal.
+  /// Dropped: the payloads of entries cut off, with the blobs only they
+  /// named; and of a log of which nothing stays, the headers and
+  /// checkpoints too. Headers between a pinned entry and the checkpoint
+  /// over it stay: they are what proves the entry.
+  pub fn purge(&mut self, now: i64) -> Result<Purged> {
+    let mut out = Purged::default();
+    let keys: Vec<LogKey> = self.logs.keys().copied().collect();
+    let mut changed = false;
+    for key in keys {
+      let l = &self.logs[&key];
+      let cut: Vec<RecordHash> = l.headers.keys().filter(|h| self.cut(h)).copied().collect();
+      let mark = self.log_dir(&key).join("cut-since");
+      if cut.is_empty() {
+        remove(&mark)?;
+        continue;
+      }
+      let since = read_opt(&mark)?
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| t.trim().parse::<i64>().ok());
+      let Some(since) = since else {
+        fs::create_dir_all(self.log_dir(&key)).map_err(io(&mark))?;
+        write_whole(&mark, now.to_string().as_bytes())?;
+        out.marked += 1;
+        continue;
+      };
+      if now.saturating_sub(since) < Store::CUT_KEPT_SECS {
+        continue;
+      }
+      let mut orphans: BTreeSet<[u8; 32]> = BTreeSet::new();
+      for record in &cut {
+        if self.payloads.contains_key(record) {
+          if let Some(post) = self.post_of(record)? {
+            orphans.extend(post.attachments.iter().map(|a| a.hash));
+          }
+          remove(&self.payload_path(record))?;
+          self.payloads.remove(record);
+          out.payloads += 1;
+        }
+      }
+      // Nothing of the log stays: its headers prove nothing any more.
+      let l = &self.logs[&key];
+      if cut.len() == l.headers.len() && l.writer.is_none() {
+        out.headers += cut.len();
+        let dir = self.log_dir(&key);
+        fs::remove_dir_all(&dir).map_err(io(&dir))?;
+        self.logs.remove(&key);
+        changed = true;
+      }
+      self.reindex()?;
+      for blob in orphans {
+        let named: i64 = self.index.query_row(
+          "SELECT count(*) FROM names WHERE blob = ?1",
+          params![blob.as_slice()],
+          |r| r.get(0),
+        )?;
+        if named == 0 && self.blobs.remove(&blob).is_some() {
+          remove(&self.blob_path(&blob))?;
+        }
+      }
+    }
+    if changed {
+      self.refresh()?;
+    }
+    Ok(out)
   }
 
   /// Takes a checkpoint: only when a device the roster binds to its log
@@ -882,6 +1152,15 @@ impl Store {
     else {
       return refused("no device the roster binds to that log signed it");
     };
+    // Of a removed member, a log the removal does not name keeps nothing:
+    // nothing of it is fetched again.
+    let unnamed = self.view.roster.members.get(&c.member).is_some_and(|m| {
+      let mut sets = m.cuts.iter();
+      sets.any(|pins| !pins.iter().any(|(l, _)| *l == c.log))
+    });
+    if unnamed {
+      return refused("its member was removed, and nothing of that log is kept");
+    }
     self.room(&c.member, 3500)?;
     if !self.keep_checkpoint(key, device, c.clone())? {
       return Ok(false);
@@ -895,7 +1174,15 @@ impl Store {
   fn keep_checkpoint(&mut self, key: LogKey, device: KeyId, c: Checkpoint) -> Result<bool> {
     let dir = self.log_dir(&key).join("checkpoints");
     let data = self.logs.entry(key).or_default();
-    let covers = |tip: &RecordHash, other: &RecordHash| data.ancestors(tip).contains(other);
+    // Only a checkpoint that is its head's (seq and roster) covers what
+    // is before it.
+    let whole = data
+      .decoded
+      .get(&c.head)
+      .is_some_and(|h| h.seq == c.seq && h.roster == c.roster);
+    let covers = |tip: &RecordHash, other: &RecordHash| {
+      (*tip != c.head || whole) && data.ancestors(tip).contains(other)
+    };
     if data
       .checkpoints
       .iter()
@@ -948,6 +1235,11 @@ impl Store {
     let Some(l) = self.logs.get(&(member, log)) else {
       return out;
     };
+    // What a removal's pins cut off is not offered, but as the proof of
+    // what is within them.
+    if self.cut(&from) && !self.links(l, &from) {
+      return out;
+    }
     let mut at = Some(from);
     while let Some(h) = at {
       let Some(bytes) = l.headers.get(&h) else {
@@ -978,6 +1270,7 @@ impl Store {
     let mut result = Ok(());
     // Room is counted once, then as the batch grows.
     let mut of_member = self.kept(&member);
+    let share = self.share();
     let mut total = self.total();
     // The next expected is most often the `prev` of the one just taken.
     let mut next: Option<RecordHash> = None;
@@ -997,7 +1290,7 @@ impl Store {
         result = Err(Error::Limit(format!("what is kept of {member}")));
         break;
       }
-      if total + len > self.caps.space_total {
+      if total + len > self.caps.space_total && of_member + len > share {
         result = Err(Error::Limit("the space's total".into()));
         break;
       }
@@ -1213,10 +1506,100 @@ impl Store {
     Ok(())
   }
 
-  /// Writes a contribution to a log this node publishes: the payload and
-  /// the blobs it names first, then the header. It is a record once
-  /// `seal` has signed a checkpoint over it; a crash before that loses
-  /// nothing and forks nothing.
+  /// The next entry of a log this node publishes, not written: its exact
+  /// bytes and its ID, for what must be shown or approved first (an
+  /// approval binds `Written::hash`, which covers the kind, the target
+  /// and the payload's reference). `publish` then writes exactly it.
+  fn drafted(
+    &self,
+    key: LogKey,
+    kind: u16,
+    payload: crate::envelope::PayloadRef,
+    target: Option<RecordHash>,
+  ) -> Result<Written> {
+    if !self.view.roster.logs.contains_key(&key) {
+      return refused("no delegation of that log is held");
+    }
+    let roster = self.head_for(self.last_roster(&key))?;
+    let mut writer = self
+      .logs
+      .get(&key)
+      .and_then(|l| l.writer.clone())
+      .unwrap_or_else(|| LogWriter::new(self.space, key.0, key.1));
+    let mut header = writer.draft(roster, kind, payload);
+    header.target = target;
+    writer
+      .commit(header)
+      .map_err(|e| Error::Refused(format!("{e:?}")))
+  }
+
+  /// The contribution `write` would write now, not written.
+  pub fn draft(
+    &self,
+    member: MemberId,
+    log: LogId,
+    kind: u16,
+    payload: &Payload,
+  ) -> Result<Written> {
+    let reference = payload.reference();
+    if !payload.is(&reference) {
+      return refused("a payload over the limit");
+    }
+    self.drafted((member, log), kind, reference, None)
+  }
+
+  /// The act `write_act` would write now, not written.
+  pub fn draft_act(
+    &self,
+    member: MemberId,
+    log: LogId,
+    kind: u16,
+    target: RecordHash,
+  ) -> Result<Written> {
+    let empty = crate::envelope::PayloadRef::EMPTY;
+    self.drafted((member, log), kind, empty, Some(target))
+  }
+
+  /// Writes exactly what was drafted, byte for byte: refused when the
+  /// log has moved since (draft again, and ask again). A contribution
+  /// with its payload and the blobs it names, written first. It is a
+  /// record once `seal` has signed a checkpoint over it; a crash before
+  /// that loses nothing and forks nothing.
+  pub fn publish(
+    &mut self,
+    drafted: &Written,
+    payload: Option<&Payload>,
+    blobs: &[&[u8]],
+  ) -> Result<RecordHash> {
+    let h = &drafted.header;
+    let key = (h.member, h.log);
+    if payload.map_or(h.payload != crate::envelope::PayloadRef::EMPTY, |p| {
+      !p.is(&h.payload)
+    }) {
+      return refused("not the payload the draft names");
+    }
+    let size = payload.map_or(0, |p| p.bytes.len() as u64 + 32);
+    self.room(&h.member, size + 300)?;
+    let mut writer = self.writer(key)?.clone();
+    let w = writer
+      .commit(h.clone())
+      .map_err(|e| Error::Refused(format!("the log moved since the draft: {e:?}")))?;
+    if w.hash != drafted.hash || w.bytes != drafted.bytes {
+      return refused("not the bytes that were drafted");
+    }
+    for b in blobs {
+      self.put_blob(*blake3::hash(b).as_bytes(), b)?;
+    }
+    if let Some(p) = payload {
+      self.put_payload(w.hash, p)?;
+    }
+    self.wrote(key, w.bytes)?;
+    self.logs.get_mut(&key).expect("a writer").writer = Some(writer);
+    Ok(w.hash)
+  }
+
+  /// Writes a contribution to a log this node publishes (`draft`, then
+  /// `publish`).
   pub fn write(
     &mut self,
     member: MemberId,
@@ -1225,34 +1608,13 @@ impl Store {
     payload: &Payload,
     blobs: &[&[u8]],
   ) -> Result<RecordHash> {
-    let key = (member, log);
-    let reference = payload.reference();
-    if !payload.is(&reference) {
-      return refused("a payload over the limit");
-    }
-    self.room(&member, payload.bytes.len() as u64 + 32 + 300)?;
-    let last = self.last_roster(&key);
-    let roster = self.head_for(last)?;
-    let writer = self.writer(key)?;
-    let before = writer.clone();
-    let w = writer
-      .contribution(roster, kind, reference)
-      .map_err(|e| Error::Refused(format!("{e:?}")))?;
-    let done = (|| {
-      for b in blobs {
-        self.put_blob(*blake3::hash(b).as_bytes(), b)?;
-      }
-      self.put_payload(w.hash, payload)?;
-      self.wrote(key, w.bytes)
-    })();
-    if done.is_err() {
-      self.logs.get_mut(&key).expect("a writer").writer = Some(before);
-    }
-    done.map(|()| w.hash)
+    let drafted = self.draft(member, log, kind, payload)?;
+    self.publish(&drafted, Some(payload), blobs)
   }
 
   /// Writes an act naming `target` (a withdrawal, an erasure, a restore,
-  /// a designation) to a log this node publishes.
+  /// a designation) to a log this node publishes (`draft_act`, then
+  /// `publish`).
   pub fn write_act(
     &mut self,
     member: MemberId,
@@ -1260,20 +1622,8 @@ impl Store {
     kind: u16,
     target: RecordHash,
   ) -> Result<RecordHash> {
-    let key = (member, log);
-    self.room(&member, 300)?;
-    let last = self.last_roster(&key);
-    let roster = self.head_for(last)?;
-    let writer = self.writer(key)?;
-    let before = writer.clone();
-    let w = writer
-      .act(roster, kind, target)
-      .map_err(|e| Error::Refused(format!("{e:?}")))?;
-    let done = self.wrote(key, w.bytes);
-    if done.is_err() {
-      self.logs.get_mut(&key).expect("a writer").writer = Some(before);
-    }
-    done.map(|()| w.hash)
+    let drafted = self.draft_act(member, log, kind, target)?;
+    self.publish(&drafted, None, &[])
   }
 
   fn last_roster(&self, key: &LogKey) -> Option<Hash> {

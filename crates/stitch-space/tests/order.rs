@@ -648,7 +648,7 @@ impl Sim {
       let i = self.rng.below(items.len());
       if let Item::S(s) = &items[i] {
         let mut bad = s.clone();
-        if let Some(b) = bad.sig.ed25519.first_mut() {
+        if let Some(b) = bad.sig.as_mut().and_then(|x| x.ed25519.first_mut()) {
           *b ^= 1;
         }
         items.push(Item::S(bad));
@@ -884,13 +884,25 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
     sane(&expected);
     reached.see(&expected);
     // What this build does not know changes nothing but the list of it.
+    // (One nobody of the space signed is refused, and listed as that.)
+    let unread = |s: &Signed| {
+      let h = s.hash();
+      s.kind().is_none() || expected.roster.newer.contains(&h)
+    };
     let known: Vec<Item> = items
       .iter()
-      .filter(|i| !matches!(i, Item::S(s) if expected.roster.newer.contains(&s.hash())))
+      .filter(|i| !matches!(i, Item::S(s) if unread(s)))
       .cloned()
       .collect();
     let mut without = expected.clone();
-    without.roster.newer.clear();
+    without.roster = without.roster.without_unread();
+    for i in &items {
+      if let Item::S(s) = i
+        && unread(s)
+      {
+        without.roster.rejected.remove(&s.hash());
+      }
+    }
     assert!(
       Bag::of(&known).view(&w.space) == without,
       "seed {seed}: a statement not known had an effect"

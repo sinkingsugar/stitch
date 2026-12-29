@@ -44,7 +44,7 @@
 //! What the view needs of the past is kept: membership, the admins and
 //! the power to make the space's acts at any roster head a header names.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId};
@@ -52,32 +52,45 @@ use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId};
 use crate::envelope::{Checkpoint, decode_exact};
 use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 use crate::statement::{
-  AUTHORITY_ENDORSEMENT, Admission, Authority, Body, Delegation, Departure, DeviceRevocation, Kind,
-  MAX_STATEMENT, Pins, ReissuedBatch, Removal, Route, Signed, VERSION,
+  Admission, Authority, Body, Delegation, Departure, DeviceRevocation, Kind, MAX_STATEMENT, Pins,
+  ReissuedBatch, Removal, Route, Signed, VERSION,
 };
+use crate::statement::{DOMAIN, ENDORSEMENT, signed_bytes};
 
 /// What one `evaluate` call takes. Over any of them the input is refused
-/// whole, never truncated. The numbers are peer identity v2's.
+/// whole, never truncated. Every bound is someone's: a page's is its
+/// sender's, a statement's its signer's; a node's own statements have no
+/// bound on the whole, which any member could use up for the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-  /// Statements given (duplicates counted).
+  /// Statements given in all (duplicates counted).
   pub statements: usize,
   /// Their bytes, signatures included.
   pub bytes: usize,
-  /// Distinct signature sets for one body: a re-signed statement has a few
-  /// (ML-DSA is hedged), a flood has many.
+  /// Distinct signature sets of one signer for one body: a re-signed
+  /// statement has a few (ML-DSA is hedged), a flood has many.
   pub sigs_per_body: usize,
   /// Parents of one authority entry (a merge); more is malformed.
   pub parents: usize,
+  /// Statements of one signer (the key ID beside the kind).
+  pub per_signer: usize,
 }
 
 impl Limits {
-  /// A node's own statements of one space.
+  /// What a plain member may have signed of the statements a node keeps.
+  pub const PLAIN: usize = 256;
+  /// What an admin may have.
+  pub const ADMIN: usize = 16_384;
+
+  /// A node's own statements of one space: bounded signer by signer. An
+  /// admin's bound here; a plain member's (`PLAIN`) is kept by the store,
+  /// which knows who is one.
   pub const LOCAL: Limits = Limits {
-    statements: 16_384,
-    bytes: 64 << 20,
+    statements: usize::MAX,
+    bytes: usize::MAX,
     sigs_per_body: 4,
     parents: 32,
+    per_signer: Limits::ADMIN,
   };
   /// One page of what a handshake may carry.
   pub const HANDSHAKE: Limits = Limits {
@@ -85,6 +98,7 @@ impl Limits {
     bytes: 128 << 10,
     sigs_per_body: 1,
     parents: 32,
+    per_signer: 64,
   };
 
   /// Whether `statements` is within these limits.
@@ -92,37 +106,49 @@ impl Limits {
     &self,
     statements: impl IntoIterator<Item = &'s Signed>,
   ) -> Result<(), Overflow> {
-    let mut count = 0;
-    let mut bytes = 0;
-    let mut variants: HashMap<Hash, BTreeSet<Variant>> = HashMap::new();
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    let mut variants: HashMap<(Hash, KeyId), BTreeSet<Sigs<'s>>> = HashMap::new();
+    let mut signed: HashMap<KeyId, HashSet<Hash>> = HashMap::new();
     for s in statements {
       count += 1;
-      bytes += s.size();
+      bytes = bytes.saturating_add(s.size());
       if count > self.statements {
         return Err(Overflow::Statements(self.statements));
       }
       if bytes > self.bytes {
         return Err(Overflow::Bytes(self.bytes));
       }
-      if s.kind != Kind::Batch.code() {
-        let v = variants.entry(s.hash()).or_default();
-        v.insert((s.sig.clone(), s.endorsement.clone()));
-        if v.len() > self.sigs_per_body {
-          return Err(Overflow::Signatures(s.hash()));
-        }
+      let (Some(signer), Some(sig)) = (s.signer, &s.sig) else {
+        continue;
+      };
+      let hash = s.hash();
+      let v = variants.entry((hash, signer)).or_default();
+      v.insert((sig, &s.endorsement));
+      if v.len() > self.sigs_per_body {
+        return Err(Overflow::Signatures(hash));
+      }
+      let of = signed.entry(signer).or_default();
+      of.insert(hash);
+      if of.len() > self.per_signer {
+        return Err(Overflow::Signer(signer));
       }
     }
     Ok(())
   }
 }
 
+type Sigs<'s> = (&'s DualSignature, &'s Option<DualSignature>);
+
 /// An input refused for its size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Overflow {
   Statements(usize),
   Bytes(usize),
-  /// One body with more distinct signatures than the limit.
+  /// One body with more distinct signatures of one signer than the limit.
   Signatures(Hash),
+  /// One signer with more statements than the limit.
+  Signer(KeyId),
 }
 
 impl fmt::Display for Overflow {
@@ -131,6 +157,7 @@ impl fmt::Display for Overflow {
       Overflow::Statements(n) => write!(f, "more than {n} trust statements"),
       Overflow::Bytes(n) => write!(f, "trust statements over {n} bytes"),
       Overflow::Signatures(h) => write!(f, "statement {h} carries too many signatures"),
+      Overflow::Signer(k) => write!(f, "too many trust statements signed by {k}"),
     }
   }
 }
@@ -257,6 +284,8 @@ pub struct SpaceRoster {
   /// revocations and routes. What is neither here, nor rejected, nor
   /// newer, waits for something not held (a roster head, a member).
   pub used: BTreeSet<Hash>,
+  counted: BTreeMap<Hash, BTreeSet<KeyId>>,
+  signers: BTreeMap<KeyId, MemberId>,
   history: History,
 }
 
@@ -348,6 +377,32 @@ impl SpaceRoster {
     out
   }
 
+  /// The member a key signs for: their own key, or a device of a log of
+  /// theirs. None: nobody of the space.
+  pub fn whose(&self, key: &KeyId) -> Option<MemberId> {
+    self.signers.get(key).copied()
+  }
+
+  /// Whether `signer`'s signature of the statement `hash` is one that
+  /// counts (or, for one of a kind not known, verifies).
+  pub fn counts(&self, hash: &Hash, signer: &KeyId) -> bool {
+    self.counted.get(hash).is_some_and(|s| s.contains(signer))
+  }
+
+  /// The same roster with nothing said of the statements it could not
+  /// read: what it would be had they never come.
+  pub fn without_unread(mut self) -> SpaceRoster {
+    for h in std::mem::take(&mut self.newer) {
+      self.counted.remove(&h);
+    }
+    self
+  }
+
+  /// Whether a member is an admin in any roster head held.
+  pub fn ever_admin(&self, member: &MemberId) -> bool {
+    self.history.admins.iter().any(|a| a.contains(member))
+  }
+
   /// Whether `roster` is a valid authority entry held.
   pub fn knows(&self, roster: &Hash) -> bool {
     self.history.index.contains_key(roster)
@@ -425,33 +480,43 @@ impl SpaceRoster {
   }
 }
 
-/// A signature, and a second one (an authority entry's or a rotation's).
-type Variant = (DualSignature, Option<DualSignature>);
+/// Who signed, the signature, and a second one (an authority entry's).
+type Variant = (KeyId, DualSignature, Option<DualSignature>);
 
 /// One statement's body and every signature set seen for it.
 struct Parsed<T> {
   body: T,
   bytes: Vec<u8>,
-  kind: Kind,
+  code: u16,
   variants: Vec<Variant>,
 }
 
 impl<T> Parsed<T> {
-  /// Signed by `bundle`, in any of the variants seen (one statement can
-  /// arrive signed twice: hedged signatures differ).
+  /// Signed by `bundle` as its signer, in any of the variants seen (one
+  /// statement can arrive signed twice: hedged signatures differ).
   fn signed_by(&self, bundle: &KeyBundle, cache: &mut Cache) -> bool {
+    let id = bundle.key_id();
+    let m = signed_bytes(self.code, &id, &self.bytes);
     self
       .variants
       .iter()
-      .any(|(s, _)| cache.verify(bundle, self.kind.domain(), &self.bytes, s))
+      .any(|(by, s, _)| *by == id && cache.verify(bundle, DOMAIN, &m, s))
   }
 
-  fn endorsed_by(&self, bundle: &KeyBundle, domain: &str, cache: &mut Cache) -> bool {
+  /// Endorsed by `bundle`, in a variant signed by `signer`.
+  fn endorsed_by(&self, bundle: &KeyBundle, signer: &KeyId, cache: &mut Cache) -> bool {
+    let m = signed_bytes(self.code, signer, &self.bytes);
     self
       .variants
       .iter()
-      .filter_map(|(_, e)| e.as_ref())
-      .any(|e| cache.verify(bundle, domain, &self.bytes, e))
+      .filter(|(by, ..)| by == signer)
+      .filter_map(|(_, _, e)| e.as_ref())
+      .any(|e| cache.verify(bundle, ENDORSEMENT, &m, e))
+  }
+
+  /// Who claims to have signed it, each once, in order.
+  fn signers(&self) -> BTreeSet<KeyId> {
+    self.variants.iter().map(|v| v.0).collect()
   }
 }
 
@@ -510,7 +575,10 @@ fn add<T: Body>(
   if s.endorsement.is_some() && T::KIND != Kind::Authority {
     return;
   }
-  let variant = (s.sig.clone(), s.endorsement.clone());
+  let (Some(signer), Some(sig)) = (s.signer, &s.sig) else {
+    return; // not signed: nothing of it counts
+  };
+  let variant = (signer, sig.clone(), s.endorsement.clone());
   if let Some(p) = map.get_mut(&hash) {
     if !p.variants.contains(&variant) {
       p.variants.push(variant);
@@ -526,7 +594,7 @@ fn add<T: Body>(
       Parsed {
         body,
         bytes: s.body.clone(),
-        kind: T::KIND,
+        code: T::KIND.code(),
         variants: vec![variant],
       },
     );
@@ -601,6 +669,8 @@ struct Entry<'a> {
   /// Its ancestors and itself.
   anc: Bits,
   admins: AdminSet,
+  /// The admin by whom it is valid.
+  signer: KeyId,
 }
 
 struct Chain<'a> {
@@ -670,6 +740,7 @@ impl<'a> Chain<'a> {
     parents: Vec<usize>,
     anc: Bits,
     admins: AdminSet,
+    signer: KeyId,
   ) {
     self.index.insert(hash, self.entries.len());
     self.entries.push(Entry {
@@ -678,6 +749,7 @@ impl<'a> Chain<'a> {
       parents,
       anc,
       admins,
+      signer,
     });
   }
 }
@@ -727,9 +799,29 @@ fn entry_admins(pin: &SpaceId, a: &Authority, limits: &Limits) -> Result<AdminSe
   Ok(out)
 }
 
-/// Why a well-shaped entry is not valid, else `None`.
+/// The signer by whom a well-shaped entry is valid (the least such key),
+/// else why it is not.
+fn entry_signer(
+  p: &Parsed<Authority>,
+  own: &AdminSet,
+  history_astar: &AdminSet,
+  settled: Option<&AdminSet>,
+  cache: &mut Cache,
+) -> Result<KeyId, &'static str> {
+  let mut why = "not signed";
+  for signer in p.signers() {
+    match entry_fault(p, &signer, own, history_astar, settled, cache) {
+      None => return Ok(signer),
+      Some(w) => why = w,
+    }
+  }
+  Err(why)
+}
+
+/// Why a well-shaped entry is not valid as signed by `by`, else `None`.
 fn entry_fault(
   p: &Parsed<Authority>,
+  by: &KeyId,
   own: &AdminSet,
   history_astar: &AdminSet,
   settled: Option<&AdminSet>,
@@ -743,30 +835,30 @@ fn entry_fault(
     let Some(settled) = settled.filter(|s| s.len() == 2) else {
       return Some("the roster is frozen, and not by a fork of two admins");
     };
-    let (Some((_, signer)), Some(endorser)) = (settled.get(&a.signer), a.endorser) else {
+    let (Some((_, signer)), Some(endorser)) = (settled.get(by), a.endorser) else {
       return Some("a recovery is signed by both admins of the frozen roster");
     };
-    let Some((_, other)) = settled.get(&endorser).filter(|_| endorser != a.signer) else {
+    let Some((_, other)) = settled.get(&endorser).filter(|_| endorser != *by) else {
       return Some("a recovery is signed by both admins of the frozen roster");
     };
-    if !p.signed_by(signer, cache) || !p.endorsed_by(other, AUTHORITY_ENDORSEMENT, cache) {
+    if !p.signed_by(signer, cache) || !p.endorsed_by(other, by, cache) {
       return Some("bad signature");
     }
   } else {
-    match history_astar.get(&a.signer) {
+    match history_astar.get(by) {
       Some((_, bundle)) if p.signed_by(bundle, cache) => {}
       Some(_) => return Some("bad signature"),
       None => return Some("its signer is not an admin of the history it names"),
     }
     if let Some(e) = &a.endorser {
       match own.get(e) {
-        Some((_, bundle)) if p.endorsed_by(bundle, AUTHORITY_ENDORSEMENT, cache) => {}
+        Some((_, bundle)) if p.endorsed_by(bundle, by, cache) => {}
         Some(_) => return Some("bad endorsement"),
         None => return Some("its endorser is not an admin it lists"),
       }
     }
   }
-  if a.reissued.is_some() && !own.contains_key(&a.attributor()) {
+  if a.reissued.is_some() && !own.contains_key(&a.endorser.unwrap_or(*by)) {
     return Some("it re-issues, but neither its signer nor an endorser is an admin it lists");
   }
   None
@@ -832,13 +924,16 @@ fn build_chain<'a>(
         rejected.insert(h, "a root that is not the pinned genesis".into());
         continue;
       }
-      if let Some(why) = entry_fault(p, &own, &own, None, cache) {
-        rejected.insert(h, format!("the genesis: {why}"));
-        continue;
-      }
+      let signer = match entry_signer(p, &own, &own, None, cache) {
+        Ok(s) => s,
+        Err(why) => {
+          rejected.insert(h, format!("the genesis: {why}"));
+          continue;
+        }
+      };
       let mut anc = Bits::new(size);
       anc.insert(chain.entries.len());
-      chain.push(h, a, vec![], anc, own);
+      chain.push(h, a, vec![], anc, own, signer);
       continue;
     }
     let Some(parents) = a
@@ -858,12 +953,15 @@ fn build_chain<'a>(
       [one] => Some(&chain.entries[*one].admins),
       _ => None,
     };
-    if let Some(why) = entry_fault(p, &own, &astar, settled, cache) {
-      rejected.insert(h, why.into());
-      continue;
-    }
+    let signer = match entry_signer(p, &own, &astar, settled, cache) {
+      Ok(s) => s,
+      Err(why) => {
+        rejected.insert(h, why.into());
+        continue;
+      }
+    };
     history.insert(chain.entries.len());
-    chain.push(h, a, parents, history, own);
+    chain.push(h, a, parents, history, own, signer);
   }
   chain
 }
@@ -968,6 +1066,8 @@ pub fn evaluate_with<'s>(
 
   let mut rejected = BTreeMap::new();
   let mut newer = BTreeSet::new();
+  // Of a kind or version not known: checked against their signer below.
+  let mut unread: Vec<&Signed> = Vec::new();
   let mut bodies = Bodies::default();
   for s in statements {
     let hash = s.hash();
@@ -978,13 +1078,13 @@ pub fn evaluate_with<'s>(
     // A kind, or a version of a kind, this build does not know: carried,
     // counted in the bounds above, with no effect, and said.
     let Some(kind) = s.kind() else {
-      newer.insert(hash);
+      unread.push(s);
       continue;
     };
     match postcard::take_from_bytes::<u32>(&s.body) {
       Ok((VERSION, _)) => {}
       Ok(_) => {
-        newer.insert(hash);
+        unread.push(s);
         continue;
       }
       Err(e) => {
@@ -1030,6 +1130,11 @@ pub fn evaluate_with<'s>(
   };
   let (astar, _) = chain.astar(&all);
   let mut used: BTreeSet<Hash> = chain.entries.iter().map(|e| e.hash).collect();
+  let mut counted: BTreeMap<Hash, BTreeSet<KeyId>> = chain
+    .entries
+    .iter()
+    .map(|e| (e.hash, BTreeSet::from([e.signer])))
+    .collect();
   let founder = chain
     .entries
     .first()
@@ -1047,7 +1152,7 @@ pub fn evaluate_with<'s>(
     };
     let group = groups.entry((founder, 0, 0, c)).or_default();
     group.origins.push(Origin {
-      by: g.body.signer,
+      by: g.signer,
       entry: None,
       source: None,
     });
@@ -1085,7 +1190,7 @@ pub fn evaluate_with<'s>(
       continue;
     }
     used.insert(bh);
-    let by = e.body.attributor();
+    let by = e.body.endorser.unwrap_or(e.signer);
     for (r, source) in items {
       let c = Content {
         name: r.name.clone(),
@@ -1112,25 +1217,34 @@ pub fn evaluate_with<'s>(
     let Some(&ai) = chain.index.get(&a.authority) else {
       continue; // its authority entry is not known (yet), or not valid
     };
-    let Some((_, bundle)) = chain.entries[ai].admins.get(&a.signer) else {
-      rejected.insert(*h, "its signer is not an admin of its authority".into());
-      continue;
-    };
-    if !p.signed_by(bundle, cache) {
-      rejected.insert(*h, "bad signature".into());
+    // Every admin of that entry who signed it.
+    let admins = &chain.entries[ai].admins;
+    let signers: Vec<KeyId> = p
+      .signers()
+      .into_iter()
+      .filter(|s| admins.get(s).is_some_and(|(_, b)| p.signed_by(b, cache)))
+      .collect();
+    if signers.is_empty() {
+      rejected.insert(*h, "not signed by an admin of its authority".into());
       continue;
     }
     used.insert(*h);
+    counted
+      .entry(*h)
+      .or_default()
+      .extend(signers.iter().copied());
     let c = Content {
       name: a.name.clone(),
       can_act: a.can_act,
     };
     let group = groups.entry((a.member, ai, a.seq, c)).or_default();
-    group.origins.push(Origin {
-      by: a.signer,
-      entry: None,
-      source: None,
-    });
+    for by in signers {
+      group.origins.push(Origin {
+        by,
+        entry: None,
+        source: None,
+      });
+    }
     group.demoted.insert(sorted(a.demoted_pins.clone()));
     group.solo.insert(sorted(a.solo_pins.clone()));
   }
@@ -1142,21 +1256,26 @@ pub fn evaluate_with<'s>(
     let Some(&ri) = chain.index.get(&r.authority) else {
       continue;
     };
-    let ok = chain.entries[ri]
-      .admins
-      .get(&r.signer)
-      .is_some_and(|(_, b)| p.signed_by(b, cache));
-    if !ok {
+    let admins = &chain.entries[ri].admins;
+    let signers: Vec<KeyId> = p
+      .signers()
+      .into_iter()
+      .filter(|s| admins.get(s).is_some_and(|(_, b)| p.signed_by(b, cache)))
+      .collect();
+    if signers.is_empty() {
       rejected.insert(*h, "not signed by an admin of its authority".into());
       continue;
     }
     used.insert(*h);
-    removals.entry(r.member).or_default().push(Cover {
-      through_seq: r.through_seq,
-      authority: ri,
-      by: Some(r.signer),
-      pins: sorted(r.pins.clone()),
-    });
+    for by in signers {
+      counted.entry(*h).or_default().insert(by);
+      removals.entry(r.member).or_default().push(Cover {
+        through_seq: r.through_seq,
+        authority: ri,
+        by: Some(by),
+        pins: sorted(r.pins.clone()),
+      });
+    }
   }
   let mut departures: BTreeMap<MemberId, Vec<Cover>> = BTreeMap::new();
   for (h, p) in &bodies.departure {
@@ -1164,14 +1283,16 @@ pub fn evaluate_with<'s>(
     let Some(&di) = chain.index.get(&d.authority) else {
       continue;
     };
-    let ok = keys
-      .get(&d.member)
-      .is_some_and(|k| d.signer == k.key_id() && p.signed_by(k, cache));
+    let ok = keys.get(&d.member).is_some_and(|k| p.signed_by(k, cache));
     if !ok {
       rejected.insert(*h, "not signed by the member's key".into());
       continue;
     }
     used.insert(*h);
+    counted
+      .entry(*h)
+      .or_default()
+      .insert(keys[&d.member].key_id());
     departures.entry(d.member).or_default().push(Cover {
       through_seq: d.through_seq,
       authority: di,
@@ -1326,14 +1447,15 @@ pub fn evaluate_with<'s>(
   let mut bound: BTreeMap<(MemberId, LogId), Bound> = BTreeMap::new();
   for (h, p) in &bodies.delegation {
     let d = &p.body;
-    let Some(key) = keys.get(&d.member).filter(|k| k.key_id() == d.signer) else {
-      continue; // not by the member's key, or the member is not known (yet)
+    let Some(key) = keys.get(&d.member) else {
+      continue; // the member is not known (yet)
     };
     if d.device_bundle.check().is_err() || !p.signed_by(key, cache) {
-      rejected.insert(*h, "bad signature".into());
+      rejected.insert(*h, "not signed by the member's key".into());
       continue;
     }
     used.insert(*h);
+    counted.entry(*h).or_default().insert(key.key_id());
     bound
       .entry((d.member, d.log))
       .or_default()
@@ -1353,14 +1475,16 @@ pub fn evaluate_with<'s>(
   let mut revoked: BTreeMap<(MemberId, LogId), BTreeSet<Pins>> = BTreeMap::new();
   for (h, p) in &bodies.revocation {
     let r = &p.body;
-    let ok = keys
-      .get(&r.member)
-      .is_some_and(|k| r.signer == k.key_id() && p.signed_by(k, cache));
+    let ok = keys.get(&r.member).is_some_and(|k| p.signed_by(k, cache));
     if !ok {
       rejected.insert(*h, "not signed by the member's key".into());
       continue;
     }
     used.insert(*h);
+    counted
+      .entry(*h)
+      .or_default()
+      .insert(keys[&r.member].key_id());
     let pins = r.pin.iter().map(|pin| (r.log, *pin)).collect();
     revoked.entry((r.member, r.log)).or_default().insert(pins);
   }
@@ -1377,11 +1501,12 @@ pub fn evaluate_with<'s>(
     let Some(log) = logs.get_mut(&(r.member, r.log)) else {
       continue;
     };
-    if !log.devices.iter().any(|d| p.signed_by(d, cache)) {
-      rejected.insert(*h, "bad signature".into());
+    let Some(device) = log.devices.iter().find(|d| p.signed_by(d, cache)) else {
+      rejected.insert(*h, "not signed by a device of its log".into());
       continue;
-    }
+    };
     used.insert(*h);
+    counted.entry(*h).or_default().insert(device.key_id());
     let hint = RouteHint {
       endpoint: r.endpoint,
       seq: r.seq,
@@ -1394,6 +1519,42 @@ pub fn evaluate_with<'s>(
       log.route = Some(hint);
     }
   }
+
+  // Who signs for whom: a member by their key, a log's devices for its
+  // member. Then what could not be read: carried when one of them signed
+  // it, refused otherwise (nobody of the space vouches for it).
+  let mut signers: BTreeMap<KeyId, MemberId> = BTreeMap::new();
+  let mut bundles: BTreeMap<KeyId, &KeyBundle> = BTreeMap::new();
+  for ((m, _), log) in &logs {
+    for d in &log.devices {
+      signers.insert(d.key_id(), *m);
+      bundles.insert(d.key_id(), d);
+    }
+  }
+  for m in members.keys() {
+    if let Some(k) = keys.get(m) {
+      signers.insert(k.key_id(), *m);
+      bundles.insert(k.key_id(), k);
+    }
+  }
+  for s in unread {
+    let hash = s.hash();
+    let by = s.signer.and_then(|k| bundles.get(&k).map(|b| (k, *b)));
+    match by {
+      Some((k, bundle)) if s.verify(bundle, cache) => {
+        newer.insert(hash);
+        counted.entry(hash).or_default().insert(k);
+      }
+      _ => {
+        rejected
+          .entry(hash)
+          .or_insert_with(|| "of a kind not known, and signed by nobody of the space".into());
+      }
+    }
+  }
+  // One body may come signed by several: what one signer makes count is
+  // not set aside for another's bad signature.
+  rejected.retain(|h, _| !used.contains(h) && !newer.contains(h));
 
   // What the view asks of the past.
   let admins_at: Vec<BTreeSet<MemberId>> = chain
@@ -1454,6 +1615,8 @@ pub fn evaluate_with<'s>(
     rejected,
     newer,
     used,
+    counted,
+    signers,
     history,
   })
 }

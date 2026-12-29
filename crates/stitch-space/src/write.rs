@@ -9,7 +9,7 @@
 //! a removal, a departure, a demotion and the first
 //! admission's `solo_pins` state.
 
-use stitch_sig::{Hash, KeyBundle, KeyId, SecretBundle};
+use stitch_sig::{Hash, KeyBundle, SecretBundle};
 
 use crate::envelope::{Checkpoint, CheckpointBody, Header, HeaderError, PayloadRef, kind};
 use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
@@ -39,10 +39,6 @@ impl<'k> Signer<'k> {
       key,
       issued_at,
     }
-  }
-
-  fn key_id(&self) -> KeyId {
-    self.key.key_id()
   }
 
   /// Signs a body made here (or edited since).
@@ -76,7 +72,6 @@ impl<'k> Signer<'k> {
       pin_resolutions: vec![],
       endorser: None,
       issued_at: self.issued_at,
-      signer: self.key_id(),
     }
   }
 
@@ -105,7 +100,6 @@ impl<'k> Signer<'k> {
       demoted_pins: vec![],
       solo_pins: vec![],
       issued_at: self.issued_at,
-      signer: self.key_id(),
     }
   }
 
@@ -122,7 +116,6 @@ impl<'k> Signer<'k> {
       pins,
       reason: RemovalReason::Removed,
       issued_at: self.issued_at,
-      signer: self.key_id(),
     }
   }
 
@@ -137,7 +130,6 @@ impl<'k> Signer<'k> {
       authority,
       pins,
       issued_at: self.issued_at,
-      signer: self.key_id(),
     }
   }
 
@@ -150,7 +142,6 @@ impl<'k> Signer<'k> {
       log,
       device_bundle: device.clone(),
       issued_at: self.issued_at,
-      signer: self.key_id(),
     }
   }
 
@@ -171,7 +162,6 @@ impl<'k> Signer<'k> {
       authority,
       reason,
       issued_at: self.issued_at,
-      signer: self.key_id(),
     }
   }
 }

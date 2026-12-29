@@ -16,10 +16,6 @@ use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 pub const MAX_STATEMENT: usize = 256 << 10;
 /// The version every body carries; another is ignored.
 pub const VERSION: u32 = 1;
-/// The domain of an authority entry's second signature: by an admin it
-/// lists when its signer is not one, or by the other admin of a frozen
-/// roster (a recovery).
-pub const AUTHORITY_ENDORSEMENT: &str = "stitch/space-authority-endorsement/1";
 /// What a statement is, to this build. On the wire a kind is a number
 /// (`Signed::kind`), so that a kind a later build adds is carried by this
 /// one, with no effect, instead of making what holds it unreadable.
@@ -66,20 +62,6 @@ impl Kind {
     ]
     .into_iter()
     .find(|k| k.code() == code)
-  }
-
-  /// The domain its signatures are made under.
-  pub fn domain(self) -> &'static str {
-    match self {
-      Kind::Authority => "stitch/space-authority/1",
-      Kind::Batch => "stitch/space-reissued/1",
-      Kind::Admission => "stitch/space-admission/1",
-      Kind::Removal => "stitch/space-removal/1",
-      Kind::Departure => "stitch/space-departure/1",
-      Kind::Delegation => "stitch/space-delegation/1",
-      Kind::DeviceRevocation => "stitch/space-device-revocation/1",
-      Kind::Route => "stitch/space-route/1",
-    }
   }
 }
 
@@ -141,14 +123,6 @@ pub struct Authority {
   pub pin_resolutions: Vec<(MemberId, Pins)>,
   pub endorser: Option<KeyId>,
   pub issued_at: i64,
-  pub signer: KeyId,
-}
-
-impl Authority {
-  /// The key the entry's re-issues are attributed to.
-  pub fn attributor(&self) -> KeyId {
-    self.endorser.unwrap_or(self.signer)
-  }
 }
 
 /// The admission a re-issue carries forward: the one first made, by its
@@ -201,7 +175,6 @@ pub struct Admission {
   /// tips, up to which an erasure of their own records, made alone, counts.
   pub solo_pins: Pins,
   pub issued_at: i64,
-  pub signer: KeyId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,7 +195,6 @@ pub struct Removal {
   pub pins: Pins,
   pub reason: RemovalReason,
   pub issued_at: i64,
-  pub signer: KeyId,
 }
 
 /// A member leaving by their own word, with their own tips.
@@ -235,7 +207,6 @@ pub struct Departure {
   pub authority: Hash,
   pub pins: Pins,
   pub issued_at: i64,
-  pub signer: KeyId,
 }
 
 /// Binds a log to a device bundle. A log bound to two devices is both's:
@@ -248,7 +219,6 @@ pub struct Delegation {
   pub log: LogId,
   pub device_bundle: KeyBundle,
   pub issued_at: i64,
-  pub signer: KeyId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,7 +240,6 @@ pub struct DeviceRevocation {
   pub authority: Hash,
   pub reason: DeviceReason,
   pub issued_at: i64,
-  pub signer: KeyId,
 }
 
 /// Where to dial a log's device, signed by that device's bundle. Grants
@@ -308,23 +277,37 @@ body!(Delegation, Kind::Delegation);
 body!(DeviceRevocation, Kind::DeviceRevocation);
 body!(Route, Kind::Route);
 
-/// A statement as carried: its kind (a number: `Kind::code`), the body's
-/// exact bytes, the signatures (an authority entry's second one too). One
-/// of a kind this build does not know decodes all the same, and is kept
-/// and passed on exactly as it came.
+/// The one domain every statement is signed under: what is signed is
+/// `kind ‖ signer ‖ body` (the kind as two little-endian bytes, the
+/// signer's key ID), so the number keeps the kinds apart and a build that
+/// does not know a kind can still check who signed it.
+pub const DOMAIN: &str = "stitch/space-statement/1";
+/// The domain of a second signature (an authority entry's), over the same
+/// bytes.
+pub const ENDORSEMENT: &str = "stitch/space-statement-endorsement/1";
+
+/// A statement as carried: its kind (a number: `Kind::code`), who signed
+/// it (beside the kind, outside the body), the body's exact bytes, the
+/// signatures (an authority entry's second one too). One of a kind this
+/// build does not know decodes all the same, can be checked against its
+/// signer, and is kept and passed on exactly as it came.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signed {
   pub kind: u16,
+  /// The key ID of the bundle that signed; none only for a re-issue
+  /// batch, which the authority entry naming its hash covers.
+  pub signer: Option<KeyId>,
   pub body: Vec<u8>,
-  pub sig: DualSignature,
+  pub sig: Option<DualSignature>,
   pub endorsement: Option<DualSignature>,
 }
 
 /// The hash of a body of a kind:
 /// `blake3::derive_key("stitch space statement 1", kind ‖ body)`, the kind
-/// as two little-endian bytes. By the number and not by the kind's
-/// signing domain, so that a build that does not know a kind names its
-/// statements as one that does.
+/// as two little-endian bytes. Of the number and the body alone, so that
+/// a build that does not know a kind names its statements as one that
+/// does; who signed is not in it (one body signed by two is one
+/// statement, with two signatures).
 pub fn hash_of(kind: u16, body: &[u8]) -> Hash {
   let mut h = blake3::Hasher::new_derive_key("stitch space statement 1");
   h.update(&kind.to_le_bytes());
@@ -332,23 +315,42 @@ pub fn hash_of(kind: u16, body: &[u8]) -> Hash {
   Hash(*h.finalize().as_bytes())
 }
 
+/// What a signer signs: `kind ‖ signer ‖ body`.
+pub fn signed_bytes(kind: u16, signer: &KeyId, body: &[u8]) -> Vec<u8> {
+  let mut m = Vec::with_capacity(34 + body.len());
+  m.extend_from_slice(&kind.to_le_bytes());
+  m.extend_from_slice(&signer.0);
+  m.extend_from_slice(body);
+  m
+}
+
 impl Signed {
-  /// Signs `body` with `secret` (the body's `signer` should be its key ID).
+  /// Signs `body` with `secret`, as its signer.
   pub fn sign<B: Body>(secret: &SecretBundle, body: &B) -> Signed {
     let bytes = postcard::to_stdvec(body).expect("a statement serializes");
-    let sig = secret.sign(B::KIND.domain(), &bytes);
+    Signed::sign_raw(secret, B::KIND.code(), bytes)
+  }
+
+  /// Signs a body of any kind, as bytes: for a kind this build does not
+  /// know the type of.
+  pub fn sign_raw(secret: &SecretBundle, kind: u16, body: Vec<u8>) -> Signed {
+    let signer = secret.key_id();
+    let sig = secret.sign(DOMAIN, &signed_bytes(kind, &signer, &body));
     Signed {
-      kind: B::KIND.code(),
-      body: bytes,
-      sig,
+      kind,
+      signer: Some(signer),
+      body,
+      sig: Some(sig),
       endorsement: None,
     }
   }
 
-  /// An authority entry signed by `signer` and endorsed by `endorser`.
+  /// An authority entry signed by `signer` and endorsed by `endorser`
+  /// (whose key ID the body's `endorser` should be).
   pub fn sign_endorsed(signer: &SecretBundle, endorser: &SecretBundle, body: &Authority) -> Signed {
     let mut s = Signed::sign(signer, body);
-    s.endorsement = Some(endorser.sign(AUTHORITY_ENDORSEMENT, &s.body));
+    let m = signed_bytes(s.kind, &signer.key_id(), &s.body);
+    s.endorsement = Some(endorser.sign(ENDORSEMENT, &m));
     s
   }
 
@@ -356,24 +358,33 @@ impl Signed {
   pub fn batch(batch: &ReissuedBatch) -> Signed {
     Signed {
       kind: Kind::Batch.code(),
+      signer: None,
       body: postcard::to_stdvec(batch).expect("a batch serializes"),
-      sig: DualSignature {
-        ed25519: vec![],
-        ml_dsa_65: vec![],
-      },
+      sig: None,
       endorsement: None,
+    }
+  }
+
+  /// Whether `bundle` is the signer and both its signatures verify.
+  pub fn verify(&self, bundle: &KeyBundle, cache: &mut stitch_sig::Cache) -> bool {
+    match (&self.signer, &self.sig) {
+      (Some(signer), Some(sig)) if *signer == bundle.key_id() => cache.verify(
+        bundle,
+        DOMAIN,
+        &signed_bytes(self.kind, signer, &self.body),
+        sig,
+      ),
+      _ => false,
     }
   }
 
   /// Its bytes counted against the limits.
   pub fn size(&self) -> usize {
-    self.body.len()
-      + self.sig.ed25519.len()
-      + self.sig.ml_dsa_65.len()
-      + self
-        .endorsement
-        .as_ref()
+    let of = |s: &Option<DualSignature>| {
+      s.as_ref()
         .map_or(0, |e| e.ed25519.len() + e.ml_dsa_65.len())
+    };
+    self.body.len() + 34 + of(&self.sig) + of(&self.endorsement)
   }
 
   pub fn hash(&self) -> Hash {
@@ -428,7 +439,6 @@ pub fn found(founder: &SecretBundle, name: &str, salt: [u8; 32], issued_at: i64)
       pin_resolutions: vec![],
       endorser: None,
       issued_at,
-      signer: founder.key_id(),
     },
   )
 }
@@ -459,23 +469,27 @@ mod tests {
   }
 
   #[test]
-  fn every_kind_signs_under_its_own_domain() {
-    let kinds = [
-      Kind::Authority,
-      Kind::Batch,
-      Kind::Admission,
-      Kind::Removal,
-      Kind::Departure,
-      Kind::Delegation,
-      Kind::DeviceRevocation,
-      Kind::Route,
-    ];
-    let mut domains: Vec<_> = kinds.iter().map(|k| k.domain()).collect();
-    domains.extend([AUTHORITY_ENDORSEMENT, crate::envelope::CHECKPOINT_DOMAIN]);
-    let n = domains.len();
-    domains.sort();
-    domains.dedup();
-    assert_eq!(domains.len(), n);
-    assert!(domains.iter().all(|d| d.starts_with("stitch/space-")));
+  fn every_kind_signs_alike_and_the_number_keeps_them_apart() {
+    let k = SecretBundle::generate();
+    let mut cache = stitch_sig::Cache::default();
+    let body = vec![1u8, 2, 3];
+    let a = Signed::sign_raw(&k, Kind::Removal.code(), body.clone());
+    assert!(a.verify(k.public(), &mut cache));
+    assert_eq!(a.signer, Some(k.key_id()));
+    // The same body and signature under another number, or another
+    // signer's name, is not signed.
+    let mut other = a.clone();
+    other.kind = Kind::Departure.code();
+    assert!(!other.verify(k.public(), &mut cache));
+    let thief = SecretBundle::generate();
+    let mut renamed = a.clone();
+    renamed.signer = Some(thief.key_id());
+    assert!(!renamed.verify(thief.public(), &mut cache) && !renamed.verify(k.public(), &mut cache));
+    // A kind no build knows yet is signed and checked the same way.
+    let newer = Signed::sign_raw(&k, 900, body);
+    assert!(newer.verify(k.public(), &mut cache));
+    assert_ne!(newer.hash(), a.hash());
+    assert_ne!(DOMAIN, ENDORSEMENT);
+    assert_ne!(DOMAIN, crate::envelope::CHECKPOINT_DOMAIN);
   }
 }

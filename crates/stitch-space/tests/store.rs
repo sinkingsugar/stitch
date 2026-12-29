@@ -370,21 +370,21 @@ fn nothing_unauthenticated_is_stored() {
   let held = a.store.statements().len();
   let s = b.signer();
   let mut bad = s.sign(&s.delegation(LogId([9; 16]), key(9).public()));
-  bad.sig = key(15).sign("stitch/space-delegation/1", &bad.body);
+  bad.sig = bad
+    .sig
+    .map(|_| key(15).sign(stitch_space::statement::DOMAIN, &bad.body));
   let stranger = Signer::new(a.store.space(), key(7), 0);
   let admits = stranger.sign(&stranger.admission(a.head(), key(7).public(), "me", 1, true));
+  // Of a kind no build knows yet, by nobody of the space: refused too.
+  let fake = Signed::sign_raw(key(7), 700, vec![9; 40]);
   let r = a
     .store
-    .ingest_statements(&[bad.clone(), admits.clone()])
+    .ingest_statements(&[bad.clone(), admits.clone(), fake])
     .unwrap();
-  assert_eq!((r.kept, r.rejected.len()), (0, 2));
+  assert_eq!((r.kept, r.rejected.len()), (0, 3));
   assert_eq!(a.store.statements().len(), held);
-  let newer = |i: u8| Signed {
-    kind: 700,
-    body: vec![i; 40],
-    sig: key(7).sign("stitch/space-newer/1", &[i]),
-    endorsement: None,
-  };
+  // By a member: carried, within that member's bound.
+  let newer = |i: u8| Signed::sign_raw(b.key, 700, vec![i; 40]);
   let many: Vec<Signed> = (0..80).map(newer).collect();
   let r = a.store.ingest_statements(&many).unwrap();
   assert_eq!((r.kept, r.dropped), (64, 16));
@@ -752,4 +752,229 @@ fn a_checkpoint_is_kept_for_each_device_of_a_log() {
   a.reopen();
   assert_eq!(mine(&a), [1, 2]);
   assert_eq!(a.store.view().records.len(), 3);
+}
+
+#[test]
+fn every_bound_on_statements_is_its_signer_s() {
+  use stitch_space::statement::Kind;
+  use stitch_space::trust::Limits;
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  let c = admitted(&mut a, 2, Caps::default());
+  a.store.ingest_statements(&b.store.statements()).unwrap();
+  let head = a.head();
+  let me = b.signer();
+  // A plain member signs more than a plain member may: what is past
+  // their bound is not taken, here or later.
+  let junk: Vec<Signed> = (0..300u16)
+    .map(|i| {
+      let mut id = [0xee; 16];
+      id[..2].copy_from_slice(&i.to_le_bytes());
+      me.sign(&me.revocation(head, LogId(id), None, DeviceReason::Retired))
+    })
+    .collect();
+  let r = a.store.ingest_statements(&junk).unwrap();
+  // (Their delegation was the first of the 256.)
+  assert_eq!(
+    (r.kept, r.dropped),
+    (Limits::PLAIN - 1, 300 - (Limits::PLAIN - 1))
+  );
+  let r = a.store.ingest_statements(&junk).unwrap();
+  assert_eq!((r.kept, r.dropped), (0, 300 - (Limits::PLAIN - 1)));
+  let held = a.store.statements().len();
+  // A second log's delegation finds no room either.
+  let second = LogId([0x22; 16]);
+  let delegation = me.sign(&me.delegation(second, key(14).public()));
+  let r = a
+    .store
+    .ingest_statements(std::slice::from_ref(&delegation))
+    .unwrap();
+  assert_eq!((r.kept, r.dropped), (0, 1));
+  // Nobody else is touched: the admin goes on admitting, C delegating.
+  let s = a.signer();
+  let d = s.sign(&s.admission(head, key(5).public(), "dee", 1, false));
+  assert_eq!(a.store.ingest_statements(&[d]).unwrap().kept, 1);
+  let other = c.signer();
+  let more = other.sign(&other.delegation(LogId([0x33; 16]), key(13).public()));
+  assert_eq!(a.store.ingest_statements(&[more]).unwrap().kept, 1);
+  // Someone else's body under one's own name is not theirs, and is not
+  // kept in the way of the real one.
+  let removal = s.sign(&s.removal(head, b.me, vec![(second, RecordHash([1; 32]))]));
+  let forged: Vec<Signed> = (0..6)
+    .map(|_| Signed::sign_raw(c.key, Kind::Removal.code(), removal.body.clone()))
+    .collect();
+  let r = a.store.ingest_statements(&forged).unwrap();
+  assert_eq!((r.kept, r.rejected.len()), (0, 1));
+  assert_eq!(a.store.view().roster.members[&b.me].status, Status::Member);
+  // The removal is taken, whatever its member filled; and so, now, is
+  // the delegation of the log it pins, another of theirs giving way.
+  assert_eq!(a.store.ingest_statements(&[removal]).unwrap().kept, 1);
+  assert_eq!(a.store.view().roster.members[&b.me].status, Status::Removed);
+  assert!(!a.store.view().roster.logs.contains_key(&(b.me, second)));
+  let r = a.store.ingest_statements(&[delegation]).unwrap();
+  assert_eq!((r.kept, r.dropped), (1, 0));
+  assert!(a.store.view().roster.logs.contains_key(&(b.me, second)));
+  // Their departure too.
+  let leaving = me.sign(&me.departure(head, vec![]));
+  assert_eq!(a.store.ingest_statements(&[leaving]).unwrap().kept, 1);
+  assert_eq!(a.store.statements().len(), held + 3);
+  // Of a log's routes only the newest is kept.
+  let space = a.store.space();
+  let route = |seq| stitch_space::write::route(space, c.me, c.log, c.device, [seq as u8; 32], seq);
+  a.store.ingest_statements(&c.store.statements()).unwrap();
+  let before = a.store.statements().len();
+  a.store.ingest_statements(&[route(2), route(1)]).unwrap();
+  a.store.ingest_statements(&[route(5), route(3)]).unwrap();
+  assert_eq!(a.store.statements().len(), before + 1);
+  let kept = a.store.view().roster.logs[&(c.me, c.log)].route.clone();
+  assert_eq!(kept.map(|r| r.seq), Some(5));
+  let _ = &mut b;
+}
+
+#[test]
+fn when_the_space_is_full_the_heaviest_are_stopped_first() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  let small = Caps {
+    space_total: 64 << 10,
+    ..Caps::default()
+  };
+  let mut c = admitted(&mut a, 2, small);
+  let big = "y".repeat(2048);
+  let flood: Vec<RecordHash> = (0..40).map(|i| b.post(&format!("{i} {big}"))).collect();
+  let plan = give(&b.store, &mut c.store, &plenty());
+  assert!(plan.full);
+  let fetched = |n: &Node, hs: &[RecordHash]| {
+    let here = |h: &&RecordHash| matches!(n.store.read(h).unwrap(), Some(Reading::Here(_)));
+    hs.iter().filter(here).count()
+  };
+  let of_b = fetched(&c, &flood);
+  assert!((20..40).contains(&of_b), "{of_b}");
+  // The space is full, and B holds far more than a third of it: nothing
+  // more of B's; A, below an equal share, is still heard.
+  let more = b.post(&format!("more {big}"));
+  let quiet: Vec<RecordHash> = (0..3).map(|i| a.post(&format!("a{i} {big}"))).collect();
+  give(&b.store, &mut c.store, &plenty());
+  give(&a.store, &mut c.store, &plenty());
+  assert_eq!(fetched(&c, &quiet), 3);
+  assert_eq!(fetched(&c, &[more]), 0);
+  assert_eq!(fetched(&c, &flood), of_b);
+  assert!(c.store.total() > small.space_total && c.store.total() < 2 * small.space_total);
+}
+
+#[test]
+fn what_a_removal_cuts_off_is_not_offered_and_goes_after_thirty_days() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  let mut c = admitted(&mut a, 2, Caps::default());
+  let kept = b.post("b: within the pins");
+  give(&b.store, &mut a.store, &plenty());
+  let s = a.signer();
+  let removal = s.sign(&s.removal(a.head(), b.me, a.store.view().pins(&b.me)));
+  a.store.ingest_statements(&[removal]).unwrap();
+  // B goes on, on that log and on one the removal does not name.
+  let late = b.post("b: past the pin");
+  let second = LogId([0x44; 16]);
+  let me = b.signer();
+  let d = me.sign(&me.delegation(second, key(14).public()));
+  b.store.ingest_statements(&[d]).unwrap();
+  let p = b.payload(&Post::text("b: from a log nobody named"));
+  let unseen = b.store.write(b.me, second, kind::POST, &p, &[]).unwrap();
+  b.store.seal(b.me, second, key(14)).unwrap();
+  give(&b.store, &mut c.store, &plenty());
+  assert_eq!(text_of(&c.store, &late).as_deref(), Some("b: past the pin"));
+  give(&a.store, &mut c.store, &plenty());
+  let v = c.store.view();
+  assert!(v.records.contains_key(&kept) && !v.records.contains_key(&late));
+  // Not offered: the log of which nothing stays, at all; of the other,
+  // the headers above the pin only as the proof of what is within it,
+  // and no payload.
+  let offered = c.store.checkpoints();
+  assert!(offered.iter().all(|k| k.log != second));
+  assert!(offered.iter().any(|k| k.log == b.log && k.head == late));
+  assert!(c.store.headers_from(b.me, second, unseen, 8).is_empty());
+  assert_eq!(c.store.headers_from(b.me, b.log, late, 8).len(), 2);
+  assert_eq!(c.store.payload_for_peer(&late).unwrap(), None);
+  // A newcomer given that still gets what is within the pins, proven.
+  let mut d = admitted(&mut a, 3, Caps::default());
+  give(&c.store, &mut d.store, &plenty());
+  assert_eq!(
+    text_of(&d.store, &kept).as_deref(),
+    Some("b: within the pins")
+  );
+  assert_eq!(d.store.read(&late).unwrap(), None);
+
+  // Kept thirty days from when it was first found cut off, then dropped.
+  let day = 24 * 3600;
+  assert!(has_file(c.dir.path(), "payloads", &late.0));
+  let first = c.store.purge(1_000).unwrap();
+  assert_eq!((first.marked, first.payloads, first.headers), (2, 0, 0));
+  let early = c.store.purge(1_000 + 30 * day - 1).unwrap();
+  assert_eq!(early, stitch_space::store::Purged::default());
+  let done = c.store.purge(1_000 + 30 * day).unwrap();
+  assert_eq!((done.marked, done.payloads, done.headers), (0, 2, 1));
+  assert!(!has_file(c.dir.path(), "payloads", &late.0));
+  assert!(!has_file(c.dir.path(), "payloads", &unseen.0));
+  assert!(has_file(c.dir.path(), "payloads", &kept.0));
+  let v = c.store.view().clone();
+  assert!(v.records.contains_key(&kept));
+  assert!(!v.refused.contains_key(&unseen) && v.refused.contains_key(&late));
+  c.reopen();
+  assert!(*c.store.view() == v);
+  // And it is not fetched again.
+  let again = b.store.checkpoints().into_iter().find(|k| k.log == second);
+  assert!(matches!(
+    c.store.ingest_checkpoint(&again.unwrap()),
+    Err(Error::Refused(_))
+  ));
+  assert!(c.store.plan(&plenty()).payloads.is_empty());
+}
+
+#[test]
+fn an_act_is_drafted_shown_and_then_published_as_it_was_drafted() {
+  let mut a = founder();
+  let post = a.post("to be withdrawn");
+  // What an approval is asked for: the exact header, whose hash covers
+  // the kind and the target.
+  let drafted = a
+    .store
+    .draft_act(a.me, a.log, kind::WITHDRAW, post)
+    .unwrap();
+  assert_eq!(drafted.header.target, Some(post));
+  assert_eq!(drafted.header.kind, kind::WITHDRAW);
+  assert_eq!(stitch_space::record_hash(&drafted.bytes), drafted.hash);
+  assert!(a.store.view().marks[&post].content == Content::Shown);
+  // Not what was drafted: another target under the same approval.
+  let mut other = drafted.clone();
+  other.header.target = Some(RecordHash([9; 32]));
+  assert!(matches!(
+    a.store.publish(&other, None, &[]),
+    Err(Error::Refused(_))
+  ));
+  let hash = a.store.publish(&drafted, None, &[]).unwrap();
+  assert_eq!(hash, drafted.hash);
+  a.seal();
+  assert!(matches!(
+    a.store.view().marks[&post].content,
+    Content::Withdrawn { .. }
+  ));
+  // The log moved: an old draft is not written.
+  let stale = a
+    .store
+    .draft_act(a.me, a.log, kind::DESIGNATE, post)
+    .unwrap();
+  a.post("meanwhile");
+  assert!(matches!(
+    a.store.publish(&stale, None, &[]),
+    Err(Error::Refused(_))
+  ));
+  // A contribution: the draft names its payload, and only that is written.
+  let p = a.payload(&Post::text("drafted"));
+  let d = a.store.draft(a.me, a.log, kind::POST, &p).unwrap();
+  let wrong = a.payload(&Post::text("something else"));
+  assert!(a.store.publish(&d, Some(&wrong), &[]).is_err());
+  assert!(a.store.publish(&d, None, &[]).is_err());
+  assert_eq!(a.store.publish(&d, Some(&p), &[]).unwrap(), d.hash);
+  a.seal();
+  assert_eq!(text_of(&a.store, &d.hash).as_deref(), Some("drafted"));
 }

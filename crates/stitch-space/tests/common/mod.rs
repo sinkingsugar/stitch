@@ -282,13 +282,7 @@ impl World {
   /// it: carried, with no effect.
   pub fn unknown(&mut self, kind: u16, by: Key) -> Hash {
     let body = self.fresh().to_vec();
-    let sig = by.sign("stitch/space-something-newer/1", &body);
-    self.push(Signed {
-      kind,
-      body,
-      sig,
-      endorsement: None,
-    })
+    self.push(Signed::sign_raw(by, kind, body))
   }
 
   /// A known kind in a version this build does not know.
