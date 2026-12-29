@@ -17,7 +17,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use tokio::time::timeout;
 
 use crate::auth::{HANDSHAKE_TIME, PeerAuth, auth_initiator, auth_responder};
-use crate::join::{JoinedSpace, handle_join, join_space};
+use crate::join::{JoinConfirmer, JoinedSpace, handle_join, join_space_with_confirm};
 use crate::pq::shared_crypto_provider;
 use crate::sync::{SyncReport, serve_sync_stream, sweep_tips_from_peer, sync_with_peer};
 use crate::wire::{EndpointHint, SPACE_ALPN_1, SPACE_JOIN_ALPN_1, SpaceInvite};
@@ -159,12 +159,24 @@ impl SpacesEndpoint {
 
   /// Dial an inviter on `stitch/space-join/1` and execute the join handshake.
   pub async fn join(&self, invite: &SpaceInvite, display_name: String) -> Result<JoinedSpace> {
+    self.join_with_confirm(invite, display_name, None).await
+  }
+
+  /// Dial an inviter on `stitch/space-join/1` with an optional joiner-side SAS
+  /// confirmation callback (Finding 12).
+  pub async fn join_with_confirm(
+    &self,
+    invite: &SpaceInvite,
+    display_name: String,
+    confirmer: Option<JoinConfirmer>,
+  ) -> Result<JoinedSpace> {
     let mut last_err = Error::Net("no invite endpoints reachable".into());
     for hint in &invite.endpoints {
       let addr = hint.to_addr()?;
       match self.endpoint.connect(addr, SPACE_JOIN_ALPN_1).await {
         Ok(conn) => {
-          let res = join_space(&conn, self.id(), invite, display_name).await;
+          let res =
+            join_space_with_confirm(&conn, self.id(), invite, display_name, confirmer).await;
           conn.close(0u32.into(), b"join done");
           return res;
         }
@@ -207,16 +219,15 @@ impl SpacesEndpoint {
     Ok((conn, auth))
   }
 
-  /// Connect, authenticate, run one full sync pass, and close cleanly (or
-  /// reuse an authenticated connection via `sync_with_peer`).
+  /// Connect, authenticate, run one bidirectional sync pass, and close cleanly.
   pub async fn sync_peer(
     &self,
     space: stitch_space::SpaceId,
     peer_addr: EndpointAddr,
     allowance: &stitch_space::Allowance,
   ) -> Result<SyncReport> {
-    let (conn, _auth) = self.connect_space(space, peer_addr).await?;
-    let report = sync_with_peer(&conn, &self.manager, space, allowance).await;
+    let (conn, auth) = self.connect_space(space, peer_addr).await?;
+    let report = sync_with_peer(&conn, &auth, &self.manager, space, allowance).await;
     conn.close(0u32.into(), b"sync done");
     report
   }
@@ -275,7 +286,7 @@ impl ProtocolHandler for SpaceProtocolHandler {
     self.manager.register_connection(&auth, conn.clone());
 
     while let Ok((mut s, mut r)) = conn.accept_bi().await {
-      if serve_sync_stream(&self.manager, &auth, &mut s, &mut r)
+      if serve_sync_stream(&self.manager, &auth, &mut s, &mut r, true)
         .await
         .is_err()
       {

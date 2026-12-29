@@ -1,16 +1,18 @@
 //! Out-of-band invitations and joining over `stitch/space-join/1`
-//! (docs/spaces/identity-protocol-memory.md §2).
+//! (docs/spaces/identity-protocol-memory.md §2; review-net.md Findings 2, 4, 5, 8, 9, 11, 12).
 //!
 //! - Hybrid PQ TLS required (`X25519MLKEM768`), no 0-RTT.
-//! - The invite secret never crosses the wire: it keys HMAC-SHA-256 tags bound
-//!   to the TLS exporter (`EXPORTER-stitch-space-join-1`) and full transcript.
-//! - Inviter proves membership in `A*` first; joiner verifies before sending
-//!   its request.
-//! - Possession of the invite secret never auto-admits: the inviter's
-//!   `JoinApprover` callback must explicitly approve (showing joiner name,
-//!   derived `MemberId`, 6-hex-word SAS, and full-history disclosure).
-//! - `JoinWelcome` carries all standing trust statements plus `backlog_tips`
-//!   so newcomers fetch existing history without hitting daily rate limits.
+//! - The invite secret never crosses the wire: `JoinFrame::Hello` carries
+//!   `hello_tag` (HMAC over the TLS exporter + joiner key) so the inviter
+//!   reveals **zero** roster statements and never burns an invite's attempts
+//!   until the caller proves they hold a valid secret (Findings 5 & 8).
+//! - Multiple concurrent invitations per space are supported (Finding 9).
+//! - `Proof` and `Welcome` stream statements in bounded pages (Finding 4).
+//! - Admissions under the first non-founder roster head copy the exact same
+//!   `solo_pins` so solo erasures survive the 3rd+ member (Finding 2).
+//! - Every pre-approval frame is bounded by `JOIN_STEP_TIME`, and human
+//!   approval by `JOIN_APPROVAL_TIME` (Finding 11).
+//! - The same 6-byte SAS is exposed to both inviter and joiner (Finding 12).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -21,23 +23,29 @@ use std::time::{Duration, Instant};
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use iroh::EndpointId;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use sha2::Sha256;
-use stitch_sig::{KeyBundle, SecretBundle};
+use stitch_sig::{Hash, KeyBundle, SecretBundle};
+use stitch_space::statement::{Admission, Kind};
 use stitch_space::write::{self, Signer};
-use stitch_space::{Limits, LogId, MemberId, Signed, SpaceId, evaluate};
+use stitch_space::{Limits, LogId, MemberId, Pins, Signed, SpaceId, Store, evaluate};
+use tokio::time::timeout;
 
 use crate::pq::{export_keying_material, require_hybrid};
 use crate::wire::{
   EndpointHint, JoinFrame, MAX_JOIN_FRAME, MAX_JOIN_HELLO, SPACE_JOIN_ALPN_1, SpaceInvite, VERSION,
-  read_frame, write_frame,
+  paginate_statements, read_frame, write_frame,
 };
 use crate::{Error, Result, SpaceManager};
 
 const EXPORTER: &[u8] = b"EXPORTER-stitch-space-join-1";
 const DOMAIN: &str = "stitch/space-join/1";
 const MAX_ATTEMPTS: u32 = 5;
+const MAX_ACTIVE_INVITES_PER_SPACE: usize = 64;
+const MAX_JOIN_STATEMENT_PAGES: usize = 512;
 pub const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(24 * 3600);
+pub const JOIN_STEP_TIME: Duration = Duration::from_secs(15);
+pub const JOIN_APPROVAL_TIME: Duration = Duration::from_secs(120);
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -55,6 +63,17 @@ pub struct JoinCandidate {
   pub is_second_member: bool,
 }
 
+/// Information shown to the human joiner after the inviter proves membership,
+/// carrying the same `sas` as `JoinCandidate::sas` (Finding 12).
+#[derive(Clone, Debug)]
+pub struct JoinProofInfo {
+  pub space: SpaceId,
+  pub inviter: MemberId,
+  pub inviter_name: String,
+  pub sas: String,
+  pub reads_existing_history: bool,
+}
+
 /// Decision returned by the human inviter's approval surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinDecision {
@@ -67,6 +86,11 @@ pub enum JoinDecision {
 pub type JoinApprover =
   Arc<dyn Fn(JoinCandidate) -> Pin<Box<dyn Future<Output = JoinDecision> + Send>> + Send + Sync>;
 
+/// Optional async confirmation callback on the joiner's side showing the
+/// inviter's verified identity and SAS before sending `JoinRequest`.
+pub type JoinConfirmer =
+  Arc<dyn Fn(JoinProofInfo) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct ActiveInvite {
   pub space: SpaceId,
@@ -76,50 +100,64 @@ pub(crate) struct ActiveInvite {
   pub approver: JoinApprover,
 }
 
+/// Supports multiple concurrent active invitations per space (Finding 9).
 #[derive(Default)]
 pub struct InviteRegistry {
-  inner: Mutex<HashMap<SpaceId, ActiveInvite>>,
+  inner: Mutex<HashMap<SpaceId, Vec<ActiveInvite>>>,
 }
 
 impl InviteRegistry {
   pub(crate) fn insert(&self, invite: ActiveInvite) {
-    self
-      .inner
-      .lock()
-      .expect("lock")
-      .insert(invite.space, invite);
-  }
-
-  pub(crate) fn get(&self, space: &SpaceId) -> Option<ActiveInvite> {
     let mut map = self.inner.lock().expect("lock");
     let now = Instant::now();
-    if let Some(inv) = map.get(space) {
-      if now >= inv.expires || inv.failures >= MAX_ATTEMPTS {
-        map.remove(space);
-        return None;
-      }
-      return Some(inv.clone());
+    let list = map.entry(invite.space).or_default();
+    list.retain(|i| now < i.expires && i.failures < MAX_ATTEMPTS);
+    if list.len() >= MAX_ACTIVE_INVITES_PER_SPACE {
+      list.remove(0);
     }
-    None
+    list.push(invite);
   }
 
-  pub fn record_failure(&self, space: &SpaceId) {
+  /// Find the specific active invitation whose secret matches `hello_tag`
+  /// (Findings 5 & 8: wrong secrets match nothing and never consume or burn
+  /// attempts on real invitations).
+  pub(crate) fn find_matching(
+    &self,
+    space: &SpaceId,
+    hello_input: &[u8],
+    hello_tag: &[u8; 32],
+  ) -> Option<ActiveInvite> {
     let mut map = self.inner.lock().expect("lock");
-    if let Some(inv) = map.get_mut(space) {
-      inv.failures += 1;
-      if inv.failures >= MAX_ATTEMPTS {
-        map.remove(space);
+    let now = Instant::now();
+    let list = map.get_mut(space)?;
+    list.retain(|i| now < i.expires && i.failures < MAX_ATTEMPTS);
+    list
+      .iter()
+      .find(|inv| {
+        let k = derive_mac_key(&inv.secret);
+        verify_tag(&k, b"hello", hello_input, hello_tag)
+      })
+      .cloned()
+  }
+
+  pub(crate) fn record_failure(&self, space: &SpaceId, secret: &[u8; 32]) {
+    let mut map = self.inner.lock().expect("lock");
+    if let Some(list) = map.get_mut(space) {
+      for inv in list.iter_mut() {
+        if inv.secret == *secret {
+          inv.failures += 1;
+        }
       }
+      list.retain(|i| i.failures < MAX_ATTEMPTS);
     }
   }
 
-  pub fn consume(&self, space: &SpaceId, secret: &[u8; 32]) -> bool {
+  pub(crate) fn consume(&self, space: &SpaceId, secret: &[u8; 32]) -> bool {
     let mut map = self.inner.lock().expect("lock");
-    if let Some(inv) = map.get(space)
-      && inv.secret == *secret
-    {
-      map.remove(space);
-      return true;
+    if let Some(list) = map.get_mut(space) {
+      let before = list.len();
+      list.retain(|i| i.secret != *secret);
+      return list.len() < before;
     }
     false
   }
@@ -133,21 +171,46 @@ fn derive_mac_key(secret: &[u8; 32]) -> [u8; 32] {
   okm
 }
 
-fn mac_tag(mac_key: &[u8; 32], role: &[u8], transcript: &[u8]) -> [u8; 32] {
+fn mac_tag(mac_key: &[u8; 32], role: &[u8], data: &[u8]) -> [u8; 32] {
   let mut mac = <HmacSha256 as KeyInit>::new_from_slice(mac_key).expect("HMAC key");
   mac.update(role);
-  mac.update(transcript);
+  mac.update(data);
   mac.finalize().into_bytes().into()
 }
 
-fn verify_tag(mac_key: &[u8; 32], role: &[u8], transcript: &[u8], got: &[u8; 32]) -> bool {
+fn verify_tag(mac_key: &[u8; 32], role: &[u8], data: &[u8], got: &[u8; 32]) -> bool {
   let mut mac = <HmacSha256 as KeyInit>::new_from_slice(mac_key).expect("HMAC key");
   mac.update(role);
-  mac.update(transcript);
+  mac.update(data);
   mac.verify_slice(got).is_ok()
 }
 
-fn compute_sas(exporter: &[u8; 64], joiner_bundle: &KeyBundle) -> String {
+fn hello_mac_input(
+  space: &SpaceId,
+  exporter: &[u8; 64],
+  inviter_ep: &EndpointId,
+  joiner_ep: &EndpointId,
+  joiner_bundle: &KeyBundle,
+  joiner_name: &str,
+) -> Vec<u8> {
+  let mut t = Vec::with_capacity(256);
+  let mut put = |b: &[u8]| {
+    t.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    t.extend_from_slice(b);
+  };
+  put(DOMAIN.as_bytes());
+  put(SPACE_JOIN_ALPN_1);
+  put(&VERSION.to_be_bytes());
+  put(&space.0);
+  put(exporter);
+  put(inviter_ep.as_bytes());
+  put(joiner_ep.as_bytes());
+  put(&joiner_bundle.key_id().0);
+  put(joiner_name.as_bytes());
+  t
+}
+
+pub fn compute_sas(exporter: &[u8; 64], joiner_bundle: &KeyBundle) -> String {
   let mut h = blake3::Hasher::new_derive_key("stitch-space-sas-1");
   h.update(exporter);
   h.update(&joiner_bundle.key_id().0);
@@ -191,6 +254,98 @@ fn join_transcript(
   t
 }
 
+/// Only the authority chain + inviter's own admission (never other members'
+/// names or endpoints before admission is complete).
+fn inviter_proof_statements(all: &[Signed], inviter: MemberId) -> Vec<Signed> {
+  all
+    .iter()
+    .filter(|s| match s.kind() {
+      Some(Kind::Authority | Kind::Batch) => true,
+      Some(Kind::Admission) => s.decode::<Admission>().is_ok_and(|a| a.member == inviter),
+      _ => false,
+    })
+    .cloned()
+    .collect()
+}
+
+/// Computes the exact `solo_pins` to attach to a new non-founder admission
+/// signed under `head` (Finding 2 / READINGS 20):
+/// - If no non-founder has ever been admitted (`roster.solo.is_none()`): use
+///   the founder's current standing log pins.
+/// - If a non-founder was already admitted under a **strict ancestor** of
+///   `head`: return empty (solo era already pinned earlier).
+/// - If a non-founder was already admitted under **this same `head`**: copy
+///   the exact same `solo_pins` from that existing admission so adding a 3rd+
+///   member under the first head never un-erases solo erasures!
+fn solo_pins_for_admission(store: &Store, head: Hash) -> Pins {
+  let roster = &store.view().roster;
+  let Some(founder) = roster.founder else {
+    return Vec::new();
+  };
+  if roster.solo.is_none() {
+    return store.view().pins(&founder);
+  }
+  let mut same_head_pins: Option<Pins> = None;
+  for s in store.statements() {
+    if s.kind() == Some(Kind::Admission)
+      && let Ok(a) = s.decode::<Admission>()
+      && a.member != founder
+    {
+      if a.authority == head {
+        if same_head_pins.is_none() {
+          same_head_pins = Some(a.solo_pins);
+        }
+      } else if roster.descends(&head, &a.authority) == Some(true) {
+        return Vec::new();
+      }
+    }
+  }
+  same_head_pins.unwrap_or_else(|| {
+    roster
+      .solo
+      .as_ref()
+      .and_then(|sets| sets.first().cloned())
+      .unwrap_or_default()
+  })
+}
+
+async fn send_statement_pages(send: &mut SendStream, statements: Vec<Signed>) -> Result<()> {
+  let pages = paginate_statements(statements);
+  let last = pages.len().saturating_sub(1);
+  for (i, page) in pages.into_iter().enumerate() {
+    write_frame(
+      send,
+      &JoinFrame::StatementsPage {
+        statements: page,
+        more: i < last,
+      },
+      MAX_JOIN_FRAME,
+    )
+    .await?;
+  }
+  Ok(())
+}
+
+async fn read_statement_pages(recv: &mut RecvStream) -> Result<Vec<Signed>> {
+  let mut all = Vec::new();
+  for _ in 0..MAX_JOIN_STATEMENT_PAGES {
+    let frame: JoinFrame = timeout(JOIN_STEP_TIME, read_frame(recv, MAX_JOIN_FRAME))
+      .await
+      .map_err(|_| Error::Net("join statement page timed out".into()))??;
+    match frame {
+      JoinFrame::StatementsPage { statements, more } => {
+        all.extend(statements);
+        if !more {
+          return Ok(all);
+        }
+      }
+      JoinFrame::Refused { reason } => return Err(Error::Refused(reason)),
+      _ => return Err(Error::Protocol("expected JoinFrame::StatementsPage".into())),
+    }
+  }
+  Err(Error::Protocol("too many join statement pages".into()))
+}
+
 /// Output of a successful join on the joiner's side.
 pub struct JoinedSpace {
   pub space: SpaceId,
@@ -198,12 +353,14 @@ pub struct JoinedSpace {
   pub member_key: SecretBundle,
   pub log: LogId,
   pub device_key: SecretBundle,
+  pub sas: String,
   pub statements: Vec<Signed>,
   pub backlog_tips: Vec<(MemberId, LogId, u64)>,
 }
 
 /// Inviter side: creates an active single-use invitation and returns the
 /// `STITCHSPACE1…` ticket carrying only the inviter's **spaces endpoint**.
+/// Multiple concurrent invitations per space are allowed (Finding 9).
 pub fn create_invite(
   manager: &SpaceManager,
   space: SpaceId,
@@ -248,11 +405,7 @@ pub fn create_invite(
   })
 }
 
-async fn refuse_join(
-  conn: &Connection,
-  send: &mut iroh::endpoint::SendStream,
-  reason: &str,
-) -> Result<()> {
+async fn refuse_join(conn: &Connection, send: &mut SendStream, reason: &str) -> Result<()> {
   let _ = write_frame(
     send,
     &JoinFrame::Refused {
@@ -262,7 +415,7 @@ async fn refuse_join(
   )
   .await;
   let _ = send.finish();
-  let _ = tokio::time::timeout(Duration::from_millis(500), conn.closed()).await;
+  let _ = timeout(Duration::from_millis(500), conn.closed()).await;
   Err(Error::Refused(reason.into()))
 }
 
@@ -274,41 +427,67 @@ pub async fn handle_join(
 ) -> Result<()> {
   require_hybrid(&conn)?;
   let joiner_ep = conn.remote_id();
+  if manager.auth_guard.is_blocked(joiner_ep) {
+    conn.close(1u32.into(), b"rate limited");
+    return Err(Error::Refused("rate limited".into()));
+  }
   let exporter = export_keying_material(&conn, EXPORTER, SPACE_JOIN_ALPN_1)?;
 
-  let (mut send, mut recv) = conn
-    .accept_bi()
+  let (mut send, mut recv) = timeout(JOIN_STEP_TIME, conn.accept_bi())
     .await
+    .map_err(|_| Error::Net("accept join stream timed out".into()))?
     .map_err(|e| Error::Net(format!("accept join stream: {e}")))?;
 
-  let hello: JoinFrame = read_frame(&mut recv, MAX_JOIN_HELLO).await?;
+  let hello: JoinFrame = timeout(JOIN_STEP_TIME, read_frame(&mut recv, MAX_JOIN_HELLO))
+    .await
+    .map_err(|_| Error::Net("join hello timed out".into()))??;
   let JoinFrame::Hello {
     version,
     space,
     bundle: joiner_bundle,
     name: joiner_name,
+    hello_tag,
   } = hello
   else {
+    manager.auth_guard.record_failure(joiner_ep);
     return refuse_join(&conn, &mut send, "expected JoinHello").await;
   };
   if version != VERSION || joiner_name.is_empty() || joiner_name.len() > 64 {
+    manager.auth_guard.record_failure(joiner_ep);
     return refuse_join(&conn, &mut send, "invalid join hello").await;
   }
   if joiner_bundle.check().is_err() {
+    manager.auth_guard.record_failure(joiner_ep);
     return refuse_join(&conn, &mut send, "invalid joiner bundle").await;
   }
 
-  let Some(invite) = manager.invites.get(&space) else {
-    return refuse_join(&conn, &mut send, "no active invitation").await;
+  // Findings 5 & 8: caller MUST prove possession of an active invite secret
+  // via `hello_tag` BEFORE any roster statements leave this node, and invalid
+  // guesses never decrement attempts on real invitations.
+  let hello_input = hello_mac_input(
+    &space,
+    &exporter,
+    &local_ep,
+    &joiner_ep,
+    &joiner_bundle,
+    &joiner_name,
+  );
+  let Some(invite) = manager
+    .invites
+    .find_matching(&space, &hello_input, &hello_tag)
+  else {
+    manager.auth_guard.record_failure(joiner_ep);
+    return refuse_join(&conn, &mut send, "invalid or expired invitation").await;
   };
   let Ok(entry) = manager.space_entry(&space) else {
-    return refuse_join(&conn, &mut send, "space not found").await;
+    return refuse_join(&conn, &mut send, "invalid or expired invitation").await;
   };
 
   let joiner_member = MemberId::derive(&space, &joiner_bundle);
   let mac_key = derive_mac_key(&invite.secret);
 
-  // Prepare inviter's proof & check joiner MemberId is unused (B1).
+  // Prepare inviter's proof (carrying ONLY the authority chain + inviter's own
+  // admission, not the whole space roster) & verify joiner MemberId is unused.
   let prep: std::result::Result<_, &'static str> = {
     let g = entry.lock().expect("lock");
     let roster = &g.store.view().roster;
@@ -331,28 +510,31 @@ pub async fn handle_join(
       );
       let tag_i = mac_tag(&mac_key, b"inviter", &t);
       let sig = member_key.sign(DOMAIN, &t);
-      let frame = JoinFrame::Proof {
-        statements: g.store.statements(),
+      let meta = JoinFrame::ProofMeta {
         inviter: g.member,
         inviter_key: member_key.key_id(),
         tag_i,
         sig,
       };
+      let proof_stmts = inviter_proof_statements(&g.store.statements(), g.member);
       let is_second = roster.members.len() == 1;
-      Ok((t, frame, is_second))
+      Ok((t, meta, proof_stmts, is_second))
     } else {
       Err("inviter lacks member key")
     }
   };
-  let (transcript, proof_frame, is_second_member) = match prep {
+  let (transcript, proof_meta, proof_stmts, is_second_member) = match prep {
     Ok(v) => v,
     Err(reason) => return refuse_join(&conn, &mut send, reason).await,
   };
 
-  write_frame(&mut send, &proof_frame, MAX_JOIN_FRAME).await?;
+  write_frame(&mut send, &proof_meta, MAX_JOIN_FRAME).await?;
+  send_statement_pages(&mut send, proof_stmts).await?;
 
-  // Wait for JoinRequest.
-  let req: JoinFrame = read_frame(&mut recv, MAX_JOIN_FRAME).await?;
+  // Wait for JoinRequest (bounded by JOIN_STEP_TIME, Finding 11).
+  let req: JoinFrame = timeout(JOIN_STEP_TIME, read_frame(&mut recv, MAX_JOIN_FRAME))
+    .await
+    .map_err(|_| Error::Net("join request timed out".into()))??;
   let JoinFrame::Request {
     tag_j,
     sig,
@@ -360,18 +542,18 @@ pub async fn handle_join(
     route,
   } = req
   else {
-    manager.invites.record_failure(&space);
+    manager.invites.record_failure(&space, &invite.secret);
     return refuse_join(&conn, &mut send, "expected JoinRequest").await;
   };
 
   if !verify_tag(&mac_key, b"joiner", &transcript, &tag_j)
     || !joiner_bundle.verify(DOMAIN, &transcript, &sig)
   {
-    manager.invites.record_failure(&space);
+    manager.invites.record_failure(&space, &invite.secret);
     return refuse_join(&conn, &mut send, "invalid join proof").await;
   }
 
-  // Human admission gate (mandatory — never auto-admitted by secret alone).
+  // Human admission gate (mandatory, bounded by JOIN_APPROVAL_TIME, Finding 11).
   let candidate = JoinCandidate {
     space,
     member: joiner_member,
@@ -380,7 +562,10 @@ pub async fn handle_join(
     reads_existing_history: true,
     is_second_member,
   };
-  let decision = (invite.approver)(candidate).await;
+  let decision = match timeout(JOIN_APPROVAL_TIME, (invite.approver)(candidate)).await {
+    Ok(d) => d,
+    Err(_) => return refuse_join(&conn, &mut send, "approval timed out").await,
+  };
   let JoinDecision::Admit { can_act } = decision else {
     manager.invites.consume(&space, &invite.secret);
     return refuse_join(&conn, &mut send, "admission denied by inviter").await;
@@ -390,22 +575,23 @@ pub async fn handle_join(
     return refuse_join(&conn, &mut send, "invitation already used").await;
   }
 
-  // Sign MemberAdmission (with solo_pins if founder is currently alone) and welcome.
-  let welcome_res: std::result::Result<JoinFrame, String> = {
+  type WelcomePayload = (Vec<(MemberId, LogId, u64)>, Vec<Signed>);
+  // Sign MemberAdmission (carrying exact solo_pins for every admission under
+  // the first non-founder head, Finding 2) and prepare paged Welcome.
+  let welcome_res: std::result::Result<WelcomePayload, String> = {
     let mut g = entry.lock().expect("lock");
     let head = match g.store.view().roster.heads.iter().next().copied() {
       Some(h) => h,
       None => return Err(Error::Protocol("space has no roster head".into())),
     };
+    let solo_pins = solo_pins_for_admission(&g.store, head);
     let adm_signed = match g.member_key.as_ref() {
       None => None,
       Some(member_key) => {
         let issued_at = now_secs();
         let signer = Signer::new(space, member_key, issued_at);
         let mut adm = signer.admission(head, &joiner_bundle, &joiner_name, 1, can_act);
-        if g.store.view().roster.members.len() == 1 {
-          adm.solo_pins = g.store.view().pins(&g.member);
-        }
+        adm.solo_pins = solo_pins;
         Some(signer.sign(&adm))
       }
     };
@@ -423,25 +609,25 @@ pub async fn handle_join(
             .into_iter()
             .map(|c| (c.member, c.log, c.seq))
             .collect();
-
-          Ok(JoinFrame::Welcome {
-            statements: g.store.statements(),
-            backlog_tips,
-          })
+          Ok((backlog_tips, g.store.statements()))
         }
       },
     }
   };
-  let welcome = match welcome_res {
-    Ok(w) => w,
+  let (backlog_tips, welcome_stmts) = match welcome_res {
+    Ok(v) => v,
     Err(reason) => return refuse_join(&conn, &mut send, &reason).await,
   };
 
-  write_frame(&mut send, &welcome, MAX_JOIN_FRAME).await?;
+  write_frame(
+    &mut send,
+    &JoinFrame::WelcomeMeta { backlog_tips },
+    MAX_JOIN_FRAME,
+  )
+  .await?;
+  send_statement_pages(&mut send, welcome_stmts).await?;
   let _ = send.finish();
-  // Let the joiner finish reading Welcome and close the connection cleanly
-  // before `ProtocolHandler::accept` drops `conn`.
-  let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+  let _ = timeout(Duration::from_secs(5), conn.closed()).await;
   Ok(())
 }
 
@@ -451,6 +637,18 @@ pub async fn join_space(
   local_ep: EndpointId,
   invite: &SpaceInvite,
   display_name: String,
+) -> Result<JoinedSpace> {
+  join_space_with_confirm(conn, local_ep, invite, display_name, None).await
+}
+
+/// Initiator (joiner) flow with an optional confirmation callback exposing
+/// the verified inviter identity and 6-byte SAS (Finding 12).
+pub async fn join_space_with_confirm(
+  conn: &Connection,
+  local_ep: EndpointId,
+  invite: &SpaceInvite,
+  display_name: String,
+  confirmer: Option<JoinConfirmer>,
 ) -> Result<JoinedSpace> {
   require_hybrid(conn)?;
   let inviter_ep = conn.remote_id();
@@ -463,11 +661,23 @@ pub async fn join_space(
   let log = LogId(log_bytes);
   let joiner_bundle = member_key.public().clone();
   let joiner_member = MemberId::derive(&invite.space, &joiner_bundle);
+  let mac_key = derive_mac_key(&invite.secret);
+  let sas = compute_sas(&exporter, &joiner_bundle);
 
-  let (mut send, mut recv) = conn
-    .open_bi()
+  let (mut send, mut recv) = timeout(JOIN_STEP_TIME, conn.open_bi())
     .await
+    .map_err(|_| Error::Net("open join stream timed out".into()))?
     .map_err(|e| Error::Net(format!("open join stream: {e}")))?;
+
+  let hello_input = hello_mac_input(
+    &invite.space,
+    &exporter,
+    &inviter_ep,
+    &local_ep,
+    &joiner_bundle,
+    &display_name,
+  );
+  let hello_tag = mac_tag(&mac_key, b"hello", &hello_input);
 
   write_frame(
     &mut send,
@@ -476,14 +686,16 @@ pub async fn join_space(
       space: invite.space,
       bundle: joiner_bundle.clone(),
       name: display_name.clone(),
+      hello_tag,
     },
     MAX_JOIN_HELLO,
   )
   .await?;
 
-  let proof_frame: JoinFrame = read_frame(&mut recv, MAX_JOIN_FRAME).await?;
-  let JoinFrame::Proof {
-    statements,
+  let proof_frame: JoinFrame = timeout(JOIN_STEP_TIME, read_frame(&mut recv, MAX_JOIN_FRAME))
+    .await
+    .map_err(|_| Error::Net("join proof timed out".into()))??;
+  let JoinFrame::ProofMeta {
     inviter,
     inviter_key,
     tag_i,
@@ -492,9 +704,10 @@ pub async fn join_space(
   else {
     return match proof_frame {
       JoinFrame::Refused { reason } => Err(Error::Refused(reason)),
-      _ => Err(Error::Protocol("expected JoinProof".into())),
+      _ => Err(Error::Protocol("expected JoinFrame::ProofMeta".into())),
     };
   };
+  let statements = read_statement_pages(&mut recv).await?;
 
   if inviter != invite.inviter {
     return Err(Error::Refused("inviter member ID mismatch".into()));
@@ -510,13 +723,12 @@ pub async fn join_space(
       "inviter is not an active admin in A*".into(),
     ));
   }
-  let inviter_bundle = &roster
+  let inviter_member_obj = roster
     .members
     .get(&inviter)
-    .ok_or_else(|| Error::Refused("inviter missing from roster".into()))?
-    .key;
+    .ok_or_else(|| Error::Refused("inviter missing from roster".into()))?;
+  let inviter_bundle = &inviter_member_obj.key;
 
-  let mac_key = derive_mac_key(&invite.secret);
   let t = join_transcript(
     &invite.space,
     &exporter,
@@ -530,6 +742,21 @@ pub async fn join_space(
   );
   if !verify_tag(&mac_key, b"inviter", &t, &tag_i) || !inviter_bundle.verify(DOMAIN, &t, &sig) {
     return Err(Error::Refused("inviter proof invalid".into()));
+  }
+
+  // Optional joiner-side SAS confirmation (Finding 12).
+  if let Some(cb) = confirmer {
+    let ok = cb(JoinProofInfo {
+      space: invite.space,
+      inviter,
+      inviter_name: inviter_member_obj.name.clone(),
+      sas: sas.clone(),
+      reads_existing_history: true,
+    })
+    .await;
+    if !ok {
+      return Err(Error::Refused("join cancelled by joiner".into()));
+    }
   }
 
   // Inviter verified: sign our proof, initial DeviceDelegation, and SpaceRoute.
@@ -559,13 +786,16 @@ pub async fn join_space(
   .await?;
   let _ = send.finish();
 
-  let welcome: JoinFrame = read_frame(&mut recv, MAX_JOIN_FRAME).await?;
+  let welcome: JoinFrame = timeout(
+    JOIN_APPROVAL_TIME + JOIN_STEP_TIME,
+    read_frame(&mut recv, MAX_JOIN_FRAME),
+  )
+  .await
+  .map_err(|_| Error::Net("join welcome timed out".into()))??;
   match welcome {
-    JoinFrame::Welcome {
-      statements,
-      backlog_tips,
-    } => {
-      let final_roster = evaluate(&invite.space, &statements)
+    JoinFrame::WelcomeMeta { backlog_tips } => {
+      let welcome_stmts = read_statement_pages(&mut recv).await?;
+      let final_roster = evaluate(&invite.space, &welcome_stmts)
         .map_err(|e| Error::Refused(format!("welcome roster evaluation: {e}")))?;
       if !final_roster
         .members
@@ -580,12 +810,13 @@ pub async fn join_space(
         member_key,
         log,
         device_key,
-        statements,
+        sas,
+        statements: welcome_stmts,
         backlog_tips,
       })
     }
     JoinFrame::Refused { reason } => Err(Error::Refused(reason)),
-    _ => Err(Error::Protocol("expected JoinWelcome".into())),
+    _ => Err(Error::Protocol("expected JoinFrame::WelcomeMeta".into())),
   }
 }
 

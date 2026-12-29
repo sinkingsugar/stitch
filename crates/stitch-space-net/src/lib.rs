@@ -21,16 +21,19 @@ use iroh::endpoint::Connection;
 use stitch_sig::SecretBundle;
 use stitch_space::{LogId, MemberId, SpaceId, Store};
 
-use crate::auth::{FailureTracker, PeerAuth, authorized_device};
+use crate::auth::{AuthGuard, PeerAuth, authorized_device};
 use crate::join::InviteRegistry;
+use crate::sync::DailyAllowance;
 
 pub use auth::PeerAuth as AuthenticatedPeer;
 pub use endpoint::{Discovery, SpacesEndpoint};
 pub use join::{
-  DEFAULT_INVITE_TTL, JoinApprover, JoinCandidate, JoinDecision, JoinedSpace, create_invite,
+  DEFAULT_INVITE_TTL, JOIN_APPROVAL_TIME, JOIN_STEP_TIME, JoinApprover, JoinCandidate,
+  JoinConfirmer, JoinDecision, JoinProofInfo, JoinedSpace, compute_sas, create_invite,
 };
 pub use sync::{
-  DEFAULT_NEW_BYTES_PER_DAY, SyncReport, default_allowance, sweep_tips_from_peer, sync_with_peer,
+  DEFAULT_NEW_BYTES_PER_DAY, DailyAllowance as SpaceDailyAllowance, SyncReport, default_allowance,
+  sweep_tips_from_peer, sync_with_peer,
 };
 pub use wire::{EndpointHint, SPACE_ALPN_1, SPACE_JOIN_ALPN_1, SpaceInvite};
 
@@ -70,13 +73,29 @@ type ConnKey = (SpaceId, MemberId, LogId);
 pub struct SpaceManager {
   spaces: Mutex<HashMap<SpaceId, Arc<Mutex<SpaceEntry>>>>,
   active_conns: Mutex<HashMap<ConnKey, Vec<Connection>>>,
+  allowances: Mutex<HashMap<SpaceId, DailyAllowance>>,
   pub invites: InviteRegistry,
-  pub failures: FailureTracker,
+  pub auth_guard: AuthGuard,
 }
 
 impl SpaceManager {
   pub fn new() -> Arc<Self> {
     Arc::new(Self::default())
+  }
+
+  /// Allowance used when this node acts as the responder and pulls from a
+  /// dialing peer during bidirectional sync (Finding 1 & Finding 10).
+  pub fn responder_allowance(&self, space: &SpaceId) -> stitch_space::Allowance {
+    let mut map = self.allowances.lock().expect("lock");
+    map.entry(*space).or_default().snapshot()
+  }
+
+  pub fn set_responder_daily_bytes(&self, space: SpaceId, daily_bytes: u64) {
+    self
+      .allowances
+      .lock()
+      .expect("lock")
+      .insert(space, DailyAllowance::new(daily_bytes));
   }
 
   pub fn register(&self, entry: SpaceEntry) -> Arc<Mutex<SpaceEntry>> {

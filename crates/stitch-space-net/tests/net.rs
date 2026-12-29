@@ -690,3 +690,110 @@ async fn failed_auth_still_ingests_known_admin_removal() {
   bob.ep.shutdown().await;
   charlie.ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn wrong_invite_secret_leaks_nothing_and_does_not_kill_real_invite() {
+  let alice = TestNode::new().await;
+  let attacker = TestNode::new().await;
+  let bob = TestNode::new().await;
+
+  let (space, _, _) = alice.create_space("Alice");
+  let real_ticket = create_invite(
+    &alice.manager,
+    space,
+    "Team".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approve_all(false, Arc::new(AtomicBool::new(false))),
+  )
+  .unwrap();
+
+  // Attacker knows SpaceId and Alice's spaces endpoint, but has a wrong secret.
+  let mut forged_ticket = real_ticket.clone();
+  forged_ticket.secret = [0xAA; 32];
+  for _ in 0..6 {
+    let err = attacker
+      .ep
+      .join(&forged_ticket, "Mallory".into())
+      .await
+      .err()
+      .expect("forged secret must be refused");
+    assert!(err.to_string().contains("invalid or expired"));
+  }
+
+  // Real invitation is completely intact: Bob joins cleanly!
+  let (bob_space, _, _) = bob.join_by_ticket(&real_ticket.to_string(), "Bob").await;
+  assert_eq!(bob_space, space);
+
+  alice.ep.shutdown().await;
+  attacker.ep.shutdown().await;
+  bob.ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn multiple_concurrent_invites_and_matching_sas_for_both_sides() {
+  let alice = TestNode::new().await;
+  let bob = TestNode::new().await;
+  let carol = TestNode::new().await;
+
+  let (space, _, _) = alice.create_space("Alice");
+  let inviter_sas = Arc::new(std::sync::Mutex::new(String::new()));
+  let inviter_sas_c = inviter_sas.clone();
+  let approver_bob: JoinApprover = Arc::new(move |cand: JoinCandidate| {
+    let s = inviter_sas_c.clone();
+    Box::pin(async move {
+      *s.lock().unwrap() = cand.sas;
+      JoinDecision::Admit { can_act: false }
+    })
+  });
+
+  // Open TWO invitations simultaneously before either friend connects (Finding 9).
+  let t_bob = create_invite(
+    &alice.manager,
+    space,
+    "Studio".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approver_bob,
+  )
+  .unwrap();
+  let t_carol = create_invite(
+    &alice.manager,
+    space,
+    "Studio".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approve_all(false, Arc::new(AtomicBool::new(false))),
+  )
+  .unwrap();
+
+  // Carol joins first, then Bob joins with joiner-side SAS confirmation (Finding 12).
+  carol.join_by_ticket(&t_carol.to_string(), "Carol").await;
+
+  let joiner_sas = Arc::new(std::sync::Mutex::new(String::new()));
+  let joiner_sas_c = joiner_sas.clone();
+  let confirmer: stitch_space_net::JoinConfirmer = Arc::new(move |info| {
+    let s = joiner_sas_c.clone();
+    Box::pin(async move {
+      assert!(info.reads_existing_history);
+      *s.lock().unwrap() = info.sas;
+      true
+    })
+  });
+  let joined_bob = bob
+    .ep
+    .join_with_confirm(&t_bob, "Bob".into(), Some(confirmer))
+    .await
+    .expect("bob join");
+
+  assert!(!joined_bob.sas.is_empty());
+  assert_eq!(*inviter_sas.lock().unwrap(), *joiner_sas.lock().unwrap());
+  assert_eq!(*inviter_sas.lock().unwrap(), joined_bob.sas);
+
+  alice.ep.shutdown().await;
+  bob.ep.shutdown().await;
+  carol.ep.shutdown().await;
+}

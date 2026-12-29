@@ -27,7 +27,7 @@ pub const INVITE_PREFIX: &str = "STITCHSPACE1";
 
 /// Maximum frame sizes per phase.
 pub const MAX_JOIN_HELLO: usize = 8 << 10;
-pub const MAX_JOIN_FRAME: usize = 8 << 20;
+pub const MAX_JOIN_FRAME: usize = 1 << 20;
 pub const MAX_AUTH_FRAME: usize = 192 << 10;
 pub const MAX_SYNC_FRAME: usize = 4 << 20;
 /// Maximum raw blob chunk carried in a single `SpaceBlob` frame.
@@ -36,6 +36,13 @@ pub const BLOB_CHUNK: usize = 256 << 10;
 pub const MAX_HEADERS_BATCH: u32 = 128;
 /// Maximum payloads requested in one `GetPayloads` batch.
 pub const MAX_PAYLOADS_BATCH: usize = 32;
+/// Maximum trust statements and bytes per paged frame (well below 4 MiB).
+pub const MAX_STATEMENTS_PER_PAGE: usize = 64;
+pub const MAX_STATEMENT_PAGE_BYTES: usize = 512 << 10;
+/// Maximum statement hashes per hash-list page.
+pub const MAX_HASHES_PER_PAGE: usize = 16_384;
+/// Maximum checkpoints per `LogSummaryPage`.
+pub const MAX_CHECKPOINTS_PER_PAGE: usize = 128;
 
 /// One reachable spaces-endpoint address hint inside an invite ticket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,31 +126,39 @@ impl FromStr for SpaceInvite {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum JoinFrame {
-  /// Step 1 (joiner -> inviter): freshly generated member bundle and display name.
+  /// Step 1 (joiner -> inviter): proves possession of the invite secret via
+  /// `hello_tag` bound to the TLS exporter BEFORE the inviter reveals any
+  /// roster statements (fixes review Findings 5 & 8).
   Hello {
     version: u16,
     space: SpaceId,
     bundle: KeyBundle,
     name: String,
+    hello_tag: [u8; 32],
   },
-  /// Step 2 (inviter -> joiner): inviter proves membership in `A*` and secret possession.
-  Proof {
-    statements: Vec<Signed>,
+  /// Step 2 (inviter -> joiner): inviter proves membership in `A*` and secret
+  /// possession. Followed by 1+ `StatementsPage` frames carrying the authority
+  /// chain and inviter's admission (never the full member list before join).
+  ProofMeta {
     inviter: MemberId,
     inviter_key: KeyId,
     tag_i: [u8; 32],
     sig: DualSignature,
   },
-  /// Step 3 (joiner -> inviter): joiner proves secret & bundle possession, sends first delegation & route.
+  /// Paged trust statements (used after `ProofMeta` and `WelcomeMeta`,
+  /// fixes review Finding 4 on large spaces).
+  StatementsPage { statements: Vec<Signed>, more: bool },
+  /// Step 3 (joiner -> inviter): joiner proves secret & bundle possession,
+  /// sends first delegation & route.
   Request {
     tag_j: [u8; 32],
     sig: DualSignature,
     delegation: Box<Signed>,
     route: Box<Signed>,
   },
-  /// Step 4 (inviter -> joiner): human approved admission; carries standing statements and backlog tips.
-  Welcome {
-    statements: Vec<Signed>,
+  /// Step 4 (inviter -> joiner): human approved admission; followed by
+  /// `StatementsPage` frames carrying all standing trust statements.
+  WelcomeMeta {
     backlog_tips: Vec<(MemberId, LogId, u64)>,
   },
   /// Refusal with a short reason (inviter denied, expired, or invalid).
@@ -189,18 +204,28 @@ pub enum SyncFrame {
   },
   /// Trust sets match; skip straight to log tips.
   TrustMatch,
-  /// Full list of held statement hashes (sent only when `TrustSummary` differs).
-  TrustHashes(Vec<Hash>),
-  /// Statements the peer lacked, plus hashes this side lacks.
-  TrustDelta {
-    want: Vec<Hash>,
-    send: Vec<Signed>,
+  /// Paged list of held statement hashes (sent when `TrustSummary` differs).
+  TrustHashesPage {
+    hashes: Vec<Hash>,
+    more: bool,
   },
-  /// Final batch of statements the responder asked for.
-  TrustStatements(Vec<Signed>),
+  /// Paged missing statement hashes this side wants from the peer.
+  TrustWantPage {
+    hashes: Vec<Hash>,
+    more: bool,
+  },
+  /// Paged trust statements (ordered: Authority/Batch -> Removal/Departure ->
+  /// Admission -> Delegation/DeviceRevocation -> Route/unknown; fixes Finding 4).
+  TrustStatementsPage {
+    statements: Vec<Signed>,
+    more: bool,
+  },
 
-  /// 2. Log tips: checkpoints for all standing logs held.
-  LogSummary(Vec<Checkpoint>),
+  /// 2. Log tips: paged checkpoints for all standing logs held.
+  LogSummaryPage {
+    checkpoints: Vec<Checkpoint>,
+    more: bool,
+  },
 
   /// 3. Reverse headers from `from` along `prev` (newest-to-oldest).
   GetHeaders {
@@ -232,6 +257,10 @@ pub enum SyncFrame {
     member: MemberId,
   },
   MemberTips(Vec<Checkpoint>),
+
+  /// Flip roles on the same stream so the responder now pulls from the
+  /// initiator (fixes review Finding 1: two-way sync over one connection).
+  Flip,
 
   /// Clean end of a sync stream.
   Done,
@@ -294,4 +323,26 @@ pub fn statements_fingerprint(hashes: &[Hash]) -> [u8; 32] {
     }
   }
   fp
+}
+
+/// Split `statements` into bounded pages (at most `MAX_STATEMENTS_PER_PAGE`
+/// and `MAX_STATEMENT_PAGE_BYTES`), preserving caller ordering. Always yields
+/// at least one page (possibly empty) so the peer knows transmission ended.
+pub fn paginate_statements(statements: Vec<Signed>) -> Vec<Vec<Signed>> {
+  let mut pages = Vec::new();
+  let mut cur = Vec::new();
+  let mut cur_bytes = 0usize;
+  for s in statements {
+    let sz = s.size();
+    if !cur.is_empty()
+      && (cur.len() >= MAX_STATEMENTS_PER_PAGE || cur_bytes + sz > MAX_STATEMENT_PAGE_BYTES)
+    {
+      pages.push(std::mem::take(&mut cur));
+      cur_bytes = 0;
+    }
+    cur_bytes += sz;
+    cur.push(s);
+  }
+  pages.push(cur);
+  pages
 }
