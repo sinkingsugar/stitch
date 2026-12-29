@@ -1,4 +1,4 @@
-//! On-demand CPU accounting. Only aggregate shares and shell thread IDs leave the host.
+//! On-demand CPU and disk accounting. Only aggregate metrics and shell thread IDs leave the host.
 use crate::{
   api::Reply,
   node::{Question, Shared},
@@ -24,6 +24,8 @@ struct Sample {
   children: f64,
   working: usize,
   top: Vec<Hot>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  disk: Option<crate::transfer::DiskSpace>,
 }
 
 #[derive(Default)]
@@ -94,9 +96,17 @@ async fn local(s: &Arc<Shared>) -> Option<Sample> {
     .iter()
     .filter_map(|(key, session)| Some((session.shell_pid()?, key.split_once(':')?.0.to_owned())))
     .collect();
-  let now = read().await?;
+  let data = s.data.clone();
+  let (now, disk) =
+    tokio::task::spawn_blocking(move || (snapshot(), crate::transfer::disk_space(&data)))
+      .await
+      .ok()?;
+  let now = now?;
   let working = s.detached.steers.lock().expect("steers lock").len();
-  let sample = split(&prev, &now, std::process::id() as i32, &shells, working);
+  let mut sample = split(&prev, &now, std::process::id() as i32, &shells, working);
+  if let Some(sample) = &mut sample {
+    sample.disk = disk.filter(|d| d.total > 0 && d.available <= d.total);
+  }
   *state = (Some(now), sample.clone());
   sample
 }
@@ -184,6 +194,7 @@ fn split(
     children: children.min(busy - daemon),
     working,
     top,
+    disk: None,
   })
 }
 
@@ -334,6 +345,22 @@ fn snapshot() -> Option<Snapshot> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  #[cfg(unix)]
+  fn disk_is_optional_and_reports_the_data_volume() {
+    let old = json!({"cores":1,"busy":0,"daemon":0,"children":0,"working":0,"top":[]});
+    let mut sample: Sample = serde_json::from_value(old).unwrap();
+    assert!(sample.disk.is_none());
+    sample.disk = crate::transfer::disk_space(&std::env::temp_dir());
+    let wire = json!(sample);
+    let disk = serde_json::from_value::<Sample>(wire)
+      .unwrap()
+      .disk
+      .unwrap();
+    assert!(disk.total > 0 && disk.available <= disk.total);
+  }
+
   #[cfg(target_os = "macos")]
   #[test]
   #[allow(unsafe_code)]

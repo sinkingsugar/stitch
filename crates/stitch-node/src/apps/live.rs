@@ -1118,7 +1118,7 @@ pub(crate) const DASHBOARD: &[(&str, &str)] = &[
 ];
 /// Raised when the dashboard changes: a node with a newer one moves the
 /// pin to it, never back.
-pub(crate) const DASHBOARD_VERSION: u64 = 11;
+pub(crate) const DASHBOARD_VERSION: u64 = 12;
 /// Its `builtin` on the pin.
 pub(crate) const DASHBOARD_KEY: &str = "dashboard";
 
