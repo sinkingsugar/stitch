@@ -16,6 +16,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{Bag, Item, Kept, Key, LogW, Reissue, World, key};
+use stitch_space::envelope::MAX_SEQ;
 use stitch_space::statement::{MemberKind, Pins};
 use stitch_space::{
   ActMark, Content, Hash, MemberId, RecordHash, Refused, Signed, Status, View, Waiting, kind,
@@ -187,6 +188,79 @@ impl Sim {
         self
           .wrote
           .insert("an entry that names what is not before it");
+        h
+      }
+      // Review, group 4: a header's numbers are its writer's word. Beside
+      // the log, under a checkpoint of its own: a seq far past the tip,
+      // one past the bound, a `prev` that is an entry of this log above
+      // it, another space's header, an act of a kind not known.
+      16..=19 if log.has_tip() => {
+        let mut side = log.clone();
+        let (tip, at) = log.writer.tip().expect("a tip");
+        let how = self.rng.below(6);
+        let far = 1_000 + self.rng.below(2_000_000) as u64;
+        let h = match how {
+          0 => {
+            self.wrote.insert("a seq far past its log's tip");
+            self
+              .w
+              .entry_with(&mut side, roster, kind::POST, |h| h.seq += far)
+          }
+          1 => {
+            self.wrote.insert("a seq past the bound");
+            let past = [MAX_SEQ + 1, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX];
+            let seq = past[self.rng.below(4)];
+            self
+              .w
+              .entry_with(&mut side, roster, kind::POST, |h| h.seq = seq)
+          }
+          2 if at >= 2 => {
+            // Two entries: one above the tip whose `prev` nobody holds,
+            // and one below it whose `prev` is that: a checkpoint over
+            // the lower covers both.
+            self.wrote.insert("a prev above its entry");
+            let ghost = self.ghost();
+            self.w.entry_with(&mut side, roster, kind::POST, |h| {
+              h.seq += 5;
+              h.prev = Some(ghost);
+            });
+            let below = self.rng.below(at as usize) as u64 + 1;
+            self
+              .w
+              .entry_with(&mut side, roster, kind::POST, |h| h.seq = below)
+          }
+          3 => {
+            self.wrote.insert("a header of another space");
+            self
+              .w
+              .entry_with(&mut side, roster, kind::POST, |h| h.space.0[0] ^= 1)
+          }
+          4 => {
+            // An author's act, or a space's, of a kind not known: with a
+            // target, and without.
+            let k = if self.rng.chance(50) { 70 } else { 110 };
+            let target = self.rng.chance(70).then_some(tip);
+            self
+              .w
+              .entry_with(&mut side, roster, k, |h| h.target = target)
+          }
+          _ => {
+            // The same seq as the tip, on the entry before it: the
+            // smallest fork there is, of an act of another epoch.
+            self.w.entry_with(&mut side, roster, kind::DESIGNATE, |h| {
+              h.epoch = 1;
+              h.target = Some(tip);
+            })
+          }
+        };
+        if self.rng.chance(40) && how != 1 && how != 3 {
+          self.w.post(&mut side, roster);
+        }
+        self.w.checkpoint(&side);
+        if how >= 4 && self.rng.chance(50) {
+          // It is the log from here on.
+          log = side;
+        }
         h
       }
       _ => self.w.post(&mut log, roster),
@@ -525,6 +599,57 @@ impl Sim {
     }
   }
 
+  /// Where to dial a log's device: by its device, now and then by
+  /// another's; the same seq twice; of whoever, removed or not.
+  fn route(&mut self) {
+    let li = self.any_log();
+    let log = self.logs[li].clone();
+    let device = if self.rng.chance(90) {
+      log.device
+    } else {
+      key(6 + self.rng.below(10))
+    };
+    let seq = self.rng.below(4) as u64;
+    let endpoint = [self.rng.below(3) as u8; 32];
+    let s = stitch_space::write::route(self.w.space, log.member, log.id, device, endpoint, seq);
+    self.w.push(s);
+    self.wrote.insert("a route");
+  }
+
+  /// One body, two signers (READINGS.md 45): an admission or a removal
+  /// two admins signed, or one an admin and someone who may not signed.
+  fn signed_by_two(&mut self) {
+    if self.mems.len() < 2 {
+      return;
+    }
+    let m = 1 + self.rng.below(self.mems.len() - 1);
+    if self.mems[m].node {
+      return;
+    }
+    let first = self.admins[self.rng.below(self.admins.len())];
+    let second = if self.admins.len() > 1 && self.rng.chance(70) {
+      self.admins[self.rng.below(self.admins.len())]
+    } else {
+      self.rng.below(self.mems.len())
+    };
+    let head = self.head;
+    let (a, b) = (self.mems[first].key, self.mems[second].key);
+    let signer = self.w.signer(a);
+    if self.rng.chance(50) {
+      let pins = self.pins(m);
+      let body = signer.removal(head, self.mems[m].id, pins);
+      self.w.push(Signed::sign(a, &body));
+      self.w.push(Signed::sign(b, &body));
+    } else {
+      let mem = &mut self.mems[m];
+      mem.seq += 1;
+      let body = signer.admission(head, mem.key.public(), "member", mem.seq, mem.can_act);
+      self.w.push(Signed::sign(a, &body));
+      self.w.push(Signed::sign(b, &body));
+    }
+    self.wrote.insert("a statement two signed");
+  }
+
   /// A log bound to a second device, which goes on from where the first
   /// is, or from before: a fork between two devices.
   fn second_device(&mut self) {
@@ -548,7 +673,9 @@ impl Sim {
 
   fn step(&mut self) {
     match self.rng.below(100) {
-      0..=33 => {
+      0..=1 => self.route(),
+      2 => self.signed_by_two(),
+      3..=33 => {
         let m = self.rng.below(self.mems.len());
         let li = self.log_of(m);
         self.post(li);
@@ -732,6 +859,31 @@ impl Sim {
     self.act(li, kind::DESIGNATE, post);
   }
 
+  /// An admin restores what a member hid; and a member's own word about
+  /// a log (a revocation) whose pin is held before a checkpoint covers
+  /// it: the withdrawal before the pin waits for it, then counts.
+  fn open_chains(&mut self) {
+    self.admit(false);
+    let li = self.mems[1].logs[0];
+    let p = self.post(li);
+    let w = self.act(li, kind::WITHDRAW, p);
+    self.withdrawals.push(w);
+    self.w.checkpoint(&self.logs[li]);
+    self.act(0, kind::RESTORE, w);
+    self.w.checkpoint(&self.logs[0]);
+    let q = self.post(li);
+    self.act(li, kind::WITHDRAW, q);
+    self.w.checkpoint(&self.logs[li]);
+    let head = self.head;
+    let mut log = self.logs[li].clone();
+    self.w.post(&mut log, head);
+    self.w.post(&mut log, head);
+    self.logs[li] = log.clone();
+    self.w.revoke(self.mems[1].key, &log, Some(log.tip()));
+    self.post(0);
+    self.w.checkpoint(&self.logs[li]);
+  }
+
   /// Members with logs, and `n` admins, who then remove each other.
   fn open_admins(&mut self, n: usize) {
     for _ in 1..n.max(3) {
@@ -818,6 +970,7 @@ fn history(seed: u64) -> (World, Vec<Item>, BTreeSet<&'static str>) {
     4 => s.open_stale_restore(),
     5 => s.open_own_word(),
     6 => s.open_node(),
+    7 => s.open_chains(),
     _ => {}
   }
   for _ in 0..20 + s.rng.below(40) {
@@ -924,6 +1077,34 @@ fn told(changes: &stitch_space::engine::Changes, before: &View, after: &View) {
 struct Reached(BTreeSet<&'static str>);
 
 impl Reached {
+  /// What a delivery passed through from one batch to the next: a pin
+  /// that was not held, and is now placed.
+  fn pass(&mut self, before: &View, after: &View) {
+    for (h, w) in &before.waiting {
+      if *w != Waiting::Pin {
+        continue;
+      }
+      if after.records.contains_key(h) {
+        self.0.insert("a removal's pin placed late: within it");
+      }
+      if after.refused.get(h) == Some(&Refused::OutsidePins) {
+        self.0.insert("a removal's pin placed late: outside it");
+      }
+    }
+    for (h, m) in &before.marks {
+      if m.act != Some(ActMark::Unplaced) {
+        continue;
+      }
+      match after.marks.get(h).and_then(|m| m.act) {
+        Some(ActMark::Counts) => self.0.insert("an act's pin placed late: it counts"),
+        Some(ActMark::Disowned | ActMark::NoPower) => {
+          self.0.insert("an act's pin placed late: it does not")
+        }
+        _ => false,
+      };
+    }
+  }
+
   fn see(&mut self, v: &View) {
     let mut put = |what: &'static str, yes: bool| {
       if yes {
@@ -1004,10 +1185,36 @@ impl Reached {
       put("not covered", *w == Waiting::Uncovered);
       put("a later version", *w == Waiting::Version);
     }
+    for l in v.roster.logs.values() {
+      put("a route kept", l.route.is_some());
+    }
+    for (h, m) in &v.marks {
+      let r = &v.records[h];
+      put(
+        "an act of a kind not known",
+        m.act == Some(ActMark::Unknown) && r.epoch == 0,
+      );
+      put(
+        "an act of another epoch",
+        m.act == Some(ActMark::Unknown) && r.epoch != 0,
+      );
+      put(
+        "a record of no class",
+        r.class() == stitch_space::KindClass::None,
+      );
+    }
     for r in v.refused.values() {
       put("outside the pins", *r == Refused::OutsidePins);
       put("a roster going back", *r == Refused::RosterBackwards);
       put("a link that does not hold", *r == Refused::Link);
+      put("another space's header", *r == Refused::AnotherSpace);
+      put(
+        "a seq past the bound, refused",
+        *r == Refused::Malformed(stitch_space::HeaderError::Decode(
+          stitch_space::envelope::SEQ_PAST_BOUND.into(),
+        )),
+      );
+      put("built on what was refused", *r == Refused::BuildsOnRefused);
       put(
         "an act that names nothing",
         *r == Refused::Malformed(stitch_space::HeaderError::Target),
@@ -1040,8 +1247,11 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
   run(Run {
     histories: 0..HISTORIES,
     orders: ORDERS,
-    small: |order| order == 1 || order == 3,
-    every_step: 1,
+    // As written and backwards in small batches, a shuffle in batches of
+    // any size, two shuffles in small ones: each held against the view
+    // after every batch. A last shuffle, of any size, at its end.
+    small: |order| order != 2 && order != 5,
+    every_step: 2,
   });
 }
 
@@ -1145,6 +1355,7 @@ fn run(how: Run) {
           let changes = kept.step(&v, batch.iter().copied(), &what);
           told(&changes, &before, &v);
         }
+        reached.pass(&before, &v);
         before = v;
         if rest.is_empty() {
           assert!(
@@ -1154,6 +1365,13 @@ fn run(how: Run) {
         }
       }
       let w = kept.engine.work();
+      // A log's entries are read by the page, of what is held: never in
+      // proportion to their seqs (review C1).
+      assert!(
+        w.pages <= 4 * (w.logs_from_seq + w.logs_whole) + w.entries / 64,
+        "seed {seed}, order {order}: pages read for no entries: {w:?}"
+      );
+      work.pages += w.pages;
       work.batches += w.batches;
       work.logs_from_seq += w.logs_from_seq;
       work.logs_whole += w.logs_whole;
@@ -1205,6 +1423,24 @@ fn run(how: Run) {
     "a roster going back",
     "a link that does not hold",
     "an entry that names what is not before it",
+    "a seq far past its log's tip",
+    "a seq past the bound",
+    "a seq past the bound, refused",
+    "a prev above its entry",
+    "a header of another space",
+    "another space's header",
+    "an act of a kind not known",
+    "an act of another epoch",
+    "a record of no class",
+    "built on what was refused",
+    "a route",
+    "a route kept",
+    "a statement two signed",
+    // What a delivery passed through, a batch to the next:
+    "a removal's pin placed late: within it",
+    "a removal's pin placed late: outside it",
+    "an act's pin placed late: it counts",
+    "an act's pin placed late: it does not",
   ];
   let missing: Vec<_> = all.iter().filter(|x| !reached.0.contains(*x)).collect();
   assert!(missing.is_empty(), "no history reached: {missing:?}");

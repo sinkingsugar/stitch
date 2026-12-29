@@ -1854,7 +1854,10 @@ fn what_is_asked_for_in_part_is_part_of_the_whole() {
   assert_eq!(wanted.len(), 5);
   let first = a.store.wanted_blobs_some(false, None, 2).unwrap();
   assert_eq!(first, wanted[..2]);
-  let next = a.store.wanted_blobs_some(false, Some(first[1].0), 10).unwrap();
+  let next = a
+    .store
+    .wanted_blobs_some(false, Some(first[1].0), 10)
+    .unwrap();
   assert_eq!(next, wanted[2..]);
   // More files than a post may name: not a post.
   let mut many = Post::text("too many");
@@ -1862,5 +1865,8 @@ fn what_is_asked_for_in_part_is_part_of_the_whole() {
   assert_eq!(Post::decode(&many.encode()), None);
   many.attachments.pop();
   assert!(Post::decode(&many.encode()).is_some());
-  assert_eq!(a.store.counts().unwrap().0, a.store.view().records.len() as u64);
+  assert_eq!(
+    a.store.counts().unwrap().0,
+    a.store.view().records.len() as u64
+  );
 }
