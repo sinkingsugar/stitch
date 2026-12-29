@@ -96,6 +96,7 @@ pub(crate) fn confine_sandbox(
   }
   sandbox.unreadable = unreadable;
   sandbox.masked = crate::sandbox::masked(data);
+  sandbox.masked_like = crate::sandbox::masked_like(data);
 }
 
 /// A fixer's own worktree (the stitch-dev skill's step 1, `just worktree

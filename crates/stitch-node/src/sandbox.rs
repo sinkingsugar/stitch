@@ -76,6 +76,8 @@ const MASKED: &[&str] = &[
 /// (`vault.off-<time>`, `vault-v4.off-<time>`).
 const MASKED_LIKE: &[(&str, &str)] = &[
   ("oauth-", ".json"),
+  // While one is written (`auth::write_file`).
+  ("oauth-", ".json.tmp"),
   ("vault.off-", ""),
   ("vault-v4.off-", ""),
 ];
@@ -99,6 +101,15 @@ fn masked_for(data: &Path) -> Vec<PathBuf> {
   }
 }
 
+/// `masked_like` for the same sandboxes as `masked_for`.
+fn masked_like_for(data: &Path) -> Vec<(PathBuf, String, String)> {
+  if cfg!(target_os = "macos") {
+    masked_like(data)
+  } else {
+    Vec::new()
+  }
+}
+
 /// Whether this process runs in a sandbox that masks the secrets of
 /// `data`: one of them is refused to it (macOS refuses one not there too;
 /// Linux one that is). For the commands that read a key themselves, to
@@ -113,19 +124,30 @@ pub fn masked_here(data: &Path) -> bool {
 /// keeps its hands off, whatever the mode its shells run in: what a
 /// sandbox of its would mask, and a fixer's credentials.
 pub(crate) fn kept_unattended(data: &Path, fixer: bool) -> crate::kept::Kept {
-  let masked = if fixer {
-    masked(data)
+  let (masked, masked_like) = if fixer {
+    (masked(data), masked_like(data))
   } else {
-    masked_for(data)
+    (masked_for(data), masked_like_for(data))
   };
   crate::kept::Kept::of(
     Some(&Sandbox {
       masked,
+      masked_like,
       ..Sandbox::default()
     }),
     fixer,
     &[],
   )
+}
+
+/// `MASKED_LIKE` in `data`, for a sandbox that denies by name what is made
+/// while it runs (`Sandbox::masked_like`), and for the tools (`Kept`).
+pub fn masked_like(data: &Path) -> Vec<(PathBuf, String, String)> {
+  let data = std::path::absolute(data).unwrap_or_else(|_| data.to_owned());
+  MASKED_LIKE
+    .iter()
+    .map(|(start, end)| (data.clone(), (*start).to_owned(), (*end).to_owned()))
+    .collect()
 }
 
 /// The node's own secrets in the data directory `data`: `MASKED`, and
@@ -177,6 +199,7 @@ pub fn sandbox(
     return Sandbox {
       writable: temporary(),
       masked: masked_for(data),
+      masked_like: masked_like_for(data),
       ..Sandbox::default()
     };
   }
@@ -244,6 +267,7 @@ pub fn sandbox(
     writable,
     siblings,
     masked: masked_for(data),
+    masked_like: masked_like_for(data),
     ..Sandbox::default()
   }
 }
@@ -525,6 +549,19 @@ mod tests {
     }
     // A relative data directory names absolute paths.
     assert!(masked(Path::new("data")).iter().all(|p| p.is_absolute()));
+    // What is made later under a name not known before is kept by how its
+    // name starts and ends: a sign-in, the file it is written through
+    // (`auth::write_file`), a vault set aside.
+    let kept = crate::kept::Kept::secrets(&data);
+    for name in [
+      "oauth-later.json",
+      "oauth-openai.4242.json.tmp",
+      "vault.off-1800000000/device.key",
+      "vault-v4.off-1800000000",
+    ] {
+      assert!(kept.refuses(&data.join(name)).is_some(), "{name}");
+    }
+    assert!(kept.refuses(&data.join("oauth-openai.lock")).is_none());
   }
 
   /// What a masked sandbox keeps from the thread's tools (`Kept`) is its

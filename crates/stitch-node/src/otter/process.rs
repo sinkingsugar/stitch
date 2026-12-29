@@ -118,6 +118,16 @@ pub(crate) fn sandbox_policy_from(sb: &stitch_shell::Sandbox, read_only: bool) -
     if !path.exists() {
       continue;
     }
+    // macOS: the profile Otter makes for a process denies reading a
+    // hidden path, not writing it nor renaming what holds it. So a
+    // directory that holds one is not written by Otter's processes at
+    // all (a place that is the home directory): a hidden path could
+    // otherwise be moved and read under another name. Lifted once
+    // Otter's profile takes the same rules as the shells'
+    // (`Sandbox::seatbelt_denies`).
+    if cfg!(target_os = "macos") && holds_hidden(sb, path) {
+      continue;
+    }
     writable.push(path.clone());
   }
   // On macOS, expand existing worktree siblings `<main>-*` into explicit write
@@ -175,6 +185,20 @@ pub(crate) fn sandbox_policy_from(sb: &stitch_shell::Sandbox, read_only: bool) -
     }
   }
   policy
+}
+
+/// Whether `dir` holds something the sandbox hides (`unreadable`,
+/// `masked`, `masked_like`'s directory), without being hidden itself.
+fn holds_hidden(sb: &stitch_shell::Sandbox, dir: &std::path::Path) -> bool {
+  let dir = crate::kept::real(dir);
+  sb.unreadable
+    .iter()
+    .chain(&sb.masked)
+    .chain(sb.masked_like.iter().map(|(d, _, _)| d))
+    .any(|h| {
+      let h = crate::kept::real(h);
+      h != dir && h.starts_with(&dir)
+    })
 }
 
 /// Builds `(ProcessSandbox, ProcessHostService)` for an Otter run or tool call.
@@ -565,10 +589,18 @@ fn seatbelt_profile(policy: &SandboxPolicy) -> Result<String, String> {
       out.push_str(&format!("(allow file-write* (subpath \"{escaped}\"))\n"));
     }
   }
+  // As the shells' profile has it (`Sandbox::seatbelt_denies`): neither
+  // read nor written, and nothing above renamed away.
   for path in &policy.deny_read {
-    let escaped = escape(path)?;
-    out.push_str(&format!("(deny file-read* (subpath \"{escaped}\"))\n"));
+    escape(path)?;
   }
+  out.push_str(
+    &stitch_shell::Sandbox {
+      unreadable: policy.deny_read.clone(),
+      ..Default::default()
+    }
+    .seatbelt_denies(),
+  );
   if !policy.network {
     out.push_str("(deny network*)\n");
   }
@@ -1046,6 +1078,7 @@ mod tests {
       siblings: Vec::new(),
       unreadable: Vec::new(),
       masked: Vec::new(),
+      masked_like: Vec::new(),
     };
     let config = ProcessConfig {
       rules: Rules {
@@ -1060,6 +1093,7 @@ mod tests {
         siblings: Vec::new(),
         unreadable: Vec::new(),
         masked: Vec::new(),
+        masked_like: Vec::new(),
       }),
       cwd: work_path.clone(),
       place_env: None,
@@ -1365,7 +1399,12 @@ mod tests {
     let sbpl = seatbelt_profile(&p).unwrap();
     assert!(sbpl.contains("(deny file-write*)"), "{sbpl}");
     assert!(sbpl.contains("(allow file-write* (subpath"), "{sbpl}");
-    assert!(sbpl.contains("(deny file-read* (subpath"), "{sbpl}");
+    assert!(
+      sbpl.contains("(deny file-read* file-write* (subpath"),
+      "{sbpl}"
+    );
+    // Nothing above what is hidden is renamed away.
+    assert!(sbpl.contains("(deny file-write-unlink (literal"), "{sbpl}");
     assert!(sbpl.contains("(deny network*)"), "{sbpl}");
 
     let ro_sbpl = seatbelt_profile(&SandboxPolicy::read_only()).unwrap();
@@ -1416,5 +1455,112 @@ mod tests {
     }
     assert_eq!(transport.exit_code(), Some(3));
     transport.close();
+  }
+
+  /// A process Otter starts in a masked sandbox reads no masked path, and
+  /// the rest as before; on macOS it writes no directory that holds one
+  /// (Otter's profile would let it be moved away and read).
+  #[tokio::test(flavor = "multi_thread")]
+  async fn an_otter_process_reads_nothing_the_sandbox_masks() {
+    use crate::rules::Rules;
+    use otter_core::CancelToken;
+    use serde_json::json;
+
+    // Outside `/tmp`: on Linux what is made later beside a hidden path is
+    // not read, the linker's and the shell's temporary files included.
+    let beside = std::env::current_exe().unwrap();
+    let root = tempfile::tempdir_in(beside.parent().unwrap()).unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (home, work) = (root.join("home"), root.join("home/work"));
+    let data = home.join("data");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("node.key"), "KEY-SECRET").unwrap();
+    std::fs::write(data.join("config.toml"), "plain-config").unwrap();
+    let sb = stitch_shell::Sandbox {
+      writable: vec![work.clone(), home.clone()],
+      masked: vec![data.join("node.key"), data.join("share.key")],
+      masked_like: vec![(data.clone(), "oauth-".into(), ".json".into())],
+      ..Default::default()
+    };
+    // The policy: the masked path that is there denied (Linux: only
+    // those there), and on macOS the directory holding it not written.
+    let policy = sandbox_policy_from(&sb, false);
+    assert!(
+      policy.deny_read.contains(&data.join("node.key")),
+      "{policy:?}"
+    );
+    assert!(holds_hidden(&sb, &home) && !holds_hidden(&sb, &work));
+    assert_eq!(
+      policy.write.contains(&home),
+      !cfg!(target_os = "macos"),
+      "{policy:?}"
+    );
+    assert!(policy.write.contains(&work), "{policy:?}");
+
+    if !otter_shell::os_sandbox_supported() || !crate::tools::sandbox_available() {
+      eprintln!("no sandbox here: the process not run");
+      return;
+    }
+    let config = ProcessConfig {
+      rules: Rules {
+        mode: "sandbox".into(),
+        ..Rules::default()
+      },
+      approver: None,
+      hazard: None,
+      sandbox: Some(sb),
+      read_only_sandbox: None,
+      cwd: work.clone(),
+      place_env: None,
+      redact: None,
+      guest: None,
+      guest_switch: None,
+      guest_work: None,
+      enabled: true,
+    };
+    let thread: RecordId = "2026-12-08T120000Z-node-test".parse().unwrap();
+    let rt = tokio::runtime::Handle::current();
+    let run = |script: String| {
+      let svc = services(
+        Some(&config),
+        Some(&thread),
+        false,
+        "otter:run",
+        Some(rt.clone()),
+      );
+      let req = crate::otter::language::Request::parse(
+        &json!({"code": format!("Process.Run(\"sh\" args: [\"-c\" {script:?}])")}),
+        &work,
+      )
+      .unwrap();
+      let cwd = work.clone();
+      tokio::task::spawn_blocking(move || {
+        crate::otter::language::run(
+          &req,
+          &cwd,
+          false,
+          Duration::from_secs(20),
+          &CancelToken::new(),
+          None,
+          Some(svc),
+        )
+      })
+    };
+    let d = data.display();
+    let out = run(format!(
+      "cat {d}/config.toml; cat {d}/node.key 2>/dev/null; echo done"
+    ))
+    .await
+    .unwrap();
+    let out = out.unwrap_or_else(|e| e);
+    if out.contains("not enforced") || out.contains("Landlock") && !out.contains("done") {
+      eprintln!("the sandbox could not be applied here ({out}): not checked");
+      return;
+    }
+    assert!(
+      out.contains("plain-config") && out.contains("done") && !out.contains("KEY-SECRET"),
+      "{out}"
+    );
   }
 }

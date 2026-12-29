@@ -23,6 +23,9 @@ use std::path::{Path, PathBuf};
 pub struct Kept {
   /// As given, and as they are on disk.
   paths: Vec<PathBuf>,
+  /// Kept by their names (`Sandbox::masked_like`): in the directory,
+  /// every entry whose name starts and ends so, with what is under it.
+  like: Vec<(PathBuf, String, String)>,
 }
 
 /// A path with what exists of it resolved (links, `..`), the rest as
@@ -53,15 +56,24 @@ pub(crate) fn real(path: &Path) -> PathBuf {
   out
 }
 
-/// Whether `path` is `kept` or under it, by its components; without
-/// regard to letter case where the file system has none (macOS).
-fn within(path: &Path, kept: &Path) -> bool {
+/// A name as names are compared: without regard to letter case where the
+/// file system has none (macOS).
+fn fold(name: &str) -> String {
   if cfg!(target_os = "macos") {
-    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-    lower(path).starts_with(lower(kept))
+    name.to_lowercase()
   } else {
-    path.starts_with(kept)
+    name.to_owned()
   }
+}
+
+/// Whether `path` is `kept` or under it, by its components.
+fn within(path: &Path, kept: &Path) -> bool {
+  PathBuf::from(fold(&path.to_string_lossy())).starts_with(fold(&kept.to_string_lossy()))
+}
+
+/// Whether two paths are the same.
+fn same(a: &Path, b: &Path) -> bool {
+  fold(&a.to_string_lossy()) == fold(&b.to_string_lossy())
 }
 
 impl Kept {
@@ -73,14 +85,46 @@ impl Kept {
     env: &[(String, String)],
   ) -> Kept {
     let mut paths: Vec<PathBuf> = Vec::new();
+    let mut like = Vec::new();
     if let Some(s) = sandbox {
       paths.extend(s.masked.iter().cloned());
       paths.extend(s.unreadable.iter().cloned());
+      like.extend(s.masked_like.iter().cloned());
     }
     if fixer {
       paths.extend(crate::fixer::unreadable(env));
     }
-    Kept::paths(paths)
+    Kept::paths(paths).like(like)
+  }
+
+  /// And these names (`Sandbox::masked_like`).
+  pub fn like(mut self, like: impl IntoIterator<Item = (PathBuf, String, String)>) -> Kept {
+    for (dir, start, end) in like {
+      for dir in [real(&dir), dir] {
+        let l = (dir, start.clone(), end.clone());
+        if l.0.is_absolute() && !self.like.contains(&l) {
+          self.like.push(l);
+        }
+      }
+    }
+    self
+  }
+
+  /// Whether `path` (as it is on disk, or lexically) is kept: under a
+  /// kept path, or under an entry kept by its name.
+  fn holds(&self, path: &Path) -> bool {
+    self.paths.iter().any(|k| within(path, k))
+      || self.like.iter().any(|(dir, start, end)| {
+        path.ancestors().any(|a| {
+          a.parent().is_some_and(|p| same(p, dir))
+            && a.file_name().is_some_and(|n| {
+              let n = fold(&n.to_string_lossy());
+              n.len() >= start.len() + end.len()
+                && n.starts_with(&fold(start))
+                && n.ends_with(&fold(end))
+            })
+        })
+      })
   }
 
   /// These paths, and what is under them.
@@ -93,33 +137,30 @@ impl Kept {
         }
       }
     }
-    Kept { paths }
+    Kept {
+      paths,
+      like: Vec::new(),
+    }
   }
 
   /// The node's own secrets in `data`, whatever the system: what a
   /// caller that is a thread's command, or confined, is not handed by
   /// the node.
   pub(crate) fn secrets(data: &Path) -> Kept {
-    Kept::paths(crate::sandbox::masked(data))
+    Kept::paths(crate::sandbox::masked(data)).like(crate::sandbox::masked_like(data))
   }
 
   pub fn is_empty(&self) -> bool {
-    self.paths.is_empty()
+    self.paths.is_empty() && self.like.is_empty()
   }
 
   /// Why `path` (absolute) is neither read nor written, if it is kept:
   /// itself or something above it, as it is on disk.
   pub fn refuses(&self, path: &Path) -> Option<String> {
-    if self.paths.is_empty() {
+    if self.is_empty() {
       return None;
     }
-    let lexical = real_lexical(path);
-    let on_disk = real(path);
-    self
-      .paths
-      .iter()
-      .any(|k| within(&on_disk, k) || within(&lexical, k))
-      .then(|| refusal(path))
+    (self.holds(&real(path)) || self.holds(&real_lexical(path))).then(|| refusal(path))
   }
 
   /// `refuses`, as a result.
@@ -160,10 +201,10 @@ impl Kept {
       return Err(denied(why));
     }
     let file = std::fs::File::open(path)?;
-    if !self.paths.is_empty() {
+    if !self.is_empty() {
       match opened_at(&file) {
         Some(at) => {
-          if self.paths.iter().any(|k| within(&at, k)) {
+          if self.holds(&at) {
             return Err(denied(refusal(path)));
           }
         }
@@ -309,6 +350,33 @@ mod tests {
     }
     std::fs::remove_file(dir.join("work/dir")).unwrap();
     assert!(kept.refuses_tree(&dir.join("work")).is_none());
+  }
+
+  /// Kept by its name: what is made later under a name not known before.
+  #[test]
+  fn a_name_made_later_is_kept_by_how_it_starts_and_ends() {
+    let (_root, dir, kept) = tree();
+    let kept = kept.like([
+      (dir.join("data"), "oauth-".to_owned(), ".json".to_owned()),
+      (dir.join("data"), "vault.off-".to_owned(), String::new()),
+    ]);
+    std::os::unix::fs::symlink(dir.join("data"), dir.join("work/dir")).unwrap();
+    for p in [
+      "data/oauth-new.json",
+      "data/vault.off-1700000000/device.key",
+      "data/vault.off-1700000000",
+      "work/dir/oauth-new.json",
+    ] {
+      assert!(kept.refuses(&dir.join(p)).is_some(), "{p}");
+    }
+    for p in [
+      "data/oauth-new.lock",
+      "data/oauth-",
+      "work/oauth-new.json",
+      "data/config.toml",
+    ] {
+      assert!(kept.refuses(&dir.join(p)).is_none(), "{p}");
+    }
   }
 
   /// Judged as it is opened: a link put where a plain file was is not
