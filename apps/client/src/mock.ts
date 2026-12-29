@@ -9,6 +9,7 @@ import type { Entry, Followed, LiveEvent, ThreadItem } from "./model";
 import type { RoomInfo, RoomParticipant, ScopeChip, SuggestedReply } from "./payload";
 import type { RoomParticipantSpec } from "./api/RoomParticipantSpec";
 import { addressed } from "./room/logic";
+import { mockSpace } from "./spaces/mock";
 import type { ScopeTarget } from "./api/ScopeTarget";
 
 const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
@@ -373,6 +374,7 @@ export class MockConn implements Api {
   onState(f: (s: ConnState) => void) { f("open"); }
   onThreadsChanged(f: () => void) { this.changed.push(f); }
   async call(req: Request): Promise<Reply> {
+    if (typeof req === "object" && "Space" in req) return { Lines: mockSpace(req.Space.op) };
     if (typeof req === "object" && "Send" in req) {
       (transcripts[req.Send.thread] ??= []).push(user(req.Send.text, chipsFor(req.Send.scopes), ago(0)));
       if (rooms[req.Send.thread]) {

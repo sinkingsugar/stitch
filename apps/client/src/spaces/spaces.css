@@ -1,0 +1,32 @@
+/* Threads in the open (design §2.38). */
+.space .spname { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; background: none; border: none; padding: 4px 6px 4px 12px; font-weight: 600; }
+.space .spname .fold { width: 10px; font-size: 11px; color: var(--ink2); }
+.spby { padding: 4px 6px 0 28px; font-size: 11px; color: var(--ink2); }
+aside .row .sline { padding-left: 26px; }
+.spnote { padding: 2px 12px 4px 28px; }
+.sperr { color: var(--coral); font-size: 12px; margin: 0; padding: 2px 12px; overflow-wrap: anywhere; }
+.sref { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.sref code { font-family: var(--mono); font-size: 12px; user-select: all; overflow-wrap: anywhere; min-width: 0; }
+.sref button { flex: none; padding: 3px 10px; font-size: 12px; }
+/* Reading sends nothing: the read-only rules that hide a header's buttons do not reach here. */
+.shared .smsg { flex: none; min-width: 0; overflow-wrap: anywhere; }
+.shared .smsg.person { background: var(--panel2); border-radius: 12px; padding: 8px 14px; }
+.shared .swho { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.shared .md pre { overflow-x: auto; }
+.shared .md > :first-child { margin-top: 4px; }
+.shared .md > :last-child { margin-bottom: 0; }
+.shared > .err { cursor: default; }
+.sharechip { font-size: 11px; padding: 1px 8px; border-radius: 10px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.sharechip.on { color: var(--mint); border-color: var(--mint); }
+.sharechip.unknown { color: var(--apricot); border-color: var(--apricot); }
+.sharechip.off { color: var(--ink2); }
+.card p { margin: 0; }
+.sstate.on { color: var(--mint); }
+.sstate.unknown { color: var(--apricot); }
+.sfield { display: flex; align-items: center; gap: 10px; }
+.sfield select { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: var(--panel2); border: 1px solid var(--edge); border-radius: 8px; padding: 6px 8px; }
+.scheck { display: flex; align-items: center; gap: 8px; }
+@media (max-width: 720px) {
+  .shared > header .hctl .sref { width: 100%; }
+  .shared > header .hctl .sref code { flex: 1; }
+}

@@ -18,7 +18,8 @@ export type Dialog =
   | { k: "delete" }
   | { k: "rewind"; id: string; text: string }
   | { k: "tools" }
-  | { k: "node" };
+  | { k: "node" }
+  | { k: "share" };
 
 /** Text for the composer to take in place of what it holds (edit & resend). */
 export const edit = signal<{ text: string; files: import("../transcript/blob").Staged[]; scopes?: StagedScope[] } | null>(null);

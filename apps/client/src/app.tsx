@@ -10,6 +10,7 @@ import { render as md } from "./markdown";
 import * as S from "./store";
 import type { Entry, ThreadItem } from "./model";
 import { Sidebar } from "./sidebar/Sidebar";
+import { SharedView } from "./spaces/Spaces";
 import { Home } from "./home/Overview";
 import { SpawnPanel } from "./panel/SpawnPanel";
 import { Files, Images, Lightbox, ToolEntry } from "./transcript/Rich";
@@ -381,6 +382,8 @@ function ThreadView() {
         <Composer thread={null} placeholder="Message a new thread…" onSend={(x, im, sc) => void S.newThread(x, im, sc)} />
       </main>
     );
+  const at = Nav.route.value;
+  if (at.kind === "shared") return <SharedView key={at.space + at.record} space={at.space} record={at.record} />;
   if (S.homeView.value || !S.selected.value) return Nav.homeMode.value === "map" ? null : <Home lead={<HomeSwitch />} />;
   // Smart timestamp banners (design §2.3): first message, day change, or >= 1h gap.
   const stamps = timeBanners(items);
@@ -484,7 +487,9 @@ function useBackOnEsc() {
 export function App() {
   useBackOnEsc();
   const atMap = Nav.mapShown.value && !showNew.value;
-  const home = S.homeView.value || !S.selected.value;
+  // A shared conversation is a conversation on screen, not the home view.
+  const shared = Nav.route.value.kind === "shared" && !showNew.value;
+  const home = (S.homeView.value || !S.selected.value) && !shared;
   return (
     <>
       <Banner />

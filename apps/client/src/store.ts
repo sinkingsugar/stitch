@@ -6,6 +6,7 @@ import type { Reply } from "./api/Reply";
 import { attention, initLive, refreshLive, setSection } from "./home/state";
 import * as D from "./deltas";
 import { homeView, threads } from "./home/source";
+import * as Spaces from "./spaces/state";
 import { coalesced, debounced } from "./coalesce";
 import { initRuns, replyEvent, loadRuns, runOn, runners, pinned } from "./runs/state";
 import type { Entry, LiveEvent, ThreadItem, TurnStatus } from "./model";
@@ -152,6 +153,11 @@ export const openScreenStream = (
 export const picks = signal<Record<string, string>>({});
 /** Reads the open thread's transcript again (after a rewind). */
 export const reloadOpen = () => (selected.value ? reload(selected.value) : Promise.resolve());
+/** Opens a shared conversation to read it (design §2.38). */
+export function openShared(space: string, record: string) {
+  goHome("none");
+  Nav.sharing(space, record);
+}
 /** Closes the open thread (back to the home view). */
 export function goHome(how: "push" | "replace" | "none" = "push") {
   Nav.homing(how);
@@ -168,6 +174,7 @@ export function init(a: Api) {
   api = a;
   initLive(a, { open: (id) => void select(id), answer: (q, allow, always) => answer(q, allow, always) });
   initRuns(a);
+  Spaces.init((r, ms) => a.call(r, ms));
   setAppOpener(async (what) => {
     const r = await a.call({ AppOpen: { what } });
     return typeof r === "object" && "App" in r ? r.App.url : null;
@@ -214,6 +221,7 @@ export function init(a: Api) {
       // deltas, the node sends the list whole itself).
       if (!deltas) void refresh();
       void readApps();
+      Spaces.onConnected();
       if (selected.value) void reload(selected.value);
     }
   });
@@ -934,7 +942,9 @@ export function compactedSaid(c: Compaction): string {
 
 /** Shows what a route says (the browser's back and forward, a reload, a link). */
 export function applyRoute(r: Route) {
-  if (r.kind === "thread") {
+  // A shared conversation is no thread of this node's: none stays open behind it.
+  if (r.kind === "shared") goHome("none");
+  else if (r.kind === "thread") {
     if (selected.value !== r.id || homeView.value) void select(r.id, false, "none");
   } else if (!homeView.value || selected.value) goHome("none");
 }
