@@ -150,6 +150,9 @@ struct Row {
   join_search: Duration,
   join_headers: u64,
   join_peak: u64,
+  flood: usize,
+  flood_join: Duration,
+  flood_headers: u64,
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -169,7 +172,8 @@ fn dir_size(dir: &Path) -> u64 {
 /// through the store's calls, as a protocol would carry them: the trust
 /// statements, the checkpoints, every header from each tip back, then the
 /// payloads `plan` names, the newest first.
-fn join(space: SpaceId, from: &Store, dir: &Path, row: &mut Row, word: &str) {
+fn join(space: SpaceId, from: &Store, dir: &Path, row: &mut Row, word: &str) -> u64 {
+  let before = row.join_headers;
   reset_peak();
   let t0 = Instant::now();
   let mut to = Store::join(dir, space, roomy()).unwrap();
@@ -184,10 +188,26 @@ fn join(space: SpaceId, from: &Store, dir: &Path, row: &mut Row, word: &str) {
         if wanted.is_empty() {
           break;
         }
-        for (member, log, hash) in wanted {
-          let page = from.headers_from(member, log, hash, 512);
+        let mut taken = 0;
+        for (member, log, hash) in &wanted {
+          let page = from.headers_from(*member, *log, *hash, 512);
           row.join_headers += page.iter().map(|h| h.len() as u64).sum::<u64>();
-          t.ingest_headers(member, log, &page)?;
+          taken += t.ingest_headers(*member, *log, &page)?;
+        }
+        if taken == 0 {
+          // What nobody reached has: a log waits there.
+          eprintln!(
+            "[{}] {} headers wanted that the peer does not give",
+            row.records,
+            wanted.len()
+          );
+          for (member, log, hash) in wanted.iter().take(3) {
+            eprintln!(
+              "  {member} {log} {hash}: {:?}",
+              from.held_back(hash).unwrap()
+            );
+          }
+          break;
         }
       }
       Ok(())
@@ -208,22 +228,29 @@ fn join(space: SpaceId, from: &Store, dir: &Path, row: &mut Row, word: &str) {
     if plan.payloads.is_empty() {
       break;
     }
-    to.batch(|t| {
-      for f in &plan.payloads {
-        match from.payload_for_peer(&f.record)? {
-          Some(p) => drop(t.ingest_payload(f.record, &p)?),
-          None => t.mark_unavailable(f.record)?,
+    let (got, _) = to
+      .batch(|t| {
+        let mut got = 0;
+        for f in &plan.payloads {
+          match from.payload_for_peer(&f.record)? {
+            Some(p) => got += t.ingest_payload(f.record, &p)? as usize,
+            None => t.mark_unavailable(f.record)?,
+          }
         }
-      }
-      Ok(())
-    })
-    .unwrap();
+        Ok(got)
+      })
+      .unwrap();
+    if got == 0 {
+      // What is left, the peer does not have either (restored after it
+      // had declined the bytes of what was then hidden).
+      break;
+    }
     if fetched == 0 {
       // The newest thousand are here: can they be found?
       assert!(!to.search(word, 5).unwrap().is_empty());
       row.join_search = t0.elapsed();
     }
-    fetched += plan.payloads.len();
+    fetched += got;
   }
   row.join = t0.elapsed();
   row.join_peak = rss().1;
@@ -236,6 +263,7 @@ fn join(space: SpaceId, from: &Store, dir: &Path, row: &mut Row, word: &str) {
   );
   // (What a removal cut off of a log of which nothing stays is not offered.)
   assert_eq!(to.counts().unwrap().0, from.counts().unwrap().0);
+  row.join_headers - before
 }
 
 fn run(records: usize, at: &Path) -> Row {
@@ -274,6 +302,12 @@ fn run(records: usize, at: &Path) -> Row {
   let hundred: Vec<LogBatch> = (0..10).map(|i| f.more(20 + i * 7, 10)).collect();
   let removal = f.removal(MEMBERS - 6);
   let admin = f.another_admin();
+  // A member who floods one of their logs, and is then removed with the
+  // pins of before the flood.
+  let flooder = MEMBERS - 7;
+  let cut = f.removal(flooder);
+  row.flood = (records / 4).max(100);
+  let flood = f.more(flooder * fixture::LOGS_EACH + 1, row.flood);
   let word = f.common_word().to_owned();
   let space = f.space;
   drop(f);
@@ -329,6 +363,23 @@ fn run(records: usize, at: &Path) -> Row {
   row.disk = dir_size(&dir);
 
   join(space, &store, &joiner, &mut row, &word);
+  fs::remove_dir_all(&joiner).unwrap();
+  // The same after the flood and the flooder's removal: what is past the
+  // pins is not handed over, but the headers between a pinned entry and
+  // the checkpoint over it are, as its proof (READINGS.md 48).
+  store.batch(|t| ingest(t, &flood)).unwrap();
+  let (_, t) = timed(|| store.ingest_statements(&[cut]).unwrap());
+  eprintln!(
+    "[{records}] the flooder ({} entries) removed in {}",
+    row.flood,
+    ms(t)
+  );
+  let (first, at) = (row.join, row.join_search);
+  let (peak, n) = (row.join_peak, row.join_headers);
+  let (headers, t) = timed(|| join(space, &store, &joiner, &mut row, &word));
+  row.flood_join = t;
+  row.flood_headers = headers;
+  (row.join, row.join_search, row.join_peak, row.join_headers) = (first, at, peak, n);
   drop(store);
   fs::remove_dir_all(&joiner).unwrap();
 
@@ -378,16 +429,21 @@ fn the_store_on_big_spaces() {
     );
   }
   eprintln!();
-  eprintln!("| records | a join | until the newest 1,000 are searched | header bytes | peak RSS |");
-  eprintln!("|---|---|---|---|---|");
+  eprintln!(
+    "| records | a join | until the newest 1,000 are searched | header bytes | peak RSS | a join after a flooder was removed | its header bytes |"
+  );
+  eprintln!("|---|---|---|---|---|---|---|");
   for r in &rows {
     eprintln!(
-      "| {} | {} | {} | {} MiB | {} MiB |",
+      "| {} | {} | {} | {:.1} MiB | {} MiB | {} (+{} entries) | {:.1} MiB |",
       r.records,
       ms(r.join),
       ms(r.join_search),
-      r.join_headers >> 20,
+      r.join_headers as f64 / 1048576.0,
       r.join_peak,
+      ms(r.flood_join),
+      r.flood,
+      r.flood_headers as f64 / 1048576.0,
     );
   }
 }
