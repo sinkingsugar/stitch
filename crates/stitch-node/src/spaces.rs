@@ -13,13 +13,17 @@
 //! ```
 //!
 //! **The publication gate** (docs/spaces/product.md §4). A draft freezes
-//! the exact bytes; a preview shows them and names a token over the bytes,
-//! the destination, the member, the roster as known and the leak scan's
-//! findings; publishing takes that token and appends only while it still
-//! is the one. The appended header names the payload's salted hash, which
-//! no other draft has: it is what consumes the approval, so a retry finds
-//! it and appends nothing (`Store::own_entry`). Nothing is signed for a
-//! draft before it is published.
+//! the payload's exact bytes; a preview shows them and names a token over
+//! them, the destination, the member, the roster as known, the leak scan's
+//! findings and the ID of the entry that would be written
+//! (`Store::draft`); publishing takes that token and writes that entry
+//! (`Store::publish`) only while it still is the one. So one publication
+//! makes the approval of every other draft of the space stale.
+//!
+//! The header names the payload's salted hash, which no other draft has:
+//! it is what consumes the approval, so a retry finds it and appends
+//! nothing (`Store::own_entry`). Nothing is signed for a draft before it is
+//! published.
 //!
 //! **The user's alone.** Every operation, reading included, is refused to
 //! a thread's commands (`peer::the_user_alone`, `node.rs`): a thread that
@@ -34,7 +38,7 @@ use stitch_space::store::Reading;
 use stitch_space::view::{Content, Marks};
 use stitch_space::{
   Caps, Header, LogId, MemberId, Payload, Post, RecordHash, SecretBundle, Signer, SpaceId, Status,
-  Store, found, kind,
+  Store, Written, found, kind,
 };
 
 use crate::api::SpaceOp;
@@ -527,7 +531,7 @@ fn draft(
   };
   let draft_id = hex(&random::<8>());
   let store = s.spaces.store(&root, id)?;
-  let preview = frozen(
+  let (preview, _) = frozen(
     s,
     &store.lock().expect("space lock"),
     &open,
@@ -565,7 +569,7 @@ fn frozen(
   open: &Open,
   draft_id: &str,
   draft: &Draft,
-) -> Result<Preview> {
+) -> Result<(Preview, Written)> {
   let post = Post::decode(&draft.payload.bytes)
     .ok_or_else(|| Error::Config("the draft cannot be read: make a new one".into()))?;
   let fields = [
@@ -598,6 +602,11 @@ fn frozen(
     })
     .collect();
   let heads: Vec<String> = roster.heads.iter().map(|h| hex(&h.0)).collect();
+  // The entry as it would be written: its ID covers the kind, the
+  // payload's reference, the roster head and the log's place.
+  let entry = store
+    .draft(open.member, open.log()?, draft.kind, &draft.payload)
+    .map_err(failed)?;
   let bound = serde_json::to_vec(&(
     open.id.to_string(),
     &open.name,
@@ -606,13 +615,14 @@ fn frozen(
     draft.kind,
     "full history",
     &draft.payload,
+    entry.hash.to_string(),
     heads,
     known,
     &findings,
   ))
   .map_err(|e| Error::Config(e.to_string()))?;
   let confirm = hex(&blake3::derive_key("stitch space approval 1", &bound));
-  Ok(Preview {
+  let preview = Preview {
     draft: draft_id.to_owned(),
     space: open.id.to_string(),
     destination: open.name.clone(),
@@ -629,7 +639,8 @@ fn frozen(
     redactions: draft.redactions,
     confirm,
     published: draft.published.clone(),
-  })
+  };
+  Ok((preview, entry))
 }
 
 fn publish(s: &Shared, draft_id: &str, confirm: &str) -> Result<Published> {
@@ -659,14 +670,15 @@ fn publish(s: &Shared, draft_id: &str, confirm: &str) -> Result<Published> {
     // Appended by a call that did not finish: the approval is spent.
     Some(record) => record,
     None => {
-      if frozen(s, &store, &open, draft_id, &draft)?.confirm != confirm {
+      let (preview, entry) = frozen(s, &store, &open, draft_id, &draft)?;
+      if preview.confirm != confirm {
         return refuse(
-          "what was approved is not what would be published now (the draft, the space or its \
-           members changed): preview it again",
+          "what was approved is not what would be published now (the draft, the space, its \
+           members or your log changed): preview it again",
         );
       }
       store
-        .write(open.member, log, draft.kind, &draft.payload, &[])
+        .publish(&entry, Some(&draft.payload), &[])
         .map_err(failed)?
     }
   };
@@ -815,7 +827,7 @@ pub(crate) fn serve(s: &Shared, op: SpaceOp) -> Result<String> {
       let (open, _, d) = load(&root, &draft)?;
       let store = s.spaces.store(&root, open.id)?;
       let store = store.lock().expect("space lock");
-      line(frozen(s, &store, &open, &draft, &d)?)
+      line(frozen(s, &store, &open, &draft, &d)?.0)
     }
     SpaceOp::Publish { draft, confirm } => line(publish(s, &draft, &confirm)?),
     SpaceOp::Discard { draft } => line(discard(s, &draft)?),

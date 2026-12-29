@@ -398,6 +398,18 @@ async fn a_post_is_reviewed_published_once_and_found_and_agents_are_refused() {
   assert_eq!(read.replies.len(), 1);
   assert_eq!(read.replies[0].record, reply.record);
 
+  // One publication makes another draft's approval stale: the entry it
+  // was given for is not the next one any more.
+  let x = draft(&mut c, "one of two", None).await;
+  let y = draft(&mut c, "two of two", None).await;
+  publish(&mut c, &x.draft, &x.confirm).await.unwrap();
+  let e = publish(&mut c, &y.draft, &y.confirm).await.unwrap_err();
+  assert!(e.contains("preview it again"), "{e}");
+  let y: Preview = ask(&mut c, SpaceOp::Preview { draft: y.draft })
+    .await
+    .unwrap();
+  publish(&mut c, &y.draft, &y.confirm).await.unwrap();
+
   // A secret is replaced before anything is frozen, and one that becomes
   // a secret after the review stops the publication.
   let late = draft(&mut c, "the token is hunter2-hunter2-hunter2", None).await;
