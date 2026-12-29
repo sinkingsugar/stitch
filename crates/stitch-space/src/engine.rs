@@ -63,6 +63,7 @@ CREATE TABLE h (
 );
 CREATE INDEX h_log ON h (member, log, seq, hash);
 CREATE INDEX h_prev ON h (prev) WHERE prev IS NOT NULL;
+CREATE INDEX h_st ON h (st);
 CREATE INDEX h_target ON h (target) WHERE target IS NOT NULL;
 CREATE INDEX h_waits_roster ON h (member, log, seq) WHERE st = 15;
 CREATE INDEX h_space_acts ON h (member, log) WHERE kind >= 96 AND kind <= 127;
@@ -1885,21 +1886,25 @@ impl Engine {
     Ok(row.map(|(bytes, dec, st)| back(&bytes, dec, st)))
   }
 
-  /// How many records stand, wait and are refused.
+  /// How many records stand, wait and are refused: one pass over an
+  /// index of where each entry is, not over the headers.
   pub fn counts(&self) -> Result<(u64, u64, u64)> {
-    let n = |sql: &str| -> Result<u64> {
-      Ok(
-        self
-          .db
-          .prepare_cached(sql)?
-          .query_row([], |r| r.get::<_, i64>(0))? as u64,
-      )
-    };
-    Ok((
-      n("SELECT count(*) FROM h WHERE st = 0")?,
-      n("SELECT count(*) FROM h WHERE st >= 10 AND st < 20")?,
-      n("SELECT count(*) FROM h WHERE st >= 20")?,
-    ))
+    let mut q = self
+      .db
+      .prepare_cached("SELECT st, count(*) FROM h INDEXED BY h_st GROUP BY st")?;
+    let rows = q.query_map([], |r| {
+      Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64))
+    })?;
+    let mut out = (0, 0, 0);
+    for row in rows {
+      let (st, n) = row?;
+      match st {
+        STANDS => out.0 += n,
+        10..20 => out.1 += n,
+        _ => out.2 += n,
+      }
+    }
+    Ok(out)
   }
 
   /// The whole view, in memory: what `view::view` gives of all that was

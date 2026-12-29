@@ -1795,3 +1795,72 @@ fn a_route_costs_a_signature_and_no_more() {
   assert!(a.store.roster().logs[&(b.me, b.log)].route.is_none());
   assert!(a.store.audit().unwrap());
 }
+
+/// Review M3, M4, M6: a plan of some is the head of the plan of all;
+/// statements are paged; a post names so many files and no more.
+#[test]
+fn what_is_asked_for_in_part_is_part_of_the_whole() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  let mut c = admitted(&mut a, 2, Caps::default());
+  for i in 0..9 {
+    b.post(&format!("b {i}"));
+    c.post(&format!("c {i}"));
+  }
+  // A takes their headers, and no payload yet.
+  for from in [&b.store, &c.store] {
+    a.store.batch(sync(from)).unwrap();
+  }
+  a.store.set_backlog(&[(b.me, b.log, 4)]).unwrap();
+  let all = a.store.plan(&plenty());
+  assert_eq!(all.payloads.len(), 18);
+  for most in [0, 1, 2, 5, 17, 18, 40] {
+    let some = a.store.plan_some(&plenty(), most);
+    assert_eq!(some.payloads, all.payloads[..most.min(18)], "{most}");
+  }
+  // Statements, page by page.
+  let mut paged = Vec::new();
+  let mut after = None;
+  loop {
+    let (page, last) = a.store.statements_after(after, 2);
+    paged.extend(page);
+    if last.is_none() {
+      break;
+    }
+    after = last;
+  }
+  assert_eq!(paged, a.store.statements());
+  let hashes = a.store.statement_hashes();
+  assert_eq!(a.store.statements_of(&hashes), a.store.statements());
+  assert_eq!(a.store.statements_of(&hashes[..1]).len(), 1);
+  // Blobs wanted, a page at a time.
+  let mut post = Post::text("with files");
+  let files: Vec<Vec<u8>> = (0..5u8).map(|i| vec![i; 100]).collect();
+  for f in &files {
+    post.attachments.push(Attachment {
+      name: "f".into(),
+      media: "application/octet-stream".into(),
+      hash: *blake3::hash(f).as_bytes(),
+      len: f.len() as u64,
+    });
+  }
+  let refs: Vec<&[u8]> = files.iter().map(|f| &f[..]).collect();
+  let with = b.write(&post, &refs);
+  b.seal();
+  a.store.batch(sync(&b.store)).unwrap();
+  let p = b.store.payload_for_peer(&with).unwrap().unwrap();
+  a.store.ingest_payload(with, &p).unwrap();
+  let wanted = a.store.wanted_blobs(false).unwrap();
+  assert_eq!(wanted.len(), 5);
+  let first = a.store.wanted_blobs_some(false, None, 2).unwrap();
+  assert_eq!(first, wanted[..2]);
+  let next = a.store.wanted_blobs_some(false, Some(first[1].0), 10).unwrap();
+  assert_eq!(next, wanted[2..]);
+  // More files than a post may name: not a post.
+  let mut many = Post::text("too many");
+  many.attachments = vec![Attachment::default(); stitch_space::content::MAX_ATTACHMENTS + 1];
+  assert_eq!(Post::decode(&many.encode()), None);
+  many.attachments.pop();
+  assert!(Post::decode(&many.encode()).is_some());
+  assert_eq!(a.store.counts().unwrap().0, a.store.view().records.len() as u64);
+}

@@ -377,7 +377,7 @@ pub struct Opened {
 type LogKey = (MemberId, LogId);
 
 /// The index's format: another is made again.
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (k TEXT PRIMARY KEY, v) WITHOUT ROWID;
@@ -403,6 +403,7 @@ CREATE TABLE need (
   record BLOB PRIMARY KEY, member BLOB NOT NULL, log BLOB NOT NULL, seq INTEGER NOT NULL,
   len INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE INDEX need_log ON need (member, log, seq, record);
 CREATE TABLE blobs (hash BLOB PRIMARY KEY, len INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE names (record BLOB NOT NULL, blob BLOB NOT NULL, len INTEGER NOT NULL);
 CREATE INDEX names_blob ON names (blob);
@@ -1800,31 +1801,79 @@ impl Store {
     let mut plan = Plan::default();
     let mut old: BTreeMap<MemberId, Vec<(u64, Fetch)>> = BTreeMap::new();
     let mut new: BTreeMap<MemberId, Vec<(u64, Fetch)>> = BTreeMap::new();
-    let rows: Vec<(Fetch, LogId, u64)> = (|| -> Result<_> {
-      let mut q = self
-        .db()
-        .prepare_cached("SELECT record, member, log, seq, len FROM need")?;
-      let rows = q.query_map([], |r| {
-        let member = MemberId(r.get(1)?);
-        let fetch = Fetch {
-          record: RecordHash(r.get(0)?),
-          member,
-          len: r.get::<_, i64>(4)? as u32,
-          backlog: false,
+    // Of each log with something missing, at most `most` of its backlog
+    // (the newest) and `most` of what is new (the oldest): whatever is
+    // planned of a member is among those, and nothing else is read.
+    let limit = most.min(i64::MAX as usize) as i64;
+    let _ = (|| -> Result<()> {
+      let db = self.db();
+      let mut at: Option<LogKey> = None;
+      loop {
+        let next: Option<LogKey> = match at {
+          None => db
+            .prepare_cached(
+              "SELECT member, log FROM need INDEXED BY need_log ORDER BY member, log LIMIT 1",
+            )?
+            .query_row([], |r| Ok((MemberId(r.get(0)?), LogId(r.get(1)?))))
+            .optional()?,
+          Some((m, l)) => db
+            .prepare_cached(
+              "SELECT member, log FROM need INDEXED BY need_log WHERE (member, log) > (?1, ?2)
+               ORDER BY member, log LIMIT 1",
+            )?
+            .query_row(params![m.0, l.0], |r| {
+              Ok((MemberId(r.get(0)?), LogId(r.get(1)?)))
+            })
+            .optional()?,
         };
-        Ok((fetch, LogId(r.get(2)?), r.get::<_, i64>(3)? as u64))
-      })?;
-      Ok(rows.collect::<rusqlite::Result<_>>()?)
-    })()
-    .unwrap_or_default();
-    for (mut fetch, log, seq) in rows {
-      fetch.backlog = self
-        .backlog
-        .get(&(fetch.member, log))
-        .is_some_and(|tip| seq <= *tip);
-      let lists = if fetch.backlog { &mut old } else { &mut new };
-      lists.entry(fetch.member).or_default().push((seq, fetch));
-    }
+        let Some(key) = next else {
+          break;
+        };
+        at = Some(key);
+        let tip = self
+          .backlog
+          .get(&key)
+          .map(|t| (*t).min(i64::MAX as u64) as i64);
+        let read = |r: &rusqlite::Row| {
+          Ok((
+            RecordHash(r.get(0)?),
+            r.get::<_, i64>(1)? as u64,
+            r.get::<_, i64>(2)? as u32,
+          ))
+        };
+        if let Some(tip) = tip {
+          let mut q = db.prepare_cached(
+            "SELECT record, seq, len FROM need INDEXED BY need_log
+             WHERE member = ?1 AND log = ?2 AND seq <= ?3 ORDER BY seq DESC, record LIMIT ?4",
+          )?;
+          for row in q.query_map(params![key.0.0, key.1.0, tip, limit], read)? {
+            let (record, seq, len) = row?;
+            let fetch = Fetch {
+              record,
+              member: key.0,
+              len,
+              backlog: true,
+            };
+            old.entry(key.0).or_default().push((seq, fetch));
+          }
+        }
+        let mut q = db.prepare_cached(
+          "SELECT record, seq, len FROM need INDEXED BY need_log
+           WHERE member = ?1 AND log = ?2 AND seq > ?3 ORDER BY seq, record LIMIT ?4",
+        )?;
+        for row in q.query_map(params![key.0.0, key.1.0, tip.unwrap_or(-1), limit], read)? {
+          let (record, seq, len) = row?;
+          let fetch = Fetch {
+            record,
+            member: key.0,
+            len,
+            backlog: false,
+          };
+          new.entry(key.0).or_default().push((seq, fetch));
+        }
+      }
+      Ok(())
+    })();
     let mut total = self.total();
     let mut kept: BTreeMap<MemberId, u64> = BTreeMap::new();
     let share = self.share();
@@ -1899,6 +1948,35 @@ impl Store {
   /// a peer is offered.
   pub fn statements(&self) -> Vec<Signed> {
     self.statements.values().flatten().cloned().collect()
+  }
+
+  /// The hashes of the statements held, in order: what a reconciliation
+  /// compares, with nothing copied.
+  pub fn statement_hashes(&self) -> Vec<Hash> {
+    self.statements.keys().copied().collect()
+  }
+
+  /// The statements held of these hashes, as they came (every signature
+  /// seen of each).
+  pub fn statements_of(&self, hashes: &[Hash]) -> Vec<Signed> {
+    let held = hashes.iter().filter_map(|h| self.statements.get(h));
+    held.flatten().cloned().collect()
+  }
+
+  /// A page of the statements held, in the order of their hashes: those
+  /// after `after`, of at most `limit` hashes, and the last hash of the
+  /// page (to ask for the next with; none when there is no more).
+  pub fn statements_after(&self, after: Option<Hash>, limit: usize) -> (Vec<Signed>, Option<Hash>) {
+    use std::ops::Bound;
+    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+    let mut out = Vec::new();
+    let mut last = None;
+    let mut rest = self.statements.range((from, Bound::Unbounded));
+    for (h, variants) in rest.by_ref().take(limit) {
+      out.extend(variants.iter().cloned());
+      last = Some(*h);
+    }
+    (out, last.filter(|_| rest.next().is_some()))
   }
 
   /// The roster of the statements held.
@@ -2430,9 +2508,6 @@ impl Store {
       return refused("its member was removed, and nothing of that log is kept");
     }
     self.room(&c.member, 3500)?;
-    // What the same device's checkpoints here cover is read from the
-    // headers: those taken so far are judged first.
-    self.settle()?;
     // Named by what it is, signature and all: two of one head that
     // differ are two files.
     let name = format!(
@@ -2454,6 +2529,12 @@ impl Store {
       })?;
       rows.collect::<rusqlite::Result<_>>()?
     };
+    // What the same device's checkpoints here cover is read from the
+    // headers: when it has some, those taken so far are judged first.
+    // (A log's first checkpoint, and a join's hundreds, judge nothing.)
+    if !theirs.is_empty() && !self.pending.headers.is_empty() {
+      self.settle()?;
+    }
     // Only a checkpoint held against its head's header (its log, seq and
     // roster) proves anything: only such a one makes another needless,
     // or is made needless. One whose header is not held yet is kept; one
@@ -2918,22 +2999,34 @@ impl Store {
   /// The blobs named by shown records held and not here, with their
   /// sizes: those no larger than `Caps::blob_unasked`, or all of them.
   pub fn wanted_blobs(&self, asked: bool) -> Result<Vec<([u8; 32], u64)>> {
+    self.wanted_blobs_some(asked, None, usize::MAX)
+  }
+
+  /// `wanted_blobs`, a page of it: at most `limit`, in the order of
+  /// their hashes, after `after`.
+  pub fn wanted_blobs_some(
+    &self,
+    asked: bool,
+    after: Option<[u8; 32]>,
+    limit: usize,
+  ) -> Result<Vec<([u8; 32], u64)>> {
     let mut q = self.db().prepare_cached(
-      "SELECT DISTINCT n.blob, n.len FROM names n JOIN h ON h.hash = n.record
-       WHERE h.st = 0 AND h.content = 0 AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.hash = n.blob)
-       ORDER BY n.blob",
+      "SELECT DISTINCT n.blob, n.len FROM names n INDEXED BY names_blob JOIN h ON h.hash = n.record
+       WHERE n.blob > ?1 AND n.len <= ?2 AND h.st = 0 AND h.content = 0
+         AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.hash = n.blob)
+       ORDER BY n.blob LIMIT ?3",
     )?;
-    let rows = q.query_map([], |r| {
+    let most = if asked {
+      i64::MAX
+    } else {
+      self.caps.blob_unasked.min(i64::MAX as u64) as i64
+    };
+    let from = after.map_or(vec![], |a| a.to_vec());
+    let limit = limit.min(i64::MAX as usize) as i64;
+    let rows = q.query_map(params![from, most, limit], |r| {
       Ok((r.get::<_, [u8; 32]>(0)?, r.get::<_, i64>(1)? as u64))
     })?;
-    let mut out = Vec::new();
-    for row in rows {
-      let (hash, len) = row?;
-      if asked || len <= self.caps.blob_unasked {
-        out.push((hash, len));
-      }
-    }
-    Ok(out)
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
   }
 
   /// Whether a shown record held names this blob, and with what size.
