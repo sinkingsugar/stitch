@@ -156,6 +156,13 @@ fn refused<T>(why: &str) -> Result<T> {
 /// Writes a file whole: a temporary beside it, renamed; forced to disk
 /// first when `sync`.
 fn write_whole(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
+  write_file(path, bytes, sync, false)
+}
+
+/// `write_whole`; with `dir`, the directory is forced too, so that the
+/// file's name is as durable as its bytes: for what this node itself
+/// publishes, which nobody can give it again.
+fn write_file(path: &Path, bytes: &[u8], sync: bool, dir: bool) -> Result<()> {
   let tmp = path.with_extension("tmp");
   let mut f = fs::File::create(&tmp).map_err(io(&tmp))?;
   f.write_all(bytes).map_err(io(&tmp))?;
@@ -163,7 +170,7 @@ fn write_whole(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     f.sync_all().map_err(io(&tmp))?;
   }
   fs::rename(&tmp, path).map_err(io(path))?;
-  if sync {
+  if sync && dir {
     sync_dir(path)?;
   }
   Ok(())
@@ -565,6 +572,9 @@ pub struct Store {
   depth: usize,
   /// Whether files are forced to disk as they are written.
   sync: bool,
+  /// What is being written is this node's own publication: its
+  /// directories are forced too.
+  own: bool,
   opened: Opened,
   local: Local,
   /// The marker of content files written or to be deleted, and the index
@@ -784,6 +794,7 @@ impl Store {
       changes: Changes::default(),
       depth: 0,
       sync: true,
+      own: false,
       opened: Opened::default(),
       local,
       dirty: false,
@@ -1076,7 +1087,7 @@ impl Store {
   /// them all (`scan_content`).
   fn touch_content(&mut self) -> Result<()> {
     if !self.dirty {
-      write_whole(&self.dir.join(DIRTY), b"", self.sync)?;
+      write_file(&self.dir.join(DIRTY), b"", self.sync, self.own)?;
       self.dirty = true;
     }
     Ok(())
@@ -1367,6 +1378,7 @@ impl Store {
     self.changes = undo.changes;
     self.view.take();
     self.sync = true;
+    self.own = false;
     // The marker stays when the store is closed: files may be there
     // that the index does not know.
     self.unclean = true;
@@ -2573,7 +2585,7 @@ impl Store {
     }
     fs::create_dir_all(&dir).map_err(io(&dir))?;
     let bytes = postcard::to_stdvec(&(device, c)).expect("a checkpoint serializes");
-    write_whole(&dir.join(&name), &bytes, self.sync)?;
+    write_file(&dir.join(&name), &bytes, self.sync, self.own)?;
     self.wrote(&dir.join(&name));
     self.note_checkpoint(key, device, c, &name)?;
     // Those of that device it covers are let go: what they covered stays
@@ -2865,7 +2877,7 @@ impl Store {
     bytes.extend_from_slice(&payload.bytes);
     self.touch_content()?;
     let path = self.payload_path(&record);
-    write_whole(&path, &bytes, self.sync)?;
+    write_file(&path, &bytes, self.sync, self.own)?;
     self.wrote(&path);
     self.note_payload(&record, bytes.len() as u64)
   }
@@ -3019,7 +3031,7 @@ impl Store {
     limit: usize,
   ) -> Result<Vec<([u8; 32], u64)>> {
     let mut q = self.db().prepare_cached(
-      "SELECT DISTINCT n.blob, n.len FROM names n INDEXED BY names_blob JOIN h ON h.hash = n.record
+      "SELECT DISTINCT n.blob, n.len FROM names n INDEXED BY names_blob CROSS JOIN h ON h.hash = n.record
        WHERE n.blob > ?1 AND n.len <= ?2 AND h.st = 0 AND h.content = 0
          AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.hash = n.blob)
        ORDER BY n.blob LIMIT ?3",
@@ -3040,7 +3052,7 @@ impl Store {
   /// Whether a shown record held names this blob, and with what size.
   fn named(&self, hash: &[u8; 32]) -> Result<Option<(MemberId, u64)>> {
     self.row(
-      "SELECT h.member, n.len FROM names n JOIN h ON h.hash = n.record
+      "SELECT h.member, n.len FROM names n CROSS JOIN h ON h.hash = n.record
        WHERE n.blob = ?1 AND h.st = 0 AND h.content = 0 ORDER BY n.record LIMIT 1",
       params![hash],
       |r| Ok((MemberId(r.get(0)?), r.get::<_, i64>(1)? as u64)),
@@ -3375,12 +3387,13 @@ impl Store {
     }
     // What this node publishes is forced to disk, whatever the batch.
     let sync = std::mem::replace(&mut self.sync, true);
+    self.own = true;
     let done = (|| {
       for b in blobs {
         let hash = *blake3::hash(b).as_bytes();
         if !self.holds_blob(&hash)? {
           self.touch_content()?;
-          write_whole(&self.blob_path(&hash), b, true)?;
+          write_file(&self.blob_path(&hash), b, true, true)?;
           self.wrote(&self.blob_path(&hash));
           self.note_blob(&hash, b.len() as u64)?;
         }
@@ -3402,6 +3415,7 @@ impl Store {
       self.set_pack(&key, None, Some(end), Some(w.hash))
     })();
     self.sync = sync;
+    self.own = false;
     done?;
     self.take_header(key, w.bytes, false)?;
     if let Some(p) = payload {
@@ -3520,7 +3534,9 @@ impl Store {
       .checkpoint(device)
       .ok_or_else(|| Error::Refused("nothing was written to that log here".into()))?;
     let sync = std::mem::replace(&mut self.sync, true);
+    self.own = true;
     let done = self.once(|s| s.ingest_checkpoint_in(&c));
+    self.own = false;
     self.sync = sync;
     done?;
     Ok(c)
@@ -3552,7 +3568,8 @@ impl Store {
       return Ok(vec![]);
     }
     self.hashes(
-      "SELECT h.hash FROM texts JOIN h ON h.id = texts.rowid WHERE texts MATCH ?1
+      // (CROSS JOIN: the text index leads, whatever index of `h` covers.)
+      "SELECT h.hash FROM texts CROSS JOIN h ON h.id = texts.rowid WHERE texts MATCH ?1
        ORDER BY rank, h.hash LIMIT ?2",
       &words.join(" "),
       limit,
