@@ -1632,7 +1632,13 @@ mod tests {
         jiff::Timestamp::now(),
       )
     };
-    let mut plain = crate::prompt::root(None, "mbp", false, "# Instructions\n\nRule.\n");
+    let mut plain = crate::prompt::root(
+      None,
+      "mbp",
+      false,
+      "# Instructions\n\nRule.\n",
+      &Default::default(),
+    );
     plain.push_str(&crate::prompt::ssh_hosts(&[]));
     assert!(is_plain_stitch_prompt(&rec(false), &plain));
     assert!(!is_plain_stitch_prompt(&rec(true), &plain));

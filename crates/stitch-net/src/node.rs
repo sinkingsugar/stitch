@@ -108,12 +108,23 @@ const DEFAULT_TRANSFER_LEASE_TTL: Duration = Duration::from_secs(30 * 60);
 struct SourceLease {
   /// Each file with what it was when registered (`identity`): opened
   /// later, it is served only if it is still that file.
-  files: std::collections::HashMap<[u8; 32], Source>,
+  files: std::collections::HashMap<[u8; 32], TransferSource>,
   last_used: Instant,
 }
 
 /// A registered source: its path, and its device and inode then.
-type Source = (PathBuf, Option<(u64, u64)>);
+pub type TransferSource = (PathBuf, Option<(u64, u64)>);
+
+/// An open file's device and inode: which file a descriptor is, to
+/// register as a transfer's source the file that was read
+/// (`TransferSources::register_hashed`).
+pub fn file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+  file
+    .metadata()
+    .ok()
+    .filter(|m| m.is_file())
+    .and_then(|m| identity(&m))
+}
 
 /// A file's device and inode, the path itself (a link is not followed).
 fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
@@ -159,23 +170,33 @@ pub struct TransferSources {
 impl TransferSources {
   /// Registers `files` (`blake3_hash -> local source path`) under a new lease
   /// ID. Sweeps any previously expired leases first.
+  ///
+  /// Each file is taken to be what its path names now. A caller that read
+  /// the files (hashed them, judged them) uses `register_hashed`, with
+  /// what it read: a path may name another file by the time it is here.
   pub fn register(&self, files: std::collections::HashMap<[u8; 32], PathBuf>) -> u64 {
+    let files = files
+      .into_iter()
+      .map(|(h, p)| {
+        let id = std::fs::symlink_metadata(&p)
+          .ok()
+          .filter(|m| m.is_file())
+          .and_then(|m| identity(&m));
+        (h, (p, id))
+      })
+      .collect();
+    self.register_hashed(files)
+  }
+
+  /// `register`, each file with the identity (`file_identity`) of the
+  /// descriptor it was hashed from: served later only if its path still
+  /// names that very file (on Unix, never without an identity).
+  pub fn register_hashed(&self, files: std::collections::HashMap<[u8; 32], TransferSource>) -> u64 {
     let mut inner = self.inner.lock().expect("transfer_sources lock");
     Self::sweep_locked(&mut inner);
     let lease = inner.next_lease;
     inner.next_lease = inner.next_lease.wrapping_add(1).max(1);
     if !files.is_empty() {
-      // What each path is now: it was judged (and hashed) as this file.
-      let files = files
-        .into_iter()
-        .map(|(h, p)| {
-          let id = std::fs::symlink_metadata(&p)
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|m| identity(&m));
-          (h, (p, id))
-        })
-        .collect();
       inner.leases.insert(
         lease,
         SourceLease {
@@ -219,7 +240,7 @@ impl TransferSources {
   /// Looks up a registered source file for `hash`, refreshing its lease
   /// timestamp, and opens it outside the mutex.
   pub(crate) fn open(&self, hash: &[u8; 32]) -> Option<(u64, std::fs::File)> {
-    let candidates: Vec<(u64, Source)> = {
+    let candidates: Vec<(u64, TransferSource)> = {
       let mut inner = self.inner.lock().expect("transfer_sources lock");
       Self::sweep_locked(&mut inner);
       let mut found = Vec::new();
@@ -1182,5 +1203,40 @@ mod refresh_tests {
     std::fs::remove_file(&file).unwrap();
     std::fs::write(&file, "another file").unwrap();
     assert!(sources.open(&hash).is_none(), "another file in its place");
+  }
+
+  /// A source replaced between its hashing and its registration is not
+  /// served either: it is registered as the file that was hashed (the
+  /// open descriptor's), not as what its path names by then.
+  #[cfg(unix)]
+  #[test]
+  fn a_source_replaced_before_it_was_registered_is_not_served() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let (file, key) = (dir.path().join("a.bin"), dir.path().join("node.key"));
+    std::fs::write(&file, "payload").unwrap();
+    std::fs::write(&key, "KEY-SECRET").unwrap();
+    let hash = [7u8; 32];
+    // Hashed: the descriptor says which file it was.
+    let hashed = std::fs::File::open(&file).unwrap();
+    let was = file_identity(&hashed);
+    assert!(was.is_some());
+    // Replaced by another name of the key (a hard link is a regular file).
+    std::fs::remove_file(&file).unwrap();
+    std::fs::hard_link(&key, &file).unwrap();
+    let sources = TransferSources::default();
+    sources.register_hashed(std::collections::HashMap::from([(
+      hash,
+      (file.clone(), was),
+    )]));
+    assert!(sources.open(&hash).is_none(), "the key in its place");
+    // By its path alone it would have been taken for the source.
+    let by_path = TransferSources::default();
+    by_path.register(std::collections::HashMap::from([(hash, file.clone())]));
+    let mut text = String::new();
+    let (_, mut f) = by_path.open(&hash).expect("what the path names");
+    f.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "KEY-SECRET");
+    drop(hashed);
   }
 }

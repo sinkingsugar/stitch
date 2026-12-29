@@ -662,17 +662,24 @@ fn check_dest<'a>(
   Ok(())
 }
 
+/// A source file as it was hashed: its hash, its size, and which file the
+/// descriptor read was (`stitch_net::file_identity`).
+type Hashed = (BlobHash, u64, Option<(u64, u64)>);
+
 /// Computes the blake3 hash and byte size of `src_path` in place without
 /// copying any bytes to `<data>/transfers`, checking `cancel` between chunks.
 fn hash_file_in_place(
   src_path: &Path,
   cancel: &AtomicBool,
   kept: &crate::kept::Kept,
-) -> Result<(BlobHash, u64)> {
+) -> Result<Hashed> {
   // Judged as it is opened: a link put there since the walk opens nothing.
   let mut src = kept
     .open(src_path)
     .map_err(Error::io(src_path.display().to_string()))?;
+  // Which file this is, from the descriptor that is hashed: what is
+  // registered to be served is this file, whatever its path names later.
+  let identity = stitch_net::file_identity(&src);
   let mut hasher = blake3::Hasher::new();
   let mut buf = vec![0u8; COPY_CHUNK];
   let mut size = 0u64;
@@ -687,7 +694,7 @@ fn hash_file_in_place(
     hasher.update(&buf[..n]);
     size = size.saturating_add(n as u64);
   }
-  Ok((BlobHash(hasher.finalize()), size))
+  Ok((BlobHash(hasher.finalize()), size, identity))
 }
 
 /// Walks `raw_path` on this machine, hashes every source file in place (zero
@@ -703,13 +710,14 @@ pub(crate) fn stage_local(
   let disc = discover_local(raw_path, cwd, cancel, kept)?;
   let mut entries = Vec::with_capacity(disc.files.len());
   let mut staged_hashes = Vec::new();
-  let mut source_map: HashMap<[u8; 32], PathBuf> = HashMap::with_capacity(disc.files.len());
+  let mut source_map: HashMap<[u8; 32], stitch_net::TransferSource> =
+    HashMap::with_capacity(disc.files.len());
   let mut total_bytes = 0u64;
   for f in disc.files {
-    let (hash, size) = hash_file_in_place(&f.full, cancel, kept)?;
+    let (hash, size, identity) = hash_file_in_place(&f.full, cancel, kept)?;
     let bytes = *hash.0.as_bytes();
     if let std::collections::hash_map::Entry::Vacant(slot) = source_map.entry(bytes) {
-      slot.insert(f.full);
+      slot.insert((f.full, identity));
       staged_hashes.push(bytes);
     }
     total_bytes = total_bytes.saturating_add(size);
@@ -722,7 +730,7 @@ pub(crate) fn stage_local(
       mode: f.mode,
     });
   }
-  let lease_id = sources.register(source_map);
+  let lease_id = sources.register_hashed(source_map);
   Ok((
     TransferManifest {
       is_dir: disc.is_dir,
@@ -828,14 +836,17 @@ fn dest_is_case_insensitive() -> bool {
 
 /// Returns true if `path` is a regular file whose size and blake3 hash match
 /// `entry`.
-fn file_matches_entry(path: &Path, entry: &TransferEntry) -> bool {
+///
+/// Read through `kept`: a destination kept from who asks is not hashed
+/// for them (the answer would say whether it holds bytes they name).
+fn file_matches_entry(path: &Path, entry: &TransferEntry, kept: &crate::kept::Kept) -> bool {
   let Ok(meta) = fs::symlink_metadata(path) else {
     return false;
   };
   if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != entry.size {
     return false;
   }
-  let Ok(file) = fs::File::open(path) else {
+  let Ok(file) = kept.open(path) else {
     return false;
   };
   let mut hasher = blake3::Hasher::new();
@@ -858,6 +869,7 @@ fn plan_dest<'a>(
   raw_dest: &str,
   cwd: Option<&Path>,
   overwrite: bool,
+  kept: &crate::kept::Kept,
 ) -> Result<DestPlan<'a>> {
   plan_dest_with_case(
     manifest,
@@ -865,6 +877,7 @@ fn plan_dest<'a>(
     cwd,
     overwrite,
     dest_is_case_insensitive(),
+    kept,
   )
 }
 
@@ -874,6 +887,7 @@ fn plan_dest_with_case<'a>(
   cwd: Option<&Path>,
   overwrite: bool,
   case_insensitive: bool,
+  kept: &crate::kept::Kept,
 ) -> Result<DestPlan<'a>> {
   if !valid_name(&manifest.name) {
     return Err(Error::Config(format!(
@@ -975,7 +989,9 @@ fn plan_dest_with_case<'a>(
     }
     for &idx in &existing_indices {
       let (target, entry) = &targets[idx];
-      if !file_matches_entry(target, entry) {
+      // Refused before it is compared: nothing kept is read to plan.
+      kept.check(target).map_err(Error::Config)?;
+      if !file_matches_entry(target, entry, kept) {
         return Err(Error::Config(format!(
           "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
           target.display()
@@ -1268,7 +1284,13 @@ fn materialize_local(
     empty_dirs,
     already_present,
     ..
-  } = plan_dest(manifest, raw_dest, cwd, overwrite)?;
+  } = plan_dest(
+    manifest,
+    raw_dest,
+    cwd,
+    overwrite,
+    &crate::kept::Kept::default(),
+  )?;
   let needed: u64 = targets
     .iter()
     .filter(|(_, e)| !already_present.contains(&e.path))
@@ -1348,7 +1370,7 @@ fn copy_local_direct(
     empty_dirs,
     already_present,
     ..
-  } = plan_dest(&fake_manifest, raw_dest, cwd, overwrite)?;
+  } = plan_dest(&fake_manifest, raw_dest, cwd, overwrite, kept)?;
   check_dest(kept, &root, targets.iter().map(|(t, _)| t.as_path()))?;
   let needed: u64 = targets
     .iter()
@@ -1516,6 +1538,7 @@ fn staged_file_is_complete(
   path: &Path,
   entry: &TransferEntry,
   cached: Option<&StagedFileMeta>,
+  kept: &crate::kept::Kept,
 ) -> bool {
   let Ok(meta) = fs::symlink_metadata(path) else {
     return false;
@@ -1532,7 +1555,7 @@ fn staged_file_is_complete(
   {
     return true;
   }
-  file_matches_entry(path, entry)
+  file_matches_entry(path, entry, kept)
 }
 
 async fn sleep_cancellable(dur: Duration, cancel: &AtomicBool) -> Result<()> {
@@ -1637,13 +1660,14 @@ async fn receive_to_dest(
   check_cancelled(cancel)?;
   let kept = kept.clone();
   let kept2 = kept.clone();
+  let kept3 = kept.clone();
   // 1) Plan destination off the async runtime.
   let (root, already_present, resuming_partial_dest) = {
     let m = manifest.clone();
     let d = raw_dest.to_owned();
     let c = cwd.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
-      let p = plan_dest(&m, &d, c.as_deref(), overwrite)?;
+      let p = plan_dest(&m, &d, c.as_deref(), overwrite, &kept)?;
       check_dest(&kept, &p.root, p.files.iter().map(|(t, _)| t.as_path()))?;
       Ok::<_, Error>((p.root, p.already_present, p.resuming_partial_dest))
     })
@@ -1676,7 +1700,7 @@ async fn receive_to_dest(
             continue;
           }
           let staged_file = rel_to_path(&st_path, &entry.path);
-          if staged_file_is_complete(&staged_file, entry, state_map.get(&entry.path)) {
+          if staged_file_is_complete(&staged_file, entry, state_map.get(&entry.path), &kept3) {
             staged_done.insert(entry.path.clone());
           } else {
             let part = part_path_in_staging(&st_path, &entry.path);
@@ -1893,7 +1917,7 @@ async fn receive_to_dest(
   let cancel2 = cancel.clone();
   let committed = tokio::task::spawn_blocking(move || -> Result<(PathBuf, usize, u64)> {
     check_cancelled(&cancel2)?;
-    let plan = plan_dest(&m, &d, c.as_deref(), overwrite)?;
+    let plan = plan_dest(&m, &d, c.as_deref(), overwrite, &kept2)?;
     check_dest(
       &kept2,
       &plan.root,
@@ -2197,7 +2221,7 @@ pub(crate) async fn answer_receive(
   let kept = kept_from(s, caller);
   let kept_check = kept.clone();
   let planned_root = match tokio::task::spawn_blocking(move || {
-    let p = plan_dest(&manifest_check, &dest_check, None, overwrite)?;
+    let p = plan_dest(&manifest_check, &dest_check, None, overwrite, &kept_check)?;
     check_dest(
       &kept_check,
       &p.root,
@@ -2923,7 +2947,14 @@ mod tests {
 
     // `plan_dest` with `overwrite = false` recognizes the matching subset and
     // resumes cleanly without requiring `--force`.
-    let plan = plan_dest(&manifest, parent.to_str().unwrap(), None, false).unwrap();
+    let plan = plan_dest(
+      &manifest,
+      parent.to_str().unwrap(),
+      None,
+      false,
+      &crate::kept::Kept::default(),
+    )
+    .unwrap();
     assert!(plan.resuming_partial_dest);
     assert!(plan.already_present.contains("a.bin"));
     assert!(!plan.already_present.contains("b.bin"));
@@ -2946,16 +2977,31 @@ mod tests {
     );
 
     // Once complete, rerunning with `overwrite = false` still refuses.
-    assert!(plan_dest(&manifest, parent.to_str().unwrap(), None, false).is_err());
+    assert!(
+      plan_dest(
+        &manifest,
+        parent.to_str().unwrap(),
+        None,
+        false,
+        &crate::kept::Kept::default()
+      )
+      .is_err()
+    );
 
     // A partial destination with a CONFLICTING existing file must still be refused.
     let conflict_parent = tmp.path().join("conflict_parent");
     let conflict_root = conflict_parent.join("pack");
     fs::create_dir_all(&conflict_root).unwrap();
     fs::write(conflict_root.join("a.bin"), b"different!!").unwrap();
-    let err = plan_dest(&manifest, conflict_parent.to_str().unwrap(), None, false)
-      .err()
-      .expect("conflicting file must fail");
+    let err = plan_dest(
+      &manifest,
+      conflict_parent.to_str().unwrap(),
+      None,
+      false,
+      &crate::kept::Kept::default(),
+    )
+    .err()
+    .expect("conflicting file must fail");
     assert!(err.to_string().contains("already exists"), "{err}");
   }
 
@@ -3040,7 +3086,8 @@ mod tests {
         dst,
         None,
         true,
-        false
+        false,
+        &crate::kept::Kept::default()
       )
       .is_err()
     );
@@ -3050,12 +3097,21 @@ mod tests {
         dst,
         None,
         true,
-        false
+        false,
+        &crate::kept::Kept::default()
       )
       .is_err()
     );
     assert!(
-      plan_dest_with_case(&mk("ok", vec![entry("a/../b.txt")]), dst, None, true, false).is_err()
+      plan_dest_with_case(
+        &mk("ok", vec![entry("a/../b.txt")]),
+        dst,
+        None,
+        true,
+        false,
+        &crate::kept::Kept::default()
+      )
+      .is_err()
     );
     assert!(
       plan_dest_with_case(
@@ -3063,14 +3119,33 @@ mod tests {
         dst,
         None,
         true,
-        false
+        false,
+        &crate::kept::Kept::default()
       )
       .is_err()
     );
     assert!(
-      plan_dest_with_case(&mk("../evil", vec![entry("a.txt")]), dst, None, true, false).is_err()
+      plan_dest_with_case(
+        &mk("../evil", vec![entry("a.txt")]),
+        dst,
+        None,
+        true,
+        false,
+        &crate::kept::Kept::default()
+      )
+      .is_err()
     );
-    assert!(plan_dest_with_case(&mk("a/b", vec![entry("a.txt")]), dst, None, true, false).is_err());
+    assert!(
+      plan_dest_with_case(
+        &mk("a/b", vec![entry("a.txt")]),
+        dst,
+        None,
+        true,
+        false,
+        &crate::kept::Kept::default()
+      )
+      .is_err()
+    );
     // Case-collision allowed on case-sensitive fs, rejected on case-insensitive fs.
     assert!(
       plan_dest_with_case(
@@ -3078,7 +3153,8 @@ mod tests {
         dst,
         None,
         true,
-        false
+        false,
+        &crate::kept::Kept::default()
       )
       .is_ok()
     );
@@ -3088,7 +3164,8 @@ mod tests {
         dst,
         None,
         true,
-        true
+        true,
+        &crate::kept::Kept::default()
       )
       .is_err()
     );
@@ -3141,5 +3218,50 @@ mod tests {
       "KEY-SECRET"
     );
     assert!(!data.join("identity/mine").exists());
+    // Nor compared: a destination that is kept is not hashed to say
+    // whether it already holds the bytes a manifest names.
+    let key = data.join("node.key");
+    let entry = TransferEntry {
+      path: "node.key".into(),
+      hash: *blake3::hash(b"KEY-SECRET").as_bytes(),
+      size: 10,
+      executable: false,
+      mode: None,
+    };
+    assert!(file_matches_entry(&key, &entry, &Default::default()));
+    assert!(!file_matches_entry(&key, &entry, &kept));
+    assert!(!file_matches_entry(&d.join("link"), &entry, &kept));
+    let manifest = TransferManifest {
+      is_dir: true,
+      name: "data".into(),
+      entries: vec![
+        entry,
+        TransferEntry {
+          path: "more".into(),
+          hash: [0; 32],
+          size: 0,
+          executable: false,
+          mode: None,
+        },
+      ],
+      empty_dirs: Vec::new(),
+      total_bytes: 10,
+      skipped_symlinks: 0,
+      skipped_special: 0,
+      staged_hashes: Vec::new(),
+      lease_id: None,
+    };
+    assert!(plan_dest(&manifest, &s(&d), None, false, &Default::default()).is_ok());
+    let e = plan_dest(&manifest, &s(&d), None, false, &kept)
+      .err()
+      .expect("refused")
+      .to_string();
+    assert!(e.contains("not read or written"), "{e}");
+    // A source is what was hashed: its identity is the open file's, to
+    // be registered with (not what its path names afterwards).
+    let (_, _, was) = hash_file_in_place(&d.join("mine"), &cancel, &kept).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(d.join("mine")).unwrap();
+    assert_eq!(was, Some((m.dev(), m.ino())));
   }
 }

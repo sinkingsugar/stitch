@@ -176,6 +176,21 @@ impl Kept {
     Kept::paths(crate::sandbox::masked(data)).like(crate::sandbox::masked_like(data))
   }
 
+  /// And what `other` keeps.
+  pub fn and(mut self, other: Kept) -> Kept {
+    for p in other.paths {
+      if !self.paths.contains(&p) {
+        self.paths.push(p);
+      }
+    }
+    for l in other.like {
+      if !self.like.contains(&l) {
+        self.like.push(l);
+      }
+    }
+    self
+  }
+
   pub fn is_empty(&self) -> bool {
     self.paths.is_empty() && self.like.is_empty()
   }

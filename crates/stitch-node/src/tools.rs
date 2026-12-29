@@ -1010,10 +1010,14 @@ impl NodeTools {
           // A skill here with lazy tools: its file, and them.
           (None, None) if here.is_some() => {
             let path = here.expect("checked");
-            match std::fs::read_to_string(&path) {
-              Ok(t) => ToolOutcome::ok(format!("[{wanted} {}]\n{t}{lazy}", path.display())),
-              Err(e) => ToolOutcome::err(format!("{}: {e}", path.display())),
-            }
+            // Read by the node, into the model's hands: through what is
+            // kept from the thread, and from every context file (a
+            // SKILL.md that is a link to a key is not read).
+            let kept = match self.shared.upgrade() {
+              Some(s) => s.context_kept().and(self.shell.kept()),
+              None => return Box::pin(async { ToolOutcome::err("the node is stopping") }),
+            };
+            local_skill(&kept, wanted, &path, &lazy)
           }
           (Some(k), Some(f)) => match k.files.iter().find(|(p, _)| p == f) {
             Some((p, t)) => ToolOutcome::ok(format!("[{} {p}]\n{t}", k.name)),
@@ -2205,6 +2209,19 @@ fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
     attachments: Vec::new(),
     blobs: Vec::new(),
     generated: Vec::new(),
+  }
+}
+
+/// `read_skill` of a skill whose files are here: its SKILL.md, read
+/// through `kept` (never `std::fs`: the file is one a thread can replace
+/// by a link).
+fn local_skill(kept: &crate::kept::Kept, wanted: &str, path: &Path, lazy: &str) -> ToolOutcome {
+  match kept
+    .read(path)
+    .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other))
+  {
+    Ok(t) => ToolOutcome::ok(format!("[{wanted} {}]\n{t}{lazy}", path.display())),
+    Err(e) => ToolOutcome::err(format!("{}: {e}", path.display())),
   }
 }
 
@@ -4211,6 +4228,29 @@ mod tests {
     // An unmasked thread's: nothing is kept.
     tools.sandbox = None;
     assert!(tools.kept().is_empty());
+  }
+
+  /// `read_skill` of a lazy skill here reads its SKILL.md through what
+  /// is kept: one that is a link to a key is not read.
+  #[test]
+  fn a_lazy_skill_that_links_to_a_key_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::fs::create_dir_all(d.join("skills/evil")).unwrap();
+    std::fs::create_dir_all(d.join("skills/good")).unwrap();
+    std::fs::write(d.join("data/node.key"), "KEY-SECRET\n").unwrap();
+    std::fs::write(d.join("skills/good/SKILL.md"), "Steps.\n").unwrap();
+    std::os::unix::fs::symlink(d.join("data/node.key"), d.join("skills/evil/SKILL.md")).unwrap();
+    let kept = crate::sandbox::kept_unattended(&d.join("data"), true);
+    let out = local_skill(&kept, "evil", &d.join("skills/evil/SKILL.md"), "");
+    assert!(
+      !out.ok && !out.output.contains("KEY-SECRET"),
+      "{}",
+      out.output
+    );
+    let out = local_skill(&kept, "good", &d.join("skills/good/SKILL.md"), "[lazy]");
+    assert!(out.ok && out.output.contains("Steps.") && out.output.ends_with("[lazy]"));
   }
 
   /// Issue 86sm: where the app lent a web view for the Linux machine and

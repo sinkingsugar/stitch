@@ -6310,6 +6310,10 @@ mod tests {
     std::fs::write(&file, &png).unwrap();
     assert_eq!(crate::node::media_type(&file), "image/jpeg");
     assert_eq!(crate::node::media_type_of(&file), "image/png");
+    // From bytes in hand, the path is not opened (it need not be there).
+    let gone = dir.path().join("gone/Photo.jpg");
+    assert_eq!(crate::node::media_type_from(&png, &gone), "image/png");
+    assert_eq!(crate::node::media_type_from(b"text", &gone), "image/jpeg");
     let labelled = |data: &[u8], media_type: &str| Attachment {
       hash: blobs.put_bytes(data).unwrap(),
       media_type: media_type.into(),
@@ -6531,7 +6535,7 @@ mod tests {
       base_url: base,
       ..stitch_providers::Anthropic::new("k")
     });
-    let stale = crate::prompt::root(None, "oldnode", false, "");
+    let stale = crate::prompt::root(None, "oldnode", false, "", &Default::default());
     assert!(stale.contains("- name: oldnode"));
     let thread = RecordId::random(Timestamp::now(), &"oldnode".parse().unwrap());
     let input = |t: Option<&RecordId>, text: &str, system: Option<String>| ChatInput {

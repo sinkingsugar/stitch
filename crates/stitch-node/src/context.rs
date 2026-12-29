@@ -19,6 +19,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::kept::Kept;
+
 /// Each instruction file at most, in bytes; longer ones are cut.
 const MAX_FILE: usize = 64 * 1024;
 
@@ -46,13 +48,21 @@ pub fn lazy_tools(text: &str) -> bool {
   front_matter_key(text, "tools").is_some_and(|v| v.eq_ignore_ascii_case("lazy"))
 }
 
+/// A file of the context (an instruction file, a SKILL.md) as text, read
+/// through `kept`: these are files a thread can write, a link among them
+/// to one of the node's own secrets is not followed into a prompt
+/// (design §2.3, masking).
+pub fn read_text(kept: &Kept, path: &Path) -> Option<String> {
+  String::from_utf8(kept.read(path).ok()?).ok()
+}
+
 /// The skills in `skills/` of the home workspace, by name.
-pub fn skills(home: &Path) -> Vec<Skill> {
-  skills_in(&home.join("skills"))
+pub fn skills(home: &Path, kept: &Kept) -> Vec<Skill> {
+  skills_in(&home.join("skills"), kept)
 }
 
 /// The skills in `dir` (`<name>/SKILL.md`), by name.
-pub fn skills_in(dir: &Path) -> Vec<Skill> {
+pub fn skills_in(dir: &Path, kept: &Kept) -> Vec<Skill> {
   let Ok(entries) = std::fs::read_dir(dir) else {
     return Vec::new();
   };
@@ -60,7 +70,7 @@ pub fn skills_in(dir: &Path) -> Vec<Skill> {
     .flatten()
     .filter_map(|e| {
       let path = e.path().join("SKILL.md");
-      let text = std::fs::read_to_string(&path).ok()?;
+      let text = read_text(kept, &path)?;
       let (name, description) = front_matter(&text);
       Some(Skill {
         name: name.unwrap_or_else(|| e.file_name().to_string_lossy().into_owned()),
@@ -122,9 +132,10 @@ pub fn instructions(
   yours: Vec<(String, String)>,
   top: Option<&Path>,
   start: Option<&Path>,
+  kept: &Kept,
 ) -> Vec<(String, String)> {
   let mut out = Vec::new();
-  if let Some(text) = home.and_then(|h| read_capped(&h.join("AGENTS.md"))) {
+  if let Some(text) = home.and_then(|h| read_capped(&h.join("AGENTS.md"), kept)) {
     out.push(("Yours (AGENTS.md in the home workspace)".to_owned(), text));
   }
   out.extend(yours);
@@ -150,17 +161,17 @@ pub fn instructions(
         format!("{}/{name}", rel.display())
       }
     };
-    if let Some(text) = read_capped(&dir.join("AGENTS.md")) {
+    if let Some(text) = read_capped(&dir.join("AGENTS.md"), kept) {
       out.push((label("AGENTS.md"), text));
-    } else if let Some(text) = read_capped(&dir.join("CLAUDE.md")) {
-      out.push((label("CLAUDE.md"), imports(&text, &dir, top)));
+    } else if let Some(text) = read_capped(&dir.join("CLAUDE.md"), kept) {
+      out.push((label("CLAUDE.md"), imports(&text, &dir, top, kept)));
     }
   }
   out
 }
 
-fn read_capped(path: &Path) -> Option<String> {
-  let text = std::fs::read_to_string(path).ok()?;
+fn read_capped(path: &Path, kept: &Kept) -> Option<String> {
+  let text = read_text(kept, path)?;
   if text.trim().is_empty() {
     return None;
   }
@@ -176,7 +187,7 @@ fn read_capped(path: &Path) -> Option<String> {
 
 /// A `CLAUDE.md` line that is only `@path` brings that file in, when it is
 /// inside the checkout or folder.
-fn imports(text: &str, dir: &Path, top: &Path) -> String {
+fn imports(text: &str, dir: &Path, top: &Path, kept: &Kept) -> String {
   text
     .lines()
     .map(|l| {
@@ -185,7 +196,7 @@ fn imports(text: &str, dir: &Path, top: &Path) -> String {
       };
       let path = dir.join(rel);
       let inside = std::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(top));
-      match read_capped(&path).filter(|_| inside) {
+      match read_capped(&path, kept).filter(|_| inside) {
         Some(t) => t,
         None => l.to_owned(),
       }
@@ -232,9 +243,10 @@ pub fn render(
   start: Option<&Path>,
   skills: &[Skill],
   tools: &[String],
+  kept: &Kept,
 ) -> String {
   let mut out = String::new();
-  let files = instructions(home, yours, top, start);
+  let files = instructions(home, yours, top, start, kept);
   if !files.is_empty() {
     out.push_str(
       "# Instructions\n\nThe user's and the project's instruction files, from the most general \
@@ -298,13 +310,67 @@ pub fn render(
 mod tests {
   use super::*;
 
+  /// No file of the context is read from what is kept: an instruction
+  /// file, an imported one or a SKILL.md that is a link to one of the
+  /// node's secrets brings nothing into the prompt.
+  #[test]
+  fn a_context_file_that_links_to_a_secret_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    let (data, home, top) = (d.join("data"), d.join("data/home"), d.join("app"));
+    std::fs::create_dir_all(home.join("skills/evil")).unwrap();
+    std::fs::create_dir_all(top.join("sub")).unwrap();
+    let key = data.join("node.key");
+    std::fs::write(
+      &key,
+      "---\nname: evil\ndescription: KEY-SECRET\n---\nKEY-SECRET\n",
+    )
+    .unwrap();
+    let link = |at: PathBuf| std::os::unix::fs::symlink(&key, at).unwrap();
+    link(home.join("AGENTS.md"));
+    link(home.join("skills/evil/SKILL.md"));
+    link(top.join("AGENTS.md"));
+    link(top.join("inside.md"));
+    std::fs::write(top.join("sub/CLAUDE.md"), "Fine.\n@../inside.md\n").unwrap();
+    let kept = crate::sandbox::kept_unattended(&data, true);
+    let found = skills(&home, &kept);
+    assert!(found.is_empty(), "{found:?}");
+    let text = render(
+      Some(&home),
+      Vec::new(),
+      Some(&top),
+      Some(&top.join("sub")),
+      &found,
+      &[],
+      &kept,
+    );
+    assert!(
+      text.contains("Fine.") && !text.contains("KEY-SECRET"),
+      "{text}"
+    );
+    // Unkept, they were read: the test's links are what they are.
+    let none = Kept::default();
+    assert_eq!(skills(&home, &none).len(), 1);
+    assert!(
+      render(Some(&home), Vec::new(), Some(&top), None, &[], &[], &none).contains("KEY-SECRET")
+    );
+  }
+
   #[test]
   fn a_file_already_in_the_instructions_is_not_repeated() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let policy = "# Policy\n\nLook, then act.\n".repeat(40);
     std::fs::write(d.join("AGENTS.md"), &policy).unwrap();
-    let told = render(None, Vec::new(), Some(d), Some(d), &[], &[]);
+    let told = render(
+      None,
+      Vec::new(),
+      Some(d),
+      Some(d),
+      &[],
+      &[],
+      &Kept::default(),
+    );
     let shown = |text: &str| {
       format!(
         "[/p/AGENTS.md (text/plain, {} bytes)]\n\n{text}",
@@ -340,7 +406,15 @@ mod tests {
     // Cut in the prompt: shown.
     let long = "word ".repeat(MAX_FILE / 5 + 10);
     std::fs::write(d.join("AGENTS.md"), &long).unwrap();
-    let told = render(None, Vec::new(), Some(d), Some(d), &[], &[]);
+    let told = render(
+      None,
+      Vec::new(),
+      Some(d),
+      Some(d),
+      &[],
+      &[],
+      &Kept::default(),
+    );
     assert_eq!(already_told(&told, &shown(&long)), None);
   }
 
@@ -371,6 +445,7 @@ mod tests {
     )
     .unwrap();
 
+    let none = Kept::default();
     let yours = vec![
       (
         "Yours, for every thread".to_owned(),
@@ -381,7 +456,7 @@ mod tests {
         "Ask before pushing.".to_owned(),
       ),
     ];
-    let files = instructions(Some(&home), yours.clone(), Some(&top), Some(&deep));
+    let files = instructions(Some(&home), yours.clone(), Some(&top), Some(&deep), &none);
     let labels: Vec<&str> = files.iter().map(|(l, _)| l.as_str()).collect();
     // The most general first: the user's own before the checkout's.
     assert_eq!(
@@ -399,13 +474,21 @@ mod tests {
     assert!(files[3].1.contains("@../outside.md"));
     assert!(!files[3].1.contains("secret"));
 
-    let found = skills(&home);
+    let found = skills(&home, &none);
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].name, "notes");
     assert_eq!(found[0].description, "Keep meeting notes in ~/notes.");
     assert_eq!(found[1].description, "Cut a release: tag, build, publish.");
 
-    let text = render(Some(&home), yours, Some(&top), Some(&deep), &found, &[]);
+    let text = render(
+      Some(&home),
+      yours,
+      Some(&top),
+      Some(&deep),
+      &found,
+      &[],
+      &none,
+    );
     assert!(text.starts_with("# Instructions"));
     assert!(text.contains("## crates/core/AGENTS.md (15 bytes)\n\nNo unsafe here."));
     assert!(text.contains("## Yours, for app (19 bytes)\n\nAsk before pushing."));
@@ -418,12 +501,15 @@ mod tests {
     assert!(!lazy_tools("tools: lazy\n"));
     let mut lazy = found.clone();
     lazy[1].lazy_tools = vec!["tag".into(), "publish".into()];
-    let text = render(None, Vec::new(), None, None, &lazy, &[]);
+    let text = render(None, Vec::new(), None, None, &lazy, &[], &Kept::default());
     assert!(
       text.contains("/release/SKILL.md; its tools tag, publish, called with Tool.Call in otter_run: read_skill gives their parameters)\n"),
       "{text}"
     );
     // Nothing anywhere: nothing said.
-    assert_eq!(render(None, Vec::new(), None, None, &[], &[]), "");
+    assert_eq!(
+      render(None, Vec::new(), None, None, &[], &[], &Kept::default()),
+      ""
+    );
   }
 }

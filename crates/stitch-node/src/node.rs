@@ -1683,7 +1683,7 @@ impl Shared {
       .state()
       .home()
       .as_ref()
-      .map(|h| crate::context::skills(h.dir()))
+      .map(|h| crate::context::skills(h.dir(), &self.context_kept()))
       .unwrap_or_default();
     out.extend(self.place_files(place).listed());
     for b in crate::apps::SKILLS {
@@ -1705,7 +1705,7 @@ impl Shared {
       .state()
       .home()
       .as_ref()
-      .map(|h| crate::context::skills(h.dir()))
+      .map(|h| crate::context::skills(h.dir(), &self.context_kept()))
       .unwrap_or_default()
       .into_iter()
       .filter(|s| !own.iter().any(|o| o.name == s.name))
@@ -1766,7 +1766,16 @@ impl Shared {
       &state.node,
       &place.key(),
       dir.as_deref(),
+      &self.context_kept(),
     )
+  }
+
+  /// What no file of a thread's context (an instruction file, a skill's
+  /// SKILL.md, a place's settings) is read from, whatever the thread and
+  /// its mode: the node's own secrets and the credentials kept from a
+  /// fixer. A thread writes these files; none is a link to a key.
+  pub(crate) fn context_kept(&self) -> crate::kept::Kept {
+    crate::sandbox::kept_unattended(&self.data, true)
   }
 
   /// What a shell in `place` gets over the node's environment: the
@@ -2237,6 +2246,7 @@ impl Shared {
       state.node.as_str(),
       detached,
       context,
+      &self.context_kept(),
     );
     out.push_str(&crate::prompt::ssh_hosts(
       &crate::ssh::hosts(self)
@@ -2330,7 +2340,15 @@ impl Shared {
     // An app's thread (design §2.22): its place's instructions and its
     // skills; nothing of the user's home, nodes or machines.
     if selection.bound.is_some() {
-      let mut out = crate::context::render(None, yours, top.as_deref(), start, &skills, &[]);
+      let mut out = crate::context::render(
+        None,
+        yours,
+        top.as_deref(),
+        start,
+        &skills,
+        &[],
+        &self.context_kept(),
+      );
       out.push_str(&crate::apps::threads::turn_note(display_thread, start));
       return out;
     }
@@ -2341,6 +2359,7 @@ impl Shared {
       start,
       &skills,
       &self.tool_notes(selection),
+      &self.context_kept(),
     );
     // Said each turn (a change reaches the model as the instructions'
     // do): a thread continued on another node has that node's shells, and
@@ -5068,7 +5087,14 @@ pub fn media_type_of(path: &Path) -> &'static str {
   let n = std::fs::File::open(path)
     .and_then(|f| f.take(head.len() as u64).read(&mut head))
     .unwrap_or(0);
-  stitch_providers::media::sniff_image(&head[..n]).unwrap_or_else(|| media_type(path))
+  media_type_from(&head[..n], path)
+}
+
+/// `media_type_of`, from bytes already read (the file is not opened
+/// again): an image's from how they start, else from the name's extension.
+pub(crate) fn media_type_from(bytes: &[u8], path: &Path) -> &'static str {
+  stitch_providers::media::sniff_image(&bytes[..bytes.len().min(64)])
+    .unwrap_or_else(|| media_type(path))
 }
 
 /// A file's media type from its extension (`media_type_of` reads an
@@ -5267,15 +5293,22 @@ async fn stop_job(s: &Arc<Shared>, id: &str, peer: crate::peer::Peer) -> Result<
 /// read for who attaches it (a thread's command: the node's own secrets),
 /// judged as the file is opened, by where the open file really is.
 pub(crate) fn attachment(s: &Shared, path: &Path, kept: &crate::kept::Kept) -> Result<Attachment> {
-  let (hash, bytes) = if kept.is_empty() {
-    s.state().blobs.put_file(path)?
+  // Its type from the bytes that were read through `kept`, never from
+  // the path opened a second time (it may name another file by then).
+  let (hash, bytes, media_type) = if kept.is_empty() {
+    let (hash, bytes) = s.state().blobs.put_file(path)?;
+    (hash, bytes, media_type_of(path))
   } else {
     let data = kept.read(path).map_err(Error::io(path.display()))?;
-    (s.state().blobs.put_bytes(&data)?, data.len() as u64)
+    (
+      s.state().blobs.put_bytes(&data)?,
+      data.len() as u64,
+      media_type_from(&data, path),
+    )
   };
   Ok(Attachment {
     hash,
-    media_type: media_type_of(path).to_owned(),
+    media_type: media_type.to_owned(),
     name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
     bytes,
   })
