@@ -4216,3 +4216,181 @@ async fn an_older_host_leaves_the_round_where_it_was_typed() {
   drop(p);
   h.end().await;
 }
+
+/// Participant compaction and room compaction carry user-switched read-only /
+/// writable mode in both directions, and `as_chat` summarized fork of a room
+/// creates a writable 1:1 chat (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn room_and_participant_compaction_carry_user_switched_mode_both_directions() {
+  let s = scripts(&[
+    ("opus", &["Opus round one.", "Opus round two."]),
+    ("sonnet", &["Sonnet round one.", "Sonnet round two."]),
+    (
+      "plain",
+      &[
+        "Summary of opus.",
+        "Summary of sonnet.",
+        "Summary of room.",
+        "Summary as chat.",
+      ],
+    ),
+  ]);
+  let (base, _seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+
+  let mut opus_spec = model("claude-opus-5-5");
+  opus_spec.tools = true;
+  opus_spec.read_only = true;
+  let mut sonnet_spec = model("claude-sonnet-5-5");
+  sonnet_spec.tools = true;
+  sonnet_spec.read_only = false;
+
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Mode room".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![opus_spec, sonnet_spec],
+      scopes: Vec::new(),
+      mode: Some("parallel".into()),
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r1 = info["room"].as_str().unwrap().to_owned();
+  let opus_t = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+  let sonnet_t = info["participants"][1]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+  assert_eq!(read_only_of(&mut c, &opus_t).await, true);
+  assert_eq!(read_only_of(&mut c, &sonnet_t).await, false);
+
+  say(&mut c, &r1, "First round").await;
+  say(&mut c, &r1, "Second round").await;
+
+  // Flip both participants via user switches:
+  // opus: read-only -> writable; sonnet: writable -> read-only.
+  c.request(&Request::ReadOnly {
+    thread: opus_t.clone(),
+    on: Some(false),
+  })
+  .await
+  .unwrap();
+  c.request(&Request::ReadOnly {
+    thread: sonnet_t.clone(),
+    on: Some(true),
+  })
+  .await
+  .unwrap();
+  assert_eq!(read_only_of(&mut c, &opus_t).await, false);
+  assert_eq!(read_only_of(&mut c, &sonnet_t).await, true);
+
+  // 1. Participant compaction (both directions).
+  let Reply::Forked(opus_c) = c
+    .request(&Request::Fork {
+      thread: opus_t.clone(),
+      upto: None,
+      last: Some(2),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  let Reply::Forked(sonnet_c) = c
+    .request(&Request::Fork {
+      thread: sonnet_t.clone(),
+      upto: None,
+      last: Some(2),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  assert_eq!(
+    read_only_of(&mut c, &opus_c).await,
+    false,
+    "read-only room participant switched writable must stay writable after compaction"
+  );
+  assert_eq!(
+    read_only_of(&mut c, &sonnet_c).await,
+    true,
+    "writable room participant switched read-only must stay read-only after compaction"
+  );
+
+  // 2. Room compaction (`clone_room_state`): both directions preserved.
+  let Reply::Forked(r2) = c
+    .request(&Request::Fork {
+      thread: r1.clone(),
+      upto: None,
+      last: Some(2),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  let r2_info = json_of(&mut c, &Request::RoomInfo { thread: r2.clone() }).await;
+  let r2_opus = r2_info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+  let r2_sonnet = r2_info["participants"][1]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+  assert_eq!(
+    read_only_of(&mut c, &r2_opus).await,
+    false,
+    "room compaction must keep switched-writable participant writable"
+  );
+  assert_eq!(
+    read_only_of(&mut c, &r2_sonnet).await,
+    true,
+    "room compaction must keep switched-read-only participant read-only"
+  );
+
+  // 3. `as_chat: true` summarized fork of a room yields a writable 1:1 chat.
+  let Reply::Forked(as_chat_t) = c
+    .request(&Request::Fork {
+      thread: r1.clone(),
+      upto: None,
+      last: None,
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: true,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  assert_eq!(
+    read_only_of(&mut c, &as_chat_t).await,
+    false,
+    "as_chat summarized fork of a room must be writable"
+  );
+
+  node.stop().await;
+}

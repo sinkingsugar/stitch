@@ -3645,3 +3645,212 @@ async fn the_users_message_to_an_idle_thread_takes_the_chat_steps_and_asks_for_m
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
+
+/// Mid-turn compaction (`compact_midway` in `turn_with`'s retry loop) carries
+/// the user's effective read-only/writable mode onto the continuation and runs
+/// the continued turn under that mode (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn midway_compaction_carries_user_switched_mode_both_directions() {
+  let write_tool = |id: &str, path: &str, content: &str| {
+    sse(vec![
+      (
+        "message_start",
+        json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 80}}}),
+      ),
+      (
+        "content_block_start",
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": id, "name": "write_file", "input": {}}}),
+      ),
+      (
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json!({"path": path, "content": content}).to_string()}}),
+      ),
+      (
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 0}),
+      ),
+      (
+        "message_delta",
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}}),
+      ),
+      ("message_stop", json!({"type": "message_stop"})),
+    ])
+  };
+
+  // Direction 1: writable thread switched read-only by the user -> compacts
+  // mid-turn -> continued turn MUST stay read-only (refuses write_file).
+  {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    let workdir = d.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let target = workdir.join("must-not-be-written.txt");
+    let (base, sent) = serve(vec![
+      answer("First writable turn done."),
+      tool_use("t1", "echo STEP-ONE"),
+      too_long(),
+      answer("SUMMARY-MIDWAY-RO"),
+      write_tool("t2", target.to_str().unwrap(), "breach"),
+      answer("Done after refusal."),
+    ])
+    .await;
+    let (data, home) = (d.join("data"), d.join("home"));
+    setup(&data, &home, &base);
+    let mut config = Config::load(&data).unwrap();
+    config
+      .providers
+      .get_mut("anthropic")
+      .unwrap()
+      .context_window = Some(1_000_000);
+    config.save(&data).unwrap();
+    let node = stitch_node::start(&data).await.unwrap();
+    let mut c = Client::connect(&data).await.unwrap();
+
+    let mut req = detach("Writable then switched read-only", None, None);
+    if let Request::Detach { cwd, .. } = &mut req {
+      *cwd = Some(workdir.to_str().unwrap().to_owned());
+    }
+    let Reply::Detached(child) = c.request(&req).await.unwrap() else {
+      panic!()
+    };
+    until("first report", || {
+      records(&home, "report").into_iter().next()
+    })
+    .await;
+
+    c.request(&Request::ReadOnly {
+      thread: child.clone(),
+      on: Some(true),
+    })
+    .await
+    .unwrap();
+
+    c.request(&Request::Send {
+      thread: child.clone(),
+      text: "CONTINUE-RO".into(),
+      from: None,
+      keep: false,
+      interject: false,
+      scopes: Vec::new(),
+    })
+    .await
+    .unwrap();
+    until("second report", || {
+      (records(&home, "report").len() >= 2).then_some(())
+    })
+    .await;
+
+    let index = {
+      let root = RecordRoot::open(&home).unwrap();
+      let mut index = Index::open_in_memory().unwrap();
+      index.refresh(&root).unwrap();
+      index
+    };
+    let new = index
+      .compacted_into(&child.parse().unwrap())
+      .expect("compacted midway");
+    assert!(
+      stitch_node::meta::read_only(&index, &new),
+      "mid-turn compacted successor of writable->read-only thread must be read-only"
+    );
+    assert!(
+      !target.exists(),
+      "write_file must NOT succeed in mid-turn continuation of read-only thread"
+    );
+    let calls = shown_calls(&sent);
+    assert!(
+      calls.last().unwrap().contains("read-only"),
+      "continued turn should see read-only refusal: {:?}",
+      calls.last()
+    );
+
+    c.request(&Request::Stop).await.unwrap();
+    node.wait().await.unwrap();
+  }
+
+  // Direction 2: read-only thread switched writable by the user -> compacts
+  // mid-turn -> continued turn MUST stay writable (write_file succeeds).
+  {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    let workdir = d.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let target = workdir.join("must-be-written.txt");
+    let (base, _sent) = serve(vec![
+      answer("First read-only turn done."),
+      tool_use("t1", "echo STEP-ONE"),
+      too_long(),
+      answer("SUMMARY-MIDWAY-RW"),
+      write_tool("t2", target.to_str().unwrap(), "allowed"),
+      answer("Done after write."),
+    ])
+    .await;
+    let (data, home) = (d.join("data"), d.join("home"));
+    setup(&data, &home, &base);
+    let mut config = Config::load(&data).unwrap();
+    config
+      .providers
+      .get_mut("anthropic")
+      .unwrap()
+      .context_window = Some(1_000_000);
+    config.save(&data).unwrap();
+    let node = stitch_node::start(&data).await.unwrap();
+    let mut c = Client::connect(&data).await.unwrap();
+
+    let mut req = detach("Read-only then switched writable", None, None);
+    if let Request::Detach { cwd, read_only, .. } = &mut req {
+      *cwd = Some(workdir.to_str().unwrap().to_owned());
+      *read_only = true;
+    }
+    let Reply::Detached(child) = c.request(&req).await.unwrap() else {
+      panic!()
+    };
+    until("first report", || {
+      records(&home, "report").into_iter().next()
+    })
+    .await;
+
+    c.request(&Request::ReadOnly {
+      thread: child.clone(),
+      on: Some(false),
+    })
+    .await
+    .unwrap();
+
+    c.request(&Request::Send {
+      thread: child.clone(),
+      text: "CONTINUE-RW".into(),
+      from: None,
+      keep: false,
+      interject: false,
+      scopes: Vec::new(),
+    })
+    .await
+    .unwrap();
+    until("second report", || {
+      (records(&home, "report").len() >= 2).then_some(())
+    })
+    .await;
+
+    let index = {
+      let root = RecordRoot::open(&home).unwrap();
+      let mut index = Index::open_in_memory().unwrap();
+      index.refresh(&root).unwrap();
+      index
+    };
+    let new = index
+      .compacted_into(&child.parse().unwrap())
+      .expect("compacted midway");
+    assert!(
+      !stitch_node::meta::read_only(&index, &new),
+      "mid-turn compacted successor of read-only->writable thread must be writable"
+    );
+    assert_eq!(
+      std::fs::read_to_string(&target).expect("write_file must succeed after mid-turn compaction"),
+      "allowed"
+    );
+
+    c.request(&Request::Stop).await.unwrap();
+    node.wait().await.unwrap();
+  }
+}

@@ -5585,14 +5585,14 @@ async fn chat_steered(
     s.read_only(this),
     Some(this),
     start.as_deref(),
-    approver,
+    approver.clone(),
     (!env.is_empty()).then_some(env.as_slice()),
     &selection,
   );
   // The user is in this chat: at its step limit it asks them for more.
   tools.asks_more_steps = true;
   tools.model = full_model.clone();
-  let context = s.context(&place, start.as_deref(), &selection, Some(this));
+  let mut context = s.context(&place, start.as_deref(), &selection, Some(this));
   let system = thread.is_none().then(|| s.system_prompt(false, &context));
   // Continued on another node too: caught up first, so this turn does not
   // fork the thread from an older step.
@@ -6022,6 +6022,27 @@ async fn chat_steered(
         // Its lock too (newer after older, as everywhere): nothing runs
         // the new thread beside this turn.
         compaction_locks.push(s.detached.locks.of(&new).lock_owned().await);
+        // Rebuild tools and context for the compacted successor so its live
+        // mode, thread ID, and sandbox follow `new` rather than `t`.
+        let start = s.start_dir(&place, cwd.as_deref().map(Path::new), Some(&new));
+        let prev_user = selection.user.clone();
+        let prev_profiles = selection.profiles.clone();
+        selection = s.selection(&place, start.as_deref(), Some(&new));
+        selection.user = prev_user;
+        selection.profiles = prev_profiles;
+        tools = s.shell_tools(
+          &root,
+          &place,
+          s.read_only(&new),
+          Some(&new),
+          start.as_deref(),
+          approver.clone(),
+          (!env.is_empty()).then_some(env.as_slice()),
+          &selection,
+        );
+        tools.asks_more_steps = true;
+        tools.model = full_model.clone();
+        context = s.context(&place, start.as_deref(), &selection, Some(&new));
         thread = Some(new);
       }
       Err(e) => return Err(e),

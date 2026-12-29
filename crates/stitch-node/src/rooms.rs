@@ -4692,7 +4692,7 @@ pub(crate) fn clone_room_state(
         .and_then(|r| r.fields.get("tools"))
         .and_then(Value::as_bool)
         == Some(false);
-      let read_only = crate::meta::read_only(&index, &src);
+      let read_only = crate::meta::successor_read_only(&index, &src);
       let guest = crate::meta::guest_on(&index, &src);
       let (tools, skills) = crate::toolset::thread_changes(&index, &src);
       (model, no_tools, read_only, guest, tools, skills)

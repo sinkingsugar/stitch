@@ -370,6 +370,13 @@ async fn fork_with(
       .unwrap_or(original.author.node.as_str());
     draft = draft.field("cwd_node", cwd_node)?;
   }
+  if spec.summarize && !stay_room {
+    let read_only =
+      crate::meta::successor_read_only(&state.index.lock().expect("index lock"), &spec.thread);
+    if read_only {
+      draft = draft.field("approval", "read-only")?;
+    }
+  }
   let draft = more(continues.write(draft)?)?;
   if !stay_room {
     // Its tools and skills as the thread had them changed.
@@ -1397,7 +1404,6 @@ async fn compact_as(
       "detached",
       "goal",
       "budget",
-      "approval",
       "wake",
       "tools",
       "app",

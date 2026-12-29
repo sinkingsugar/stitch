@@ -104,6 +104,32 @@ pub fn read_only(index: &stitch_store::Index, thread: &RecordId) -> bool {
   })
 }
 
+/// Whether a successor thread (compaction, summarized fork, or cloned room
+/// participant) should be created read-only.
+///
+/// The mode comes only from what the user last set (`by_user && run.is_none()`
+/// `set` of `approval`), else the source thread record's creation `approval`
+/// field — never from an agent-authored or non-user `set`. Unlike `read_only`
+/// for ordinary turns, unreadable state (index error, missing record, or an
+/// unrecognised `approval` value) fails closed to read-only (`true`).
+pub fn successor_read_only(index: &stitch_store::Index, thread: &RecordId) -> bool {
+  match index.current_user_value(thread, "approval") {
+    Ok(Some(v)) => match v.value.as_str() {
+      Some("default") => false,
+      Some("read-only") => true,
+      _ => true,
+    },
+    Ok(None) => match index.record(thread) {
+      Ok(Some(r)) => match r.fields.get("approval") {
+        None => false,
+        Some(v) => !matches!(v.as_str(), Some("default")),
+      },
+      Ok(None) | Err(_) => true,
+    },
+    Err(_) => true,
+  }
+}
+
 /// Whether a thread has the Linux sandbox (design §2.32: the shell tools'
 /// host `linux` on a desktop): the user's switch (a `set` of `guest`
 /// the user wrote), else as it was created (`guest = true`: spawned with
@@ -1040,6 +1066,155 @@ mod tests {
     assert!(!super::read_only(&index, &thread));
     set(Author::user(node.clone()), "read-only", &mut index);
     assert!(super::read_only(&index, &thread));
+  }
+
+  #[test]
+  fn successor_read_only_respects_user_switches_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let node: NodeName = "gamer".parse().unwrap();
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), Role::Home).unwrap();
+    let db = dir.path().join("index.sqlite");
+    let mut index = Index::open(&db).unwrap();
+
+    // Missing record fails closed to read-only.
+    let missing = stitch_records::RecordId::random(jiff::Timestamp::now(), &node);
+    assert!(super::successor_read_only(&index, &missing));
+
+    // Created writable (no approval field) -> writable.
+    let writable = root
+      .publish(
+        &node,
+        Draft::new("thread", Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+    // Created with explicit "default" -> writable.
+    let explicit_default = root
+      .publish(
+        &node,
+        Draft::new("thread", Author::user(node.clone()))
+          .unwrap()
+          .field("approval", "default")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    // Created read-only -> read-only.
+    let ro = root
+      .publish(
+        &node,
+        Draft::new("thread", Author::user(node.clone()))
+          .unwrap()
+          .field("approval", "read-only")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    // Unrecognised creation value -> fails closed to read-only.
+    let weird = root
+      .publish(
+        &node,
+        Draft::new("thread", Author::user(node.clone()))
+          .unwrap()
+          .field("approval", "mystery")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    index.refresh(&root).unwrap();
+
+    assert!(!super::successor_read_only(&index, &writable));
+    assert!(!super::successor_read_only(&index, &explicit_default));
+    assert!(super::successor_read_only(&index, &ro));
+    assert!(super::successor_read_only(&index, &weird));
+
+    // Agent-authored and node-authored sets are ignored.
+    let set = |target: &stitch_records::RecordId,
+               supersedes: &stitch_records::RecordId,
+               author: Author,
+               value: toml::Value,
+               index: &mut Index| {
+      let id = root
+        .publish(
+          &node,
+          Draft::new("set", author)
+            .unwrap()
+            .field("field", "approval")
+            .unwrap()
+            .field("value", value)
+            .unwrap()
+            .reference("target", Ref::to(target.clone()))
+            .unwrap()
+            .reference("supersedes", Ref::to(supersedes.clone()))
+            .unwrap(),
+        )
+        .unwrap()
+        .id;
+      index.refresh(&root).unwrap();
+      id
+    };
+
+    let s1 = set(
+      &ro,
+      &ro,
+      Author::run(node.clone(), ro.clone()),
+      "default".into(),
+      &mut index,
+    );
+    let s2 = set(
+      &ro,
+      &s1,
+      Author::node(node.clone()),
+      "default".into(),
+      &mut index,
+    );
+    assert!(
+      super::successor_read_only(&index, &ro),
+      "non-user approval sets must not make successor writable"
+    );
+
+    // User switches read-only -> writable, and writable -> read-only.
+    let s3 = set(
+      &ro,
+      &s2,
+      Author::user(node.clone()),
+      "default".into(),
+      &mut index,
+    );
+    assert!(!super::successor_read_only(&index, &ro));
+    let w1 = set(
+      &writable,
+      &writable,
+      Author::user(node.clone()),
+      "read-only".into(),
+      &mut index,
+    );
+    assert!(super::successor_read_only(&index, &writable));
+
+    // Unrecognised user set value fails closed to read-only.
+    let _s4 = set(
+      &ro,
+      &s3,
+      Author::user(node.clone()),
+      "unknown".into(),
+      &mut index,
+    );
+    assert!(super::successor_read_only(&index, &ro));
+    let _w2 = set(
+      &writable,
+      &w1,
+      Author::user(node.clone()),
+      toml::Value::Boolean(false),
+      &mut index,
+    );
+    assert!(super::successor_read_only(&index, &writable));
+
+    // Index read error fails closed to read-only.
+    rusqlite::Connection::open(&db)
+      .unwrap()
+      .execute("DROP TABLE records", [])
+      .unwrap();
+    assert!(super::successor_read_only(&index, &explicit_default));
   }
 
   #[test]
