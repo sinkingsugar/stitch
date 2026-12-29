@@ -75,7 +75,13 @@ Past a limit the node stops fetching from that member's logs, says so once, and 
 - **The space's total is shared out when it is full:** the members who hold the most are stopped first, never one below an equal share. Eight members at 512 MiB fill 4 GiB, and the ninth must still be heard.
 - **A flooded log waits whole** (reading 41): the honest entries just before the flood wait with it, on nodes that had not fetched them. Accepted: it is the flooder's own log.
 
-**Entries past a removal's pins** (reading 44) are not offered to peers. They are kept 30 days, by the node's clock, for the user to look at, then dropped, headers and payloads. If a later roster entry widens the pins they are wanted again, and fetched from whoever has them: at least the admin who pinned them.
+**Entries past a removal's pins** (readings 44, 48). Their payloads are not offered to peers, and are dropped after 30 days by the node's clock. Their headers cannot all go: a checkpoint signs a log's tip, and the headers between it and the pinned entry are the only proof of that entry. A log of which nothing stays goes whole.
+
+- **What that leaves:** a member who floods a log and is removed has every later newcomer fetch the flood's headers, up to that member's 512 MiB, to prove the honest entries under it.
+- **The way out, with no change of format:** an older checkpoint of the same device, at or above the pin and below the flood, proves the same. So a store keeps, beside a device's newest checkpoint, the one before any jump of more than 1,024 entries, eight at most; a removal pins a tip that has one where it can; and once a node holds such a checkpoint, the links above it are neither offered nor kept. Not needed for the first version of the store: nothing on the wire waits for it.
+- If a later roster entry widens the pins, what was dropped is wanted again, and fetched from whoever has it.
+
+**The bound of 256 is the store's, not the view's** (reading 46): which of a member's statements are the extra ones depends on what came first, and a function of a set cannot know. So nodes may keep different ones of a member who is over it, as said above.
 
 ## 2. Authority
 
