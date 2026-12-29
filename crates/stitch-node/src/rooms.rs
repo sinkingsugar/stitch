@@ -215,6 +215,28 @@ pub(crate) fn relayed_ask(index: &Index, part: &Part) -> Option<crate::rules::Ro
   Some(crate::rules::RoomAsk::new(&name, &title))
 }
 
+/// What a read-only participant asks with when woken by a report whose reply
+/// goes to the room (`detached::turn_with`, design §2.27): its roster name in
+/// the room's current roster (`None` if removed from it) and the room's title
+/// (else "Room").
+pub(crate) fn participant_ask(s: &Shared, thread: &RecordId) -> Option<crate::rules::RoomAsk> {
+  let (room, _) = room_of(s, thread)?;
+  let current = crate::fork::current(s, &room);
+  let index = s.state().index.lock().expect("index lock");
+  let mut chain = index.compaction_lineage(thread);
+  if !chain.contains(thread) {
+    chain.push(thread.clone());
+  }
+  let name = roster(&index, &current)
+    .into_iter()
+    .find(|m| chain.contains(&m.thread))?
+    .name;
+  let title = index
+    .lineage_title(&current)
+    .unwrap_or_else(|| "Room".into());
+  Some(crate::rules::RoomAsk::new(&name, &title))
+}
+
 /// A participant's name in a roster line as `roster_said` writes it.
 fn name_said(said: &str, slug: &str) -> Option<String> {
   let rest = said.split(&format!("@{slug} (")).nth(1)?;
@@ -3002,8 +3024,14 @@ async fn turn_here(
   let context = s.context(&place, start.as_deref(), &selection, Some(&thread));
   // Read-only, it asks the user (in the room) for what the read-only
   // mode refuses, instead of being refused (design §2.27, 2026-11-14).
+  // Untrusted / tainted turns never ask.
   let read_only = s.read_only(&thread);
-  let room_ask = read_only.then(|| {
+  let untrusted = crate::profile::is_untrusted(
+    &s.state().index.lock().expect("index lock"),
+    &thread,
+    &selection.profiles,
+  );
+  let room_ask = (read_only && !untrusted).then(|| {
     let title = s
       .state()
       .index

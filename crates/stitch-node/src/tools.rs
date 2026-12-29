@@ -627,13 +627,18 @@ impl NodeTools {
         input.clone(),
         // What a spawn naming no model inherits.
         self.model.clone(),
-        // A read-only room participant's spawn asks the user (design §2.27).
-        self
-          .shell
-          .rules
-          .room_ask
-          .clone()
-          .zip(self.shell.approver.clone()),
+        // A read-only room participant's spawn asks the user (design §2.27),
+        // unless the turn is untrusted / tainted.
+        (!self.ceiling.is_untrusted())
+          .then(|| {
+            self
+              .shell
+              .rules
+              .room_ask
+              .clone()
+              .zip(self.shell.approver.clone())
+          })
+          .flatten(),
       )),
       "transfer" => {
         let (shared, thread, input) = (self.shared.upgrade(), thread.clone(), input.clone());
@@ -1940,6 +1945,9 @@ pub struct ShellTools {
   /// The sessions in fresh guests this loop opened: those idle when it
   /// ends are closed, their guests with them.
   pub(crate) fresh_opened: std::sync::Mutex<Vec<String>>,
+  /// Capability profiles and live thread taint: a tainted or untrusted turn
+  /// never raises a `RoomAsk`.
+  pub(crate) ceiling: crate::profile::Ceiling,
 }
 
 impl Drop for ShellTools {
@@ -2850,6 +2858,7 @@ impl ShellTools {
     if self.rules.is_read_only()
       && lift
       && remote.is_none()
+      && !self.ceiling.is_untrusted()
       && let (Some(ask), Some(approver)) = (&self.rules.room_ask, &self.approver)
     {
       // A read-only room participant asks the user, who is in the room
@@ -4099,6 +4108,7 @@ mod tests {
       guest_switch: None,
       guest_work: None,
       fresh_opened: Default::default(),
+      ceiling: Default::default(),
     };
     (tools, asked)
   }

@@ -342,6 +342,30 @@ pub fn taint_of(index: &stitch_store::Index, thread: &RecordId) -> Vec<Profile> 
   }
 }
 
+/// Whether a turn on `thread` with turn-scoped `profiles` is held by any
+/// untrusted capability profile (either passed on the turn or persisted as
+/// taint on the thread). Fails closed to `true` on index errors or unparsable
+/// taint records so unreadable state never weakens the guard.
+pub(crate) fn is_untrusted(
+  index: &stitch_store::Index,
+  thread: &RecordId,
+  profiles: &[Profile],
+) -> bool {
+  if profiles.iter().any(|p| !p.trusted) {
+    return true;
+  }
+  match index.current_user_value(thread, FIELD) {
+    Ok(None) => false,
+    Ok(Some(v)) => match &v.value {
+      Value::Array(a) => a
+        .iter()
+        .any(|entry| Profile::from_record(entry).is_none_or(|p| !p.trusted)),
+      _ => true,
+    },
+    Err(_) => true,
+  }
+}
+
 /// Taints `thread` with `p` (an untrusted profile): written before the
 /// payload reaches its model; the thread goes out of memory. Nothing when
 /// it already has it.
@@ -531,6 +555,22 @@ impl Ceiling {
     let p = self.profiles();
     (!p.is_empty()).then_some(ShardRule(p))
   }
+
+  /// Whether this loop is currently held by any untrusted capability profile
+  /// (either fixed on the turn or persisted as taint on its thread), failing
+  /// closed to `true` on unreadable taint state or a dropped node handle.
+  pub fn is_untrusted(&self) -> bool {
+    if self.fixed.iter().any(|p| !p.trusted) {
+      return true;
+    }
+    let Some((s, t)) = &self.thread else {
+      return false;
+    };
+    let Some(s) = s.upgrade() else {
+      return true;
+    };
+    is_untrusted(&s.state().index.lock().expect("index lock"), t, &[])
+  }
 }
 
 /// What a refused call says.
@@ -716,5 +756,121 @@ mod tests {
     assert!(restricted.get("FS.Read").is_none());
     assert!(restricted.get("Http.Get").is_some());
     assert!(restricted.get("Math.Add").is_some());
+  }
+
+  #[test]
+  fn is_untrusted_fails_closed_on_index_error_and_unparsable_taint() {
+    use stitch_records::{Draft, NodeName, Ref};
+    use stitch_store::{Index, RecordRoot, Role};
+
+    let dir = tempfile::tempdir().unwrap();
+    let node: NodeName = "gamer".parse().unwrap();
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), Role::Home).unwrap();
+    let db = dir.path().join("index.sqlite");
+    let mut index = Index::open(&db).unwrap();
+
+    let t_clean = root
+      .publish(
+        &node,
+        Draft::new("thread", Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+    let t_tainted = root
+      .publish(
+        &node,
+        Draft::new("thread", Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+    let t_bad_entry = root
+      .publish(
+        &node,
+        Draft::new("thread", Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+    let t_bad_type = root
+      .publish(
+        &node,
+        Draft::new("thread", Author::user(node.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+    index.refresh(&root).unwrap();
+
+    let trusted = Profile {
+      trusted: true,
+      ..Profile::default()
+    };
+    let untrusted = Profile::default();
+
+    assert!(!super::is_untrusted(&index, &t_clean, &[]));
+    assert!(!super::is_untrusted(&index, &t_clean, &[trusted]));
+    assert!(super::is_untrusted(
+      &index,
+      &t_clean,
+      std::slice::from_ref(&untrusted)
+    ));
+
+    let publish_profile =
+      |target: &RecordId, supersedes: &RecordId, value: toml::Value, index: &mut Index| {
+        let id = root
+          .publish(
+            &node,
+            Draft::new("set", Author::user(node.clone()))
+              .unwrap()
+              .field("field", FIELD)
+              .unwrap()
+              .field("value", value)
+              .unwrap()
+              .reference("target", Ref::to(target.clone()))
+              .unwrap()
+              .reference("supersedes", Ref::to(supersedes.clone()))
+              .unwrap(),
+          )
+          .unwrap()
+          .id;
+        index.refresh(&root).unwrap();
+        id
+      };
+
+    // Valid untrusted taint -> untrusted; then empty array (untainted) -> not untrusted.
+    let s1 = publish_profile(
+      &t_tainted,
+      &t_tainted,
+      toml::Value::Array(vec![untrusted.to_toml()]),
+      &mut index,
+    );
+    assert!(super::is_untrusted(&index, &t_tainted, &[]));
+    let _s2 = publish_profile(&t_tainted, &s1, toml::Value::Array(Vec::new()), &mut index);
+    assert!(!super::is_untrusted(&index, &t_tainted, &[]));
+
+    // Unparsable element in taint array fails closed to untrusted.
+    let mut bad_obj = toml::map::Map::new();
+    bad_obj.insert("unknown_field".into(), toml::Value::Integer(1));
+    let _b1 = publish_profile(
+      &t_bad_entry,
+      &t_bad_entry,
+      toml::Value::Array(vec![toml::Value::Table(bad_obj)]),
+      &mut index,
+    );
+    assert!(super::is_untrusted(&index, &t_bad_entry, &[]));
+
+    // Non-array taint value fails closed to untrusted.
+    let _b2 = publish_profile(
+      &t_bad_type,
+      &t_bad_type,
+      toml::Value::String("corrupt".into()),
+      &mut index,
+    );
+    assert!(super::is_untrusted(&index, &t_bad_type, &[]));
+
+    // Index read error fails closed to untrusted.
+    rusqlite::Connection::open(&db)
+      .unwrap()
+      .execute("DROP TABLE records", [])
+      .unwrap();
+    assert!(super::is_untrusted(&index, &t_clean, &[]));
   }
 }

@@ -1228,6 +1228,15 @@ impl Shared {
       .or_else(|| own.clone())
       .map(|d| (d, false))
       .or_else(|| thread.map(|t| (self.thread_folder(t), true)));
+    // The turn's capability profiles, and its thread's taint read at each
+    // call (docs/events.md, "Capability profiles"); the user's own turn is
+    // not held by the taint.
+    let ceiling = crate::profile::Ceiling::new(
+      selection.profiles.clone(),
+      self,
+      thread,
+      selection.user.clone(),
+    );
     let edits = crate::edits::Editing {
       cwd: start.clone(),
       place: place_dir.or(own),
@@ -1246,6 +1255,7 @@ impl Shared {
       sandbox: if app.is_some() { None } else { sandbox.clone() },
       aliases,
       hazard: hazard.clone(),
+      ceiling: ceiling.clone(),
     };
     let mut otter = self.otter_tools(place, selection);
     if app.is_some() {
@@ -1262,15 +1272,6 @@ impl Shared {
     otter.approver = Some(approver.clone());
     otter.cwd = start.clone();
     otter.scratch = self.data.join("downloads");
-    // The turn's capability profiles, and its thread's taint read at each
-    // call (docs/events.md, "Capability profiles"); the user's own turn is
-    // not held by the taint.
-    let ceiling = crate::profile::Ceiling::new(
-      selection.profiles.clone(),
-      self,
-      thread,
-      selection.user.clone(),
-    );
     otter.ceiling = Some(ceiling.clone());
     let shell = ShellTools {
       shells: self.shells.clone(),
@@ -1322,6 +1323,7 @@ impl Shared {
       },
       guest_work,
       fresh_opened: Default::default(),
+      ceiling: ceiling.clone(),
     };
     if app.is_none() {
       otter.process = Some(crate::otter::ProcessConfig {

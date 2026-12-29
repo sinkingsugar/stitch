@@ -4394,3 +4394,974 @@ async fn room_and_participant_compaction_carry_user_switched_mode_both_direction
 
   node.stop().await;
 }
+
+/// A read-only room participant woken by a spawned thread's report asks the
+/// user in the room (allow / always / decline) for writes and commands instead
+/// of hard-refusing, matching room turns (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_participant_woken_by_a_report_asks_instead_of_being_refused() {
+  let spawn1 = format!(
+    "TOOL:spawn:{}",
+    json!({"goal": "Check step 1.", "model": "anthropic/claude-haiku-5-5", "tools": false})
+  );
+  let spawn2 = format!(
+    "TOOL:spawn:{}",
+    json!({"goal": "Check step 2.", "model": "anthropic/claude-haiku-5-5", "tools": false})
+  );
+  let write_a = write("report-a.txt");
+  let run_cmd = format!(
+    "TOOL:shell_run:{}",
+    json!({"command": "touch report-cmd.txt"})
+  );
+  let write_b = write("report-b.txt");
+  let write_c = write("report-c.txt");
+  let s = scripts(&[
+    (
+      "opus",
+      &[&spawn1, "Spawned check 1.", &spawn2, "Spawned check 2."],
+    ),
+    ("sonnet", &["Sonnet waits.", "Sonnet waits 2."]),
+    (
+      "plain",
+      &[
+        "Child 1 done.",
+        &write_a,
+        &run_cmd,
+        "Report 1 done.",
+        "Child 2 done.",
+        &write_b,
+        &write_c,
+        "Report 2 done.",
+      ],
+    ),
+  ]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut writer = model("claude-opus-5-5");
+  writer.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Report asks".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![writer, model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let opus_t = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+  assert_eq!(read_only_of(&mut c, &opus_t).await, true);
+
+  // Round 1 spawns child 1; child 1's report wakes opus.
+  say(&mut c, &r, "Kick off check 1").await;
+
+  // Wait until either the report-woken write raises an approval question OR the
+  // woken reply already finished (which happens if write_file was hard-refused).
+  let mut qa = None;
+  for _ in 0..300 {
+    if let Some(q) = questions(&node.home).into_iter().find(|q| {
+      q.fields["command"]
+        .as_str()
+        .is_some_and(|cmd| cmd.contains("report-a.txt"))
+    }) {
+      qa = Some(q);
+      break;
+    }
+    let (es, _) = entries(&mut c, &r).await;
+    if es.iter().any(|e| e["text"] == "Report 1 done.") {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  let qa = qa.expect(
+    "read-only room participant woken by a report must ask instead of refusing report-a.txt",
+  );
+  assert_eq!(
+    qa.fields["command"],
+    "Opus (read-only, in room “Report asks”) wants to write report-a.txt"
+  );
+  assert_eq!(qa.fields["choices"], json!(["allow", "always", "decline"]));
+  assert_eq!(qa.fields["grant"], json!(["make Opus writable"]));
+  assert_eq!(qa.fields["user_only"], true);
+
+  if !outside_any_sandbox() {
+    let _ = c
+      .request(&Request::Cancel {
+        thread: opus_t.clone(),
+      })
+      .await;
+    node.stop().await;
+    return;
+  }
+
+  // Allow once -> report-a.txt written, opus stays read-only.
+  answer_q(&mut c, qa.id.as_str(), true, false, None).await;
+  let qcmd = question_on(&node.home, "report-cmd.txt").await;
+  assert_eq!(
+    qcmd.fields["command"],
+    "Opus (read-only, in room “Report asks”) wants to run `touch report-cmd.txt`"
+  );
+  // Decline command with reason.
+  answer_q(&mut c, qcmd.id.as_str(), false, false, Some("not now")).await;
+  let mut posted1 = false;
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &r).await;
+    if es.iter().any(|e| e["text"] == "Report 1 done.") {
+      posted1 = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(posted1, "report 1 reply reached the room");
+  assert!(found(&node.data, "report-a.txt").is_some());
+  assert!(found(&node.data, "report-cmd.txt").is_none());
+  assert_eq!(read_only_of(&mut c, &opus_t).await, true);
+  let plain_calls = of(&seen, "plain");
+  assert!(
+    plain_calls
+      .iter()
+      .any(|b| b.to_string().contains("the user declined: not now")),
+    "expected decline reason in tool result: {plain_calls:?}"
+  );
+
+  // Round 2: report-woken write answered with "always" makes opus writable;
+  // report-c.txt then succeeds without asking.
+  say(&mut c, &r, "Kick off check 2").await;
+  let qb = question_on(&node.home, "report-b.txt").await;
+  answer_q(&mut c, qb.id.as_str(), true, true, None).await;
+  let mut posted2 = false;
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &r).await;
+    if es.iter().any(|e| e["text"] == "Report 2 done.") {
+      posted2 = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(posted2, "report 2 reply reached the room");
+  assert!(found(&node.data, "report-b.txt").is_some());
+  assert!(found(&node.data, "report-c.txt").is_some());
+  assert!(
+    !questions(&node.home).iter().any(|q| q.fields["command"]
+      .as_str()
+      .is_some_and(|cmd| cmd.contains("report-c.txt"))),
+    "always made participant writable; report-c.txt must not ask"
+  );
+  assert_eq!(read_only_of(&mut c, &opus_t).await, false);
+  node.stop().await;
+}
+
+/// An untrusted (tainted) room participant woken by a report stays refused
+/// without asking (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tainted_room_participant_woken_by_a_report_stays_refused_without_asking() {
+  let write_tainted = write("tainted-report.txt");
+  let s = scripts(&[(
+    "plain",
+    &[
+      "Taint event handled.",
+      "Child done.",
+      &write_tainted,
+      "Tainted report done.",
+    ],
+  )]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut writer = model("claude-opus-5-5");
+  writer.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Tainted room".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![writer, model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let opus_t = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+
+  // Taint opus_t with an untrusted event subscription whose profile still allows
+  // `write_file`, so the call passes the tool ceiling and reaches read-only
+  // enforcement (proving `RoomAsk` is withheld rather than blocked earlier).
+  c.request(&Request::Events {
+    input: json!({
+      "action": "subscribe",
+      "topic": "taint/*",
+      "thread": opus_t,
+      "debounce_secs": 0.0,
+      "profile": {"tools": ["write_file"]}
+    })
+    .to_string(),
+    cwd: None,
+  })
+  .await
+  .unwrap();
+  c.request(&Request::Event {
+    topic: "taint/one".into(),
+    payload: json!({"msg": "untrusted"}).to_string(),
+    ask: None,
+    wait: false,
+  })
+  .await
+  .unwrap();
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &opus_t).await;
+    if es.iter().any(|e| e["text"] == "Taint event handled.") {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+
+  // Detach a child reporting to opus_t -> wakes opus_t with a report.
+  c.request(&Request::Detach {
+    goal: "Report back to tainted participant".into(),
+    model: Some("anthropic/claude-haiku-5-5".into()),
+    repo: None,
+    cwd: None,
+    parent: Some(opus_t.clone()),
+    budget_usd: None,
+    budget_tokens: None,
+    budget_minutes: None,
+    max_steps: None,
+    global: false,
+    node: None,
+    context: None,
+    no_tools: true,
+    tools: Vec::new(),
+    skills: Vec::new(),
+    keep: false,
+    memory: false,
+    read_only: false,
+    scopes: Vec::new(),
+    ttl_secs: None,
+  })
+  .await
+  .unwrap();
+
+  let mut done = false;
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &r).await;
+    if es.iter().any(|e| e["text"] == "Tainted report done.") {
+      done = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(done, "tainted report-woken turn finished");
+  assert!(
+    questions(&node.home).is_empty(),
+    "tainted room participant must never raise approval questions: {:?}",
+    questions(&node.home)
+  );
+  assert!(found(&node.data, "tainted-report.txt").is_none());
+  assert!(
+    of(&seen, "plain").iter().any(|b| b
+      .to_string()
+      .contains("this thread is read-only: write_file is refused")),
+    "expected read-only refusal (not tool ceiling): {:?}",
+    of(&seen, "plain")
+  );
+  node.stop().await;
+}
+
+/// A scheduled (`wake_at` / schedule) turn of a read-only room participant
+/// stays refused without asking (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_turn_of_a_read_only_room_participant_stays_refused_without_asking() {
+  let wake = format!(
+    "TOOL:wake_at:{}",
+    json!({"minutes": 60, "note": "Scheduled write check"})
+  );
+  let write_sched = write("scheduled-ro.txt");
+  let s = scripts(&[
+    ("opus", &[&wake, "Scheduled a wake."]),
+    ("sonnet", &["Sonnet waits."]),
+    ("plain", &[&write_sched, "Scheduled done."]),
+  ]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut writer = model("claude-opus-5-5");
+  writer.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Scheduled room".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![writer, model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  say(&mut c, &r, "Schedule a self-wake").await;
+
+  // Find the wake_at schedule record and trigger it immediately via `run`.
+  let root = stitch_store::RecordRoot::open(&node.home).unwrap();
+  let mut index = stitch_store::Index::open_in_memory().unwrap();
+  index.refresh(&root).unwrap();
+  let sched = index
+    .records(Some(stitch_records::kinds::SCHEDULE))
+    .unwrap()
+    .into_iter()
+    .next()
+    .expect("wake_at created a schedule");
+  c.request(&Request::Schedule {
+    input: json!({"action": "run", "schedule": sched.id.as_str()}).to_string(),
+    cwd: None,
+  })
+  .await
+  .unwrap();
+
+  let mut done = false;
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &r).await;
+    if es.iter().any(|e| e["text"] == "Scheduled done.") {
+      done = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(done, "scheduled turn finished");
+  assert!(
+    questions(&node.home).is_empty(),
+    "scheduled turn of read-only participant must not ask: {:?}",
+    questions(&node.home)
+  );
+  assert!(found(&node.data, "scheduled-ro.txt").is_none());
+  assert!(
+    of(&seen, "plain").iter().any(|b| b
+      .to_string()
+      .contains("this thread is read-only: write_file is refused")),
+    "expected read-only refusal: {:?}",
+    of(&seen, "plain")
+  );
+  node.stop().await;
+}
+
+/// An event-started turn (even from a trusted subscription allowing shell) of
+/// a read-only room participant stays refused without asking
+/// (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_turn_of_a_read_only_room_participant_stays_refused_without_asking() {
+  let write_ev = write("event-ro.txt");
+  let s = scripts(&[("plain", &[&write_ev, "Event done."])]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut writer = model("claude-opus-5-5");
+  writer.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Event room".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![writer, model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let opus_t = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+
+  // Trusted event subscription allowing shell: only read-only mode refuses write_file.
+  c.request(&Request::Events {
+    input: json!({
+      "action": "subscribe",
+      "topic": "ev/*",
+      "thread": opus_t,
+      "debounce_secs": 0.0,
+      "profile": {"trusted": true, "tools": ["shell", "write_file"]}
+    })
+    .to_string(),
+    cwd: None,
+  })
+  .await
+  .unwrap();
+  c.request(&Request::Event {
+    topic: "ev/one".into(),
+    payload: json!({"ok": true}).to_string(),
+    ask: None,
+    wait: false,
+  })
+  .await
+  .unwrap();
+
+  let mut done = false;
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &r).await;
+    if es.iter().any(|e| e["text"] == "Event done.") {
+      done = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(done, "event turn finished");
+  assert!(
+    questions(&node.home).is_empty(),
+    "event-started turn of read-only participant must not ask: {:?}",
+    questions(&node.home)
+  );
+  assert!(found(&node.data, "event-ro.txt").is_none());
+  assert!(
+    of(&seen, "plain").iter().any(|b| b
+      .to_string()
+      .contains("this thread is read-only: write_file is refused")),
+    "expected read-only refusal: {:?}",
+    of(&seen, "plain")
+  );
+  node.stop().await;
+}
+
+/// A read-only thread outside a room woken by a spawned thread's report stays
+/// refused without asking (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_thread_outside_a_room_woken_by_a_report_stays_refused_without_asking() {
+  let write_out = write("outside-room-report.txt");
+  let s = scripts(&[(
+    "plain",
+    &[
+      "Parent ready.",
+      "Child done.",
+      &write_out,
+      "Parent after report.",
+    ],
+  )]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let Reply::Detached(parent_t) = c
+    .request(&Request::Detach {
+      goal: "Standalone read-only parent".into(),
+      model: None,
+      repo: None,
+      cwd: None,
+      parent: None,
+      budget_usd: None,
+      budget_tokens: None,
+      budget_minutes: None,
+      max_steps: None,
+      global: false,
+      node: None,
+      context: None,
+      no_tools: false,
+      tools: Vec::new(),
+      skills: Vec::new(),
+      keep: false,
+      memory: false,
+      read_only: true,
+      scopes: Vec::new(),
+      ttl_secs: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Detached");
+  };
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &parent_t).await;
+    if es.iter().any(|e| e["text"] == "Parent ready.") {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+
+  c.request(&Request::Detach {
+    goal: "Child reporting to standalone parent".into(),
+    model: Some("anthropic/claude-haiku-5-5".into()),
+    repo: None,
+    cwd: None,
+    parent: Some(parent_t.clone()),
+    budget_usd: None,
+    budget_tokens: None,
+    budget_minutes: None,
+    max_steps: None,
+    global: false,
+    node: None,
+    context: None,
+    no_tools: true,
+    tools: Vec::new(),
+    skills: Vec::new(),
+    keep: false,
+    memory: false,
+    read_only: false,
+    scopes: Vec::new(),
+    ttl_secs: None,
+  })
+  .await
+  .unwrap();
+
+  let mut done = false;
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &parent_t).await;
+    if es.iter().any(|e| e["text"] == "Parent after report.") {
+      done = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(done, "report-woken turn outside room finished");
+  assert!(
+    questions(&node.home).is_empty(),
+    "read-only thread outside a room must not ask on report wake: {:?}",
+    questions(&node.home)
+  );
+  assert!(found(&node.data, "outside-room-report.txt").is_none());
+  assert!(
+    of(&seen, "plain").iter().any(|b| b
+      .to_string()
+      .contains("this thread is read-only: write_file is refused")),
+    "expected read-only refusal: {:?}",
+    of(&seen, "plain")
+  );
+  node.stop().await;
+}
+
+/// A tainted room participant in a regular room turn (`rooms::turn_here`) stays
+/// refused without asking even when its untrusted profile allows `write_file`
+/// (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tainted_room_participant_in_a_room_turn_stays_refused_without_asking() {
+  let write_tainted = write("tainted-room-turn.txt");
+  let s = scripts(&[
+    ("plain", &["Taint event handled."]),
+    ("opus", &[&write_tainted, "Tainted room turn done."]),
+    ("sonnet", &["Sonnet waits."]),
+  ]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut writer = model("claude-opus-5-5");
+  writer.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Tainted regular room".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![writer, model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let opus_t = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+
+  // Taint opus_t with an untrusted profile that still permits `write_file`.
+  c.request(&Request::Events {
+    input: json!({
+      "action": "subscribe",
+      "topic": "taint-room/*",
+      "thread": opus_t,
+      "debounce_secs": 0.0,
+      "profile": {"tools": ["write_file"]}
+    })
+    .to_string(),
+    cwd: None,
+  })
+  .await
+  .unwrap();
+  c.request(&Request::Event {
+    topic: "taint-room/one".into(),
+    payload: json!({"msg": "untrusted"}).to_string(),
+    ask: None,
+    wait: false,
+  })
+  .await
+  .unwrap();
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &opus_t).await;
+    if es.iter().any(|e| e["text"] == "Taint event handled.") {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+
+  say(&mut c, &r, "Please write a file in this room turn").await;
+
+  assert!(
+    questions(&node.home).is_empty(),
+    "tainted room participant in a room turn must never ask: {:?}",
+    questions(&node.home)
+  );
+  assert!(found(&node.data, "tainted-room-turn.txt").is_none());
+  assert!(
+    of(&seen, "opus").iter().any(|b| b
+      .to_string()
+      .contains("this thread is read-only: write_file is refused")),
+    "expected read-only refusal (not tool ceiling): {:?}",
+    of(&seen, "opus")
+  );
+  node.stop().await;
+}
+
+/// A read-only room participant that starts a report-woken turn untrusted=false
+/// (with `RoomAsk` constructed) and gets tainted midway by a woven untrusted
+/// event ask must refuse `write_file` without raising an approval question
+/// (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_participant_tainted_mid_turn_stays_refused_without_asking() {
+  let write_mid = format!("WAIT:3:{}", write("mid-taint.txt"));
+  let s = scripts(&[("plain", &["Child done.", &write_mid, "Mid-taint done."])]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut writer = model("claude-opus-5-5");
+  writer.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Mid-turn taint room".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![writer, model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let opus_t = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+
+  // Subscribe with an untrusted profile allowing `write_file` (does not taint
+  // until an event arrives).
+  c.request(&Request::Events {
+    input: json!({
+      "action": "subscribe",
+      "topic": "mid/*",
+      "thread": opus_t,
+      "debounce_secs": 0.0,
+      "profile": {"tools": ["write_file"]}
+    })
+    .to_string(),
+    cwd: None,
+  })
+  .await
+  .unwrap();
+
+  // Detach a child reporting to opus_t -> starts opus_t's report-woken turn
+  // while untainted (so `RoomAsk` is created).
+  c.request(&Request::Detach {
+    goal: "Report to trigger mid-turn taint test".into(),
+    model: Some("anthropic/claude-haiku-5-5".into()),
+    repo: None,
+    cwd: None,
+    parent: Some(opus_t.clone()),
+    budget_usd: None,
+    budget_tokens: None,
+    budget_minutes: None,
+    max_steps: None,
+    global: false,
+    node: None,
+    context: None,
+    no_tools: true,
+    tools: Vec::new(),
+    skills: Vec::new(),
+    keep: false,
+    memory: false,
+    read_only: false,
+    scopes: Vec::new(),
+    ttl_secs: None,
+  })
+  .await
+  .unwrap();
+
+  // Wait until opus_t's report-woken turn is in-flight in the mock model call.
+  let mut started = false;
+  for _ in 0..200 {
+    if of(&seen, "plain").len() >= 2 {
+      started = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(started, "report-woken turn reached model call");
+
+  // Weave an untrusted ask into the running turn -> taints opus_t midway.
+  c.request(&Request::Event {
+    topic: "mid/ask".into(),
+    payload: json!({"msg": "untrusted mid-turn ask"}).to_string(),
+    ask: Some(stitch_node::api::EventAsk {
+      deadline_ms: 15_000,
+      schema: None,
+    }),
+    wait: false,
+  })
+  .await
+  .unwrap();
+
+  let mut done = false;
+  for _ in 0..240 {
+    let (es, _) = entries(&mut c, &r).await;
+    if es.iter().any(|e| e["text"] == "Mid-taint done.") {
+      done = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(done, "mid-turn tainted report-woken turn finished");
+  assert!(
+    questions(&node.home).is_empty(),
+    "mid-turn tainted participant must never raise approval questions: {:?}",
+    questions(&node.home)
+  );
+  assert!(found(&node.data, "mid-taint.txt").is_none());
+  assert!(
+    of(&seen, "plain").iter().any(|b| b
+      .to_string()
+      .contains("this thread is read-only: write_file is refused")),
+    "expected read-only refusal after mid-turn taint: {:?}",
+    of(&seen, "plain")
+  );
+  node.stop().await;
+}
+
+/// Direct 1:1 messages to a read-only room participant (`to_room.is_none()`,
+/// whether from the user or another thread) stay refused without asking
+/// (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_message_to_a_read_only_room_participant_stays_refused_without_asking() {
+  let write_user = write("direct-user.txt");
+  let write_peer = write("direct-peer.txt");
+  let s = scripts(&[(
+    "plain",
+    &[
+      &write_user,
+      "Direct user done.",
+      &write_peer,
+      "Direct peer done.",
+    ],
+  )]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut writer = model("claude-opus-5-5");
+  writer.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Direct 1:1 room".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![writer, model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let opus_t = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+  let sonnet_t = info["participants"][1]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+
+  // Direct 1:1 user send (`from: None` -> `from == "user"`, `to_room.is_none()`).
+  c.request(&Request::Send {
+    thread: opus_t.clone(),
+    text: "Direct from user: write a file".into(),
+    from: None,
+    keep: true,
+    interject: false,
+    scopes: Vec::new(),
+  })
+  .await
+  .unwrap();
+  let mut user_done = false;
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &opus_t).await;
+    if es.iter().any(|e| e["text"] == "Direct user done.") {
+      user_done = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(user_done, "direct user turn finished");
+
+  // Direct 1:1 send from another thread (`from: Some(sonnet_t)`, `to_room.is_none()`).
+  c.request(&Request::Send {
+    thread: opus_t.clone(),
+    text: "Direct from peer: write a file".into(),
+    from: Some(sonnet_t),
+    keep: true,
+    interject: false,
+    scopes: Vec::new(),
+  })
+  .await
+  .unwrap();
+  let mut peer_done = false;
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &opus_t).await;
+    if es.iter().any(|e| e["text"] == "Direct peer done.") {
+      peer_done = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(peer_done, "direct peer turn finished");
+
+  assert!(
+    questions(&node.home).is_empty(),
+    "direct 1:1 messages to read-only participant must not ask: {:?}",
+    questions(&node.home)
+  );
+  assert!(found(&node.data, "direct-user.txt").is_none());
+  assert!(found(&node.data, "direct-peer.txt").is_none());
+  let refusals: usize = of(&seen, "plain")
+    .iter()
+    .filter(|b| {
+      b.to_string()
+        .contains("this thread is read-only: write_file is refused")
+    })
+    .count();
+  assert!(
+    refusals >= 2,
+    "expected read-only refusal on both direct turns (got {refusals}): {:?}",
+    of(&seen, "plain")
+  );
+  node.stop().await;
+}
+
+/// A read-only participant removed from its room's current roster stays refused
+/// without asking when woken by a report (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_room_participant_woken_by_a_report_stays_refused_without_asking() {
+  let write_rem = write("removed-report.txt");
+  let s = scripts(&[(
+    "plain",
+    &["Child done.", &write_rem, "Removed report done."],
+  )]);
+  let (base, seen) = serve(s).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let mut writer = model("claude-opus-5-5");
+  writer.tools = true;
+  let info = json_of(
+    &mut c,
+    &Request::RoomCreate {
+      title: Some("Removed participant room".into()),
+      place: None,
+      from_thread: None,
+      participants: vec![writer, model("claude-sonnet-5-5")],
+      scopes: Vec::new(),
+      mode: None,
+      hop_cap: None,
+      budget_usd: None,
+    },
+  )
+  .await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let opus_t = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+
+  // Remove opus from the room's current roster.
+  c.request(&Request::RoomUpdate {
+    thread: r.clone(),
+    add: Vec::new(),
+    remove: vec!["opus".into()],
+    mute: Vec::new(),
+    unmute: Vec::new(),
+    mode: None,
+    hop_cap: None,
+  })
+  .await
+  .unwrap();
+
+  // Detach a child reporting to opus_t -> wakes opus_t with a report.
+  c.request(&Request::Detach {
+    goal: "Report to removed participant".into(),
+    model: Some("anthropic/claude-haiku-5-5".into()),
+    repo: None,
+    cwd: None,
+    parent: Some(opus_t.clone()),
+    budget_usd: None,
+    budget_tokens: None,
+    budget_minutes: None,
+    max_steps: None,
+    global: false,
+    node: None,
+    context: None,
+    no_tools: true,
+    tools: Vec::new(),
+    skills: Vec::new(),
+    keep: false,
+    memory: false,
+    read_only: false,
+    scopes: Vec::new(),
+    ttl_secs: None,
+  })
+  .await
+  .unwrap();
+
+  let mut done = false;
+  for _ in 0..200 {
+    let (es, _) = entries(&mut c, &opus_t).await;
+    if es.iter().any(|e| e["text"] == "Removed report done.") {
+      done = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  assert!(done, "removed participant report-woken turn finished");
+  assert!(
+    questions(&node.home).is_empty(),
+    "removed room participant must not raise approval questions: {:?}",
+    questions(&node.home)
+  );
+  assert!(found(&node.data, "removed-report.txt").is_none());
+  assert!(
+    of(&seen, "plain").iter().any(|b| b
+      .to_string()
+      .contains("this thread is read-only: write_file is refused")),
+    "expected read-only refusal for removed participant: {:?}",
+    of(&seen, "plain")
+  );
+  node.stop().await;
+}

@@ -506,6 +506,11 @@ pub(crate) async fn tool(
         let mut kept = None;
         if inherited
           && spec.tools
+          && !crate::profile::is_untrusted(
+            &s.state().index.lock().expect("index lock"),
+            &thread,
+            &[],
+          )
           && let Some((ask, approver)) = &room
         {
           if ask.lifted() {

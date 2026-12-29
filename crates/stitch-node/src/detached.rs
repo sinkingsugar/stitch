@@ -4262,13 +4262,26 @@ pub(crate) fn try_turn_with(
             selection.user = user_turn.clone();
             let context = s.context(&place, start.as_deref(), &selection, Some(&thread));
             let read_only = s.read_only(&thread);
-            // A room's turn relayed here by the node that runs the room: a
-            // read-only participant asks the user (in the room) what the
-            // mode refuses, as one whose room runs here does (design §2.27).
-            let room_ask = room_turn
-              .as_ref()
-              .filter(|_| read_only)
-              .and_then(|p| crate::rooms::relayed_ask(&state.index.lock().expect("index lock"), p));
+            let untrusted = crate::profile::is_untrusted(
+              &state.index.lock().expect("index lock"),
+              &thread,
+              &selection.profiles,
+            );
+            // A read-only room participant asks the user (in the room) what the
+            // mode refuses in its room turns (relayed here) and in turns woken
+            // by a spawned thread's report whose reply goes to the room — never
+            // in untrusted, scheduled or event-started turns (design §2.27).
+            let room_ask = if read_only && !untrusted {
+              if let Some(p) = room_turn.as_ref() {
+                crate::rooms::relayed_ask(&state.index.lock().expect("index lock"), p)
+              } else if woken_by_reports && to_room.is_some() {
+                crate::rooms::participant_ask(&s, &thread)
+              } else {
+                None
+              }
+            } else {
+              None
+            };
             let tools = tools_for_room(
               &s,
               &root,
