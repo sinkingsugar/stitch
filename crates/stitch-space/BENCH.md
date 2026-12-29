@@ -57,9 +57,27 @@ A new member's node takes the whole space from one that has it: the statements, 
 - **Peak memory grows with the join** because all the headers are one batch here, held until its end. A node should join in batches of a log or of some thousands of headers: nothing in the store asks for one batch.
 - **After a flooder was removed** (a member who added a quarter again to the space in one log, removed with the pins of before): the newcomer is still handed the flood's headers, 8 MiB of them at 200k, because they are the only proof of the pinned entry below them (READINGS.md 48); none of its payloads. They are judged (refused, past the pins) and kept.
 
+### The roster at the bound of one admin
+
+```
+cargo test -p stitch-space --release --test flood -- --ignored --nocapture
+```
+
+One admin's 16,384 statements (the bound of a signer), evaluated with every signature already remembered, on the same machine (2026-12-29, loaded):
+
+| shape | before | after |
+|---|---|---|
+| a chain of roster heads, each on the one before | 2.7 s | 0.65 s |
+| a ladder of them, each on the two before | 3.0 s | 0.65 s |
+| revocations under one head | 0.22 s | 0.22 s |
+
+- Before, every authority entry made a pass over the history before it (quadratic). Now an entry whose parents are one line (always so with one parent) takes its admins from the last of them. A history of true merges (each entry on two heads neither of which is the other's ancestor) still costs a pass each.
+- What is left of the 0.65 s is in proportion to the entries: a bit set of ancestors per entry (33 MiB at this size, which a copy of the roster also copies: 7 ms), and the 0.22 s every 16,384 statements cost (decoding, and the hash each remembered signature check is found by).
+- A route no longer evaluates anything (READINGS.md 60).
+
 ### Where it still judges whole
 
-- A log that pins bound (its member removed or departed, its device revoked) is judged whole whenever anything of it changes.
+- A log that pins bound (its member removed or departed, its device revoked) is judged whole when its basis in the roster changes, or when an entry a pin names arrives or changes its place; otherwise from the seq touched, like any other (since the review).
 - A change of the roster judges whole the logs whose basis changed, and, when what the space's acts are judged by changed (heads, admins, admissions, demotions, the founder's pins), every standing act of the space.
 - In the order test's histories (72 histories, 432 deliveries, 6,442 batches, small logs full of pins and roster changes): 6,707 logs judged whole against 1,851 from a seq, and every act of the space judged again after 805 batches. In the 200k space above: 14 logs whole of 214 judged while building, and every act of the space twice.
 - `Store::view()` makes the whole `View` (every header read), and `Store::audit()` makes the view again from the files: both in proportion to the space, neither on any path above.

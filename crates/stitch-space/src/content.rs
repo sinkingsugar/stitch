@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 use crate::envelope::decode_exact;
 use crate::ids::RecordHash;
 
+/// The most files a post names (READINGS.md 59): one that names more is
+/// not a post (kept and served as bytes, not indexed). Each is a row of
+/// a store's index that no limit on content counts.
+pub const MAX_ATTACHMENTS: usize = 32;
+
 /// The only version of `Post`.
 pub const POST_VERSION: u16 = 1;
 
@@ -68,7 +73,9 @@ impl Post {
   /// The post in a payload's bytes, if they are one of this version.
   pub fn decode(bytes: &[u8]) -> Option<Post> {
     match postcard::take_from_bytes::<u16>(bytes) {
-      Ok((POST_VERSION, _)) => decode_exact(bytes).ok(),
+      Ok((POST_VERSION, _)) => decode_exact::<Post>(bytes)
+        .ok()
+        .filter(|p| p.attachments.len() <= MAX_ATTACHMENTS),
       _ => None,
     }
   }

@@ -110,14 +110,11 @@ impl Cache {
     self.seen.is_empty()
   }
 
-  /// Whether both signatures of `sig` verify, remembered.
-  pub fn verify(
-    &mut self,
-    bundle: &KeyBundle,
-    domain: &str,
-    body: &[u8],
-    sig: &DualSignature,
-  ) -> bool {
+  /// What a check is remembered by: the key `take_fresh` gives and
+  /// `remember` takes. A plain hash, with no secret in it: whoever keeps
+  /// these where others can write must authenticate them (a store keys
+  /// each with a secret of the node's).
+  pub fn key_of(bundle: &KeyBundle, domain: &str, body: &[u8], sig: &DualSignature) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key("stitch trust verification cache 1");
     h.update(domain.as_bytes());
     h.update(&[0]);
@@ -126,7 +123,18 @@ impl Cache {
     h.update(&(sig.ed25519.len() as u64).to_le_bytes());
     h.update(&sig.ed25519);
     h.update(&sig.ml_dsa_65);
-    let key = *h.finalize().as_bytes();
+    *h.finalize().as_bytes()
+  }
+
+  /// Whether both signatures of `sig` verify, remembered.
+  pub fn verify(
+    &mut self,
+    bundle: &KeyBundle,
+    domain: &str,
+    body: &[u8],
+    sig: &DualSignature,
+  ) -> bool {
+    let key = Cache::key_of(bundle, domain, body, sig);
     if let Some(v) = self.seen.get(&key) {
       return *v;
     }

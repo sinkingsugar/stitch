@@ -61,8 +61,9 @@ CREATE TABLE h (
   act INTEGER,
   content INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX h_log ON h (member, log, seq);
+CREATE INDEX h_log ON h (member, log, seq, hash);
 CREATE INDEX h_prev ON h (prev) WHERE prev IS NOT NULL;
+CREATE INDEX h_st ON h (st);
 CREATE INDEX h_target ON h (target) WHERE target IS NOT NULL;
 CREATE INDEX h_waits_roster ON h (member, log, seq) WHERE st = 15;
 CREATE INDEX h_space_acts ON h (member, log) WHERE kind >= 96 AND kind <= 127;
@@ -151,6 +152,9 @@ fn waiting_of(st: i64) -> Option<Waiting> {
 
 type LogKey = (MemberId, LogId);
 
+/// How many of a log's entries are read at once to be judged.
+const PAGE: usize = 512;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fit {
   In,
@@ -200,6 +204,13 @@ pub struct Changes {
   /// Records still standing whose marks changed otherwise (forked,
   /// disowned, whether an act counts).
   pub marked: Vec<RecordHash>,
+  /// Records of a kind of no class (written by a newer version) that are
+  /// now standing, and were not: kept so the chain holds, no effect.
+  pub carried: Vec<RecordHash>,
+  /// Records standing before, whose payload came since (a store's to
+  /// say: `Store::batch`, `Store::take_changes`). What derives from the
+  /// bytes (memory, a client's page) reads them now.
+  pub arrived: Vec<RecordHash>,
 }
 
 impl Changes {
@@ -234,6 +245,8 @@ impl Changes {
     for (mine, theirs) in [
       (&mut self.acts, other.acts),
       (&mut self.marked, other.marked),
+      (&mut self.carried, other.carried),
+      (&mut self.arrived, other.arrived),
     ] {
       let have: HashSet<RecordHash> = mine.iter().copied().collect();
       mine.extend(theirs.into_iter().filter(|h| !have.contains(h)));
@@ -258,6 +271,9 @@ pub struct Work {
   pub acts: u64,
   /// Batches after which every act of the space was judged again.
   pub all_space_acts: u64,
+  /// Pages of a log's entries read to judge them (512 entries each): in
+  /// proportion to the entries judged, never to their seqs.
+  pub pages: u64,
 }
 
 /// A standing entry as a scan or the acts read it.
@@ -272,6 +288,17 @@ struct Row {
   st: i64,
   own: i64,
   forked: bool,
+}
+
+/// A row as the acts read it.
+struct Act {
+  row: Row,
+  key: LogKey,
+  kind: u16,
+  target: Option<RecordHash>,
+  newer: bool,
+  act: Option<i64>,
+  content: i64,
 }
 
 /// What a touched row was before the batch.
@@ -308,13 +335,15 @@ impl Run {
   }
 }
 
+pub(crate) type PinTips = HashMap<RecordHash, BTreeSet<LogKey>>;
+
 /// The view of one space, kept.
 pub struct Engine {
   db: Connection,
   space: SpaceId,
   roster: SpaceRoster,
   /// Every entry a pin of the roster names, with the logs it bounds.
-  tips: HashMap<RecordHash, BTreeSet<LogKey>>,
+  tips: PinTips,
   work: Work,
 }
 
@@ -352,6 +381,34 @@ impl Engine {
 
   pub fn work(&self) -> Work {
     self.work
+  }
+
+  /// What is held in memory of the roster the tables are judged under,
+  /// and the work done: for a store whose batch may not end.
+  pub(crate) fn held(&self) -> (SpaceRoster, PinTips) {
+    (self.roster.clone(), self.tips.clone())
+  }
+
+  /// Back to a `mark` (the tables are the caller's to roll back).
+  pub(crate) fn back_to(&mut self, mark: Option<(SpaceRoster, PinTips)>, work: Work) {
+    if let Some((roster, tips)) = mark {
+      self.roster = roster;
+      self.tips = tips;
+    }
+    self.work = work;
+  }
+
+  /// A route changed in the roster the tables are judged under
+  /// (`SpaceRoster::set_route`): nothing is judged by a route.
+  pub(crate) fn set_route(
+    &mut self,
+    key: &LogKey,
+    old: &[Hash],
+    new: Hash,
+    device: stitch_sig::KeyId,
+    hint: crate::trust::RouteHint,
+  ) {
+    self.roster.set_route(key, old, new, device, hint);
   }
 
   /// Takes `roster` as the one the tables were last judged under, with no
@@ -489,6 +546,8 @@ impl Engine {
             h.kind,
             kind::POST
               | kind::ATTEMPT
+              | kind::THREAD
+              | kind::MESSAGE
               | kind::WITHDRAW
               | kind::PROJECT
               | kind::DESIGNATE
@@ -580,6 +639,7 @@ impl Engine {
     self.work.entries += w.entries;
     self.work.acts += w.acts;
     self.work.all_space_acts += w.all_space_acts;
+    self.work.pages += w.pages;
     Ok(changes)
   }
 
@@ -664,7 +724,10 @@ impl Engine {
         .db
         .prepare_cached("UPDATE h SET covered = 1 WHERE id = ?1")?
         .execute(params![row.id])?;
-      low = Some(row.seq as i64);
+      // The lowest, not the last: a `prev` may name a higher seq (a link
+      // that does not hold), and the entry below is still to be judged.
+      let seq = row.seq as i64;
+      low = Some(low.map_or(seq, |l: i64| l.min(seq)));
       at = row.prev;
     }
     Ok(low)
@@ -734,15 +797,17 @@ impl Engine {
     if !self.exists(&key)? {
       return Ok(());
     }
-    let basis = self.roster.basis(&key);
     let devices: Vec<KeyBundle> = self
       .roster
       .logs
       .get(&key)
       .map_or(vec![], |l| l.devices.clone());
-    // A log pins bound is judged whole: a pin's place decides entries
-    // below it.
-    let whole = run.whole.contains(&key) || basis.pinned() || devices.is_empty();
+    // Whole when its basis in the roster changed, or an entry a pin
+    // names came (`run.whole`). A log pins bound is otherwise judged
+    // from the seq touched, like any other: what is below keeps its
+    // place, unless a pinned entry's own place changes, which `place`
+    // says.
+    let whole = run.whole.contains(&key) || devices.is_empty();
     let mut from = if whole {
       Some(i64::MIN)
     } else {
@@ -811,18 +876,24 @@ impl Engine {
     } else {
       run.work.logs_from_seq += 1;
     }
-    self.place(&key, from, !devices.is_empty(), run)?;
-    self.stand(&key, from, run)
+    let pin_moved = self.place(&key, from, !devices.is_empty(), run)?;
+    // A pinned entry placed, or no longer: the entries below it are
+    // within the pin or not by that.
+    self.stand(&key, if pin_moved { i64::MIN } else { from }, run)
   }
 
-  /// The entries of a log with seq in `[a, b)`, by seq.
-  fn rows(&self, key: &LogKey, a: i64, b: i64, placed: bool) -> Result<Vec<Row>> {
-    let mut q = self.db.prepare_cached(
-      "SELECT id, hash, seq, prev, roster, covered, placed, st, own, forked FROM h
-       WHERE member = ?1 AND log = ?2 AND seq >= ?3 AND seq < ?4 AND placed >= ?5
-       ORDER BY seq, hash",
-    )?;
-    let rows = q.query_map(params![key.0.0, key.1.0, a, b, placed as i64], |r| {
+  /// A page of a log's entries, by seq then hash: from `from` on, or
+  /// after the entry `after` (the last of the page before). Always over
+  /// the rows held, never over the seqs between them: a seq is its
+  /// header's word, and may be anything up to `MAX_SEQ`.
+  fn page(
+    &self,
+    key: &LogKey,
+    from: i64,
+    after: Option<(i64, RecordHash)>,
+    placed: bool,
+  ) -> Result<Vec<Row>> {
+    let read = |r: &rusqlite::Row| {
       Ok(Row {
         id: r.get(0)?,
         hash: RecordHash(r.get(1)?),
@@ -835,20 +906,44 @@ impl Engine {
         own: r.get(8)?,
         forked: r.get(9)?,
       })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let rows = match after {
+      None => self
+        .db
+        .prepare_cached(
+          "SELECT id, hash, seq, prev, roster, covered, placed, st, own, forked FROM h INDEXED BY h_log
+           WHERE member = ?1 AND log = ?2 AND seq >= ?3 AND placed >= ?4
+           ORDER BY seq, hash LIMIT ?5",
+        )?
+        .query_map(
+          params![key.0.0, key.1.0, from, placed as i64, PAGE as i64],
+          read,
+        )?
+        .collect::<rusqlite::Result<_>>()?,
+      Some((seq, hash)) => self
+        .db
+        .prepare_cached(
+          "SELECT id, hash, seq, prev, roster, covered, placed, st, own, forked FROM h INDEXED BY h_log
+           WHERE member = ?1 AND log = ?2 AND (seq, hash) > (?3, ?4) AND placed >= ?5
+           ORDER BY seq, hash LIMIT ?6",
+        )?
+        .query_map(
+          params![key.0.0, key.1.0, seq, hash.0, placed as i64, PAGE as i64],
+          read,
+        )?
+        .collect::<rusqlite::Result<_>>()?,
+    };
+    Ok(rows)
   }
 
-  fn seq_bounds(&self, key: &LogKey, from: i64) -> Result<Option<(i64, i64)>> {
-    let (low, high): (Option<i64>, Option<i64>) = self
-      .db
-      .prepare_cached(
-        "SELECT min(seq), max(seq) FROM h WHERE member = ?1 AND log = ?2 AND seq >= ?3",
-      )?
-      .query_row(params![key.0.0, key.1.0, from], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-      })?;
-    Ok(low.zip(high))
+  /// The lowest seq held of a log at or above `from`.
+  fn lowest(&self, key: &LogKey, from: i64) -> Result<Option<i64>> {
+    Ok(
+      self
+        .db
+        .prepare_cached("SELECT min(seq) FROM h WHERE member = ?1 AND log = ?2 AND seq >= ?3")?
+        .query_row(params![key.0.0, key.1.0, from], |r| r.get(0))?,
+    )
   }
 
   /// What the row was before this batch, kept at its first change.
@@ -875,19 +970,19 @@ impl Engine {
 
   /// Step 2 of the view for a log, from a seq: which covered entries are
   /// chained to 0.
-  fn place(&self, key: &LogKey, from: i64, delegated: bool, run: &mut Run) -> Result<()> {
-    const SPAN: i64 = 512;
-    let Some((low, high)) = self.seq_bounds(key, from)? else {
-      return Ok(());
-    };
+  fn place(&self, key: &LogKey, from: i64, delegated: bool, run: &mut Run) -> Result<bool> {
+    let mut pin_moved = false;
     // The entries one seq below: hash -> (placed, where).
     let mut below: HashMap<RecordHash, (bool, i64)> = HashMap::new();
     let mut level: HashMap<RecordHash, (bool, i64)> = HashMap::new();
     let mut at_seq: Option<u64> = None;
-    let mut a = low;
+    let mut after = None;
     loop {
-      let b = a.saturating_add(SPAN);
-      for row in self.rows(key, a, b, false)? {
+      run.work.pages += 1;
+      let rows = self.page(key, from, after, false)?;
+      let last = rows.len() < PAGE;
+      after = rows.last().map(|r| (r.seq as i64, r.hash)).or(after);
+      for row in rows {
         if at_seq != Some(row.seq) {
           below = if at_seq.and_then(|s| s.checked_add(1)) == Some(row.seq) {
             std::mem::take(&mut level)
@@ -933,6 +1028,7 @@ impl Engine {
         if placed != row.placed && self.tips.contains_key(&row.hash) {
           // A pin's entry moved: this log's acts are within it or not.
           run.act_logs.insert(*key);
+          pin_moved = true;
         }
         if placed {
           if !row.placed {
@@ -955,12 +1051,11 @@ impl Engine {
             .execute(params![row.id, st])?;
         }
       }
-      if b > high {
+      if last {
         break;
       }
-      a = b;
     }
-    Ok(())
+    Ok(pin_moved)
   }
 
   /// Whether `entry`, placed in `key` at `seq`, is the pinned `tip` or an
@@ -1056,8 +1151,7 @@ impl Engine {
 
   /// Steps 3 to 6 of the view for a log's placed entries, from a seq.
   fn stand(&self, key: &LogKey, from: i64, run: &mut Run) -> Result<()> {
-    const SPAN: i64 = 512;
-    let Some((low, high)) = self.seq_bounds(key, from)? else {
+    let Some(low) = self.lowest(key, from)? else {
       return Ok(());
     };
     let roster = &self.roster;
@@ -1085,10 +1179,21 @@ impl Engine {
     let mut heads: HashMap<Hash, (bool, bool)> = HashMap::new();
     // The entries one seq below: hash -> (stands or waits, roster).
     let mut below: HashMap<RecordHash, (Option<bool>, Hash)> = HashMap::new();
-    let mut a = low;
+    // A page may end inside a seq (a fork of many branches): its last
+    // seq is held over, and judged with the rest of it.
+    let mut carry: Vec<Row> = Vec::new();
+    let mut after = None;
     loop {
-      let b = a.saturating_add(SPAN);
-      let rows = self.rows(key, a, b, true)?;
+      run.work.pages += 1;
+      let page = self.page(key, from, after, true)?;
+      let last = page.len() < PAGE;
+      after = page.last().map(|r| (r.seq as i64, r.hash)).or(after);
+      let mut rows = std::mem::take(&mut carry);
+      rows.extend(page);
+      if !last && let Some(s) = rows.last().map(|r| r.seq) {
+        let whole = rows.iter().rposition(|r| r.seq != s).map_or(0, |i| i + 1);
+        carry = rows.split_off(whole);
+      }
       let mut i = 0;
       while i < rows.len() {
         let seq = rows[i].seq;
@@ -1138,10 +1243,9 @@ impl Engine {
         below = level;
         i += n;
       }
-      if b > high {
+      if last {
         break;
       }
-      a = b;
     }
     if forks_at != kept {
       self
@@ -1228,65 +1332,10 @@ impl Engine {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
   }
 
-  /// Whose word counts, for what a batch could have changed of it.
-  fn judge_acts(&self, run: &mut Run) -> Result<()> {
-    let mut start: BTreeSet<i64> = run.changed.clone();
-    if run.all_space_acts {
-      run.work.all_space_acts += 1;
-      let mut q = self
-        .db
-        .prepare_cached("SELECT id FROM h WHERE kind >= 96 AND kind <= 127 AND st = 0")?;
-      for id in q.query_map([], |r| r.get(0))? {
-        start.insert(id?);
-      }
-    } else {
-      for key in &run.act_logs {
-        let mut q = self.db.prepare_cached(
-          "SELECT id FROM h WHERE member = ?1 AND log = ?2 AND kind >= 96 AND kind <= 127 AND st = 0",
-        )?;
-        for id in q.query_map(params![key.0.0, key.1.0], |r| r.get(0))? {
-          start.insert(id?);
-        }
-      }
-    }
-    if start.is_empty() {
-      return Ok(());
-    }
-    // Two steps up along `target`, then two down: a restore names a
-    // withdrawal, which names a contribution.
-    let up = "SELECT t.id FROM h x JOIN h t ON t.hash = x.target WHERE x.id = ?1";
-    let down = "SELECT a.id FROM h x JOIN h a INDEXED BY h_target ON a.target = x.hash WHERE x.id = ?1 AND a.st = 0";
-    let mut all = start.clone();
-    let mut edge: Vec<i64> = start.into_iter().collect();
-    for sql in [up, up, down, down] {
-      if sql == down && edge.len() < all.len() {
-        // Down from everything found going up, once.
-        edge = all.iter().copied().collect();
-      }
-      let mut next = Vec::new();
-      for id in &edge {
-        for found in self.ids(sql, id)? {
-          if all.insert(found) {
-            next.push(found);
-          }
-        }
-      }
-      edge = next;
-    }
-    run.work.acts += all.len() as u64;
-
-    struct Act {
-      row: Row,
-      key: LogKey,
-      kind: u16,
-      target: Option<RecordHash>,
-      newer: bool,
-      act: Option<i64>,
-      content: i64,
-    }
-    let mut acts: Vec<Act> = Vec::with_capacity(all.len());
-    for id in &all {
-      let a = self
+  /// A row as the acts read it.
+  fn act_row(&self, id: i64) -> Result<Option<Act>> {
+    Ok(
+      self
         .db
         .prepare_cached(
           "SELECT hash, member, log, seq, roster, kind, target, newer, st, own, forked, act, content
@@ -1301,7 +1350,7 @@ impl Engine {
             act: r.get(11)?,
             content: r.get(12)?,
             row: Row {
-              id: *id,
+              id,
               hash: RecordHash(r.get(0)?),
               seq: r.get::<_, i64>(3)? as u64,
               prev: None,
@@ -1314,14 +1363,126 @@ impl Engine {
             },
           })
         })
-        .optional()?;
-      acts.extend(a);
+        .optional()?,
+    )
+  }
+
+  /// The row of a header held, by its hash.
+  fn id_of(&self, hash: &RecordHash) -> Result<Option<i64>> {
+    Ok(
+      self
+        .db
+        .prepare_cached("SELECT id FROM h WHERE hash = ?1 AND dec = 0")?
+        .query_row(params![hash.0], |r| r.get(0))
+        .optional()?,
+    )
+  }
+
+  /// Whose word counts, for what a batch could have changed of it.
+  ///
+  /// An act is judged again when it is what changed (it came, fell, or is
+  /// owned otherwise), when what it names changed its standing, or when
+  /// the fact that decides it did: for an erasure by someone who is not
+  /// an admin, a withdrawal of its target that counts; for a restore, the
+  /// withdrawal it names. Not because another act names the same record:
+  /// a record a thousand acts name costs each new one itself.
+  fn judge_acts(&self, run: &mut Run) -> Result<()> {
+    // Acts to judge; contributions whose content is to be made again.
+    let mut judge: BTreeSet<i64> = BTreeSet::new();
+    let mut contents: BTreeSet<i64> = BTreeSet::new();
+    // Withdrawals whose word changed (came, fell, counts or no longer).
+    let mut turned: Vec<(RecordHash, Option<RecordHash>)> = Vec::new();
+    let naming = "SELECT id FROM h INDEXED BY h_target WHERE target = ?1 AND st = 0";
+    // What an act that changed makes of what it names.
+    let touches = |e: &Engine, a: &Act, contents: &mut BTreeSet<i64>| -> Result<()> {
+      let Some(t) = a.target else {
+        return Ok(());
+      };
+      let Some(tid) = e.id_of(&t)? else {
+        return Ok(());
+      };
+      contents.insert(tid);
+      if a.kind == kind::RESTORE
+        && let Some(w) = e.act_row(tid)?
+        && let Some(of) = w.target
+        && let Some(id) = e.id_of(&of)?
+      {
+        contents.insert(id);
+      }
+      Ok(())
+    };
+    for id in run.changed.clone() {
+      let Some(a) = self.act_row(id)? else {
+        continue;
+      };
+      let class = KindClass::of(a.kind);
+      if class == KindClass::Contribution {
+        contents.insert(id);
+      }
+      if class.acts() {
+        judge.insert(id);
+        touches(self, &a, &mut contents)?;
+        if a.kind == kind::WITHDRAW {
+          turned.push((a.row.hash, a.target));
+        }
+      }
+      // What names it: judged by whether it stands, and whose it is.
+      for found in self.ids(naming, &a.row.hash.0)? {
+        judge.insert(found);
+      }
+    }
+    if run.all_space_acts {
+      run.work.all_space_acts += 1;
+      let mut q = self
+        .db
+        .prepare_cached("SELECT id FROM h WHERE kind >= 96 AND kind <= 127 AND st = 0")?;
+      for id in q.query_map([], |r| r.get(0))? {
+        judge.insert(id?);
+      }
+    } else {
+      for key in &run.act_logs {
+        let mut q = self.db.prepare_cached(
+          "SELECT id FROM h WHERE member = ?1 AND log = ?2 AND kind >= 96 AND kind <= 127 AND st = 0",
+        )?;
+        for id in q.query_map(params![key.0.0, key.1.0], |r| r.get(0))? {
+          judge.insert(id?);
+        }
+      }
+    }
+    if judge.is_empty() && contents.is_empty() {
+      return Ok(());
     }
     let mut memo = HashMap::new();
+    let mut judged = 0u64;
     // The author's acts and the space's plain ones first; then erasures
     // and restores, which read them.
     for later in [false, true] {
-      for a in &acts {
+      if later {
+        // What a withdrawal that turned decides: the erasures of its
+        // target, the restores of it.
+        for (w, t) in std::mem::take(&mut turned) {
+          for found in self.ids(
+            "SELECT id FROM h INDEXED BY h_target WHERE target = ?1 AND kind = 99 AND st = 0",
+            &w.0,
+          )? {
+            judge.insert(found);
+          }
+          let Some(t) = t else {
+            continue;
+          };
+          for found in self.ids(
+            "SELECT id FROM h INDEXED BY h_target WHERE target = ?1 AND kind = 98 AND st = 0",
+            &t.0,
+          )? {
+            judge.insert(found);
+          }
+          contents.extend(self.id_of(&t)?);
+        }
+      }
+      for id in judge.clone() {
+        let Some(a) = self.act_row(id)? else {
+          continue;
+        };
         let class = KindClass::of(a.kind);
         if a.row.st != STANDS || !class.acts() {
           continue;
@@ -1333,6 +1494,7 @@ impl Engine {
         if waits != later {
           continue;
         }
+        judged += 1;
         let mark = self.mark(a.kind, a.target, a.newer, &a.key, &a.row, &mut memo)?;
         let code = Some(act_code(mark));
         if a.act != code {
@@ -1341,11 +1503,19 @@ impl Engine {
             .db
             .prepare_cached("UPDATE h SET act = ?2 WHERE id = ?1")?
             .execute(params![a.row.id, code])?;
+          touches(self, &a, &mut contents)?;
+          if a.kind == kind::WITHDRAW && (a.act == Some(COUNTS)) != (code == Some(COUNTS)) {
+            turned.push((a.row.hash, a.target));
+          }
         }
       }
     }
+    run.work.acts += judged + contents.len() as u64;
     // What is hidden and what is erased. An erasure wins over a restore.
-    for a in &acts {
+    for id in contents {
+      let Some(a) = self.act_row(id)? else {
+        continue;
+      };
       if a.row.st != STANDS || KindClass::of(a.kind) != KindClass::Contribution {
         continue;
       }
@@ -1538,8 +1708,10 @@ impl Engine {
       } else if !contribution {
         if stood {
           changes.marked.push(hash);
-        } else {
+        } else if KindClass::of(k as u16).acts() {
           changes.acts.push(hash);
+        } else {
+          changes.carried.push(hash);
         }
       } else if now.content == ERASED && !(stood && was.content == ERASED) {
         changes.erased.push(hash);
@@ -1565,6 +1737,27 @@ impl Engine {
         .prepare_cached("SELECT bytes, dec, prev FROM h WHERE hash = ?1")?
         .query_row(params![hash.0], |r| {
           Ok((r.get(0)?, r.get::<_, i64>(1)? == DEC_OK, h32(r.get(2)?)))
+        })
+        .optional()?,
+    )
+  }
+
+  /// A header held that decoded as one of this space: its log, its seq
+  /// and its `prev`.
+  pub(crate) fn place_of(
+    &self,
+    hash: &RecordHash,
+  ) -> Result<Option<(LogKey, u64, Option<RecordHash>)>> {
+    Ok(
+      self
+        .db
+        .prepare_cached("SELECT member, log, seq, prev FROM h WHERE hash = ?1 AND dec = 0")?
+        .query_row(params![hash.0], |r| {
+          Ok((
+            (MemberId(r.get(0)?), LogId(r.get(1)?)),
+            r.get::<_, i64>(2)? as u64,
+            h32(r.get(3)?),
+          ))
         })
         .optional()?,
     )
@@ -1695,21 +1888,25 @@ impl Engine {
     Ok(row.map(|(bytes, dec, st)| back(&bytes, dec, st)))
   }
 
-  /// How many records stand, wait and are refused.
+  /// How many records stand, wait and are refused: one pass over an
+  /// index of where each entry is, not over the headers.
   pub fn counts(&self) -> Result<(u64, u64, u64)> {
-    let n = |sql: &str| -> Result<u64> {
-      Ok(
-        self
-          .db
-          .prepare_cached(sql)?
-          .query_row([], |r| r.get::<_, i64>(0))? as u64,
-      )
-    };
-    Ok((
-      n("SELECT count(*) FROM h WHERE st = 0")?,
-      n("SELECT count(*) FROM h WHERE st >= 10 AND st < 20")?,
-      n("SELECT count(*) FROM h WHERE st >= 20")?,
-    ))
+    let mut q = self
+      .db
+      .prepare_cached("SELECT st, count(*) FROM h INDEXED BY h_st GROUP BY st")?;
+    let rows = q.query_map([], |r| {
+      Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64))
+    })?;
+    let mut out = (0, 0, 0);
+    for row in rows {
+      let (st, n) = row?;
+      match st {
+        STANDS => out.0 += n,
+        10..20 => out.1 += n,
+        _ => out.2 += n,
+      }
+    }
+    Ok(out)
   }
 
   /// The whole view, in memory: what `view::view` gives of all that was

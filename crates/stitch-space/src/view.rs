@@ -472,6 +472,8 @@ pub fn view_with(
         h.kind,
         kind::POST
           | kind::ATTEMPT
+          | kind::THREAD
+          | kind::MESSAGE
           | kind::WITHDRAW
           | kind::PROJECT
           | kind::DESIGNATE

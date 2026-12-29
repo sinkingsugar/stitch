@@ -238,17 +238,6 @@ pub(crate) struct Basis {
   under: Vec<Hash>,
 }
 
-impl Basis {
-  /// Pins bound which of the log's entries stand or are owned.
-  pub(crate) fn pinned(&self) -> bool {
-    !self.revoked.is_empty()
-      || self
-        .member
-        .as_ref()
-        .is_some_and(|(cuts, disowns)| !cuts.is_empty() || !disowns.is_empty())
-  }
-}
-
 /// The power to make the space's acts at a roster head: each path with the
 /// pin sets an entry must be within for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -315,13 +304,11 @@ impl SpaceRoster {
         .flatten()
         .map(|a| a.auth)
         .collect();
-      self
-        .history
-        .index
-        .iter()
-        .filter(|(_, i)| at.contains(i))
-        .map(|(h, _)| *h)
-        .collect()
+      // By the entries' own hashes: nothing here is in proportion to
+      // the roster's history.
+      let mut under: Vec<Hash> = at.iter().map(|i| self.history.hashes[*i]).collect();
+      under.sort();
+      under
     };
     Basis {
       devices: log.map_or(vec![], |l| l.devices.iter().map(|d| d.key_id()).collect()),
@@ -378,6 +365,31 @@ impl SpaceRoster {
       }
     }
     out
+  }
+
+  /// Takes the route statement `new` (signed by `device`, verified by the
+  /// caller) as its log's, in place of `old`: what `evaluate` gives of
+  /// the same statements with `new` for `old`, when `new` is the newer.
+  /// A route grants nothing and bounds nothing, so a store need not
+  /// evaluate the roster again for one.
+  pub(crate) fn set_route(
+    &mut self,
+    key: &(MemberId, LogId),
+    old: &[Hash],
+    new: Hash,
+    device: KeyId,
+    hint: RouteHint,
+  ) {
+    for h in old {
+      self.used.remove(h);
+      self.counted.remove(h);
+      self.rejected.remove(h);
+    }
+    self.used.insert(new);
+    self.counted.insert(new, BTreeSet::from([device]));
+    if let Some(log) = self.logs.get_mut(key) {
+      log.route = Some(hint);
+    }
   }
 
   /// The member a key signs for: their own key, or a device of a log of
@@ -951,7 +963,21 @@ fn build_chain<'a>(
     for &q in &parents {
       history.union(&chain.entries[q].anc);
     }
-    let (astar, settled) = chain.astar(&history);
+    // One parent that has every other as an ancestor (always so for an
+    // entry of one parent): the history is that parent's, its one head,
+    // and `astar` of it is that entry's admins, the latest settled entry
+    // being it. What `astar` would give, without a pass over the history
+    // for every entry of a long chain.
+    let top = parents
+      .iter()
+      .copied()
+      .find(|p| parents.iter().all(|q| chain.le(*q, *p)));
+    let (astar, settled) = match top {
+      Some(p) => (chain.entries[p].admins.clone(), vec![p]),
+      None => chain.astar(&history),
+    };
+    // (Held against the pass it stands for wherever the tests run.)
+    debug_assert!(top.is_none() || chain.astar(&history) == (astar.clone(), settled.clone()));
     let settled = match settled.as_slice() {
       [one] => Some(&chain.entries[*one].admins),
       _ => None,
@@ -1021,6 +1047,8 @@ struct Adm {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct History {
   index: BTreeMap<Hash, usize>,
+  /// The entries' hashes, by index.
+  hashes: Vec<Hash>,
   anc: Vec<Bits>,
   admins: Vec<BTreeSet<MemberId>>,
   /// Per member: the entries that dropped them from the admins, with the
@@ -1525,6 +1553,15 @@ pub fn evaluate_with<'s>(
     let Some(log) = logs.get_mut(&(r.member, r.log)) else {
       continue;
     };
+    // A route grants nothing, and nobody who left or was removed has one
+    // kept for them.
+    if members
+      .get(&r.member)
+      .is_some_and(|m| m.status != Status::Member)
+    {
+      rejected.insert(*h, "its member is not in the space".into());
+      continue;
+    }
     let Some(device) = log.devices.iter().find(|d| p.signed_by(d, cache)) else {
       rejected.insert(*h, "not signed by a device of its log".into());
       continue;
@@ -1622,6 +1659,7 @@ pub fn evaluate_with<'s>(
       .enumerate()
       .map(|(i, e)| (e.hash, i))
       .collect(),
+    hashes: chain.entries.iter().map(|e| e.hash).collect(),
     anc: chain.entries.iter().map(|e| e.anc.clone()).collect(),
     admins: admins_at,
     demotions,
