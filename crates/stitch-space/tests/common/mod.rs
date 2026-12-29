@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use stitch_space::engine::{Changes, Engine};
 use stitch_space::statement::{
   Admin, Admission, Authority, DeviceReason, ReissuedBatch, ReissuedMember, VERSION,
 };
@@ -73,11 +74,7 @@ impl Bag {
   /// The view of what is held. Signature checks are remembered across
   /// every view of a test binary: the views are the same without.
   pub fn view(&self, space: &SpaceId) -> View {
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let mut cache = CACHE
-      .get_or_init(|| Mutex::new(Cache::default()))
-      .lock()
-      .unwrap_or_else(|e| e.into_inner());
+    let mut cache = cache();
     view_with(
       space,
       &self.statements,
@@ -88,6 +85,97 @@ impl Bag {
     )
     .expect("within the limits")
   }
+}
+
+/// The signature checks of a test binary.
+pub fn cache() -> std::sync::MutexGuard<'static, Cache> {
+  static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+  CACHE
+    .get_or_init(|| Mutex::new(Cache::default()))
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The incremental engine, fed what a bag is fed, to be held against
+/// the view made from scratch (the oracle).
+pub struct Kept {
+  pub engine: Engine,
+  pub fed: usize,
+}
+
+impl Kept {
+  pub fn new(space: &SpaceId) -> Kept {
+    Kept {
+      engine: Engine::in_memory(*space).expect("an engine"),
+      fed: 0,
+    }
+  }
+
+  /// Gives the engine a batch, with the roster of everything delivered
+  /// so far (`oracle`'s), and holds what it keeps against `oracle`.
+  pub fn step<'a>(
+    &mut self,
+    oracle: &View,
+    batch: impl IntoIterator<Item = &'a Item>,
+    what: &str,
+  ) -> Changes {
+    let mut headers = Vec::new();
+    let mut checkpoints = Vec::new();
+    for i in batch {
+      match i {
+        Item::S(_) => {}
+        Item::H(h) => headers.push(h.clone()),
+        Item::C(c) => checkpoints.push(c.clone()),
+      }
+    }
+    let roster = Some(oracle.roster.clone());
+    let changes = self
+      .engine
+      .apply(roster, &headers, &checkpoints, &mut cache())
+      .expect("applied");
+    self.fed += 1;
+    let kept = self.engine.view().expect("a view");
+    if kept != *oracle {
+      panic!("{what}, step {}: {}", self.fed, differ(&kept, oracle));
+    }
+    changes
+  }
+}
+
+/// Where two views part, briefly.
+pub fn differ(kept: &View, oracle: &View) -> String {
+  if kept.roster != oracle.roster {
+    return "the rosters differ".into();
+  }
+  let mut out = String::new();
+  let keys = |v: &View| -> Vec<RecordHash> {
+    let all = v
+      .records
+      .keys()
+      .chain(v.waiting.keys())
+      .chain(v.refused.keys());
+    all.copied().collect()
+  };
+  let mut all = keys(kept);
+  all.extend(keys(oracle));
+  all.sort();
+  all.dedup();
+  for h in all {
+    let of = |v: &View| {
+      format!(
+        "{:?} {:?} {:?} {:?}",
+        v.records.get(&h).map(|r| (r.kind, r.seq)),
+        v.marks.get(&h),
+        v.waiting.get(&h),
+        v.refused.get(&h)
+      )
+    };
+    let (a, b) = (of(kept), of(oracle));
+    if a != b && out.len() < 1500 {
+      out.push_str(&format!("\n  kept:   {a}\n  oracle: {b}"));
+    }
+  }
+  out
 }
 
 /// A log being written, and the device that signs its checkpoints. A

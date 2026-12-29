@@ -50,7 +50,7 @@ use std::fmt;
 use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId};
 
 use crate::envelope::{Checkpoint, decode_exact};
-use crate::ids::{LogId, MemberId, SpaceId};
+use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 use crate::statement::{
   AUTHORITY_ENDORSEMENT, Admission, Authority, Body, Delegation, Departure, DeviceRevocation, Kind,
   MAX_STATEMENT, Pins, ReissuedBatch, Removal, Route, Signed, VERSION,
@@ -197,6 +197,28 @@ impl Log {
   }
 }
 
+/// What a log's entries are judged by, acts aside (`SpaceRoster::basis`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Basis {
+  devices: Vec<KeyId>,
+  revoked: Vec<Pins>,
+  /// The member's removals' and departure's pins; none: not a member.
+  member: Option<(Vec<Pins>, Vec<Pins>)>,
+  /// The roster heads the member was admitted under.
+  under: Vec<Hash>,
+}
+
+impl Basis {
+  /// Pins bound which of the log's entries stand or are owned.
+  pub(crate) fn pinned(&self) -> bool {
+    !self.revoked.is_empty()
+      || self
+        .member
+        .as_ref()
+        .is_some_and(|(cuts, disowns)| !cuts.is_empty() || !disowns.is_empty())
+  }
+}
+
 /// The power to make the space's acts at a roster head: each path with the
 /// pin sets an entry must be within for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -246,6 +268,84 @@ impl SpaceRoster {
   /// A fork left no admin: nothing advances the roster but a recovery.
   pub fn frozen(&self) -> bool {
     !self.heads.is_empty() && self.admins.is_empty()
+  }
+
+  /// What the entries of a log are judged by (acts aside): two rosters
+  /// with the same basis for a log place its entries alike.
+  pub(crate) fn basis(&self, key: &(MemberId, LogId)) -> Basis {
+    let log = self.logs.get(key);
+    let under: Vec<Hash> = {
+      let at: BTreeSet<usize> = self
+        .history
+        .admissions
+        .get(&key.0)
+        .into_iter()
+        .flatten()
+        .map(|a| a.auth)
+        .collect();
+      self
+        .history
+        .index
+        .iter()
+        .filter(|(_, i)| at.contains(i))
+        .map(|(h, _)| *h)
+        .collect()
+    };
+    Basis {
+      devices: log.map_or(vec![], |l| l.devices.iter().map(|d| d.key_id()).collect()),
+      revoked: log.map_or(vec![], |l| l.disowns.clone()),
+      member: self
+        .members
+        .get(&key.0)
+        .map(|m| (m.cuts.clone(), m.disowns.clone())),
+      under,
+    }
+  }
+
+  /// Whether the two know the same roster heads.
+  pub(crate) fn knows_alike(&self, other: &SpaceRoster) -> bool {
+    self.history.index.len() == other.history.index.len()
+      && self.history.index.keys().eq(other.history.index.keys())
+  }
+
+  /// Whether the space's acts count alike under the two.
+  pub(crate) fn acts_alike(&self, other: &SpaceRoster) -> bool {
+    self.heads == other.heads
+      && self.solo == other.solo
+      && self.founder == other.founder
+      && self.history == other.history
+  }
+
+  /// Every pin the roster states, by the entry it names, with the logs
+  /// it bounds.
+  pub(crate) fn pin_tips(&self) -> HashMap<RecordHash, BTreeSet<(MemberId, LogId)>> {
+    let mut out: HashMap<RecordHash, BTreeSet<(MemberId, LogId)>> = HashMap::new();
+    let mut put = |m: &MemberId, sets: &[Pins]| {
+      for (l, tip) in sets.iter().flatten() {
+        out.entry(*tip).or_default().insert((*m, *l));
+      }
+    };
+    for (m, member) in &self.members {
+      put(m, &member.cuts);
+      put(m, &member.disowns);
+    }
+    for ((m, _), log) in &self.logs {
+      put(m, &log.disowns);
+    }
+    if let (Some(f), Some(solo)) = (&self.founder, &self.solo) {
+      put(f, solo);
+    }
+    for (m, list) in &self.history.demotions {
+      for (_, pins) in list {
+        put(m, std::slice::from_ref(pins));
+      }
+    }
+    for (m, list) in &self.history.admissions {
+      for a in list {
+        put(m, &a.pins);
+      }
+    }
+    out
   }
 
   /// Whether `roster` is a valid authority entry held.

@@ -29,6 +29,7 @@
 //! (`tests/graph.rs`).
 
 pub mod content;
+pub mod engine;
 pub mod envelope;
 mod ids;
 pub mod statement;

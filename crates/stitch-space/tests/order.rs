@@ -15,7 +15,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{Bag, Item, Key, LogW, Reissue, World, key};
+use common::{Bag, Item, Kept, Key, LogW, Reissue, World, key};
 use stitch_space::statement::Pins;
 use stitch_space::{
   ActMark, Content, Hash, MemberId, RecordHash, Refused, Signed, Status, View, Waiting, kind,
@@ -735,6 +735,58 @@ fn sane(v: &View) {
   }
 }
 
+/// What a batch is said to have changed is what changed between the two
+/// views, for what a node derives from them.
+fn told(changes: &stitch_space::engine::Changes, before: &View, after: &View) {
+  let shown = |v: &View| -> BTreeSet<RecordHash> { v.visible().map(|(h, _)| *h).collect() };
+  let state = |v: &View, k: fn(&Content) -> bool| -> BTreeSet<RecordHash> {
+    let of = v.marks.iter().filter(|(_, m)| k(&m.content));
+    of.map(|(h, _)| *h).collect()
+  };
+  let set = |l: &Vec<RecordHash>| -> BTreeSet<RecordHash> {
+    let s: BTreeSet<RecordHash> = l.iter().copied().collect();
+    assert_eq!(s.len(), l.len(), "a record told twice");
+    s
+  };
+  let (was, is) = (shown(before), shown(after));
+  assert_eq!(set(&changes.appeared), &is - &was, "appeared");
+  let erased = |c: &Content| matches!(c, Content::Erased { .. });
+  let hidden = |c: &Content| matches!(c, Content::Withdrawn { .. });
+  assert_eq!(
+    set(&changes.erased),
+    &state(after, erased) - &state(before, erased),
+    "erased"
+  );
+  assert_eq!(
+    set(&changes.hidden),
+    &state(after, hidden) - &state(before, hidden),
+    "hidden"
+  );
+  let stood: BTreeSet<RecordHash> = before.records.keys().copied().collect();
+  let stands: BTreeSet<RecordHash> = after.records.keys().copied().collect();
+  assert_eq!(set(&changes.fell), &stood - &stands, "fell");
+  assert_eq!(changes.roster, before.roster != after.roster, "roster");
+  // Everything whose marks differ is told, one way or another.
+  let mut all = set(&changes.marked);
+  all.extend(set(&changes.acts));
+  for l in [&changes.appeared, &changes.hidden, &changes.erased] {
+    all.extend(l.iter().copied());
+  }
+  // (Who hid or erased a record may change with nothing told of the
+  // record itself: the act is what is told.)
+  let plain = |v: &View, h: &RecordHash| {
+    v.marks.get(h).map(|m| {
+      let content = std::mem::discriminant(&m.content);
+      (m.forked, m.disowned, m.newer, m.act, content)
+    })
+  };
+  for h in &stands {
+    if plain(before, h) != plain(after, h) {
+      assert!(all.contains(h), "a change of marks not told");
+    }
+  }
+}
+
 /// What the histories reached, so that a generator gone quiet is noticed.
 #[derive(Default)]
 struct Reached(BTreeSet<&'static str>);
@@ -861,6 +913,8 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
       }
       // Batches: the view is taken after each, as a node would.
       let mut bag = Bag::default();
+      let mut kept = Kept::new(&w.space);
+      let mut before = bag.view(&w.space);
       let mut rest = delivery.as_slice();
       while !rest.is_empty() {
         let n = match rng.below(4) {
@@ -871,17 +925,22 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
         let (batch, after) = rest.split_at(n.min(rest.len()));
         bag.take(batch.iter().copied());
         rest = after;
-        // Not every partial view (their number is what costs): the
-        // last, and some on the way.
-        if rest.is_empty() || rng.chance(25) {
-          let v = bag.view(&w.space);
-          sane(&v);
-          if rest.is_empty() {
-            assert!(
-              v == expected,
-              "seed {seed}, order {order}: the view depends on the delivery"
-            );
-          }
+        // After every batch: the view of what was delivered so far,
+        // made from scratch, and what the engine keeps of it.
+        let v = bag.view(&w.space);
+        sane(&v);
+        let changes = kept.step(
+          &v,
+          batch.iter().copied(),
+          &format!("seed {seed}, order {order}"),
+        );
+        told(&changes, &before, &v);
+        before = v;
+        if rest.is_empty() {
+          assert!(
+            before == expected,
+            "seed {seed}, order {order}: the view depends on the delivery"
+          );
         }
       }
     }
