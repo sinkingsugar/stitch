@@ -8159,6 +8159,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "stitch-space-net"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "data-encoding",
+ "hkdf",
+ "hmac",
+ "iroh",
+ "ml-kem",
+ "noq-proto",
+ "postcard",
+ "rand 0.10.3",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "stitch-sig",
+ "stitch-space",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "stitch-ssh"
 version = "0.1.0"
 dependencies = [
