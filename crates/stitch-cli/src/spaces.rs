@@ -171,7 +171,7 @@ fn print_space(s: &SpaceInfo) {
 
 fn print_preview(p: &Preview) {
   println!(
-    "draft {}: a {} to \"{}\" ({}), as {}",
+    "draft {}: {} to \"{}\" ({}), as {}",
     p.draft,
     p.kind,
     one(&p.destination),
