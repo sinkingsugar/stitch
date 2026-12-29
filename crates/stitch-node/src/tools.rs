@@ -791,6 +791,19 @@ impl NodeTools {
               .collect()
           })
           .unwrap_or_default();
+        // A thread open to a space says to others what it finds: only
+        // what it is pointed at.
+        if scope.is_empty()
+          && let Some(s) = self.shared.upgrade()
+          && crate::spaces::open::is_open(&s, thread)
+        {
+          return Box::pin(async {
+            ToolOutcome::err(
+              "this conversation is open to a space, so the user's memory is not searched from \
+               it: name threads with `scope`, or ask the user for what is missing",
+            )
+          });
+        }
         if scope.is_empty() {
           return Box::pin(self.memory.recall_tool(&self.state, thread, input, None));
         }

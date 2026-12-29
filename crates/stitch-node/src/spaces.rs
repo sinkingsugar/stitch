@@ -1,5 +1,6 @@
 //! Spaces on this node (design §2.38, docs/spaces.md): the user's side of
-//! `stitch-space`; their network is `net`, hiding and erasing `acts`.
+//! `stitch-space`; their network is `net`, hiding and erasing `acts`,
+//! threads the members work on in the open `open`.
 //!
 //! ```text
 //! <data>/spaces/<space>/
@@ -32,8 +33,9 @@
 
 mod acts;
 pub(crate) mod net;
+pub(crate) mod open;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -65,6 +67,7 @@ const HISTORY: &str = "All members, current and future, can read it: the space k
 
 pub use acts::ActPreview;
 pub use net::{Invited, JoinRequest, JoinState, Joining, Synced};
+pub use open::{OpenMessage, OpenRead, OpenThread};
 
 /// The spaces this node keeps open: one store per space, opened once, and
 /// used by one caller at a time, the network's among them (the manager is
@@ -73,6 +76,8 @@ pub use net::{Invited, JoinRequest, JoinState, Joining, Synced};
 pub(crate) struct Spaces {
   manager: Arc<SpaceManager>,
   opening: Mutex<()>,
+  /// This node's threads open to a space, and that space's directory.
+  open: Mutex<HashMap<String, PathBuf>>,
   net: net::Net,
   /// Held over a publication (and a draft's removal).
   publishing: Mutex<()>,
@@ -494,6 +499,8 @@ fn kind_name(k: u16) -> String {
   match k {
     kind::POST => "post".into(),
     kind::ATTEMPT => "attempt".into(),
+    kind::THREAD => "conversation".into(),
+    kind::MESSAGE => "message".into(),
     k => format!("kind {k}"),
   }
 }
@@ -851,7 +858,10 @@ pub(crate) async fn request(s: &Arc<Shared>, op: SpaceOp) -> Result<String> {
     SpaceOp::Sync { space } => line(net::sync(&s.spaces, &place, &space).await?),
     op => {
       let created = matches!(op, SpaceOp::Create { .. });
-      let changes = matches!(op, SpaceOp::Publish { .. } | SpaceOp::Apply { .. });
+      let changes = matches!(
+        op,
+        SpaceOp::Publish { .. } | SpaceOp::Apply { .. } | SpaceOp::Open { .. }
+      );
       let s2 = s.clone();
       let out = tokio::task::spawn_blocking(move || serve(&s2, op))
         .await
@@ -869,7 +879,7 @@ pub(crate) async fn request(s: &Arc<Shared>, op: SpaceOp) -> Result<String> {
 }
 
 /// The operations that are this node's alone.
-fn serve(s: &Shared, op: SpaceOp) -> Result<String> {
+fn serve(s: &Arc<Shared>, op: SpaceOp) -> Result<String> {
   match op {
     SpaceOp::Create { name, as_name } => line(create(s, &name, &as_name)?),
     SpaceOp::List => line(
@@ -929,6 +939,26 @@ fn serve(s: &Shared, op: SpaceOp) -> Result<String> {
       act,
       &record,
       &confirm,
+    )?),
+    SpaceOp::Open {
+      space,
+      thread,
+      history,
+    } => line(open::share(s, &space, &thread, history)?),
+    SpaceOp::Close { thread } => line(open::close(s, &thread)?),
+    SpaceOp::Threads { space } => line(open::threads(&s.spaces, &root(s), &space)?),
+    SpaceOp::Thread {
+      space,
+      thread,
+      from,
+      limit,
+    } => line(open::read(
+      &s.spaces,
+      &root(s),
+      &space,
+      &thread,
+      from,
+      limit.clamp(1, 500),
     )?),
     SpaceOp::Hidden { space } => line(acts::hidden(&s.spaces, &root(s), &space)?),
     SpaceOp::Invite { .. }

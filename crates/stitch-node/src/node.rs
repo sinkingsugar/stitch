@@ -3703,6 +3703,7 @@ async fn start_inner(
       shared.spaces.clone(),
       crate::spaces::place(&shared),
     ));
+    tokio::spawn(crate::spaces::open::follow(Arc::downgrade(&shared)));
   }
   // Apps in a browser on this machine; a node that cannot have its port
   // runs on without. None on an embedded node.
@@ -5790,7 +5791,10 @@ async fn chat_steered(
   // memories recalled for this message unasked.
   let since = jiff::Timestamp::now();
   let note = match thread.as_ref().or(new_id.as_ref()) {
-    Some(t) if !on_device && s.memory.available() && !resuming => {
+    // Nor in a thread open to a space: what it says goes to others.
+    Some(t)
+      if !on_device && s.memory.available() && !resuming && !crate::spaces::open::is_open(s, t) =>
+    {
       let n = match &thread {
         Some(t) => chat::thread_messages(&ctx, t).map_or(0, |m| m.len()),
         None => 0,

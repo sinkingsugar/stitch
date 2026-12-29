@@ -1821,6 +1821,29 @@ pub enum SpaceOp {
     record: String,
     confirm: String,
   },
+  /// Opens a thread of the user's to a space: its members read what is
+  /// said in it, from now on or (`history`) from its start.
+  Open {
+    space: String,
+    thread: String,
+    history: bool,
+  },
+  /// Nothing more of a thread is given. What was, stays.
+  Close {
+    thread: String,
+  },
+  /// The conversations open in a space.
+  Threads {
+    space: String,
+  },
+  /// One of them: its last messages, or from the `from`th on.
+  Thread {
+    space: String,
+    thread: String,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    from: Option<usize>,
+    limit: usize,
+  },
   /// What its author hid, waiting for another member.
   Hidden {
     space: String,

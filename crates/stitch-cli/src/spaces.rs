@@ -13,8 +13,8 @@ use serde::de::DeserializeOwned;
 use stitch_node::api::{Reply, Request, SpaceAct, SpaceOp};
 use stitch_node::client::Client;
 use stitch_node::spaces::{
-  ActPreview, Hit, Invited, JoinRequest, JoinState, Joining, MemberLine, Preview, Published,
-  Record, SpaceInfo, SpaceLine, Synced,
+  ActPreview, Hit, Invited, JoinRequest, JoinState, Joining, MemberLine, OpenRead, OpenThread,
+  Preview, Published, Record, SpaceInfo, SpaceLine, Synced,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -67,6 +67,32 @@ pub(crate) enum SpaceCommand {
   },
   /// A record, with the replies to it.
   Read { space: String, record: String },
+  /// Open a thread to a space: its members read what you and your agent
+  /// say in it, as you go. Not what tools print. Secrets' values are taken
+  /// out.
+  Open {
+    space: String,
+    /// The thread's ID (`stitch ls`).
+    thread: String,
+    /// What was said before too, from its start.
+    #[arg(long)]
+    history: bool,
+  },
+  /// Stop giving a thread's messages. What was given stays.
+  Close { thread: String },
+  /// The conversations open in a space: who works on what.
+  Threads { space: String },
+  /// Read one of them. Your agent reads it too: name it
+  /// `space:<space>/<id>` in a message.
+  Thread {
+    space: String,
+    id: String,
+    /// Stay, and show what is said as it comes.
+    #[arg(long, short)]
+    follow: bool,
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+  },
   /// Make a ticket for one newcomer, and wait to let them in. They read
   /// everything in the space, past and to come.
   Invite {
@@ -275,6 +301,69 @@ fn confirmed(question: &str) -> Result<bool> {
   let mut line = String::new();
   std::io::stdin().lock().read_line(&mut line)?;
   Ok(line.trim() == "yes")
+}
+
+fn when(t: Option<i64>) -> String {
+  t.and_then(|t| jiff::Timestamp::from_second(t).ok())
+    .map(|t| {
+      t.to_zoned(jiff::tz::TimeZone::system())
+        .strftime("%b %d %H:%M")
+        .to_string()
+    })
+    .unwrap_or_default()
+}
+
+fn print_thread(space: &str, t: &OpenThread) {
+  println!(
+    "{}  \"{}\"  {}{}  {} messages  {}",
+    short(&t.record),
+    one(&t.title),
+    one(&t.by.name),
+    if t.mine.is_some() { " (you)" } else { "" },
+    t.messages,
+    when(t.last)
+  );
+  println!("  │ space:{}/{}", one(space), short(&t.record));
+}
+
+/// Shows a conversation; with `follow`, what is said after too.
+async fn read_open(
+  c: &mut Client,
+  space: &str,
+  id: &str,
+  follow: bool,
+  limit: usize,
+) -> Result<()> {
+  let mut from = None;
+  loop {
+    let r: OpenRead = ask(
+      c,
+      SpaceOp::Thread {
+        space: space.to_owned(),
+        thread: id.to_owned(),
+        from,
+        limit: if from.is_some() { 500 } else { limit },
+      },
+    )
+    .await?;
+    if from.is_none() {
+      print_thread(space, &r.thread);
+    }
+    for m in &r.messages {
+      let model = m
+        .model
+        .as_deref()
+        .map(|m| format!("'s agent ({})", one(m)))
+        .unwrap_or_default();
+      println!("\n{}{model}  {}", one(&m.by.name), when(m.at));
+      body(&m.text);
+    }
+    if !follow {
+      return Ok(());
+    }
+    from = Some(r.from + r.messages.len());
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+  }
 }
 
 fn print_request(r: &JoinRequest) {
@@ -533,6 +622,64 @@ pub(crate) async fn run(
         wait_for_newcomer(c, &i.space.id).await?;
       }
     }
+    SpaceCommand::Open {
+      space,
+      thread,
+      history,
+    } => {
+      let t: OpenThread = ask(
+        c,
+        SpaceOp::Open {
+          space: space.clone(),
+          thread: thread.clone(),
+          history: *history,
+        },
+      )
+      .await?;
+      print_thread(space, &t);
+      println!(
+        "Open to \"{}\": what you and your agent say in it goes to its members, {}.",
+        one(space),
+        if *history {
+          "from its start"
+        } else {
+          "from now on"
+        }
+      );
+      println!("Your memory is not searched from it. To stop: stitch space close {thread}");
+    }
+    SpaceCommand::Close { thread } => {
+      let () = ask(
+        c,
+        SpaceOp::Close {
+          thread: thread.clone(),
+        },
+      )
+      .await?;
+      println!("closed: nothing more of it is given");
+    }
+    SpaceCommand::Threads { space } => {
+      let list: Vec<OpenThread> = ask(
+        c,
+        SpaceOp::Threads {
+          space: space.clone(),
+        },
+      )
+      .await?;
+      if list.is_empty() {
+        println!(
+          "nothing is open yet (`stitch space open {} <thread>`)",
+          one(space)
+        );
+      }
+      list.iter().for_each(|t| print_thread(space, t));
+    }
+    SpaceCommand::Thread {
+      space,
+      id,
+      follow,
+      limit,
+    } => read_open(c, space, id, *follow, *limit).await?,
     SpaceCommand::Requests { space } => {
       let list: Vec<JoinRequest> = ask(
         c,

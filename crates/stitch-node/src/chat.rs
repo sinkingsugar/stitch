@@ -1887,6 +1887,57 @@ fn chain_to(
   Ok((line.segments, line.forked))
 }
 
+/// What was said in a thread, for others to read.
+pub(crate) struct Said {
+  pub at: Timestamp,
+  /// The model that said it; none: the user typed it.
+  pub model: Option<String>,
+  pub text: String,
+}
+
+/// What the user typed and what the agent said in a thread, in order, and
+/// nothing else: not what tools printed, what was recalled, a briefing, nor
+/// what another thread or the node wrote. An attachment is said, not given.
+pub(crate) fn said(ctx: &ChatContext<'_>, thread: &RecordId) -> Result<Vec<Said>> {
+  let (segments, _) = chain(ctx, thread)?;
+  let mut out = Vec::new();
+  for m in segments.into_iter().flat_map(|s| s.events) {
+    let Event::Msg(m) = m else { continue };
+    let agent = m.role == Role::Assistant;
+    if unshown(&m) || !(agent || by_user(&m)) || crate::share::is_shared(m.from.as_deref()) {
+      continue;
+    }
+    let mut text = String::new();
+    for p in &m.parts {
+      let line = match p {
+        Part::Text { text } => text.clone(),
+        Part::Attachment { att } => {
+          format!(
+            "[{}: {}]",
+            att.media_type,
+            att.name.as_deref().unwrap_or("")
+          )
+        }
+        _ => continue,
+      };
+      if !text.is_empty() {
+        text.push_str("\n\n");
+      }
+      text.push_str(&line);
+    }
+    let text = stitch_memory::without_markers(&text);
+    if text.trim().is_empty() {
+      continue;
+    }
+    out.push(Said {
+      at: m.at,
+      model: agent.then(|| m.model.unwrap_or_else(|| "an agent".into())),
+      text,
+    });
+  }
+  Ok(out)
+}
+
 /// A line of a thread: its segments in order, each cut where a rewind
 /// branched off it (design §2.15, "Rewinding a thread").
 pub(crate) struct Line {

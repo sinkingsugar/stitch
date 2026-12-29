@@ -378,6 +378,11 @@ pub(crate) fn memory_off(s: &Shared, thread: &RecordId) -> Option<&'static str> 
   }
 }
 
+/// A thread's title, as lists show it.
+pub(crate) fn title(s: &Arc<Shared>, thread: &RecordId) -> Option<String> {
+  crate::weave::row(s, thread, Some(&s.apps.live.rows)).title
+}
+
 pub(crate) fn facts(s: &Arc<Shared>, thread: &RecordId) -> Facts {
   let row = crate::weave::row(s, thread, Some(&s.apps.live.rows));
   let (model, digest, goal) = {
@@ -1109,12 +1114,14 @@ pub(crate) fn definition() -> stitch_providers::ToolDef {
       is on this node). `media` returns attachments themselves (images, audio, video, PDFs) \
       after the result, so you see or hear them: at most 8 a call and 64 MB of audio, video \
       and PDFs (images are scaled to send); what was left out is said. Read-only: it wakes \
-      nothing. For threads a scope or a digest names; `send` asks a live one instead."
+      nothing. For threads a scope or a digest names; `send` asks a live one instead. Teammates' \
+      conversations too: `space:<space>` lists what is open in a space shared with them, \
+      `space:<space>/<id>` reads one."
       .into(),
     input_schema: json!({
       "type": "object", "additionalProperties": false,
       "properties": {
-        "thread": {"type": "string", "description": "A thread's ID, or a `<thread>#<msg>` anchor (the window is then around that message)."},
+        "thread": {"type": "string", "description": "A thread's ID, or a `<thread>#<msg>` anchor (the window is then around that message); or `space:<space>`, `space:<space>/<id>`."},
         "around": {"type": "string", "description": "A message ID (`m12`) to center the window on."},
         "from": {"type": "integer", "description": "The first message to show (1 is the first)."},
         "limit": {"type": "integer", "description": "How many messages (default 20, at most 80)."},
@@ -1249,6 +1256,14 @@ fn head_tail(text: &str, max: usize) -> String {
 /// attachments `media` asked for.
 pub(crate) fn read_thread(s: &Arc<Shared>, input: Value) -> Result<ThreadRead> {
   let i: ReadInput = serde_json::from_value(input).map_err(|e| Error::Config(e.to_string()))?;
+  // A teammate's: only what they said is there, in the space's own store.
+  if let Some(what) = i.thread.trim().strip_prefix("space:") {
+    let limit = i.limit.unwrap_or(READ_DEFAULT).clamp(1, READ_MAX);
+    return Ok(ThreadRead {
+      text: crate::spaces::open::for_agent(s, what, i.from, limit)?,
+      media: Vec::new(),
+    });
+  }
   let (id, anchor) = match i.thread.trim().split_once('#') {
     Some((t, m)) => (t.to_owned(), Some(m.to_owned())),
     None => (i.thread.trim().to_owned(), None),
