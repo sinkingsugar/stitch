@@ -13,6 +13,7 @@ use stitch_space::engine::{Changes, Engine};
 use stitch_space::statement::{
   Admin, Admission, Authority, DeviceReason, ReissuedBatch, ReissuedMember, VERSION,
 };
+use stitch_space::trust::SpaceRoster;
 use stitch_space::{
   Cache, Checkpoint, Hash, Header, Limits, LogId, LogWriter, MemberId, Payload, PayloadRef, Pins,
   RecordHash, SecretBundle, Signed, Signer, SpaceId, View, found, kind, record_hash, view_with,
@@ -112,12 +113,11 @@ impl Kept {
   }
 
   /// Gives the engine a batch, with the roster of everything delivered
-  /// so far (`oracle`'s), and holds what it keeps against `oracle`.
-  pub fn step<'a>(
+  /// so far.
+  pub fn feed<'a>(
     &mut self,
-    oracle: &View,
+    roster: SpaceRoster,
     batch: impl IntoIterator<Item = &'a Item>,
-    what: &str,
   ) -> Changes {
     let mut headers = Vec::new();
     let mut checkpoints = Vec::new();
@@ -128,17 +128,40 @@ impl Kept {
         Item::C(c) => checkpoints.push(c.clone()),
       }
     }
-    let roster = Some(oracle.roster.clone());
-    let changes = self
-      .engine
-      .apply(roster, &headers, &checkpoints, &mut cache())
-      .expect("applied");
     self.fed += 1;
+    self
+      .engine
+      .apply(Some(roster), &headers, &checkpoints, &mut cache())
+      .expect("applied")
+  }
+
+  /// Holds what the engine keeps against `oracle`: the view of everything
+  /// delivered so far, made from scratch.
+  pub fn check(&self, oracle: &View, what: &str) {
     let kept = self.engine.view().expect("a view");
     if kept != *oracle {
       panic!("{what}, step {}: {}", self.fed, differ(&kept, oracle));
     }
+  }
+
+  /// `feed`, then `check`.
+  pub fn step<'a>(
+    &mut self,
+    oracle: &View,
+    batch: impl IntoIterator<Item = &'a Item>,
+    what: &str,
+  ) -> Changes {
+    let changes = self.feed(oracle.roster.clone(), batch);
+    self.check(oracle, what);
     changes
+  }
+}
+
+impl Bag {
+  /// The roster of what is held.
+  pub fn roster(&self, space: &SpaceId) -> SpaceRoster {
+    stitch_space::evaluate_with(space, &self.statements, &mut cache(), &Limits::LOCAL)
+      .expect("within the limits")
   }
 }
 

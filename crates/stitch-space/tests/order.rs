@@ -163,6 +163,29 @@ impl Sim {
         .w
         .entry_with(&mut log, roster, kind::POST, |h| h.target = h.prev),
       12 => self.w.entry(&mut log, roster, kind::WITHDRAW),
+      // Beside the log, under a checkpoint of its own: an entry whose
+      // `prev` is an entry of another log, or one that is not the seq
+      // after its `prev`. Held before what it names, it waits for it;
+      // once that comes, in whatever batch, it is refused.
+      13..=15 if log.has_tip() => {
+        let other = self.rng.pick(&self.posts).map(|p| p.0);
+        let down = self.rng.chance(50);
+        let mut side = log.clone();
+        let h = self
+          .w
+          .entry_with(&mut side, roster, kind::POST, |h| match other {
+            Some(o) if down => h.prev = Some(o),
+            _ => h.seq = h.seq.saturating_sub(2).max(1),
+          });
+        if self.rng.chance(60) {
+          self.w.post(&mut side, roster);
+        }
+        self.w.checkpoint(&side);
+        self
+          .wrote
+          .insert("an entry that names what is not before it");
+        h
+      }
       _ => self.w.post(&mut log, roster),
     };
     self.logs[li] = log;
@@ -201,6 +224,12 @@ impl Sim {
       match at {
         // A real entry, or now and then one that nobody holds.
         Some(_) if self.rng.chance(6) => pins.push((self.logs[li].id, self.ghost())),
+        // Or an entry of another log: it keeps nothing of this one, once
+        // that entry is held.
+        Some(_) if self.rng.chance(6) && !self.posts.is_empty() => {
+          let other = self.posts[self.rng.below(self.posts.len())].0;
+          pins.push((self.logs[li].id, other));
+        }
         Some((h, _)) => pins.push((self.logs[li].id, h)),
         None if self.rng.chance(3) => pins.push((self.logs[li].id, self.ghost())),
         None => {}
@@ -861,6 +890,7 @@ impl Reached {
     for r in v.refused.values() {
       put("outside the pins", *r == Refused::OutsidePins);
       put("a roster going back", *r == Refused::RosterBackwards);
+      put("a link that does not hold", *r == Refused::Link);
       put(
         "an act that names nothing",
         *r == Refused::Malformed(stitch_space::HeaderError::Target),
@@ -874,10 +904,52 @@ impl Reached {
 const HISTORIES: u64 = 72;
 const ORDERS: usize = 6;
 
+/// How a run delivers and checks.
+struct Run {
+  histories: std::ops::Range<u64>,
+  orders: usize,
+  /// Whether a delivery (by its order) comes in batches of one to three
+  /// items: many steps, each thing mostly held before or after what it
+  /// depends on, in a batch of its own.
+  small: fn(usize) -> bool,
+  /// Of the shuffled deliveries, how many hold the engine against the
+  /// view after every batch (the first three orders always do; the rest
+  /// at their end).
+  every_step: usize,
+}
+
 #[test]
 fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
+  run(Run {
+    histories: 0..HISTORIES,
+    orders: ORDERS,
+    small: |order| order == 1 || order == 3,
+    every_step: 1,
+  });
+}
+
+/// The same, longer: more histories, more orders, every batch of one to
+/// three items, the engine held against the view after each.
+///
+/// ```text
+/// cargo test -p stitch-space --release --test order -- --ignored
+/// ```
+#[test]
+#[ignore = "minutes: every step of many small batches"]
+fn any_order_in_many_small_batches_the_engine_against_the_view_at_every_step() {
+  run(Run {
+    histories: 0..3 * HISTORIES,
+    orders: 8,
+    small: |_| true,
+    every_step: usize::MAX,
+  });
+}
+
+fn run(how: Run) {
   let mut reached = Reached::default();
-  for seed in 0..HISTORIES {
+  let mut steps = 0u64;
+  let mut work = stitch_space::engine::Work::default();
+  for seed in how.histories.clone() {
     let (w, items, wrote) = history(seed);
     reached.0.extend(wrote);
     let expected = Bag::of(&items).view(&w.space);
@@ -908,7 +980,7 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
       "seed {seed}: a statement not known had an effect"
     );
     let mut rng = Rng(seed ^ 0x5eed);
-    for order in 0..ORDERS {
+    for order in 0..how.orders {
       let mut delivery: Vec<&Item> = items.iter().collect();
       // Duplicates: some things arrive twice, a few three times.
       for item in &items {
@@ -930,6 +1002,7 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
       let mut rest = delivery.as_slice();
       while !rest.is_empty() {
         let n = match rng.below(4) {
+          _ if (how.small)(order) => 1 + rng.below(3),
           0 => 1,
           1 => rest.len(),
           _ => 1 + rng.below(rest.len()),
@@ -937,16 +1010,24 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
         let (batch, after) = rest.split_at(n.min(rest.len()));
         bag.take(batch.iter().copied());
         rest = after;
-        // After every batch: the view of what was delivered so far,
-        // made from scratch, and what the engine keeps of it.
+        steps += 1;
+        let what = format!("seed {seed}, order {order}");
+        if order >= 3 + how.every_step.min(how.orders) && !rest.is_empty() {
+          // Sampled: the engine is fed, and held against the view at the
+          // end of the delivery only.
+          kept.feed(bag.roster(&w.space), batch.iter().copied());
+          continue;
+        }
+        // After the batch: the view of what was delivered so far, made
+        // from scratch, and what the engine keeps of it.
         let v = bag.view(&w.space);
         sane(&v);
-        let changes = kept.step(
-          &v,
-          batch.iter().copied(),
-          &format!("seed {seed}, order {order}"),
-        );
-        told(&changes, &before, &v);
+        if order >= 3 + how.every_step.min(how.orders) {
+          kept.step(&v, batch.iter().copied(), &what);
+        } else {
+          let changes = kept.step(&v, batch.iter().copied(), &what);
+          told(&changes, &before, &v);
+        }
         before = v;
         if rest.is_empty() {
           assert!(
@@ -955,8 +1036,20 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
           );
         }
       }
+      let w = kept.engine.work();
+      work.batches += w.batches;
+      work.logs_from_seq += w.logs_from_seq;
+      work.logs_whole += w.logs_whole;
+      work.entries += w.entries;
+      work.acts += w.acts;
+      work.all_space_acts += w.all_space_acts;
     }
   }
+  eprintln!(
+    "{} histories, {} deliveries, {steps} batches; the engine: {work:?}",
+    how.histories.end - how.histories.start,
+    (how.histories.end - how.histories.start) as usize * how.orders,
+  );
   let all = [
     "a fork of the roster",
     "a frozen roster",
@@ -987,6 +1080,8 @@ fn any_order_any_batches_and_any_duplicates_give_the_same_view() {
     "not covered",
     "outside the pins",
     "a roster going back",
+    "a link that does not hold",
+    "an entry that names what is not before it",
   ];
   let missing: Vec<_> = all.iter().filter(|x| !reached.0.contains(*x)).collect();
   assert!(missing.is_empty(), "no history reached: {missing:?}");
