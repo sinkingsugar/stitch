@@ -1,0 +1,726 @@
+//! The spaces' network on this node (docs/spaces.md §3): the endpoint of
+//! their own, invitations and joining, and syncing with the other members.
+//!
+//! **Nothing of the personal node is reachable from here**: what these
+//! functions hold is [`Spaces`] and paths, never the node's state, index or
+//! blobs. A peer's bytes come in through `stitch-space-net`, which cannot
+//! name them either; this is the one place in this crate that could, so a
+//! test below reads this file for it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use stitch_space::write::route;
+use stitch_space::{Caps, MemberId, MemberKind, SpaceId, Store};
+use stitch_space_net::{
+  DEFAULT_INVITE_TTL, Discovery, EndpointHint, JoinApprover, JoinCandidate, JoinConfirmer,
+  JoinDecision, JoinProofInfo, JoinedSpace, SpaceEntry, SpaceInvite, SpacesEndpoint,
+  create_invite_for_kind,
+};
+use tokio::sync::{Notify, oneshot, watch};
+
+use super::{
+  Local, MemberLine, SpaceLine, Spaces, all, check_name, failed, hex, io, private_dir, random,
+  read_json, refuse, resolve, write_json,
+};
+use crate::{Error, Result};
+
+/// Between two rounds of syncing with nothing published here.
+const EVERY: Duration = Duration::from_secs(60);
+/// After something is published here: what is published at once goes once.
+const SETTLE: Duration = Duration::from_millis(500);
+/// One peer, dialed and synced with.
+const PEER_TIME: Duration = Duration::from_secs(120);
+/// People dialed in a round, besides the space's storage machines: what
+/// one has reaches the rest by them.
+const PEOPLE: usize = 4;
+/// Dialed when the user asks for a sync.
+const ASKED: usize = 32;
+/// How long one call waits for a join to end before it says "waiting".
+const JOIN_POLL: Duration = Duration::from_secs(25);
+
+fn net(e: stitch_space_net::Error) -> Error {
+  Error::Config(format!("space: {e}"))
+}
+
+/// Where this node's spaces are, and how they find each other.
+#[derive(Clone, Debug)]
+pub(crate) struct Place {
+  /// `<data>/spaces`.
+  pub root: PathBuf,
+  /// `<data>/identity/spaces-endpoint.key`.
+  pub key: PathBuf,
+  /// Direct addresses only (tests, a LAN).
+  pub local: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Net {
+  up: tokio::sync::Mutex<Option<Arc<SpacesEndpoint>>>,
+  /// Newcomers waiting for a person's yes, by the request's ID.
+  requests: Mutex<BTreeMap<String, Request>>,
+  /// Joins of this node's, going on or just ended.
+  joins: Mutex<HashMap<String, watch::Receiver<Joining>>>,
+  /// Addresses an invitation gave, for where nothing else finds them.
+  hints: Mutex<HashMap<[u8; 32], EndpointHint>>,
+  kick: Notify,
+  /// The devices being synced with by the rounds, and whether to go again
+  /// when done: each on its own, so that one asleep holds up no other.
+  busy: Mutex<HashMap<(SpaceId, [u8; 32]), bool>>,
+}
+
+struct Request {
+  who: JoinCandidate,
+  answer: oneshot::Sender<JoinDecision>,
+}
+
+/// Someone who holds an invitation and asks to be let in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinRequest {
+  pub request: String,
+  pub space: SpaceLine,
+  pub who: MemberLine,
+  /// The words both sides see when nobody is between them.
+  pub words: String,
+  pub reads_history: bool,
+  /// The second person of the space.
+  pub second: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Invited {
+  pub space: SpaceLine,
+  pub ticket: String,
+  /// Seconds it lasts, while this node runs.
+  pub lasts: u64,
+  pub machine: bool,
+}
+
+/// How a join stands.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Joining {
+  /// The inviter's node is being reached.
+  Dialing,
+  /// The inviter proved itself; a person there has to say yes.
+  Waiting {
+    inviter: String,
+    words: String,
+  },
+  Joined(SpaceLine),
+  Failed(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinState {
+  pub join: String,
+  pub state: Joining,
+}
+
+/// One member's device, and how syncing with it went.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Synced {
+  pub member: MemberLine,
+  /// Records' contents that came in.
+  pub records: usize,
+  pub error: Option<String>,
+}
+
+fn line_of(store: &Store, id: MemberId) -> MemberLine {
+  super::member_line(store, id)
+}
+
+/// The endpoint, started now if it is not up; every space here is served
+/// by it.
+pub(crate) async fn up(spaces: &Arc<Spaces>, place: &Place) -> Result<Arc<SpacesEndpoint>> {
+  let mut up = spaces.net.up.lock().await;
+  if let Some(ep) = &*up {
+    return Ok(ep.clone());
+  }
+  let (s, root) = (spaces.clone(), place.root.clone());
+  blocking(move || {
+    for (id, name) in all(&root)? {
+      // One that cannot be opened does not keep the others down.
+      if let Err(e) = s.entry(&root, id) {
+        eprintln!("space {name}: {e}");
+        continue;
+      }
+      let kept = root.join(id.to_string()).join("local/hints.json");
+      if let Ok(hints) = read_json::<Vec<EndpointHint>>(&kept) {
+        s.net.remember(&hints);
+      }
+    }
+    Ok(())
+  })
+  .await?;
+  let discovery = if place.local {
+    Discovery::Local
+  } else {
+    Discovery::N0
+  };
+  let ep = SpacesEndpoint::bind(&place.key, discovery, spaces.manager.clone())
+    .await
+    .map_err(net)?;
+  let ep = Arc::new(ep);
+  *up = Some(ep.clone());
+  drop(up);
+  tokio::spawn(rounds(
+    Arc::downgrade(spaces),
+    Arc::downgrade(&ep),
+    place.clone(),
+  ));
+  Ok(ep)
+}
+
+/// At the node's start, and once a space is made: the endpoint, only where
+/// there is a space, and in each where it is dialed.
+pub(crate) async fn start(spaces: Arc<Spaces>, place: Place) {
+  match all(&place.root) {
+    Ok(l) if l.is_empty() => return,
+    Ok(_) => {}
+    Err(e) => eprintln!("spaces: {e}"),
+  }
+  let reached = async {
+    let ep = up(&spaces, &place).await?;
+    routes(&spaces, &ep, &place).await
+  };
+  if let Err(e) = reached.await {
+    eprintln!("spaces: not reachable by the others: {e}");
+  }
+}
+
+/// Stops serving, telling peers rather than leaving them to time out.
+pub(crate) async fn stop(spaces: &Spaces) {
+  if let Some(ep) = spaces.net.up.lock().await.take()
+    && let Ok(ep) = Arc::try_unwrap(ep)
+  {
+    let _ = tokio::time::timeout(Duration::from_secs(2), ep.shutdown()).await;
+  }
+}
+
+/// Something was published, or someone let in: the others are synced with
+/// soon.
+pub(crate) fn changed(spaces: &Spaces) {
+  spaces.net.kick.notify_one();
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+  tokio::task::spawn_blocking(f)
+    .await
+    .map_err(|e| Error::Config(e.to_string()))?
+}
+
+/// Says, in each space, where this device is dialed, when it is not said
+/// or was somewhere else.
+async fn routes(spaces: &Arc<Spaces>, ep: &SpacesEndpoint, place: &Place) -> Result<()> {
+  let (s, root, at) = (spaces.clone(), place.root.clone(), *ep.id().as_bytes());
+  blocking(move || {
+    for (id, name) in all(&root)? {
+      let Ok(entry) = s.entry(&root, id) else {
+        continue;
+      };
+      let mut e = entry.lock().expect("space lock");
+      let e = &mut *e;
+      let now = e
+        .store
+        .roster()
+        .logs
+        .get(&(e.member, e.log))
+        .and_then(|l| l.route.as_ref())
+        .map(|r| (r.endpoint, r.seq));
+      if now.is_some_and(|(there, _)| there == at) {
+        continue;
+      }
+      let seq = now.map_or(1, |(_, seq)| seq + 1);
+      let said = route(id, e.member, e.log, &e.device_key, at, seq);
+      if let Err(e) = e.store.ingest_statements(&[said]) {
+        eprintln!("space {name}: saying where this device is: {e}");
+      }
+    }
+    Ok(())
+  })
+  .await
+}
+
+impl Net {
+  fn remember(&self, hints: &[EndpointHint]) {
+    let mut known = self.hints.lock().expect("hints lock");
+    for h in hints.iter().filter(|h| !h.addrs.is_empty()) {
+      known.insert(h.endpoint, h.clone());
+    }
+  }
+}
+
+/// Takes a request out of the list when its newcomer stops waiting.
+struct Asked {
+  spaces: Weak<Spaces>,
+  id: String,
+}
+
+impl Drop for Asked {
+  fn drop(&mut self) {
+    if let Some(s) = self.spaces.upgrade() {
+      s.net
+        .requests
+        .lock()
+        .expect("requests lock")
+        .remove(&self.id);
+    }
+  }
+}
+
+/// Every newcomer is put to a person: an invitation alone lets nobody in.
+fn approver(spaces: &Arc<Spaces>) -> JoinApprover {
+  let spaces = Arc::downgrade(spaces);
+  Arc::new(move |who: JoinCandidate| {
+    let spaces = spaces.clone();
+    Box::pin(async move {
+      let (answer, answered) = oneshot::channel();
+      let asked = Asked {
+        spaces: spaces.clone(),
+        id: hex(&random::<4>()),
+      };
+      match spaces.upgrade() {
+        Some(s) => {
+          s.net
+            .requests
+            .lock()
+            .expect("requests lock")
+            .insert(asked.id.clone(), Request { who, answer });
+        }
+        None => return JoinDecision::Deny,
+      }
+      answered.await.unwrap_or(JoinDecision::Deny)
+    })
+  })
+}
+
+pub(crate) async fn invite(
+  spaces: &Arc<Spaces>,
+  place: &Place,
+  space: &str,
+  machine: bool,
+) -> Result<Invited> {
+  let ep = up(spaces, place).await?;
+  let (id, name) = resolve(&place.root, space)?;
+  let (s, root) = (spaces.clone(), place.root.clone());
+  let inviter = blocking(move || {
+    let entry = s.entry(&root, id)?;
+    let e = entry.lock().expect("space lock");
+    Ok(line_of(&e.store, e.member).name)
+  })
+  .await?;
+  let kind = if machine {
+    MemberKind::Node {
+      storage: true,
+      compute: false,
+    }
+  } else {
+    MemberKind::Person
+  };
+  let ticket = create_invite_for_kind(
+    &spaces.manager,
+    id,
+    name.clone(),
+    inviter,
+    kind,
+    vec![ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approver(spaces),
+  )
+  .map_err(net)?;
+  Ok(Invited {
+    space: SpaceLine {
+      id: id.to_string(),
+      name,
+    },
+    ticket: ticket.to_string(),
+    lasts: DEFAULT_INVITE_TTL.as_secs(),
+    machine,
+  })
+}
+
+/// Who waits to be let in, to every space or one.
+pub(crate) fn requests(
+  spaces: &Spaces,
+  place: &Place,
+  space: Option<&str>,
+) -> Result<Vec<JoinRequest>> {
+  let only = space.map(|s| resolve(&place.root, s)).transpose()?;
+  let names: HashMap<SpaceId, String> = all(&place.root)?.into_iter().collect();
+  let waiting = spaces.net.requests.lock().expect("requests lock");
+  Ok(
+    waiting
+      .iter()
+      .filter(|(_, r)| only.as_ref().is_none_or(|(id, _)| *id == r.who.space))
+      .map(|(id, r)| JoinRequest {
+        request: id.clone(),
+        space: SpaceLine {
+          id: r.who.space.to_string(),
+          name: names.get(&r.who.space).cloned().unwrap_or_default(),
+        },
+        who: MemberLine {
+          id: super::short(&r.who.member),
+          name: r.who.name.clone(),
+          machine: !r.who.kind.is_person(),
+        },
+        words: r.who.sas.clone(),
+        reads_history: r.who.reads_existing_history,
+        second: r.who.is_second_member,
+      })
+      .collect(),
+  )
+}
+
+/// A person's answer to a request.
+pub(crate) fn admit(spaces: &Spaces, request: &str, yes: bool, can_act: bool) -> Result<()> {
+  let Some(r) = spaces
+    .net
+    .requests
+    .lock()
+    .expect("requests lock")
+    .remove(request)
+  else {
+    return refuse(format!("no one waits as `{request}` (they may have gone)"));
+  };
+  let answer = if yes {
+    JoinDecision::Admit { can_act }
+  } else {
+    JoinDecision::Deny
+  };
+  r.answer
+    .send(answer)
+    .map_err(|_| Error::Config("they stopped waiting: invite them again".into()))
+}
+
+/// Starts joining by `ticket`: returns once the inviter's node has proven
+/// itself (or why it did not); `joined` then waits for the end.
+pub(crate) async fn join(
+  spaces: &Arc<Spaces>,
+  place: &Place,
+  ticket: &str,
+  name: Option<&str>,
+  as_name: &str,
+) -> Result<JoinState> {
+  let ticket: SpaceInvite = ticket.parse().map_err(net)?;
+  if !ticket.member_kind().is_person() {
+    return refuse("this invitation is for a machine of the space, not for a person");
+  }
+  check_name("your name in it", as_name)?;
+  let name = name.unwrap_or(&ticket.space_name).to_owned();
+  check_name("the space's name", &name)?;
+  let here = all(&place.root)?;
+  if here.iter().any(|(id, _)| *id == ticket.space) {
+    return refuse("you are in that space already");
+  }
+  if here.iter().any(|(_, n)| *n == name) {
+    return refuse(format!(
+      "there is a space `{name}` here already: give this one another name (--name)"
+    ));
+  }
+  let ep = up(spaces, place).await?;
+  spaces.net.remember(&ticket.endpoints);
+  let id = hex(&random::<4>());
+  let (tell, mut told) = watch::channel(Joining::Dialing);
+  {
+    let mut joins = spaces.net.joins.lock().expect("joins lock");
+    joins.retain(|_, j| !matches!(*j.borrow(), Joining::Joined(_) | Joining::Failed(_)));
+    joins.insert(id.clone(), told.clone());
+  }
+  let tell = Arc::new(tell);
+  let seen = tell.clone();
+  let confirm: JoinConfirmer = Arc::new(move |p: JoinProofInfo| {
+    seen.send_replace(Joining::Waiting {
+      inviter: p.inviter_name,
+      words: p.sas,
+    });
+    Box::pin(async { true })
+  });
+  let (s, place, as_name) = (spaces.clone(), place.clone(), as_name.to_owned());
+  tokio::spawn(async move {
+    let done = async {
+      let joined = ep
+        .join_with_confirm(&ticket, as_name, Some(confirm))
+        .await
+        .map_err(net)?;
+      let line = SpaceLine {
+        id: joined.space.to_string(),
+        name: name.clone(),
+      };
+      let s2 = s.clone();
+      blocking(move || keep(&s2, &place.root, joined, name, &ticket.endpoints)).await?;
+      changed(&s);
+      Ok::<_, Error>(line)
+    };
+    tell.send_replace(match done.await {
+      Ok(line) => Joining::Joined(line),
+      Err(e) => Joining::Failed(e.to_string()),
+    });
+  });
+  let _ = told.wait_for(|j| !matches!(j, Joining::Dialing)).await;
+  let state = told.borrow().clone();
+  Ok(JoinState { join: id, state })
+}
+
+/// Waits a while for a join to end, and says how it stands.
+pub(crate) async fn joined(spaces: &Spaces, id: &str) -> Result<JoinState> {
+  let j = spaces
+    .net
+    .joins
+    .lock()
+    .expect("joins lock")
+    .get(id)
+    .cloned();
+  let Some(mut j) = j else {
+    return refuse(format!("no join `{id}` here"));
+  };
+  let _ = tokio::time::timeout(
+    JOIN_POLL,
+    j.wait_for(|j| matches!(j, Joining::Joined(_) | Joining::Failed(_))),
+  )
+  .await;
+  let state = j.borrow().clone();
+  Ok(JoinState {
+    join: id.to_owned(),
+    state,
+  })
+}
+
+/// Writes down a space just joined: made beside, then renamed.
+fn keep(
+  spaces: &Spaces,
+  root: &Path,
+  joined: JoinedSpace,
+  name: String,
+  hints: &[EndpointHint],
+) -> Result<()> {
+  private_dir(root)?;
+  let tmp = root.join(format!(".new-{}", hex(&random::<8>())));
+  let local = tmp.join("local");
+  let made = (|| {
+    private_dir(&local.join("drafts"))?;
+    let key = |e: stitch_sig::Error| Error::Config(e.to_string());
+    joined
+      .member_key
+      .save(&local.join("member.key"))
+      .map_err(key)?;
+    joined
+      .device_key
+      .save(&local.join("device.key"))
+      .map_err(key)?;
+    write_json(&local.join("log"), &joined.log.0)?;
+    write_json(&local.join("hints.json"), &hints)?;
+    write_json(&local.join("space.json"), &Local { name })?;
+    let mut store =
+      Store::join(&tmp.join("store"), joined.space, Caps::default()).map_err(failed)?;
+    store
+      .ingest_statements(&joined.statements)
+      .map_err(failed)?;
+    store.set_backlog(&joined.backlog_tips).map_err(failed)?;
+    Ok::<_, Error>(())
+  })();
+  if let Err(e) = made {
+    let _ = std::fs::remove_dir_all(&tmp);
+    return Err(e);
+  }
+  let dir = root.join(joined.space.to_string());
+  std::fs::rename(&tmp, &dir).map_err(io(&dir))?;
+  spaces.entry(root, joined.space).map(drop)
+}
+
+/// The devices of the others to dial in `space`: its storage machines
+/// first, then people, at most `people` of them, others each time.
+fn peers(e: &SpaceEntry, own: &[u8; 32], people: usize) -> Vec<(MemberLine, [u8; 32])> {
+  let roster = e.store.roster();
+  let mut machines = Vec::new();
+  let mut persons = Vec::new();
+  for ((member, log), l) in &roster.logs {
+    let Some(m) = roster.members.get(member) else {
+      continue;
+    };
+    let Some(r) = &l.route else { continue };
+    if !m.active
+      || !m.kind.syncs_content()
+      || !l.disowns.is_empty()
+      || (*member, *log) == (e.member, e.log)
+      || r.endpoint == *own
+    {
+      continue;
+    }
+    let to = (line_of(&e.store, *member), r.endpoint);
+    if m.kind.is_person() {
+      persons.push((random::<4>(), to));
+    } else {
+      machines.push(to);
+    }
+  }
+  persons.sort_by_key(|(at, _)| *at);
+  machines.extend(persons.into_iter().map(|(_, to)| to).take(people));
+  machines
+}
+
+/// Whom to dial in `space`.
+async fn others(
+  spaces: &Arc<Spaces>,
+  ep: &SpacesEndpoint,
+  root: &Path,
+  space: SpaceId,
+  people: usize,
+) -> Result<Vec<(MemberLine, [u8; 32])>> {
+  let (s, root, own) = (spaces.clone(), root.to_owned(), *ep.id().as_bytes());
+  blocking(move || {
+    let entry = s.entry(&root, space)?;
+    let e = entry.lock().expect("space lock");
+    Ok(peers(&e, &own, people))
+  })
+  .await
+}
+
+/// Syncs `space`, both ways, with one device: how many records' contents
+/// came in.
+async fn sync_with(
+  spaces: &Spaces,
+  ep: &SpacesEndpoint,
+  space: SpaceId,
+  endpoint: [u8; 32],
+) -> std::result::Result<usize, String> {
+  let hint = spaces
+    .net
+    .hints
+    .lock()
+    .expect("hints lock")
+    .get(&endpoint)
+    .cloned()
+    .unwrap_or(EndpointHint {
+      endpoint,
+      addrs: vec![],
+    });
+  let done = async {
+    let allowance = spaces.manager.responder_allowance(&space);
+    ep.sync_peer(space, hint.to_addr()?, &allowance).await
+  };
+  match tokio::time::timeout(PEER_TIME, done).await {
+    Ok(Ok(r)) => Ok(r.payloads_in),
+    Ok(Err(e)) => Err(e.to_string()),
+    Err(_) => Err("no answer in time".into()),
+  }
+}
+
+/// Syncs with one device beside everything else. One being synced with is
+/// synced with once more after, for what came since.
+fn sync_beside(spaces: &Arc<Spaces>, ep: &Arc<SpacesEndpoint>, space: SpaceId, to: [u8; 32]) {
+  let key = (space, to);
+  if let Some(again) = spaces.net.busy.lock().expect("busy lock").get_mut(&key) {
+    *again = true;
+    return;
+  }
+  spaces
+    .net
+    .busy
+    .lock()
+    .expect("busy lock")
+    .insert(key, false);
+  let (spaces, ep) = (Arc::downgrade(spaces), Arc::downgrade(ep));
+  tokio::spawn(async move {
+    loop {
+      let (Some(s), Some(ep)) = (spaces.upgrade(), ep.upgrade()) else {
+        return;
+      };
+      let reached = sync_with(&s, &ep, space, to).await.is_ok();
+      let mut busy = s.net.busy.lock().expect("busy lock");
+      // One that cannot be reached waits for the next round.
+      if !reached || busy.get(&key) != Some(&true) {
+        busy.remove(&key);
+        return;
+      }
+      busy.insert(key, false);
+    }
+  });
+}
+
+/// The user asks for a sync now.
+pub(crate) async fn sync(spaces: &Arc<Spaces>, place: &Place, space: &str) -> Result<Vec<Synced>> {
+  let (id, _) = resolve(&place.root, space)?;
+  let ep = up(spaces, place).await?;
+  let to = others(spaces, &ep, &place.root, id, ASKED).await?;
+  let each = to.into_iter().map(|(member, endpoint)| {
+    let ep = &ep;
+    async move {
+      let done = sync_with(spaces, ep, id, endpoint).await;
+      Synced {
+        member,
+        records: *done.as_ref().unwrap_or(&0),
+        error: done.err(),
+      }
+    }
+  });
+  Ok(futures_util::future::join_all(each).await)
+}
+
+/// Syncs every space now and then, and soon after something is published
+/// here. Ends with the node (it holds neither the spaces nor the endpoint).
+async fn rounds(spaces: Weak<Spaces>, ep: Weak<SpacesEndpoint>, place: Place) {
+  loop {
+    {
+      let (Some(s), Some(ep)) = (spaces.upgrade(), ep.upgrade()) else {
+        return;
+      };
+      for (id, name) in all(&place.root).unwrap_or_default() {
+        match others(&s, &ep, &place.root, id, PEOPLE).await {
+          Ok(to) => to
+            .into_iter()
+            .for_each(|(_, to)| sync_beside(&s, &ep, id, to)),
+          Err(e) => eprintln!("space {name}: {e}"),
+        }
+      }
+    }
+    // Waited for in turns, so that a node gone is noticed.
+    let until = tokio::time::Instant::now() + EVERY;
+    while tokio::time::Instant::now() < until {
+      let Some(s) = spaces.upgrade() else { return };
+      let kicked = tokio::time::timeout(Duration::from_secs(5), s.net.kick.notified())
+        .await
+        .is_ok();
+      if ep.strong_count() == 0 {
+        return;
+      }
+      if kicked {
+        drop(s);
+        tokio::time::sleep(SETTLE).await;
+        break;
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  /// `stitch-space-net` cannot reach the personal node (its crate graph is
+  /// tested); this file is in the crate that can, and must not.
+  #[test]
+  fn nothing_of_the_personal_node_is_named_here() {
+    let code = include_str!("net.rs")
+      .split("#[cfg(test)]")
+      .next()
+      .expect("the code");
+    for word in [
+      "Shared",
+      "NodeState",
+      "node_state",
+      "stitch_net",
+      "stitch_store",
+      "stitch_records",
+      "crate::node",
+      "BlobStore",
+      "vault",
+    ] {
+      assert!(!code.contains(word), "{word}");
+    }
+    for l in code.lines().filter(|l| l.contains("crate::")) {
+      assert_eq!(l.trim(), "use crate::{Error, Result};");
+    }
+  }
+}

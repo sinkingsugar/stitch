@@ -8029,6 +8029,7 @@ dependencies = [
  "stitch-shell",
  "stitch-sig",
  "stitch-space",
+ "stitch-space-net",
  "stitch-ssh",
  "stitch-store",
  "tar",

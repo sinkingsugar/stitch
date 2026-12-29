@@ -10,9 +10,12 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use clap::Subcommand;
 use serde::de::DeserializeOwned;
-use stitch_node::api::{Reply, Request, SpaceOp};
+use stitch_node::api::{Reply, Request, SpaceAct, SpaceOp};
 use stitch_node::client::Client;
-use stitch_node::spaces::{Hit, MemberLine, Preview, Published, Record, SpaceInfo, SpaceLine};
+use stitch_node::spaces::{
+  ActPreview, Hit, Invited, JoinRequest, JoinState, Joining, MemberLine, Preview, Published,
+  Record, SpaceInfo, SpaceLine, Synced,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -64,6 +67,51 @@ pub(crate) enum SpaceCommand {
   },
   /// A record, with the replies to it.
   Read { space: String, record: String },
+  /// Make a ticket for one newcomer, and wait to let them in. They read
+  /// everything in the space, past and to come.
+  Invite {
+    space: String,
+    /// For an always-on machine of the space, not a person: it keeps a
+    /// copy of everything and decides nothing.
+    #[arg(long)]
+    machine: bool,
+    /// Print the ticket and return: `stitch space requests` shows who
+    /// asks.
+    #[arg(long)]
+    no_wait: bool,
+  },
+  /// Who holds a ticket and waits to be let in.
+  Requests { space: Option<String> },
+  /// Let someone in who waits. In a terminal only.
+  Admit {
+    request: String,
+    /// They may also name the space's projects and decisions.
+    #[arg(long)]
+    can_act: bool,
+  },
+  /// Turn away someone who waits.
+  Deny { request: String },
+  /// Join a space by its ticket. The inviter has to let you in.
+  Join {
+    ticket: String,
+    /// Your name in it, for good: its members see it.
+    #[arg(long = "as")]
+    as_name: String,
+    /// What it is called here, when not as the inviter calls it.
+    #[arg(long)]
+    name: Option<String>,
+  },
+  /// Sync with the other members now (it goes on by itself too).
+  Sync { space: String },
+  /// Hide what you published. Another member can restore it, or accept
+  /// that it is erased.
+  Hide { space: String, record: String },
+  /// What was hidden and waits for another member.
+  Hidden { space: String },
+  /// Erase a record's content, for everyone and for good.
+  Erase { space: String, record: String },
+  /// Show again what its author hid.
+  Restore { space: String, record: String },
 }
 
 /// `text` with what a terminal would act on, or not show, written out.
@@ -216,20 +264,103 @@ fn print_record(r: &Record) {
   }
 }
 
-/// A person at a terminal says yes, or nothing is published: there is no
-/// flag that says it for them.
-fn confirmed(destination: &str) -> Result<bool> {
+/// A person at a terminal says yes, or nothing is done: there is no flag
+/// that says it for them.
+fn confirmed(question: &str) -> Result<bool> {
   if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-    return Err("not published: publishing asks a person, at a terminal".into());
+    return Err("not done: this asks a person, at a terminal".into());
   }
-  print!(
-    "Publish to \"{}\", to current and future members? Type yes: ",
-    one(destination)
-  );
+  print!("{question} Type yes: ");
   std::io::stdout().flush()?;
   let mut line = String::new();
   std::io::stdin().lock().read_line(&mut line)?;
   Ok(line.trim() == "yes")
+}
+
+fn print_request(r: &JoinRequest) {
+  println!(
+    "{}  {} asks to join \"{}\"{}",
+    r.request,
+    who(&r.who),
+    one(&r.space.name),
+    if r.who.machine { ", as a machine" } else { "" }
+  );
+  println!("  words: {}  (theirs must be the same)", r.words);
+  if r.reads_history {
+    println!("  Let in, they read everything published here, past and to come.");
+  }
+}
+
+async fn answer(c: &mut Client, request: &str, yes: bool, can_act: bool) -> Result<()> {
+  ask(
+    c,
+    SpaceOp::Admit {
+      request: request.to_owned(),
+      yes,
+      can_act,
+    },
+  )
+  .await
+}
+
+/// Puts each newcomer to `space` to the person here, until one is let in.
+async fn wait_for_newcomer(c: &mut Client, space: &str) -> Result<()> {
+  loop {
+    let waiting: Vec<JoinRequest> = ask(
+      c,
+      SpaceOp::Requests {
+        space: Some(space.to_owned()),
+      },
+    )
+    .await?;
+    for r in &waiting {
+      print_request(r);
+      let yes = confirmed("Let them in?")?;
+      // In a space of two, both name projects and decisions.
+      answer(c, &r.request, yes, r.second && !r.who.machine).await?;
+      if yes {
+        println!("{} is in.", one(&r.who.name));
+        return Ok(());
+      }
+      println!("turned away");
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+  }
+}
+
+async fn act(c: &mut Client, space: &str, act: SpaceAct, record: &str) -> Result<()> {
+  let p: ActPreview = ask(
+    c,
+    SpaceOp::Act {
+      space: space.to_owned(),
+      act,
+      record: record.to_owned(),
+    },
+  )
+  .await?;
+  print_hit(&p.record);
+  println!("{}", p.notice);
+  let word = match act {
+    SpaceAct::Hide => "Hide",
+    SpaceAct::Erase => "Erase",
+    SpaceAct::Restore => "Restore",
+  };
+  if !confirmed(&format!("{word} it in \"{}\"?", one(&p.destination)))? {
+    println!("nothing done");
+    return Ok(());
+  }
+  let after: Hit = ask(
+    c,
+    SpaceOp::Apply {
+      space: space.to_owned(),
+      act,
+      record: p.record.record.clone(),
+      confirm: p.confirm,
+    },
+  )
+  .await?;
+  print_hit(&after);
+  Ok(())
 }
 
 pub(crate) async fn run(
@@ -314,7 +445,11 @@ pub(crate) async fn run(
       if p.published.is_some() {
         return Ok(());
       }
-      if !confirmed(&p.destination)? {
+      let question = format!(
+        "Publish to \"{}\", to current and future members?",
+        one(&p.destination)
+      );
+      if !confirmed(&question)? {
         println!("not published");
         return Ok(());
       }
@@ -327,7 +462,7 @@ pub(crate) async fn run(
       )
       .await?;
       println!(
-        "published here: {} (awaiting sync: nothing reaches another member yet)",
+        "published: {} (the others get it as their nodes sync)",
         done.record
       );
     }
@@ -370,6 +505,129 @@ pub(crate) async fn run(
       )
       .await?;
       print_record(&r);
+    }
+    SpaceCommand::Invite {
+      space,
+      machine,
+      no_wait,
+    } => {
+      let i: Invited = ask(
+        c,
+        SpaceOp::Invite {
+          space: space.clone(),
+          machine: *machine,
+        },
+      )
+      .await?;
+      println!("{}", i.ticket);
+      println!(
+        "\nFor one newcomer to \"{}\", for {} hours while this node runs. Send it privately.",
+        one(&i.space.name),
+        i.lasts / 3600
+      );
+      println!("They run: stitch space join <ticket> --as <their name>");
+      if *no_wait || !std::io::stdin().is_terminal() {
+        println!("Then: stitch space requests");
+      } else {
+        println!("Waiting for them here (Ctrl+C: they can still be let in with `admit`)…\n");
+        wait_for_newcomer(c, &i.space.id).await?;
+      }
+    }
+    SpaceCommand::Requests { space } => {
+      let list: Vec<JoinRequest> = ask(
+        c,
+        SpaceOp::Requests {
+          space: space.clone(),
+        },
+      )
+      .await?;
+      if list.is_empty() {
+        println!("no one waits");
+      }
+      list.iter().for_each(print_request);
+    }
+    SpaceCommand::Admit { request, can_act } => {
+      let list: Vec<JoinRequest> = ask(c, SpaceOp::Requests { space: None }).await?;
+      let r = list
+        .iter()
+        .find(|r| r.request == *request)
+        .ok_or("no one waits as that (`stitch space requests`)")?;
+      print_request(r);
+      if confirmed("Let them in?")? {
+        answer(c, request, true, *can_act).await?;
+        println!("{} is in.", one(&r.who.name));
+      } else {
+        println!("they still wait");
+      }
+    }
+    SpaceCommand::Deny { request } => {
+      answer(c, request, false, false).await?;
+      println!("turned away");
+    }
+    SpaceCommand::Join {
+      ticket,
+      as_name,
+      name,
+    } => {
+      println!("Reaching the inviter…");
+      let mut j: JoinState = ask(
+        c,
+        SpaceOp::Join {
+          ticket: ticket.clone(),
+          name: name.clone(),
+          as_name: as_name.clone(),
+        },
+      )
+      .await?;
+      if let Joining::Waiting { inviter, words } = &j.state {
+        println!("{} has to let you in. Words: {words}", one(inviter));
+        println!("If theirs are not the same, someone is between you: have them say no.");
+      }
+      while matches!(j.state, Joining::Dialing | Joining::Waiting { .. }) {
+        j = ask(c, SpaceOp::Joined { join: j.join }).await?;
+      }
+      match j.state {
+        Joining::Joined(s) => {
+          println!("You are in \"{}\" ({}).", one(&s.name), short(&s.id));
+          println!("Your key in it is on this device only: lost, you join again as someone new.");
+        }
+        Joining::Failed(e) => return Err(e.into()),
+        _ => unreachable!("waited for"),
+      }
+    }
+    SpaceCommand::Sync { space } => {
+      let with: Vec<Synced> = ask(
+        c,
+        SpaceOp::Sync {
+          space: space.clone(),
+        },
+      )
+      .await?;
+      if with.is_empty() {
+        println!("no other member's device to sync with yet");
+      }
+      for p in &with {
+        match &p.error {
+          None => println!("{}: synced, {} new", who(&p.member), p.records),
+          Some(e) => println!("{}: {}", who(&p.member), one(e)),
+        }
+      }
+    }
+    SpaceCommand::Hide { space, record } => act(c, space, SpaceAct::Hide, record).await?,
+    SpaceCommand::Erase { space, record } => act(c, space, SpaceAct::Erase, record).await?,
+    SpaceCommand::Restore { space, record } => act(c, space, SpaceAct::Restore, record).await?,
+    SpaceCommand::Hidden { space } => {
+      let list: Vec<Hit> = ask(
+        c,
+        SpaceOp::Hidden {
+          space: space.clone(),
+        },
+      )
+      .await?;
+      if list.is_empty() {
+        println!("nothing is hidden");
+      }
+      list.iter().for_each(print_hit);
     }
   }
   Ok(())

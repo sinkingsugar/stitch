@@ -3696,6 +3696,14 @@ async fn start_inner(
     live: Default::default(),
   });
   let _ = shared.detached.since.set(jiff::Timestamp::now());
+  // The spaces' own endpoint, when there are any: beside the node's start,
+  // which it does not hold up.
+  if personal {
+    tokio::spawn(crate::spaces::net::start(
+      shared.spaces.clone(),
+      crate::spaces::place(&shared),
+    ));
+  }
   // Apps in a browser on this machine; a node that cannot have its port
   // runs on without. None on an embedded node.
   #[cfg(not(mobile))]
@@ -4049,6 +4057,7 @@ async fn start_inner(
       net.forget_connections();
       net.endpoint().close().await;
     }
+    crate::spaces::net::stop(&shared.spaces).await;
     shared.web.shutdown().await;
     shared.mcp.stop_all().await;
     // What runs in threads' shells is cut: each is told at the next start.
@@ -7506,11 +7515,7 @@ where
         crate::peer::the_user_alone(s, peer).await.map_err(|e| {
           Error::Config(format!("spaces are the user's alone in this version: {e}"))
         })?;
-        let s2 = s.clone();
-        let line = tokio::task::spawn_blocking(move || crate::spaces::serve(&s2, op))
-          .await
-          .map_err(|e| Error::Config(e.to_string()))??;
-        Ok(Reply::Lines(vec![line]))
+        Ok(Reply::Lines(vec![crate::spaces::request(s, op).await?]))
       }
       .await,
       Request::Quote { thread } => thread

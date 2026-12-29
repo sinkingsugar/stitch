@@ -1072,7 +1072,7 @@ pub enum Request {
     bundle: Vec<u8>,
     preview: bool,
   },
-  /// The user's spaces (design §2.38), local only so far. Every
+  /// The user's spaces (design §2.38). Every
   /// operation is the user's alone: refused to a thread's commands.
   /// `Reply::Lines`: one JSON line, by the operation (`spaces`).
   Space {
@@ -1808,6 +1808,64 @@ pub enum SpaceOp {
     space: String,
     record: String,
   },
+  /// What hiding, erasing or restoring a record would do, to be said yes
+  /// to; `Apply` does it, as shown.
+  Act {
+    space: String,
+    act: SpaceAct,
+    record: String,
+  },
+  Apply {
+    space: String,
+    act: SpaceAct,
+    record: String,
+    confirm: String,
+  },
+  /// What its author hid, waiting for another member.
+  Hidden {
+    space: String,
+  },
+  /// A ticket for one newcomer, who is let in by `Admit` alone. A
+  /// `machine` keeps a copy of the space and decides nothing.
+  Invite {
+    space: String,
+    machine: bool,
+  },
+  /// Who holds a ticket and waits.
+  Requests {
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    space: Option<String>,
+  },
+  Admit {
+    request: String,
+    yes: bool,
+    can_act: bool,
+  },
+  /// Joins by a ticket: answered once the inviter's node has proven
+  /// itself. `Joined` waits for the end.
+  Join {
+    ticket: String,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    name: Option<String>,
+    as_name: String,
+  },
+  Joined {
+    join: String,
+  },
+  /// Syncs a space with the others now.
+  Sync {
+    space: String,
+  },
+}
+
+/// What is done to a record of a space (docs/spaces/envelope.md §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceAct {
+  Hide,
+  Erase,
+  Restore,
 }
 
 /// What `Request::Secret` asks.

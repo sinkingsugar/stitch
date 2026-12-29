@@ -1,5 +1,5 @@
 //! Spaces on this node (design §2.38, docs/spaces.md): the user's side of
-//! `stitch-space`. Local only: nothing here reaches the network.
+//! `stitch-space`; their network is `net`, hiding and erasing `acts`.
 //!
 //! ```text
 //! <data>/spaces/<space>/
@@ -9,6 +9,7 @@
 //!     member.key   the member's key in this space, and no other
 //!     device.key   this device's, in this space
 //!     log          the log this device publishes
+//!     hints.json   where the invitation said the inviter is
 //!     drafts/      what was frozen for review
 //! ```
 //!
@@ -29,7 +30,10 @@
 //! a thread's commands (`peer::the_user_alone`, `node.rs`): a thread that
 //! reads a peer's text must be sealed (spaces §4), which is not built.
 
-use std::collections::{BTreeMap, HashMap};
+mod acts;
+pub(crate) mod net;
+
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +44,7 @@ use stitch_space::{
   Caps, Header, LogId, MemberId, Payload, Post, RecordHash, SecretBundle, Signer, SpaceId, Status,
   Store, Written, found, kind,
 };
+use stitch_space_net::{SpaceEntry, SpaceManager};
 
 use crate::api::SpaceOp;
 use crate::node::Shared;
@@ -58,28 +63,41 @@ const EXCERPT: usize = 160;
 const HISTORY: &str = "All members, current and future, can read it: the space keeps its whole \
                        history.";
 
-/// The spaces this node keeps open: one store per space, opened once
-/// (opening reads the whole space), and used by one caller at a time.
+pub use acts::ActPreview;
+pub use net::{Invited, JoinRequest, JoinState, Joining, Synced};
+
+/// The spaces this node keeps open: one store per space, opened once, and
+/// used by one caller at a time, the network's among them (the manager is
+/// what it serves from). It holds nothing of the personal node.
 #[derive(Default)]
 pub(crate) struct Spaces {
-  open: Mutex<HashMap<SpaceId, Arc<Mutex<Store>>>>,
+  manager: Arc<SpaceManager>,
+  opening: Mutex<()>,
+  net: net::Net,
   /// Held over a publication (and a draft's removal).
   publishing: Mutex<()>,
 }
 
 impl Spaces {
-  /// The store of `space` under `root`: the one handle every user of it
-  /// in this process shares.
-  pub(crate) fn store(&self, root: &Path, space: SpaceId) -> Result<Arc<Mutex<Store>>> {
-    let mut open = self.open.lock().expect("spaces lock");
-    if let Some(s) = open.get(&space) {
-      return Ok(s.clone());
+  /// `space` under `root`, open: the one handle every user of it in this
+  /// process shares.
+  pub(crate) fn entry(&self, root: &Path, space: SpaceId) -> Result<Arc<Mutex<SpaceEntry>>> {
+    if let Ok(e) = self.manager.space_entry(&space) {
+      return Ok(e);
     }
-    let store =
-      Store::open(&root.join(space.to_string()).join("store"), Caps::default()).map_err(failed)?;
-    let store = Arc::new(Mutex::new(store));
-    open.insert(space, store.clone());
-    Ok(store)
+    let _one = self.opening.lock().expect("opening lock");
+    if let Ok(e) = self.manager.space_entry(&space) {
+      return Ok(e);
+    }
+    let open = Open::new(root, space, String::new())?;
+    let store = Store::open(&open.dir.join("store"), Caps::default()).map_err(failed)?;
+    Ok(self.manager.register(SpaceEntry {
+      store,
+      member: open.member,
+      log: open.log()?,
+      device_key: open.device()?,
+      member_key: Some(open.key("member.key")?),
+    }))
   }
 }
 
@@ -292,24 +310,27 @@ struct Open {
 impl Open {
   fn new(root: &Path, id: SpaceId, name: String) -> Result<Open> {
     let dir = root.join(id.to_string());
-    let key = SecretBundle::load_or_create(&existing(&dir.join("local/member.key"))?)
-      .map_err(|e| Error::Config(e.to_string()))?;
-    let member = Signer::new(id, &key, 0).member;
-    Ok(Open {
+    let mut open = Open {
       id,
       name,
       dir,
-      member,
-    })
+      member: MemberId([0; 16]),
+    };
+    open.member = Signer::new(id, &open.key("member.key")?, 0).member;
+    Ok(open)
   }
 
   fn log(&self) -> Result<LogId> {
     read_json::<[u8; 16]>(&self.dir.join("local/log")).map(LogId)
   }
 
-  fn device(&self) -> Result<SecretBundle> {
-    SecretBundle::load_or_create(&existing(&self.dir.join("local/device.key"))?)
+  fn key(&self, name: &str) -> Result<SecretBundle> {
+    SecretBundle::load_or_create(&existing(&self.dir.join("local").join(name))?)
       .map_err(|e| Error::Config(e.to_string()))
+  }
+
+  fn device(&self) -> Result<SecretBundle> {
+    self.key("device.key")
   }
 }
 
@@ -402,10 +423,11 @@ fn show(s: &Shared, space: &str) -> Result<SpaceInfo> {
   let root = root(s);
   let (id, name) = resolve(&root, space)?;
   let open = Open::new(&root, id, name)?;
-  let store = s.spaces.store(&root, id)?;
-  let store = store.lock().expect("space lock");
-  let roster = &store.roster();
-  let members = members(&store);
+  let entry = s.spaces.entry(&root, id)?;
+  let entry = entry.lock().expect("space lock");
+  let store = &entry.store;
+  let roster = store.roster();
+  let members = members(store);
   let mut notes = Vec::new();
   if members.len() == 1 {
     notes.push("Only you. Nothing shared.".to_owned());
@@ -422,7 +444,7 @@ fn show(s: &Shared, space: &str) -> Result<SpaceInfo> {
   Ok(SpaceInfo {
     id: id.to_string(),
     name: open.name,
-    you: member_line(&store, open.member),
+    you: member_line(store, open.member),
     members,
     notes,
   })
@@ -503,10 +525,11 @@ fn draft(
   post.commit = commit.filter(|t| !t.is_empty()).map(&mut redact);
   post.claimed_at = Some(now());
   if let Some(to) = reply_to {
-    let store = s.spaces.store(&root, id)?;
-    let store = store.lock().expect("space lock");
-    let to = record_of(&store, to)?;
-    if standing(&store, &to)?.1.content != Content::Shown {
+    let entry = s.spaces.entry(&root, id)?;
+    let entry = entry.lock().expect("space lock");
+    let store = &entry.store;
+    let to = record_of(store, to)?;
+    if standing(store, &to)?.1.content != Content::Shown {
       return refuse("what it replies to was withdrawn or erased");
     }
     post.replies_to = Some(to);
@@ -529,10 +552,10 @@ fn draft(
     published: None,
   };
   let draft_id = hex(&random::<8>());
-  let store = s.spaces.store(&root, id)?;
+  let entry = s.spaces.entry(&root, id)?;
   let (preview, _) = frozen(
     s,
-    &store.lock().expect("space lock"),
+    &entry.lock().expect("space lock").store,
     &open,
     &draft_id,
     &draft,
@@ -584,7 +607,7 @@ fn frozen(
     return refuse("a secret's value is in this draft now: make a new one");
   }
   let findings = crate::share::scan_fields(&fields, &ScanContext::of(s));
-  let roster = &store.roster();
+  let roster = store.roster();
   if !roster.members.get(&open.member).is_some_and(|m| m.active) {
     return refuse("you cannot publish in this space now: not an active member");
   }
@@ -659,9 +682,10 @@ fn publish(s: &Shared, draft_id: &str, confirm: &str) -> Result<Published> {
   }
   let log = open.log()?;
   let device = open.device()?;
-  let store = s.spaces.store(&root, open.id)?;
+  let entry = s.spaces.entry(&root, open.id)?;
   // One lock from the check to the append: nothing comes in between.
-  let mut store = store.lock().expect("space lock");
+  let mut entry = entry.lock().expect("space lock");
+  let store = &mut entry.store;
   let appended = store
     .own_entry(open.member, log, &draft.payload.reference())
     .map_err(failed)?;
@@ -669,7 +693,7 @@ fn publish(s: &Shared, draft_id: &str, confirm: &str) -> Result<Published> {
     // Appended by a call that did not finish: the approval is spent.
     Some(record) => record,
     None => {
-      let (preview, entry) = frozen(s, &store, &open, draft_id, &draft)?;
+      let (preview, entry) = frozen(s, store, &open, draft_id, &draft)?;
       if preview.confirm != confirm {
         return refuse(
           "what was approved is not what would be published now (the draft, the space, its \
@@ -741,33 +765,35 @@ fn hit(store: &Store, record: &RecordHash) -> Result<Hit> {
 fn search(s: &Shared, space: &str, query: &str, limit: usize) -> Result<Vec<Hit>> {
   let root = root(s);
   let (id, _) = resolve(&root, space)?;
-  let store = s.spaces.store(&root, id)?;
-  let store = store.lock().expect("space lock");
+  let entry = s.spaces.entry(&root, id)?;
+  let entry = entry.lock().expect("space lock");
+  let store = &entry.store;
   let found = store
     .search(query, limit.clamp(1, MAX_HITS))
     .map_err(failed)?;
-  found.iter().map(|r| hit(&store, r)).collect()
+  found.iter().map(|r| hit(store, r)).collect()
 }
 
 fn read(s: &Shared, space: &str, record: &str) -> Result<Record> {
   let root = root(s);
   let (id, _) = resolve(&root, space)?;
-  let store = s.spaces.store(&root, id)?;
-  let store = store.lock().expect("space lock");
-  let record = record_of(&store, record)?;
-  let (header, m) = standing(&store, &record)?;
-  let (state, post) = post_of(&store, &record)?;
+  let entry = s.spaces.entry(&root, id)?;
+  let entry = entry.lock().expect("space lock");
+  let store = &entry.store;
+  let record = record_of(store, record)?;
+  let (header, m) = standing(store, &record)?;
+  let (state, post) = post_of(store, &record)?;
   let replies = store
     .replies(&record, MAX_HITS)
     .map_err(failed)?
     .iter()
-    .map(|r| hit(&store, r))
+    .map(|r| hit(store, r))
     .collect::<Result<_>>()?;
   let post = post.unwrap_or_default();
   let here = state == "here";
   Ok(Record {
     record: record.to_string(),
-    author: member_line(&store, header.member),
+    author: member_line(store, header.member),
     kind: kind_name(header.kind),
     state,
     title: post.title,
@@ -787,12 +813,63 @@ fn discard(s: &Shared, draft_id: &str) -> Result<String> {
   Ok(draft_id.to_owned())
 }
 
+fn line<T: Serialize>(v: T) -> Result<String> {
+  serde_json::to_string(&v).map_err(|e| Error::Config(e.to_string()))
+}
+
+/// Where the spaces and their endpoint's key are on this node.
+pub(crate) fn place(s: &Shared) -> net::Place {
+  net::Place {
+    root: root(s),
+    key: s.data.join("identity/spaces-endpoint.key"),
+    local: s.config.discovery.as_deref() == Some("local"),
+  }
+}
+
 /// `Request::Space`, for the user (the caller checked that it is them):
 /// one JSON line.
-pub(crate) fn serve(s: &Shared, op: SpaceOp) -> Result<String> {
-  fn line<T: Serialize>(v: T) -> Result<String> {
-    serde_json::to_string(&v).map_err(|e| Error::Config(e.to_string()))
+pub(crate) async fn request(s: &Arc<Shared>, op: SpaceOp) -> Result<String> {
+  // An embedded node binds nothing, and has no spaces.
+  s.need_net()?;
+  let place = place(s);
+  match op {
+    SpaceOp::Invite { space, machine } => {
+      line(net::invite(&s.spaces, &place, &space, machine).await?)
+    }
+    SpaceOp::Requests { space } => line(net::requests(&s.spaces, &place, space.as_deref())?),
+    SpaceOp::Admit {
+      request,
+      yes,
+      can_act,
+    } => line(net::admit(&s.spaces, &request, yes, can_act)?),
+    SpaceOp::Join {
+      ticket,
+      name,
+      as_name,
+    } => line(net::join(&s.spaces, &place, &ticket, name.as_deref(), &as_name).await?),
+    SpaceOp::Joined { join } => line(net::joined(&s.spaces, &join).await?),
+    SpaceOp::Sync { space } => line(net::sync(&s.spaces, &place, &space).await?),
+    op => {
+      let created = matches!(op, SpaceOp::Create { .. });
+      let changes = matches!(op, SpaceOp::Publish { .. } | SpaceOp::Apply { .. });
+      let s2 = s.clone();
+      let out = tokio::task::spawn_blocking(move || serve(&s2, op))
+        .await
+        .map_err(|e| Error::Config(e.to_string()))??;
+      if created {
+        // The space is made whether or not others can reach it yet.
+        net::start(s.spaces.clone(), place).await;
+      }
+      if changes {
+        net::changed(&s.spaces);
+      }
+      Ok(out)
+    }
   }
+}
+
+/// The operations that are this node's alone.
+fn serve(s: &Shared, op: SpaceOp) -> Result<String> {
   match op {
     SpaceOp::Create { name, as_name } => line(create(s, &name, &as_name)?),
     SpaceOp::List => line(
@@ -824,9 +901,10 @@ pub(crate) fn serve(s: &Shared, op: SpaceOp) -> Result<String> {
     SpaceOp::Preview { draft } => {
       let root = root(s);
       let (open, _, d) = load(&root, &draft)?;
-      let store = s.spaces.store(&root, open.id)?;
-      let store = store.lock().expect("space lock");
-      line(frozen(s, &store, &open, &draft, &d)?.0)
+      let entry = s.spaces.entry(&root, open.id)?;
+      let entry = entry.lock().expect("space lock");
+      let store = &entry.store;
+      line(frozen(s, store, &open, &draft, &d)?.0)
     }
     SpaceOp::Publish { draft, confirm } => line(publish(s, &draft, &confirm)?),
     SpaceOp::Discard { draft } => line(discard(s, &draft)?),
@@ -836,5 +914,28 @@ pub(crate) fn serve(s: &Shared, op: SpaceOp) -> Result<String> {
       limit,
     } => line(search(s, &space, &query, limit)?),
     SpaceOp::Read { space, record } => line(read(s, &space, &record)?),
+    SpaceOp::Act { space, act, record } => {
+      line(acts::preview(&s.spaces, &root(s), &space, act, &record)?)
+    }
+    SpaceOp::Apply {
+      space,
+      act,
+      record,
+      confirm,
+    } => line(acts::apply(
+      &s.spaces,
+      &root(s),
+      &space,
+      act,
+      &record,
+      &confirm,
+    )?),
+    SpaceOp::Hidden { space } => line(acts::hidden(&s.spaces, &root(s), &space)?),
+    SpaceOp::Invite { .. }
+    | SpaceOp::Requests { .. }
+    | SpaceOp::Admit { .. }
+    | SpaceOp::Join { .. }
+    | SpaceOp::Joined { .. }
+    | SpaceOp::Sync { .. } => unreachable!("answered by `request`"),
   }
 }

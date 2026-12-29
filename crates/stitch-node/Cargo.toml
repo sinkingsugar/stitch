@@ -55,6 +55,7 @@ stitch-records = { version = "0.1.0", path = "../stitch-records" }
 stitch-shell = { version = "0.1.0", path = "../stitch-shell" }
 stitch-sig = { version = "0.1.0", path = "../stitch-sig" }
 stitch-space = { version = "0.1.0", path = "../stitch-space" }
+stitch-space-net = { version = "0.1.0", path = "../stitch-space-net" }
 stitch-ssh = { version = "0.1.0", path = "../stitch-ssh" }
 stitch-store = { version = "0.1.0", path = "../stitch-store" }
 tempfile = "3.27.0"
