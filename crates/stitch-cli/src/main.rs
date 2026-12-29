@@ -3382,62 +3382,54 @@ fn read_stdin() -> Result<String> {
 /// `stitch mcp`: every configured server started here (not in the node),
 /// its tools listed, then stopped.
 async fn check_mcp(data: &Path) -> Result<()> {
-  use stitch_node::mcp::{Mcp, McpTools};
-  let settings = Config::load(data)?.mcp.unwrap_or_default();
-  if settings.servers.is_empty() {
-    println!(
-      "no MCP servers: add [mcp.servers.<name>] to {}",
-      data.join("config.toml").display()
-    );
-    return Ok(());
-  }
-  let hub = Mcp::new(data);
-  hub.configure(&settings.servers);
   let cwd = std::env::current_dir().ok();
-  let here = McpTools::new(
-    &hub,
-    &settings.enabled(cwd.as_deref()),
-    data.join("downloads"),
-  );
-  here.prepare().await;
-  let enabled: std::collections::BTreeSet<String> =
-    here.definitions().into_iter().map(|d| d.name).collect();
-  for server in hub.servers() {
-    match server.tools().await {
-      Ok(tools) => {
-        println!(
-          "{}: {} tool(s){}",
-          server.name,
-          tools.len(),
-          if server.settings.share == Some(true) {
-            ", shared with your other nodes"
-          } else {
-            ""
-          }
-        );
-        for t in tools {
-          let name = stitch_node::mcp::exposed_name(&server.name, &t.name)
-            .unwrap_or_else(|| format!("{} (name too long: left out)", t.name));
-          println!(
-            "  {name}{}{}",
-            if enabled.contains(&name) {
-              "  [enabled here]"
-            } else {
-              ""
-            },
-            if server.allows(&t.name) {
-              "  [runs without asking]"
-            } else {
-              ""
-            }
-          );
+  // In a sandbox that masks the node's secrets, the servers started here
+  // would get none of their keys: the node starts its own and answers.
+  if stitch_node::sandbox::masked_here(data) {
+    let mut c = Client::connect(data).await.map_err(|e| {
+      format!(
+        "{e}: this shell's sandbox keeps the servers' keys from `stitch mcp` (the node's own \
+         secrets are masked in it), so the running node checks them, and none runs"
+      )
+    })?;
+    let req = Request::McpCheck {
+      cwd: cwd.as_ref().map(|d| d.display().to_string()),
+    };
+    return match c.request(&req).await? {
+      Reply::Lines(lines) => {
+        for l in lines {
+          println!("{l}");
         }
+        Ok(())
       }
-      Err(e) => println!("{}: {e}", server.name),
-    }
+      Reply::Error(e) => Err(e.into()),
+      other => Err(format!("unexpected reply: {other:?}").into()),
+    };
+  }
+  let settings = Config::load(data)?.mcp.unwrap_or_default();
+  let hub = stitch_node::mcp::Mcp::new(data);
+  for l in stitch_node::mcp::check(&hub, &settings, cwd.as_deref(), data).await {
+    println!("{l}");
   }
   hub.stop_all().await;
   Ok(())
+}
+
+/// Refuses a command that reads the node's own secrets itself (`what`:
+/// which, and why it is not a thread's to run) in a shell whose sandbox
+/// masks them (design §2.3), saying so rather than failing on a file.
+fn not_masked(cli: &Cli, command: &str, what: &str) -> Result<()> {
+  if !stitch_node::sandbox::masked_here(&data_dir(cli)?) {
+    return Ok(());
+  }
+  Err(
+    format!(
+      "`{command}` does not run in this shell: its sandbox masks the node's own secrets, and \
+       {what}. It is the user's to run, in a terminal of theirs; a thread that needs it runs it \
+       outside the sandbox (`outside: true`), which asks the user."
+    )
+    .into(),
+  )
 }
 
 /// Asks on the terminal; `None` when there is none (the approval then
@@ -3656,9 +3648,25 @@ fn run(cli: Cli) -> Result<()> {
         println!("home workspace {}", root.dir().display());
       }
     }
-    Command::Vault { v4: false, action } => vault::run(&cli, action)?,
-    Command::Vault { v4: true, action } => vault_v4::run(&cli, action)?,
+    Command::Vault { v4, action } => {
+      not_masked(
+        &cli,
+        "stitch vault",
+        "the vault's commands work with its device key and recovery kit, which decrypt every \
+         backup",
+      )?;
+      if *v4 {
+        vault_v4::run(&cli, action)?
+      } else {
+        vault::run(&cli, action)?
+      }
+    }
     Command::Proxy { dir, action } => {
+      not_masked(
+        &cli,
+        "stitch proxy",
+        "the proxy holds the provider keys and spends them for the tokens it gives out",
+      )?;
       let data = data_dir(&cli)?;
       let dir = dir.clone().unwrap_or_else(|| data.join("proxy"));
       match action {

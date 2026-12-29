@@ -99,6 +99,16 @@ fn masked_for(data: &Path) -> Vec<PathBuf> {
   }
 }
 
+/// Whether this process runs in a sandbox that masks the secrets of
+/// `data`: one of them is refused to it (macOS refuses one not there too;
+/// Linux one that is). For the commands that read a key themselves, to
+/// say so, or ask the node instead.
+pub fn masked_here(data: &Path) -> bool {
+  masked(data).iter().any(|p| {
+    matches!(std::fs::File::open(p), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+  })
+}
+
 /// The node's own secrets in the data directory `data`: `MASKED`, and
 /// what is there now of `MASKED_LIKE`.
 pub fn masked(data: &Path) -> Vec<PathBuf> {
@@ -703,7 +713,12 @@ mod tests {
       .join("../..")
       .canonicalize()
       .unwrap();
-    let data = tempfile::tempdir().unwrap();
+    // In the home directory, as a node's is: on Linux a fixer reads
+    // nothing made later in a directory holding a masked path, and one in
+    // `/tmp` would leave the linker without its temporary files.
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let data = tempfile::tempdir_in(home).unwrap();
+    std::fs::write(data.path().join("node.key"), "KEY-SECRET").unwrap();
     let mut sb = sandbox(Some(&checkout), &checkout, data.path(), &[], &[], false);
     crate::fixer::confine_sandbox(true, &mut sb, data.path(), &[]);
     let mut cfg = Config::new(&checkout);
@@ -730,6 +745,20 @@ mod tests {
        echo checked",
     )
     .await;
+    assert!(
+      out.ends_with("checked") && !out.contains("read") && !out.contains("written"),
+      "{out}"
+    );
+    // Nor the node's own key.
+    let line = format!(
+      "cat '{}/node.key' 2>/dev/null && echo read; echo checked",
+      data.path().display()
+    );
+    let o = s
+      .run(&line, Wait::prompt(std::time::Duration::from_secs(30)))
+      .await
+      .unwrap();
+    let out = o.output;
     assert!(
       out.ends_with("checked") && !out.contains("read") && !out.contains("written"),
       "{out}"

@@ -1822,6 +1822,65 @@ pub(crate) fn save(dir: &Path, bytes: &[u8], ext: &str) -> Result<PathBuf, Strin
   Ok(path)
 }
 
+/// `stitch mcp`: every server of `hub` (configured from `settings`)
+/// started, its tools listed as lines, those threads in `cwd` get marked.
+/// The servers are left running: the command's own hub stops them, the
+/// node's keeps them for its threads.
+pub async fn check(
+  hub: &Mcp,
+  settings: &McpSettings,
+  cwd: Option<&Path>,
+  data: &Path,
+) -> Vec<String> {
+  if settings.servers.is_empty() {
+    return vec![format!(
+      "no MCP servers: add [mcp.servers.<name>] to {}",
+      data.join("config.toml").display()
+    )];
+  }
+  hub.configure(&settings.servers);
+  let here = McpTools::new(hub, &settings.enabled(cwd), data.join("downloads"));
+  here.prepare().await;
+  let enabled: std::collections::BTreeSet<String> =
+    here.definitions().into_iter().map(|d| d.name).collect();
+  let mut out = Vec::new();
+  for server in hub.servers() {
+    match server.tools().await {
+      Ok(tools) => {
+        out.push(format!(
+          "{}: {} tool(s){}",
+          server.name,
+          tools.len(),
+          if server.settings.share == Some(true) {
+            ", shared with your other nodes"
+          } else {
+            ""
+          }
+        ));
+        for t in tools {
+          let name = exposed_name(&server.name, &t.name)
+            .unwrap_or_else(|| format!("{} (name too long: left out)", t.name));
+          out.push(format!(
+            "  {name}{}{}",
+            if enabled.contains(&name) {
+              "  [enabled here]"
+            } else {
+              ""
+            },
+            if server.allows(&t.name) {
+              "  [runs without asking]"
+            } else {
+              ""
+            }
+          ));
+        }
+      }
+      Err(e) => out.push(format!("{}: {e}", server.name)),
+    }
+  }
+  out
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

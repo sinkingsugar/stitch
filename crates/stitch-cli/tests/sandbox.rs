@@ -590,9 +590,12 @@ async fn a_masked_path_is_not_read_under_another_name() {
 /// From a masked session, the commands that show the node's identity and
 /// peers ask the running node (`Request::Trust`) rather than read its
 /// keys: `stitch id`, `stitch identity` and `stitch peer ls` answer as
-/// they do outside, and the keys stay unread.
+/// they do outside, and the keys stay unread. `stitch mcp` has the node
+/// check its servers (`Request::McpCheck`). `stitch vault` and `stitch
+/// proxy`, which work with keys and are the user's, say so instead of
+/// failing on a file.
 #[tokio::test(flavor = "multi_thread")]
-async fn stitch_id_works_in_a_masked_session() {
+async fn stitch_commands_in_a_masked_session() {
   let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
   let root = root.path().canonicalize().unwrap();
   let (data, work) = (root.join("data"), root.join("work"));
@@ -691,6 +694,31 @@ async fn stitch_id_works_in_a_masked_session() {
   // No fleet here: the node's own words, not a refused read.
   let out = run(&s, &format!("'{exe}' --data '{d}' fleet status")).await;
   assert!(out.contains("no fleet pinned"), "{out}");
-  s.close().await;
+  // The node checks its MCP servers (none here).
+  assert!(!stitch_node::sandbox::masked_here(&data));
+  let out = run(&s, &format!("'{exe}' --data '{d}' mcp; echo $?")).await;
+  assert!(
+    out.starts_with("no MCP servers") && out.ends_with("\n0"),
+    "{out}"
+  );
+  // The user's: refused in so many words, whatever the subcommand.
+  for command in ["vault status", "vault --v4 status", "vault backup", "proxy"] {
+    let out = run(&s, &format!("'{exe}' --data '{d}' {command}; echo $?")).await;
+    let name = command.split(' ').next().unwrap();
+    assert!(
+      out.contains(&format!("`stitch {name}` does not run in this shell"))
+        && out.contains("outside the sandbox")
+        && !out.contains("os error")
+        && out.ends_with("\n1"),
+      "{command}: {out}"
+    );
+  }
+  // With no node to ask, `stitch mcp` says why it cannot check.
   drop(node);
+  let out = run(&s, &format!("'{exe}' --data '{d}' mcp; echo $?")).await;
+  assert!(
+    out.contains("no node runs") && out.contains("masked") && out.ends_with("\n1"),
+    "{out}"
+  );
+  s.close().await;
 }

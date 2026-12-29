@@ -8845,6 +8845,15 @@ where
         Some(node) => peer_models(s, &node).await,
         None => Ok(models(s).await),
       },
+      Request::McpCheck { cwd } => Ok(Reply::Lines(
+        crate::mcp::check(
+          &s.mcp,
+          &s.mcp_settings(),
+          cwd.as_deref().map(Path::new),
+          &s.data,
+        )
+        .await,
+      )),
       Request::Trust { what } => {
         let endpoint = s.net().map(|n| n.endpoint().id().to_string());
         Ok(Reply::Lines(crate::trustview::lines(

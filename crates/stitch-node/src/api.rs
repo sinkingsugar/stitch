@@ -213,6 +213,12 @@ pub enum Request {
   Trust {
     what: String,
   },
+  /// `stitch mcp` from a shell whose sandbox masks the servers' keys: the
+  /// node's own servers started, their tools listed as lines, those a
+  /// thread in `cwd` gets marked (`mcp::check`). `Reply::Lines`.
+  McpCheck {
+    cwd: Option<String>,
+  },
   /// Restart the node: the node itself starts its successor (or, under a
   /// supervisor, exits for it to), so a restart asked from a sandboxed
   /// shell never runs the new node inside that sandbox. `now` stops what
@@ -2318,6 +2324,7 @@ mod wire_tests {
       Invite { ttl_secs: 60 },
       Status,
       Trust { what: s("id") },
+      McpCheck { cwd: some("/") },
       Restart {
         now: true,
         successor: false,

@@ -159,6 +159,8 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::Dashboard
     // The node's identity (made on first use) and its peers: the CLI's.
     | Request::Trust { .. }
+    // Starts the node's MCP servers.
+    | Request::McpCheck { .. }
     | Request::AppThreads { .. }
     | Request::WebSessions { .. }
     | Request::Chat { .. }
