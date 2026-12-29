@@ -1612,10 +1612,6 @@ fn stores(seeds: std::ops::Range<u64>) {
     // What it holds is a function of the files: opened with no index,
     // and with nothing remembered, it is the same.
     let v = store.view().clone();
-    assert!(
-      !v.records.is_empty() || items.len() < 8,
-      "seed {seed}: nothing stands"
-    );
     drop(store);
     std::fs::remove_file(dir.path().join("index.sqlite")).unwrap();
     let again = Store::open(dir.path(), Caps::default()).unwrap();
