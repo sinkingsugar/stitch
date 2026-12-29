@@ -1267,6 +1267,28 @@ fn walk_strings(v: &Value, f: &mut dyn FnMut(&str)) {
   }
 }
 
+/// Scans named texts: what the scan finds in them, each said once with
+/// where it was first.
+pub(crate) fn scan_fields(fields: &[(&str, &str)], cx: &ScanContext) -> Vec<Finding> {
+  let mut acc = Found::new();
+  for (at, text) in fields {
+    scan_text(text, at, cx, &mut acc);
+  }
+  findings(acc)
+}
+
+fn findings(acc: Found) -> Vec<Finding> {
+  acc
+    .into_iter()
+    .map(|((kind, text), (count, at))| Finding {
+      kind,
+      text,
+      count,
+      at,
+    })
+    .collect()
+}
+
 /// Scans a payload (its title, every string of its events, its
 /// attachments' names) and `texts` (text attachments, app files: where,
 /// what).
@@ -1304,15 +1326,7 @@ pub fn scan_payload(
   for (at, text) in texts {
     scan_text(text, at, cx, &mut acc);
   }
-  acc
-    .into_iter()
-    .map(|((kind, text), (count, at))| Finding {
-      kind,
-      text,
-      count,
-      at,
-    })
-    .collect()
+  findings(acc)
 }
 
 // ---------------------------------------------------------------- render

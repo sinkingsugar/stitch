@@ -1240,3 +1240,30 @@ fn a_blob_is_streamed_in_and_out() {
     1
   );
 }
+
+#[test]
+fn an_entry_appended_and_not_sealed_is_found_by_its_payload() {
+  let mut ada = founder();
+  let p = ada.payload(&Post::text("appended, then the node stopped"));
+  let reference = p.reference();
+  assert_eq!(
+    ada.store.own_entry(ada.me, ada.log, &reference).unwrap(),
+    None
+  );
+  let h = ada
+    .store
+    .write(ada.me, ada.log, kind::POST, &p, &[])
+    .unwrap();
+  ada.reopen();
+  assert!(!ada.store.view().records.contains_key(&h));
+  assert_eq!(
+    ada.store.own_entry(ada.me, ada.log, &reference).unwrap(),
+    Some(h)
+  );
+  ada.seal();
+  assert!(ada.store.view().records.contains_key(&h));
+  assert_eq!(
+    ada.store.own_entry(ada.me, ada.log, &reference).unwrap(),
+    Some(h)
+  );
+}

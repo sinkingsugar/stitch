@@ -27,6 +27,7 @@ mod doomed;
 mod noderun;
 mod phone;
 mod service;
+mod spaces;
 mod tui;
 mod upgrade;
 mod vault;
@@ -70,6 +71,12 @@ enum Command {
     /// Direct addresses only: no relays, nothing published to discovery.
     #[arg(long)]
     local: bool,
+  },
+  /// Spaces shared with other people (local only so far): what you
+  /// publish to one is reviewed first.
+  Space {
+    #[command(subcommand)]
+    action: spaces::SpaceCommand,
   },
   /// Run the node in the foreground, or control the running one.
   Node {
@@ -4280,6 +4287,17 @@ fn run(cli: Cli) -> Result<()> {
           }
         }
         Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Space { action } => {
+      // A draft's `@file` is read here, where the path was typed.
+      let text = match action {
+        spaces::SpaceCommand::Draft { text, .. } => Some(text_arg(text)?),
+        _ => None,
+      };
+      runtime()?.block_on(async {
+        let mut c = client(&cli).await?;
+        spaces::run(&mut c, action, text).await
       })?;
     }
     Command::Notify {

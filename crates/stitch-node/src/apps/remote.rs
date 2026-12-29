@@ -245,6 +245,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::Events { .. }
     | Request::Share { .. }
     | Request::Import { .. }
+    | Request::Space { .. }
     | Request::SyncRepo { .. }
     | Request::ScreenAttach { .. }
     | Request::ScreenInput(_)
@@ -295,6 +296,7 @@ pub fn remote_allows(r: &Request) -> bool {
       | Request::BrowserProfiles { .. }
       | Request::Share { .. }
       | Request::Import { .. }
+      | Request::Space { .. }
       | Request::Transfer { .. }
       | Request::Yolo { .. }
       | Request::Restart { .. }
