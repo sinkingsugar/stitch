@@ -208,7 +208,7 @@ impl SpaceReplica {
     let targets: Vec<EndpointId> = {
       let entry = self.endpoint.manager().space_entry(&space)?;
       let g = entry.lock().expect("lock");
-      let roster = &g.store.view().roster;
+      let roster = g.store.roster();
       let mut eps = BTreeSet::new();
       for ((member, _log), log_info) in &roster.logs {
         let Some(m) = roster.members.get(member) else {

@@ -223,7 +223,7 @@ impl SpaceManager {
     let Ok(entry) = self.space_entry(space) else {
       return;
     };
-    let roster = entry.lock().expect("lock").store.view().roster.clone();
+    let roster = entry.lock().expect("lock").store.roster().clone();
     let mut to_close = Vec::new();
     {
       let mut conns = self.active_conns.lock().expect("lock");

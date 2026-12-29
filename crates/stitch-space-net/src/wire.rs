@@ -39,10 +39,15 @@ pub const MAX_PAYLOADS_BATCH: usize = 32;
 /// Maximum trust statements and bytes per paged frame (well below 4 MiB).
 pub const MAX_STATEMENTS_PER_PAGE: usize = 64;
 pub const MAX_STATEMENT_PAGE_BYTES: usize = 512 << 10;
-/// Maximum statement hashes per hash-list page.
+/// Maximum statement hashes per hash-list page, and max pages per sync.
 pub const MAX_HASHES_PER_PAGE: usize = 16_384;
-/// Maximum checkpoints per `LogSummaryPage`.
+pub const MAX_HASH_PAGES: usize = 4;
+/// Maximum statement pages accepted in one sync pass (up to 16,384 statements).
+pub const MAX_STATEMENT_PAGES: usize = 256;
+/// Maximum checkpoints per `LogSummaryPage` / `MemberTipsPage`, and max pages.
 pub const MAX_CHECKPOINTS_PER_PAGE: usize = 128;
+pub const MAX_CHECKPOINT_PAGES: usize = 64;
+pub const MAX_TIPS_PAGES: usize = 8;
 
 /// One reachable spaces-endpoint address hint inside an invite ticket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,11 +270,15 @@ pub enum SyncFrame {
     chunk: Vec<u8>,
   },
 
-  /// 6. Pre-removal tip sweep: return verified checkpoints held for `member`.
+  /// Pre-removal tip sweep: return verified checkpoints held for `member`
+  /// in bounded pages (Finding 12: flood of checkpoints cannot break removal).
   Tips {
     member: MemberId,
   },
-  MemberTips(Vec<Checkpoint>),
+  MemberTipsPage {
+    checkpoints: Vec<Checkpoint>,
+    more: bool,
+  },
 
   /// Flip roles on the same stream so the responder now pulls from the
   /// initiator (fixes review Finding 1: two-way sync over one connection).

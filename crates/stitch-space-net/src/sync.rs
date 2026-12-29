@@ -35,16 +35,34 @@ use stitch_space::{Allowance, Checkpoint, LogId, MemberId, Pins, RecordHash, Sig
 
 use crate::auth::{PeerAuth, authorized_device};
 use crate::wire::{
-  BLOB_CHUNK, MAX_CHECKPOINTS_PER_PAGE, MAX_HASHES_PER_PAGE, MAX_HEADERS_BATCH, MAX_PAYLOADS_BATCH,
-  MAX_SYNC_FRAME, SyncFrame, paginate_statements, read_frame, statements_fingerprint, write_frame,
+  BLOB_CHUNK, MAX_CHECKPOINT_PAGES, MAX_CHECKPOINTS_PER_PAGE, MAX_HASH_PAGES, MAX_HASHES_PER_PAGE,
+  MAX_HEADERS_BATCH, MAX_PAYLOADS_BATCH, MAX_STATEMENT_PAGES, MAX_SYNC_FRAME, MAX_TIPS_PAGES,
+  SyncFrame, paginate_statements, read_frame, statements_fingerprint, write_frame,
 };
 use crate::{Error, Result, SpaceManager};
 
 /// Default daily unasked new-payload allowance per member (32 MiB/day,
 /// store §1.3).
 pub const DEFAULT_NEW_BYTES_PER_DAY: u64 = 32 << 20;
+/// Timeout per sync frame read/write (Finding 10: prevents stalling pulls).
+pub const SYNC_FRAME_TIME: Duration = Duration::from_secs(30);
+/// Overall timeout for a pre-removal `Tips` sweep against one peer (Finding 12).
+pub const TIPS_SWEEP_TIME: Duration = Duration::from_secs(10);
+/// Max reverse-header fetch rounds during a single pre-removal `Tips` sweep.
+const MAX_TIPS_HEADER_ROUNDS: usize = 32;
 const MAX_ACCRUAL_DAYS: u64 = 60;
-const MAX_SYNC_PAGES: usize = 2048;
+
+async fn read_sync_frame(recv: &mut RecvStream) -> Result<SyncFrame> {
+  tokio::time::timeout(SYNC_FRAME_TIME, read_frame(recv, MAX_SYNC_FRAME))
+    .await
+    .map_err(|_| Error::Net("sync frame read timed out".into()))?
+}
+
+async fn write_sync_frame(send: &mut SendStream, frame: &SyncFrame) -> Result<()> {
+  tokio::time::timeout(SYNC_FRAME_TIME, write_frame(send, frame, MAX_SYNC_FRAME))
+    .await
+    .map_err(|_| Error::Net("sync frame write timed out".into()))?
+}
 
 /// Returns a standard daily `Allowance` (`32 MiB` new bytes per member).
 pub fn default_allowance() -> Allowance {
@@ -184,7 +202,7 @@ async fn send_hashes_paged(send: &mut SendStream, hashes: Vec<Hash>, want: bool)
         more: false,
       }
     };
-    return write_frame(send, &frame, MAX_SYNC_FRAME).await;
+    return write_sync_frame(send, &frame).await;
   }
   let chunks: Vec<&[Hash]> = hashes.chunks(MAX_HASHES_PER_PAGE).collect();
   let last = chunks.len().saturating_sub(1);
@@ -200,18 +218,21 @@ async fn send_hashes_paged(send: &mut SendStream, hashes: Vec<Hash>, want: bool)
         more: i < last,
       }
     };
-    write_frame(send, &frame, MAX_SYNC_FRAME).await?;
+    write_sync_frame(send, &frame).await?;
   }
   Ok(())
 }
 
 async fn read_hashes_paged(recv: &mut RecvStream, expect_want: bool) -> Result<Vec<Hash>> {
   let mut out = Vec::new();
-  for _ in 0..MAX_SYNC_PAGES {
-    let frame: SyncFrame = read_frame(recv, MAX_SYNC_FRAME).await?;
+  for _ in 0..MAX_HASH_PAGES {
+    let frame = read_sync_frame(recv).await?;
     match (expect_want, frame) {
       (false, SyncFrame::TrustHashesPage { hashes, more })
       | (true, SyncFrame::TrustWantPage { hashes, more }) => {
+        if hashes.len() > MAX_HASHES_PER_PAGE {
+          return Err(Error::Protocol("trust hash page over limit".into()));
+        }
         out.extend(hashes);
         if !more {
           return Ok(out);
@@ -228,13 +249,12 @@ async fn send_statements_paged(send: &mut SendStream, mut stmts: Vec<Signed>) ->
   let pages = paginate_statements(stmts);
   let last = pages.len().saturating_sub(1);
   for (i, page) in pages.into_iter().enumerate() {
-    write_frame(
+    write_sync_frame(
       send,
       &SyncFrame::TrustStatementsPage {
         statements: page,
         more: i < last,
       },
-      MAX_SYNC_FRAME,
     )
     .await?;
   }
@@ -253,12 +273,12 @@ async fn recv_and_ingest_statements_paged(
   let mut next_first = first;
   loop {
     pages_seen += 1;
-    if pages_seen > MAX_SYNC_PAGES {
+    if pages_seen > MAX_STATEMENT_PAGES {
       return Err(Error::Protocol("too many trust statement pages".into()));
     }
     let (statements, more) = match next_first.take() {
       Some(pair) => pair,
-      None => match read_frame::<SyncFrame>(recv, MAX_SYNC_FRAME).await? {
+      None => match read_sync_frame(recv).await? {
         SyncFrame::TrustStatementsPage { statements, more } => (statements, more),
         _ => return Err(Error::Protocol("expected TrustStatementsPage".into())),
       },
@@ -281,26 +301,24 @@ async fn recv_and_ingest_statements_paged(
 
 async fn send_checkpoints_paged(send: &mut SendStream, checkpoints: Vec<Checkpoint>) -> Result<()> {
   if checkpoints.is_empty() {
-    return write_frame(
+    return write_sync_frame(
       send,
       &SyncFrame::LogSummaryPage {
         checkpoints: Vec::new(),
         more: false,
       },
-      MAX_SYNC_FRAME,
     )
     .await;
   }
   let chunks: Vec<&[Checkpoint]> = checkpoints.chunks(MAX_CHECKPOINTS_PER_PAGE).collect();
   let last = chunks.len().saturating_sub(1);
   for (i, c) in chunks.into_iter().enumerate() {
-    write_frame(
+    write_sync_frame(
       send,
       &SyncFrame::LogSummaryPage {
         checkpoints: c.to_vec(),
         more: i < last,
       },
-      MAX_SYNC_FRAME,
     )
     .await?;
   }
@@ -319,16 +337,19 @@ async fn recv_and_ingest_checkpoints_paged(
   let mut next_first = first;
   loop {
     pages_seen += 1;
-    if pages_seen > MAX_SYNC_PAGES {
+    if pages_seen > MAX_CHECKPOINT_PAGES {
       return Err(Error::Protocol("too many checkpoint pages".into()));
     }
     let (checkpoints, more) = match next_first.take() {
       Some(pair) => pair,
-      None => match read_frame::<SyncFrame>(recv, MAX_SYNC_FRAME).await? {
+      None => match read_sync_frame(recv).await? {
         SyncFrame::LogSummaryPage { checkpoints, more } => (checkpoints, more),
         _ => return Err(Error::Protocol("expected LogSummaryPage".into())),
       },
     };
+    if checkpoints.len() > MAX_CHECKPOINTS_PER_PAGE {
+      return Err(Error::Protocol("checkpoint page over limit".into()));
+    }
     if !checkpoints.is_empty() {
       let mut g = entry.lock().expect("lock");
       for c in &checkpoints {
@@ -359,21 +380,14 @@ pub async fn serve_sync_stream(
   let space = peer.space;
   let mut sink_report = SyncReport::default();
   loop {
-    let req: SyncFrame = read_frame(recv, MAX_SYNC_FRAME).await?;
+    let req = read_sync_frame(recv).await?;
 
     // Re-check authorization on every request so a freshly ingested removal
     // or device revocation stops serving immediately.
     let entry = manager.space_entry(&space)?;
     {
       let g = entry.lock().expect("lock");
-      if authorized_device(
-        &g.store.view().roster,
-        &peer.member,
-        &peer.log,
-        &peer.device_key,
-      )
-      .is_none()
-      {
+      if authorized_device(g.store.roster(), &peer.member, &peer.log, &peer.device_key).is_none() {
         return Err(Error::Refused("peer no longer authorized".into()));
       }
     }
@@ -386,7 +400,7 @@ pub async fn serve_sync_stream(
           statements_fingerprint(&hashes) == fp && hashes.len() as u32 == count
         };
         if matched {
-          write_frame(send, &SyncFrame::TrustMatch, MAX_SYNC_FRAME).await?;
+          write_sync_frame(send, &SyncFrame::TrustMatch).await?;
         } else {
           let local_hashes: Vec<Hash> = {
             let g = entry.lock().expect("lock");
@@ -426,7 +440,7 @@ pub async fn serve_sync_stream(
         recv_and_ingest_statements_paged(recv, &entry, Some((statements, more)), &mut sink_report)
           .await?;
         manager.enforce_cutoffs(&space);
-        write_frame(send, &SyncFrame::TrustMatch, MAX_SYNC_FRAME).await?;
+        write_sync_frame(send, &SyncFrame::TrustMatch).await?;
       }
       SyncFrame::LogSummaryPage { checkpoints, more } => {
         recv_and_ingest_checkpoints_paged(
@@ -453,7 +467,7 @@ pub async fn serve_sync_stream(
           g.store
             .headers_from(member, log, from, limit.min(MAX_HEADERS_BATCH) as usize)
         };
-        write_frame(send, &SyncFrame::Headers(headers), MAX_SYNC_FRAME).await?;
+        write_sync_frame(send, &SyncFrame::Headers(headers)).await?;
       }
       SyncFrame::GetPayloads(hashes) => {
         let payloads = {
@@ -468,7 +482,7 @@ pub async fn serve_sync_stream(
           }
           out
         };
-        write_frame(send, &SyncFrame::Payloads(payloads), MAX_SYNC_FRAME).await?;
+        write_sync_frame(send, &SyncFrame::Payloads(payloads)).await?;
       }
       SyncFrame::GetSpaceBlobAt { hash, offset } => {
         // Streaming read via `Store::open_blob`: strictly serves from
@@ -503,25 +517,48 @@ pub async fn serve_sync_stream(
             },
           }
         };
-        write_frame(send, &resp, MAX_SYNC_FRAME).await?;
+        write_sync_frame(send, &resp).await?;
       }
       SyncFrame::Tips { member } => {
-        let tips = {
+        let tips: Vec<Checkpoint> = {
           let g = entry.lock().expect("lock");
           g.store
             .checkpoints()
             .into_iter()
             .filter(|c| c.member == member)
+            .take(MAX_CHECKPOINTS_PER_PAGE * MAX_TIPS_PAGES)
             .collect()
         };
-        write_frame(send, &SyncFrame::MemberTips(tips), MAX_SYNC_FRAME).await?;
+        if tips.is_empty() {
+          write_sync_frame(
+            send,
+            &SyncFrame::MemberTipsPage {
+              checkpoints: Vec::new(),
+              more: false,
+            },
+          )
+          .await?;
+        } else {
+          let chunks: Vec<&[Checkpoint]> = tips.chunks(MAX_CHECKPOINTS_PER_PAGE).collect();
+          let last = chunks.len().saturating_sub(1);
+          for (i, c) in chunks.into_iter().enumerate() {
+            write_sync_frame(
+              send,
+              &SyncFrame::MemberTipsPage {
+                checkpoints: c.to_vec(),
+                more: i < last,
+              },
+            )
+            .await?;
+          }
+        }
       }
       SyncFrame::Flip if allow_flip => {
         // Responder pulls from the dialer over this same stream, spending from
         // its persistent per-member daily allowance.
         let allowance = manager.allowance_snapshot(&space);
         pull_from_peer(send, recv, manager, space, &allowance).await?;
-        write_frame(send, &SyncFrame::Done, MAX_SYNC_FRAME).await?;
+        write_sync_frame(send, &SyncFrame::Done).await?;
         let _ = send.finish();
         return Ok(());
       }
@@ -555,17 +592,16 @@ async fn pull_from_peer(
     let fp = statements_fingerprint(&hashes);
     (hashes, fp)
   };
-  write_frame(
+  write_sync_frame(
     send,
     &SyncFrame::TrustSummary {
       fp: local_fp,
       count: local_hashes.len() as u32,
     },
-    MAX_SYNC_FRAME,
   )
   .await?;
 
-  match read_frame::<SyncFrame>(recv, MAX_SYNC_FRAME).await? {
+  match read_sync_frame(recv).await? {
     SyncFrame::TrustMatch => {}
     SyncFrame::TrustHashesPage { more, .. } => {
       if more {
@@ -586,7 +622,7 @@ async fn pull_from_peer(
             .collect()
         };
         send_statements_paged(send, to_send).await?;
-        let ack: SyncFrame = read_frame(recv, MAX_SYNC_FRAME).await?;
+        let ack = read_sync_frame(recv).await?;
         if !matches!(ack, SyncFrame::TrustMatch) {
           return Err(Error::Protocol("expected TrustMatch ack".into()));
         }
@@ -624,7 +660,7 @@ async fn pull_from_peer(
     let mut progressed = false;
     for (member, log, from) in wanted {
       tried_headers.insert((member, log, from));
-      write_frame(
+      write_sync_frame(
         send,
         &SyncFrame::GetHeaders {
           member,
@@ -632,10 +668,9 @@ async fn pull_from_peer(
           from,
           limit: MAX_HEADERS_BATCH,
         },
-        MAX_SYNC_FRAME,
       )
       .await?;
-      let SyncFrame::Headers(batch) = read_frame(recv, MAX_SYNC_FRAME).await? else {
+      let SyncFrame::Headers(batch) = read_sync_frame(recv).await? else {
         return Err(Error::Protocol("expected Headers".into()));
       };
       if batch.is_empty() {
@@ -672,8 +707,8 @@ async fn pull_from_peer(
 
   for chunk in plan.payloads.chunks(MAX_PAYLOADS_BATCH) {
     let ids: Vec<RecordHash> = chunk.iter().map(|f| f.record).collect();
-    write_frame(send, &SyncFrame::GetPayloads(ids), MAX_SYNC_FRAME).await?;
-    let SyncFrame::Payloads(items) = read_frame(recv, MAX_SYNC_FRAME).await? else {
+    write_sync_frame(send, &SyncFrame::GetPayloads(ids)).await?;
+    let SyncFrame::Payloads(items) = read_sync_frame(recv).await? else {
       return Err(Error::Protocol("expected Payloads".into()));
     };
     let mut spent: Vec<(MemberId, u64)> = Vec::new();
@@ -743,7 +778,7 @@ pub async fn sync_with_peer(
     .map_err(|e| Error::Net(format!("open sync stream: {e}")))?;
 
   let report = pull_from_peer(&mut send, &mut recv, manager, space, allowance).await?;
-  write_frame(&mut send, &SyncFrame::Flip, MAX_SYNC_FRAME).await?;
+  write_sync_frame(&mut send, &SyncFrame::Flip).await?;
   // Serve the responder's pull pass on the exact same stream until `Done`.
   serve_sync_stream(manager, peer, &mut send, &mut recv, false).await?;
   Ok(report)
@@ -760,17 +795,12 @@ pub async fn fetch_space_blob(
   let mut buf = Vec::new();
   let mut offset = 0u64;
   loop {
-    write_frame(
-      send,
-      &SyncFrame::GetSpaceBlobAt { hash, offset },
-      MAX_SYNC_FRAME,
-    )
-    .await?;
+    write_sync_frame(send, &SyncFrame::GetSpaceBlobAt { hash, offset }).await?;
     let SyncFrame::SpaceBlob {
       hash: got_hash,
       total,
       chunk,
-    } = read_frame(recv, MAX_SYNC_FRAME).await?
+    } = read_sync_frame(recv).await?
     else {
       return Err(Error::Protocol("expected SpaceBlob".into()));
     };
@@ -801,10 +831,24 @@ pub async fn fetch_space_blob(
   Ok(Some(buf))
 }
 
-/// Pre-removal tip sweep (§1.5): asks a reachable peer for verified checkpoints
-/// of `member`, ingests valid ones and pulls their missing headers (within
-/// limits), and returns the resulting standing pins for `member`.
+/// Pre-removal tip sweep (§1.5, Finding 12): bounded by `TIPS_SWEEP_TIME` and
+/// paginated `MemberTipsPage` so a member who signs many checkpoints cannot
+/// break their own removal sweep.
 pub async fn sweep_tips_from_peer(
+  conn: &Connection,
+  manager: &SpaceManager,
+  space: SpaceId,
+  member: MemberId,
+) -> Result<Pins> {
+  tokio::time::timeout(
+    TIPS_SWEEP_TIME,
+    sweep_tips_inner(conn, manager, space, member),
+  )
+  .await
+  .map_err(|_| Error::Net("pre-removal tip sweep timed out".into()))?
+}
+
+async fn sweep_tips_inner(
   conn: &Connection,
   manager: &SpaceManager,
   space: SpaceId,
@@ -815,26 +859,34 @@ pub async fn sweep_tips_from_peer(
     .await
     .map_err(|e| Error::Net(format!("open tips stream: {e}")))?;
 
-  write_frame(&mut send, &SyncFrame::Tips { member }, MAX_SYNC_FRAME).await?;
-  let SyncFrame::MemberTips(tips) = read_frame(&mut recv, MAX_SYNC_FRAME).await? else {
-    return Err(Error::Protocol("expected MemberTips".into()));
-  };
+  write_sync_frame(&mut send, &SyncFrame::Tips { member }).await?;
 
   let mut sink = SyncReport::default();
   let entry = manager.space_entry(&space)?;
-  {
-    let mut g = entry.lock().expect("lock");
-    for c in &tips {
-      if c.member == member
-        && let Err(e) = g.store.ingest_checkpoint(c)
-      {
-        classify_store_error(e, &mut sink)?;
+  for _ in 0..MAX_TIPS_PAGES {
+    let SyncFrame::MemberTipsPage { checkpoints, more } = read_sync_frame(&mut recv).await? else {
+      return Err(Error::Protocol("expected MemberTipsPage".into()));
+    };
+    if checkpoints.len() > MAX_CHECKPOINTS_PER_PAGE {
+      return Err(Error::Protocol("MemberTipsPage over limit".into()));
+    }
+    if !checkpoints.is_empty() {
+      let mut g = entry.lock().expect("lock");
+      for c in &checkpoints {
+        if c.member == member
+          && let Err(e) = g.store.ingest_checkpoint(c)
+        {
+          classify_store_error(e, &mut sink)?;
+        }
       }
+    }
+    if !more {
+      break;
     }
   }
 
   let mut tried: HashSet<(LogId, RecordHash)> = HashSet::new();
-  loop {
+  for _ in 0..MAX_TIPS_HEADER_ROUNDS {
     let wanted: Vec<(LogId, RecordHash)> = {
       let g = entry.lock().expect("lock");
       g.store
@@ -850,7 +902,7 @@ pub async fn sweep_tips_from_peer(
     let mut progressed = false;
     for (log, from) in wanted {
       tried.insert((log, from));
-      write_frame(
+      write_sync_frame(
         &mut send,
         &SyncFrame::GetHeaders {
           member,
@@ -858,10 +910,9 @@ pub async fn sweep_tips_from_peer(
           from,
           limit: MAX_HEADERS_BATCH,
         },
-        MAX_SYNC_FRAME,
       )
       .await?;
-      let SyncFrame::Headers(batch) = read_frame(&mut recv, MAX_SYNC_FRAME).await? else {
+      let SyncFrame::Headers(batch) = read_sync_frame(&mut recv).await? else {
         return Err(Error::Protocol("expected Headers".into()));
       };
       if batch.is_empty() {
@@ -879,9 +930,11 @@ pub async fn sweep_tips_from_peer(
     }
   }
 
-  write_frame(&mut send, &SyncFrame::Done, MAX_SYNC_FRAME).await?;
+  write_sync_frame(&mut send, &SyncFrame::Done).await?;
   let _ = send.finish();
 
   let g = entry.lock().expect("lock");
-  Ok(g.store.view().pins(&member))
+  g.store
+    .pins(&member, false)
+    .map_err(|e| Error::Store(e.to_string()))
 }

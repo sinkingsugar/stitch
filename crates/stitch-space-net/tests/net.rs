@@ -1149,3 +1149,104 @@ async fn replica_open_refuses_missing_key_and_ignores_partial_join() {
 
   alice.ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn known_member_fast_path_unaffected_when_unauth_eval_budget_is_exhausted() {
+  let alice = TestNode::new().await;
+  let bob = TestNode::new().await;
+
+  let (space, _, _) = alice.create_space("Alice");
+  let ticket = create_invite(
+    &alice.manager,
+    space,
+    "Resilient".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approve_all(false, Arc::new(AtomicBool::new(false))),
+  )
+  .unwrap();
+  bob.join_by_ticket(&ticket.to_string(), "Bob").await;
+
+  // Exhaust Alice's entire global unauthenticated evaluation budget (60/min)
+  // as an attacker spamming junk connections with random endpoints would do!
+  for _ in 0..stitch_space_net::auth::MAX_UNAUTH_EVALS_PER_MIN + 10 {
+    alice.manager.auth_guard.take_unauth_eval_budget();
+  }
+  assert!(!alice.manager.auth_guard.take_unauth_eval_budget());
+
+  // Known member Bob MUST STILL authenticate and sync immediately via fast path!
+  let p = alice.publish_post(&space, None, "Still reachable under unauth flood", vec![]);
+  let rep = bob
+    .ep
+    .sync_peer_tracked(space, alice.ep.addr())
+    .await
+    .expect("known member fast path must bypass exhausted unauth budget");
+  assert!(rep.complete);
+  assert_eq!(rep.payloads_in, 1);
+  {
+    let entry = bob.manager.space_entry(&space).unwrap();
+    let g = entry.lock().unwrap();
+    assert!(matches!(g.store.read(&p).unwrap(), Some(Reading::Here(_))));
+  }
+
+  alice.ep.shutdown().await;
+  bob.ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn single_invite_raises_at_most_one_concurrent_approval_prompt() {
+  let alice = TestNode::new().await;
+  let bob1 = TestNode::new().await;
+  let bob2 = TestNode::new().await;
+
+  let (space, _, _) = alice.create_space("Alice");
+  let prompt_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let prompt_count_c = prompt_count.clone();
+  let gate = Arc::new(tokio::sync::Notify::new());
+  let gate_c = gate.clone();
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let entered_c = entered.clone();
+
+  let slow_approver: JoinApprover = Arc::new(move |_cand| {
+    let count = prompt_count_c.clone();
+    let gate = gate_c.clone();
+    let entered = entered_c.clone();
+    Box::pin(async move {
+      count.fetch_add(1, Ordering::SeqCst);
+      entered.notify_one();
+      gate.notified().await;
+      JoinDecision::Admit { can_act: false }
+    })
+  });
+
+  let ticket = create_invite(
+    &alice.manager,
+    space,
+    "OnePrompt".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    slow_approver,
+  )
+  .unwrap();
+
+  let t1 = ticket.clone();
+  let j1 = tokio::spawn(async move { bob1.ep.join(&t1, "Bob1".into()).await.is_ok() });
+
+  // Wait until Bob1 is actively sitting inside the approval prompt.
+  entered.notified().await;
+
+  // Bob2 tries to use the exact same invite while Bob1's prompt is open ->
+  // must be refused immediately without triggering a second approval prompt!
+  assert!(bob2.ep.join(&ticket, "Bob2".into()).await.is_err());
+  assert_eq!(prompt_count.load(Ordering::SeqCst), 1);
+
+  // Release Bob1's approval prompt; Bob1 succeeds cleanly.
+  gate.notify_one();
+  assert!(j1.await.unwrap());
+  assert_eq!(prompt_count.load(Ordering::SeqCst), 1);
+
+  alice.ep.shutdown().await;
+  bob2.ep.shutdown().await;
+}
