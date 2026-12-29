@@ -88,6 +88,8 @@ impl Spaces {
 pub struct MemberLine {
   pub id: String,
   pub name: String,
+  /// A machine of the space, not a person.
+  pub machine: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -321,14 +323,11 @@ fn existing(path: &Path) -> Result<PathBuf> {
 }
 
 fn member_line(store: &Store, id: MemberId) -> MemberLine {
+  let member = store.roster().members.get(&id);
   MemberLine {
     id: short(&id),
-    name: store
-      .roster()
-      .members
-      .get(&id)
-      .map(|m| m.name.clone())
-      .unwrap_or_default(),
+    name: member.map(|m| m.name.clone()).unwrap_or_default(),
+    machine: member.is_some_and(|m| !m.kind.is_person()),
   }
 }
 

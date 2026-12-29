@@ -93,7 +93,8 @@ fn body(text: &str) {
 }
 
 fn who(m: &MemberLine) -> String {
-  format!("{} ({})", one(&m.name), m.id)
+  let machine = if m.machine { ", a machine" } else { "" };
+  format!("{} ({}{machine})", one(&m.name), m.id)
 }
 
 fn short(record: &str) -> &str {
