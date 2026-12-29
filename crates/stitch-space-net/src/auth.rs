@@ -1,24 +1,28 @@
 //! Dialer-first, mutual, exporter-bound authentication on `stitch/space/1`
-//! (docs/spaces/identity-protocol-memory.md §3.2).
+//! (docs/spaces/identity-protocol-memory.md §3.2; review-net.md Findings 3, 6, 7).
 //!
 //! - Requires `X25519MLKEM768` (`pq::require_hybrid`), no 0-RTT.
 //! - Dialer proves first; responder replies with an identical opaque `Refused`
-//!   frame whether `space` is unknown or authentication failed (zero
-//!   space-membership oracle).
-//! - On failed auth for a known space, `SpaceAuthority` and `MemberRemoval`
-//!   statements signed by an admin already in the responder's local chain are
-//!   verified and ingested (bounded by `Limits::HANDSHAKE` and `MAX_FAILURES`),
-//!   so a removed peer cannot hide its own removal.
+//!   frame after a fixed minimum delay (`REFUSAL_FLOOR`, Finding 6) whether
+//!   `space` is unknown or authentication failed (zero space-membership oracle).
+//! - Fast path (Finding 7): known devices are checked directly against the
+//!   current roster without re-evaluating statements. Unauthenticated roster
+//!   evaluation for unknown newcomers is gated by a global concurrency
+//!   semaphore, global rate limit, and shared verification cache.
+//! - Handshake statements (Finding 3) prioritize the authority chain, the
+//!   caller's own admission, and the caller's own device delegation so newcomers
+//!   can dial any member even in large spaces.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use stitch_sig::{Cache, DualSignature, KeyBundle, KeyId};
-use stitch_space::statement::Kind;
-use stitch_space::{Limits, LogId, MemberId, Signed, SpaceId, SpaceRoster, evaluate};
+use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId};
+use stitch_space::statement::{Admission, Delegation, Departure, DeviceRevocation, Kind, Removal};
+use stitch_space::{Limits, LogId, MemberId, Signed, SpaceId, SpaceRoster, evaluate_with};
+use tokio::sync::Semaphore;
 
 use crate::pq::{export_keying_material, require_hybrid};
 use crate::wire::{
@@ -30,6 +34,12 @@ const EXPORTER: &[u8] = b"EXPORTER-stitch-space-1";
 const DOMAIN: &str = "stitch/space-auth/1";
 pub const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
 pub const MAX_FAILURES_PER_MIN: u32 = 20;
+/// Global cap on expensive unauthenticated roster evaluations per minute across
+/// all endpoints (Finding 7: endpoint IDs are cheap to generate).
+pub const MAX_UNAUTH_EVALS_PER_MIN: u32 = 60;
+/// Minimum elapsed time before sending `SpaceAuthResp::Refused` (Finding 6:
+/// eliminates timing oracle between unknown space and failed proof).
+pub const REFUSAL_FLOOR: Duration = Duration::from_millis(50);
 
 /// Verified peer identity on an authenticated `stitch/space/1` connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,15 +51,29 @@ pub struct PeerAuth {
   pub endpoint: EndpointId,
 }
 
-/// Per-endpoint failure rate limiter (`MAX_FAILURES_PER_MIN`).
-#[derive(Default)]
-pub struct FailureTracker {
-  inner: Mutex<HashMap<EndpointId, (Instant, u32)>>,
+/// Per-endpoint failure tracker + global unauthenticated evaluation budget
+/// and shared signature cache (Finding 7).
+pub struct AuthGuard {
+  per_ep: Mutex<HashMap<EndpointId, (Instant, u32)>>,
+  global_unauth: Mutex<(Instant, u32)>,
+  eval_slots: Arc<Semaphore>,
+  cache: Arc<Mutex<Cache>>,
 }
 
-impl FailureTracker {
+impl Default for AuthGuard {
+  fn default() -> Self {
+    Self {
+      per_ep: Mutex::new(HashMap::new()),
+      global_unauth: Mutex::new((Instant::now(), 0)),
+      eval_slots: Arc::new(Semaphore::new(2)),
+      cache: Arc::new(Mutex::new(Cache::with_capacity(16_384))),
+    }
+  }
+}
+
+impl AuthGuard {
   pub fn is_blocked(&self, ep: EndpointId) -> bool {
-    let mut map = self.inner.lock().expect("lock");
+    let mut map = self.per_ep.lock().expect("lock");
     let now = Instant::now();
     if let Some((since, count)) = map.get(&ep) {
       if now.duration_since(*since) < Duration::from_secs(60) {
@@ -61,7 +85,7 @@ impl FailureTracker {
   }
 
   pub fn record_failure(&self, ep: EndpointId) {
-    let mut map = self.inner.lock().expect("lock");
+    let mut map = self.per_ep.lock().expect("lock");
     let now = Instant::now();
     let entry = map.entry(ep).or_insert((now, 0));
     if now.duration_since(entry.0) >= Duration::from_secs(60) {
@@ -69,6 +93,30 @@ impl FailureTracker {
     } else {
       entry.1 = entry.1.saturating_add(1);
     }
+  }
+
+  /// Consume one global unauthenticated-evaluation token, or return false if
+  /// the global per-minute budget is exhausted.
+  pub fn take_unauth_eval_budget(&self) -> bool {
+    let mut g = self.global_unauth.lock().expect("lock");
+    let now = Instant::now();
+    if now.duration_since(g.0) >= Duration::from_secs(60) {
+      *g = (now, 1);
+      return true;
+    }
+    if g.1 >= MAX_UNAUTH_EVALS_PER_MIN {
+      return false;
+    }
+    g.1 += 1;
+    true
+  }
+
+  pub fn scratch_cache(&self) -> Cache {
+    Cache::scratch(self.cache.clone(), 4096)
+  }
+
+  pub fn absorb_cache(&self, scratch: Cache) {
+    self.cache.lock().expect("lock").absorb(scratch);
   }
 }
 
@@ -151,22 +199,75 @@ pub fn authorized_device<'a>(
     return None;
   }
   let l = roster.logs.get(&(*member, *log))?;
-  // A device revocation ends that log's active wire access.
   if !l.disowns.is_empty() {
     return None;
   }
   l.devices.iter().find(|b| b.key_id() == *device_key)
 }
 
-/// Picks a compact handshake subset of statements (within `Limits::HANDSHAKE`)
-/// covering the authority chain and this device's admission + delegation.
-fn handshake_statements(all: &[Signed]) -> Vec<Signed> {
-  let mut out = Vec::new();
-  let mut bytes = 0usize;
+/// Prioritizes statements for the handshake (Finding 3):
+/// 1. Full authority chain (`Authority` and `Batch`),
+/// 2. This member's own `Admission`, `Removal`, `Departure`,
+/// 3. This device's own `Delegation` and `DeviceRevocation`,
+/// 4. Any other `Removal` statements so removals spread even in handshakes.
+///
+/// Bounded by `Limits::HANDSHAKE` (64 statements, 128 KiB).
+pub(crate) fn handshake_statements(all: &[Signed], member: MemberId, log: LogId) -> Vec<Signed> {
+  let mut tier1 = Vec::new();
+  let mut tier2 = Vec::new();
+  let mut tier3 = Vec::new();
+  let mut tier4 = Vec::new();
+
   for s in all {
+    match s.kind() {
+      Some(Kind::Authority | Kind::Batch) => tier1.push(s),
+      Some(Kind::Admission) => {
+        if s.decode::<Admission>().is_ok_and(|a| a.member == member) {
+          tier2.push(s);
+        }
+      }
+      Some(Kind::Removal) => {
+        if s.decode::<Removal>().is_ok_and(|r| r.member == member) {
+          tier2.push(s);
+        } else {
+          tier4.push(s);
+        }
+      }
+      Some(Kind::Departure) => {
+        if s.decode::<Departure>().is_ok_and(|d| d.member == member) {
+          tier2.push(s);
+        }
+      }
+      Some(Kind::Delegation) => {
+        if s
+          .decode::<Delegation>()
+          .is_ok_and(|d| d.member == member && d.log == log)
+        {
+          tier3.push(s);
+        }
+      }
+      Some(Kind::DeviceRevocation)
+        if s
+          .decode::<DeviceRevocation>()
+          .is_ok_and(|d| d.member == member && d.log == log) =>
+      {
+        tier3.push(s);
+      }
+      _ => {}
+    }
+  }
+
+  let mut out = Vec::new();
+  let mut seen: HashSet<Hash> = HashSet::new();
+  let mut bytes = 0usize;
+  for s in tier1.into_iter().chain(tier2).chain(tier3).chain(tier4) {
+    let h = s.hash();
+    if !seen.insert(h) {
+      continue;
+    }
     let sz = s.size();
     if out.len() >= Limits::HANDSHAKE.statements || bytes + sz > Limits::HANDSHAKE.bytes {
-      break;
+      continue;
     }
     out.push(s.clone());
     bytes += sz;
@@ -177,19 +278,22 @@ fn handshake_statements(all: &[Signed]) -> Vec<Signed> {
 /// On a failed auth for a known space, verify and keep only `Authority` or
 /// `Removal` statements whose outer `signer` is already an admin in
 /// `local_roster` (Reading 39: no body decoding before signature check).
-fn extract_known_admin_updates(local_roster: &SpaceRoster, incoming: &[Signed]) -> Vec<Signed> {
+fn extract_known_admin_updates(
+  local_roster: &SpaceRoster,
+  incoming: &[Signed],
+  cache: &mut Cache,
+) -> Vec<Signed> {
   let admin_keys: BTreeMap<KeyId, &KeyBundle> = local_roster
     .admins
     .iter()
     .filter_map(|(m, k)| local_roster.members.get(m).map(|mem| (*k, &mem.key)))
     .collect();
-  let mut cache = Cache::default();
   let mut verified = Vec::new();
   for s in incoming {
     if matches!(s.kind(), Some(Kind::Authority | Kind::Removal))
       && let Some(signer) = s.signer
       && let Some(bundle) = admin_keys.get(&signer)
-      && s.verify(bundle, &mut cache)
+      && s.verify(bundle, cache)
     {
       verified.push(s.clone());
     }
@@ -216,7 +320,7 @@ pub async fn auth_initiator(
       &space, &g.member, &g.log, &key_id, &local_ep, &remote_ep, &exporter,
     );
     let proof = g.device_key.sign(DOMAIN, &t);
-    let stmts = handshake_statements(&g.store.statements());
+    let stmts = handshake_statements(&g.store.statements(), g.member, g.log);
     (g.member, g.log, key_id, stmts, proof)
   };
 
@@ -253,15 +357,8 @@ pub async fn auth_initiator(
 
       let entry = manager.space_entry(&space)?;
       let mut g = entry.lock().expect("lock");
-      let mut combined = g.store.statements();
-      combined.extend(statements.iter().cloned());
-      let roster =
-        evaluate(&space, &combined).map_err(|e| Error::Refused(format!("roster overflow: {e}")))?;
 
-      let Some(peer_bundle) = authorized_device(&roster, &member, &log, &device_key) else {
-        return Err(Error::Refused("responder not authorized in space".into()));
-      };
-      let t = reply_transcript(
+      let rt = reply_transcript(
         &space,
         &local_member,
         &local_log,
@@ -274,10 +371,26 @@ pub async fn auth_initiator(
         &exporter,
         &init_proof,
       );
-      if !peer_bundle.verify(DOMAIN, &t, &proof) {
-        return Err(Error::Refused("responder proof invalid".into()));
+
+      // Fast path: check existing roster first without full re-evaluation.
+      let fast_ok = authorized_device(&g.store.view().roster, &member, &log, &device_key)
+        .is_some_and(|b| b.verify(DOMAIN, &rt, &proof));
+
+      if !fast_ok {
+        let mut combined = g.store.statements();
+        combined.extend(statements.iter().cloned());
+        let mut scratch = manager.auth_guard.scratch_cache();
+        let roster = evaluate_with(&space, &combined, &mut scratch, &Limits::LOCAL)
+          .map_err(|e| Error::Refused(format!("roster overflow: {e}")))?;
+        let Some(peer_bundle) = authorized_device(&roster, &member, &log, &device_key) else {
+          return Err(Error::Refused("responder not authorized in space".into()));
+        };
+        if !peer_bundle.verify(DOMAIN, &rt, &proof) {
+          return Err(Error::Refused("responder proof invalid".into()));
+        }
+        manager.auth_guard.absorb_cache(scratch);
       }
-      // Responder authenticated: persist any new trust statements learned.
+
       if !statements.is_empty() {
         let _ = g.store.ingest_statements(&statements);
       }
@@ -293,12 +406,19 @@ pub async fn auth_initiator(
 }
 
 async fn reject_auth(
+  started: Instant,
   conn: &Connection,
   send: &mut SendStream,
   manager: &SpaceManager,
   remote_ep: EndpointId,
 ) -> Result<PeerAuth> {
-  manager.failures.record_failure(remote_ep);
+  manager.auth_guard.record_failure(remote_ep);
+  // Fixed minimum delay eliminates timing side-channel between unknown spaces
+  // and failed proofs (Finding 6).
+  let elapsed = started.elapsed();
+  if elapsed < REFUSAL_FLOOR {
+    tokio::time::sleep(REFUSAL_FLOOR - elapsed).await;
+  }
   let _ = write_frame(send, &SpaceAuthResp::Refused, MAX_AUTH_FRAME).await;
   let _ = send.finish();
   let _ = tokio::time::timeout(Duration::from_millis(500), conn.closed()).await;
@@ -313,104 +433,184 @@ pub async fn auth_responder(
   send: &mut SendStream,
   recv: &mut RecvStream,
 ) -> Result<PeerAuth> {
+  let started = Instant::now();
   require_hybrid(conn)?;
   let remote_ep = conn.remote_id();
-  if manager.failures.is_blocked(remote_ep) {
-    let _ = write_frame(send, &SpaceAuthResp::Refused, MAX_AUTH_FRAME).await;
-    let _ = send.finish();
-    return Err(Error::Refused("rate limited".into()));
+  if manager.auth_guard.is_blocked(remote_ep) {
+    return reject_auth(started, conn, send, manager, remote_ep).await;
   }
 
   let exporter = export_keying_material(conn, EXPORTER, SPACE_ALPN_1)?;
   let init: SpaceAuthInit = match read_frame(recv, MAX_AUTH_FRAME).await {
     Ok(v) => v,
-    Err(e) => {
-      manager.failures.record_failure(remote_ep);
-      let _ = write_frame(send, &SpaceAuthResp::Refused, MAX_AUTH_FRAME).await;
-      let _ = send.finish();
-      return Err(e);
-    }
+    Err(_) => return reject_auth(started, conn, send, manager, remote_ep).await,
   };
 
   if init.version != VERSION || Limits::HANDSHAKE.check(&init.statements).is_err() {
-    return reject_auth(conn, send, manager, remote_ep).await;
+    return reject_auth(started, conn, send, manager, remote_ep).await;
   }
 
-  // Unknown space -> identical opaque `Refused` (no membership oracle).
+  // Unknown space -> identical opaque `Refused` after `REFUSAL_FLOOR` (Finding 6).
   let Ok(entry) = manager.space_entry(&init.space) else {
-    return reject_auth(conn, send, manager, remote_ep).await;
+    return reject_auth(started, conn, send, manager, remote_ep).await;
   };
 
-  let auth_outcome = {
-    let mut g = entry.lock().expect("lock");
-    let mut combined = g.store.statements();
-    combined.extend(init.statements.iter().cloned());
-    let eval_res = evaluate(&init.space, &combined);
+  let init_t = init_transcript(
+    &init.space,
+    &init.member,
+    &init.log,
+    &init.device_key,
+    &remote_ep,
+    &local_ep,
+    &exporter,
+  );
 
-    let verified = eval_res.ok().and_then(|roster| {
-      let peer_bundle = authorized_device(&roster, &init.member, &init.log, &init.device_key)?;
-      let t = init_transcript(
+  // Fast path (Finding 7): look up `(member, log, device_key)` in the standing
+  // roster without re-evaluating statements, and verify the single proof.
+  enum FastCheck {
+    Verified,
+    NeedEval {
+      local_statements: Vec<Signed>,
+      local_roster: SpaceRoster,
+    },
+    Reject {
+      local_roster: SpaceRoster,
+    },
+  }
+
+  let fast = {
+    let g = entry.lock().expect("lock");
+    let roster = &g.store.view().roster;
+    if let Some(bundle) = authorized_device(roster, &init.member, &init.log, &init.device_key) {
+      if bundle.verify(DOMAIN, &init_t, &init.proof) {
+        // Also check whether incoming statements carry a removal of this peer
+        // signed by a known admin: if so, ingest before accepting!
+        let mut scratch = manager.auth_guard.scratch_cache();
+        let admin_updates = extract_known_admin_updates(roster, &init.statements, &mut scratch);
+        if admin_updates.is_empty() {
+          FastCheck::Verified
+        } else {
+          FastCheck::NeedEval {
+            local_statements: g.store.statements(),
+            local_roster: roster.clone(),
+          }
+        }
+      } else {
+        FastCheck::Reject {
+          local_roster: roster.clone(),
+        }
+      }
+    } else if init.statements.is_empty() {
+      FastCheck::Reject {
+        local_roster: roster.clone(),
+      }
+    } else {
+      FastCheck::NeedEval {
+        local_statements: g.store.statements(),
+        local_roster: roster.clone(),
+      }
+    }
+  };
+
+  let authenticated = match fast {
+    FastCheck::Verified => true,
+    FastCheck::Reject { local_roster } => {
+      if !init.statements.is_empty() && manager.auth_guard.take_unauth_eval_budget() {
+        let mut scratch = manager.auth_guard.scratch_cache();
+        let updates = extract_known_admin_updates(&local_roster, &init.statements, &mut scratch);
+        if !updates.is_empty() {
+          let mut g = entry.lock().expect("lock");
+          let _ = g.store.ingest_statements(&updates);
+          manager.auth_guard.absorb_cache(scratch);
+        }
+      }
+      false
+    }
+    FastCheck::NeedEval {
+      mut local_statements,
+      local_roster,
+    } => {
+      // Bound unauthenticated roster evaluation globally (Finding 7) and run it
+      // WITHOUT holding the store mutex!
+      if let Ok(_permit) = manager.auth_guard.eval_slots.clone().try_acquire_owned()
+        && manager.auth_guard.take_unauth_eval_budget()
+      {
+        local_statements.extend(init.statements.iter().cloned());
+        let mut scratch = manager.auth_guard.scratch_cache();
+        let ok = evaluate_with(&init.space, &local_statements, &mut scratch, &Limits::LOCAL)
+          .ok()
+          .and_then(|roster| {
+            let bundle = authorized_device(&roster, &init.member, &init.log, &init.device_key)?;
+            bundle.verify(DOMAIN, &init_t, &init.proof).then_some(())
+          })
+          .is_some();
+        if ok {
+          manager.auth_guard.absorb_cache(scratch);
+          true
+        } else {
+          let updates = extract_known_admin_updates(&local_roster, &init.statements, &mut scratch);
+          if !updates.is_empty() {
+            let mut g = entry.lock().expect("lock");
+            let _ = g.store.ingest_statements(&updates);
+            manager.auth_guard.absorb_cache(scratch);
+          }
+          false
+        }
+      } else {
+        false
+      }
+    }
+  };
+
+  if !authenticated {
+    manager.enforce_cutoffs(&init.space);
+    return reject_auth(started, conn, send, manager, remote_ep).await;
+  }
+
+  let reply_opt = {
+    let mut g = entry.lock().expect("lock");
+    if !init.statements.is_empty() {
+      let _ = g.store.ingest_statements(&init.statements);
+    }
+    let local_key_id = g.device_key.key_id();
+    // Re-check both peer and local active status after ingesting incoming statements.
+    let both_ok = authorized_device(
+      &g.store.view().roster,
+      &init.member,
+      &init.log,
+      &init.device_key,
+    )
+    .is_some()
+      && authorized_device(&g.store.view().roster, &g.member, &g.log, &local_key_id).is_some();
+    if !both_ok {
+      None
+    } else {
+      let rt = reply_transcript(
         &init.space,
         &init.member,
         &init.log,
         &init.device_key,
+        &g.member,
+        &g.log,
+        &local_key_id,
         &remote_ep,
         &local_ep,
         &exporter,
+        &init.proof,
       );
-      if !peer_bundle.verify(DOMAIN, &t, &init.proof) {
-        return None;
-      }
-      Some(roster)
-    });
-
-    match verified {
-      Some(_) => {
-        if !init.statements.is_empty() {
-          let _ = g.store.ingest_statements(&init.statements);
-        }
-        // Re-check our own active status after ingesting any incoming removals.
-        let local_key_id = g.device_key.key_id();
-        if authorized_device(&g.store.view().roster, &g.member, &g.log, &local_key_id).is_none() {
-          None
-        } else {
-          let rt = reply_transcript(
-            &init.space,
-            &init.member,
-            &init.log,
-            &init.device_key,
-            &g.member,
-            &g.log,
-            &local_key_id,
-            &remote_ep,
-            &local_ep,
-            &exporter,
-            &init.proof,
-          );
-          let proof = g.device_key.sign(DOMAIN, &rt);
-          let stmts = handshake_statements(&g.store.statements());
-          Some(SpaceAuthResp::Accept {
-            member: g.member,
-            log: g.log,
-            device_key: local_key_id,
-            statements: stmts,
-            proof,
-          })
-        }
-      }
-      None => {
-        // Correction 7: even on failed auth, verify & ingest Authority/Removal
-        // statements signed by admins already in our local authority chain.
-        let known_updates = extract_known_admin_updates(&g.store.view().roster, &init.statements);
-        if !known_updates.is_empty() {
-          let _ = g.store.ingest_statements(&known_updates);
-        }
-        None
-      }
+      let proof = g.device_key.sign(DOMAIN, &rt);
+      let stmts = handshake_statements(&g.store.statements(), g.member, g.log);
+      Some(SpaceAuthResp::Accept {
+        member: g.member,
+        log: g.log,
+        device_key: local_key_id,
+        statements: stmts,
+        proof,
+      })
     }
   };
 
-  match auth_outcome {
+  match reply_opt {
     Some(reply) => {
       write_frame(send, &reply, MAX_AUTH_FRAME).await?;
       let _ = send.finish();
@@ -423,9 +623,8 @@ pub async fn auth_responder(
       })
     }
     None => {
-      // Enforce immediate cutoffs if known-admin removal was just ingested.
       manager.enforce_cutoffs(&init.space);
-      reject_auth(conn, send, manager, remote_ep).await
+      reject_auth(started, conn, send, manager, remote_ep).await
     }
   }
 }

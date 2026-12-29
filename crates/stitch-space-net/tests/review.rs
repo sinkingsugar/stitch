@@ -233,7 +233,6 @@ fn delegate_many(node: &TestNode, space: SpaceId, n: usize) {
 /// A device that only ever dials (a phone, a laptop behind a NAT) must get
 /// its posts out, and an always-on replica that is only dialed must get them.
 #[tokio::test]
-#[ignore = "a sync only pulls: what the dialer wrote stays with it"]
 async fn what_the_dialer_wrote_reaches_the_one_it_dials() {
   let (alice, bob) = (TestNode::new().await, TestNode::new().await);
   let (space, ..) = alice.create_space("Alice");
@@ -249,7 +248,6 @@ async fn what_the_dialer_wrote_reaches_the_one_it_dials() {
 
 /// What the founder erased while alone stays erased however many join.
 #[tokio::test]
-#[ignore = "the third member's admission carries no solo_pins"]
 async fn a_solo_erasure_survives_the_third_member() {
   let nodes = (
     TestNode::new().await,
@@ -277,7 +275,6 @@ async fn a_solo_erasure_survives_the_third_member() {
 
 /// A newcomer reaches any member, not only the one who invited them.
 #[tokio::test]
-#[ignore = "the handshake carries the first 64 statements, not the dialer's own admission"]
 async fn a_newcomer_can_dial_a_member_who_has_not_heard_of_them() {
   let nodes = (
     TestNode::new().await,
@@ -303,7 +300,6 @@ async fn a_newcomer_can_dial_a_member_who_has_not_heard_of_them() {
 
 /// However many statements a peer lacks, it gets them.
 #[tokio::test]
-#[ignore = "all missing statements go in one frame of at most 4 MiB"]
 async fn a_large_trust_plane_still_syncs() {
   let (alice, bob) = (TestNode::new().await, TestNode::new().await);
   let (space, ..) = alice.create_space("Alice");
