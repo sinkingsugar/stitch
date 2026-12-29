@@ -1,0 +1,310 @@
+//! Dedicated spaces iroh endpoint (`spaces-endpoint.key`) and isolated ALPN
+//! router (docs/spaces/identity-protocol-memory.md §1.1, §3.1).
+//!
+//! - Uses its own `spaces-endpoint.key` (never the personal node's `node.key`),
+//!   created lazily on first space and rotatable independently.
+//! - Registers **only** `stitch/space/1` and `stitch/space-join/1`. Personal
+//!   protocols (`stitch/node/*`, `stitch/pair/*`, `stitch/screen/*`, etc.) do
+//!   not exist on this endpoint.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use iroh::endpoint::{Connection, presets};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+use tokio::time::timeout;
+
+use crate::auth::{HANDSHAKE_TIME, PeerAuth, auth_initiator, auth_responder};
+use crate::join::{JoinedSpace, handle_join, join_space};
+use crate::pq::shared_crypto_provider;
+use crate::sync::{SyncReport, serve_sync_stream, sweep_tips_from_peer, sync_with_peer};
+use crate::wire::{EndpointHint, SPACE_ALPN_1, SPACE_JOIN_ALPN_1, SpaceInvite};
+use crate::{Error, Result, SpaceManager};
+
+/// Discovery mode for the spaces endpoint (`Local` for tests/LAN-only, `N0` for
+/// public iroh relay + DNS lookup).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Discovery {
+  N0,
+  Local,
+}
+
+/// Load or create the dedicated 32-byte `spaces-endpoint.key` (`0600`).
+pub fn load_or_create_endpoint_key(path: &Path) -> Result<SecretKey> {
+  if path.exists() {
+    let bytes = fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    let arr: [u8; 32] = bytes
+      .try_into()
+      .map_err(|_| Error::Protocol(format!("{}: expected 32-byte key", path.display())))?;
+    return Ok(SecretKey::from_bytes(&arr));
+  }
+  generate_and_save_endpoint_key(path)
+}
+
+/// Generate and atomically write a fresh `spaces-endpoint.key` (used both on
+/// lazy creation and when rotating the spaces endpoint independently of the
+/// personal fleet).
+pub fn generate_and_save_endpoint_key(path: &Path) -> Result<SecretKey> {
+  let mut bytes = [0u8; 32];
+  rand::fill(&mut bytes);
+  if let Some(parent) = path.parent() {
+    fs::create_dir_all(parent).map_err(|e| Error::Io(format!("{}: {e}", parent.display())))?;
+  }
+  let tmp = path.with_extension("key.tmp");
+  stitch_sig::create_private(&tmp, &bytes).map_err(|e| Error::Io(e.to_string()))?;
+  fs::rename(&tmp, path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+  Ok(SecretKey::from_bytes(&bytes))
+}
+
+/// A live dedicated spaces endpoint running only `stitch/space/1` and
+/// `stitch/space-join/1`.
+pub struct SpacesEndpoint {
+  key_path: PathBuf,
+  discovery: Discovery,
+  endpoint: Endpoint,
+  router: Router,
+  manager: Arc<SpaceManager>,
+}
+
+impl SpacesEndpoint {
+  /// Bind a spaces endpoint with key stored at `key_path` (created lazily if
+  /// absent) serving only `stitch/space/1` and `stitch/space-join/1`.
+  pub async fn bind(
+    key_path: impl Into<PathBuf>,
+    discovery: Discovery,
+    manager: Arc<SpaceManager>,
+  ) -> Result<Self> {
+    let key_path = key_path.into();
+    let secret = load_or_create_endpoint_key(&key_path)?;
+    Self::bind_with_key(key_path, discovery, secret, manager).await
+  }
+
+  async fn bind_with_key(
+    key_path: PathBuf,
+    discovery: Discovery,
+    secret: SecretKey,
+    manager: Arc<SpaceManager>,
+  ) -> Result<Self> {
+    let mut builder = match discovery {
+      Discovery::N0 => Endpoint::builder(presets::N0),
+      Discovery::Local => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
+    };
+    builder = builder
+      .crypto_provider(shared_crypto_provider())
+      .secret_key(secret)
+      .alpns(vec![SPACE_ALPN_1.to_vec(), SPACE_JOIN_ALPN_1.to_vec()]);
+    let endpoint = builder
+      .bind()
+      .await
+      .map_err(|e| Error::Net(format!("bind spaces endpoint: {e}")))?;
+
+    let local_ep = endpoint.id();
+    let router = Router::builder(endpoint.clone())
+      .accept(
+        SPACE_ALPN_1,
+        SpaceProtocolHandler {
+          manager: manager.clone(),
+          local_ep,
+        },
+      )
+      .accept(
+        SPACE_JOIN_ALPN_1,
+        SpaceJoinProtocolHandler {
+          manager: manager.clone(),
+          local_ep,
+        },
+      )
+      .spawn();
+
+    Ok(Self {
+      key_path,
+      discovery,
+      endpoint,
+      router,
+      manager,
+    })
+  }
+
+  pub fn id(&self) -> EndpointId {
+    self.endpoint.id()
+  }
+
+  pub fn addr(&self) -> EndpointAddr {
+    self.endpoint.addr()
+  }
+
+  pub fn endpoint_hint(&self) -> EndpointHint {
+    EndpointHint::from_addr(&self.addr())
+  }
+
+  pub fn manager(&self) -> &Arc<SpaceManager> {
+    &self.manager
+  }
+
+  /// Rotate `spaces-endpoint.key` independently of the personal fleet: closes
+  /// the old endpoint/router and binds a new one with a fresh `EndpointId`.
+  /// Caller then publishes fresh `SpaceRoute` statements in remaining spaces.
+  pub async fn rotate(self) -> Result<Self> {
+    let key_path = self.key_path;
+    let discovery = self.discovery;
+    let manager = self.manager;
+    manager.close_all_connections();
+    let _ = self.router.shutdown().await;
+    self.endpoint.close().await;
+    let secret = generate_and_save_endpoint_key(&key_path)?;
+    Self::bind_with_key(key_path, discovery, secret, manager).await
+  }
+
+  /// Dial an inviter on `stitch/space-join/1` and execute the join handshake.
+  pub async fn join(&self, invite: &SpaceInvite, display_name: String) -> Result<JoinedSpace> {
+    let mut last_err = Error::Net("no invite endpoints reachable".into());
+    for hint in &invite.endpoints {
+      let addr = hint.to_addr()?;
+      match self.endpoint.connect(addr, SPACE_JOIN_ALPN_1).await {
+        Ok(conn) => {
+          let res = join_space(&conn, self.id(), invite, display_name).await;
+          conn.close(0u32.into(), b"join done");
+          return res;
+        }
+        Err(e) => {
+          last_err = Error::Net(format!("connect join: {e}"));
+        }
+      }
+    }
+    Err(last_err)
+  }
+
+  /// Connect and authenticate on `stitch/space/1` for `space` to `peer_addr`.
+  pub async fn connect_space(
+    &self,
+    space: stitch_space::SpaceId,
+    peer_addr: EndpointAddr,
+  ) -> Result<(Connection, PeerAuth)> {
+    let conn = self
+      .endpoint
+      .connect(peer_addr, SPACE_ALPN_1)
+      .await
+      .map_err(|e| Error::Net(format!("connect space: {e}")))?;
+    let auth = match timeout(
+      HANDSHAKE_TIME,
+      auth_initiator(&conn, self.id(), &self.manager, space),
+    )
+    .await
+    {
+      Ok(Ok(a)) => a,
+      Ok(Err(e)) => {
+        conn.close(1u32.into(), b"auth failed");
+        return Err(e);
+      }
+      Err(_) => {
+        conn.close(2u32.into(), b"auth timeout");
+        return Err(Error::Net("space auth timed out".into()));
+      }
+    };
+    self.manager.register_connection(&auth, conn.clone());
+    Ok((conn, auth))
+  }
+
+  /// Connect, authenticate, run one full sync pass, and close cleanly (or
+  /// reuse an authenticated connection via `sync_with_peer`).
+  pub async fn sync_peer(
+    &self,
+    space: stitch_space::SpaceId,
+    peer_addr: EndpointAddr,
+    allowance: &stitch_space::Allowance,
+  ) -> Result<SyncReport> {
+    let (conn, _auth) = self.connect_space(space, peer_addr).await?;
+    let report = sync_with_peer(&conn, &self.manager, space, allowance).await;
+    conn.close(0u32.into(), b"sync done");
+    report
+  }
+
+  /// Pre-removal tip sweep (§1.5) against a reachable peer.
+  pub async fn sweep_tips(
+    &self,
+    space: stitch_space::SpaceId,
+    peer_addr: EndpointAddr,
+    member: stitch_space::MemberId,
+  ) -> Result<stitch_space::Pins> {
+    let (conn, _auth) = self.connect_space(space, peer_addr).await?;
+    let pins = sweep_tips_from_peer(&conn, &self.manager, space, member).await;
+    conn.close(0u32.into(), b"tips done");
+    pins
+  }
+
+  pub async fn shutdown(self) {
+    self.manager.close_all_connections();
+    let _ = self.router.shutdown().await;
+    self.endpoint.close().await;
+  }
+}
+
+#[derive(Clone)]
+struct SpaceProtocolHandler {
+  manager: Arc<SpaceManager>,
+  local_ep: EndpointId,
+}
+
+impl std::fmt::Debug for SpaceProtocolHandler {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("SpaceProtocolHandler")
+      .field("local_ep", &self.local_ep)
+      .finish()
+  }
+}
+
+impl ProtocolHandler for SpaceProtocolHandler {
+  async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+      return Ok(());
+    };
+    let auth = match timeout(
+      HANDSHAKE_TIME,
+      auth_responder(&conn, self.local_ep, &self.manager, &mut send, &mut recv),
+    )
+    .await
+    {
+      Ok(Ok(a)) => a,
+      _ => {
+        conn.close(1u32.into(), b"refused");
+        return Ok(());
+      }
+    };
+    self.manager.register_connection(&auth, conn.clone());
+
+    while let Ok((mut s, mut r)) = conn.accept_bi().await {
+      if serve_sync_stream(&self.manager, &auth, &mut s, &mut r)
+        .await
+        .is_err()
+      {
+        conn.close(1u32.into(), b"sync ended");
+        break;
+      }
+    }
+    self.manager.unregister_connection(&auth, &conn);
+    Ok(())
+  }
+}
+
+#[derive(Clone)]
+struct SpaceJoinProtocolHandler {
+  manager: Arc<SpaceManager>,
+  local_ep: EndpointId,
+}
+
+impl std::fmt::Debug for SpaceJoinProtocolHandler {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("SpaceJoinProtocolHandler")
+      .field("local_ep", &self.local_ep)
+      .finish()
+  }
+}
+
+impl ProtocolHandler for SpaceJoinProtocolHandler {
+  async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+    let _ = handle_join(conn, self.local_ep, self.manager.clone()).await;
+    Ok(())
+  }
+}
