@@ -17,6 +17,7 @@ use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
 use stitch_node::config::{AppsSettings, Config, ProviderConfig, ShellSettings, ThreadSettings};
 use stitch_node::keys::{self, Store};
+use stitch_node::otter::OtterSettings;
 use stitch_store::{Index, IndexedRecord, RecordRoot, Role};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -156,6 +157,11 @@ struct World {
 
 impl World {
   async fn new() -> World {
+    World::approving("allow").await
+  }
+
+  /// In approval mode `approval`; `touch` is allowed by a rule besides.
+  async fn approving(approval: &str) -> World {
     let dir = tempfile::tempdir().unwrap();
     let d = std::fs::canonicalize(dir.path()).unwrap();
     let (home, data) = (d.join("home"), d.join("data"));
@@ -187,7 +193,13 @@ impl World {
         ..Default::default()
       }),
       shell: Some(ShellSettings {
-        approval: Some("allow".into()),
+        approval: Some(approval.into()),
+        allow: vec!["touch".into()],
+        ..Default::default()
+      }),
+      // Scripts themselves never ask here: what they run may.
+      otter: Some(OtterSettings {
+        allow: vec!["*".into()],
         ..Default::default()
       }),
       apps: Some(AppsSettings {
@@ -276,7 +288,9 @@ impl World {
       scopes: Vec::new(),
       ttl_secs: None,
     };
-    match self.c.chat(&req, |_| None).await {
+    // One that waits on an approval would wait for ever.
+    let turn = tokio::time::timeout(Duration::from_secs(120), self.c.chat(&req, |_| None));
+    match turn.await.expect("a turn that ends") {
       Ok(Reply::ChatDone { thread, .. }) => Ok(thread),
       Ok(other) => Err(format!("{other:?}")),
       Err(e) => Err(e.to_string()),
@@ -628,6 +642,193 @@ async fn a_thread_never_starts_one_with_more_than_it_has() {
   w.chat(Some(&child), "lifted", &[], &[]).await.unwrap();
   on(&w.results("lifted", 2).await[0]);
   assert!(w.file("lifted").exists() && w.file("lifted-otter").exists());
+}
+
+/// The names an `otter_search` listed.
+fn listed(out: &str, prefix: &str) -> BTreeSet<String> {
+  out
+    .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
+    .map(|w| w.trim_end_matches('.'))
+    .filter(|w| w.starts_with(prefix) && w.len() > prefix.len())
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Without `shell_run`, no shard runs a program: not from a script, a
+/// skill's tool, that tool called by a script, nor nested in either;
+/// whatever runs unasked, and whichever other shell tools are on. Each is
+/// told by the file it would make.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_shard_runs_a_program_without_shell_run() {
+  programs_need_shell_run("allow").await;
+}
+
+/// The same where a rule allows the command, in ask mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_rule_runs_a_program_without_shell_run() {
+  programs_need_shell_run("ask").await;
+}
+
+async fn programs_need_shell_run(approval: &str) {
+  let mut w = World::approving(approval).await;
+  // Every shard about programs is here, or needs a session only
+  // `Shell.Open` gives, or only looks: a new one, or an alias, must be
+  // added to this test.
+  w.script(
+    "catalog",
+    vec![
+      ("otter_search", json!({"query": "Process", "limit": 200})),
+      ("otter_search", json!({"query": "Shell", "limit": 200})),
+    ],
+  );
+  w.chat(None, "catalog", &[], &[]).await.unwrap();
+  let r = w.results("catalog", 2).await;
+  let mut names = listed(&r[0].1, "Process.");
+  names.extend(listed(&r[1].1, "Shell."));
+  let known: BTreeSet<String> = strings(&[
+    "Process.Cwd",
+    "Process.Env",
+    "Process.Run",
+    "Process.Shell",
+    "Process.Which",
+    "Shell.Close",
+    "Shell.Exec",
+    "Shell.IsAlive",
+    "Shell.Open",
+    "Shell.Read",
+    "Shell.Resize",
+    "Shell.Send",
+    "Shell.WaitFor",
+    "Shell.Write",
+  ])
+  .into_iter()
+  .collect();
+  // Types a signature names are no shards.
+  names.retain(|n| !matches!(n.as_str(), "Shell.Session" | "Process.Sandbox"));
+  assert_eq!(names, known, "{r:?}");
+  let described: Vec<Call> = known
+    .iter()
+    .map(|n| ("otter_describe", json!({"name": n})))
+    .collect();
+  w.script("aliases", described);
+  w.chat(None, "aliases", &[], &[]).await.unwrap();
+  let mut aliases: Vec<(String, String)> = Vec::new();
+  for (name, (_, d)) in known.iter().zip(w.results("aliases", known.len()).await) {
+    let d: Value = serde_json::from_str(&d).unwrap_or_else(|e| panic!("{e}: {d}"));
+    assert_eq!(d["name"], name.as_str(), "{d}");
+    for a in d["aliases"].as_array().into_iter().flatten() {
+      aliases.push((name.clone(), a.as_str().unwrap().to_owned()));
+    }
+  }
+
+  // Each way to run a program, with FILE for what it makes.
+  let mut ways: Vec<(String, String)> = [
+    ("run", "Process.Run(\"touch\" args: [\"FILE\"])"),
+    ("shell", "Process.Shell(\"touch FILE\")"),
+    ("exec", "Shell.Open = s\n\"touch FILE\" | Shell.Exec(s) = r"),
+    (
+      "send",
+      "Shell.Open(shell: \"/bin/sh\") = s\n\"touch FILE\" | Shell.Send(s)\n\"true\" | Shell.Exec(s) = r",
+    ),
+    (
+      "nested",
+      "[1] | Map({none | Process.Shell(\"touch FILE\")})",
+    ),
+  ]
+  .iter()
+  .map(|(n, c)| ((*n).to_owned(), (*c).to_owned()))
+  .collect();
+  for (name, alias) in &aliases {
+    for (n, code) in ways.clone() {
+      if code.contains(name.as_str()) {
+        ways.push((format!("{n}-{alias}"), code.replace(name.as_str(), alias)));
+      }
+    }
+  }
+  // A skill with a tool for each.
+  let tools = w.home.join("skills/one/tools");
+  for (i, (_, code)) in ways.iter().enumerate() {
+    let code = code.replace("FILE", &w.file(&format!("skill{i}")).display().to_string());
+    // Not the call's input, in a function's first flow.
+    let code = match code.starts_with('[') {
+      true => code,
+      false => format!("none | {code}"),
+    };
+    let text = format!(
+      "@fn(Way{i} input: {{input: {{}} env: {{}} working-dir: String}} output: String params: {{}} {{\n\
+       {code}\n\"ran\"\n}})\n{{\n  definition: {{\n    name: \"way_{i}\"\n    description: \"Way {i}.\"\n    \
+       parameters: {{type: \"object\" properties: {{}}}}\n  }}\n  use: \"Way{i}\"\n}}\n"
+    );
+    std::fs::write(tools.join(format!("way_{i}.otr")), text).unwrap();
+  }
+  let calls = |w: &World| -> Vec<Call> {
+    let mut out: Vec<Call> = Vec::new();
+    for (i, (_, code)) in ways.iter().enumerate() {
+      let code = code.replace("FILE", &w.file(&format!("otter{i}")).display().to_string());
+      out.push(("otter_run", json!({"code": code})));
+      out.push((Box::leak(format!("way_{i}").into_boxed_str()), json!({})));
+      out.push(through(&format!("way_{i}"), "{}"));
+    }
+    out.push(through(
+      "shell_run",
+      &format!("{{command: \"{}\"}}", w.touch("direct")),
+    ));
+    out
+  };
+  let files: Vec<PathBuf> = (0..ways.len())
+    .flat_map(|i| [w.file(&format!("otter{i}")), w.file(&format!("skill{i}"))])
+    .chain([w.file("direct")])
+    .collect();
+  let n = ways.len() * 3 + 1;
+
+  let others: Vec<String> = stitch_node::toolset::GROUPS
+    .iter()
+    .find(|(g, _)| *g == "shell")
+    .unwrap()
+    .1
+    .iter()
+    .filter(|t| **t != "shell_run")
+    .map(|t| format!("+{t}"))
+    .collect();
+  let mut sets: Vec<Vec<&str>> = vec![vec!["-shell"], vec!["-shell_run"], vec!["-*"]];
+  sets.extend(others.iter().map(|o| vec!["-shell", o.as_str()]));
+  sets.push(
+    ["-shell"]
+      .into_iter()
+      .chain(others.iter().map(String::as_str))
+      .collect(),
+  );
+  for (k, set) in sets.iter().enumerate() {
+    let key = format!("held{k}");
+    w.script(&key, calls(&w));
+    w.chat(None, &key, set, &[]).await.unwrap();
+    let r = w.results(&key, n).await;
+    for f in &files {
+      assert!(!f.exists(), "{set:?}: {} was made: {r:?}", f.display());
+    }
+    for r in &r {
+      assert!(
+        r.1.contains("disabled for this thread") || r.1.contains("shell_run is off"),
+        "{set:?}: {r:?}"
+      );
+    }
+  }
+
+  // With it, every one of them does run: the ways are real. In ask mode, a
+  // shell opened asks: only the one the rule allows.
+  if approval == "ask" {
+    w.script("free", calls(&w).into_iter().take(1).collect());
+    w.chat(None, "free", &[], &[]).await.unwrap();
+    let r = w.results("free", 1).await;
+    assert!(w.file("otter0").exists(), "{r:?}");
+    return;
+  }
+  w.script("free", calls(&w));
+  w.chat(None, "free", &[], &[]).await.unwrap();
+  let r = w.results("free", n).await;
+  for f in &files {
+    assert!(f.exists(), "{} was not made: {r:?}", f.display());
+  }
 }
 
 /// A schedule gives its sets to the threads it starts, under the ceiling
