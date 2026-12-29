@@ -1,15 +1,19 @@
 //! Out-of-band invitations and joining over `stitch/space-join/1`
-//! (docs/spaces/identity-protocol-memory.md §2; review-net.md Findings 2, 4, 5, 8, 9, 11, 12).
+//! (docs/spaces/identity-protocol-memory.md §2; docs/spaces.md §6a;
+//! review-net.md Findings 2, 4, 5, 8, 9, 11, 12).
 //!
 //! - Hybrid PQ TLS required (`X25519MLKEM768`), no 0-RTT.
 //! - The invite secret never crosses the wire: `JoinFrame::Hello` carries
-//!   `hello_tag` (HMAC over the TLS exporter + joiner key) so the inviter
-//!   reveals **zero** roster statements and never burns an invite's attempts
-//!   until the caller proves they hold a valid secret (Findings 5 & 8).
+//!   `hello_tag` (HMAC over the TLS exporter + joiner key + kind/roles) so the
+//!   inviter reveals **zero** roster statements and never burns an invite's
+//!   attempts until the caller proves they hold a valid secret (Findings 5 & 8).
+//! - Every invite is scoped to an intended `MemberKind` (`Person` or `Node`
+//!   with storage/compute roles), surfaced explicitly to the approving admin.
 //! - Multiple concurrent invitations per space are supported (Finding 9).
 //! - `Proof` and `Welcome` stream statements in bounded pages (Finding 4).
-//! - Admissions under the first non-founder roster head copy the exact same
-//!   `solo_pins` so solo erasures survive the 3rd+ member (Finding 2).
+//! - Person admissions under the first non-founder roster head copy the exact
+//!   same `solo_pins` so solo erasures survive the 3rd+ person (Finding 2);
+//!   machine admissions never trigger `solo_pins` or grant `can_act`.
 //! - Every pre-approval frame is bounded by `JOIN_STEP_TIME`, and human
 //!   approval by `JOIN_APPROVAL_TIME` (Finding 11).
 //! - The same 6-byte SAS is exposed to both inviter and joiner (Finding 12).
@@ -28,7 +32,7 @@ use sha2::Sha256;
 use stitch_sig::{Hash, KeyBundle, SecretBundle};
 use stitch_space::statement::{Admission, Kind};
 use stitch_space::write::{self, Signer};
-use stitch_space::{Limits, LogId, MemberId, Pins, Signed, SpaceId, Store, evaluate};
+use stitch_space::{Limits, LogId, MemberId, MemberKind, Pins, Signed, SpaceId, Store, evaluate};
 use tokio::time::timeout;
 
 use crate::pq::{export_keying_material, require_hybrid};
@@ -55,11 +59,17 @@ pub struct JoinCandidate {
   pub space: SpaceId,
   pub member: MemberId,
   pub name: String,
+  /// Person or machine (with storage/compute roles) — the admin approval UI
+  /// MUST show clearly when admitting a machine instead of a person.
+  pub kind: MemberKind,
   /// Short verification string derived from the TLS exporter and joiner key ID.
   pub sas: String,
-  /// Always true in v1: admitting grants read access to all standing history.
+  /// True for people and storage nodes (`kind.syncs_content()`): admitting
+  /// grants read access to all standing history of the space. False for
+  /// compute-only nodes.
   pub reads_existing_history: bool,
-  /// True when the founder is currently alone (2-person space convenience hint).
+  /// True when admitting a second person into a space with only one person so
+  /// far (2-person convenience hint; always false for machine admissions).
   pub is_second_member: bool,
 }
 
@@ -70,6 +80,7 @@ pub struct JoinProofInfo {
   pub space: SpaceId,
   pub inviter: MemberId,
   pub inviter_name: String,
+  pub kind: MemberKind,
   pub sas: String,
   pub reads_existing_history: bool,
 }
@@ -77,7 +88,10 @@ pub struct JoinProofInfo {
 /// Decision returned by the human inviter's approval surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinDecision {
-  Admit { can_act: bool },
+  /// Admit the candidate. For a machine, `can_act` is ignored (always false).
+  Admit {
+    can_act: bool,
+  },
   Deny,
 }
 
@@ -94,6 +108,7 @@ pub type JoinConfirmer =
 #[derive(Clone)]
 pub(crate) struct ActiveInvite {
   pub space: SpaceId,
+  pub kind: MemberKind,
   pub secret: [u8; 32],
   pub expires: Instant,
   pub failures: u32,
@@ -118,12 +133,12 @@ impl InviteRegistry {
     list.push(invite);
   }
 
-  /// Find the specific active invitation whose secret matches `hello_tag`
-  /// (Findings 5 & 8: wrong secrets match nothing and never consume or burn
-  /// attempts on real invitations).
+  /// Find the specific active invitation whose secret and intended kind match
+  /// `hello_tag` (Findings 5 & 8).
   pub(crate) fn find_matching(
     &self,
     space: &SpaceId,
+    kind: MemberKind,
     hello_input: &[u8],
     hello_tag: &[u8; 32],
   ) -> Option<ActiveInvite> {
@@ -134,8 +149,10 @@ impl InviteRegistry {
     list
       .iter()
       .find(|inv| {
-        let k = derive_mac_key(&inv.secret);
-        verify_tag(&k, b"hello", hello_input, hello_tag)
+        inv.kind == kind && {
+          let k = derive_mac_key(&inv.secret);
+          verify_tag(&k, b"hello", hello_input, hello_tag)
+        }
       })
       .cloned()
   }
@@ -185,6 +202,7 @@ fn verify_tag(mac_key: &[u8; 32], role: &[u8], data: &[u8], got: &[u8; 32]) -> b
   mac.verify_slice(got).is_ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hello_mac_input(
   space: &SpaceId,
   exporter: &[u8; 64],
@@ -192,6 +210,8 @@ fn hello_mac_input(
   joiner_ep: &EndpointId,
   joiner_bundle: &KeyBundle,
   joiner_name: &str,
+  kind: u8,
+  roles: u32,
 ) -> Vec<u8> {
   let mut t = Vec::with_capacity(256);
   let mut put = |b: &[u8]| {
@@ -207,6 +227,8 @@ fn hello_mac_input(
   put(joiner_ep.as_bytes());
   put(&joiner_bundle.key_id().0);
   put(joiner_name.as_bytes());
+  put(&[kind]);
+  put(&roles.to_be_bytes());
   t
 }
 
@@ -233,6 +255,8 @@ fn join_transcript(
   joiner_member: &MemberId,
   joiner_bundle: &KeyBundle,
   joiner_name: &str,
+  kind: u8,
+  roles: u32,
 ) -> Vec<u8> {
   let mut t = Vec::with_capacity(4096);
   let mut put = |b: &[u8]| {
@@ -251,6 +275,8 @@ fn join_transcript(
   put(&joiner_member.0);
   put(&joiner_bundle.key_id().0);
   put(joiner_name.as_bytes());
+  put(&[kind]);
+  put(&roles.to_be_bytes());
   t
 }
 
@@ -268,16 +294,17 @@ fn inviter_proof_statements(all: &[Signed], inviter: MemberId) -> Vec<Signed> {
     .collect()
 }
 
-/// Computes the exact `solo_pins` to attach to a new non-founder admission
-/// signed under `head` (Finding 2 / READINGS 20):
-/// - If no non-founder has ever been admitted (`roster.solo.is_none()`): use
-///   the founder's current standing log pins.
-/// - If a non-founder was already admitted under a **strict ancestor** of
-///   `head`: return empty (solo era already pinned earlier).
-/// - If a non-founder was already admitted under **this same `head`**: copy
-///   the exact same `solo_pins` from that existing admission so adding a 3rd+
-///   member under the first head never un-erases solo erasures!
-fn solo_pins_for_admission(store: &Store, head: Hash) -> Pins {
+/// Computes the exact `solo_pins` to attach to a new non-founder **person**
+/// admission signed under `head` (Finding 2 / READINGS 20; machines never
+/// trigger `solo_pins`, docs/spaces.md §6a):
+/// - If no non-founder person has ever been admitted (`roster.solo.is_none()`):
+///   use the founder's current standing log pins.
+/// - If a non-founder person was already admitted under a **strict ancestor**
+///   of `head`: return empty.
+/// - If a non-founder person was already admitted under **this same `head`**:
+///   copy the exact same `solo_pins` from that existing person admission so
+///   adding a 3rd+ person under the first head never un-erases solo erasures.
+fn solo_pins_for_person_admission(store: &Store, head: Hash) -> Pins {
   let roster = &store.view().roster;
   let Some(founder) = roster.founder else {
     return Vec::new();
@@ -290,6 +317,7 @@ fn solo_pins_for_admission(store: &Store, head: Hash) -> Pins {
     if s.kind() == Some(Kind::Admission)
       && let Ok(a) = s.decode::<Admission>()
       && a.member != founder
+      && MemberKind::of(a.kind, a.roles).is_person()
     {
       if a.authority == head {
         if same_head_pins.is_none() {
@@ -350,6 +378,7 @@ async fn read_statement_pages(recv: &mut RecvStream) -> Result<Vec<Signed>> {
 pub struct JoinedSpace {
   pub space: SpaceId,
   pub member: MemberId,
+  pub kind: MemberKind,
   pub member_key: SecretBundle,
   pub log: LogId,
   pub device_key: SecretBundle,
@@ -358,9 +387,8 @@ pub struct JoinedSpace {
   pub backlog_tips: Vec<(MemberId, LogId, u64)>,
 }
 
-/// Inviter side: creates an active single-use invitation and returns the
-/// `STITCHSPACE1…` ticket carrying only the inviter's **spaces endpoint**.
-/// Multiple concurrent invitations per space are allowed (Finding 9).
+/// Inviter side: creates an active single-use **person** invitation and returns
+/// the `STITCHSPACE1…` ticket carrying only the inviter's **spaces endpoint**.
 pub fn create_invite(
   manager: &SpaceManager,
   space: SpaceId,
@@ -370,6 +398,34 @@ pub fn create_invite(
   ttl: Duration,
   approver: JoinApprover,
 ) -> Result<SpaceInvite> {
+  create_invite_for_kind(
+    manager,
+    space,
+    space_name,
+    inviter_name,
+    MemberKind::Person,
+    endpoints,
+    ttl,
+    approver,
+  )
+}
+
+/// Inviter side: creates an active single-use invitation scoped to `kind`
+/// (`MemberKind::Person` or `MemberKind::Node { storage, compute }`).
+#[allow(clippy::too_many_arguments)]
+pub fn create_invite_for_kind(
+  manager: &SpaceManager,
+  space: SpaceId,
+  space_name: String,
+  inviter_name: String,
+  kind: MemberKind,
+  endpoints: Vec<EndpointHint>,
+  ttl: Duration,
+  approver: JoinApprover,
+) -> Result<SpaceInvite> {
+  if matches!(kind, MemberKind::Unknown(_)) {
+    return Err(Error::Refused("cannot invite unknown member kind".into()));
+  }
   let inviter = {
     let entry = manager.space_entry(&space)?;
     let g = entry.lock().expect("lock");
@@ -386,8 +442,10 @@ pub fn create_invite(
 
   let mut secret = [0u8; 32];
   rand::fill(&mut secret);
+  let (kind_code, roles) = kind.wire();
   manager.invites.insert(ActiveInvite {
     space,
+    kind,
     secret,
     expires: Instant::now() + ttl,
     failures: 0,
@@ -400,6 +458,8 @@ pub fn create_invite(
     space_name,
     inviter,
     inviter_name,
+    kind: kind_code,
+    roles,
     endpoints,
     secret,
   })
@@ -446,6 +506,8 @@ pub async fn handle_join(
     space,
     bundle: joiner_bundle,
     name: joiner_name,
+    kind: kind_code,
+    roles,
     hello_tag,
   } = hello
   else {
@@ -461,9 +523,14 @@ pub async fn handle_join(
     return refuse_join(&conn, &mut send, "invalid joiner bundle").await;
   }
 
+  let member_kind = MemberKind::of(kind_code, roles);
+  if matches!(member_kind, MemberKind::Unknown(_)) {
+    manager.auth_guard.record_failure(joiner_ep);
+    return refuse_join(&conn, &mut send, "unsupported member kind").await;
+  }
+
   // Findings 5 & 8: caller MUST prove possession of an active invite secret
-  // via `hello_tag` BEFORE any roster statements leave this node, and invalid
-  // guesses never decrement attempts on real invitations.
+  // matching `member_kind` via `hello_tag` BEFORE any roster statements leave.
   let hello_input = hello_mac_input(
     &space,
     &exporter,
@@ -471,10 +538,12 @@ pub async fn handle_join(
     &joiner_ep,
     &joiner_bundle,
     &joiner_name,
+    kind_code,
+    roles,
   );
   let Some(invite) = manager
     .invites
-    .find_matching(&space, &hello_input, &hello_tag)
+    .find_matching(&space, member_kind, &hello_input, &hello_tag)
   else {
     manager.auth_guard.record_failure(joiner_ep);
     return refuse_join(&conn, &mut send, "invalid or expired invitation").await;
@@ -483,11 +552,10 @@ pub async fn handle_join(
     return refuse_join(&conn, &mut send, "invalid or expired invitation").await;
   };
 
-  let joiner_member = MemberId::derive(&space, &joiner_bundle);
+  let joiner_member = MemberId::derive_as(&space, &joiner_bundle, kind_code);
   let mac_key = derive_mac_key(&invite.secret);
 
-  // Prepare inviter's proof (carrying ONLY the authority chain + inviter's own
-  // admission, not the whole space roster) & verify joiner MemberId is unused.
+  // Prepare inviter's proof (authority chain + inviter's own admission only).
   let prep: std::result::Result<_, &'static str> = {
     let g = entry.lock().expect("lock");
     let roster = &g.store.view().roster;
@@ -507,6 +575,8 @@ pub async fn handle_join(
         &joiner_member,
         &joiner_bundle,
         &joiner_name,
+        kind_code,
+        roles,
       );
       let tag_i = mac_tag(&mac_key, b"inviter", &t);
       let sig = member_key.sign(DOMAIN, &t);
@@ -517,7 +587,12 @@ pub async fn handle_join(
         sig,
       };
       let proof_stmts = inviter_proof_statements(&g.store.statements(), g.member);
-      let is_second = roster.members.len() == 1;
+      let people_count = roster
+        .members
+        .values()
+        .filter(|m| m.kind.is_person())
+        .count();
+      let is_second = member_kind.is_person() && people_count == 1;
       Ok((t, meta, proof_stmts, is_second))
     } else {
       Err("inviter lacks member key")
@@ -553,13 +628,15 @@ pub async fn handle_join(
     return refuse_join(&conn, &mut send, "invalid join proof").await;
   }
 
-  // Human admission gate (mandatory, bounded by JOIN_APPROVAL_TIME, Finding 11).
+  // Human admission gate (mandatory, explicitly showing `kind` and whether
+  // this member will read existing history).
   let candidate = JoinCandidate {
     space,
     member: joiner_member,
     name: joiner_name.clone(),
+    kind: member_kind,
     sas: compute_sas(&exporter, &joiner_bundle),
-    reads_existing_history: true,
+    reads_existing_history: member_kind.syncs_content(),
     is_second_member,
   };
   let decision = match timeout(JOIN_APPROVAL_TIME, (invite.approver)(candidate)).await {
@@ -576,22 +653,29 @@ pub async fn handle_join(
   }
 
   type WelcomePayload = (Vec<(MemberId, LogId, u64)>, Vec<Signed>);
-  // Sign MemberAdmission (carrying exact solo_pins for every admission under
-  // the first non-founder head, Finding 2) and prepare paged Welcome.
   let welcome_res: std::result::Result<WelcomePayload, String> = {
     let mut g = entry.lock().expect("lock");
     let head = match g.store.view().roster.heads.iter().next().copied() {
       Some(h) => h,
       None => return Err(Error::Protocol("space has no roster head".into())),
     };
-    let solo_pins = solo_pins_for_admission(&g.store, head);
+    let solo_pins = if member_kind.is_person() {
+      solo_pins_for_person_admission(&g.store, head)
+    } else {
+      Vec::new()
+    };
     let adm_signed = match g.member_key.as_ref() {
       None => None,
       Some(member_key) => {
         let issued_at = now_secs();
         let signer = Signer::new(space, member_key, issued_at);
-        let mut adm = signer.admission(head, &joiner_bundle, &joiner_name, 1, can_act);
-        adm.solo_pins = solo_pins;
+        let adm = if member_kind.is_person() {
+          let mut a = signer.admission(head, &joiner_bundle, &joiner_name, 1, can_act);
+          a.solo_pins = solo_pins;
+          a
+        } else {
+          signer.node_admission(head, &joiner_bundle, &joiner_name, 1, member_kind)
+        };
         Some(signer.sign(&adm))
       }
     };
@@ -603,12 +687,15 @@ pub async fn handle_join(
       {
         Err(e) => Err(e.to_string()),
         Ok(_) => {
-          let backlog_tips: Vec<(MemberId, LogId, u64)> = g
-            .store
-            .checkpoints()
-            .into_iter()
-            .map(|c| (c.member, c.log, c.seq))
-            .collect();
+          let backlog_tips: Vec<(MemberId, LogId, u64)> = if member_kind.syncs_content() {
+            g.store
+              .checkpoints()
+              .into_iter()
+              .map(|c| (c.member, c.log, c.seq))
+              .collect()
+          } else {
+            Vec::new()
+          };
           Ok((backlog_tips, g.store.statements()))
         }
       },
@@ -642,7 +729,7 @@ pub async fn join_space(
 }
 
 /// Initiator (joiner) flow with an optional confirmation callback exposing
-/// the verified inviter identity and 6-byte SAS (Finding 12).
+/// the verified inviter identity, member kind, and 6-byte SAS (Finding 12).
 pub async fn join_space_with_confirm(
   conn: &Connection,
   local_ep: EndpointId,
@@ -651,6 +738,11 @@ pub async fn join_space_with_confirm(
   confirmer: Option<JoinConfirmer>,
 ) -> Result<JoinedSpace> {
   require_hybrid(conn)?;
+  let member_kind = invite.member_kind();
+  if matches!(member_kind, MemberKind::Unknown(_)) {
+    return Err(Error::Refused("unsupported member kind in invite".into()));
+  }
+  let (kind_code, roles) = member_kind.wire();
   let inviter_ep = conn.remote_id();
   let exporter = export_keying_material(conn, EXPORTER, SPACE_JOIN_ALPN_1)?;
 
@@ -660,7 +752,7 @@ pub async fn join_space_with_confirm(
   rand::fill(&mut log_bytes);
   let log = LogId(log_bytes);
   let joiner_bundle = member_key.public().clone();
-  let joiner_member = MemberId::derive(&invite.space, &joiner_bundle);
+  let joiner_member = MemberId::derive_as(&invite.space, &joiner_bundle, kind_code);
   let mac_key = derive_mac_key(&invite.secret);
   let sas = compute_sas(&exporter, &joiner_bundle);
 
@@ -676,6 +768,8 @@ pub async fn join_space_with_confirm(
     &local_ep,
     &joiner_bundle,
     &display_name,
+    kind_code,
+    roles,
   );
   let hello_tag = mac_tag(&mac_key, b"hello", &hello_input);
 
@@ -686,6 +780,8 @@ pub async fn join_space_with_confirm(
       space: invite.space,
       bundle: joiner_bundle.clone(),
       name: display_name.clone(),
+      kind: kind_code,
+      roles,
       hello_tag,
     },
     MAX_JOIN_HELLO,
@@ -739,6 +835,8 @@ pub async fn join_space_with_confirm(
     &joiner_member,
     &joiner_bundle,
     &display_name,
+    kind_code,
+    roles,
   );
   if !verify_tag(&mac_key, b"inviter", &t, &tag_i) || !inviter_bundle.verify(DOMAIN, &t, &sig) {
     return Err(Error::Refused("inviter proof invalid".into()));
@@ -750,8 +848,9 @@ pub async fn join_space_with_confirm(
       space: invite.space,
       inviter,
       inviter_name: inviter_member_obj.name.clone(),
+      kind: member_kind,
       sas: sas.clone(),
-      reads_existing_history: true,
+      reads_existing_history: member_kind.syncs_content(),
     })
     .await;
     if !ok {
@@ -762,7 +861,11 @@ pub async fn join_space_with_confirm(
   // Inviter verified: sign our proof, initial DeviceDelegation, and SpaceRoute.
   let tag_j = mac_tag(&mac_key, b"joiner", &t);
   let joiner_sig = member_key.sign(DOMAIN, &t);
-  let signer = Signer::new(invite.space, &member_key, now_secs());
+  let signer = if member_kind.is_person() {
+    Signer::new(invite.space, &member_key, now_secs())
+  } else {
+    Signer::node(invite.space, &member_key, now_secs())
+  };
   let delegation = signer.sign(&signer.delegation(log, device_key.public()));
   let route = write::route(
     invite.space,
@@ -797,16 +900,18 @@ pub async fn join_space_with_confirm(
       let welcome_stmts = read_statement_pages(&mut recv).await?;
       let final_roster = evaluate(&invite.space, &welcome_stmts)
         .map_err(|e| Error::Refused(format!("welcome roster evaluation: {e}")))?;
-      if !final_roster
-        .members
-        .get(&joiner_member)
-        .is_some_and(|m| m.active)
-      {
+      let Some(me) = final_roster.members.get(&joiner_member) else {
         return Err(Error::Refused("welcome did not admit us".into()));
+      };
+      if !me.active || me.kind != member_kind {
+        return Err(Error::Refused(
+          "welcome did not admit us with the expected member kind".into(),
+        ));
       }
       Ok(JoinedSpace {
         space: invite.space,
         member: joiner_member,
+        kind: member_kind,
         member_key,
         log,
         device_key,

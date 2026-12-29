@@ -11,6 +11,7 @@ pub mod auth;
 pub mod endpoint;
 pub mod join;
 pub mod pq;
+pub mod replica;
 pub mod sync;
 pub mod wire;
 
@@ -30,7 +31,9 @@ pub use endpoint::{Discovery, SpacesEndpoint};
 pub use join::{
   DEFAULT_INVITE_TTL, JOIN_APPROVAL_TIME, JOIN_STEP_TIME, JoinApprover, JoinCandidate,
   JoinConfirmer, JoinDecision, JoinProofInfo, JoinedSpace, compute_sas, create_invite,
+  create_invite_for_kind,
 };
+pub use replica::SpaceReplica;
 pub use sync::{
   DEFAULT_NEW_BYTES_PER_DAY, DailyAllowance as SpaceDailyAllowance, SyncReport, default_allowance,
   sweep_tips_from_peer, sync_with_peer,

@@ -75,6 +75,8 @@ impl EndpointHint {
 
 /// Out-of-band invitation ticket (`STITCHSPACE1…`). Carries only the inviter's
 /// **spaces endpoint** (never `node.key`), no `NodeId`, and no `FleetId`.
+/// Scoped to an intended `MemberKind` (`kind`, `roles` as `MemberKind::wire()`)
+/// so a person-invite cannot enroll a machine or vice versa.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceInvite {
   pub version: u16,
@@ -82,8 +84,16 @@ pub struct SpaceInvite {
   pub space_name: String,
   pub inviter: MemberId,
   pub inviter_name: String,
+  pub kind: u8,
+  pub roles: u32,
   pub endpoints: Vec<EndpointHint>,
   pub secret: [u8; 32],
+}
+
+impl SpaceInvite {
+  pub fn member_kind(&self) -> stitch_space::MemberKind {
+    stitch_space::MemberKind::of(self.kind, self.roles)
+  }
 }
 
 impl fmt::Display for SpaceInvite {
@@ -128,12 +138,15 @@ impl FromStr for SpaceInvite {
 pub enum JoinFrame {
   /// Step 1 (joiner -> inviter): proves possession of the invite secret via
   /// `hello_tag` bound to the TLS exporter BEFORE the inviter reveals any
-  /// roster statements (fixes review Findings 5 & 8).
+  /// roster statements (fixes review Findings 5 & 8). Carries `kind` and
+  /// `roles` (`MemberKind::wire()`) so the inviter checks it against the invite.
   Hello {
     version: u16,
     space: SpaceId,
     bundle: KeyBundle,
     name: String,
+    kind: u8,
+    roles: u32,
     hello_tag: [u8; 32],
   },
   /// Step 2 (inviter -> joiner): inviter proves membership in `A*` and secret
