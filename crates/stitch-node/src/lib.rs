@@ -97,6 +97,7 @@ pub mod setup;
 pub mod share;
 mod sound;
 mod ssh;
+mod standing;
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 mod toasts;
 pub mod tools;

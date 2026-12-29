@@ -3084,9 +3084,32 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
 /// A client of this data directory's node, started if needed.
 /// Opens `url` in the user's browser; where none can be started, prints it.
 fn open_in_browser(url: &str) {
+  if node_opened(url) {
+    println!(
+      "{url}\n(the node opened it in your browser: this command runs in a thread's shell, which is not told the address that lets a browser in)"
+    );
+    return;
+  }
   if !launch_browser(url) {
     println!("{url}");
   }
+}
+
+/// Whether `url` is an address of the node's apps without its token: what
+/// the node tells a thread's command, having opened the user's browser
+/// itself (design §2.3, the node's socket). Opened here it would only
+/// show the sign-in refused.
+fn node_opened(url: &str) -> bool {
+  let Some(rest) = url.strip_prefix("http://") else {
+    return false;
+  };
+  let (at, after) = rest.split_once('/').unwrap_or((rest, ""));
+  let host = at.rsplit_once(':').map_or(at, |(h, _)| h);
+  let query = after
+    .split_once('?')
+    .map_or("", |(_, q)| q.split('#').next().unwrap_or(""));
+  (host == "localhost" || host.ends_with(".localhost"))
+    && !query.split('&').any(|p| p.starts_with("k="))
 }
 
 /// Opens `url` in the user's browser, printing nothing: whether it could.
@@ -5787,7 +5810,11 @@ fn run(cli: Cli) -> Result<()> {
           // carries it over), and the client reads it at start.
           let url = format!("{url}{route}");
           println!("{url}");
-          if !*no_open && !launch_browser(&url) {
+          if node_opened(&url) {
+            eprintln!(
+              "(the node opened it in your browser: this command runs in a thread's shell, which is not told the address that lets a browser in)"
+            );
+          } else if !*no_open && !launch_browser(&url) {
             eprintln!("(no browser could be started here: open the address above)");
           }
         }

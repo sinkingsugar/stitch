@@ -7086,6 +7086,15 @@ where
     }
     return crate::events::serve(s, r, w).await;
   }
+  // Who connects, told from its process, once: what it is served follows
+  // from that (`standing`).
+  let standing = crate::standing::of(s, peer).await;
+  // No address with the apps' token to a connection that is not the
+  // user's own: whatever the reply, whatever asked for it.
+  let token = match standing {
+    crate::standing::Standing::User => None,
+    _ => s.apps.desktop.get().map(|d| d.secret().to_owned()),
+  };
   let (tx, mut rx) = mpsc::unbounded_channel::<Reply>();
   let (screen_frame_tx, mut screen_frame_rx) = tokio::sync::watch::channel::<Option<Reply>>(None);
   let writer = tokio::spawn(async move {
@@ -7095,6 +7104,10 @@ where
         biased;
         reply = rx.recv() => {
           let Some(reply) = reply else { break };
+          let reply = match &token {
+            Some(t) => crate::standing::untokened(reply, t),
+            None => reply,
+          };
           if api::write(&mut w, &reply).await.is_err() {
             break;
           }
@@ -7203,8 +7216,9 @@ where
       },
       _ = stopping.wait_for(|stopped| *stopped) => break,
     };
-    let refused =
-      crate::fixer::refuses(s, &who, &req).or_else(|| crate::embedded::refuses(s, &req));
+    let refused = crate::fixer::refuses(s, &who, &req)
+      .or_else(|| crate::embedded::refuses(s, &req))
+      .or_else(|| crate::standing::refuses(standing, &s.data, &req));
     // What ends the connection (and the node) now.
     if refused.is_none() {
       match &req {
@@ -8510,7 +8524,30 @@ where
       | Request::AppStorage { .. }
       | Request::AppExport { .. }
       | Request::Dashboard
-      | Request::Client) => crate::apps::request(s, r).await,
+      | Request::Client) => {
+        async {
+          let opens = matches!(
+            r,
+            Request::Client | Request::Dashboard | Request::AppOpen { .. }
+          );
+          let reply = crate::apps::request(s, r).await?;
+          // A thread's command is told the address without the token
+          // (the writer takes it out), so the node opens the user's
+          // browser itself, with it.
+          if opens && standing != crate::standing::Standing::User {
+            let url = match &reply {
+              Reply::App { url, .. } => url.clone(),
+              Reply::Apps { apps, .. } => apps.first().and_then(|a| a.url.clone()),
+              _ => None,
+            };
+            if let Some(url) = url {
+              crate::apps::open_for_user(&url);
+            }
+          }
+          Ok(reply)
+        }
+        .await
+      }
       Request::AppPublish { input } => {
         async {
           // The user's own word, or a thread's asked of them: who asks is
@@ -9317,7 +9354,17 @@ mod inline_approval_tests {
     // (command, peer, user_only on the record, on the request, a review,
     // offered inline)
     for (command, peer, recorded, asked, review, offered) in [
-      ("ordinary", stranger, false, false, false, true),
+      // Nor is it offered anything: it may be a sandbox's (`standing`).
+      ("ordinary", stranger, false, false, false, false),
+      // A process in no sandbox (this one) is.
+      (
+        "ordinary, unconfined",
+        Peer::Process(Some(std::process::id())),
+        false,
+        false,
+        false,
+        true,
+      ),
       ("asked", stranger, false, true, false, false),
       ("review", stranger, false, false, true, false),
       ("recorded", stranger, true, false, false, false),

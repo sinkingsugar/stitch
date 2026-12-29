@@ -704,6 +704,47 @@ pub(crate) fn sync_home(s: &Arc<Shared>) {
   });
 }
 
+/// Opens `url` (an address of this node's apps, with its token) in the
+/// user's browser, for a thread's command, which is told the address
+/// without the token (`standing`). At most once in a few seconds, so a
+/// command cannot fill the screen with tabs. Not where `STITCH_NO_OPEN`
+/// is set (a test's node), nor where no programs start.
+pub(crate) fn open_for_user(url: &str) {
+  use std::sync::atomic::{AtomicU64, Ordering};
+  static LAST: AtomicU64 = AtomicU64::new(0);
+  if std::env::var_os("STITCH_NO_OPEN").is_some() {
+    return;
+  }
+  let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map_or(0, |d| d.as_secs());
+  if now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) < 5 {
+    return;
+  }
+  let opener = if cfg!(target_os = "macos") {
+    "open"
+  } else if cfg!(target_os = "linux") {
+    "xdg-open"
+  } else {
+    return;
+  };
+  #[cfg(any(target_os = "macos", target_os = "linux"))]
+  {
+    let mut cmd = std::process::Command::new(opener);
+    cmd
+      .arg(url)
+      .stdin(std::process::Stdio::null())
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null());
+    // Waited for on a thread of its own: the opener ends at once.
+    std::thread::spawn(move || {
+      let _ = cmd.status();
+    });
+  }
+  #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+  let _ = (opener, url);
+}
+
 /// A version of an app, as a client is told of it: its name, and its
 /// address here with the node's token (the client's alone: it is never
 /// stored), when the node serves apps to a browser.
