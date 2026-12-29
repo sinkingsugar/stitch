@@ -1250,3 +1250,69 @@ async fn single_invite_raises_at_most_one_concurrent_approval_prompt() {
   alice.ep.shutdown().await;
   bob2.ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn kept_connection_sync_reuses_quic_and_recovers_after_peer_close() {
+  let alice = TestNode::new().await;
+  let bob = TestNode::new().await;
+
+  let (space, _, _) = alice.create_space("Alice");
+  let ticket = create_invite(
+    &alice.manager,
+    space,
+    "Live".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approve_all(false, Arc::new(AtomicBool::new(false))),
+  )
+  .unwrap();
+  bob.join_by_ticket(&ticket.to_string(), "Bob").await;
+
+  // First sync opens and keeps one authenticated connection.
+  let p1 = alice.publish_post(&space, None, "First live message", vec![]);
+  let r1 = bob
+    .ep
+    .sync_peer_kept(space, alice.ep.addr())
+    .await
+    .expect("kept sync 1");
+  assert!(r1.complete);
+  assert_eq!(r1.payloads_in, 1);
+  assert_eq!(bob.manager.active_connection_count(&space), 1);
+
+  // Second sync reuses the exact same QUIC connection (1 RTT, no new handshake).
+  let (c_before, _) = bob.ep.connect_space(space, alice.ep.addr()).await.unwrap();
+  let p2 = alice.publish_post(&space, None, "Second live message", vec![]);
+  let r2 = bob
+    .ep
+    .sync_peer_kept(space, alice.ep.addr())
+    .await
+    .expect("kept sync 2");
+  assert!(r2.complete);
+  assert_eq!(r2.payloads_in, 1);
+  let (c_after, _) = bob.ep.connect_space(space, alice.ep.addr()).await.unwrap();
+  assert_eq!(c_before.stable_id(), c_after.stable_id());
+
+  // Simulate the remote peer dropping all connections; next kept sync recovers
+  // transparently with a fresh dial!
+  alice.manager.close_all_connections();
+  let p3 = alice.publish_post(&space, None, "After drop", vec![]);
+  let r3 = bob
+    .ep
+    .sync_peer_kept(space, alice.ep.addr())
+    .await
+    .expect("kept sync 3 recovers");
+  assert!(r3.complete);
+  assert_eq!(r3.payloads_in, 1);
+
+  {
+    let entry = bob.manager.space_entry(&space).unwrap();
+    let g = entry.lock().unwrap();
+    for h in [p1, p2, p3] {
+      assert!(matches!(g.store.read(&h).unwrap(), Some(Reading::Here(_))));
+    }
+  }
+
+  alice.ep.shutdown().await;
+  bob.ep.shutdown().await;
+}

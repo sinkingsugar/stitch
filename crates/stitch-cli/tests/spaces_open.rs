@@ -401,6 +401,128 @@ async fn a_thread_in_the_open_is_read_by_a_teammate_and_their_agent() {
   assert_eq!(open_with(&mut bea, 2).await.messages.len(), 2);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn new_thread_recalls_teammates_open_chat_and_drops_hidden_messages() {
+  let (model_a, seen_a) = serve_model(vec![
+    answer("We decided to let the wave own the restart timer."),
+    call("recall", json!({"query": "restart timer wave"})),
+    answer("Found it in shared space memory."),
+  ])
+  .await;
+  let (model_b, seen_b) = serve_model(vec![
+    call("recall", json!({"query": "restart timer wave"})),
+    answer("Ada's chat says the wave owns the restart timer."),
+    call("recall", json!({"query": "restart timer wave"})),
+    answer("Nothing left in shared memory after hide."),
+  ])
+  .await;
+
+  let one = World::new("mem1", model_a);
+  let two = World::new("mem2", model_b);
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+
+  // Ada starts a thread, opens it to the space, and discusses a decision.
+  let said = one.stitch(&["chat", "--global", "Starting restart timer investigation"]);
+  assert!(said.contains("wave own the restart timer"), "{said}");
+  let thread = one.thread();
+  let opened: OpenThread = ask(
+    &mut ada,
+    SpaceOp::Open {
+      space: SPACE.into(),
+      thread: thread.clone(),
+      history: true,
+    },
+  )
+  .await;
+  let r = open_with(&mut bea, 2).await;
+  let expected_link = format!("space:{SPACE}/{}", &opened.record[..12]);
+
+  // Opus's acceptance test: in a brand-new private thread (without naming the
+  // space!), Bea's agent calls `recall` and automatically finds Ada's decision
+  // with a link back to Ada's open conversation.
+  let said = two.stitch(&[
+    "chat",
+    "--global",
+    "What did we decide about the restart timer?",
+  ]);
+  assert!(said.contains("wave owns the restart timer"), "{said}");
+  let bea_msgs = seen_b.lock().unwrap().last().unwrap()["messages"].to_string();
+  assert!(bea_msgs.contains("## From shared spaces"), "{bea_msgs}");
+  assert!(bea_msgs.contains(&expected_link), "{bea_msgs}");
+  assert!(
+    bea_msgs.contains("wave own the restart timer"),
+    "{bea_msgs}"
+  );
+
+  // In Ada's open thread, `recall` with no scope searches ONLY that space's
+  // shared memory (never personal memory).
+  let said = one.stitch(&["chat", "-t", &thread, "Check what is in shared memory"]);
+  assert!(said.contains("Found it in shared space memory"), "{said}");
+  let ada_msgs = seen_a.lock().unwrap().last().unwrap()["messages"].to_string();
+  assert!(
+    ada_msgs.contains(&format!("## From shared space \\\"{SPACE}\\\""))
+      || ada_msgs.contains(&format!("## From shared space \"{SPACE}\"")),
+    "{ada_msgs}"
+  );
+
+  // Ada hides the decision message -> syncs to Bea -> Bea's next `recall`
+  // synchronously drops it from SpaceMemory before answering!
+  let decision_msg = r.messages[1].record.clone();
+  let act_preview: Value = ask(
+    &mut ada,
+    SpaceOp::Act {
+      space: SPACE.into(),
+      act: stitch_node::api::SpaceAct::Hide,
+      record: decision_msg.clone(),
+    },
+  )
+  .await;
+  let confirm = act_preview["confirm"]
+    .as_str()
+    .expect("act confirm")
+    .to_owned();
+  let _: Value = ask(
+    &mut ada,
+    SpaceOp::Apply {
+      space: SPACE.into(),
+      act: stitch_node::api::SpaceAct::Hide,
+      record: decision_msg.clone(),
+      confirm,
+    },
+  )
+  .await;
+  // Wait for hide to sync to Bea.
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+  loop {
+    let _: Value = ask(
+      &mut bea,
+      SpaceOp::Sync {
+        space: SPACE.into(),
+      },
+    )
+    .await;
+    let cur = open_with(&mut bea, 1).await;
+    if !cur.messages.iter().any(|m| m.record == decision_msg) {
+      break;
+    }
+    assert!(
+      tokio::time::Instant::now() < deadline,
+      "hide never synced to Bea"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+  }
+
+  let said = two.stitch(&["chat", "--global", "Check restart timer decision again"]);
+  assert!(said.contains("Nothing left"), "{said}");
+  let bea_after = seen_b.lock().unwrap().last().unwrap()["messages"].to_string();
+  assert!(
+    !bea_after.contains("We decided to let the wave own the restart timer"),
+    "withdrawn message must vanish from SpaceMemory synchronously: {bea_after}"
+  );
+}
+
 /// `serve_model` whose answers are given once they are known.
 #[allow(clippy::type_complexity)]
 async fn serve_model_later() -> (

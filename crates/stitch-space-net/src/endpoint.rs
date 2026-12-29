@@ -241,7 +241,7 @@ impl SpacesEndpoint {
   }
 
   /// Bidirectional sync using `SpaceManager`'s persistent per-member
-  /// `DailyAllowance` (recommended entry point for node wiring & replicas).
+  /// `DailyAllowance` (one-shot: closes connection afterwards).
   pub async fn sync_peer_tracked(
     &self,
     space: stitch_space::SpaceId,
@@ -249,6 +249,37 @@ impl SpacesEndpoint {
   ) -> Result<SyncReport> {
     let allowance = self.manager.allowance_snapshot(&space);
     self.sync_peer(space, peer_addr, &allowance).await
+  }
+
+  /// Bidirectional sync reusing a **kept** authenticated QUIC connection to
+  /// `peer_addr` (1 RTT per live message push, no repeated PQ handshakes).
+  /// If a reused connection has gone stale, closes it and transparently
+  /// reconnects once. Kept connections are still torn down immediately by
+  /// `SpaceManager::enforce_cutoffs` on removal/revocation and on shutdown.
+  pub async fn sync_peer_kept(
+    &self,
+    space: stitch_space::SpaceId,
+    peer_addr: EndpointAddr,
+  ) -> Result<SyncReport> {
+    let allowance = self.manager.allowance_snapshot(&space);
+    if let Some((conn, auth)) = self.manager.reuse_connection(&space, peer_addr.id) {
+      match sync_with_peer(&conn, &auth, &self.manager, space, &allowance).await {
+        Ok(report) => return Ok(report),
+        Err(_) => {
+          self.manager.unregister_connection(&auth, &conn);
+          conn.close(1u32.into(), b"stale");
+        }
+      }
+    }
+    let (conn, auth) = self.connect_space(space, peer_addr).await?;
+    match sync_with_peer(&conn, &auth, &self.manager, space, &allowance).await {
+      Ok(report) => Ok(report),
+      Err(e) => {
+        self.manager.unregister_connection(&auth, &conn);
+        conn.close(1u32.into(), b"sync error");
+        Err(e)
+      }
+    }
   }
 
   /// Pre-removal tip sweep (§1.5) against a reachable peer.

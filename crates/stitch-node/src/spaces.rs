@@ -32,6 +32,7 @@
 //! reads a peer's text must be sealed (spaces §4), which is not built.
 
 mod acts;
+pub(crate) mod memory;
 pub(crate) mod net;
 pub(crate) mod open;
 
