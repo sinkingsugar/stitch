@@ -18,15 +18,10 @@
 //!    an entry past the pins is out whatever it names.
 //! 4. **The roster it names** is a valid authority entry, the one before
 //!    or a descendant of it, and the member had been admitted at it.
-//! 5. **The member's own word** (a revocation, a departure, a key
-//!    rotation's pins, a disputed key): past its pins a contribution
-//!    stands marked disowned, and an act counts for nothing. It never
-//!    hides: where such a pin is not held, contributions stand and the
-//!    log's acts do not count until it is. An entry is owned through a
-//!    device: one the current key delegates, or one a key since replaced
-//!    did, within the pins of the rotation that replaced it. With a
-//!    disputed key, past the pins of what ended it, a withdrawal still
-//!    counts: doubt falls on the side of hidden.
+//! 5. **The member's own word** (a revocation, a departure): past its
+//!    pins a contribution stands marked disowned, and an act counts for
+//!    nothing. It never hides: where such a pin is not held,
+//!    contributions stand and the log's acts do not count until it is.
 //! 6. **Forks:** every branch stands, marked from where they part.
 //!
 //! Then whose word counts (store §2.3, envelope §7 rule 7): withdrawals,
@@ -42,7 +37,7 @@ use stitch_sig::Cache;
 use crate::envelope::{Checkpoint, Header, HeaderError, KindClass, kind, record_hash};
 use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 use crate::statement::{Pins, Signed};
-use crate::trust::{Hold, Limits, Overflow, SpaceRoster, evaluate_with};
+use crate::trust::{Limits, Overflow, SpaceRoster, evaluate_with};
 
 /// What a reader is shown of a contribution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -86,12 +81,9 @@ pub enum ActMark {
 pub struct Marks {
   /// Its log forks at or before it.
   pub forked: bool,
-  /// Past its author's own pins: a device revoked, a key replaced, a
-  /// departure, a disputed key. It speaks and does not act.
+  /// Past its author's own pins (a device revoked, a departure): it
+  /// speaks and does not act.
   pub disowned: bool,
-  /// Disowned because its author's key is disputed, and for that alone:
-  /// a withdrawal here still counts.
-  pub disputed: bool,
   /// Written by a newer version: an unknown kind or another epoch.
   pub newer: bool,
   pub content: Content,
@@ -165,11 +157,6 @@ enum Own {
   /// A pin of its author's own word on its log is not held: it stands,
   /// and no act of it counts yet.
   Paused,
-  /// A pin of a statement that disputes its author's key is not held:
-  /// only a withdrawal counts yet.
-  DisputePaused,
-  /// Past the pins of a disputed key: disowned, a withdrawal still counts.
-  Disputed,
   /// Past its author's pins: it speaks and does not act.
   Disowned,
 }
@@ -326,45 +313,36 @@ pub fn view_with(
     logs: BTreeMap::new(),
     memo: HashMap::new(),
   };
-  // The devices (by their place in the log's list) whose checkpoints
-  // cover each entry.
-  let mut through: HashMap<RecordHash, Vec<usize>> = HashMap::new();
   for (key, hashes) in &by_log {
     let devices = roster.logs.get(key).map_or(&[][..], |l| &l.devices);
     if devices.is_empty() {
       waiting.extend(hashes.iter().map(|h| (*h, Waiting::Delegation)));
       continue;
     }
-    // What each device's checkpoints cover: an entry is a record under
-    // any, and owned through those that hold it.
     let mut covered: HashSet<RecordHash> = HashSet::new();
     for c in checkpoints {
-      if (c.member, c.log) != *key || c.space != *genesis {
+      if (c.member, c.log) != *key || c.space != *genesis || covered.contains(&c.head) {
         continue;
       }
       let Some(head) = held.get(&c.head) else {
         continue;
       };
-      if (head.member, head.log) != *key || head.seq != c.seq || head.roster != c.roster {
+      if (head.member, head.log) != *key
+        || head.seq != c.seq
+        || head.roster != c.roster
+        || !devices.iter().any(|d| c.verify(d, cache))
+      {
         continue;
       }
-      for (i, d) in devices.iter().enumerate() {
-        if through.get(&c.head).is_some_and(|by| by.contains(&i)) || !c.verify(&d.bundle, cache) {
-          continue;
+      let mut at = Some(c.head);
+      while let Some(h) = at {
+        let Some(x) = held.get(&h).filter(|x| (x.member, x.log) == *key) else {
+          break;
+        };
+        if !covered.insert(h) {
+          break;
         }
-        let mut at = Some(c.head);
-        while let Some(h) = at {
-          let Some(x) = held.get(&h).filter(|x| (x.member, x.log) == *key) else {
-            break;
-          };
-          let by = through.entry(h).or_default();
-          if by.contains(&i) {
-            break;
-          }
-          by.push(i);
-          covered.insert(h);
-          at = x.prev;
-        }
+        at = x.prev;
       }
     }
     let mut order: Vec<(u64, RecordHash)> = Vec::new();
@@ -469,37 +447,13 @@ pub fn view_with(
           // one it is disowned; where one is not held, it stands and its
           // log's acts do not count yet.
           state.insert(hash, true);
-          // Owned through a device that holds it: one the current key
-          // delegates, or one a replaced key did, within the pins of the
-          // rotation that replaced it.
-          let mut fit = Fit::Out;
-          for &i in through.get(&hash).into_iter().flatten() {
-            for hold in &log.devices[i].holds {
-              let one = match hold {
-                Hold::Live => Fit::In,
-                Hold::Until(sets) => placed.fit_all(&key, &hash, sets),
-              };
-              fit = match (fit, one) {
-                (Fit::In, _) | (_, Fit::In) => Fit::In,
-                (Fit::Unplaced, _) | (_, Fit::Unplaced) => Fit::Unplaced,
-                _ => Fit::Out,
-              };
-            }
-          }
-          let fit = fit.and(placed.fit_all(&key, &hash, &own));
-          // A disputed key: past the pins of what ended it, disowned, a
-          // withdrawal still counting.
-          let dispute = if member.key_conflict {
-            placed.fit_all(&key, &hash, &member.dispute)
-          } else {
-            Fit::In
-          };
-          let how = match (fit, dispute) {
-            (Fit::Out, _) => Own::Disowned,
-            (Fit::Unplaced, _) => Own::Paused,
-            (Fit::In, Fit::Out) => Own::Disputed,
-            (Fit::In, Fit::Unplaced) => Own::DisputePaused,
-            (Fit::In, Fit::In) => Own::Owned,
+          // The member's own pins never hide (envelope §7, rule 5): past
+          // one it is disowned; where one is not held, it stands and its
+          // log's acts do not count yet.
+          let how = match placed.fit_all(&key, &hash, &own) {
+            Fit::In => Own::Owned,
+            Fit::Unplaced => Own::Paused,
+            Fit::Out => Own::Disowned,
           };
           standing.push((hash, how));
         }
@@ -528,8 +482,7 @@ pub fn view_with(
         hash,
         Marks {
           forked: forks_at.is_some_and(|s| h.seq >= s),
-          disowned: matches!(own, Own::Disowned | Own::Disputed),
-          disputed: own == Own::Disputed,
+          disowned: own == Own::Disowned,
           newer: !known || h.epoch != 0,
           content: Content::Shown,
           act: None,
@@ -549,15 +502,12 @@ pub fn view_with(
     }
     let m = &marks[hash];
     let key = (h.member, h.log);
-    // In the disputed part a withdrawal still counts (hiding can be
-    // undone, showing cannot), and nothing else does.
     let own = owned[hash];
-    let hides = h.kind == kind::WITHDRAW && !m.newer;
-    let mark = if own == Own::Disowned || (own == Own::Disputed && !hides) {
+    let mark = if own == Own::Disowned {
       ActMark::Disowned
     } else if m.newer {
       ActMark::Unknown
-    } else if own == Own::Paused || (own == Own::DisputePaused && !hides) {
+    } else if own == Own::Paused {
       ActMark::Unplaced
     } else if h.kind == kind::WITHDRAW {
       // The author's, checked against `member`, never `log`.

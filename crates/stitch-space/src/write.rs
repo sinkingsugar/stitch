@@ -6,7 +6,7 @@
 //!
 //! Pins are the part that is easy to get wrong: `View::pins` gives, for a
 //! member, the tip of each log as this node's view has it, which is what
-//! a removal, a departure, a rotation, a demotion and the first
+//! a removal, a departure, a demotion and the first
 //! admission's `solo_pins` state.
 
 use stitch_sig::{Hash, KeyBundle, KeyId, SecretBundle};
@@ -14,12 +14,13 @@ use stitch_sig::{Hash, KeyBundle, KeyId, SecretBundle};
 use crate::envelope::{Checkpoint, CheckpointBody, Header, HeaderError, PayloadRef, kind};
 use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 use crate::statement::{
-  Admin, Admission, Authority, Body, Delegation, Departure, DeviceReason, DeviceRevocation,
-  KeyRotation, Pins, Removal, RemovalReason, Route, Signed, VERSION, Visibility,
+  Admin, Admission, Authority, Body, Delegation, Departure, DeviceReason, DeviceRevocation, Pins,
+  Removal, RemovalReason, Route, Signed, VERSION, Visibility,
 };
 use crate::view::View;
 
-/// Who signs: a member of a space, with the bundle they sign with now.
+/// Who signs: a member of a space, with their key bundle (one in a space,
+/// for good).
 #[derive(Clone, Copy, Debug)]
 pub struct Signer<'k> {
   pub space: SpaceId,
@@ -30,19 +31,14 @@ pub struct Signer<'k> {
 }
 
 impl<'k> Signer<'k> {
-  /// The member `first_bundle` makes in `space`, signing with it.
-  pub fn first(space: SpaceId, first_bundle: &'k SecretBundle, issued_at: i64) -> Signer<'k> {
+  /// The member `key` makes in `space`.
+  pub fn new(space: SpaceId, key: &'k SecretBundle, issued_at: i64) -> Signer<'k> {
     Signer {
       space,
-      member: MemberId::derive(&space, first_bundle.public()),
-      key: first_bundle,
+      member: MemberId::derive(&space, key.public()),
+      key,
       issued_at,
     }
-  }
-
-  /// A member who rotated: the same ID, the current bundle.
-  pub fn with_key(self, key: &'k SecretBundle) -> Signer<'k> {
-    Signer { key, ..self }
   }
 
   fn key_id(&self) -> KeyId {
@@ -54,8 +50,7 @@ impl<'k> Signer<'k> {
     Signed::sign(self.key, body)
   }
 
-  /// This member as an authority entry lists them: with the bundle they
-  /// sign with.
+  /// This member as an authority entry lists them.
   pub fn admin(&self) -> Admin {
     Admin {
       member: self.member,
@@ -132,9 +127,7 @@ impl<'k> Signer<'k> {
   }
 
   /// This member leaving by their own word: past `pins`
-  /// (`View::own_pins`) what they wrote is disowned. Signed by the
-  /// current bundle: by one since replaced it is no departure, and
-  /// disputes the key.
+  /// (`View::own_pins`) what they wrote is disowned.
   pub fn departure(&self, authority: Hash, pins: Pins) -> Departure {
     Departure {
       version: VERSION,
@@ -161,8 +154,7 @@ impl<'k> Signer<'k> {
     }
   }
 
-  /// Ends `log`: past `pin` its entries are disowned (none: all). Read
-  /// from the current bundle only.
+  /// Ends `log`: past `pin` its entries are disowned (none: all).
   pub fn revocation(
     &self,
     authority: Hash,
@@ -181,36 +173,6 @@ impl<'k> Signer<'k> {
       issued_at: self.issued_at,
       signer: self.key_id(),
     }
-  }
-
-  /// This member's next bundle, signed by the current one and by `new`.
-  /// `rotation_seq` is 1 for the first rotation. `pins` are how far each
-  /// of this member's logs is still owned (`View::own_pins`): they are
-  /// the old bundle's last word. Its revocations are not read afterwards,
-  /// and what it delegated is owned up to them unless the new bundle
-  /// delegates the device again.
-  pub fn rotation(
-    &self,
-    authority: Hash,
-    new: &SecretBundle,
-    rotation_seq: u64,
-    pins: Pins,
-  ) -> Signed {
-    Signed::sign_rotation(
-      self.key,
-      new,
-      &KeyRotation {
-        version: VERSION,
-        space: self.space,
-        member: self.member,
-        prev_key: self.key_id(),
-        new_bundle: new.public().clone(),
-        rotation_seq,
-        pins,
-        authority,
-        issued_at: self.issued_at,
-      },
-    )
   }
 }
 
@@ -395,10 +357,8 @@ impl View {
     self.pins_while(member, |_| true)
   }
 
-  /// The pins a member states of their own logs (a rotation, a
-  /// departure): as `pins`, and no further than what they still own. A
-  /// rotation's pins are all that remains of the revocations its old key
-  /// signed (envelope §7, rule 5), so they must not reach past them.
+  /// The pins a member states of their own logs (a departure): as
+  /// `pins`, and no further than what they still own.
   pub fn own_pins(&self, member: &MemberId) -> Pins {
     self.pins_while(member, |hash| !self.marks[hash].disowned)
   }

@@ -143,12 +143,12 @@ impl World {
     MemberId::derive(&self.space, member_key.public())
   }
 
-  /// `key` signing as the member its own first bundle makes.
+  /// `key` signing as the member it makes.
   pub fn signer(&self, key: Key) -> Signer<'static> {
-    Signer::first(self.space, key, 0)
+    Signer::new(self.space, key, 0)
   }
 
-  /// `key` signing as `member`: a rotated key, or someone else's.
+  /// `key` signing as `member`: someone else's, for what must be refused.
   pub fn signer_as(&self, key: Key, member: MemberId) -> Signer<'static> {
     Signer {
       member,
@@ -190,7 +190,27 @@ impl World {
     self.signer(by).authority(parents, self.admins(admins))
   }
 
-  /// A new roster head: `admins` by their first bundles.
+  /// A statement of a kind no build knows yet, as a later one might sign
+  /// it: carried, with no effect.
+  pub fn unknown(&mut self, kind: u16, by: Key) -> Hash {
+    let body = self.fresh().to_vec();
+    let sig = by.sign("stitch/space-something-newer/1", &body);
+    self.push(Signed {
+      kind,
+      body,
+      sig,
+      endorsement: None,
+    })
+  }
+
+  /// A known kind in a version this build does not know.
+  pub fn newer_version(&mut self, by: Key) -> Hash {
+    let mut body = self.signer(by).delegation(LogId([7; 16]), by.public());
+    body.version = VERSION + 1;
+    self.push(Signed::sign(by, &body))
+  }
+
+  /// A new roster head: `admins` by their keys.
   pub fn authority(&mut self, by: Key, parents: &[Hash], admins: &[Key]) -> Hash {
     self.authority_with(by, parents, admins, |_| {})
   }
@@ -282,22 +302,6 @@ impl World {
   pub fn revoke(&mut self, member_key: Key, log: &LogW, pin: Option<RecordHash>) -> Hash {
     let s = self.signer_as(member_key, log.member);
     self.push(s.sign(&s.revocation(self.genesis, log.id, pin, DeviceReason::Lost)))
-  }
-
-  pub fn rotate(&mut self, member: MemberId, prev: Key, new: Key, rotation_seq: u64) -> Hash {
-    self.rotate_with(member, prev, new, rotation_seq, vec![])
-  }
-
-  pub fn rotate_with(
-    &mut self,
-    member: MemberId,
-    prev: Key,
-    new: Key,
-    rotation_seq: u64,
-    pins: Pins,
-  ) -> Hash {
-    let s = self.signer_as(prev, member);
-    self.push(s.rotation(self.genesis, new, rotation_seq, pins))
   }
 
   /// The same log as `log`, from the entry `at` on: a fork.

@@ -20,22 +20,16 @@ pub const VERSION: u32 = 1;
 /// lists when its signer is not one, or by the other admin of a frozen
 /// roster (a recovery).
 pub const AUTHORITY_ENDORSEMENT: &str = "stitch/space-authority-endorsement/1";
-/// The domain of a key rotation's second signature, by the new bundle
-/// (proof of possession).
-///
-/// identity-protocol-memory.md §1.2 names no domain for it; a separate one
-/// keeps it from being read as the old key's signature.
-pub const ROTATION_ENDORSEMENT: &str = "stitch/space-key-rotation-endorsement/1";
-
-/// What a statement is, which is also its signing domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// What a statement is, to this build. On the wire a kind is a number
+/// (`Signed::kind`), so that a kind a later build adds is carried by this
+/// one, with no effect, instead of making what holds it unreadable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
   Authority,
   /// A re-issue batch: not signed itself, the authority entry naming its
   /// hash covers it.
   Batch,
   Admission,
-  KeyRotation,
   Removal,
   Departure,
   Delegation,
@@ -44,12 +38,42 @@ pub enum Kind {
 }
 
 impl Kind {
+  /// The number on the wire. Never reused.
+  pub const fn code(self) -> u16 {
+    match self {
+      Kind::Authority => 1,
+      Kind::Batch => 2,
+      Kind::Admission => 3,
+      Kind::Removal => 4,
+      Kind::Departure => 5,
+      Kind::Delegation => 6,
+      Kind::DeviceRevocation => 7,
+      Kind::Route => 8,
+    }
+  }
+
+  /// The kind of a number, if this build knows it.
+  pub fn of(code: u16) -> Option<Kind> {
+    [
+      Kind::Authority,
+      Kind::Batch,
+      Kind::Admission,
+      Kind::Removal,
+      Kind::Departure,
+      Kind::Delegation,
+      Kind::DeviceRevocation,
+      Kind::Route,
+    ]
+    .into_iter()
+    .find(|k| k.code() == code)
+  }
+
+  /// The domain its signatures are made under.
   pub fn domain(self) -> &'static str {
     match self {
       Kind::Authority => "stitch/space-authority/1",
       Kind::Batch => "stitch/space-reissued/1",
       Kind::Admission => "stitch/space-admission/1",
-      Kind::KeyRotation => "stitch/space-key-rotation/1",
       Kind::Removal => "stitch/space-removal/1",
       Kind::Departure => "stitch/space-departure/1",
       Kind::Delegation => "stitch/space-delegation/1",
@@ -70,8 +94,8 @@ pub trait Body: Serialize + DeserializeOwned {
 /// named keeps nothing.
 pub type Pins = Vec<(LogId, RecordHash)>;
 
-/// One admin in an authority entry: the member and the bundle they sign
-/// with (a bundle of the member's own key chain).
+/// One admin in an authority entry: the member and their key bundle (the
+/// one their ID derives from).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Admin {
   pub member: MemberId,
@@ -180,25 +204,6 @@ pub struct Admission {
   pub signer: KeyId,
 }
 
-/// A member's next bundle, signed by the one before and (the endorsement)
-/// by the new one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeyRotation {
-  pub version: u32,
-  pub space: SpaceId,
-  pub member: MemberId,
-  pub prev_key: KeyId,
-  pub new_bundle: KeyBundle,
-  /// 1 for the first rotation.
-  pub rotation_seq: u64,
-  /// The tips of the logs the bundle before delegated: on one the new
-  /// bundle does not delegate again, entries past its pin are disowned
-  /// (a log not named: every entry).
-  pub pins: Pins,
-  pub authority: Hash,
-  pub issued_at: i64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemovalReason {
   Left,
@@ -297,28 +302,32 @@ macro_rules! body {
 body!(Authority, Kind::Authority);
 body!(ReissuedBatch, Kind::Batch);
 body!(Admission, Kind::Admission);
-body!(KeyRotation, Kind::KeyRotation);
 body!(Removal, Kind::Removal);
 body!(Departure, Kind::Departure);
 body!(Delegation, Kind::Delegation);
 body!(DeviceRevocation, Kind::DeviceRevocation);
 body!(Route, Kind::Route);
 
-/// A statement as carried: its kind, the body's exact bytes, the
-/// signatures (an authority entry's or a key rotation's second one too).
+/// A statement as carried: its kind (a number: `Kind::code`), the body's
+/// exact bytes, the signatures (an authority entry's second one too). One
+/// of a kind this build does not know decodes all the same, and is kept
+/// and passed on exactly as it came.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signed {
-  pub kind: Kind,
+  pub kind: u16,
   pub body: Vec<u8>,
   pub sig: DualSignature,
   pub endorsement: Option<DualSignature>,
 }
 
-/// The hash of a body of a kind: `blake3(domain ‖ 0 ‖ body)`.
-pub fn hash_of(kind: Kind, body: &[u8]) -> Hash {
-  let mut h = blake3::Hasher::new();
-  h.update(kind.domain().as_bytes());
-  h.update(&[0]);
+/// The hash of a body of a kind:
+/// `blake3::derive_key("stitch space statement 1", kind ‖ body)`, the kind
+/// as two little-endian bytes. By the number and not by the kind's
+/// signing domain, so that a build that does not know a kind names its
+/// statements as one that does.
+pub fn hash_of(kind: u16, body: &[u8]) -> Hash {
+  let mut h = blake3::Hasher::new_derive_key("stitch space statement 1");
+  h.update(&kind.to_le_bytes());
   h.update(body);
   Hash(*h.finalize().as_bytes())
 }
@@ -329,7 +338,7 @@ impl Signed {
     let bytes = postcard::to_stdvec(body).expect("a statement serializes");
     let sig = secret.sign(B::KIND.domain(), &bytes);
     Signed {
-      kind: B::KIND,
+      kind: B::KIND.code(),
       body: bytes,
       sig,
       endorsement: None,
@@ -343,17 +352,10 @@ impl Signed {
     s
   }
 
-  /// A key rotation: signed by the bundle before, endorsed by the new one.
-  pub fn sign_rotation(prev: &SecretBundle, new: &SecretBundle, body: &KeyRotation) -> Signed {
-    let mut s = Signed::sign(prev, body);
-    s.endorsement = Some(new.sign(ROTATION_ENDORSEMENT, &s.body));
-    s
-  }
-
   /// A re-issue batch, as carried: unsigned (its entry names its hash).
   pub fn batch(batch: &ReissuedBatch) -> Signed {
     Signed {
-      kind: Kind::Batch,
+      kind: Kind::Batch.code(),
       body: postcard::to_stdvec(batch).expect("a batch serializes"),
       sig: DualSignature {
         ed25519: vec![],
@@ -378,9 +380,14 @@ impl Signed {
     hash_of(self.kind, &self.body)
   }
 
+  /// Its kind, if this build knows it.
+  pub fn kind(&self) -> Option<Kind> {
+    Kind::of(self.kind)
+  }
+
   /// The body, if it is of kind `B` and decodes exactly.
   pub fn decode<B: Body>(&self) -> Result<B, String> {
-    if self.kind != B::KIND {
+    if self.kind != B::KIND.code() {
       return Err(format!("not a {:?} statement", B::KIND));
     }
     decode_exact(&self.body)
@@ -446,8 +453,8 @@ mod tests {
     trailing.body.push(0);
     assert!(trailing.decode::<Authority>().is_err());
     assert_ne!(
-      hash_of(Kind::Authority, &g.body),
-      hash_of(Kind::Admission, &g.body)
+      hash_of(Kind::Authority.code(), &g.body),
+      hash_of(Kind::Admission.code(), &g.body)
     );
   }
 
@@ -457,7 +464,6 @@ mod tests {
       Kind::Authority,
       Kind::Batch,
       Kind::Admission,
-      Kind::KeyRotation,
       Kind::Removal,
       Kind::Departure,
       Kind::Delegation,
@@ -465,11 +471,7 @@ mod tests {
       Kind::Route,
     ];
     let mut domains: Vec<_> = kinds.iter().map(|k| k.domain()).collect();
-    domains.extend([
-      AUTHORITY_ENDORSEMENT,
-      ROTATION_ENDORSEMENT,
-      crate::envelope::CHECKPOINT_DOMAIN,
-    ]);
+    domains.extend([AUTHORITY_ENDORSEMENT, crate::envelope::CHECKPOINT_DOMAIN]);
     let n = domains.len();
     domains.sort();
     domains.dedup();

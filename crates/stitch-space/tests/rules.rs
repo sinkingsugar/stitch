@@ -230,109 +230,22 @@ fn an_admin_cannot_act_as_another_member() {
     ..w.authority_body(a, &[g], &[])
   };
   let listed = w.push(Signed::sign(a, &body));
-  // A rotation of B's key signed by the admin: not B's.
-  let rotated = w.rotate(b_id, a, key(3), 1);
+  // A revocation of B's log and a departure of B, signed by the admin:
+  // not B's.
+  let revoked = w.revoke(a, &b_log, None);
+  let left = w.depart(a, b_id, g, vec![]);
   let v = w.view();
   assert!(!v.roster.logs.contains_key(&(b_id, fake.id)));
   assert_eq!(v.waiting[&spoof], Waiting::Delegation);
   assert_eq!(v.waiting[&hide], Waiting::Delegation);
   assert_eq!(act(&v, &own), ActMark::NotAuthor);
   assert_eq!(v.marks[&post].content, Content::Shown);
-  assert!(v.roster.rejected[&listed].contains("key chain"));
+  assert!(v.roster.rejected[&listed].contains("that member's key"));
+  assert!(v.roster.rejected.contains_key(&revoked) && v.roster.rejected.contains_key(&left));
+  assert!(!v.marks[&post].disowned);
+  assert_eq!(v.roster.members[&b_id].status, Status::Member);
   assert!(!v.roster.knows(&listed));
   assert_eq!(v.roster.members[&b_id].key.key_id(), b.key_id());
-  let _ = rotated;
-}
-
-#[test]
-fn a_rotation_needs_the_old_key_and_the_new_and_hides_nothing() {
-  let (a, b, b2) = (key(0), key(1), key(4));
-  let mut w = World::new(a);
-  let g = w.genesis;
-  let b_id = w.admit(a, g, b, 1, false);
-  let mut log = w.delegate(b, b_id, key(8));
-  let post = w.post(&mut log, g);
-  let hide = w.act(&mut log, g, kind::WITHDRAW, post);
-  let pin = log.pin();
-  let late = w.post(&mut log, g);
-  w.checkpoint(&log);
-  // Signed by the old key alone (no proof of possession of the new).
-  let at = w.items.len();
-  w.rotate_with(b_id, b, b2, 1, vec![pin]);
-  let Item::S(full) = w.items[at].clone() else {
-    unreachable!()
-  };
-  let mut half = full.clone();
-  half.endorsement = None;
-  w.items[at] = Item::S(half);
-  let v = w.view();
-  assert_eq!(v.roster.members[&b_id].key.key_id(), b.key_id());
-  assert!(stands(&v, &late) && !v.marks[&late].disowned);
-  assert!(v.roster.logs[&(b_id, log.id)].current);
-  // Signed by both: B's bundle is the new one. The log the old one
-  // delegated stands; past the rotation's pin it is disowned, and no
-  // connection is served by it, until the new bundle delegates it again.
-  w.items[at] = Item::S(full);
-  let v = w.view();
-  assert_eq!(v.roster.members[&b_id].key.key_id(), b2.key_id());
-  assert!(v.roster.members[&b_id].active);
-  assert!(!v.roster.logs[&(b_id, log.id)].current);
-  assert!(stands(&v, &post) && !v.marks[&post].disowned);
-  assert_eq!(act(&v, &hide), ActMark::Counts);
-  assert!(stands(&v, &late) && v.marks[&late].disowned);
-  let at = w.items.len();
-  w.redelegate(b2, &log, log.device);
-  let v = w.view();
-  assert!(v.roster.logs[&(b_id, log.id)].current);
-  assert!(!v.marks[&late].disowned);
-  w.items.truncate(at);
-  // The old key still delegates (a member's keys hide nothing), and what
-  // it delegates after the rotation is disowned whole: it speaks, and
-  // does not act.
-  let mut stolen = w.delegate(b, b_id, key(9));
-  let s0 = w.post(&mut stolen, g);
-  let s1 = w.act(&mut stolen, g, kind::WITHDRAW, late);
-  w.checkpoint(&stolen);
-  let v = w.view();
-  assert!(stands(&v, &s0) && v.marks[&s0].disowned);
-  assert_eq!(act(&v, &s1), ActMark::Disowned);
-  assert_eq!(v.marks[&late].content, Content::Shown);
-  // A key rotated away has had its last word: its revocation is not
-  // read (the rotation's pins carried what it had revoked), while the
-  // new key's is.
-  w.revoke(b, &log, None);
-  let v = w.view();
-  assert!(!v.marks[&post].disowned);
-  assert_eq!(act(&v, &hide), ActMark::Counts);
-  let at = w.items.len();
-  w.revoke(b2, &log, None);
-  assert!(w.view().marks[&post].disowned);
-  w.items.truncate(at);
-  // A second rotation of the first key to another bundle: the key is
-  // disputed. The member is inactive; everything stands; what is within
-  // the pins of both rotations is as it was, and past them a withdrawal
-  // still counts and nothing else does.
-  let mut b_log = w.delegate(b2, b_id, key(10));
-  let later = w.post(&mut b_log, g);
-  let hides = w.act(&mut b_log, g, kind::WITHDRAW, later);
-  let names = w.act(&mut b_log, g, kind::DESIGNATE, later);
-  w.checkpoint(&b_log);
-  w.rotate_with(b_id, b, key(5), 1, vec![pin]);
-  let v = w.view();
-  let m = &v.roster.members[&b_id];
-  assert!(m.key_conflict && !m.active);
-  assert_eq!(m.key.key_id(), b.key_id());
-  assert!(stands(&v, &post) && stands(&v, &late) && stands(&v, &s0));
-  assert!(!v.marks[&post].disowned && !v.marks[&post].disputed);
-  assert_eq!(act(&v, &hide), ActMark::Counts);
-  assert!(v.marks[&later].disowned && v.marks[&later].disputed);
-  assert_eq!(act(&v, &hides), ActMark::Counts);
-  assert!(withdrawn(&v, &later));
-  assert_eq!(act(&v, &names), ActMark::Disowned);
-  // A revocation by either claimant is not read.
-  w.revoke(b2, &log, None);
-  w.revoke(key(5), &log, None);
-  assert!(!w.view().marks[&post].disowned);
 }
 
 // ---- disowned entries speak and do not act -----------------------------
@@ -876,7 +789,7 @@ fn bounds_come_first_and_fail_closed() {
   let other = World::new(key(5));
   let roster = evaluate(&other.space, &statements).unwrap();
   assert!(roster.members.is_empty() && roster.heads.is_empty());
-  assert!(statements.iter().all(|s| s.kind != Kind::Route));
+  assert!(statements.iter().all(|s| s.kind() != Some(Kind::Route)));
 }
 
 // ---- a member's own devices and keys ----------------------------------
@@ -901,50 +814,6 @@ fn a_log_of_two_devices_is_both_s_and_forks_where_they_part() {
   assert!(!v.marks[&t.entries[0]].forked);
   // What a writer pins of a forked log: the last entry before the fork.
   assert_eq!(v.pins(&t.b_id), vec![(t.log.id, t.entries[0])]);
-}
-
-#[test]
-fn a_rotation_s_pins_bound_only_the_logs_its_old_bundle_delegated() {
-  let (a, k0, k1, k2) = (key(0), key(1), key(4), key(5));
-  let mut w = World::new(a);
-  let g = w.genesis;
-  let id = w.admit(a, g, k0, 1, false);
-  let mut old = w.delegate(k0, id, key(8));
-  let o0 = w.post(&mut old, g);
-  let pin = old.pin();
-  let o1 = w.post(&mut old, g);
-  w.checkpoint(&old);
-  w.rotate_with(id, k0, k1, 1, vec![pin]);
-  let mut mid = w.delegate(k1, id, key(9));
-  let m0 = w.post(&mut mid, g);
-  w.checkpoint(&mid);
-  // The second rotation names the second log only, and need not restate
-  // the first's pin.
-  w.rotate_with(id, k1, k2, 2, vec![mid.pin()]);
-  let m1 = w.post(&mut mid, g);
-  w.checkpoint(&mid);
-  let v = w.view();
-  let m = &v.roster.members[&id];
-  assert!(m.active && !m.key_conflict);
-  assert_eq!(m.key.key_id(), k2.key_id());
-  assert!([o0, o1, m0, m1].iter().all(|h| stands(&v, h)));
-  let disowned: Vec<bool> = [o0, o1, m0, m1]
-    .iter()
-    .map(|h| v.marks[h].disowned)
-    .collect();
-  assert_eq!(disowned, [false, true, false, true]);
-  // The pin of a rotation not held: nothing hidden, acts paused.
-  let mut w2 = World::new(a);
-  let g = w2.genesis;
-  let id = w2.admit(a, g, k0, 1, false);
-  let mut log = w2.delegate(k0, id, key(8));
-  let p = w2.post(&mut log, g);
-  let hide = w2.act(&mut log, g, kind::WITHDRAW, p);
-  w2.checkpoint(&log);
-  w2.rotate_with(id, k0, k1, 1, vec![(log.id, RecordHash([3; 32]))]);
-  let v = w2.view();
-  assert!(stands(&v, &p) && !v.marks[&p].disowned);
-  assert_eq!(act(&v, &hide), ActMark::Unplaced);
 }
 
 // ---- the writer -----------------------------------------------------------
@@ -990,4 +859,72 @@ fn the_writer_makes_only_what_every_node_takes() {
   assert_eq!(again, log);
   let next = again.erase(g, first.hash).unwrap();
   assert_eq!(next.header.seq, 2);
+}
+
+// ---- what a later build adds ------------------------------------------
+
+#[test]
+fn a_statement_of_a_kind_not_known_is_carried_and_changes_nothing() {
+  let mut t = trio(2);
+  let g = t.w.genesis;
+  t.w.remove(t.a, g, t.b_id, vec![(t.log.id, t.entries[0])]);
+  let before = t.w.view();
+  assert!(before.roster.newer.is_empty());
+  let at = t.w.items.len();
+  let odd = t.w.unknown(900, t.b);
+  let odder = t.w.unknown(u16::MAX, key(7));
+  let later = t.w.newer_version(t.b);
+  let mut after = t.w.view();
+  assert_eq!(
+    after.roster.newer,
+    [odd, odder, later].into_iter().collect()
+  );
+  assert!(!after.roster.rejected.contains_key(&odd));
+  after.roster.newer.clear();
+  assert!(after == before, "no effect on the roster or the view");
+  // It is kept and passed on byte for byte, and named as a build that
+  // knows the kind would name it.
+  for item in &t.w.items[at..] {
+    let Item::S(s) = item else { unreachable!() };
+    let bytes = s.to_bytes();
+    let back = Signed::from_bytes(&bytes).unwrap();
+    assert_eq!(&back, s);
+    assert_eq!(back.to_bytes(), bytes);
+    assert_eq!(back.hash(), s.hash());
+  }
+  let Item::S(s) = &t.w.items[at] else {
+    unreachable!()
+  };
+  assert_eq!((s.kind, s.kind()), (900, None));
+  // It counts against the bounds like any other.
+  let statements: Vec<Signed> = t
+    .w
+    .items
+    .iter()
+    .filter_map(|i| match i {
+      Item::S(s) => Some(s.clone()),
+      _ => None,
+    })
+    .collect();
+  let tight = Limits {
+    statements: statements.len() - 1,
+    ..Limits::LOCAL
+  };
+  let mut cache = stitch_space::Cache::default();
+  assert!(evaluate_with(&t.w.space, &statements, &mut cache, &tight).is_err());
+  // A known kind is not passed off under another number: the number is
+  // in the hash, and the signature is under the kind's own domain.
+  let Item::S(removal) = t.w.items[at - 1].clone() else {
+    unreachable!()
+  };
+  let mut renumbered = removal.clone();
+  renumbered.kind = Kind::Departure.code();
+  assert_ne!(renumbered.hash(), removal.hash());
+  t.w.push(renumbered);
+  let mut v = t.w.view();
+  v.roster.newer.clear();
+  v.roster.rejected.clear();
+  let mut plain = before.clone();
+  plain.roster.rejected.clear();
+  assert!(v == plain);
 }
