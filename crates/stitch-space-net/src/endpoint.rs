@@ -288,7 +288,14 @@ impl std::fmt::Debug for SpaceProtocolHandler {
 
 impl ProtocolHandler for SpaceProtocolHandler {
   async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
-    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+    // Cap concurrent unauthenticated connections and time-bound `accept_bi`
+    // so a peer that opens no stream cannot park a task forever (Finding 3).
+    let Some(unauth_permit) = self.manager.auth_guard.try_acquire_unauth_conn() else {
+      conn.close(6u32.into(), b"busy");
+      return Ok(());
+    };
+    let Ok(Ok((mut send, mut recv))) = timeout(HANDSHAKE_TIME, conn.accept_bi()).await else {
+      conn.close(2u32.into(), b"handshake timeout");
       return Ok(());
     };
     let auth = match timeout(
@@ -303,6 +310,8 @@ impl ProtocolHandler for SpaceProtocolHandler {
         return Ok(());
       }
     };
+    // Authenticated: release the unauthenticated connection slot immediately.
+    drop(unauth_permit);
     self.manager.register_connection(&auth, conn.clone(), false);
 
     while let Ok((mut s, mut r)) = conn.accept_bi().await {
@@ -335,6 +344,10 @@ impl std::fmt::Debug for SpaceJoinProtocolHandler {
 
 impl ProtocolHandler for SpaceJoinProtocolHandler {
   async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+    let Some(_unauth_permit) = self.manager.auth_guard.try_acquire_unauth_conn() else {
+      conn.close(6u32.into(), b"busy");
+      return Ok(());
+    };
     let _ = handle_join(conn, self.local_ep, self.manager.clone()).await;
     Ok(())
   }

@@ -49,7 +49,7 @@ const MAX_ACTIVE_INVITES_PER_SPACE: usize = 64;
 const MAX_JOIN_STATEMENT_PAGES: usize = 512;
 pub const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const JOIN_STEP_TIME: Duration = Duration::from_secs(15);
-/// A person has to notice, compare the words and answer.
+/// A person has to notice, compare the words, and answer.
 pub const JOIN_APPROVAL_TIME: Duration = Duration::from_secs(600);
 
 type HmacSha256 = Hmac<Sha256>;
@@ -113,7 +113,23 @@ pub(crate) struct ActiveInvite {
   pub secret: [u8; 32],
   pub expires: Instant,
   pub failures: u32,
+  /// Ensures at most ONE approval prompt is ever in flight per invitation.
+  pub in_flight: bool,
   pub approver: JoinApprover,
+}
+
+/// RAII guard clearing `ActiveInvite::in_flight` if a join aborts before
+/// consumption.
+struct InviteLease {
+  manager: Arc<SpaceManager>,
+  space: SpaceId,
+  secret: [u8; 32],
+}
+
+impl Drop for InviteLease {
+  fn drop(&mut self) {
+    self.manager.invites.release(&self.space, &self.secret);
+  }
 }
 
 /// Supports multiple concurrent active invitations per space (Finding 9).
@@ -134,9 +150,10 @@ impl InviteRegistry {
     list.push(invite);
   }
 
-  /// Find the specific active invitation whose secret and intended kind match
-  /// `hello_tag` (Findings 5 & 8).
-  pub(crate) fn find_matching(
+  /// Atomically claim the specific active invitation whose secret and intended
+  /// kind match `hello_tag`, marking `in_flight = true` so a single invite can
+  /// never raise multiple simultaneous approval prompts.
+  pub(crate) fn claim_matching(
     &self,
     space: &SpaceId,
     kind: MemberKind,
@@ -147,15 +164,27 @@ impl InviteRegistry {
     let now = Instant::now();
     let list = map.get_mut(space)?;
     list.retain(|i| now < i.expires && i.failures < MAX_ATTEMPTS);
-    list
-      .iter()
-      .find(|inv| {
-        inv.kind == kind && {
-          let k = derive_mac_key(&inv.secret);
-          verify_tag(&k, b"hello", hello_input, hello_tag)
+    for inv in list.iter_mut() {
+      if !inv.in_flight && inv.kind == kind {
+        let k = derive_mac_key(&inv.secret);
+        if verify_tag(&k, b"hello", hello_input, hello_tag) {
+          inv.in_flight = true;
+          return Some(inv.clone());
         }
-      })
-      .cloned()
+      }
+    }
+    None
+  }
+
+  pub(crate) fn release(&self, space: &SpaceId, secret: &[u8; 32]) {
+    let mut map = self.inner.lock().expect("lock");
+    if let Some(list) = map.get_mut(space) {
+      for inv in list.iter_mut() {
+        if inv.secret == *secret {
+          inv.in_flight = false;
+        }
+      }
+    }
   }
 
   pub(crate) fn record_failure(&self, space: &SpaceId, secret: &[u8; 32]) {
@@ -450,6 +479,7 @@ pub fn create_invite_for_kind(
     secret,
     expires: Instant::now() + ttl,
     failures: 0,
+    in_flight: false,
     approver,
   });
 
@@ -544,10 +574,15 @@ pub async fn handle_join(
   );
   let Some(invite) = manager
     .invites
-    .find_matching(&space, member_kind, &hello_input, &hello_tag)
+    .claim_matching(&space, member_kind, &hello_input, &hello_tag)
   else {
     manager.auth_guard.record_failure(joiner_ep);
     return refuse_join(&conn, &mut send, "invalid or expired invitation").await;
+  };
+  let _lease = InviteLease {
+    manager: manager.clone(),
+    space,
+    secret: invite.secret,
   };
   let Ok(entry) = manager.space_entry(&space) else {
     return refuse_join(&conn, &mut send, "invalid or expired invitation").await;
