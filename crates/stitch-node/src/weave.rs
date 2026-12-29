@@ -1304,6 +1304,9 @@ pub(crate) const MAX_SPAWN_DEPTH: usize = 6;
 /// part of it, 0.35.
 const SAME_GOAL: f64 = 0.8;
 
+/// How many times at most a goal is handed on, node to node (A, B, C).
+const MAX_GOAL_HOPS: usize = 2;
+
 /// A goal's words, lowercased, for `same_goal`.
 fn goal_words(goal: &str) -> std::collections::BTreeSet<String> {
   goal
@@ -1349,6 +1352,76 @@ fn lineage_goals(s: &Shared, thread: &RecordId) -> Vec<(RecordId, Option<String>
     out.push((t, goal));
   }
   out
+}
+
+/// A thread of a spawn's lineage, as `handed_on` judges it.
+struct Ancestor {
+  thread: RecordId,
+  goal: Option<String>,
+  /// Where it started and where it runs now.
+  nodes: [String; 2],
+  /// Its record is held here.
+  here: bool,
+}
+
+/// Whether `goal` may be handed to a thread on `target` by the first thread
+/// of `lineage`, which runs on `me` (wherever it started). A goal nobody in
+/// the lineage has may go anywhere. The same goal, or nearly, goes only to
+/// another node, never back to one of a thread above that had it (a chat's
+/// or a distinct goal's node is not one), and `MAX_GOAL_HOPS` times at most.
+fn handed_on(lineage: &[Ancestor], goal: &str, me: &str, target: &str) -> Result<()> {
+  let same: Vec<(usize, &Ancestor)> = lineage
+    .iter()
+    .enumerate()
+    .filter(|(_, a)| a.goal.as_deref().is_some_and(|g| same_goal(goal, g)))
+    .collect();
+  let (Some((n, first)), Some(caller)) = (same.first(), lineage.first()) else {
+    return Ok(());
+  };
+  let thread = &caller.thread;
+  let refused = |why: String| {
+    Err(Error::Config(format!(
+      "refused: {why} Do it yourself, here, with your own tools. Spawn only for a separate part \
+       of it (a goal of its own). If you cannot do it here, end your turn with `Blocked:` and \
+       say why."
+    )))
+  };
+  if target == me {
+    let whose = if *n == 0 {
+      format!("your own goal (you are thread {thread})")
+    } else {
+      format!(
+        "the goal of thread {}, which spawned you or your spawner",
+        first.thread
+      )
+    };
+    return refused(format!(
+      "this goal is {whose}, nearly word for word. It was handed to you to do; only another \
+       node may be handed it, for work this one cannot do."
+    ));
+  }
+  if let Some((_, a)) = same
+    .iter()
+    .find(|(n, a)| *n > 0 && a.nodes.iter().any(|node| node == target))
+  {
+    return refused(format!(
+      "this goal already ran on {target} (thread {}); handing it back would loop.",
+      a.thread
+    ));
+  }
+  if same.len() > MAX_GOAL_HOPS {
+    return refused(format!(
+      "this goal has been handed on {MAX_GOAL_HOPS} times already."
+    ));
+  }
+  if let Some(a) = lineage.iter().skip(1).find(|a| !a.here) {
+    return refused(format!(
+      "thread {}, above you, is not held here (not synced yet, or deleted), so where this goal \
+       has been is not known.",
+      a.thread
+    ));
+  }
+  Ok(())
 }
 
 /// How an agent's spawn chose its thread's model (design §2.7, "Spawn
@@ -1540,31 +1613,32 @@ async fn reserved_asked(
 }
 
 /// Refuses a spawn (with tools) that hands `thread`'s own goal, or the
-/// goal of a thread above it, straight back down, or that goes deeper than
-/// `MAX_SPAWN_DEPTH` (design §2.7, "Delegation does not recurse"). One
-/// exception: a thread on a node that runs no programs (a phone) hands its
-/// goal to another node, which is how work for a machine gets there.
+/// goal of a thread above it, straight back down or round in a loop
+/// (`handed_on`), or that goes deeper than `MAX_SPAWN_DEPTH` (design §2.7,
+/// "Delegation does not recurse").
 fn redelegation(s: &Shared, thread: &RecordId, goal: &str, node: &str) -> Result<()> {
-  let lineage = lineage_goals(s, thread);
   let me = s.state().node.to_string();
-  let handing_on = node != me && !stitch_shell::CAN_SPAWN;
-  if !handing_on
-    && let Some((t, _)) = lineage
-      .iter()
-      .find(|(_, g)| g.as_deref().is_some_and(|g| same_goal(goal, g)))
-  {
-    let whose = if t == thread {
-      format!("your own goal (you are thread {thread})")
-    } else {
-      format!("the goal of thread {t}, which spawned you or your spawner")
-    };
-    return Err(Error::Config(format!(
-      "refused: this goal is {whose}, nearly word for word. It was handed to you to do: do it \
-       yourself, here, with your own tools. Spawn only for a separate part of it (a goal of \
-       its own), or for work another node must do. If you cannot do it here, end your turn \
-       with `Blocked:` and say why."
-    )));
-  }
+  let lineage: Vec<Ancestor> = lineage_goals(s, thread)
+    .into_iter()
+    .map(|(t, goal)| {
+      let started = t.node().to_owned();
+      let current = runner(s, &t, &started);
+      let here = s
+        .state()
+        .index
+        .lock()
+        .expect("index lock")
+        .record(&t)
+        .is_ok_and(|r| r.is_some());
+      Ancestor {
+        nodes: [started, current],
+        thread: t,
+        goal,
+        here,
+      }
+    })
+    .collect();
+  handed_on(&lineage, goal, &me, node)?;
   // The thread itself and those above it: its depth is one less.
   if lineage.len() > MAX_SPAWN_DEPTH {
     return Err(Error::Config(format!(
@@ -6022,6 +6096,52 @@ mod tests {
     assert_eq!(wait_max(Some(1e300)), Some(WAIT_MAX));
     assert_eq!(wait_max(Some(-1.0)), None);
     assert_eq!(wait_max(Some(f64::INFINITY)), None);
+  }
+
+  #[test]
+  fn a_goal_is_handed_to_another_node_and_never_round() {
+    let goal = "run the sandbox tests on this Mac and report";
+    let near = "run the sandbox tests on this Mac and report back";
+    let at = |started: &str, current: &str, goal: Option<&str>| Ancestor {
+      thread: format!("2026-01-01T120000Z-{started}-abcd")
+        .parse()
+        .unwrap(),
+      goal: goal.map(str::to_owned),
+      nodes: [started.into(), current.into()],
+      here: true,
+    };
+    let why = |l: &[Ancestor], me, to| handed_on(l, near, me, to).unwrap_err().to_string();
+    // The caller by where it runs (`b`), not where it started (`a`).
+    let one = [at("a", "b", Some(goal))];
+    assert!(why(&one, "b", "b").contains("your own goal"));
+    assert!(handed_on(&one, near, "b", "a").is_ok());
+    assert!(handed_on(&one, near, "b", "c").is_ok());
+    // A chat's node, or a distinct goal's, is no return.
+    let below = [
+      at("b", "b", Some(goal)),
+      at("c", "c", Some("release the app")),
+      at("d", "d", None),
+    ];
+    assert!(handed_on(&below, near, "b", "c").is_ok());
+    assert!(handed_on(&below, near, "b", "d").is_ok());
+    // A matching ancestor's, where it started or runs now.
+    let two = [at("b", "b", Some(goal)), at("a", "x", Some(goal))];
+    assert!(why(&two, "b", "a").contains("already ran on a"));
+    assert!(why(&two, "b", "x").contains("already ran on x"));
+    assert!(handed_on(&two, near, "b", "c").is_ok());
+    // A, B, C, and no further.
+    let three = [
+      at("c", "c", Some(goal)),
+      at("b", "b", Some(goal)),
+      at("a", "a", Some(goal)),
+    ];
+    assert!(why(&three, "c", "a").contains("already ran on a"));
+    assert!(why(&three, "c", "d").contains("handed on 2 times"));
+    // An ancestor not held: no handing on, other goals as ever.
+    let mut cut = [at("b", "b", Some(goal)), at("a", "a", None)];
+    cut[1].here = false;
+    assert!(why(&cut, "b", "c").contains("is not held here"));
+    assert!(handed_on(&cut, "check the screws", "b", "c").is_ok());
   }
 
   #[test]

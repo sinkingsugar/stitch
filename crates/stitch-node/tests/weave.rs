@@ -3522,6 +3522,75 @@ async fn a_spawned_thread_knows_itself_and_does_its_goal_itself() {
   node.wait().await.unwrap();
 }
 
+/// A thread hands its own goal to another node (issue n328: a Linux thread
+/// with macOS-only work was refused); the thread it starts there hands it
+/// neither back, reworded or not, nor straight down again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_goes_to_another_node_and_not_back() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let goal = "CHILD: run the sandbox tests on this Mac";
+  let near = "CHILD: run the sandbox tests on this Mac, please";
+  let (phone_node, mac_node, mut p, phone_sent, mac_sent) = keyed_pair(
+    &d,
+    vec![
+      (
+        "TALK",
+        vec![
+          tool_call("t1", "spawn", json!({"goal": goal})),
+          answer("On it."),
+          answer("Heard."),
+        ],
+      ),
+      (
+        "CHILD",
+        vec![
+          tool_call("c1", "spawn", json!({"node": "mac", "goal": near})),
+          answer("Handed to the Mac."),
+          answer("Heard."),
+        ],
+      ),
+    ],
+    vec![(
+      "CHILD",
+      vec![
+        tool_call("m1", "spawn", json!({"node": "phone", "goal": near})),
+        tool_call("m2", "spawn", json!({"node": "mac", "goal": goal})),
+        answer("Ran them here."),
+      ],
+    )],
+    false,
+  )
+  .await;
+  p.chat(&global_chat(None, "TALK: start it"), |_| None)
+    .await
+    .unwrap();
+  until("the phone child's two steps", || {
+    of(&phone_sent, "CHILD").len() >= 2
+  })
+  .await;
+  let handed = of(&phone_sent, "CHILD")[1]["messages"].to_string();
+  assert!(handed.contains("Spawned thread "), "{handed}");
+  until("the Mac child's three steps", || {
+    of(&mac_sent, "CHILD").len() >= 3
+  })
+  .await;
+  let steps = of(&mac_sent, "CHILD");
+  let back = steps[1]["messages"].to_string();
+  assert!(back.contains("already ran on phone"), "{back}");
+  let local = steps[2]["messages"].to_string();
+  assert!(
+    local.contains("refused: this goal is your own goal"),
+    "{local}"
+  );
+
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  let mut m = Client::connect(&d.join("mac")).await.unwrap();
+  m.request(&Request::Stop).await.unwrap();
+  mac_node.wait().await.unwrap();
+}
+
 /// The phone and the Mac, paired and running, each node's model answering
 /// from its own scripts (`keyed`).
 async fn keyed_pair(
