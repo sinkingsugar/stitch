@@ -16,7 +16,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{Bag, Item, Kept, Key, LogW, Reissue, World, key};
-use stitch_space::statement::Pins;
+use stitch_space::statement::{MemberKind, Pins};
 use stitch_space::{
   ActMark, Content, Hash, MemberId, RecordHash, Refused, Signed, Status, View, Waiting, kind,
 };
@@ -53,6 +53,8 @@ struct Mem {
   id: MemberId,
   seq: u64,
   can_act: bool,
+  /// A machine of the space, not a person.
+  node: bool,
   logs: Vec<usize>,
 }
 
@@ -85,6 +87,7 @@ impl Sim {
       id: w.founder,
       seq: 0,
       can_act: true,
+      node: false,
       logs: vec![],
     };
     let mut s = Sim {
@@ -253,10 +256,11 @@ impl Sim {
   }
 
   fn admit(&mut self, can_act: bool) -> Option<usize> {
-    if self.mems.len() >= 6 {
+    let people = self.mems.iter().filter(|m| !m.node).count();
+    if people >= 6 {
       return None;
     }
-    let who = key(self.mems.len());
+    let who = key(people);
     let by = if self.rng.chance(92) {
       self.admins[self.rng.below(self.admins.len())]
     } else {
@@ -282,10 +286,85 @@ impl Sim {
       id: self.w.id(who),
       seq: 1,
       can_act,
+      node: false,
       logs: vec![],
     });
     self.new_log(m);
     Some(m)
+  }
+
+  /// A machine of the space is admitted (docs/spaces.md §6a), with a log.
+  /// Now and then the admission says it may act, or a roster head lists
+  /// it as an admin: neither holds.
+  fn admit_node(&mut self) -> Option<usize> {
+    let n = self.mems.iter().filter(|m| m.node).count();
+    if n >= 2 {
+      return None;
+    }
+    let who = key(14 + n);
+    let kind = match self.rng.below(4) {
+      0 => MemberKind::Node {
+        storage: false,
+        compute: true,
+      },
+      1 => MemberKind::Unknown(9),
+      _ => MemberKind::Node {
+        storage: true,
+        compute: self.rng.chance(50),
+      },
+    };
+    let by = self.mems[self.admins[self.rng.below(self.admins.len())]].key;
+    let s = self.w.signer(by);
+    let mut adm = s.node_admission(self.head, who.public(), "machine", 1, kind);
+    adm.can_act = self.rng.chance(30);
+    let id = adm.member;
+    self.w.push(s.sign(&adm));
+    if self.solo.is_none() {
+      self
+        .wrote
+        .insert("a machine admitted while the founder is alone");
+    }
+    if self.rng.chance(40) {
+      let mut body = self
+        .w
+        .authority_body(by, &[self.head], &self.admin_keys(None));
+      body.admins.push(stitch_space::statement::Admin {
+        member: id,
+        bundle: who.public().clone(),
+      });
+      self.w.push(Signed::sign(by, &body));
+      self.wrote.insert("a machine listed as an admin");
+    }
+    let m = self.mems.len();
+    self.mems.push(Mem {
+      key: who,
+      id,
+      seq: 1,
+      can_act: false,
+      node: true,
+      logs: vec![],
+    });
+    self.new_log(m);
+    Some(m)
+  }
+
+  /// A machine in a space of one: it posts, the founder goes on erasing
+  /// their own alone, and the machine tries to accept an erasure the
+  /// founder asked for.
+  fn open_node(&mut self) {
+    let Some(m) = self.admit_node() else {
+      return;
+    };
+    let li = self.log_of(m);
+    self.post(li);
+    let mine = self.post(0);
+    let other = self.post(0);
+    self.act(0, kind::ERASE, mine);
+    self.act(0, kind::WITHDRAW, other);
+    self.w.checkpoint(&self.logs[0]);
+    self.act(li, kind::ERASE, other);
+    self.act(li, kind::DESIGNATE, mine);
+    self.w.checkpoint(&self.logs[li]);
   }
 
   fn reissues(&mut self, members: &[usize], source: bool) -> Vec<Reissue> {
@@ -323,7 +402,7 @@ impl Sim {
   fn change_admins(&mut self) {
     let by = self.admins[self.rng.below(self.admins.len())];
     let outside: Vec<usize> = (0..self.mems.len())
-      .filter(|m| !self.admins.contains(m))
+      .filter(|m| !self.admins.contains(m) && !self.mems[*m].node)
       .collect();
     let head = self.head;
     if !outside.is_empty() && (self.admins.len() < 2 || self.rng.chance(60)) {
@@ -337,7 +416,9 @@ impl Sim {
       let pins = self.pins(m);
       let (id, stated) = (self.mems[m].id, self.rng.chance(75));
       let batch = if self.rng.chance(50) {
-        let everyone: Vec<usize> = (0..self.mems.len()).collect();
+        let everyone: Vec<usize> = (0..self.mems.len())
+          .filter(|m| !self.mems[*m].node)
+          .collect();
         let source = self.rng.chance(60);
         let items = self.reissues(&everyone, source);
         Some(self.w.batch(&items))
@@ -564,8 +645,8 @@ impl Sim {
       89..=91 => self.mutual_removal(),
       92..=94 => {
         // `can_act` given or taken by an admission.
-        if self.mems.len() > 1 {
-          let m = 1 + self.rng.below(self.mems.len() - 1);
+        let m = 1 + self.rng.below(self.mems.len().max(2) - 1);
+        if self.mems.len() > 1 && !self.mems[m].node {
           let by = self.admins[self.rng.below(self.admins.len())];
           let pins = self.pins(m);
           let mem = &mut self.mems[m];
@@ -580,7 +661,10 @@ impl Sim {
           });
         }
       }
-      95..=97 => self.second_device(),
+      95..=96 => self.second_device(),
+      97 => {
+        self.admit_node();
+      }
       _ => {
         // The founder erases their own.
         let own: Vec<RecordHash> = self
@@ -702,6 +786,17 @@ impl Sim {
         .wrote
         .insert("a statement of a kind or version not known");
     }
+    // A log's delegation never arrives: its entries wait for it.
+    if self.rng.chance(25) {
+      let delegations: Vec<usize> = (0..items.len())
+        .filter(
+          |i| matches!(&items[*i], Item::S(s) if s.kind() == Some(stitch_space::Kind::Delegation)),
+        )
+        .collect();
+      if let Some(&i) = self.rng.pick(&delegations) {
+        items.remove(i);
+      }
+    }
     if self.rng.chance(35) {
       for _ in 0..1 + self.rng.below(3) {
         let i = self.rng.below(items.len());
@@ -722,6 +817,7 @@ fn history(seed: u64) -> (World, Vec<Item>, BTreeSet<&'static str>) {
     3 => s.open_admins(2),
     4 => s.open_stale_restore(),
     5 => s.open_own_word(),
+    6 => s.open_node(),
     _ => {}
   }
   for _ in 0..20 + s.rng.below(40) {
@@ -830,7 +926,13 @@ impl Reached {
     put("a fork of the roster", v.roster.forked());
     put("a frozen roster", v.roster.frozen());
     put("pins for the founder alone", v.roster.solo.is_some());
-    for m in v.roster.members.values() {
+    for (id, m) in &v.roster.members {
+      put("a machine in the roster", !m.kind.is_person());
+      put(
+        "a machine that is not synced content",
+        !m.kind.syncs_content(),
+      );
+      assert!(m.kind.is_person() || (!m.can_act && !v.roster.ever_admin(id)));
       put("a removed member", m.status == Status::Removed);
       put("a departed member", m.status == Status::Departed);
       put("removals made apart", m.cuts.len() > 1);
@@ -861,6 +963,14 @@ impl Reached {
     for (h, r) in &v.records {
       let counts = v.marks[h].act == Some(ActMark::Counts);
       put("a restore that counts", counts && r.kind == kind::RESTORE);
+      let machine = !v.roster.members[&r.member].kind.is_person();
+      put(
+        "a machine's erasure, which does not count",
+        machine && r.kind == kind::ERASE && v.marks[h].act == Some(ActMark::NoPower),
+      );
+      put("a machine's record", machine && r.kind == kind::POST);
+      // A machine acts for nobody: only its own withdrawals count.
+      assert!(!(machine && counts && r.kind != kind::WITHDRAW));
       // A plain member's restore of what the only admin of the head it
       // names hid, refused because that is no longer the only admin.
       let stale = r.kind == kind::RESTORE
@@ -1055,6 +1165,12 @@ fn run(how: Run) {
     "a frozen roster",
     "pins for the founder alone",
     "a removed member",
+    "a machine in the roster",
+    "a machine that is not synced content",
+    "a machine's erasure, which does not count",
+    "a machine's record",
+    "a machine admitted while the founder is alone",
+    "a machine listed as an admin",
     "a departed member",
     "removals made apart",
     "a log of two devices",

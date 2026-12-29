@@ -1462,7 +1462,13 @@ impl Engine {
         .admins_at(head)
         .is_some_and(|a| a.len() == 1 && a.contains(&author))
     };
-    Ok(if key.0 != author {
+    let person = roster
+      .members
+      .get(&key.0)
+      .is_some_and(|m| m.kind.is_person());
+    Ok(if !person {
+      ActMark::NoPower
+    } else if key.0 != author {
       let accepts = sole(&row.roster)
         && if erase {
           let asked: Option<i64> = self

@@ -929,3 +929,130 @@ fn a_statement_of_a_kind_not_known_is_carried_and_changes_nothing() {
   plain.roster.rejected.clear();
   assert!(v == plain);
 }
+
+// ---- people and machines (docs/spaces.md §6a) --------------------------
+
+#[test]
+fn the_roster_says_person_or_machine_and_a_machine_has_no_power() {
+  use stitch_space::statement::Admin;
+  use stitch_space::{MemberKind, Signer};
+  let (a, b, box_key) = (key(0), key(1), key(12));
+  let mut w = World::new(a);
+  let g = w.genesis;
+  let f = w.founder;
+  let admin = w.signer(a);
+  let mut log = w.delegate(a, f, key(8));
+  let p0 = w.post(&mut log, g);
+  let p1 = w.post(&mut log, g);
+  let p2 = w.post(&mut log, g);
+  let e0 = w.act(&mut log, g, kind::ERASE, p0);
+  w.checkpoint(&log);
+
+  // A machine is admitted: storage and compute. The admission says it may
+  // act, which a machine cannot.
+  let roles = MemberKind::Node {
+    storage: true,
+    compute: true,
+  };
+  let mut adm = admin.node_admission(g, box_key.public(), "the gpu box", 1, roles);
+  adm.can_act = true;
+  let node = adm.member;
+  assert_ne!(
+    node,
+    w.id(box_key),
+    "not the member that key makes as a person"
+  );
+  w.push(admin.sign(&adm));
+  let v = w.view();
+  let m = &v.roster.members[&node];
+  assert_eq!(m.kind, roles);
+  assert!(!m.can_act && m.kind.syncs_content() && !m.kind.is_person());
+  assert_eq!(v.roster.members[&f].kind, MemberKind::Person);
+  // It does not end the founder's time alone.
+  assert_eq!(v.roster.solo, None);
+  let e1 = w.act(&mut log, g, kind::ERASE, p1);
+  let hide = w.act(&mut log, g, kind::WITHDRAW, p2);
+  w.checkpoint(&log);
+  assert_eq!(act(&w.view(), &e1), ActMark::Counts);
+
+  // It writes under its own ID; it withdraws its own; it designates
+  // nothing, erases nothing, and is not the other member who accepts an
+  // erasure the only admin asked for, nor restores.
+  let me = Signer::node(w.space, box_key, 0);
+  assert_eq!(me.member, node);
+  let mut n_log = w.delegate(box_key, node, key(9));
+  let result = w.post(&mut n_log, g);
+  let own = w.post(&mut n_log, g);
+  let took_back = w.act(&mut n_log, g, kind::WITHDRAW, own);
+  let accept = w.act(&mut n_log, g, kind::ERASE, p2);
+  let back = w.act(&mut n_log, g, kind::RESTORE, hide);
+  let names = w.act(&mut n_log, g, kind::DESIGNATE, result);
+  w.checkpoint(&n_log);
+  let v = w.view();
+  assert!(stands(&v, &result) && v.visible().any(|(h, _)| *h == result));
+  assert_eq!(act(&v, &took_back), ActMark::Counts);
+  assert!(withdrawn(&v, &own));
+  for h in [accept, back, names] {
+    assert_eq!(act(&v, &h), ActMark::NoPower);
+  }
+  assert!(withdrawn(&v, &p2) && erased(&v, &p0) && erased(&v, &p1));
+  let _ = e0;
+
+  // A roster head that lists it as an admin is not one, under its own ID
+  // or as the person its key would make.
+  let mut body = w.authority_body(a, &[g], &[a]);
+  body.admins.push(Admin {
+    member: node,
+    bundle: box_key.public().clone(),
+  });
+  let listed = w.push(Signed::sign(a, &body));
+  let v = w.view();
+  assert!(!v.roster.knows(&listed));
+  assert!(v.roster.rejected[&listed].contains("that member's key"));
+  // A machine's admission under the ID of a person, or a person's under a
+  // machine's: not the member its bundle derives.
+  let mut wrong = admin.node_admission(g, key(13).public(), "x", 1, roles);
+  wrong.member = w.id(key(13));
+  let wrong = w.push(admin.sign(&wrong));
+  let mut as_person = admin.admission(g, box_key.public(), "x", 2, true);
+  as_person.member = node;
+  let as_person = w.push(admin.sign(&as_person));
+  let v = w.view();
+  assert!(v.roster.rejected.contains_key(&wrong) && v.roster.rejected.contains_key(&as_person));
+  assert!(!v.roster.members[&node].can_act);
+
+  // Roles: a machine that only computes is not synced content; a kind a
+  // later build adds is, to this one, a machine with no role.
+  let compute = MemberKind::Node {
+    storage: false,
+    compute: true,
+  };
+  let c = admin.node_admission(g, key(13).public(), "runner", 1, compute);
+  let later = admin.node_admission(g, key(14).public(), "?", 1, MemberKind::Unknown(7));
+  let (c_id, later_id) = (c.member, later.member);
+  w.push(admin.sign(&c));
+  w.push(admin.sign(&later));
+  let v = w.view();
+  assert_eq!(v.roster.members[&c_id].kind, compute);
+  assert!(!v.roster.members[&c_id].kind.syncs_content());
+  assert_eq!(v.roster.members[&later_id].kind, MemberKind::Unknown(7));
+  assert!(!v.roster.members[&later_id].kind.syncs_content());
+  assert_eq!(v.roster.solo, None, "still alone, among machines");
+  assert_eq!(
+    MemberKind::of(1, 0xff00 | MemberKind::STORAGE).wire(),
+    (1, 1)
+  );
+
+  // The first PERSON ends it, with the pins their admission carries.
+  let pin = log.pin();
+  w.admit_with(a, g, b, 1, false, |adm| adm.solo_pins = vec![pin]);
+  let late = w.act(&mut log, g, kind::ERASE, result);
+  let own_late = w.act(&mut log, g, kind::RESTORE, hide);
+  w.checkpoint(&log);
+  let v = w.view();
+  assert_eq!(v.roster.solo, Some(vec![vec![pin]]));
+  assert_eq!(act(&v, &e1), ActMark::Counts);
+  // (The founder, an admin, erases what the machine wrote.)
+  assert_eq!(act(&v, &late), ActMark::Counts);
+  assert_eq!(act(&v, &own_late), ActMark::NoPower);
+}

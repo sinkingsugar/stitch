@@ -44,7 +44,7 @@ pub use envelope::{
   Checkpoint, Header, HeaderError, KindClass, Payload, PayloadRef, kind, record_hash,
 };
 pub use ids::{LogId, MemberId, RecordHash, SpaceId};
-pub use statement::{Kind, Pins, Signed, found};
+pub use statement::{Kind, MemberKind, Pins, Signed, found};
 pub use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId, SecretBundle};
 pub use store::{Allowance, Batch, Caps, Reading, Store};
 pub use trust::{Limits, Overflow, SpaceRoster, Status, evaluate, evaluate_with};

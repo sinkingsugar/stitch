@@ -76,6 +76,73 @@ pub trait Body: Serialize + DeserializeOwned {
 /// named keeps nothing.
 pub type Pins = Vec<(LogId, RecordHash)>;
 
+/// What a member is: the roster says person or machine (docs/spaces.md
+/// §6a), from the first version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemberKind {
+  Person,
+  /// A node of the space: a machine the space owns, admitted and removed
+  /// by its admins, with a key of its own. It writes contributions under
+  /// its own ID. It is never an admin, has no `can_act`, never erases or
+  /// restores, is never the other member who accepts an erasure, and its
+  /// admission does not end the founder's time alone.
+  Node {
+    /// Holds a full copy of the space: it is synced content, and whoever
+    /// hosts it reads everything.
+    storage: bool,
+    /// Runs what it is sent: it sees the jobs, not the history. A node
+    /// with this role alone must not be synced content.
+    compute: bool,
+  },
+  /// A kind a later build added: to this one a machine with no role (no
+  /// power, no content synced to it, and no end of the founder's time
+  /// alone).
+  Unknown(u8),
+}
+
+impl MemberKind {
+  pub const STORAGE: u32 = 1;
+  pub const COMPUTE: u32 = 2;
+
+  /// The kind of an admission's numbers.
+  pub fn of(kind: u8, roles: u32) -> MemberKind {
+    match kind {
+      0 => MemberKind::Person,
+      1 => MemberKind::Node {
+        storage: roles & MemberKind::STORAGE != 0,
+        compute: roles & MemberKind::COMPUTE != 0,
+      },
+      k => MemberKind::Unknown(k),
+    }
+  }
+
+  /// The numbers an admission carries: the kind, and the roles.
+  pub fn wire(self) -> (u8, u32) {
+    match self {
+      MemberKind::Person => (0, 0),
+      MemberKind::Node { storage, compute } => (
+        1,
+        if storage { MemberKind::STORAGE } else { 0 }
+          | if compute { MemberKind::COMPUTE } else { 0 },
+      ),
+      MemberKind::Unknown(k) => (k, 0),
+    }
+  }
+
+  pub fn is_person(self) -> bool {
+    self == MemberKind::Person
+  }
+
+  /// Whether the space's content is synced to such a member's devices:
+  /// to people, and to machines with the storage role.
+  pub fn syncs_content(self) -> bool {
+    matches!(
+      self,
+      MemberKind::Person | MemberKind::Node { storage: true, .. }
+    )
+  }
+}
+
 /// One admin in an authority entry: the member and their key bundle (the
 /// one their ID derives from).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +209,9 @@ pub struct ReissuedMember {
   pub initial_bundle: KeyBundle,
   pub seq: u64,
   pub can_act: bool,
+  /// `MemberKind::wire`: as the admission's.
+  pub kind: u8,
+  pub roles: u32,
   pub source: Option<Source>,
 }
 
@@ -166,8 +236,16 @@ pub struct Admission {
   pub seq: u64,
   /// The authority head the signer had.
   pub authority: Hash,
-  /// Whether the member may make the space's acts (kinds 96–127).
+  /// Whether the member may make the space's acts (kinds 96–127). A
+  /// machine has none, whatever this says.
   pub can_act: bool,
+  /// A person or a machine (`MemberKind::wire`): 0 a person, 1 a node of
+  /// the space. As numbers, so that a kind a later build adds is read by
+  /// this one, as a machine with no role. `member` is derived with it.
+  pub kind: u8,
+  /// A machine's roles, as bits (`MemberKind`); bits not known are
+  /// ignored. 0 for a person.
+  pub roles: u32,
   /// When this lowers `can_act`: the tips up to which the member's acts
   /// count.
   pub demoted_pins: Pins,

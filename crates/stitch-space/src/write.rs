@@ -14,8 +14,8 @@ use stitch_sig::{Hash, KeyBundle, SecretBundle};
 use crate::envelope::{Checkpoint, CheckpointBody, Header, HeaderError, PayloadRef, kind};
 use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 use crate::statement::{
-  Admin, Admission, Authority, Body, Delegation, Departure, DeviceReason, DeviceRevocation, Pins,
-  Removal, RemovalReason, Route, Signed, VERSION, Visibility,
+  Admin, Admission, Authority, Body, Delegation, Departure, DeviceReason, DeviceRevocation,
+  MemberKind, Pins, Removal, RemovalReason, Route, Signed, VERSION, Visibility,
 };
 use crate::view::View;
 
@@ -97,9 +97,39 @@ impl<'k> Signer<'k> {
       seq,
       authority,
       can_act,
+      kind: 0,
+      roles: 0,
       demoted_pins: vec![],
       solo_pins: vec![],
       issued_at: self.issued_at,
+    }
+  }
+
+  /// An admission of a node of the space (a machine, docs/spaces.md §6a)
+  /// with the key `bundle`: its member ID is not the one that key would
+  /// make as a person. `kind` is `MemberKind::Node { .. }` with its roles.
+  pub fn node_admission(
+    &self,
+    authority: Hash,
+    bundle: &KeyBundle,
+    name: &str,
+    seq: u64,
+    kind: MemberKind,
+  ) -> Admission {
+    let (k, roles) = kind.wire();
+    Admission {
+      member: MemberId::derive_as(&self.space, bundle, k),
+      kind: k,
+      roles,
+      ..self.admission(authority, bundle, name, seq, false)
+    }
+  }
+
+  /// A machine signing as itself: the node `key` makes in `space`.
+  pub fn node(space: SpaceId, key: &'k SecretBundle, issued_at: i64) -> Signer<'k> {
+    Signer {
+      member: MemberId::derive_as(&space, key.public(), 1),
+      ..Signer::new(space, key, issued_at)
     }
   }
 

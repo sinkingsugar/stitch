@@ -346,6 +346,8 @@ impl World {
           initial_bundle: k.public().clone(),
           seq: *seq,
           can_act: *can_act,
+          kind: 0,
+          roles: 0,
           source: source.map(|(authority, seq)| stitch_space::statement::Source { authority, seq }),
         })
         .collect(),

@@ -52,8 +52,8 @@ use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId};
 use crate::envelope::{Checkpoint, decode_exact};
 use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 use crate::statement::{
-  Admission, Authority, Body, Delegation, Departure, DeviceRevocation, Kind, MAX_STATEMENT, Pins,
-  ReissuedBatch, Removal, Route, Signed, VERSION,
+  Admission, Authority, Body, Delegation, Departure, DeviceRevocation, Kind, MAX_STATEMENT,
+  MemberKind, Pins, ReissuedBatch, Removal, Route, Signed, VERSION,
 };
 use crate::statement::{DOMAIN, ENDORSEMENT, signed_bytes};
 
@@ -187,6 +187,9 @@ pub struct Member {
   pub conflict: bool,
   /// The candidate admissions all let the space's acts.
   pub can_act: bool,
+  /// A person or a machine, and a machine's roles (those every
+  /// candidate admission gives).
+  pub kind: MemberKind,
   /// The member's key bundle: one in a space, for good. It signs their
   /// delegations, revocations and departure, and their ID derives from it.
   pub key: KeyBundle,
@@ -638,21 +641,21 @@ impl Bits {
 /// bundle proves by itself whose it is, wherever it is read.
 fn member_keys(pin: &SpaceId, bodies: &Bodies) -> BTreeMap<MemberId, KeyBundle> {
   let mut keys: BTreeMap<MemberId, KeyBundle> = BTreeMap::new();
-  let mut first = |b: &KeyBundle| {
+  let mut put = |b: &KeyBundle, kind: u8| {
     if b.check().is_ok() {
       keys
-        .entry(MemberId::derive(pin, b))
+        .entry(MemberId::derive_as(pin, b, kind))
         .or_insert_with(|| b.clone());
     }
   };
   for p in bodies.authority.values() {
-    p.body.admins.iter().for_each(|a| first(&a.bundle));
+    p.body.admins.iter().for_each(|a| put(&a.bundle, 0));
   }
   for b in bodies.batch.values() {
-    b.items.iter().for_each(|i| first(&i.initial_bundle));
+    b.items.iter().for_each(|i| put(&i.initial_bundle, i.kind));
   }
   for p in bodies.admission.values() {
-    first(&p.body.initial_bundle);
+    put(&p.body.initial_bundle, p.body.kind);
   }
   keys
 }
@@ -971,6 +974,8 @@ fn build_chain<'a>(
 struct Content {
   name: String,
   can_act: bool,
+  kind: u8,
+  roles: u32,
 }
 
 /// Where one copy of an admission came from: who signed it, and for a
@@ -1149,6 +1154,8 @@ pub fn evaluate_with<'s>(
     let c = Content {
       name: name.unwrap_or_default(),
       can_act: true,
+      kind: 0,
+      roles: 0,
     };
     let group = groups.entry((founder, 0, 0, c)).or_default();
     group.origins.push(Origin {
@@ -1169,7 +1176,9 @@ pub fn evaluate_with<'s>(
     let mut items = Vec::new();
     let mut fault = None;
     for r in &batch.items {
-      if r.initial_bundle.check().is_err() || MemberId::derive(pin, &r.initial_bundle) != r.member {
+      if r.initial_bundle.check().is_err()
+        || MemberId::derive_as(pin, &r.initial_bundle, r.kind) != r.member
+      {
         fault = Some("a re-issue's member is not the one its bundle derives".to_owned());
         break;
       }
@@ -1194,7 +1203,10 @@ pub fn evaluate_with<'s>(
     for (r, source) in items {
       let c = Content {
         name: r.name.clone(),
-        can_act: r.can_act,
+        // A machine has no power to act for the space.
+        can_act: r.can_act && r.kind == 0,
+        kind: r.kind,
+        roles: r.roles,
       };
       let group = groups.entry((r.member, i, r.seq, c)).or_default();
       group.origins.push(Origin {
@@ -1210,7 +1222,9 @@ pub fn evaluate_with<'s>(
     let a = &p.body;
     // The key binding: nobody is admitted under an ID their own first
     // bundle does not derive.
-    if a.initial_bundle.check().is_err() || MemberId::derive(pin, &a.initial_bundle) != a.member {
+    if a.initial_bundle.check().is_err()
+      || MemberId::derive_as(pin, &a.initial_bundle, a.kind) != a.member
+    {
       rejected.insert(*h, "its member is not the one its bundle derives".into());
       continue;
     }
@@ -1235,7 +1249,9 @@ pub fn evaluate_with<'s>(
       .extend(signers.iter().copied());
     let c = Content {
       name: a.name.clone(),
-      can_act: a.can_act,
+      can_act: a.can_act && a.kind == 0,
+      kind: a.kind,
+      roles: a.roles,
     };
     let group = groups.entry((a.member, ai, a.seq, c)).or_default();
     for by in signers {
@@ -1409,6 +1425,11 @@ pub fn evaluate_with<'s>(
       .map(|(_, _, c, _)| c.name.clone())
       .min()
       .unwrap_or_default();
+    // The kind is the ID's; of the roles, those every candidate gives.
+    let roles = candidates
+      .iter()
+      .fold(u32::MAX, |r, (_, _, c, _)| r & c.roles);
+    let kind = MemberKind::of(candidates.first().map_or(0, |(_, _, c, _)| c.kind), roles);
     members.insert(
       *member,
       Member {
@@ -1417,6 +1438,7 @@ pub fn evaluate_with<'s>(
         active: status == Status::Member && !conflict && current,
         conflict,
         can_act: candidates.iter().all(|(_, _, c, _)| c.can_act),
+        kind,
         key: key.clone(),
         cuts: cuts.into_iter().collect(),
         disowns: disowns.into_iter().collect(),
@@ -1429,7 +1451,9 @@ pub fn evaluate_with<'s>(
   // (those under no later head than another), each on its own.
   let others: Vec<(usize, &Group)> = groups
     .iter()
-    .filter(|((m, ..), _)| Some(*m) != founder)
+    // Of a person: admitting a machine does not end the founder's time
+    // alone.
+    .filter(|((m, _, _, c), _)| Some(*m) != founder && c.kind == 0)
     .map(|((_, a, ..), g)| (*a, g))
     .collect();
   let solo = (!others.is_empty()).then(|| {

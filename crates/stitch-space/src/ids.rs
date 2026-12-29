@@ -92,9 +92,22 @@ impl MemberId {
   /// The member a first key bundle makes in a space:
   /// `blake3::derive_key("stitch space member 1", space ‖ key ID)[..16]`.
   pub fn derive(space: &SpaceId, initial_bundle: &KeyBundle) -> MemberId {
+    MemberId::derive_as(space, initial_bundle, 0)
+  }
+
+  /// The member a key bundle makes in a space as a member of `kind` (the
+  /// number an admission carries: 0 a person, 1 a machine). The kind is
+  /// in the ID (for a person, as `derive`: nothing is added), so an ID
+  /// says by itself, to whoever holds the bundle, what kind it is of: a
+  /// machine's can never be listed where a person's must be, and one key
+  /// is a different member as a person and as a machine.
+  pub fn derive_as(space: &SpaceId, initial_bundle: &KeyBundle, kind: u8) -> MemberId {
     let mut h = blake3::Hasher::new_derive_key("stitch space member 1");
     h.update(&space.0);
     h.update(&initial_bundle.key_id().0);
+    if kind != 0 {
+      h.update(&[kind]);
+    }
     let mut out = [0u8; 16];
     out.copy_from_slice(&h.finalize().as_bytes()[..16]);
     MemberId(out)

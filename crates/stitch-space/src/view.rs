@@ -574,7 +574,15 @@ pub fn view_with(
             .admins_at(head)
             .is_some_and(|a| a.len() == 1 && a.contains(&author))
         };
-        if h.member != author {
+        // A machine never erases or restores, and is never the other
+        // member who accepts (docs/spaces.md §6a).
+        let person = roster
+          .members
+          .get(&h.member)
+          .is_some_and(|m| m.kind.is_person());
+        if !person {
+          ActMark::NoPower
+        } else if h.member != author {
           // Where the author is the only admin, another member accepts
           // an erasure the author asked for (a withdrawal that counts),
           // never erasing on their own; the head the entry names is
