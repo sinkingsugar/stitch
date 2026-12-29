@@ -4,13 +4,14 @@ import * as S from "../store";
 import * as H from "../home/state";
 import { dotOf, money, short, titleOf, useTick, now } from "../home/util";
 import { SearchBox } from "../actions/Search";
+import { SpacesSection } from "../spaces/Spaces";
 import { useEffect, useState } from "preact/hooks";
 import { group, openByDefault, type Section } from "./groups";
 import { asksTitle, rowCounts } from "../digest/logic";
 import { ago } from "../home/util";
 import { contextSaid, overWindow } from "../context";
 import { cardTop, resetSideWidth, setSideWidth, sideWidth, toggleSide } from "./width";
-import { mapShown } from "../nav";
+import { mapShown, route } from "../nav";
 import type { ThreadItem } from "../model";
 import { remoteSession, signOut } from "../remote";
 
@@ -232,7 +233,7 @@ export function Sidebar({ onNew, onNewRoom }: { onNew: () => void; onNewRoom?: (
       <Grip />
       <Card />
       <div class="side-top">
-        <button class={"apptitle" + (S.homeView.value ? " sel" : "")} onClick={() => S.goHome()}>
+        <button class={"apptitle" + (S.homeView.value && route.value.kind !== "shared" ? " sel" : "")} onClick={() => S.goHome()}>
           Stitch
           {needs > 0 && <span class="badge" title="Waiting on you">{needs}</span>}
         </button>
@@ -250,6 +251,7 @@ export function Sidebar({ onNew, onNewRoom }: { onNew: () => void; onNewRoom?: (
       <SearchBox />
       <div class="rows" onScroll={hideNow}>
         {!q && <Apps />}
+        {!q && <SpacesSection />}
         {g.pinned.length > 0 && (
           <div class="section">
             <div class="sec">

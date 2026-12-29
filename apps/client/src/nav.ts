@@ -32,7 +32,7 @@ export const route = signal<Route>({ kind: "home" });
 /** History steps between the open conversation and the map entry it came from. */
 export const depth = signal(0);
 /** The map is what the main area shows. */
-export const mapShown = computed(() => homeView.value && homeMode.value === "map");
+export const mapShown = computed(() => homeView.value && homeMode.value === "map" && route.value.kind !== "shared");
 /** The open conversation was opened from the map: it has a "← Map" button. */
 export const fromMap = computed(() => route.value.kind === "thread" && route.value.from === "map");
 
@@ -71,6 +71,11 @@ export function opening(id: string, how: "push" | "replace" | "none") {
   }
   const t = threadRoute(id, prev, mapShown.value, depth.value);
   write(t.route, t.depth, how);
+}
+
+/** A shared conversation is being read (after the open thread, if any, was closed). */
+export function sharing(space: string, record: string) {
+  write({ kind: "shared", space, record }, 0, "push");
 }
 
 /** The home view is being shown (before the view changes). */
