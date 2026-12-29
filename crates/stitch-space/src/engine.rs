@@ -323,13 +323,15 @@ impl Run {
   }
 }
 
+pub(crate) type PinTips = HashMap<RecordHash, BTreeSet<LogKey>>;
+
 /// The view of one space, kept.
 pub struct Engine {
   db: Connection,
   space: SpaceId,
   roster: SpaceRoster,
   /// Every entry a pin of the roster names, with the logs it bounds.
-  tips: HashMap<RecordHash, BTreeSet<LogKey>>,
+  tips: PinTips,
   work: Work,
 }
 
@@ -367,6 +369,21 @@ impl Engine {
 
   pub fn work(&self) -> Work {
     self.work
+  }
+
+  /// What is held in memory of the roster the tables are judged under,
+  /// and the work done: for a store whose batch may not end.
+  pub(crate) fn held(&self) -> (SpaceRoster, PinTips) {
+    (self.roster.clone(), self.tips.clone())
+  }
+
+  /// Back to a `mark` (the tables are the caller's to roll back).
+  pub(crate) fn back_to(&mut self, mark: Option<(SpaceRoster, PinTips)>, work: Work) {
+    if let Some((roster, tips)) = mark {
+      self.roster = roster;
+      self.tips = tips;
+    }
+    self.work = work;
   }
 
   /// Takes `roster` as the one the tables were last judged under, with no

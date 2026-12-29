@@ -10,8 +10,8 @@ use common::{Key, key};
 use stitch_space::statement::DeviceReason;
 use stitch_space::store::{Error, Plan};
 use stitch_space::{
-  Allowance, Attachment, Caps, Checkpoint, Content, Hash, Header, LogId, MemberId, Payload, Post,
-  Reading, RecordHash, Signed, Signer, Status, Store, found, kind, record_hash,
+  Allowance, Attachment, Caps, Checkpoint, Content, Hash, Header, Local, LogId, MemberId, Payload,
+  Post, Reading, RecordHash, Signed, Signer, Status, Store, found, kind, record_hash,
 };
 use tempfile::TempDir;
 
@@ -85,7 +85,26 @@ impl Node {
   }
 
   fn reopen(&mut self) {
-    self.store = Store::open(self.dir.path(), *self.store.caps()).unwrap();
+    let caps = *self.store.caps();
+    self.close();
+    self.store = Store::open_with(self.dir.path(), caps, local()).unwrap();
+  }
+
+  /// Closes the store (another's is put in its place meanwhile).
+  fn close(&mut self) {
+    let other = TempDir::new().unwrap();
+    let space = self.store.space();
+    let placeholder = Store::join(other.path(), space, Caps::default()).unwrap();
+    drop(std::mem::replace(&mut self.store, placeholder));
+  }
+}
+
+/// What is the node's alone: the secret its remembered checks are keyed
+/// with.
+fn local() -> Local {
+  Local {
+    secret: Some([0x5e; 32]),
+    index: None,
   }
 }
 
@@ -106,7 +125,7 @@ fn node(store: Store, dir: TempDir, k: usize) -> Node {
 fn founder() -> Node {
   let dir = TempDir::new().unwrap();
   let genesis = found(key(0), "ada", [4; 32], 0);
-  let store = Store::create(dir.path(), &genesis, Caps::default()).unwrap();
+  let store = Store::create_with(dir.path(), &genesis, Caps::default(), local()).unwrap();
   let mut n = node(store, dir, 0);
   n.start_log();
   n
@@ -124,7 +143,7 @@ fn admitted_with(by: &mut Node, k: usize, caps: Caps, allowance: &Allowance) -> 
   adm.solo_pins = by.store.view().pins(&by.me);
   by.store.ingest_statements(&[s.sign(&adm)]).unwrap();
   let dir = TempDir::new().unwrap();
-  let store = Store::join(dir.path(), by.store.space(), caps).unwrap();
+  let store = Store::join_with(dir.path(), by.store.space(), caps, local()).unwrap();
   let mut n = node(store, dir, k);
   give(&by.store, &mut n.store, allowance);
   n.start_log();
@@ -1026,10 +1045,7 @@ fn the_index_is_kept_and_an_opening_makes_nothing_again() {
   assert_eq!(a.store.search("opening", 5).unwrap(), [next]);
   // Without its index, or with one of another format: made again, the same.
   let v = a.store.view().clone();
-  drop(std::mem::replace(
-    &mut a.store,
-    Store::open(b.dir.path(), Caps::default()).unwrap(),
-  ));
+  a.close();
   std::fs::remove_file(a.dir.path().join("index.sqlite")).unwrap();
   a.reopen();
   assert!(a.store.opened().rebuilt);
@@ -1053,8 +1069,7 @@ fn a_crash_between_the_files_and_the_index_is_found_and_repaired() {
   let dir = a.dir.path().to_owned();
   // The index as it was; then a sync, whose files are written; then the
   // process dies before the index is committed.
-  let closed = Store::open(b.dir.path(), Caps::default()).unwrap();
-  drop(std::mem::replace(&mut a.store, closed));
+  a.close();
   let before = index_files(&dir);
   a.reopen();
   let late = b.post("written, and the index not committed");
@@ -1065,18 +1080,21 @@ fn a_crash_between_the_files_and_the_index_is_found_and_repaired() {
   give(&b.store, &mut a.store, &plenty());
   let mine = a.post("the founder's own, too");
   let v = a.store.view().clone();
-  let closed = Store::open(b.dir.path(), Caps::default()).unwrap();
-  drop(std::mem::replace(&mut a.store, closed));
+  a.close();
   put_back(&dir, &before);
+  // (A process that died left the marker of content files written.)
+  std::fs::write(dir.join("dirty"), b"").unwrap();
   a.reopen();
   let o = a.store.opened();
-  assert!(!o.rebuilt && o.repaired >= 5, "{o:?}");
+  assert!(!o.rebuilt && o.repaired >= 8, "{o:?}");
   assert!(*a.store.view() == v, "what the files hold is what is shown");
   assert!(a.store.audit().unwrap());
+  // Review H3a: the payloads written before the index committed are found.
+  assert_eq!(text_of(&a.store, &again).as_deref(), Some("and one more"));
+  assert_eq!(a.store.search("one more", 5).unwrap(), [again]);
   assert_eq!(
-    text_of(&a.store, &again).as_deref(),
-    None,
-    "its payload's place is not known"
+    text_of(&a.store, &mine).as_deref(),
+    Some("the founder's own, too")
   );
   assert!(matches!(
     a.store.read(&late).unwrap(),
@@ -1087,8 +1105,7 @@ fn a_crash_between_the_files_and_the_index_is_found_and_repaired() {
   assert_eq!(a.store.record(&next).unwrap().unwrap().0.prev, Some(mine));
   assert!(a.store.audit().unwrap());
   // An index that knows more than the files hold is made again.
-  let closed = Store::open(b.dir.path(), Caps::default()).unwrap();
-  drop(std::mem::replace(&mut a.store, closed));
+  a.close();
   let log = dir
     .join("logs")
     .join(data_encoding::HEXLOWER.encode(&b.me.0))
@@ -1367,4 +1384,342 @@ fn an_act_with_a_target_and_a_payload_is_drafted_and_carried() {
   let b = admitted(&mut a, 1, Caps::default());
   assert_eq!(b.store.payload_of(&act).unwrap(), Some(why));
   assert!(b.store.audit().unwrap());
+}
+
+// ---- review, group 2 ------------------------------------------------------
+
+fn pack_of(n: &Node, of: &Node, name: &str) -> std::path::PathBuf {
+  n.dir
+    .path()
+    .join("logs")
+    .join(data_encoding::HEXLOWER.encode(&of.me.0))
+    .join(data_encoding::HEXLOWER.encode(&of.log.0))
+    .join(name)
+}
+
+/// Review H3d: a pack whose tail a power failure filled with zeros. The
+/// zeros are no headers: the tail is cut off.
+#[test]
+fn a_zero_filled_tail_of_a_pack_is_cut_off() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  b.post("from a peer");
+  give(&b.store, &mut a.store, &plenty());
+  a.post("my own");
+  let counts = a.store.counts().unwrap();
+  a.close();
+  let packs = [pack_of(&a, &b, "headers.pack"), pack_of(&a, &a, "own.pack")];
+  let lens: Vec<u64> = packs
+    .iter()
+    .map(|p| std::fs::metadata(p).unwrap().len())
+    .collect();
+  for p in &packs {
+    let mut bytes = std::fs::read(p).unwrap();
+    bytes.extend_from_slice(&[0u8; 64]);
+    std::fs::write(p, bytes).unwrap();
+  }
+  a.reopen();
+  let o = a.store.opened();
+  assert_eq!((o.rebuilt, o.repaired), (false, 0), "zeros read as headers");
+  assert_eq!(a.store.counts().unwrap(), counts);
+  assert!(a.store.audit().unwrap());
+  for (p, len) in packs.iter().zip(lens) {
+    assert_eq!(std::fs::metadata(p).unwrap().len(), len, "not cut off");
+  }
+  // And the log published here goes on.
+  a.post("after");
+  assert!(a.store.audit().unwrap());
+}
+
+/// The statements, checkpoints and headers of `from`, as one batch.
+fn sync(from: &Store) -> impl Fn(&mut stitch_space::Batch<'_>) -> Result<(), Error> + '_ {
+  move |t| {
+    t.ingest_statements(&from.statements())?;
+    for k in from.checkpoints() {
+      let _ = t.ingest_checkpoint(&k);
+    }
+    for (member, log, hash) in t.wanted_headers() {
+      let headers = from.headers_from(member, log, hash, 64);
+      t.ingest_headers(member, log, &headers)?;
+    }
+    Ok(())
+  }
+}
+
+/// Review H3b: a batch whose commit fails. No file the index knows is
+/// gone, what is in memory is what the disk holds, and the store goes on.
+#[test]
+fn a_batch_that_cannot_commit_leaves_the_store_as_the_disk_is() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  let mut c = admitted(&mut a, 2, Caps::default());
+  let post = b.post("to be erased");
+  let stays = b.post("stays");
+  give(&b.store, &mut a.store, &plenty());
+  give(&a.store, &mut c.store, &plenty());
+  assert!(has_file(c.dir.path(), "payloads", &post.0));
+  let before = c.store.view().clone();
+  // An erasure, and a removal: both reach C in a batch that fails, and
+  // so does the opening that follows it.
+  a.act(kind::ERASE, post);
+  let s = a.signer();
+  let removal = s.sign(&s.removal(a.head(), b.me, a.store.view().pins(&b.me)));
+  a.store.ingest_statements(&[removal]).unwrap();
+  c.store.fail_commits(1);
+  assert!(c.store.batch(sync(&a.store)).is_err());
+  // Nothing was deleted before the commit that did not happen.
+  assert!(
+    has_file(c.dir.path(), "payloads", &post.0),
+    "deleted, and the index rolled back"
+  );
+  assert!(*c.store.view() == before, "memory ahead of the index");
+  assert_eq!(c.store.roster().members[&b.me].status, Status::Member);
+  assert!(c.store.audit().is_ok());
+  // It goes on: the same batch again is taken, and says what it changed.
+  let (_, changes) = c.store.batch(sync(&a.store)).unwrap();
+  assert_eq!(changes.erased, vec![post]);
+  assert_eq!(c.store.roster().members[&b.me].status, Status::Removed);
+  assert!(matches!(
+    c.store.read(&post).unwrap(),
+    Some(Reading::Erased { .. })
+  ));
+  assert!(!has_file(c.dir.path(), "payloads", &post.0));
+  assert!(c.store.record(&stays).unwrap().is_some());
+  assert!(c.store.audit().unwrap());
+  let next = a.post("after the removal");
+  c.store.fail_commits(1);
+  assert!(c.store.batch(sync(&a.store)).is_err());
+  assert!(c.store.record(&next).unwrap().is_none());
+  c.store.batch(sync(&a.store)).unwrap();
+  assert!(c.store.record(&next).unwrap().is_some());
+  assert!(c.store.audit().unwrap());
+  let v = c.store.view().clone();
+  c.reopen();
+  assert!(*c.store.view() == v);
+}
+
+/// Review H3b: a panic inside a batch leaves no open transaction and
+/// nothing half taken.
+#[test]
+fn a_panic_inside_a_batch_is_rolled_back() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  let post = b.post("given, and then a panic");
+  let from = &b.store;
+  let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    a.store
+      .batch(|t| -> Result<(), Error> {
+        t.ingest_statements(&from.statements())?;
+        for k in from.checkpoints() {
+          let _ = t.ingest_checkpoint(&k);
+        }
+        panic!("the caller's own bug");
+      })
+      .map(drop)
+  }));
+  assert!(died.is_err());
+  assert!(a.store.audit().unwrap());
+  give(&b.store, &mut a.store, &plenty());
+  assert_eq!(
+    text_of(&a.store, &post).as_deref(),
+    Some("given, and then a panic")
+  );
+}
+
+/// Review H3c: a lock another connection holds is an error after the
+/// timeout, never a reason to delete the index; an index that is no
+/// database is made again.
+#[test]
+fn a_busy_index_is_an_error_and_a_corrupt_one_is_made_again() {
+  let mut a = founder();
+  let post = a.post("kept");
+  a.close();
+  let path = a.dir.path().join("index.sqlite");
+  let before = std::fs::read(&path).unwrap();
+  {
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+      .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+      .unwrap();
+    let opened = Store::open_with(a.dir.path(), Caps::default(), local());
+    assert!(matches!(opened, Err(Error::Index(_))), "not said");
+    other.execute_batch("ROLLBACK").unwrap();
+  }
+  assert_eq!(
+    std::fs::read(&path).unwrap(),
+    before,
+    "the index was deleted"
+  );
+  a.reopen();
+  assert!(!a.store.opened().rebuilt);
+  a.close();
+  std::fs::write(
+    &path,
+    b"this is no database, and is long enough to be read as one",
+  )
+  .unwrap();
+  for suffix in ["-wal", "-shm"] {
+    let _ = std::fs::remove_file(a.dir.path().join(format!("index.sqlite{suffix}")));
+  }
+  a.reopen();
+  assert!(a.store.opened().rebuilt);
+  assert_eq!(text_of(&a.store, &post).as_deref(), Some("kept"));
+}
+
+/// Review C2: what the store remembers of signatures verified is keyed
+/// with the node's secret. Whoever writes the directory without it makes
+/// nothing count as signed.
+#[test]
+fn a_forged_check_in_the_directory_makes_nothing_count() {
+  use stitch_space::statement::{DOMAIN, signed_bytes};
+  let mut a = founder();
+  a.post("something");
+  // With the secret: nothing is verified twice. Without, or with
+  // another: everything is, and the store is the same.
+  let v = a.store.view().clone();
+  a.reopen();
+  assert_eq!(a.store.opened().verified, 0);
+  a.close();
+  let plain = Store::open(a.dir.path(), Caps::default()).unwrap();
+  assert!(plain.opened().verified > 0 && *plain.view() == v);
+  drop(plain);
+  let other = Local {
+    secret: Some([1; 32]),
+    index: None,
+  };
+  let wrong = Store::open_with(a.dir.path(), Caps::default(), other.clone()).unwrap();
+  assert!(wrong.opened().verified > 0 && *wrong.view() == v);
+  drop(wrong);
+  // The forger: an admission of their own key "by the founder", signed
+  // by nobody who may, in a file of the statements; and rows in the
+  // index that say its signature was verified.
+  let forger = key(5);
+  let s = a.signer();
+  let head = *v.roster.heads.iter().next().unwrap();
+  let body = s.admission(head, forger.public(), "mallory", 1, true);
+  let mut forged = Signed::sign(forger, &body);
+  forged.signer = Some(a.key.key_id());
+  let sig = forged.sig.clone().unwrap();
+  let check = stitch_space::Cache::key_of(
+    a.key.public(),
+    DOMAIN,
+    &signed_bytes(forged.kind, &a.key.key_id(), &forged.body),
+    &sig,
+  );
+  let name = data_encoding::HEXLOWER.encode(&forged.hash().0);
+  let file = postcard_vec(&[forged.clone()]);
+  std::fs::write(a.dir.path().join("statements").join(&name), file).unwrap();
+  let db = rusqlite::Connection::open(a.dir.path().join("index.sqlite")).unwrap();
+  // As this build keeps them, with the word of a secret that is not the
+  // node's; and as the build before kept them.
+  let _ = other;
+  db.execute(
+    "INSERT OR REPLACE INTO verified (key, mac) VALUES (?1, ?2)",
+    rusqlite::params![check, [0u8; 32]],
+  )
+  .unwrap();
+  drop(db);
+  let me = MemberId::derive(&a.store.space(), forger.public());
+  for l in [local(), Local::default()] {
+    let opened = Store::open_with(a.dir.path(), Caps::default(), l).unwrap();
+    assert!(
+      !opened.roster().members.contains_key(&me),
+      "a forged admission counts"
+    );
+    assert!(opened.view().records == v.records);
+    assert_eq!(opened.roster().members, v.roster.members);
+  }
+  // The index kept elsewhere: the directory holds no index at all.
+  let aside = TempDir::new().unwrap();
+  let l = Local {
+    secret: Some([0x5e; 32]),
+    index: Some(aside.path().to_owned()),
+  };
+  let opened = Store::open_with(a.dir.path(), Caps::default(), l.clone()).unwrap();
+  assert!(opened.opened().rebuilt && opened.view().records == v.records);
+  drop(opened);
+  std::fs::remove_file(a.dir.path().join("index.sqlite")).unwrap();
+  let opened = Store::open_with(a.dir.path(), Caps::default(), l).unwrap();
+  assert!(!opened.opened().rebuilt && opened.view().records == v.records);
+  assert!(!opened.roster().members.contains_key(&me));
+  assert!(aside.path().join("index.sqlite").exists());
+  assert!(!a.dir.path().join("index.sqlite").exists());
+}
+
+/// What a statements file holds: the signatures seen of one statement.
+fn postcard_vec(variants: &[Signed]) -> Vec<u8> {
+  // (The crate's own encoding: a sequence of `Signed`.)
+  let mut out = vec![variants.len() as u8];
+  for v in variants {
+    out.extend_from_slice(&v.to_bytes());
+  }
+  out
+}
+
+/// Review M1, M2: a batch whose closure fails after taking something
+/// still says what that changed; a payload that comes after its header
+/// is said.
+#[test]
+fn what_a_failed_closure_took_and_a_late_payload_are_said() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  let post = b.post("header first");
+  let from = &b.store;
+  let out = a.store.batch(|t| -> Result<(), Error> {
+    t.ingest_statements(&from.statements())?;
+    for k in from.checkpoints() {
+      let _ = t.ingest_checkpoint(&k);
+    }
+    for (member, log, hash) in t.wanted_headers() {
+      let headers = from.headers_from(member, log, hash, 64);
+      t.ingest_headers(member, log, &headers)?;
+    }
+    Err(Error::Refused("the peer went away".into()))
+  });
+  assert!(out.is_err());
+  assert!(
+    a.store.record(&post).unwrap().is_some(),
+    "kept all the same"
+  );
+  let changes = a.store.take_changes();
+  assert_eq!(changes.appeared, vec![post], "and what it changed is lost");
+  assert!(a.store.take_changes().is_empty());
+  // The payload, later.
+  let p = from.payload_for_peer(&post).unwrap().unwrap();
+  let (_, changes) = a.store.batch(|t| t.ingest_payload(post, &p)).unwrap();
+  assert_eq!(changes.arrived, vec![post]);
+  assert!(changes.appeared.is_empty());
+  a.store.take_changes();
+  let again = b.post("one more");
+  give(&b.store, &mut a.store, &plenty());
+  let _ = again;
+}
+
+/// Review M5: a log no longer cut off (the pins were widened) loses its
+/// mark, so that what is cut off later is kept its thirty days.
+#[test]
+fn a_purge_forgets_the_time_of_a_log_no_longer_cut_off() {
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  b.post("within the pins");
+  give(&b.store, &mut a.store, &plenty());
+  let s = a.signer();
+  let head = a.head();
+  let removal = s.sign(&s.removal(head, b.me, a.store.view().pins(&b.me)));
+  a.store.ingest_statements(&[removal]).unwrap();
+  let late = b.post("past the pin");
+  give(&b.store, &mut a.store, &plenty());
+  assert!(a.store.record(&late).unwrap().is_none());
+  let mark = pack_of(&a, &b, "cut-since");
+  assert_eq!(a.store.purge(1_000).unwrap().marked, 1);
+  assert!(mark.exists());
+  // A later roster entry states the pins anew, wider.
+  let mut entry = s.authority(&[head], vec![s.admin()]);
+  entry.pin_resolutions = vec![(b.me, vec![(b.log, late)])];
+  a.store.ingest_statements(&[s.sign(&entry)]).unwrap();
+  assert!(a.store.record(&late).unwrap().is_some());
+  let done = a.store.purge(2_000).unwrap();
+  assert_eq!((done.marked, done.cleared), (0, 1));
+  assert!(!mark.exists(), "the mark stays");
+  assert!(a.store.audit().unwrap());
 }

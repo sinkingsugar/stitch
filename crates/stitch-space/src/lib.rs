@@ -46,7 +46,7 @@ pub use envelope::{
 pub use ids::{LogId, MemberId, RecordHash, SpaceId};
 pub use statement::{Kind, MemberKind, Pins, Signed, found};
 pub use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId, SecretBundle};
-pub use store::{Allowance, Batch, Caps, Reading, Store};
+pub use store::{Allowance, Batch, Caps, Local, Reading, Store};
 pub use trust::{Limits, Overflow, SpaceRoster, Status, evaluate, evaluate_with};
 pub use view::{ActMark, Content, Marks, Refused, View, Waiting, view, view_with};
 pub use write::{LogWriter, Signer, Written};

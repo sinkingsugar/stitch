@@ -47,6 +47,51 @@
 //! written and not forced to disk: what a power failure loses of a peer's
 //! is fetched again. What this node publishes is forced.
 //!
+//! **Crashes.** Files are written before the index commits that it
+//! knows them, and deleted only after it commits that they are gone, so
+//! an index is never ahead of the files by a batch that did not end. An
+//! opening takes in what the index does not know: the tails of packs
+//! (a torn or zero-filled tail is cut off), checkpoints and statements
+//! by their names, and, when the marker `dirty` is there (content files
+//! were written or deleted since the store was last closed in order),
+//! the payloads and blobs, each only if it is what its header or its
+//! name says. A batch whose commit fails, or in which the caller
+//! panics, is rolled back, and what it changed in memory (statements,
+//! roster, counts) is put back as it was, so that what is in memory is
+//! never ahead of the index. The index
+//! is made again only when it is of another version or cannot be read
+//! as a database: a lock another connection holds past the timeout is
+//! an error (`Error::Index`), and deletes nothing.
+//!
+//! **Who can write the directory** (`Local`). Everything in the
+//! directory but the index authenticates itself when it is read: a
+//! statement by its signer's key, a checkpoint by its device's, a header
+//! by the chain from a checkpoint, a payload by its header's salted
+//! hash, a blob by its name. So whoever can write the files (on a
+//! platform where a sandboxed shell can, say) can **delete** and
+//! **withhold** (a statement, a checkpoint, a payload: the store shows
+//! what the rest makes, as a node that never received them), can put
+//! back what was held before (an old copy of the files; the payload of
+//! a record erased since, if they kept it: it is deleted again at the
+//! next opening that looks, and was theirs to keep anyway), and cannot
+//! make anything count as signed by a key they lack. Two things here
+//! are not self-authenticating, and are this node's to protect:
+//!
+//! - *the signature checks remembered across openings* are each keyed
+//!   with `Local::secret` (a keyed hash), which the caller holds outside
+//!   the directory; an entry without the secret's word is ignored, and
+//!   with no secret given nothing is remembered: every opening verifies
+//!   again;
+//! - *the index* is what the store judged, kept: rows written into it
+//!   directly are believed until it is made again or `audit` is asked.
+//!   A node that cannot keep others from writing the directory gives
+//!   `Local::index`, a place of its own for it; then nothing in the
+//!   directory is trusted.
+//!
+//! The pin (`space`) names the space: replacing it and the files makes
+//! this another space's store, which the caller's own record of the
+//! space it opened tells apart (`Store::space`).
+//!
 //! **What is in memory:** the trust statements and the roster (bounded by
 //! their signers), the signature memo, and what one batch touches. No
 //! header of the space is held to answer a query, except by `view`, which
@@ -117,7 +162,32 @@ fn write_whole(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
   if sync {
     f.sync_all().map_err(io(&tmp))?;
   }
-  fs::rename(&tmp, path).map_err(io(path))
+  fs::rename(&tmp, path).map_err(io(path))?;
+  if sync {
+    sync_dir(path)?;
+  }
+  Ok(())
+}
+
+/// Forces the directory holding `path` to disk: a file made or renamed
+/// there is not durable before its name is.
+fn sync_dir(path: &Path) -> Result<()> {
+  let Some(dir) = path.parent() else {
+    return Ok(());
+  };
+  match fs::File::open(dir) {
+    Ok(d) => d.sync_all().or_else(|e| {
+      // Not every platform lets a directory be forced.
+      if e.kind() == std::io::ErrorKind::InvalidInput
+        || e.kind() == std::io::ErrorKind::PermissionDenied
+      {
+        Ok(())
+      } else {
+        Err(io(dir)(e))
+      }
+    }),
+    Err(e) => Err(io(dir)(e)),
+  }
 }
 
 fn read_opt(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -262,6 +332,9 @@ pub struct Purged {
   pub payloads: usize,
   /// Headers dropped (of logs of which nothing stays).
   pub headers: usize,
+  /// Logs no longer cut off (the pins were widened): their time is
+  /// forgotten, and starts again if they are cut off again.
+  pub cleared: usize,
 }
 
 /// What became of a batch of statements.
@@ -293,7 +366,8 @@ pub struct Opened {
   /// ahead of the files).
   pub rebuilt: bool,
   /// Files the index did not know (written, and the index not committed):
-  /// taken in.
+  /// taken in. Headers, checkpoints, statements, and (after a batch that
+  /// did not end) payloads and blobs.
   pub repaired: usize,
   /// Signatures verified by the opening: none when nothing is new, since
   /// what was verified once is remembered in the index.
@@ -338,7 +412,7 @@ CREATE INDEX replies_target ON replies (target, record);
 CREATE VIRTUAL TABLE texts USING fts5 (title, text);
 CREATE TABLE indexed (id INTEGER PRIMARY KEY);
 CREATE TABLE kept (member BLOB PRIMARY KEY, bytes INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TABLE verified (key BLOB PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE verified (key BLOB PRIMARY KEY, mac BLOB NOT NULL) WITHOUT ROWID;
 CREATE INDEX h_kind ON h (kind, hash) WHERE st = 0;
 CREATE INDEX h_cut ON h (member, log) WHERE st = 25;
 ";
@@ -362,7 +436,9 @@ fn read_pack(path: &Path, from: u64) -> Result<(Vec<Vec<u8>>, u64)> {
   let mut at = 0usize;
   while bytes.len() - at >= 4 {
     let n = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes")) as usize;
-    if n > MAX_HEADER || bytes.len() - at < 4 + n {
+    // No header is empty: a length of zero is a tail the file system
+    // filled with zeros after a power failure, not a record.
+    if n == 0 || n > MAX_HEADER || bytes.len() - at < 4 + n {
       break;
     }
     out.push(bytes[at + 4..at + 4 + n].to_vec());
@@ -380,6 +456,7 @@ fn append_pack(path: &Path, at: u64, records: &[Vec<u8>], sync: bool) -> Result<
     .write(true)
     .open(path)
     .map_err(io(path))?;
+  let made = sync && f.metadata().map_err(io(path))?.len() == 0;
   f.set_len(at).map_err(io(path))?;
   let mut buf = Vec::new();
   for r in records {
@@ -391,7 +468,31 @@ fn append_pack(path: &Path, at: u64, records: &[Vec<u8>], sync: bool) -> Result<
   if sync {
     f.sync_all().map_err(io(path))?;
   }
+  if made {
+    sync_dir(path)?;
+  }
   Ok(at + buf.len() as u64)
+}
+
+/// Cuts a pack's torn tail off: what is past its last whole record.
+fn cut_tail(path: &Path, end: u64, len: u64) -> Result<()> {
+  if end < len {
+    let f = fs::OpenOptions::new()
+      .write(true)
+      .open(path)
+      .map_err(io(path))?;
+    f.set_len(end).map_err(io(path))?;
+  }
+  Ok(())
+}
+
+/// This node's word that the signature check `key` was made here, for
+/// this space: a keyed hash nobody without the secret can make.
+fn vouch(secret: &[u8; 32], space: &SpaceId, key: &[u8; 32]) -> [u8; 32] {
+  let mut k = blake3::Hasher::new_derive_key("stitch space verified 1");
+  k.update(secret);
+  k.update(&space.0);
+  *blake3::keyed_hash(k.finalize().as_bytes(), key).as_bytes()
 }
 
 /// What a batch has taken that the engine has not been given yet.
@@ -406,7 +507,40 @@ struct Pending {
   checkpoints: Vec<Checkpoint>,
   /// Headers to append to each log's pack at the batch's end.
   packs: BTreeMap<LogKey, Vec<Vec<u8>>>,
+  /// Files and directories to delete once the index has committed that
+  /// they are gone: never before, so that a batch that does not end
+  /// leaves every file its index knows.
+  unlink: BTreeSet<PathBuf>,
+  rmdirs: BTreeSet<PathBuf>,
 }
+
+/// What is this node's alone about a store, held **outside** the store's
+/// directory (see the module's "Who can write the directory").
+#[derive(Clone, Default)]
+pub struct Local {
+  /// A secret of this node's. With it, the signature checks made are
+  /// remembered across openings (each entry keyed with it); without, no
+  /// check is remembered on disk and every opening verifies again.
+  pub secret: Option<[u8; 32]>,
+  /// A directory for this space's index alone (`index.sqlite`), instead
+  /// of the store's own.
+  pub index: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for Local {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Local")
+      .field("secret", &self.secret.map(|_| "…"))
+      .field("index", &self.index)
+      .finish()
+  }
+}
+
+/// How long a query waits for another connection's lock before it fails
+/// (`Error::Index`, busy): never taken for a reason to make the index
+/// again.
+const BUSY_MS: u64 = 5_000;
+const DIRTY: &str = "dirty";
 
 /// One space's store.
 pub struct Store {
@@ -431,20 +565,74 @@ pub struct Store {
   /// Whether files are forced to disk as they are written.
   sync: bool,
   opened: Opened,
+  local: Local,
+  /// The marker of content files written or to be deleted, and the index
+  /// not committed yet, is there.
+  dirty: bool,
+  /// A batch failed and what is on disk could not be read again: every
+  /// call that takes something tries again, and fails until it can.
+  unclean: bool,
+  /// What the open batch changed in memory, to put back if it cannot end.
+  undo: Undo,
+  fail_commits: usize,
+  crashed: bool,
+}
+
+/// What an open batch changed of what the store holds in memory: each
+/// thing as it was when the batch first touched it.
+#[derive(Default)]
+struct Undo {
+  statements: BTreeMap<Hash, Option<Vec<Signed>>>,
+  roster: Option<SpaceRoster>,
+  kept: BTreeMap<MemberId, Option<u64>>,
+  blob_bytes: Option<u64>,
+  writers: BTreeMap<LogKey, Option<LogWriter>>,
+  engine: Option<(SpaceRoster, engine::PinTips)>,
+  work: Option<Work>,
+  changes: Changes,
+}
+
+impl Drop for Store {
+  /// Closed in order: the index is forced to disk, and only then does
+  /// the marker go that says content files may be ahead of it. A commit
+  /// is not forced by itself (WAL, `synchronous = NORMAL`), so the
+  /// marker cannot go at each commit: after a power failure the index
+  /// may be one batch behind files that were forced.
+  fn drop(&mut self) {
+    if !self.dirty || self.unclean || self.depth > 0 || self.crashed {
+      return;
+    }
+    let busy: rusqlite::Result<i64> = self
+      .db()
+      .query_row("PRAGMA wal_checkpoint(FULL)", [], |r| r.get(0));
+    if busy == Ok(0) {
+      let _ = remove(&self.dir.join(DIRTY));
+    }
+  }
 }
 
 impl Store {
   /// A new space, founded here: `genesis` is its first statement
   /// (`statement::found`).
   pub fn create(dir: &Path, genesis: &Signed, caps: Caps) -> Result<Store> {
+    Store::create_with(dir, genesis, caps, Local::default())
+  }
+
+  /// `create`, with what is this node's alone.
+  pub fn create_with(dir: &Path, genesis: &Signed, caps: Caps, local: Local) -> Result<Store> {
     let space = SpaceId::of_genesis(genesis.hash());
-    let mut store = Store::join(dir, space, caps)?;
+    let mut store = Store::join_with(dir, space, caps, local)?;
     store.ingest_statements(std::slice::from_ref(genesis))?;
     Ok(store)
   }
 
   /// A space joined: its ID is pinned, and everything else arrives.
   pub fn join(dir: &Path, space: SpaceId, caps: Caps) -> Result<Store> {
+    Store::join_with(dir, space, caps, Local::default())
+  }
+
+  /// `join`, with what is this node's alone.
+  pub fn join_with(dir: &Path, space: SpaceId, caps: Caps, local: Local) -> Result<Store> {
     for sub in ["statements", "logs", "payloads", "blobs"] {
       let d = dir.join(sub);
       fs::create_dir_all(&d).map_err(io(&d))?;
@@ -454,13 +642,23 @@ impl Store {
       Some(_) => return refused("a space is already kept there"),
       None => write_whole(&pin, space.to_string().as_bytes(), true)?,
     }
-    Store::open(dir, caps)
+    Store::open_with(dir, caps, local)
   }
 
   /// The space kept in `dir`. The index is taken as it is when it is of
   /// this version and knows every file there; files it does not know are
   /// taken in; otherwise it is made again from the files.
+  ///
+  /// Without a `Local::secret` no signature check is remembered on disk:
+  /// every opening verifies the trust statements and the checkpoints'
+  /// signatures it needs again (`open_with` to remember them).
   pub fn open(dir: &Path, caps: Caps) -> Result<Store> {
+    Store::open_with(dir, caps, Local::default())
+  }
+
+  /// `open`, with what is this node's alone: a secret to remember
+  /// signature checks under, a place for the index.
+  pub fn open_with(dir: &Path, caps: Caps, local: Local) -> Result<Store> {
     let pin = dir.join("space");
     let text = read_opt(&pin)?.ok_or_else(|| Error::Corrupt("no space is kept there".into()))?;
     let space = std::str::from_utf8(&text)
@@ -468,16 +666,23 @@ impl Store {
       .and_then(|t| unhex::<32>(t.trim()))
       .map(SpaceId)
       .ok_or_else(|| Error::Corrupt("the pin is not a space's ID".into()))?;
-    let (db, fresh) = Store::index(dir, &space, false)?;
-    let mut store = Store::over(dir, space, caps, db)?;
+    let at = match &local.index {
+      Some(d) => {
+        fs::create_dir_all(d).map_err(io(d))?;
+        d.join("index.sqlite")
+      }
+      None => dir.join("index.sqlite"),
+    };
+    let (db, fresh) = Store::index(&at, &space, false)?;
+    let mut store = Store::over(dir, space, caps, db, local.clone())?;
     store.opened.rebuilt = fresh;
     match store.catch_up(fresh) {
       Ok(true) => Ok(store),
       // The index is ahead of the files: made again.
       Ok(false) => {
         drop(store);
-        let (db, _) = Store::index(dir, &space, true)?;
-        let mut store = Store::over(dir, space, caps, db)?;
+        let (db, _) = Store::index(&at, &space, true)?;
+        let mut store = Store::over(dir, space, caps, db, local)?;
         store.opened.rebuilt = true;
         if !store.catch_up(true)? {
           return Err(Error::Corrupt(
@@ -491,11 +696,15 @@ impl Store {
   }
 
   /// The index's database: as it is when it is this version's and this
-  /// space's, else (or when `anew`) made empty.
-  fn index(dir: &Path, space: &SpaceId, anew: bool) -> Result<(Connection, bool)> {
-    let path = dir.join("index.sqlite");
+  /// space's, else (or when `anew`) made empty. It is made again only
+  /// when it is of another version or space, or is not a database that
+  /// can be read (corrupt, not one, without its tables): any other
+  /// failure (another connection's lock held past the timeout, the disk)
+  /// is the caller's to hear, and deletes nothing.
+  fn index(path: &Path, space: &SpaceId, anew: bool) -> Result<(Connection, bool)> {
     let open = |path: &Path| -> Result<Connection> {
       let db = Connection::open(path)?;
+      db.busy_timeout(std::time::Duration::from_millis(BUSY_MS))?;
       db.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -32000;
          PRAGMA temp_store = MEMORY;",
@@ -503,23 +712,42 @@ impl Store {
       db.set_prepared_statement_cache_capacity(256);
       Ok(db)
     };
+    // Whether a failure says the file is no index to keep.
+    let unreadable = |e: &rusqlite::Error| match e {
+      rusqlite::Error::SqliteFailure(f, msg) => {
+        matches!(
+          f.code,
+          rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+        ) || (f.code == rusqlite::ErrorCode::Unknown
+          && msg.as_deref().is_some_and(|m| m.contains("no such table")))
+      }
+      rusqlite::Error::InvalidColumnType(..)
+      | rusqlite::Error::FromSqlConversionFailure(..)
+      | rusqlite::Error::QueryReturnedNoRows => true,
+      _ => false,
+    };
     if !anew && path.exists() {
-      let db = open(&path)?;
-      let version: Option<(i64, Vec<u8>)> = db
-        .query_row(
+      let found = open(path).and_then(|db| {
+        let at: (Option<i64>, Option<Vec<u8>>) = db.query_row(
           "SELECT (SELECT v FROM meta WHERE k = 'version'), (SELECT v FROM meta WHERE k = 'space')",
           [],
           |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .ok();
-      if version == Some((VERSION, space.0.to_vec())) {
-        return Ok((db, false));
+        )?;
+        Ok((db, at))
+      });
+      match found {
+        Ok((db, (Some(VERSION), Some(s)))) if s == space.0 => return Ok((db, false)),
+        Ok(_) => {}
+        Err(Error::Index(e)) if unreadable(&e) => {}
+        Err(e) => return Err(e),
       }
     }
     for suffix in ["", "-wal", "-shm"] {
-      remove(&dir.join(format!("index.sqlite{suffix}")))?;
+      let mut name = path.as_os_str().to_owned();
+      name.push(suffix);
+      remove(Path::new(&name))?;
     }
-    let db = open(&path)?;
+    let db = open(path)?;
     db.execute_batch("BEGIN")?;
     db.execute_batch(engine::SCHEMA)?;
     db.execute_batch(SCHEMA)?;
@@ -531,7 +759,7 @@ impl Store {
     Ok((db, true))
   }
 
-  fn over(dir: &Path, space: SpaceId, caps: Caps, db: Connection) -> Result<Store> {
+  fn over(dir: &Path, space: SpaceId, caps: Caps, db: Connection, local: Local) -> Result<Store> {
     let engine = Engine::over(db, space)?;
     let roster = engine.roster().clone();
     Ok(Store {
@@ -552,6 +780,12 @@ impl Store {
       depth: 0,
       sync: true,
       opened: Opened::default(),
+      local,
+      dirty: false,
+      unclean: false,
+      undo: Undo::default(),
+      fail_commits: 0,
+      crashed: false,
     })
   }
 
@@ -563,15 +797,18 @@ impl Store {
   /// know. False: the index knows of something the files lack.
   fn catch_up(&mut self, fresh: bool) -> Result<bool> {
     let dir = self.dir.clone();
-    // What was verified once is not verified again. (Whoever can write
-    // this directory can write this table, and the pin beside it.)
-    {
-      let mut q = self.engine.db().prepare("SELECT key FROM verified")?;
-      let keys: Vec<[u8; 32]> = q
-        .query_map([], |r| r.get(0))?
+    // What was verified once is not verified again: only what this
+    // node's secret vouches for. Whoever can write the directory can
+    // write this table, and cannot make an entry of it count.
+    if let Some(secret) = self.local.secret {
+      let mut q = self.engine.db().prepare("SELECT key, mac FROM verified")?;
+      let rows: Vec<([u8; 32], Vec<u8>)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-      for k in keys {
-        self.cache.remember(k);
+      for (k, mac) in rows {
+        if mac.as_slice() == vouch(&secret, &self.space, &k) {
+          self.cache.remember(k);
+        }
       }
     }
     let (kept, blob_bytes) = {
@@ -601,7 +838,11 @@ impl Store {
     match ok {
       Ok(true) => {
         self.opened.verified = self.cache.fresh();
-        self.end()?;
+        self.depth -= 1;
+        if let Err(e) = self.finish() {
+          let _ = self.db().execute_batch("ROLLBACK");
+          return Err(e);
+        }
         self.changes = Changes::default();
         Ok(true)
       }
@@ -677,6 +918,7 @@ impl Store {
         }
         if peer_at > peer_len {
           let (tail, end) = read_pack(&d.join(PACK), peer_len)?;
+          cut_tail(&d.join(PACK), end, peer_at)?;
           self.opened.repaired += tail.len();
           for bytes in tail {
             self.take_header(key, bytes, false)?;
@@ -685,6 +927,7 @@ impl Store {
         }
         if own_at > own_len {
           let (tail, end) = read_pack(&d.join(OWN_PACK), own_len)?;
+          cut_tail(&d.join(OWN_PACK), end, own_at)?;
           self.opened.repaired += tail.len();
           let mut tip = None;
           for bytes in tail {
@@ -724,13 +967,21 @@ impl Store {
       return Ok(false);
     }
     self.settle()?;
-    if fresh {
+    // Payloads and blobs: all of them for an index made again; after a
+    // batch that did not end (its marker is there), those the index does
+    // not know.
+    self.dirty = self.dir.join(DIRTY).exists();
+    if fresh || self.dirty {
       self.scan_content()?;
     }
     Ok(true)
   }
 
-  /// An index made again: the payloads and blobs the files hold.
+  /// The payloads and blobs the files hold and the index does not know
+  /// (all of them, for an index made again): each taken in only if it is
+  /// what its name says. A payload of no header held, or of an erased
+  /// record, and a file that is not what it is named for (torn by a
+  /// power failure) go.
   fn scan_content(&mut self) -> Result<()> {
     let pdir = self.dir.join("payloads");
     for name in names(&pdir)? {
@@ -739,20 +990,108 @@ impl Store {
           .db()
           .prepare_cached("INSERT OR IGNORE INTO unavailable (record) VALUES (?1)")?
           .execute(params![h])?;
-      } else if let Some(h) = unhex::<32>(&name) {
-        let record = RecordHash(h);
-        let len = len_of(&pdir.join(&name))?;
-        self.note_payload(&record, len)?;
+        continue;
       }
+      let Some(record) = unhex::<32>(&name).map(RecordHash) else {
+        continue;
+      };
+      if self.holds_payload(&record)? {
+        continue;
+      }
+      let path = pdir.join(&name);
+      let named = self
+        .engine
+        .header(&record)?
+        .and_then(|(b, ..)| Header::decode(&b).ok());
+      let erased = self
+        .row(
+          "SELECT 1 FROM h WHERE hash = ?1 AND st = 0 AND content = 2",
+          params![record.0],
+          |r| r.get::<_, i64>(0),
+        )?
+        .is_some();
+      let bytes = fs::read(&path).map_err(io(&path))?;
+      let is = bytes.len() >= 32
+        && named.is_some_and(|h| {
+          let mut salt = [0u8; 32];
+          salt.copy_from_slice(&bytes[..32]);
+          let p = Payload {
+            salt,
+            bytes: bytes[32..].to_vec(),
+          };
+          p.is(&h.payload)
+        });
+      if erased || !is {
+        self.unlink_later(path);
+        continue;
+      }
+      self.opened.repaired += 1;
+      self.note_payload(&record, bytes.len() as u64)?;
     }
     let bdir = self.dir.join("blobs");
     for name in names(&bdir)? {
-      if let Some(h) = unhex::<32>(&name) {
-        let len = len_of(&bdir.join(&name))?;
-        self.note_blob(&h, len)?;
+      let Some(h) = unhex::<32>(&name) else {
+        continue;
+      };
+      if self.holds_blob(&h)? {
+        continue;
+      }
+      let path = bdir.join(&name);
+      let mut f = fs::File::open(&path).map_err(io(&path))?;
+      let mut hasher = blake3::Hasher::new();
+      let len = std::io::copy(&mut f, &mut hasher).map_err(io(&path))?;
+      if *hasher.finalize().as_bytes() != h {
+        self.unlink_later(path);
+        continue;
+      }
+      self.opened.repaired += 1;
+      self.note_blob(&h, len)?;
+    }
+    // What a stream left when the process died.
+    if let Ok(entries) = fs::read_dir(&bdir) {
+      for e in entries.flatten() {
+        if e.file_name().to_str().is_some_and(|n| n.ends_with(".tmp")) {
+          let _ = fs::remove_file(e.path());
+        }
       }
     }
     Ok(())
+  }
+
+  /// A file to delete once the index has committed that it is gone.
+  fn unlink_later(&mut self, path: PathBuf) {
+    self.pending.unlink.insert(path);
+  }
+
+  /// A file of content (a payload, a blob) is about to be written, or
+  /// deleted after the commit: the marker that says the index may not
+  /// know the files is put first. An opening that finds it looks at
+  /// them all (`scan_content`).
+  fn touch_content(&mut self) -> Result<()> {
+    if !self.dirty {
+      write_whole(&self.dir.join(DIRTY), b"", self.sync)?;
+      self.dirty = true;
+    }
+    Ok(())
+  }
+
+  /// A file was written: it is not to be deleted after the commit.
+  fn wrote(&mut self, path: &Path) {
+    self.pending.unlink.remove(path);
+  }
+
+  /// Ends as a process that dies does: nothing forced, the marker of
+  /// content files the index may not know left where it is. For tests.
+  #[doc(hidden)]
+  pub fn crash(mut self) {
+    self.crashed = true;
+  }
+
+  /// Makes the next `n` commits fail, as a full disk would: for tests of
+  /// what a failed batch leaves.
+  #[doc(hidden)]
+  pub fn fail_commits(&mut self, n: usize) {
+    self.fail_commits = n;
   }
 
   pub fn space(&self) -> SpaceId {
@@ -914,50 +1253,116 @@ impl Store {
   pub fn batch<T>(&mut self, f: impl FnOnce(&mut Batch<'_>) -> Result<T>) -> Result<(T, Changes)> {
     let nested = self.depth > 0;
     let sync = self.sync;
+    self.begin()?;
     if !nested {
       // What single calls changed before is not this batch's.
       self.changes = Changes::default();
     }
-    self.begin()?;
     self.sync = false;
-    let out = f(&mut Batch { store: self });
+    let out = self.guarded(|s| f(&mut Batch { store: s }));
     self.sync = sync;
     self.end()?;
+    // When `f` failed, what it took before is kept all the same, and what
+    // that changed is not lost: `take_changes` gives it.
+    let t = out?;
     let changes = if nested {
       Changes::default()
     } else {
       std::mem::take(&mut self.changes)
     };
-    out.map(|t| (t, changes))
+    Ok((t, changes))
   }
 
-  /// What changed since this was last asked (or the last `batch`), by
-  /// calls made outside one.
+  /// What changed since this was last asked (or the last `batch` that
+  /// ended well), by calls made outside one, and by a `batch` whose
+  /// closure failed after taking something.
   pub fn take_changes(&mut self) -> Changes {
     std::mem::take(&mut self.changes)
+  }
+
+  /// Runs `f`; if it panics, the batch is abandoned (nothing of it is
+  /// committed, the handle reads the disk again) before the panic goes
+  /// on, so that a caller who catches it holds no open transaction.
+  fn guarded<T>(&mut self, f: impl FnOnce(&mut Store) -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+      Ok(t) => t,
+      Err(panic) => {
+        self.abandon();
+        std::panic::resume_unwind(panic)
+      }
+    }
   }
 
   fn begin(&mut self) -> Result<()> {
     if self.depth == 0 {
       self.db().execute_batch("BEGIN IMMEDIATE")?;
+      self.undo = Undo {
+        changes: self.changes.clone(),
+        ..Undo::default()
+      };
     }
     self.depth += 1;
     Ok(())
   }
 
   fn end(&mut self) -> Result<()> {
-    self.depth -= 1;
+    self.depth = self.depth.saturating_sub(1);
     if self.depth > 0 {
       return Ok(());
     }
     let done = self.finish();
-    if done.is_err() {
-      // What the files hold and the index lacks is taken in when the
-      // store is next opened.
-      self.pending = Pending::default();
-      let _ = self.db().execute_batch("ROLLBACK");
+    match done {
+      Ok(()) => self.undo = Undo::default(),
+      Err(_) => self.abandon(),
     }
     done
+  }
+
+  /// A batch that cannot end (its commit failed, or the caller panicked
+  /// inside it): the index goes back to where it was, and so does what
+  /// is in memory (the statements, the roster, the counts, the writers,
+  /// what the engine holds). No file the index knows was deleted
+  /// (deletions wait for the commit); files the batch wrote and the
+  /// index does not know are written again when their content comes
+  /// again, or taken in by the next opening.
+  fn abandon(&mut self) {
+    let _ = self.db().execute_batch("ROLLBACK");
+    self.depth = 0;
+    self.pending = Pending::default();
+    let undo = std::mem::take(&mut self.undo);
+    for (h, was) in undo.statements {
+      match was {
+        Some(v) => self.statements.insert(h, v),
+        None => self.statements.remove(&h),
+      };
+    }
+    if let Some(r) = undo.roster {
+      self.roster = r;
+    }
+    for (m, was) in undo.kept {
+      match was {
+        Some(n) => self.kept.insert(m, n),
+        None => self.kept.remove(&m),
+      };
+    }
+    if let Some(n) = undo.blob_bytes {
+      self.blob_bytes = n;
+    }
+    for (k, was) in undo.writers {
+      match was {
+        Some(w) => self.writers.insert(k, w),
+        None => self.writers.remove(&k),
+      };
+    }
+    if let Some(work) = undo.work {
+      self.engine.back_to(undo.engine, work);
+    }
+    self.changes = undo.changes;
+    self.view.take();
+    self.sync = true;
+    // The marker stays when the store is closed: files may be there
+    // that the index does not know.
+    self.unclean = true;
   }
 
   fn finish(&mut self) -> Result<()> {
@@ -971,20 +1376,37 @@ impl Store {
       self.set_pack(&key, Some(end), None, None)?;
     }
     let fresh = self.cache.take_fresh();
-    for key in fresh {
-      self
-        .db()
-        .prepare_cached("INSERT OR IGNORE INTO verified (key) VALUES (?1)")?
-        .execute(params![key])?;
+    if let Some(secret) = self.local.secret {
+      for key in fresh {
+        let mac = vouch(&secret, &self.space, &key);
+        self
+          .db()
+          .prepare_cached("INSERT OR REPLACE INTO verified (key, mac) VALUES (?1, ?2)")?
+          .execute(params![key, mac])?;
+      }
+    }
+    if self.fail_commits > 0 {
+      self.fail_commits -= 1;
+      return Err(Error::Corrupt("a commit made to fail".into()));
     }
     self.db().execute_batch("COMMIT")?;
+    // Committed: what the index no longer knows goes from the disk. A
+    // failure here loses nothing: the marker stays (it goes only when
+    // the store is closed, the index forced to disk), and the next
+    // opening finds what was left.
+    for path in std::mem::take(&mut self.pending.unlink) {
+      let _ = remove(&path);
+    }
+    for dir in std::mem::take(&mut self.pending.rmdirs) {
+      let _ = fs::remove_dir_all(&dir);
+    }
     Ok(())
   }
 
   /// A call of its own batch.
   fn once<T>(&mut self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
     self.begin()?;
-    let out = f(self);
+    let out = self.guarded(f);
     let ended = self.end();
     let out = out?;
     ended?;
@@ -1004,6 +1426,10 @@ impl Store {
     let headers = std::mem::take(&mut p.headers);
     let checkpoints = std::mem::take(&mut p.checkpoints);
     p.held.clear();
+    self.undo.work.get_or_insert(self.engine.work());
+    if (roster.is_some() || whole) && self.undo.engine.is_none() {
+      self.undo.engine = Some(self.engine.held());
+    }
     let changes = if whole {
       self
         .engine
@@ -1158,8 +1584,12 @@ impl Store {
   /// The payload of a record goes, with its salt and the blobs only it
   /// named. The header stays.
   fn drop_payload(&mut self, record: &RecordHash) -> Result<bool> {
-    // Whatever the index says: no byte of it may stay.
-    remove(&self.payload_path(record))?;
+    // Whatever the index says: no byte of it may stay. (Deleted once the
+    // index has committed; an opening after a crash between the two
+    // finds the file and deletes it.)
+    self.touch_content()?;
+    let path = self.payload_path(record);
+    self.unlink_later(path);
     let len: Option<i64> = self.row(
       "SELECT len FROM p WHERE record = ?1",
       params![record.0],
@@ -1207,7 +1637,9 @@ impl Store {
   }
 
   fn drop_blob(&mut self, blob: &[u8; 32]) -> Result<()> {
-    remove(&self.blob_path(blob))?;
+    self.touch_content()?;
+    let path = self.blob_path(blob);
+    self.unlink_later(path);
     let len: Option<i64> = self.row(
       "SELECT len FROM blobs WHERE hash = ?1",
       params![blob],
@@ -1218,6 +1650,7 @@ impl Store {
         .db()
         .prepare_cached("DELETE FROM blobs WHERE hash = ?1")?
         .execute(params![blob])?;
+      self.undo.blob_bytes.get_or_insert(self.blob_bytes);
       self.blob_bytes = self.blob_bytes.saturating_sub(len as u64);
       self.save_blob_bytes()?;
     }
@@ -1300,6 +1733,8 @@ impl Store {
   }
 
   fn count(&mut self, member: &MemberId, by: i64) -> Result<()> {
+    let was = self.kept.get(member).copied();
+    self.undo.kept.entry(*member).or_insert(was);
     let of = self.kept.entry(*member).or_default();
     *of = of.saturating_add_signed(by);
     let now = *of as i64;
@@ -1513,18 +1948,29 @@ impl Store {
     }
   }
 
+  /// A statement held is about to change in memory: as it was, kept for
+  /// a batch that cannot end.
+  fn touch_statement(&mut self, h: &Hash) {
+    if !self.undo.statements.contains_key(h) {
+      let was = self.statements.get(h).cloned();
+      self.undo.statements.insert(*h, was);
+    }
+  }
+
   fn save_statement(&mut self, h: &Hash) -> Result<()> {
     let path = self.dir.join("statements").join(hex(&h.0));
     match self.statements.get(h).filter(|v| !v.is_empty()) {
       Some(variants) => {
         let bytes = postcard::to_stdvec(variants).expect("statements serialize");
         write_whole(&path, &bytes, self.sync)?;
+        self.wrote(&path);
         self
           .db()
           .prepare_cached("INSERT OR REPLACE INTO stmts (hash, size) VALUES (?1, ?2)")?
           .execute(params![h.0, bytes.len() as i64])?;
       }
       None => {
+        self.touch_statement(h);
         self.statements.remove(h);
         // The index first forgets it: an opening that finds a file the
         // index does not know takes it in; the reverse is an index ahead.
@@ -1532,7 +1978,7 @@ impl Store {
           .db()
           .prepare_cached("DELETE FROM stmts WHERE hash = ?1")?
           .execute(params![h.0])?;
-        remove(&path)?;
+        self.unlink_later(path);
       }
     }
     Ok(())
@@ -1620,6 +2066,7 @@ impl Store {
       let Some(signer) = s.signer else {
         // A re-issue batch: kept when a valid entry names it.
         if roster.used.contains(&h) && fresh {
+          self.touch_statement(&h);
           self.statements.insert(h, vec![s]);
           self.save_statement(&h)?;
           out.kept += 1;
@@ -1667,6 +2114,7 @@ impl Store {
             out.dropped += 1;
             continue;
           };
+          self.touch_statement(&victim);
           if let Some(v) = self.statements.get_mut(&victim) {
             v.retain(|x| x.signer.and_then(|k| roster.whose(&k)) != Some(member));
           }
@@ -1676,6 +2124,7 @@ impl Store {
         }
         of.insert(h);
       }
+      self.touch_statement(&h);
       self.statements.entry(h).or_default().push(s);
       self.save_statement(&h)?;
       out.kept += fresh as usize;
@@ -1714,12 +2163,14 @@ impl Store {
       }
       if gone.is_empty() {
         if roster != self.roster {
-          self.roster = roster;
+          let was = std::mem::replace(&mut self.roster, roster);
+          self.undo.roster.get_or_insert(was);
           self.pending.roster = true;
         }
         break;
       }
       for h in gone {
+        self.touch_statement(&h);
         self.statements.remove(&h);
         self.save_statement(&h)?;
       }
@@ -1866,6 +2317,7 @@ impl Store {
     fs::create_dir_all(&dir).map_err(io(&dir))?;
     let bytes = postcard::to_stdvec(&(device, c)).expect("a checkpoint serializes");
     write_whole(&dir.join(&name), &bytes, self.sync)?;
+    self.wrote(&dir.join(&name));
     self.note_checkpoint(key, device, c, &name)?;
     // Those of that device it covers are let go: what they covered stays
     // covered.
@@ -1898,7 +2350,8 @@ impl Store {
       .db()
       .prepare_cached("DELETE FROM ck WHERE member = ?1 AND log = ?2 AND name = ?3")?
       .execute(params![key.0.0, key.1.0, name])?;
-    remove(&self.log_dir(key).join("checkpoints").join(name))?;
+    let path = self.log_dir(key).join("checkpoints").join(name);
+    self.unlink_later(path);
     self.count(&key.0, -3500)
   }
 
@@ -2145,13 +2598,18 @@ impl Store {
     self.room(&header.member, payload.bytes.len() as u64 + 32)?;
     self.put_payload(record, payload)?;
     self.show(&record)?;
+    // Its header stood before: said, for what reads the bytes.
+    self.changes.arrived.push(record);
     Ok(true)
   }
 
   fn put_payload(&mut self, record: RecordHash, payload: &Payload) -> Result<()> {
     let mut bytes = payload.salt.to_vec();
     bytes.extend_from_slice(&payload.bytes);
-    write_whole(&self.payload_path(&record), &bytes, self.sync)?;
+    self.touch_content()?;
+    let path = self.payload_path(&record);
+    write_whole(&path, &bytes, self.sync)?;
+    self.wrote(&path);
     self.note_payload(&record, bytes.len() as u64)
   }
 
@@ -2170,7 +2628,8 @@ impl Store {
       .execute(params![record.0])?;
     db.prepare_cached("DELETE FROM unavailable WHERE record = ?1")?
       .execute(params![record.0])?;
-    remove(&self.payload_path(record).with_extension("none"))?;
+    let none = self.payload_path(record).with_extension("none");
+    self.unlink_later(none);
     if let Some(post) = self.post_of(record)? {
       for a in &post.attachments {
         self
@@ -2247,7 +2706,9 @@ impl Store {
   pub fn mark_unavailable(&mut self, record: RecordHash) -> Result<()> {
     self.once(|s| {
       if s.standing(&record)?.is_some() && !s.holds_payload(&record)? {
-        write_whole(&s.payload_path(&record).with_extension("none"), b"", false)?;
+        let none = s.payload_path(&record).with_extension("none");
+        write_whole(&none, b"", false)?;
+        s.wrote(&none);
         s.db()
           .prepare_cached("INSERT OR IGNORE INTO unavailable (record) VALUES (?1)")?
           .execute(params![record.0])?;
@@ -2356,9 +2817,11 @@ impl Store {
         return Ok(false);
       }
       s.room(&member, len)?;
+      s.touch_content()?;
       match s.stream_blob(from, Some(len))? {
         Some((got, tmp)) if got == *hash => {
           fs::rename(&tmp, s.blob_path(hash)).map_err(io(&tmp))?;
+          s.wrote(&s.blob_path(hash));
           s.note_blob(hash, len)?;
           Ok(true)
         }
@@ -2416,6 +2879,7 @@ impl Store {
       .prepare_cached("INSERT OR IGNORE INTO blobs (hash, len) VALUES (?1, ?2)")?
       .execute(params![hash, len as i64])?;
     if n > 0 {
+      self.undo.blob_bytes.get_or_insert(self.blob_bytes);
       self.blob_bytes += len;
       self.save_blob_bytes()?;
     }
@@ -2458,9 +2922,14 @@ impl Store {
   /// is never served.
   pub fn add_blob_from(&mut self, from: &mut dyn Read) -> Result<([u8; 32], u64)> {
     self.once(|s| {
+      s.touch_content()?;
       let (hash, tmp) = s.stream_blob(from, None)?.expect("any length");
       let len = len_of(&tmp)?;
       fs::rename(&tmp, s.blob_path(&hash)).map_err(io(&tmp))?;
+      if s.sync {
+        sync_dir(&s.blob_path(&hash))?;
+      }
+      s.wrote(&s.blob_path(&hash));
       s.note_blob(&hash, len)?;
       Ok((hash, len))
     })
@@ -2641,7 +3110,9 @@ impl Store {
       for b in blobs {
         let hash = *blake3::hash(b).as_bytes();
         if !self.holds_blob(&hash)? {
+          self.touch_content()?;
           write_whole(&self.blob_path(&hash), b, true)?;
+          self.wrote(&self.blob_path(&hash));
           self.note_blob(&hash, b.len() as u64)?;
         }
       }
@@ -2668,6 +3139,8 @@ impl Store {
       // Its header is known now: counted against its member.
       self.count(&h.member, p.bytes.len() as i64 + 32)?;
     }
+    let was = self.writers.get(&key).cloned();
+    self.undo.writers.entry(key).or_insert(was);
     self.writers.insert(key, writer);
     Ok(w.hash)
   }
@@ -2834,8 +3307,19 @@ impl Store {
       let rows = q.query_map([], |r| Ok((MemberId(r.get(0)?), LogId(r.get(1)?))))?;
       rows.collect::<rusqlite::Result<_>>()?
     };
-    // A log no longer cut off (the pins were widened) starts again.
+    // A log no longer cut off (the pins were widened) starts again: its
+    // mark goes, so that entries cut off later are kept their 30 days.
     let ldir = self.dir.join("logs");
+    for m in names(&ldir)? {
+      for l in names(&ldir.join(&m))? {
+        let key = unhex::<16>(&m).zip(unhex::<16>(&l));
+        let mark = ldir.join(&m).join(&l).join("cut-since");
+        if key.is_some_and(|(m, l)| !cut_logs.contains(&(MemberId(m), LogId(l)))) && mark.exists() {
+          self.unlink_later(mark);
+          out.cleared += 1;
+        }
+      }
+    }
     for key in &cut_logs {
       let mark = self.log_dir(key).join("cut-since");
       let since = read_opt(&mark)?
@@ -2844,6 +3328,7 @@ impl Store {
       let Some(since) = since else {
         fs::create_dir_all(self.log_dir(key)).map_err(io(&mark))?;
         write_whole(&mark, now.to_string().as_bytes(), true)?;
+        self.wrote(&mark);
         out.marked += 1;
         continue;
       };
@@ -2901,10 +3386,9 @@ impl Store {
         self.engine.forget_log(key)?;
         self.view.take();
         let dir = self.log_dir(key);
-        fs::remove_dir_all(&dir).map_err(io(&dir))?;
+        self.pending.rmdirs.insert(dir);
       }
     }
-    let _ = ldir;
     Ok(out)
   }
 }
