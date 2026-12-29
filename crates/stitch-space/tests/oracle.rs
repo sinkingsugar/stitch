@@ -266,3 +266,84 @@ fn a_record_of_no_class_is_not_told_as_an_act() {
   assert_eq!(changes.acts, vec![hide]);
   assert_eq!(changes.carried, vec![odd]);
 }
+
+/// Review H4c: a log a pin bounds (its device revoked, here) is judged
+/// from the entry that came, like any other: one revocation does not make
+/// every later tip cost the whole log.
+#[test]
+fn a_pinned_log_is_judged_from_what_came() {
+  let (a, b) = (key(0), key(1));
+  let mut w = World::new(a);
+  let g = w.genesis;
+  let b_id = w.admit(a, g, b, 1, false);
+  let mut log = w.delegate(b, b_id, key(8));
+  for _ in 0..40 {
+    w.post(&mut log, g);
+  }
+  w.checkpoint(&log);
+  w.revoke(b, &log, Some(log.tip()));
+  let mut bag = Bag::default();
+  let mut kept = Kept::new(&w.space);
+  bag.take(&w.items);
+  kept.step(&bag.view(&w.space), &w.items, "the log");
+  let before = kept.engine.work();
+  for i in 0..20 {
+    let at = w.items.len();
+    let last = w.post(&mut log, g);
+    w.checkpoint(&log);
+    let batch = w.items[at..].to_vec();
+    bag.take(&batch);
+    let v = bag.view(&w.space);
+    kept.step(&v, &batch, &format!("tip {i}"));
+    assert!(v.marks[&last].disowned);
+  }
+  let work = kept.engine.work();
+  assert_eq!(work.logs_whole, before.logs_whole, "judged whole: {work:?}");
+  assert!(work.entries - before.entries <= 4 * 20, "{work:?}");
+}
+
+/// Review H4d: many acts naming one record. A new one is judged, and the
+/// record's content; the others are not judged again for it.
+#[test]
+fn an_act_does_not_judge_again_every_act_of_its_target() {
+  let (a, b) = (key(0), key(1));
+  let mut w = World::new(a);
+  let g = w.genesis;
+  let b_id = w.admit(a, g, b, 1, false);
+  let mut log = w.delegate(b, b_id, key(8));
+  let mut a_log = w.delegate(a, w.founder, key(9));
+  let post = w.post(&mut log, g);
+  w.checkpoint(&log);
+  let mut bag = Bag::default();
+  let mut kept = Kept::new(&w.space);
+  bag.take(&w.items);
+  kept.step(&bag.view(&w.space), &w.items, "the post");
+  let before = kept.engine.work();
+  let n = 60;
+  for i in 0..n {
+    let at = w.items.len();
+    let act = w.act(&mut a_log, g, kind::DESIGNATE, post);
+    w.checkpoint(&a_log);
+    let batch = w.items[at..].to_vec();
+    bag.take(&batch);
+    let v = bag.view(&w.space);
+    kept.step(&v, &batch, &format!("designation {i}"));
+    assert_eq!(v.marks[&act].act, Some(ActMark::Counts));
+  }
+  let work = kept.engine.work();
+  assert!(
+    work.acts - before.acts <= 4 * n,
+    "each judged them all: {work:?}"
+  );
+  // A withdrawal is what decides the erasures of others: those are judged
+  // again when it comes, and the record's content with them.
+  let at = w.items.len();
+  let hide = w.act(&mut log, g, kind::WITHDRAW, post);
+  w.checkpoint(&log);
+  let batch = w.items[at..].to_vec();
+  bag.take(&batch);
+  let v = bag.view(&w.space);
+  kept.step(&v, &batch, "the withdrawal");
+  assert_eq!(v.marks[&hide].act, Some(ActMark::Counts));
+  assert!(matches!(v.marks[&post].content, Content::Withdrawn { .. }));
+}

@@ -1723,3 +1723,75 @@ fn a_purge_forgets_the_time_of_a_log_no_longer_cut_off() {
   assert!(!mark.exists(), "the mark stays");
   assert!(a.store.audit().unwrap());
 }
+
+// ---- review, group 3 ------------------------------------------------------
+
+/// Review H4a: a route grants nothing. The newest of a log is kept with
+/// nothing evaluated or judged again, a log's route changes only so many
+/// times until the caller says more may, and nobody who was removed has
+/// one taken.
+#[test]
+fn a_route_costs_a_signature_and_no_more() {
+  use stitch_space::statement::Kind;
+  use stitch_space::write::route;
+  let mut a = founder();
+  let mut b = admitted(&mut a, 1, Caps::default());
+  b.post("something");
+  give(&b.store, &mut a.store, &plenty());
+  let space = a.store.space();
+  let at = |seq: u64| route(space, b.me, b.log, b.device, [seq as u8; 32], seq);
+  let routes = |s: &Store| {
+    let all = s.statements();
+    all
+      .into_iter()
+      .filter(|x| x.kind() == Some(Kind::Route))
+      .count()
+  };
+  let work = a.store.work();
+  let took = a.store.ingest_statements(&[at(1)]).unwrap();
+  assert_eq!((took.kept, took.dropped), (1, 0));
+  assert_eq!(
+    a.store.roster().logs[&(b.me, b.log)]
+      .route
+      .as_ref()
+      .unwrap()
+      .seq,
+    1
+  );
+  assert_eq!(a.store.work(), work, "the engine was applied for a route");
+  assert!(a.store.take_changes().roster);
+  // A batch of them: the newest alone is looked at. Then one at a time:
+  // so many, and no more.
+  let batch: Vec<Signed> = (2..40).map(at).collect();
+  let took = a.store.ingest_statements(&batch).unwrap();
+  assert_eq!((took.kept, took.dropped), (1, 37));
+  let mut kept = 2;
+  for seq in 40..60 {
+    kept += a.store.ingest_statements(&[at(seq)]).unwrap().kept;
+  }
+  assert_eq!(
+    kept,
+    Store::ROUTE_CHANGES as usize,
+    "every newer one was taken"
+  );
+  assert_eq!(routes(&a.store), 1, "the old ones are kept");
+  // Not one signed by another's device, nor an older one.
+  a.store.refill_routes();
+  let forged = route(space, b.me, b.log, key(13), [9; 32], 1_000);
+  let took = a.store.ingest_statements(&[forged, at(3)]).unwrap();
+  assert_eq!((took.kept, took.rejected.len()), (0, 1));
+  assert!(a.store.audit().unwrap());
+  let roster = a.store.roster().clone();
+  a.reopen();
+  assert!(*a.store.roster() == roster);
+  // Removed: no route is taken, and the one held goes.
+  let s = a.signer();
+  let removal = s.sign(&s.removal(a.head(), b.me, a.store.view().pins(&b.me)));
+  a.store.ingest_statements(&[removal]).unwrap();
+  assert_eq!(routes(&a.store), 0);
+  let took = a.store.ingest_statements(&[at(2_000)]).unwrap();
+  assert_eq!((took.kept, took.rejected.len()), (0, 1));
+  assert_eq!(routes(&a.store), 0);
+  assert!(a.store.roster().logs[&(b.me, b.log)].route.is_none());
+  assert!(a.store.audit().unwrap());
+}

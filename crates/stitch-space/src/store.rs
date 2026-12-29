@@ -572,6 +572,8 @@ pub struct Store {
   /// A batch failed and what is on disk could not be read again: every
   /// call that takes something tries again, and fails until it can.
   unclean: bool,
+  /// How many times each log's route changed since `refill_routes`.
+  route_changes: BTreeMap<LogKey, u32>,
   /// What the open batch changed in memory, to put back if it cannot end.
   undo: Undo,
   fail_commits: usize,
@@ -783,6 +785,7 @@ impl Store {
       local,
       dirty: false,
       unclean: false,
+      route_changes: BTreeMap::new(),
       undo: Undo::default(),
       fail_commits: 0,
       crashed: false,
@@ -2005,6 +2008,156 @@ impl Store {
   }
 
   fn ingest_statements_in(&mut self, batch: &[Signed]) -> Result<Ingested> {
+    // Routes last: the delegation of their log may be in the same batch.
+    let mut out = self.ingest_plain(batch)?;
+    self.ingest_routes(batch, &mut out)?;
+    Ok(out)
+  }
+
+  /// Whether a statement is a route this build reads: taken by
+  /// `ingest_routes`, with no evaluation of the roster.
+  fn is_route(s: &Signed) -> bool {
+    s.kind() == Some(crate::statement::Kind::Route)
+      && matches!(
+        postcard::take_from_bytes::<u32>(&s.body),
+        Ok((crate::statement::VERSION, _))
+      )
+  }
+
+  /// How many times a log's route may change before the caller says more
+  /// may (`refill_routes`): a route costs a signature to check, and a
+  /// device may sign as many as it likes.
+  pub const ROUTE_CHANGES: u32 = 4;
+
+  /// Lets every log's route change again, `ROUTE_CHANGES` times: for the
+  /// caller's clock to call (hourly, say). An opening does the same.
+  pub fn refill_routes(&mut self) {
+    self.route_changes.clear();
+  }
+
+  /// Takes routes (where to dial a log's device): of each log the newest
+  /// by `(seq, endpoint)`, signed by a device of the log, of a member who
+  /// is one still. A route grants nothing, so nothing is evaluated or
+  /// judged again for one: the roster's hint is set, and the statement
+  /// kept in place of the log's last. Bounded: `ROUTE_CHANGES` a log
+  /// until `refill_routes`, counted before the signature is checked.
+  fn ingest_routes(&mut self, batch: &[Signed], out: &mut Ingested) -> Result<()> {
+    use crate::statement::Route;
+    let mut best: BTreeMap<LogKey, (u64, [u8; 32], &Signed)> = BTreeMap::new();
+    for s in batch.iter().filter(|s| Store::is_route(s)) {
+      if s.size() > MAX_STATEMENT {
+        out.rejected.insert(s.hash(), "too large".into());
+        continue;
+      }
+      let r = match s.decode::<Route>() {
+        Ok(r) if r.space == self.space => r,
+        Ok(_) => {
+          out.rejected.insert(s.hash(), "of another space".into());
+          continue;
+        }
+        Err(e) => {
+          out.rejected.insert(s.hash(), e);
+          continue;
+        }
+      };
+      let key = (r.member, r.log);
+      match best.get(&key) {
+        Some((seq, endpoint, _)) if (r.seq, r.endpoint) <= (*seq, *endpoint) => out.dropped += 1,
+        _ => {
+          out.dropped += best.insert(key, (r.seq, r.endpoint, s)).is_some() as usize;
+        }
+      }
+    }
+    let mut signed: Option<BTreeMap<MemberId, BTreeSet<Hash>>> = None;
+    for (key, (seq, endpoint, s)) in best {
+      let h = s.hash();
+      if self.statements.get(&h).is_some_and(|v| v.contains(s)) {
+        continue;
+      }
+      let Some(log) = self.roster.logs.get(&key) else {
+        // No delegation of its log is held (yet).
+        out.dropped += 1;
+        continue;
+      };
+      let member = self.roster.members.get(&key.0);
+      if member.is_some_and(|m| m.status != crate::trust::Status::Member) {
+        out
+          .rejected
+          .insert(h, "its member is not in the space".into());
+        continue;
+      }
+      if log
+        .route
+        .as_ref()
+        .is_some_and(|e| (seq, endpoint) <= (e.seq, e.endpoint))
+      {
+        out.dropped += 1;
+        continue;
+      }
+      let changes = self.route_changes.entry(key).or_default();
+      if *changes >= Store::ROUTE_CHANGES {
+        out.dropped += 1;
+        continue;
+      }
+      *changes += 1;
+      let Some(device) = log
+        .devices
+        .iter()
+        .find(|d| s.verify(d, &mut self.cache))
+        .map(|d| d.key_id())
+      else {
+        out
+          .rejected
+          .insert(h, "not signed by a device of its log".into());
+        continue;
+      };
+      // The log's routes held: this one takes their place.
+      let old: Vec<Hash> = self
+        .statements
+        .iter()
+        .filter(|(_, v)| {
+          v.first().is_some_and(|x| {
+            Store::is_route(x) && x.decode::<Route>().is_ok_and(|r| (r.member, r.log) == key)
+          })
+        })
+        .map(|(h, _)| *h)
+        .collect();
+      if old.is_empty() {
+        // One more statement of its member's: within their bound.
+        let signed = signed.get_or_insert_with(|| self.signed_by_members(&self.roster));
+        let of = signed.entry(key.0).or_default();
+        if of.len() >= Store::quota(&self.roster, &key.0) {
+          out.dropped += 1;
+          continue;
+        }
+        of.insert(h);
+      }
+      if self.undo.roster.is_none() {
+        self.undo.roster = Some(self.roster.clone());
+      }
+      if self.undo.engine.is_none() {
+        self.undo.work.get_or_insert(self.engine.work());
+        self.undo.engine = Some(self.engine.held());
+      }
+      for o in &old {
+        self.touch_statement(o);
+        self.statements.remove(o);
+        self.save_statement(o)?;
+      }
+      self.touch_statement(&h);
+      self.statements.insert(h, vec![s.clone()]);
+      self.save_statement(&h)?;
+      let hint = crate::trust::RouteHint { endpoint, seq };
+      self.roster.set_route(&key, &old, h, device, hint.clone());
+      self.engine.set_route(&key, &old, h, device, hint);
+      self.view.take();
+      self.changes.roster = true;
+      out.kept += 1;
+    }
+    Ok(())
+  }
+
+  fn ingest_plain(&mut self, batch: &[Signed]) -> Result<Ingested> {
     let mut out = Ingested::default();
     let mut added: Vec<Signed> = Vec::new();
     let mut trial: BTreeMap<Hash, Vec<&Signed>> = BTreeMap::new();
@@ -2012,7 +2165,7 @@ impl Store {
       // Before any signature is checked: who is over their bound.
       let roster = &self.roster;
       let mut signed = self.signed_by_members(roster);
-      for s in batch {
+      for s in batch.iter().filter(|s| !Store::is_route(s)) {
         if s.size() > MAX_STATEMENT {
           out.rejected.insert(s.hash(), "too large".into());
           continue;
@@ -2055,6 +2208,7 @@ impl Store {
     let mut signed = self.signed_by_members(&roster);
     let mut changed = false;
     let mut displaced = false;
+    let mut tallies: BTreeMap<MemberId, (usize, usize)> = BTreeMap::new();
     added.sort_by_key(|s| (s.hash(), s.signer));
     for s in added {
       let h = s.hash();
@@ -2090,8 +2244,14 @@ impl Store {
       let of = signed.entry(member).or_default();
       if !of.contains(&h) {
         let over = of.len() >= Store::quota(&roster, &member);
-        let waiting = of.iter().filter(|x| waits(x)).count();
-        let unread = of.iter().filter(|x| roster.newer.contains(x)).count();
+        // Counted once a member, then kept as their statements are taken
+        // (not once a statement: a batch of thousands is one pass).
+        let (waiting, unread) = *tallies.entry(member).or_insert_with(|| {
+          (
+            of.iter().filter(|x| waits(x)).count(),
+            of.iter().filter(|x| roster.newer.contains(x)).count(),
+          )
+        });
         if (waits(&h) && waiting >= self.caps.pending_statements)
           || (roster.newer.contains(&h) && unread >= self.caps.newer_statements)
         {
@@ -2120,9 +2280,17 @@ impl Store {
           }
           self.save_statement(&victim)?;
           of.remove(&victim);
+          if let Some(t) = tallies.get_mut(&member) {
+            t.0 -= waits(&victim) as usize;
+            t.1 -= roster.newer.contains(&victim) as usize;
+          }
           displaced = true;
         }
         of.insert(h);
+        if let Some(t) = tallies.get_mut(&member) {
+          t.0 += waits(&h) as usize;
+          t.1 += roster.newer.contains(&h) as usize;
+        }
       }
       self.touch_statement(&h);
       self.statements.entry(h).or_default().push(s);
