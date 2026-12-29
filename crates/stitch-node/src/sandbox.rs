@@ -65,6 +65,11 @@ const MASKED: &[&str] = &[
   // The vaults' device keys, and an unfinished creation's recovery kit.
   "vault",
   "vault-v4",
+  // Google Antigravity's bridge: its sign-in (a link to the CLI's OAuth
+  // token), and each running session's home, whose MCP configuration
+  // carries the bearer token of the node's loopback server for another
+  // thread's tools.
+  "antigravity",
   // Reserved: the spaces' stores, and sealed threads (not made yet).
   "spaces",
   "sealed",
@@ -518,6 +523,7 @@ mod tests {
         "vault",
         "vault-v4",
         "vault.off-1700000000",
+        "antigravity",
         "spaces",
         "sealed",
         // Whether or not signed in yet, and one this build does not know.

@@ -237,11 +237,13 @@ impl Kept {
             return Err(denied(refusal(path)));
           }
         }
-        // Not known where it is: judged once more by its name.
+        // Not known where it is: not opened. With paths kept from the
+        // thread, a file that cannot be placed is not one to read.
         None => {
-          if let Some(why) = self.refuses(path) {
-            return Err(denied(why));
-          }
+          return Err(denied(format!(
+            "{}: where the open file is cannot be told, and paths are kept from this thread",
+            path.display()
+          )));
         }
       }
     }

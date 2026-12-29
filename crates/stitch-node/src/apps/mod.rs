@@ -169,7 +169,7 @@ pub(crate) fn snapshot_kept(
   let mut flat = Flat::new();
   let (mut bytes, mut all) = (0u64, Vec::new());
   let needs = if meta.is_dir() {
-    threads::Needs::read(path)?
+    threads::Needs::read_kept(path, kept)?
   } else {
     None
   };
@@ -215,7 +215,7 @@ pub(crate) fn snapshot_kept(
         path.display()
       )));
     }
-    let ignore = Ignore::of(path);
+    let ignore = Ignore::of_kept(path, kept);
     let walk = walkdir::WalkDir::new(path)
       .follow_links(false)
       .sort_by_file_name()
@@ -2025,6 +2025,23 @@ mod tests {
     assert!(snapshot(&blobs, &link, "Leak", false, None).is_ok());
     std::fs::remove_file(&link).unwrap();
     assert!(snapshot_kept(&blobs, &data.join("site"), "Yes", false, None, &kept).is_ok());
+    // Nor what an app's own files of settings point to: the error of a
+    // `stitch-app.json` that does not parse would tell the key.
+    let sly = dir.path().canonicalize().unwrap().join("sly");
+    std::fs::create_dir_all(sly.join(".stitch")).unwrap();
+    std::fs::write(sly.join("index.html"), "<p>x</p>").unwrap();
+    std::os::unix::fs::symlink(data.join("node.key"), sly.join("stitch-app.json")).unwrap();
+    let Err(e) = snapshot_kept(&blobs, &sly, "No", false, None, &kept) else {
+      panic!("taken");
+    };
+    assert!(!e.to_string().contains("KEY-SECRET"), "{e}");
+    let Err(told) = snapshot(&blobs, &sly, "Leak", false, None) else {
+      panic!("it parsed");
+    };
+    let _ = told;
+    std::fs::remove_file(sly.join("stitch-app.json")).unwrap();
+    std::os::unix::fs::symlink(data.join("node.key"), sly.join(".stitch/ignore")).unwrap();
+    assert!(snapshot_kept(&blobs, &sly, "Yes", false, None, &kept).is_ok());
     assert!(snapshot_kept(&blobs, &app, "Yes", false, None, &kept).is_ok());
   }
 }

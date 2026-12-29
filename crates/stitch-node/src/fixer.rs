@@ -228,13 +228,33 @@ pub(crate) async fn connection(s: &std::sync::Arc<Shared>, peer: crate::peer::Pe
   let crate::peer::Peer::Process(Some(pid)) = peer else {
     return Connection::Free;
   };
-  match crate::peer::identify(s, peer).await {
-    crate::peer::Caller::Thread(t) if crate::selfimprove::in_fixer_mode(s, &t) => {
-      Connection::Fixer(t)
-    }
-    crate::peer::Caller::Node
-      if crate::peer::confined(pid as i32) && crate::selfimprove::settings(s).on =>
-    {
+  let caller = crate::peer::identify(s, peer).await;
+  let confined = pid != std::process::id() && crate::peer::confined(pid as i32);
+  classify(
+    caller,
+    confined,
+    |t| crate::selfimprove::in_fixer_mode(s, t),
+    // Read only for a sandboxed process of no thread: the settings are
+    // read from the configuration each time.
+    || crate::selfimprove::settings(s).on,
+  )
+}
+
+/// `connection`, from what was told of the peer. A sandboxed process
+/// that is no thread's shell is `Confined` whatever its ancestry reads:
+/// one that left a fixer's shell for good (`setsid`, a double fork) is
+/// init's child, which reads as the user's, and the sandbox is what it
+/// cannot leave.
+fn classify(
+  caller: crate::peer::Caller,
+  confined: bool,
+  fixer: impl Fn(&RecordId) -> bool,
+  on: impl Fn() -> bool,
+) -> Connection {
+  match caller {
+    crate::peer::Caller::Thread(t) if fixer(&t) => Connection::Fixer(t),
+    crate::peer::Caller::Thread(_) => Connection::Free,
+    crate::peer::Caller::Node | crate::peer::Caller::User if confined && on() => {
       Connection::Confined
     }
     _ => Connection::Free,
@@ -554,6 +574,42 @@ mod tests {
       None
     );
     node.stop().await.unwrap();
+  }
+
+  /// A sandboxed process that left its shell (`setsid`, a double fork: it
+  /// reads as the user's by its ancestry) is still held to what a fixer
+  /// is served while self-improvement is on; the user's own terminal,
+  /// and an ordinary thread's shell, are not.
+  #[test]
+  fn a_fixer_that_left_its_shell_is_still_confined() {
+    use crate::peer::Caller;
+    let t: RecordId = "2026-11-13T100000Z-laptop-abcd".parse().unwrap();
+    let fixer = |x: &RecordId| x.as_str().ends_with("abcd");
+    let other: RecordId = "2026-11-13T100000Z-laptop-zzzz".parse().unwrap();
+    assert_eq!(
+      classify(Caller::Thread(t.clone()), true, fixer, || true),
+      Connection::Fixer(t)
+    );
+    assert_eq!(
+      classify(Caller::User, true, fixer, || true),
+      Connection::Confined
+    );
+    assert_eq!(
+      classify(Caller::Node, true, fixer, || true),
+      Connection::Confined
+    );
+    assert_eq!(
+      classify(Caller::User, false, fixer, || true),
+      Connection::Free
+    );
+    assert_eq!(
+      classify(Caller::User, true, fixer, || false),
+      Connection::Free
+    );
+    assert_eq!(
+      classify(Caller::Thread(other), true, fixer, || true),
+      Connection::Free
+    );
   }
 
   /// A fixer's tools read no credential (`Kept`), sandboxed or not.

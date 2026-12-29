@@ -106,8 +106,27 @@ pub type Answerer =
 const DEFAULT_TRANSFER_LEASE_TTL: Duration = Duration::from_secs(30 * 60);
 
 struct SourceLease {
-  files: std::collections::HashMap<[u8; 32], PathBuf>,
+  /// Each file with what it was when registered (`identity`): opened
+  /// later, it is served only if it is still that file.
+  files: std::collections::HashMap<[u8; 32], Source>,
   last_used: Instant,
+}
+
+/// A registered source: its path, and its device and inode then.
+type Source = (PathBuf, Option<(u64, u64)>);
+
+/// A file's device and inode, the path itself (a link is not followed).
+fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = meta;
+    None
+  }
 }
 
 struct TransferSourcesInner {
@@ -146,6 +165,17 @@ impl TransferSources {
     let lease = inner.next_lease;
     inner.next_lease = inner.next_lease.wrapping_add(1).max(1);
     if !files.is_empty() {
+      // What each path is now: it was judged (and hashed) as this file.
+      let files = files
+        .into_iter()
+        .map(|(h, p)| {
+          let id = std::fs::symlink_metadata(&p)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| identity(&m));
+          (h, (p, id))
+        })
+        .collect();
       inner.leases.insert(
         lease,
         SourceLease {
@@ -189,7 +219,7 @@ impl TransferSources {
   /// Looks up a registered source file for `hash`, refreshing its lease
   /// timestamp, and opens it outside the mutex.
   pub(crate) fn open(&self, hash: &[u8; 32]) -> Option<(u64, std::fs::File)> {
-    let candidates: Vec<(u64, PathBuf)> = {
+    let candidates: Vec<(u64, Source)> = {
       let mut inner = self.inner.lock().expect("transfer_sources lock");
       Self::sweep_locked(&mut inner);
       let mut found = Vec::new();
@@ -202,8 +232,13 @@ impl TransferSources {
       }
       found
     };
-    for (id, path) in candidates {
-      if let Ok(file) = std::fs::File::open(&path) {
+    for (id, (path, was)) in candidates {
+      // Still the file that was registered: a link, or another file, put
+      // at its path since is not served in its place.
+      if let Ok(file) = std::fs::File::open(&path)
+        && file.metadata().ok().and_then(|m| identity(&m)) == was
+        && (was.is_some() || cfg!(not(unix)))
+      {
         return Some((id, file));
       }
     }
@@ -1122,5 +1157,30 @@ mod refresh_tests {
     let index = state.index.lock().unwrap();
     assert_eq!(index.thread_segments(&thread).unwrap().len(), 1);
     assert_eq!(index.items(root.repo()).unwrap().len(), 3);
+  }
+
+  /// A registered source is served only while it is the file that was
+  /// registered: a link, or another file, put at its path since is not.
+  #[cfg(unix)]
+  #[test]
+  fn a_source_replaced_since_it_was_registered_is_not_served() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let (file, key) = (dir.path().join("a.bin"), dir.path().join("node.key"));
+    std::fs::write(&file, "payload").unwrap();
+    std::fs::write(&key, "KEY-SECRET").unwrap();
+    let sources = TransferSources::default();
+    let hash = [7u8; 32];
+    sources.register(std::collections::HashMap::from([(hash, file.clone())]));
+    let mut text = String::new();
+    let (_, mut f) = sources.open(&hash).expect("served as registered");
+    f.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "payload");
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&key, &file).unwrap();
+    assert!(sources.open(&hash).is_none(), "a link in its place");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, "another file").unwrap();
+    assert!(sources.open(&hash).is_none(), "another file in its place");
   }
 }

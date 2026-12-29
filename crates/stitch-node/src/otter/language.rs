@@ -355,6 +355,22 @@ impl Confined {
   }
 }
 
+/// Whether `code` compiles, for a check or a filter refused as it is set
+/// (`schedules::compiles`, `events::filter_compiles`): with no file to
+/// include or read at all. Nothing asks the user before this runs, and
+/// what a file holds would come back in a diagnostic: the node's own
+/// directory was the root, and `@include("apps.token")` told the token.
+pub(crate) fn compiles_alone(code: &str, input_any: bool) -> Result<(), String> {
+  // No directory: `Confined` reads nothing.
+  let nowhere = Path::new("");
+  let mut input = serde_json::json!({ "code": code });
+  if input_any {
+    input["input_any"] = true.into();
+  }
+  let req = Request::parse(&input, nowhere)?;
+  effects(&req, nowhere).map(|_| ())
+}
+
 /// The files `FS.*` reaches for a thread in `cwd`: those under it. None
 /// at all when `cwd` holds something `kept` from the thread: Otter's
 /// access knows a directory, not what to leave out of it, so the whole
@@ -1168,6 +1184,42 @@ mod tests {
     assert!(err.contains("outside the thread's directory"), "{err}");
     assert!(Request::parse(&json!({"code": "1", "file": "x"}), &cwd).is_err());
     assert!(Request::parse(&json!({}), &cwd).is_err());
+  }
+
+  /// A check or a filter is compiled, as it is set, with no file to
+  /// include or read: not the node's own directory, whose files would
+  /// come back in the diagnostics.
+  #[test]
+  fn a_check_compiles_with_no_file_to_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    std::fs::write(data.join("apps.token"), "TOKEN-SECRET-0123456789").unwrap();
+    std::fs::write(data.join("ok.otr"), "@const(one 1)").unwrap();
+    compiles_alone("1 | Math.Add(2)", false).unwrap();
+    compiles_alone("1", true).unwrap();
+    // Rooted at the data directory (as it was), the token is told.
+    let rooted = |code: &str| {
+      let req = Request::parse(&json!({ "code": code }), data).unwrap();
+      effects(&req, data)
+    };
+    let told = rooted("@include(\"apps.token\")\n1").unwrap_err();
+    assert!(told.contains("TOKEN-SECRET"), "{told}");
+    // With no directory, nothing is read, whatever the path.
+    let own = std::env::current_dir().unwrap();
+    for path in [
+      "apps.token".to_owned(),
+      data.join("apps.token").display().to_string(),
+      "ok.otr".to_owned(),
+      own.join("Cargo.toml").display().to_string(),
+    ] {
+      for code in [format!("@include({path:?})\n1"), format!("@read({path:?})")] {
+        let err = compiles_alone(&code, false).unwrap_err();
+        assert!(
+          !err.contains("TOKEN-SECRET") && !err.contains("[package]"),
+          "{code}: {err}"
+        );
+      }
+    }
   }
 
   /// A thread whose directory holds the data directory (a global thread

@@ -264,6 +264,20 @@ impl Editing {
     }
   }
 
+  /// After `may` (the user may have been asked, and taken a while): the
+  /// path as it was named still leads to the file that was judged, and
+  /// that file is still none kept from the thread. A directory or a link
+  /// put on the way meanwhile is not followed to another file.
+  fn still(&self, named: &Path, judged: &Path) -> Result<(), String> {
+    if real(named) != judged {
+      return Err(format!(
+        "{} no longer leads where it did when this was allowed: nothing written",
+        named.display()
+      ));
+    }
+    self.kept.check(judged)
+  }
+
   /// Tells the guard what was written: a command later this turn may run
   /// it.
   fn wrote(&self, file: &Path) {
@@ -292,8 +306,10 @@ impl Editing {
         w.content.len()
       ));
     }
-    let file = real(&resolve(&self.cwd, &w.path, &self.aliases));
+    let named = resolve(&self.cwd, &w.path, &self.aliases);
+    let file = real(&named);
     let asked = self.may(thread, "write_file", &file, &w.content).await?;
+    self.still(&named, &file)?;
     let existed = file.exists();
     save(&file, w.content.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
     self.wrote(&file);
@@ -318,7 +334,8 @@ impl Editing {
     if e.old_string == e.new_string {
       return Err("old_string and new_string are the same: nothing would change".into());
     }
-    let file = real(&resolve(&self.cwd, &e.path, &self.aliases));
+    let named = resolve(&self.cwd, &e.path, &self.aliases);
+    let file = real(&named);
     // Whether the file may be written is settled before it is opened:
     // what a file holds (that the text is there, how often) is not told
     // of one the thread may not edit, nor of one kept from it.
@@ -329,6 +346,7 @@ impl Editing {
       e.new_string
     );
     let asked = self.may(thread, "edit_file", &file, &change).await?;
+    self.still(&named, &file)?;
     let text = self
       .kept
       .read(&file)
@@ -604,6 +622,48 @@ mod tests {
       std::fs::read_to_string(d.path().join("b.md")).unwrap(),
       "y y\n"
     );
+  }
+
+  /// While the user is asked, the path is not left to lead elsewhere: a
+  /// directory on its way replaced by a link (to where a key is) once the
+  /// write was allowed is not followed.
+  #[tokio::test]
+  async fn a_path_swapped_while_the_user_is_asked_is_not_written() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().canonicalize().unwrap();
+    let (place, out, secret) = (dir.join("place"), dir.join("out"), dir.join("secret"));
+    for p in [&place, &out, &secret] {
+      std::fs::create_dir_all(p).unwrap();
+    }
+    std::fs::write(secret.join("key"), "KEY").unwrap();
+    std::fs::write(out.join("key"), "old").unwrap();
+    let mut e = editing(&place, Some(true));
+    // The approval takes a while: the directory is swapped meanwhile.
+    let (from, to) = (out.clone(), secret.clone());
+    e.approver = Some(Arc::new(move |_| {
+      let (from, to) = (from.clone(), to.clone());
+      Box::pin(async move {
+        std::fs::rename(&from, from.with_extension("gone")).unwrap();
+        std::os::unix::fs::symlink(&to, &from).unwrap();
+        Decision {
+          allow: true,
+          ..Decision::default()
+        }
+      })
+    }));
+    let o = e
+      .call(
+        &thread(),
+        "write_file",
+        &json!({"path": out.join("key"), "content": "new"}),
+      )
+      .await;
+    assert!(
+      !o.ok && o.output.contains("no longer leads"),
+      "{}",
+      o.output
+    );
+    assert_eq!(std::fs::read_to_string(secret.join("key")).unwrap(), "KEY");
   }
 
   #[tokio::test]

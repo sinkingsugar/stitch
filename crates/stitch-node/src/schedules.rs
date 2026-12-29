@@ -2525,12 +2525,10 @@ fn show(s: &Arc<Shared>, id: &str) -> Result<String> {
 /// An inline check that does not parse or compile is refused when it is
 /// set, not found out at its first firing (where it was taken for a
 /// failing firing, and a self-wake paused itself with its deadline).
-pub(crate) fn compiles(s: &Shared, code: &str) -> Result<()> {
-  let dir = s.data.as_path();
-  let req =
-    crate::otter::language::Request::parse(&json!({ "code": code }), dir).map_err(Error::Config)?;
-  crate::otter::language::effects(&req, dir)
-    .map(|_| ())
+pub(crate) fn compiles(_: &Shared, code: &str) -> Result<()> {
+  // With no file to include or read (`compiles_alone`): nothing asks
+  // before this runs, and a file's text comes back in a diagnostic.
+  crate::otter::language::compiles_alone(code, false)
     .map_err(|e| Error::Config(format!("the check does not compile:\n{e}")))
 }
 

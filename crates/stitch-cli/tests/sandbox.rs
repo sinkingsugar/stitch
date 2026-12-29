@@ -712,7 +712,9 @@ async fn stitch_commands_in_a_masked_session() {
       failed.push(format!("{what}:\n{out}"));
     }
   };
-  let stitch_in = |args: &str| format!("'{exe}' --data '{d}' {args} </dev/null; echo $?");
+  // (Not as a thread of the node this test may itself run under.)
+  let stitch_in =
+    |args: &str| format!("env -u STITCH_THREAD '{exe}' --data '{d}' {args} </dev/null; echo $?");
 
   let out = run(
     &s,
@@ -794,6 +796,30 @@ async fn stitch_commands_in_a_masked_session() {
     "chat --attach a key",
     &out,
   );
+  // What a thread's commands do with `stitch` is served as before: only
+  // the node's secrets are kept from them. A thread is spawned, told
+  // and cancelled; the mode is read; the approval mode asks (it has no
+  // thread here to ask in, and says so, not a sandbox).
+  let out = run(&s, &stitch_in("chat --detach 'look around'")).await;
+  let spawned = out.lines().next().unwrap_or("").trim().to_owned();
+  check(
+    out.ends_with("\n0") && spawned.contains("-masked-"),
+    "chat --detach from a sandboxed shell",
+    &out,
+  );
+  for command in [
+    format!("send {spawned} 'one more thing'"),
+    format!("cancel {spawned}"),
+    format!("rename {spawned} 'a name'"),
+    "yolo".to_owned(),
+  ] {
+    let out = run(&s, &stitch_in(&command)).await;
+    check(
+      !out.contains("does not serve") && out.ends_with("0"),
+      &command,
+      &out,
+    );
+  }
   // Self-improvement's settings are the user's: a sandboxed process that
   // is no thread's shell (however its ancestry reads) is not taken for
   // the user.

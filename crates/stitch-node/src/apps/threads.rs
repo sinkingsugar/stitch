@@ -176,11 +176,25 @@ impl Needs {
   /// Reads and checks `stitch-app.json` in an app's directory: `None`
   /// when there is none; an error saying what is wrong otherwise.
   pub fn read(dir: &std::path::Path) -> Result<Option<Needs>> {
+    Needs::read_kept(dir, &crate::kept::Kept::default())
+  }
+
+  /// `read`, nothing of `kept` read: a `stitch-app.json` that is a link
+  /// to a kept file would be told in the error of what does not parse.
+  pub(crate) fn read_kept(
+    dir: &std::path::Path,
+    kept: &crate::kept::Kept,
+  ) -> Result<Option<Needs>> {
     let path = dir.join(NEEDS_FILE);
     if !path.is_file() {
       return Ok(None);
     }
-    let text = std::fs::read_to_string(&path).map_err(Error::io(path.display()))?;
+    let text = kept
+      .read(&path)
+      .and_then(|b| {
+        String::from_utf8(b).map_err(|_| std::io::Error::other("it is not text (UTF-8)"))
+      })
+      .map_err(Error::io(path.display()))?;
     let needs: Needs =
       serde_json::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
     if needs.container.as_ref().is_some_and(|c| c.pins.is_some()) {
