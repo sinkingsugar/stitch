@@ -2206,7 +2206,9 @@ fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
 impl ShellTools {
   /// What the thread's sandboxed shells do not read (`Sandbox::masked`:
   /// the node's own secrets), which `view_file` does not read for it
-  /// either; nothing for a thread whose shells are not sandboxed.
+  /// either. Nothing for a thread whose shells are not masked (unsandboxed,
+  /// or an ordinary thread's on Linux): a refusal there would be no
+  /// boundary, `cat` reading the file.
   pub(crate) fn masked(&self) -> &[PathBuf] {
     self
       .sandbox

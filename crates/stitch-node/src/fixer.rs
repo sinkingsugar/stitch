@@ -52,6 +52,9 @@ pub(crate) fn confine_rules(fixer: bool, rules: &mut Rules) {
 ///   homes, whose `bin`s are on the user's PATH.
 /// - it reads none of the credentials (`unreadable`): SSH keys, the `gh`
 ///   token, git's credential stores, the keychains.
+/// - nor the node's own secrets (`masked`, design §2.3), on Linux too,
+///   where an ordinary thread's sandbox is not masked: a fixer's already
+///   lists what it reads entry by entry.
 pub(crate) fn confine_sandbox(
   fixer: bool,
   sandbox: &mut stitch_shell::Sandbox,
@@ -92,6 +95,7 @@ pub(crate) fn confine_sandbox(
     sandbox.writable.push(cargo.join("git"));
   }
   sandbox.unreadable = unreadable;
+  sandbox.masked = crate::sandbox::masked(data);
 }
 
 /// A fixer's own worktree (the stitch-dev skill's step 1, `just worktree
@@ -252,6 +256,8 @@ pub(crate) fn refuses(s: &Shared, who: &Connection, req: &crate::api::Request) -
     R::Issue { .. }
     | R::Notify { .. }
     | R::Status
+    // Its sandbox masks the keys `stitch id` and the like would read.
+    | R::Trust { .. }
     | R::Jobs
     | R::Search { .. }
     | R::Models { .. }

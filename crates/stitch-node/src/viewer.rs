@@ -392,13 +392,13 @@ pub(crate) fn unreadable(input: &Value, base: &Path, unreadable: &[PathBuf]) -> 
   ))
 }
 
-/// Why `view_file` does not read what `input` names in a sandboxed
-/// thread: one of the node's own secrets, which its shells do not read
-/// either (`Sandbox::masked`, design §2.3).
+/// Why `view_file` does not read what `input` names in a thread whose
+/// sandbox is masked: one of the node's own secrets, which its shells do
+/// not read either (`Sandbox::masked`, design §2.3).
 pub(crate) fn masked(input: &Value, base: &Path, masked: &[PathBuf]) -> Option<String> {
   let path = kept(input, base, masked)?;
   Some(format!(
-    "{} is not read by a sandboxed thread (the node's own secrets)",
+    "{} is not read by this thread (the node's own secrets, which its sandbox masks)",
     path.display()
   ))
 }

@@ -19,6 +19,7 @@ use stitch_node::client::Client;
 use stitch_node::config::Config;
 use stitch_node::keys::{self, Store};
 use stitch_node::place::{self, Place};
+use stitch_node::trustview;
 use stitch_records::{Attachment, Author, Draft, NodeName, RecordId, Ref, kinds};
 use stitch_store::sync::sync_roots;
 use stitch_store::{AssignmentStatus, AttentionItem, BlobStore, Index, RecordRoot, Role};
@@ -6486,12 +6487,9 @@ fn run(cli: Cli) -> Result<()> {
         Ok::<_, Box<dyn Error>>(())
       })?;
     }
-    Command::Identity => identity_command(&cli)?,
+    Command::Identity => print_trust(&cli, trustview::IDENTITY)?,
     Command::Fleet(cmd) => fleet_command(&cli, cmd)?,
-    Command::Id => {
-      let key = load_or_create_key(&data_dir(&cli)?.join("node.key"))?;
-      println!("{}", key.public());
-    }
+    Command::Id => print_trust(&cli, trustview::ID)?,
     Command::Peer(PeerCommand::Add { name, id, addrs }) => {
       let path = data_dir(&cli)?.join("peers.toml");
       let mut peers = Peers::load(&path)?;
@@ -6503,26 +6501,7 @@ fn run(cli: Cli) -> Result<()> {
       std::fs::create_dir_all(data_dir(&cli)?)?;
       peers.save(&path)?;
     }
-    Command::Peer(PeerCommand::Ls) => {
-      let state = trust(&cli)?;
-      // What the running node last knew of each (`peers-seen.toml`).
-      let seen = state
-        .seen_path()
-        .map(|p| stitch_net::SeenPeers::load(&p))
-        .unwrap_or_default();
-      for p in state.known_peers()? {
-        let addrs: Vec<String> = p.addrs.iter().map(ToString::to_string).collect();
-        println!("{:<12} {}  {}", p.name, p.id, addrs.join(" "));
-        if let Some(s) = seen.peer.get(&p.name) {
-          println!("{:<12} {}", "", seen_line(s));
-        }
-      }
-      // Peer identity v2: who has access, the admins, the legacy list.
-      if state.identity().is_some() {
-        println!();
-        print_status(&state.fleet_status()?);
-      }
-    }
+    Command::Peer(PeerCommand::Ls) => print_trust(&cli, trustview::PEERS)?,
     Command::Peer(PeerCommand::Remove { name }) => {
       let state = trust(&cli)?;
       let target = state
@@ -7344,39 +7323,6 @@ fn run(cli: Cli) -> Result<()> {
   Ok(())
 }
 
-/// A peer's reachability: `reached 2m ago, direct 192.168.0.20:4433, 3 ms;
-/// last sync 0.81s`, then the failure since, if any.
-fn seen_line(s: &stitch_net::Seen) -> String {
-  let mut parts = Vec::new();
-  match s.reached {
-    Some(at) => {
-      let mut p = format!("reached {}", stitch_net::ago(at));
-      match s.path {
-        Some(stitch_net::PathKind::Direct) => {
-          p.push_str(", direct");
-          if let Some(a) = &s.addr {
-            p.push_str(&format!(" {a}"));
-          }
-        }
-        Some(stitch_net::PathKind::Relay) => p.push_str(", relay"),
-        None => {}
-      }
-      if let Some(ms) = s.rtt_ms {
-        p.push_str(&format!(", {ms} ms"));
-      }
-      parts.push(p);
-    }
-    None => parts.push("never reached".into()),
-  }
-  if let Some(ms) = s.sync_ms {
-    parts.push(format!("last sync {:.2}s", ms as f64 / 1000.0));
-  }
-  if let (Some(at), Some(e)) = (s.failed, &s.error) {
-    parts.push(format!("failed {}: {e}", stitch_net::ago(at)));
-  }
-  parts.join("; ")
-}
-
 /// The trust view (local list and peer records) without a running node.
 fn trust(cli: &Cli) -> Result<NodeState> {
   let data = data_dir(cli)?;
@@ -7421,82 +7367,48 @@ fn text_arg(v: &str) -> Result<String> {
   }
 }
 
-fn identity_command(cli: &Cli) -> Result<()> {
+/// Prints a view of the node's identity and trust (`trustview`): the
+/// running node's, so that this command reads no key itself (a thread's
+/// sandbox may mask them, design §2.3); with no node running, or one from
+/// before it answered, from the data directory as before.
+fn print_trust(cli: &Cli, what: &str) -> Result<()> {
   let data = data_dir(cli)?;
-  let local = stitch_net::fleet::Local::load_or_create(&data.join("identity"))?;
-  println!("node ID:      {}", local.node);
-  println!("fingerprint:  {}", local.fingerprint());
-  let endpoint = load_or_create_key(&data.join("node.key"))?.public();
-  println!("endpoint:     {endpoint} (a routing hint only)");
-  match stitch_net::trust::FleetPin::load(&data.join("identity/fleet.toml"))? {
-    Some(pin) => println!(
-      "fleet:        {} (genesis {})",
-      pin.fleet,
-      pin.genesis.fingerprint()
-    ),
-    None => println!("fleet:        none pinned (v1 only, as before)"),
+  let asked = runtime()?.block_on(async {
+    let mut c = Client::connect(&data).await.ok()?;
+    let req = Request::Trust {
+      what: what.to_owned(),
+    };
+    Some(match c.request(&req).await {
+      Ok(Reply::Lines(lines)) => Ok(lines),
+      Ok(Reply::Error(e)) => Err(e),
+      Ok(other) => Err(format!("unexpected reply: {other:?}")),
+      Err(e) => Err(e.to_string()),
+    })
+  });
+  let lines = match asked {
+    Some(Ok(lines)) => lines,
+    refused => {
+      let here = || -> Result<Vec<String>> {
+        Ok(match what {
+          trustview::ID => vec![trustview::endpoint(&data)?],
+          trustview::IDENTITY => trustview::identity(&data, &trustview::endpoint(&data)?)?,
+          trustview::PEERS => trustview::peers(&trust(cli)?)?,
+          _ => trustview::fleet(&trust(cli)?)?,
+        })
+      };
+      match (here(), refused) {
+        (Ok(lines), _) => lines,
+        // What the node said, when it answered: this command may be kept
+        // from the keys.
+        (Err(_), Some(Err(said))) => return Err(said.into()),
+        (Err(e), _) => return Err(e),
+      }
+    }
+  };
+  for l in lines {
+    println!("{l}");
   }
   Ok(())
-}
-
-fn print_status(st: &stitch_net::fleet::Status) {
-  println!(
-    "fleet {} (genesis {})",
-    st.pin.fleet,
-    st.pin.genesis.fingerprint()
-  );
-  println!(
-    "this node: {} {}{}",
-    st.node,
-    st.fingerprint,
-    if st.admin { " (admin)" } else { "" }
-  );
-  if let Some(o) = &st.overflow {
-    println!("ROSTER REFUSED: {o}: nobody is let in on /2");
-  }
-  if st.foreign_bundle {
-    println!("WARNING: an admission of this node's ID binds a bundle not its own");
-  }
-  if st.heads > 1 {
-    println!(
-      "WARNING: the authority chain is forked ({} heads): merge it",
-      st.heads
-    );
-  }
-  println!("admins (A*):");
-  for (name, fp) in &st.admins {
-    println!("  {name:<12} {fp}");
-  }
-  println!("nodes with access:");
-  for (name, node, fp, seq, admin) in &st.members {
-    let a = if *admin { " admin" } else { "" };
-    println!("  {name:<12} {node} {fp} seq {seq}{a}");
-  }
-  for n in &st.conflicts {
-    println!("  CONFLICT: {n} has conflicting admissions (denied until resolved)");
-  }
-  for n in &st.name_clashes {
-    println!("  NAME CLASH: `{n}` names more than one node: rename one");
-  }
-  let l = &st.legacy;
-  println!(
-    "legacy (v1) list{}:",
-    if l.disabled {
-      " (disabled: /1 off)"
-    } else {
-      ""
-    }
-  );
-  for p in &l.peers {
-    let state = match (&p.upgraded, p.removed) {
-      (Some(n), _) => format!("upgraded ({n}): /1 refused"),
-      (None, true) => "removed: /1 refused".into(),
-      (None, false) if l.disabled => "/1 off".into(),
-      (None, false) => "still on /1".into(),
-    };
-    println!("  {:<12} {}  {state}", p.name, p.endpoint);
-  }
-  println!("verified statements kept: {}", st.verified);
 }
 
 fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
@@ -7515,7 +7427,7 @@ fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
     _ => stitch_net::trust::Reason::Lost,
   };
   match cmd {
-    FleetCommand::Status => print_status(&pinned()?.fleet_status()?),
+    FleetCommand::Status => print_trust(cli, trustview::FLEET)?,
     FleetCommand::Genesis { replace } => {
       user_only("the genesis")?;
       let state = trust(cli)?;

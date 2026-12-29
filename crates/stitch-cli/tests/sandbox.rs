@@ -365,21 +365,35 @@ fn a_nodes_data(data: &Path) -> Vec<PathBuf> {
   secrets
 }
 
-/// Every thread's sandbox, writable and read-only (design §2.3, masking):
-/// the node's own secrets in its data directory are not read, those there
-/// when the shell starts, those made later and those written anew (a
-/// temporary file renamed over the old one, as the node writes them).
-/// The rest is as before: the home and data directories are listed, the
-/// configuration and the records read, the socket connected to, the
-/// records written (by a writable thread), git and the network work.
+/// Whose sandbox `the_nodes_own_secrets` tries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Whose {
+  Writable,
+  ReadOnly,
+  /// As `fixer::confine_sandbox` makes it: the user's credentials
+  /// unreadable, the node's secrets masked, nothing of the data directory
+  /// written.
+  Fixer,
+}
+
+/// Masking (design §2.3): on macOS every thread's sandbox, writable and
+/// read-only, and on both systems a fixer's, read none of the node's own
+/// secrets in its data directory: those there when the shell starts, those
+/// made later and those written anew (a temporary file renamed over the
+/// old one, as the node writes them). An ordinary thread's on Linux is as
+/// it was: it reads them, and goes on reading what is saved while it runs
+/// (the configuration). The rest works in all of them: the configuration
+/// and the records read, the socket connected to, the records written (by
+/// a writable thread), git and the network.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_nodes_own_secrets_are_masked() {
-  for read_only in [false, true] {
+async fn the_nodes_own_secrets() {
+  for whose in [Whose::Writable, Whose::ReadOnly, Whose::Fixer] {
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let root = root.path().canonicalize().unwrap();
     let (home, work) = (root.join("home"), root.join("work"));
     let data = home.join(".stitch");
     std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
     let secrets = a_nodes_data(&data);
     std::fs::write(home.join(".gitconfig"), "[user]\n").unwrap();
     std::os::unix::fs::symlink(&data, work.join("link")).unwrap();
@@ -388,22 +402,41 @@ async fn the_nodes_own_secrets_are_masked() {
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
 
-    let sandbox = stitch_node::sandbox::sandbox(Some(&work), &work, &data, &[], &[], read_only);
-    for secret in &secrets {
-      assert!(
-        sandbox.masked.iter().any(|m| secret.starts_with(m)),
-        "{} in {:?}",
-        secret.display(),
-        sandbox.masked
-      );
-    }
+    let fixer = whose == Whose::Fixer;
+    let mut sandbox = stitch_node::sandbox::sandbox(
+      Some(&work),
+      &work,
+      &data,
+      &[],
+      &[],
+      whose == Whose::ReadOnly,
+    );
     assert!(sandbox.unreadable.is_empty());
+    if fixer {
+      sandbox.writable.retain(|p| !p.starts_with(&data));
+      sandbox.unreadable = vec![home.join(".ssh")];
+      sandbox.masked = stitch_node::sandbox::masked(&data);
+    }
+    // Which sandboxes are masked.
+    let masked = !sandbox.masked.is_empty();
+    assert_eq!(masked, fixer || cfg!(target_os = "macos"), "{whose:?}");
+    if masked {
+      for secret in &secrets {
+        assert!(
+          sandbox.masked.iter().any(|m| secret.starts_with(m)),
+          "{} in {:?}",
+          secret.display(),
+          sandbox.masked
+        );
+      }
+    }
     let Some(s) = sandboxed(&work, sandbox).await else {
       return;
     };
     let (h, d) = (home.display(), data.display());
 
-    // No secret is read, by its path or through a link.
+    // Masked: no secret is read, by its path or through a link. Not
+    // masked: read, as before.
     let mut line = String::new();
     for secret in &secrets {
       line.push_str(&format!("cat '{}' 2>/dev/null; ", secret.display()));
@@ -411,16 +444,36 @@ async fn the_nodes_own_secrets_are_masked() {
     line.push_str(
       "cat link/node.key 2>/dev/null; cat link/identity/bundle.key 2>/dev/null; \
        python3 -c 'print(open(\"link/credentials.toml\").read())' 2>/dev/null; \
-       cp link/node.key copied 2>/dev/null; cat copied 2>/dev/null; echo checked",
+       echo; echo checked",
     );
-    assert_eq!(run(&s, &line).await, "checked");
+    let out = run(&s, &line).await;
+    if masked {
+      assert_eq!(out.trim(), "checked", "{whose:?}");
+    } else {
+      assert_eq!(
+        out.matches("KEY-SECRET").count(),
+        secrets.len() + 3,
+        "{whose:?}: {out}"
+      );
+    }
 
-    // The rest is as before.
+    // The rest works. (Linux lists no directory above a hidden path: a
+    // fixer's price.)
+    if !(fixer && cfg!(target_os = "linux")) {
+      let out = run(
+        &s,
+        &format!(
+          "ls -a '{h}' | grep -cx -e .stitch -e .gitconfig; \
+           ls '{d}' | grep -cx -e home -e config.toml"
+        ),
+      )
+      .await;
+      assert_eq!(out, "2\n2", "{whose:?}");
+    }
     let out = run(
       &s,
       &format!(
-        "ls -a '{h}' | grep -cx -e .stitch -e .gitconfig; ls '{d}' | grep -cx -e home -e config.toml; \
-         cat '{d}/config.toml'; cat '{d}/home/record'; echo; cat '{h}/.gitconfig'; \
+        "cat '{d}/config.toml'; cat '{d}/home/record'; echo; cat '{h}/.gitconfig'; \
          python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); \
          s.connect(\"{d}/node.sock\"); print(\"socket\")'; \
          (exec 3<>/dev/tcp/127.0.0.1/{port}) && echo network"
@@ -428,8 +481,8 @@ async fn the_nodes_own_secrets_are_masked() {
     )
     .await;
     assert_eq!(
-      out, "2\n2\nnode_name = \"x\"\na record\n[user]\nsocket\nnetwork",
-      "read-only {read_only}"
+      out, "node_name = \"x\"\na record\n[user]\nsocket\nnetwork",
+      "{whose:?}"
     );
     drop((socket.accept().unwrap(), server.accept().unwrap()));
     let out = run(
@@ -441,12 +494,12 @@ async fn the_nodes_own_secrets_are_masked() {
       ),
     )
     .await;
-    let expected = if read_only {
-      "committed"
-    } else {
+    let expected = if whose == Whose::Writable {
       "records-written\ncommitted"
+    } else {
+      "committed"
     };
-    assert_eq!(out, expected, "read-only {read_only}");
+    assert_eq!(out, expected, "{whose:?}");
 
     // Made while the session runs: a key made on first use, a sign-in, and
     // the credentials written anew as the node writes them.
@@ -456,11 +509,12 @@ async fn the_nodes_own_secrets_are_masked() {
     let out = run(
       &s,
       &format!(
-        "cat '{d}/share.key' '{d}/oauth-openai.json' '{d}/credentials.toml.tmp' 2>/dev/null; echo checked"
+        "cat '{d}/share.key' '{d}/oauth-openai.json' '{d}/credentials.toml.tmp' 2>/dev/null; \
+         echo; echo checked"
       ),
     )
     .await;
-    assert_eq!(out, "checked");
+    assert_eq!(out.trim() == "checked", masked, "{whose:?}: {out}");
     std::fs::rename(
       data.join("credentials.toml.tmp"),
       data.join("credentials.toml"),
@@ -468,15 +522,16 @@ async fn the_nodes_own_secrets_are_masked() {
     .unwrap();
     let out = run(
       &s,
-      &format!("cat '{d}/credentials.toml' link/credentials.toml 2>/dev/null; echo checked"),
+      &format!("cat '{d}/credentials.toml' link/credentials.toml 2>/dev/null; echo; echo checked"),
     )
     .await;
-    assert_eq!(out, "checked");
+    assert_eq!(out.trim() == "checked", masked, "{whose:?}: {out}");
 
-    // Linux's price (Landlock has no exception to a rule; a mount namespace
-    // would not have it): what is made or written anew, while the session
-    // runs, in a directory holding a masked path is not read by it.
-    // macOS denies paths, and reads it.
+    // The configuration saved while the session runs (a temporary file
+    // renamed over it) is read after: an ordinary thread's session keeps
+    // working. Not by a fixer's on Linux, Landlock's price (it grants what
+    // was there entry by entry), which is why only a fixer's is masked
+    // there.
     std::fs::write(data.join("config.toml.tmp"), "node_name = \"y\"\n").unwrap();
     std::fs::rename(data.join("config.toml.tmp"), data.join("config.toml")).unwrap();
     let out = run(
@@ -484,10 +539,10 @@ async fn the_nodes_own_secrets_are_masked() {
       &format!("cat '{d}/config.toml' 2>/dev/null || echo not-read"),
     )
     .await;
-    if cfg!(target_os = "linux") {
-      assert_eq!(out, "not-read");
+    if fixer && cfg!(target_os = "linux") {
+      assert_eq!(out, "not-read", "{whose:?}");
     } else {
-      assert_eq!(out, "node_name = \"y\"");
+      assert_eq!(out, "node_name = \"y\"", "{whose:?}");
     }
     s.close().await;
   }
@@ -530,4 +585,112 @@ async fn a_masked_path_is_not_read_under_another_name() {
   // of the directory holding the data directory is not read: the price).
   assert_eq!(out, "w");
   s.close().await;
+}
+
+/// From a masked session, the commands that show the node's identity and
+/// peers ask the running node (`Request::Trust`) rather than read its
+/// keys: `stitch id`, `stitch identity` and `stitch peer ls` answer as
+/// they do outside, and the keys stay unread.
+#[tokio::test(flavor = "multi_thread")]
+async fn stitch_id_works_in_a_masked_session() {
+  let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+  let root = root.path().canonicalize().unwrap();
+  let (data, work) = (root.join("data"), root.join("work"));
+  std::fs::create_dir_all(&work).unwrap();
+  let stitch = |args: &[&str]| {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_stitch"))
+      .arg("--data")
+      .arg(&data)
+      .args(args)
+      .env_remove("STITCH_SUPERVISED")
+      .env_remove("INVOCATION_ID")
+      .env_remove("STITCH_THREAD")
+      .output()
+      .unwrap();
+    format!(
+      "{}{}",
+      String::from_utf8_lossy(&out.stdout),
+      String::from_utf8_lossy(&out.stderr)
+    )
+  };
+  let setup = stitch(&["setup", "--name", "masked", "--local"]);
+  assert!(setup.contains("node masked"), "{setup}");
+  // No apps served: the fixed port is the machine's own node's.
+  let mut config = stitch_node::config::Config::load(&data).unwrap();
+  config.apps = Some(stitch_node::config::AppsSettings {
+    port: Some(0),
+    ..Default::default()
+  });
+  config.save(&data).unwrap();
+  let id = stitch(&["id"]);
+  let id = id.trim();
+  assert!(id.len() >= 32 && !id.contains(' '), "{id}");
+
+  /// The node, stopped when the test ends however it ends.
+  struct Running(std::process::Child);
+  impl Drop for Running {
+    fn drop(&mut self) {
+      let _ = self.0.kill();
+      let _ = self.0.wait();
+    }
+  }
+  let node = Running(
+    std::process::Command::new(env!("CARGO_BIN_EXE_stitch"))
+      .arg("--data")
+      .arg(&data)
+      .arg("node")
+      .env_remove("STITCH_SUPERVISED")
+      .env_remove("INVOCATION_ID")
+      .env_remove("STITCH_THREAD")
+      .stdin(std::process::Stdio::null())
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .spawn()
+      .unwrap(),
+  );
+  let started = std::time::Instant::now();
+  loop {
+    let status = stitch(&["node", "status"]);
+    if status.contains("node masked") {
+      break;
+    }
+    assert!(
+      started.elapsed() < Duration::from_secs(60),
+      "the node did not start: {status}"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+  }
+
+  let Some(s) = sandboxed(
+    &work,
+    Sandbox {
+      writable: vec![work.clone()],
+      masked: stitch_node::sandbox::masked(&data),
+      ..Sandbox::default()
+    },
+  )
+  .await
+  else {
+    return;
+  };
+  let exe = env!("CARGO_BIN_EXE_stitch");
+  let d = data.display();
+  let out = run(
+    &s,
+    &format!("cat '{d}/node.key' >/dev/null 2>&1 || echo key-denied; '{exe}' --data '{d}' id"),
+  )
+  .await;
+  assert_eq!(out, format!("key-denied\n{id}"));
+  let out = run(&s, &format!("'{exe}' --data '{d}' identity")).await;
+  assert!(
+    out.contains("node ID:") && out.contains(&format!("endpoint:     {id}")),
+    "{out}"
+  );
+  let out = run(&s, &format!("'{exe}' --data '{d}' peer ls && echo listed")).await;
+  assert!(out.ends_with("listed"), "{out}");
+  // No fleet here: the node's own words, not a refused read.
+  let out = run(&s, &format!("'{exe}' --data '{d}' fleet status")).await;
+  assert!(out.contains("no fleet pinned"), "{out}");
+  s.close().await;
+  drop(node);
 }

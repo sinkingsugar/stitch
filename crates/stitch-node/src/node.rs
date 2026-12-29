@@ -8845,6 +8845,15 @@ where
         Some(node) => peer_models(s, &node).await,
         None => Ok(models(s).await),
       },
+      Request::Trust { what } => {
+        let endpoint = s.net().map(|n| n.endpoint().id().to_string());
+        Ok(Reply::Lines(crate::trustview::lines(
+          &what,
+          s.state(),
+          &s.data,
+          endpoint,
+        )?))
+      }
       Request::Status => {
         let state = s.state();
         let peers = state.known_peers().unwrap_or_default();

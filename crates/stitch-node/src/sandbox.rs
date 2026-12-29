@@ -6,8 +6,9 @@
 //! stay read-only), and what `[shell] writable` adds.
 //! Everything else is read-only to them; writing there takes a command
 //! run outside the sandbox, which asks. A read-only thread's shells write
-//! only temporary directories (design §2.2). None reads the node's own
-//! secrets (`MASKED`; design §2.3, masking).
+//! only temporary directories (design §2.2). On macOS none reads the
+//! node's own secrets (`MASKED`; design §2.3, masking); on Linux only a
+//! fixer's is kept from them (`fixer::confine_sandbox`).
 
 use std::path::{Path, PathBuf};
 
@@ -35,9 +36,10 @@ const DATA_WRITABLE: &[&str] = &[
   "index.sqlite-journal",
 ];
 
-/// The node's own secrets in its data directory, which no sandboxed shell
-/// reads (design §2.3, masking): a thread's commands have no use for
-/// them, and what reads them is the node, or the user's own `stitch`.
+/// The node's own secrets in its data directory, which a masked sandbox
+/// does not read (design §2.3, masking; `masked_for` says which sandboxes
+/// are): a thread's commands have no use for them, and what reads them is
+/// the node, or the user's own `stitch`.
 /// Every file here that holds a key, a token or a credential is in this
 /// list, and nothing else of the data directory: the socket, the records,
 /// the index and the configuration stay as they were.
@@ -83,8 +85,22 @@ const MASKED_LIKE: &[(&str, &str)] = &[
 /// whether or not they are there.
 const SIGN_INS: &[&str] = &["anthropic", "openai", "grok"];
 
-/// What no sandboxed shell reads in the data directory `data`: `MASKED`,
-/// and what is there now of `MASKED_LIKE`.
+/// What an ordinary thread's sandbox masks in `data`: all of `masked` on
+/// macOS, where Seatbelt denies paths at no price. Nothing on Linux:
+/// Landlock's way stops a running session reading what is written anew
+/// beside a masked path (the configuration once saved, `~/.gitconfig`),
+/// which daily work does not take (design §2.3, masking). A fixer's
+/// sandbox is masked on both (`fixer::confine_sandbox`).
+fn masked_for(data: &Path) -> Vec<PathBuf> {
+  if cfg!(target_os = "macos") {
+    masked(data)
+  } else {
+    Vec::new()
+  }
+}
+
+/// The node's own secrets in the data directory `data`: `MASKED`, and
+/// what is there now of `MASKED_LIKE`.
 pub fn masked(data: &Path) -> Vec<PathBuf> {
   // A relative path would name nothing to the sandbox.
   let data = std::path::absolute(data).unwrap_or_else(|_| data.to_owned());
@@ -131,7 +147,7 @@ pub fn sandbox(
   if read_only {
     return Sandbox {
       writable: temporary(),
-      masked: masked(data),
+      masked: masked_for(data),
       ..Sandbox::default()
     };
   }
@@ -198,7 +214,7 @@ pub fn sandbox(
   Sandbox {
     writable,
     siblings,
-    masked: masked(data),
+    masked: masked_for(data),
     ..Sandbox::default()
   }
 }
@@ -409,11 +425,12 @@ mod tests {
     }
   }
 
-  /// Every thread's sandbox, writable or read-only, masks the node's own
-  /// secrets and nothing a thread's commands use; a fixer's keeps its own
-  /// list of what it does not read, and is masked as any other.
+  /// What is masked is the node's own secrets and nothing a thread's
+  /// commands use: in every thread's sandbox on macOS, writable or
+  /// read-only, and in none on Linux but a fixer's, which is masked on
+  /// both and keeps its own list of what it does not read.
   #[test]
-  fn every_sandbox_masks_the_nodes_own_secrets() {
+  fn the_nodes_own_secrets_are_masked_where_it_costs_nothing() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().canonicalize().unwrap().join("data");
     std::fs::create_dir_all(data.join("vault.off-1700000000")).unwrap();
@@ -423,6 +440,12 @@ mod tests {
     let place = Path::new("/somewhere/checkout");
     for read_only in [false, true] {
       let s = sandbox(Some(place), place, &data, &[], &[], read_only);
+      let list = masked(&data);
+      if cfg!(target_os = "macos") {
+        assert_eq!(s.masked, list);
+      } else {
+        assert!(s.masked.is_empty(), "{:?}", s.masked);
+      }
       for name in [
         "identity",
         "node.key",
@@ -443,11 +466,7 @@ mod tests {
         "oauth-grok.json",
         "oauth-future.json",
       ] {
-        assert!(
-          s.masked.contains(&data.join(name)),
-          "{name}: {:?}",
-          s.masked
-        );
+        assert!(list.contains(&data.join(name)), "{name}: {list:?}");
       }
       // What a thread's commands use stays: the socket, the records, the
       // index, the configuration, the sign-ins' locks.
@@ -464,11 +483,8 @@ mod tests {
       ] {
         let p = data.join(name);
         assert!(
-          !s.masked
-            .iter()
-            .any(|m| p.starts_with(m) || m.starts_with(&p)),
-          "{name}: {:?}",
-          s.masked
+          !list.iter().any(|m| p.starts_with(m) || m.starts_with(&p)),
+          "{name}: {list:?}"
         );
       }
       // Not the user's own credentials (a fixer's list): `git push` works.
@@ -476,7 +492,7 @@ mod tests {
       let mut fixers = s.clone();
       crate::fixer::confine_sandbox(true, &mut fixers, &data, &[]);
       assert_eq!(fixers.unreadable, crate::fixer::unreadable(&[]));
-      assert_eq!(fixers.masked, s.masked);
+      assert_eq!(fixers.masked, list);
     }
     // A relative data directory names absolute paths.
     assert!(masked(Path::new("data")).iter().all(|p| p.is_absolute()));

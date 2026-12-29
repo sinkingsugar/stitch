@@ -157,6 +157,8 @@ pub fn read_only_allows(r: &Request) -> bool {
     // to a remote browser.
     | Request::Client
     | Request::Dashboard
+    // The node's identity (made on first use) and its peers: the CLI's.
+    | Request::Trust { .. }
     | Request::AppThreads { .. }
     | Request::WebSessions { .. }
     | Request::Chat { .. }

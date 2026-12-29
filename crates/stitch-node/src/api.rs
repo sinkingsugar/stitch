@@ -205,6 +205,14 @@ pub enum Request {
     ttl_secs: u64,
   },
   Status,
+  /// The node's identity and whom it trusts, as the lines `stitch id`
+  /// (`what` = `id`), `stitch identity` (`identity`), `stitch peer ls`
+  /// (`peers`) and `stitch fleet status` (`fleet`) print
+  /// (`crate::trustview`): asked of the node so that the command reads no
+  /// key itself, which a sandbox may mask (design §2.3). `Reply::Lines`.
+  Trust {
+    what: String,
+  },
   /// Restart the node: the node itself starts its successor (or, under a
   /// supervisor, exits for it to), so a restart asked from a sandboxed
   /// shell never runs the new node inside that sandbox. `now` stops what
@@ -2309,6 +2317,7 @@ mod wire_tests {
       },
       Invite { ttl_secs: 60 },
       Status,
+      Trust { what: s("id") },
       Restart {
         now: true,
         successor: false,
