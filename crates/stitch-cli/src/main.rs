@@ -3431,7 +3431,7 @@ async fn check_mcp(data: &Path) -> Result<()> {
   }
   let settings = Config::load(data)?.mcp.unwrap_or_default();
   let hub = stitch_node::mcp::Mcp::new(data);
-  for l in stitch_node::mcp::check(&hub, &settings, cwd.as_deref(), data).await {
+  for l in stitch_node::mcp::check(&hub, &settings, cwd.as_deref(), data, true).await {
     println!("{l}");
   }
   hub.stop_all().await;

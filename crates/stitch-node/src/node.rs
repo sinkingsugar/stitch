@@ -8891,6 +8891,8 @@ where
           &s.mcp_settings(),
           cwd.as_deref().map(Path::new),
           &s.data,
+          // A process in a sandbox starts no server.
+          standing != crate::standing::Standing::Confined,
         )
         .await,
       )),

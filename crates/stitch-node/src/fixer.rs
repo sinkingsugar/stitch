@@ -519,6 +519,42 @@ mod tests {
     }
   }
 
+  /// A fixer's commands may ask the node who it is (their sandbox masks
+  /// the keys `stitch id` would read), never have it start MCP servers.
+  #[tokio::test]
+  async fn a_fixers_commands_ask_the_nodes_identity_and_start_no_server() {
+    use stitch_records::RecordId;
+    let dir = tempfile::tempdir().unwrap();
+    let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+    crate::config::Config {
+      node: Some("laptop".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    stitch_store::RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let thread: RecordId = "2026-11-13T100000Z-laptop-abcd".parse().unwrap();
+    use crate::api::Request as R;
+    for who in [Connection::Fixer(thread), Connection::Confined] {
+      assert_eq!(refuses(&s, &who, &R::Trust { what: "id".into() }), None);
+      assert!(refuses(&s, &who, &R::McpCheck { cwd: None }).is_some());
+    }
+    assert_eq!(
+      refuses(&s, &Connection::Free, &R::McpCheck { cwd: None }),
+      None
+    );
+    node.stop().await.unwrap();
+  }
+
   /// A fixer's tools read no credential (`Kept`), sandboxed or not.
   #[test]
   fn a_fixers_tools_read_no_credential() {

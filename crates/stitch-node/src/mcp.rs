@@ -851,6 +851,11 @@ impl Server {
   /// listing them failed and has not been tried again yet (the start's
   /// backoff). The listing is shared and waited for without locking the
   /// server, so a server slow to list stalls no call.
+  /// The tools it listed last, if it ever did: nothing is started.
+  pub async fn known_tools(&self) -> Option<Vec<Tool>> {
+    self.state.lock().await.tools.clone()
+  }
+
   pub async fn tools(&self) -> Result<Vec<Tool>, String> {
     let conn = match self.connection().await {
       Ok(c) => c,
@@ -1826,11 +1831,18 @@ pub(crate) fn save(dir: &Path, bytes: &[u8], ext: &str) -> Result<PathBuf, Strin
 /// started, its tools listed as lines, those threads in `cwd` get marked.
 /// The servers are left running: the command's own hub stops them, the
 /// node's keeps them for its threads.
+///
+/// Without `start` (who asks is a process in a sandbox, `standing`):
+/// nothing is started. A server runs unsandboxed with its secrets, and
+/// one whose program is where the sandbox writes would be the way out of
+/// it. The configured servers are named, with the tools of those that
+/// listed them already.
 pub async fn check(
   hub: &Mcp,
   settings: &McpSettings,
   cwd: Option<&Path>,
   data: &Path,
+  start: bool,
 ) -> Vec<String> {
   if settings.servers.is_empty() {
     return vec![format!(
@@ -1839,13 +1851,25 @@ pub async fn check(
     )];
   }
   hub.configure(&settings.servers);
-  let here = McpTools::new(hub, &settings.enabled(cwd), data.join("downloads"));
-  here.prepare().await;
-  let enabled: std::collections::BTreeSet<String> =
-    here.definitions().into_iter().map(|d| d.name).collect();
+  let enabled: Option<std::collections::BTreeSet<String>> = if start {
+    let here = McpTools::new(hub, &settings.enabled(cwd), data.join("downloads"));
+    here.prepare().await;
+    Some(here.definitions().into_iter().map(|d| d.name).collect())
+  } else {
+    None
+  };
   let mut out = Vec::new();
   for server in hub.servers() {
-    match server.tools().await {
+    let tools = if start {
+      server.tools().await
+    } else {
+      server.known_tools().await.ok_or_else(|| {
+        "not started (a process in a sandbox starts none: `stitch mcp` in a terminal of the \
+         user's does, or a thread that uses it)"
+          .to_owned()
+      })
+    };
+    match tools {
       Ok(tools) => {
         out.push(format!(
           "{}: {} tool(s){}",
@@ -1862,7 +1886,7 @@ pub async fn check(
             .unwrap_or_else(|| format!("{} (name too long: left out)", t.name));
           out.push(format!(
             "  {name}{}{}",
-            if enabled.contains(&name) {
+            if enabled.as_ref().is_some_and(|e| e.contains(&name)) {
               "  [enabled here]"
             } else {
               ""
@@ -1909,5 +1933,31 @@ mod tests {
     for bad in ["", "My", "a_b", "a.b"] {
       assert!(!valid_server_name(bad), "{bad}");
     }
+  }
+
+  /// Asked by a process in a sandbox, the check starts no server: one
+  /// that never listed its tools is named as not started, and its
+  /// program has not run.
+  #[tokio::test]
+  async fn a_check_without_starting_runs_no_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let settings: McpSettings = toml::from_str(&format!(
+      "[servers.probe]\ncommand = \"sh\"\nargs = [\"-c\", \"touch '{}'; sleep 5\"]\n",
+      ran.display()
+    ))
+    .unwrap();
+    let hub = Mcp::new(dir.path());
+    let lines = check(&hub, &settings, None, dir.path(), false).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("probe: not started"), "{lines:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!ran.exists(), "the server's program ran");
+    // Asked by the user it is started (and here fails to speak MCP).
+    let lines = check(&hub, &settings, None, dir.path(), true).await;
+    assert!(lines[0].starts_with("probe: "), "{lines:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(ran.exists(), "started for the user");
+    hub.stop_all().await;
   }
 }
