@@ -347,12 +347,8 @@ async fn two_nodes_share_a_space() {
     tokio::time::sleep(Duration::from_millis(200)).await;
   }
 
-  // Both nodes start again and still have it all. (They may not find each
-  // other here: with direct addresses only, a new port is not looked up.)
-  let mut ada = one.restart().await;
-  assert_eq!(search(&mut ada, "dangles").await[0].record, before);
-  let mut bea = two.restart().await;
-  let _: Vec<Synced> = ask(
+  // Asked for, a sync says whom it reached.
+  let with: Vec<Synced> = ask(
     &mut bea,
     SpaceOp::Sync {
       space: SPACE.into(),
@@ -360,5 +356,10 @@ async fn two_nodes_share_a_space() {
   )
   .await
   .unwrap();
-  assert_eq!(search(&mut bea, "dangles").await.len(), 1);
+  assert_eq!(with.len(), 1, "{with:?}");
+  assert!(with[0].error.is_none() && with[0].complete, "{with:?}");
+
+  // Started again, a node still has it all.
+  let mut ada = one.restart().await;
+  assert_eq!(search(&mut ada, "dangles").await[0].record, before);
 }
