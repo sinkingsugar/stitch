@@ -2152,11 +2152,27 @@ async fn join(data: &Path, name: &str, port: u16, ticket: &stitch_net::Ticket) {
 /// "always", the thread is made writable and asks no more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_participant_relayed_to_another_node_asks_too() {
+  relayed_participant(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tainted_relayed_participant_is_refused_without_asking() {
+  relayed_participant(true).await;
+}
+
+async fn relayed_participant(tainted: bool) {
   if !outside_any_sandbox() {
     return;
   }
   let (a, b, c1) = (write("ra.txt"), write("rb.txt"), write("rc.txt"));
-  let mac_scripts = scripts(&[("opus", &[&a, "Wrote ra.", &b, &c1, "Wrote rb and rc."])]);
+  let mac_scripts = if tainted {
+    scripts(&[
+      ("opus", &["Ready.", &a, "Refused."]),
+      ("plain", &["Taint event handled."]),
+    ])
+  } else {
+    scripts(&[("opus", &[&a, "Wrote ra.", &b, &c1, "Wrote rb and rc."])])
+  };
   let (phone_api, _phone_seen) = serve(scripts(&[])).await;
   let (mac_api, mac_seen) = serve(mac_scripts).await;
   let dir = tempfile::tempdir().unwrap();
@@ -2204,6 +2220,20 @@ async fn a_read_only_participant_relayed_to_another_node_asks_too() {
     .to_owned();
   assert_eq!(read_only_of(&mut p, &opus_t).await, true);
 
+  if tainted {
+    say(&mut p, &r, "Ready?").await;
+    taint_for_room(&mut m, &opus_t).await;
+    tokio::time::timeout(Duration::from_secs(90), say(&mut p, &r, "Make ra"))
+      .await
+      .unwrap();
+    assert_write_refused(&mac_seen);
+    assert!(questions(&mac.join("home")).is_empty());
+    assert!(found(&d, "ra.txt").is_none());
+    p.request(&Request::Stop).await.unwrap();
+    phone_node.wait().await.unwrap();
+    mac_node.stop().await.unwrap();
+    return;
+  }
   // Round one: ra.txt asked on the Mac, allowed once from the phone.
   let mut talker = Client::connect(&phone).await.unwrap();
   let room = r.clone();
@@ -4223,8 +4253,11 @@ async fn an_older_host_leaves_the_round_where_it_was_typed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn room_and_participant_compaction_carry_user_switched_mode_both_directions() {
   let s = scripts(&[
-    ("opus", &["Opus round one.", "Opus round two."]),
-    ("sonnet", &["Sonnet round one.", "Sonnet round two."]),
+    ("opus", &["Opus round one.", "Opus round two.", "Third."]),
+    (
+      "sonnet",
+      &["Sonnet round one.", "Sonnet round two.", "Third."],
+    ),
     (
       "plain",
       &[
@@ -4334,6 +4367,23 @@ async fn room_and_participant_compaction_carry_user_switched_mode_both_direction
     "writable room participant switched read-only must stay read-only after compaction"
   );
 
+  // A client still showing the predecessor switches the live successor.
+  for on in [true, false] {
+    c.request(&Request::ReadOnly {
+      thread: opus_t.clone(),
+      on: Some(on),
+    })
+    .await
+    .unwrap();
+    assert_eq!(read_only_of(&mut c, &opus_c).await, on);
+  }
+  c.request(&Request::ReadOnly {
+    thread: r1.clone(),
+    on: Some(true),
+  })
+  .await
+  .unwrap();
+
   // 2. Room compaction (`clone_room_state`): both directions preserved.
   let Reply::Forked(r2) = c
     .request(&Request::Fork {
@@ -4370,10 +4420,12 @@ async fn room_and_participant_compaction_carry_user_switched_mode_both_direction
     "room compaction must keep switched-read-only participant read-only"
   );
 
-  // 3. `as_chat: true` summarized fork of a room yields a writable 1:1 chat.
+  // The room's own switch survives independently of its participants.
+  assert_eq!(read_only_of(&mut c, &r2).await, true);
+  say(&mut c, &r2, "Third round").await;
   let Reply::Forked(as_chat_t) = c
     .request(&Request::Fork {
-      thread: r1.clone(),
+      thread: r2.clone(),
       upto: None,
       last: None,
       no_attachments: false,
@@ -4388,8 +4440,8 @@ async fn room_and_participant_compaction_carry_user_switched_mode_both_direction
   };
   assert_eq!(
     read_only_of(&mut c, &as_chat_t).await,
-    false,
-    "as_chat summarized fork of a room must be writable"
+    true,
+    "summarized chat must inherit the compacted room's own mode"
   );
 
   node.stop().await;
@@ -4983,6 +5035,15 @@ async fn a_tainted_room_participant_in_a_room_turn_stays_refused_without_asking(
     .unwrap()
     .to_owned();
 
+  taint_for_room(&mut c, &opus_t).await;
+  say(&mut c, &r, "Please write a file in this room turn").await;
+  assert!(questions(&node.home).is_empty());
+  assert!(found(&node.data, "tainted-room-turn.txt").is_none());
+  assert_write_refused(&seen);
+  node.stop().await;
+}
+
+async fn taint_for_room(c: &mut Client, opus_t: &str) {
   // Taint opus_t with an untrusted profile that still permits `write_file`.
   c.request(&Request::Events {
     input: json!({
@@ -5006,29 +5067,22 @@ async fn a_tainted_room_participant_in_a_room_turn_stays_refused_without_asking(
   .await
   .unwrap();
   for _ in 0..200 {
-    let (es, _) = entries(&mut c, &opus_t).await;
+    let (es, _) = entries(c, opus_t).await;
     if es.iter().any(|e| e["text"] == "Taint event handled.") {
-      break;
+      return;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
   }
+  panic!("taint event not handled");
+}
 
-  say(&mut c, &r, "Please write a file in this room turn").await;
-
+fn assert_write_refused(seen: &Seen) {
   assert!(
-    questions(&node.home).is_empty(),
-    "tainted room participant in a room turn must never ask: {:?}",
-    questions(&node.home)
-  );
-  assert!(found(&node.data, "tainted-room-turn.txt").is_none());
-  assert!(
-    of(&seen, "opus").iter().any(|b| b
+    of(seen, "opus").iter().any(|b| b
       .to_string()
       .contains("this thread is read-only: write_file is refused")),
-    "expected read-only refusal (not tool ceiling): {:?}",
-    of(&seen, "opus")
+    "expected read-only refusal (not tool ceiling)"
   );
-  node.stop().await;
 }
 
 /// A read-only room participant that starts a report-woken turn untrusted=false
@@ -5252,15 +5306,16 @@ async fn a_direct_message_to_a_read_only_room_participant_stays_refused_without_
   );
   assert!(found(&node.data, "direct-user.txt").is_none());
   assert!(found(&node.data, "direct-peer.txt").is_none());
-  let refusals: usize = of(&seen, "plain")
-    .iter()
-    .filter(|b| {
-      b.to_string()
-        .contains("this thread is read-only: write_file is refused")
-    })
+  // Earlier requests repeat history; count only the final transcript.
+  let refusals = of(&seen, "plain")
+    .last()
+    .unwrap()
+    .to_string()
+    .matches("this thread is read-only: write_file is refused")
     .count();
-  assert!(
-    refusals >= 2,
+  assert_eq!(
+    refusals,
+    2,
     "expected read-only refusal on both direct turns (got {refusals}): {:?}",
     of(&seen, "plain")
   );
@@ -5271,11 +5326,25 @@ async fn a_direct_message_to_a_read_only_room_participant_stays_refused_without_
 /// without asking when woken by a report (issue 2026-12-28T195437Z-gamer-q6sm).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removed_room_participant_woken_by_a_report_stays_refused_without_asking() {
+  removed_participant(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_participant_removed_after_room_compaction_cannot_ask() {
+  removed_participant(true).await;
+}
+
+async fn removed_participant(compact: bool) {
   let write_rem = write("removed-report.txt");
-  let s = scripts(&[(
-    "plain",
-    &["Child done.", &write_rem, "Removed report done."],
-  )]);
+  let mut plain = vec!["Child done.", &write_rem, "Removed report done."];
+  if compact {
+    plain.insert(0, "Summary.");
+  }
+  let s = scripts(&[
+    ("plain", &plain),
+    ("opus", &["Ready."]),
+    ("sonnet", &["Ready."]),
+  ]);
   let (base, seen) = serve(s).await;
   let node = Node::start(&base).await;
   let mut c = node.client().await;
@@ -5301,6 +5370,26 @@ async fn a_removed_room_participant_woken_by_a_report_stays_refused_without_aski
     .unwrap()
     .to_owned();
 
+  if compact {
+    say(&mut c, &r, "Ready?").await;
+    let Reply::Forked(next) = c
+      .request(&Request::Fork {
+        thread: r.clone(),
+        upto: None,
+        last: Some(1),
+        no_attachments: false,
+        no_tools: false,
+        summarize: true,
+        as_chat: false,
+      })
+      .await
+      .unwrap()
+    else {
+      panic!("expected compacted room")
+    };
+    let active = json_of(&mut c, &Request::RoomInfo { thread: next }).await;
+    assert_ne!(active["participants"][0]["thread"], opus_t);
+  }
   // Remove opus from the room's current roster.
   c.request(&Request::RoomUpdate {
     thread: r.clone(),

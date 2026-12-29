@@ -342,6 +342,17 @@ pub fn taint_of(index: &stitch_store::Index, thread: &RecordId) -> Vec<Profile> 
   }
 }
 
+pub(crate) fn successor_taint(
+  index: &stitch_store::Index,
+  thread: &RecordId,
+) -> Result<Vec<Profile>> {
+  let Some(v) = index.current_user_value(thread, FIELD)? else {
+    return Ok(Vec::new());
+  };
+  serde_json::from_value(v.value)
+    .map_err(|e| Error::Config(format!("cannot inherit {thread}'s taint: {e}")))
+}
+
 /// Whether a turn on `thread` with turn-scoped `profiles` is held by any
 /// untrusted capability profile (either passed on the turn or persisted as
 /// taint on the thread). Fails closed to `true` on index errors or unparsable
@@ -373,7 +384,24 @@ pub(crate) fn taint(s: &Shared, thread: &RecordId, p: &Profile) -> Result<()> {
   if p.trusted {
     return Ok(());
   }
-  let mut now = taint_of(&s.state().index.lock().expect("index lock"), thread);
+  // A delivery may have selected a still-running predecessor before a
+  // compaction. Hold both that turn and the conversation going forward.
+  let _gate = s.mode_gate.lock().expect("mode gate");
+  let newest = s
+    .state()
+    .index
+    .lock()
+    .expect("index lock")
+    .try_compaction_newest(thread)?;
+  merge(s, thread, p)?;
+  if &newest != thread {
+    merge(s, &newest, p)?;
+  }
+  Ok(())
+}
+
+fn merge(s: &Shared, thread: &RecordId, p: &Profile) -> Result<()> {
+  let mut now = successor_taint(&s.state().index.lock().expect("index lock"), thread)?;
   if now.contains(p) {
     return Ok(());
   }
@@ -386,6 +414,26 @@ pub(crate) fn taint(s: &Shared, thread: &RecordId, p: &Profile) -> Result<()> {
     eprintln!("thread {thread}: not taken out of memory: {e}");
   }
   Ok(())
+}
+
+/// Persist the inherited ceiling before the new thread becomes visible.
+pub(crate) fn inherit(
+  s: &Shared,
+  root: &stitch_store::RecordRoot,
+  id: &RecordId,
+  profiles: &[Profile],
+) -> Result<()> {
+  if profiles.is_empty() {
+    return Ok(());
+  }
+  crate::meta::set_in(
+    s,
+    root,
+    id,
+    FIELD,
+    toml::Value::Array(profiles.iter().map(Profile::to_toml).collect()),
+    Author::user(s.state().node.clone()),
+  )
 }
 
 /// Writes a thread's taint as it is to stand (empty: lifted).
@@ -843,7 +891,29 @@ mod tests {
       &mut index,
     );
     assert!(super::is_untrusted(&index, &t_tainted, &[]));
+    // A transient index failure must abort inheritance, not permanently
+    // taint a clean successor or silently lift a real restriction.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn
+      .execute("ALTER TABLE records RENAME TO unavailable", [])
+      .unwrap();
+    for t in [&t_clean, &t_tainted] {
+      assert!(super::successor_taint(&index, t).is_err());
+    }
+    conn
+      .execute("ALTER TABLE unavailable RENAME TO records", [])
+      .unwrap();
+    assert!(super::successor_taint(&index, &t_clean).unwrap().is_empty());
+    assert_eq!(
+      super::successor_taint(&index, &t_tainted).unwrap(),
+      [untrusted]
+    );
     let _s2 = publish_profile(&t_tainted, &s1, toml::Value::Array(Vec::new()), &mut index);
+    assert!(
+      super::successor_taint(&index, &t_tainted)
+        .unwrap()
+        .is_empty()
+    );
     assert!(!super::is_untrusted(&index, &t_tainted, &[]));
 
     // Unparsable element in taint array fails closed to untrusted.
@@ -865,6 +935,9 @@ mod tests {
       &mut index,
     );
     assert!(super::is_untrusted(&index, &t_bad_type, &[]));
+
+    assert!(super::successor_taint(&index, &t_bad_entry).is_err());
+    assert!(super::successor_taint(&index, &t_bad_type).is_err());
 
     // Index read error fails closed to untrusted.
     rusqlite::Connection::open(&db)

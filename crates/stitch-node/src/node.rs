@@ -504,6 +504,9 @@ pub(crate) struct Shared {
   /// (before `index`, `moves`, `runs`, `steers`, `claiming`), never held across
   /// `.await`; `rooms.runs` and `index` are never held together.
   pub(crate) expiry_gate: Mutex<()>,
+  /// Serializes mode switches and taint merges with successor publication.
+  /// Take before `index`; release before awaiting or handling clone failure.
+  pub(crate) mode_gate: Mutex<()>,
   /// Told that a sync brought records (`Shared::brought`).
   arrivals: mpsc::UnboundedSender<()>,
   /// Backoff deadline for the 60 s expiry tick after an offline peer sync
@@ -1967,7 +1970,13 @@ impl Shared {
     let thread = thread.cloned();
     crate::rules::Live::new(move || match weak.upgrade() {
       Some(s) => crate::rules::Granted {
-        read_only: thread.as_ref().is_some_and(|t| s.read_only(t)),
+        read_only: thread.as_ref().is_some_and(|t| {
+          // Tools bound before a handoff must also see a later tightening.
+          let index = s.state().index.lock().expect("index lock");
+          let newest = index.compaction_newest(t);
+          crate::meta::read_only(&index, t)
+            || (&newest != t && crate::meta::read_only(&index, &newest))
+        }),
         yolo: crate::rules::runs_unasked(&s.approval_in(&place)),
         allow: s.granted(&key),
         mcp: s
@@ -2682,19 +2691,30 @@ impl Shared {
   /// one in the read-only sandbox.
   pub(crate) async fn set_read_only(self: &Arc<Self>, thread: &RecordId, on: bool) -> Result<()> {
     let (s, t) = (self.clone(), thread.clone());
-    tokio::task::spawn_blocking(move || {
+    let newest = tokio::task::spawn_blocking(move || {
+      let _gate = s.mode_gate.lock().expect("mode gate");
+      let t = s
+        .state()
+        .index
+        .lock()
+        .expect("index lock")
+        .try_compaction_newest(&t)?;
       crate::meta::set(
         &s,
         &t,
         "approval",
         if on { "read-only" } else { "default" }.into(),
         stitch_records::Author::user(s.state().node.clone()),
-      )
+      )?;
+      Ok::<_, Error>(t)
     })
     .await
     .map_err(|e| Error::Config(e.to_string()))??;
     if on {
-      self.shells.close_sessions(thread).await;
+      self.shells.close_sessions(&newest).await;
+      if &newest != thread {
+        self.shells.close_sessions(thread).await;
+      }
     }
     Ok(())
   }
@@ -3653,6 +3673,7 @@ async fn start_inner(
     scripts: Default::default(),
     publishing: tokio::sync::Mutex::new(()),
     expiry_gate: Mutex::new(()),
+    mode_gate: Mutex::new(()),
     arrivals,
     expire_backoff_until: Mutex::new(None),
     models: Default::default(),
@@ -7426,7 +7447,9 @@ where
               let (s, repo) = (s.clone(), repo.0.repo().clone());
               tokio::spawn(async move { sync_one(&s, &repo).await });
             }
-            Reply::Lines(vec![mode_word(s.read_only(&t)).to_owned()])
+            let index = s.state().index.lock().expect("index lock");
+            let on = crate::meta::read_only(&index, &index.compaction_newest(&t));
+            Reply::Lines(vec![mode_word(on).to_owned()])
           })
         }
         Err(e) => Err(e.into()),

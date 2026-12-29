@@ -370,49 +370,57 @@ async fn fork_with(
       .unwrap_or(original.author.node.as_str());
     draft = draft.field("cwd_node", cwd_node)?;
   }
-  if spec.summarize && !stay_room {
-    let read_only =
-      crate::meta::successor_read_only(&state.index.lock().expect("index lock"), &spec.thread);
-    if read_only {
-      draft = draft.field("approval", "read-only")?;
-    }
-  }
   let draft = more(continues.write(draft)?)?;
-  if !stay_room {
-    // Its tools and skills as the thread had them changed.
-    let (tools, skills) =
-      crate::toolset::thread_changes(&state.index.lock().expect("index lock"), &spec.thread);
-    crate::toolset::write_changes(&root, &state.index, &state.node, &id, &tools, &skills)?;
-  }
-  let record = draft.into_record(id, jiff::Timestamp::now());
-  root.publish_record(&record)?;
-  state.index.lock().expect("index lock").refresh(&root)?;
-  // Untrusted events in its history: the fork (a compaction too) is held
-  // as the thread was, its summary included (docs/events.md).
-  let taint = crate::profile::taint_of(&state.index.lock().expect("index lock"), &spec.thread);
-  if !taint.is_empty() {
-    crate::profile::write(s, &record.id, &taint)?;
-  }
-  if stay_room {
-    let folder = state
-      .index
-      .lock()
-      .expect("index lock")
-      .record(&spec.thread)?
-      .and_then(|r| r.fields.get("folder").cloned());
-    if let Err(e) = crate::rooms::clone_room_state(
-      s,
-      &spec.thread,
-      &record.id,
-      &headed,
-      &root,
-      &place,
-      folder.as_ref(),
-      spec.summarize,
-    ) {
-      crate::delete::purge_one(s, &record.id).await;
-      return Err(e);
+  let (record, cloned) = {
+    // Switches and taint merges precede the snapshot or see the indexed
+    // successor. Include the roster, but never hold the gate over an await.
+    let _gate = s.mode_gate.lock().expect("mode gate");
+    let taint =
+      crate::profile::successor_taint(&state.index.lock().expect("index lock"), &spec.thread)?;
+    crate::profile::inherit(s, &root, &id, &taint)?;
+    if !stay_room {
+      // Its tools and skills as the thread had them changed.
+      let (tools, skills) =
+        crate::toolset::thread_changes(&state.index.lock().expect("index lock"), &spec.thread);
+      crate::toolset::write_changes(&root, &state.index, &state.node, &id, &tools, &skills)?;
     }
+
+    let draft = if spec.summarize
+      && crate::meta::successor_read_only(&state.index.lock().expect("index lock"), &spec.thread)
+    {
+      draft.field("approval", "read-only")?
+    } else {
+      draft
+    };
+    let record = draft.into_record(id, jiff::Timestamp::now());
+    root.publish_record(&record)?;
+    state.index.lock().expect("index lock").refresh(&root)?;
+    let cloned = if stay_room {
+      let folder = state
+        .index
+        .lock()
+        .expect("index lock")
+        .record(&spec.thread)?
+        .and_then(|r| r.fields.get("folder").cloned());
+      crate::rooms::clone_room_state(
+        s,
+        &spec.thread,
+        &record.id,
+        &headed,
+        &root,
+        &place,
+        folder.as_ref(),
+        spec.summarize,
+        &taint,
+      )
+    } else {
+      Ok(())
+    };
+    (record, cloned)
+  };
+  if let Err(e) = cloned {
+    crate::delete::purge_one(s, &record.id).await;
+    return Err(e);
   }
   Ok(record.id)
 }

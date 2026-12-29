@@ -4699,14 +4699,11 @@ pub(crate) fn clone_room_state(
   place: &crate::place::Place,
   folder: Option<&Value>,
   fresh_system: bool,
+  room_taint: &[crate::profile::Profile],
 ) -> Result<()> {
-  let (src_members, pol, room_taint) = {
+  let (src_members, pol) = {
     let index = s.state().index.lock().expect("index lock");
-    (
-      roster(&index, from_room),
-      policy(&index, from_room),
-      crate::profile::taint_of(&index, from_room),
-    )
+    (roster(&index, from_room), policy(&index, from_room))
   };
   let mut new_members = Vec::with_capacity(src_members.len());
   for m in src_members {
@@ -4802,6 +4799,7 @@ pub(crate) fn clone_room_state(
       }
     }
     let record = draft.into_record(id.clone(), jiff::Timestamp::now());
+    crate::profile::inherit(s, root, &id, room_taint)?;
     root.publish_record(&record)?;
     s.state().index.lock().expect("index lock").refresh(root)?;
     if !tools.is_empty() || !skills.is_empty() {
@@ -4824,9 +4822,6 @@ pub(crate) fn clone_room_state(
         n.into(),
         Author::user(s.state().node.clone()),
       )?;
-    }
-    if !room_taint.is_empty() {
-      crate::profile::write(s, &id, &room_taint)?;
     }
     new_members.push(Member {
       slug: m.slug,
@@ -5016,6 +5011,94 @@ pub(crate) fn relayed(events: &[Event]) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn taint_handoff_keeps_live_predecessor_and_successor_held() {
+    use crate::profile::{Profile, successor_taint, taint};
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    crate::config::Config {
+      node: Some("localtest".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let home = stitch_store::RecordRoot::init(
+      &dir.path().join("home"),
+      "home".parse().unwrap(),
+      stitch_store::Role::Home,
+    )
+    .unwrap();
+    Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&home)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared();
+    let state = s.state();
+    let root = state.home().unwrap();
+    let publish = |from: Option<&RecordId>| {
+      let mut d = Draft::new(kinds::THREAD, Author::user(state.node.clone())).unwrap();
+      if let Some(t) = from {
+        d = d
+          .field("compacted", true)
+          .unwrap()
+          .reference("continues", Ref::to(t.clone()))
+          .unwrap();
+      }
+      let id = root.publish(&state.node, d).unwrap().id;
+      state.index.lock().unwrap().refresh(&root).unwrap();
+      id
+    };
+    let old = publish(None);
+    let member = publish(None);
+    save_roster(
+      s,
+      &old,
+      &[Member {
+        slug: "one".into(),
+        name: "One".into(),
+        thread: member,
+        muted: false,
+      }],
+    )
+    .unwrap();
+    let next = publish(Some(&old));
+    let first = Profile::default();
+    let late = Profile {
+      tools: vec!["write_file".into()],
+      ..Default::default()
+    };
+    taint(s, &next, &first).unwrap();
+    // Delivery selected old before publication, but merges after it.
+    taint(s, &old, &late).unwrap();
+    let read = |t| successor_taint(&state.index.lock().unwrap(), t).unwrap();
+    assert_eq!(read(&old), std::slice::from_ref(&late));
+    let snapshot = read(&next);
+    assert_eq!(snapshot, [first, late]);
+    // The source's current taint differs: clones must use the supplied snapshot.
+    clone_room_state(
+      s,
+      &old,
+      &next,
+      "Room",
+      &root,
+      &crate::place::Place::Global,
+      None,
+      false,
+      &snapshot,
+    )
+    .unwrap();
+    let cloned = roster(&state.index.lock().unwrap(), &next);
+    assert_eq!(read(&cloned[0].thread), snapshot);
+    node.stop().await.unwrap();
+  }
 
   fn id(s: &str) -> RecordId {
     format!("2026-11-13T10000{s}Z-gamer-aaaa").parse().unwrap()
