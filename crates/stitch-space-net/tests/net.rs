@@ -986,3 +986,166 @@ async fn compute_only_machine_is_refused_content_sync_on_space_protocol() {
   alice.ep.shutdown().await;
   gpu_box.ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn daily_allowance_persists_spend_across_multiple_syncs() {
+  let alice = TestNode::new().await;
+  let bob = TestNode::new().await;
+
+  let (space, alice_id, _) = alice.create_space("Alice");
+  let ticket = create_invite(
+    &alice.manager,
+    space,
+    "Quota".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approve_all(false, Arc::new(AtomicBool::new(false))),
+  )
+  .unwrap();
+  bob.join_by_ticket(&ticket.to_string(), "Bob").await;
+
+  // Give Bob a tight 2,500-byte/day allowance for new payloads.
+  bob.manager.set_daily_bytes(space, 2_500);
+
+  // Post #1 (~1,800 bytes): fits in today's 2,500-byte allowance.
+  let p1 = alice.publish_post(&space, None, &"A".repeat(1_800), vec![]);
+  let r1 = bob
+    .ep
+    .sync_peer_tracked(space, alice.ep.addr())
+    .await
+    .expect("sync 1");
+  assert_eq!(r1.payloads_in, 1);
+  assert!(r1.complete);
+
+  // Post #2 (~1,800 bytes): only ~700 bytes remain today, so sync 2 MUST NOT fetch it!
+  let p2 = alice.publish_post(&space, None, &"B".repeat(1_800), vec![]);
+  let r2 = bob
+    .ep
+    .sync_peer_tracked(space, alice.ep.addr())
+    .await
+    .expect("sync 2");
+  assert_eq!(r2.payloads_in, 0);
+  assert!(!r2.complete);
+  assert!(r2.limit_hits > 0);
+  {
+    let entry = bob.manager.space_entry(&space).unwrap();
+    let g = entry.lock().unwrap();
+    assert!(matches!(g.store.read(&p1).unwrap(), Some(Reading::Here(_))));
+    assert!(matches!(
+      g.store.read(&p2).unwrap(),
+      Some(Reading::NotFetched)
+    ));
+  }
+
+  // After a day passes, allowance accrues and sync 3 fetches Post #2 cleanly!
+  bob
+    .manager
+    .rewind_allowance_for_test(&space, alice_id, Duration::from_secs(86_400));
+  let r3 = bob
+    .ep
+    .sync_peer_tracked(space, alice.ep.addr())
+    .await
+    .expect("sync 3");
+  assert_eq!(r3.payloads_in, 1);
+  assert!(r3.complete);
+
+  alice.ep.shutdown().await;
+  bob.ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn outbound_connections_do_not_accumulate_and_live_connections_reuse() {
+  let alice = TestNode::new().await;
+  let bob = TestNode::new().await;
+
+  let (space, _, _) = alice.create_space("Alice");
+  let ticket = create_invite(
+    &alice.manager,
+    space,
+    "Pool".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approve_all(false, Arc::new(AtomicBool::new(false))),
+  )
+  .unwrap();
+  bob.join_by_ticket(&ticket.to_string(), "Bob").await;
+
+  for _ in 0..5 {
+    let rep = bob
+      .ep
+      .sync_peer_tracked(space, alice.ep.addr())
+      .await
+      .expect("sync");
+    assert!(rep.complete);
+    assert_eq!(bob.manager.active_connection_count(&space), 0);
+  }
+
+  // Connecting twice while live reuses the same authenticated connection.
+  let (c1, _) = bob.ep.connect_space(space, alice.ep.addr()).await.unwrap();
+  let (c2, _) = bob.ep.connect_space(space, alice.ep.addr()).await.unwrap();
+  assert_eq!(c1.stable_id(), c2.stable_id());
+  assert_eq!(bob.manager.active_connection_count(&space), 1);
+  c1.close(0u32.into(), b"done");
+  assert_eq!(bob.manager.active_connection_count(&space), 0);
+
+  alice.ep.shutdown().await;
+  bob.ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn replica_open_refuses_missing_key_and_ignores_partial_join() {
+  let alice = TestNode::new().await;
+  let replica_dir = TempDir::new().expect("replica tempdir");
+  let replica = stitch_space_net::SpaceReplica::open(replica_dir.path(), Discovery::Local)
+    .await
+    .expect("open empty replica");
+
+  let (space, _, _) = alice.create_space("Alice");
+  let storage_kind = stitch_space::MemberKind::Node {
+    storage: true,
+    compute: false,
+  };
+  let ticket = stitch_space_net::create_invite_for_kind(
+    &alice.manager,
+    space,
+    "Crash".into(),
+    "Alice".into(),
+    storage_kind,
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    Arc::new(|_| Box::pin(async { JoinDecision::Admit { can_act: false } })),
+  )
+  .unwrap();
+  replica
+    .join_space(&ticket, "storage-1".into())
+    .await
+    .expect("replica join");
+  replica.shutdown().await;
+
+  // Create an uncommitted partial join directory (no replica.postcard):
+  // open() must ignore it cleanly.
+  std::fs::create_dir_all(replica_dir.path().join("spaces/partial-interrupted")).unwrap();
+  let reopened = stitch_space_net::SpaceReplica::open(replica_dir.path(), Discovery::Local)
+    .await
+    .expect("open ignores partial join");
+  assert!(reopened.manager().space_entry(&space).is_ok());
+  reopened.shutdown().await;
+
+  // Delete member.key of the committed space: open() MUST fail loudly instead
+  // of silently generating a mismatched key!
+  std::fs::remove_file(
+    replica_dir
+      .path()
+      .join(format!("identity/spaces/{space}/member.key")),
+  )
+  .unwrap();
+  let err = stitch_space_net::SpaceReplica::open(replica_dir.path(), Discovery::Local)
+    .await
+    .err()
+    .expect("missing key must fail open()");
+  assert!(err.to_string().contains("missing replica key"));
+
+  alice.ep.shutdown().await;
+}

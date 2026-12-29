@@ -1,6 +1,6 @@
 //! Networking layer for Stitch spaces: dedicated spaces endpoint,
-//! `stitch/space-join/1`, and `stitch/space/1`
-//! (docs/spaces/identity-protocol-memory.md §1–§3).
+//! `stitch/space-join/1`, `stitch/space/1`, and headless storage replica
+//! (docs/spaces/identity-protocol-memory.md §1–§3; docs/spaces.md §6a).
 //!
 //! Structurally isolated from the personal node: this crate depends only on
 //! `stitch-space`, `stitch-sig`, and `iroh` (`tests/graph.rs` fails if
@@ -17,10 +17,12 @@ pub mod wire;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use stitch_sig::SecretBundle;
-use stitch_space::{LogId, MemberId, SpaceId, Store};
+use stitch_space::{Allowance, LogId, MemberId, SpaceId, Store};
 
 use crate::auth::{AuthGuard, PeerAuth, authorized_device};
 use crate::join::InviteRegistry;
@@ -69,13 +71,14 @@ pub struct SpaceEntry {
 }
 
 type ConnKey = (SpaceId, MemberId, LogId);
+type TrackedConn = (PeerAuth, Connection, bool);
 
 /// Manages all spaces served on this node's dedicated `SpacesEndpoint`, holding
 /// zero handles to the personal node's store, blobs, providers, or RPCs.
 #[derive(Default)]
 pub struct SpaceManager {
   spaces: Mutex<HashMap<SpaceId, Arc<Mutex<SpaceEntry>>>>,
-  active_conns: Mutex<HashMap<ConnKey, Vec<Connection>>>,
+  active_conns: Mutex<HashMap<ConnKey, Vec<TrackedConn>>>,
   allowances: Mutex<HashMap<SpaceId, DailyAllowance>>,
   pub invites: InviteRegistry,
   pub auth_guard: AuthGuard,
@@ -86,19 +89,35 @@ impl SpaceManager {
     Arc::new(Self::default())
   }
 
-  /// Allowance used when this node acts as the responder and pulls from a
-  /// dialing peer during bidirectional sync (Finding 1 & Finding 10).
-  pub fn responder_allowance(&self, space: &SpaceId) -> stitch_space::Allowance {
+  /// Snapshot of this node's remaining per-member daily new-payload allowance
+  /// for `space` (accrued up to 60 days while away, less bytes already spent).
+  pub fn allowance_snapshot(&self, space: &SpaceId) -> Allowance {
     let mut map = self.allowances.lock().expect("lock");
     map.entry(*space).or_default().snapshot()
   }
 
-  pub fn set_responder_daily_bytes(&self, space: SpaceId, daily_bytes: u64) {
+  /// Deducts `bytes` from `member`'s daily new-payload allowance in `space`
+  /// after a non-backlog payload is ingested.
+  pub fn spend_allowance(&self, space: &SpaceId, member: MemberId, bytes: u64) {
+    let mut map = self.allowances.lock().expect("lock");
+    map.entry(*space).or_default().spend(member, bytes);
+  }
+
+  pub fn set_daily_bytes(&self, space: SpaceId, daily_bytes: u64) {
     self
       .allowances
       .lock()
       .expect("lock")
       .insert(space, DailyAllowance::new(daily_bytes));
+  }
+
+  /// Rewind the internal allowance clock for `member` (for accrual tests).
+  pub fn rewind_allowance_for_test(&self, space: &SpaceId, member: MemberId, delta: Duration) {
+    let mut map = self.allowances.lock().expect("lock");
+    map
+      .entry(*space)
+      .or_default()
+      .rewind_for_test(member, delta);
   }
 
   pub fn register(&self, entry: SpaceEntry) -> Arc<Mutex<SpaceEntry>> {
@@ -110,6 +129,7 @@ impl SpaceManager {
 
   pub fn unregister(&self, space: &SpaceId) {
     self.spaces.lock().expect("lock").remove(space);
+    self.allowances.lock().expect("lock").remove(space);
     let mut conns = self.active_conns.lock().expect("lock");
     let keys: Vec<ConnKey> = conns
       .keys()
@@ -118,7 +138,7 @@ impl SpaceManager {
       .collect();
     for k in keys {
       if let Some(list) = conns.remove(&k) {
-        for c in list {
+        for (_, c, _) in list {
           c.close(4u32.into(), b"space left");
         }
       }
@@ -135,23 +155,65 @@ impl SpaceManager {
       .ok_or_else(|| Error::Refused("unknown space".into()))
   }
 
-  pub(crate) fn register_connection(&self, peer: &PeerAuth, conn: Connection) {
+  /// Registers a live authenticated connection, pruning any closed handles so
+  /// dead outbound or inbound connections never accumulate.
+  pub(crate) fn register_connection(&self, peer: &PeerAuth, conn: Connection, outbound: bool) {
     let mut conns = self.active_conns.lock().expect("lock");
-    conns
-      .entry((peer.space, peer.member, peer.log))
-      .or_default()
-      .push(conn);
+    let key = (peer.space, peer.member, peer.log);
+    let list = conns.entry(key).or_default();
+    list.retain(|(_, c, _)| c.close_reason().is_none() && c.stable_id() != conn.stable_id());
+    list.push((peer.clone(), conn, outbound));
   }
 
   pub(crate) fn unregister_connection(&self, peer: &PeerAuth, conn: &Connection) {
     let mut conns = self.active_conns.lock().expect("lock");
     let key = (peer.space, peer.member, peer.log);
     if let Some(list) = conns.get_mut(&key) {
-      list.retain(|c| c.stable_id() != conn.stable_id());
+      list.retain(|(_, c, _)| c.close_reason().is_none() && c.stable_id() != conn.stable_id());
       if list.is_empty() {
         conns.remove(&key);
       }
     }
+  }
+
+  /// Returns an existing live, authenticated **outbound** connection to
+  /// `endpoint` for `space` if one is still open (never racing with a remote
+  /// dialer closing its own inbound one-shot connection).
+  pub(crate) fn reuse_connection(
+    &self,
+    space: &SpaceId,
+    endpoint: EndpointId,
+  ) -> Option<(Connection, PeerAuth)> {
+    let mut conns = self.active_conns.lock().expect("lock");
+    let mut found = None;
+    conns.retain(|(s, _, _), list| {
+      list.retain(|(_, c, _)| c.close_reason().is_none());
+      if found.is_none()
+        && s == space
+        && let Some((auth, conn, _)) = list
+          .iter()
+          .find(|(a, _, outbound)| *outbound && a.endpoint == endpoint)
+      {
+        found = Some((conn.clone(), auth.clone()));
+      }
+      !list.is_empty()
+    });
+    found
+  }
+
+  /// Number of currently live registered connections for `space` (prunes
+  /// closed handles first).
+  pub fn active_connection_count(&self, space: &SpaceId) -> usize {
+    let mut conns = self.active_conns.lock().expect("lock");
+    let mut count = 0usize;
+    conns.retain(|(s, _, _), list| {
+      list.retain(|(_, c, _)| c.close_reason().is_none());
+      if s == space {
+        count += list.len();
+      }
+      !list.is_empty()
+    });
+    count
   }
 
   /// Immediately closes all active `stitch/space/1` connections for any
@@ -178,7 +240,7 @@ impl SpaceManager {
             .any(|b| authorized_device(&roster, &member, &log, &b.key_id()).is_some())
         });
         if !still_ok && let Some(list) = conns.remove(&key) {
-          to_close.extend(list);
+          to_close.extend(list.into_iter().map(|(_, c, _)| c));
         }
       }
     }
@@ -190,7 +252,7 @@ impl SpaceManager {
   pub fn close_all_connections(&self) {
     let mut conns = self.active_conns.lock().expect("lock");
     for (_, list) in conns.drain() {
-      for c in list {
+      for (_, c, _) in list {
         c.close(0u32.into(), b"endpoint shutdown");
       }
     }
