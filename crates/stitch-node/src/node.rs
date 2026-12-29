@@ -590,6 +590,8 @@ pub(crate) struct Shared {
   pub(crate) digests: crate::digests::Digests,
   /// Rooms' rounds running here (design §2.27).
   pub(crate) rooms: crate::rooms::Rooms,
+  /// Who had a program started by Otter since the node did (`held_to`).
+  held_programs: Mutex<HeldPrograms>,
   /// The permits of the list reads (`Shared::list_read`).
   list_reads: tokio::sync::Semaphore,
   /// Notices for the user (`notify`), and those waiting for this node's
@@ -1154,13 +1156,7 @@ impl Shared {
       }
       _ => None,
     };
-    let mut mcp = self.mcp_tools(
-      root,
-      &selection.mcp(),
-      approver.clone(),
-      yolo,
-      app.is_none(),
-    );
+    let mut mcp = self.mcp_tools(root, selection, approver.clone(), yolo, app.is_none());
     mcp.read_only = rules.read_only;
     mcp.live = live.clone();
     mcp.hazard = hazard.clone();
@@ -1332,7 +1328,16 @@ impl Shared {
         guest: shell.guest.clone(),
         guest_switch: shell.guest_switch.clone(),
         guest_work: shell.guest_work.clone(),
-        enabled: group_offered(selection, fixer, "shell") && shell.rules.mode != "off",
+        // A program run from a script is `shell_run`'s, whichever others of
+        // the shell's tools are on.
+        enabled: tool_offered(selection, fixer, "shell_run") && shell.rules.mode != "off",
+        starts: thread.cloned().map(|t| {
+          let node = Arc::downgrade(self);
+          crate::otter::Starts(Arc::new(move || match node.upgrade() {
+            Some(s) => s.program_starts(&t).map_err(|e| e.to_string()),
+            None => Err("the node is stopping".into()),
+          }))
+        }),
       });
     }
     NodeTools {
@@ -1357,10 +1362,10 @@ impl Shared {
         .collect(),
       mcp,
       otter,
-      groups: crate::toolset::GROUPS
+      builtins: crate::toolset::GROUPS
         .iter()
-        .map(|(g, _)| *g)
-        .filter(|g| group_offered(selection, fixer, g))
+        .flat_map(|(_, tools)| tools.iter().copied())
+        .filter(|t| tool_offered(selection, fixer, t))
         .collect(),
       remote_skills: selection.remote_skills.clone(),
       // A thread's: what reading a skill listed stays for its next turns;
@@ -1470,19 +1475,21 @@ impl Shared {
     }
   }
 
-  /// The MCP tools `entries` turn on, this node's and those other nodes
+  /// The MCP tools `selection` turns on, this node's and those other nodes
   /// share, for a loop on a thread of `root`. What this node shares is
   /// published again when it changed.
   fn mcp_tools(
     self: &Arc<Self>,
     root: &RecordRoot,
-    entries: &[Entry],
+    selection: &Selection,
     approver: Approver,
     yolo: bool,
     others: bool,
   ) -> crate::mcp::McpTools {
     self.mcp.configure(&self.mcp_settings().servers);
-    let mut tools = crate::mcp::McpTools::new(&self.mcp, entries, self.data.join("downloads"));
+    let mut tools =
+      crate::mcp::McpTools::new(&self.mcp, &selection.mcp(), self.data.join("downloads"))
+        .under(selection.ceilings.tools.clone());
     // An app's thread: this node's servers only (design §2.22).
     if others {
       tools = tools.with_others(crate::remote::others(self, root));
@@ -1501,7 +1508,7 @@ impl Shared {
     place: &Place,
     sel: &Selection,
   ) -> (Vec<api::SetItem>, Vec<api::SetItem>) {
-    use crate::toolset::{GROUPS, decide, group_named};
+    use crate::toolset::{GROUPS, built_in_name, group_named, group_of, tool_named};
     let mut tools = Vec::new();
     for (g, names) in GROUPS {
       let available = match *g {
@@ -1521,7 +1528,10 @@ impl Shared {
         on: sel.group_on(g),
         available,
         node: None,
-        note: names.join(", "),
+        note: match sel.group_tools(g) {
+          on if on.is_empty() || on.len() == names.len() => names.join(", "),
+          on => format!("only {}, of {}", on.join(", "), names.join(", ")),
+        },
       });
     }
     self.mcp.configure(&self.mcp_settings().servers);
@@ -1529,9 +1539,7 @@ impl Shared {
     // A server is on when an entry for all of it says so; its patterns
     // are listed on their own.
     let server_on = |server: &str| {
-      decide(&sel.tools, false, |p| {
-        !p.contains("__") && group_named(p).is_none() && crate::mcp::glob(p, server)
-      })
+      sel.mcp_on(|p| !p.contains("__") && !built_in_name(p) && crate::mcp::glob(p, server))
     };
     for name in &servers {
       tools.push(api::SetItem {
@@ -1578,7 +1586,16 @@ impl Shared {
         continue;
       }
       seen.push(p.clone());
-      if p.contains("__") || p.contains('*') {
+      if let Some(t) = tool_named(p) {
+        tools.push(api::SetItem {
+          name: p.clone(),
+          kind: "tool".into(),
+          on: sel.builtin_on(t),
+          available: true,
+          node: None,
+          note: format!("one of the {} tools", group_of(t).unwrap_or_default()),
+        });
+      } else if p.contains("__") || p.contains('*') {
         let server = p.split_once("__").map_or(p.as_str(), |(s, _)| s);
         tools.push(api::SetItem {
           name: p.clone(),
@@ -1845,6 +1862,7 @@ impl Shared {
     let mut sel = Selection {
       tools: self.mcp_settings().enabled(start),
       skills: files.skill_entries(),
+      ceilings: Default::default(),
       remote_skills: Vec::new(),
       read_only_switch: thread.and_then(|t| self.read_only_switch(t)),
       bound: None,
@@ -1853,10 +1871,11 @@ impl Shared {
     };
     sel.tools.extend(files.tool_entries());
     if let Some(t) = thread {
-      let (tools, skills) =
-        crate::toolset::thread_changes(&self.state().index.lock().expect("index lock"), t);
-      sel.tools.extend(tools);
-      sel.skills.extend(skills);
+      let own =
+        crate::toolset::changes_or_closed(&self.state().index.lock().expect("index lock"), t);
+      sel.tools.extend(own.tools);
+      sel.skills.extend(own.skills);
+      sel.ceilings = own.ceilings;
       // An app's thread has what its app was granted, last, whatever came
       // before, and only the skills its grant binds (design §2.22).
       if let Some(scope) = crate::apps::threads::scope_of(self, t, Some(place)) {
@@ -1906,6 +1925,102 @@ impl Shared {
       }
     }
     sel
+  }
+
+  /// The sets of `thread` as its next turn here has them. What cannot be
+  /// read is an error, never taken for nothing turned off; a thread not
+  /// written yet, or with no sets of its own, is none.
+  pub(crate) fn thread_selection(&self, thread: &RecordId) -> Result<Selection> {
+    let state = self.state();
+    let places = self.places();
+    let home = state.home().map(|h| h.repo().clone());
+    let (thread, place) = {
+      let index = state.index.lock().expect("index lock");
+      let thread = index.try_compaction_newest(thread)?;
+      crate::toolset::changes(&index, &thread)?;
+      let place = index.record(&thread)?.map_or(Place::Global, |r| {
+        Place::of_thread(&r, home.as_ref(), &places)
+      });
+      (thread, place)
+    };
+    if place != Place::Global {
+      crate::placeset::readable(&state.index, self.place_dir(&place).as_deref())?;
+    }
+    let cwd = self.thread_local_cwd(&thread);
+    let start = self.start_dir(&place, cwd.as_deref(), Some(&thread));
+    Ok(self.selection(&place, start.as_deref(), Some(&thread)))
+  }
+
+  /// What a thread started by `thread` may not go past (design §2.14).
+  pub(crate) fn ceilings_of(&self, thread: &RecordId) -> Result<crate::toolset::Ceilings> {
+    Ok(self.thread_selection(thread)?.for_children())
+  }
+
+  /// Otter is about to run a program for `thread`, whose process will not
+  /// be told from the node's other children: kept when something is off for
+  /// it, before the program starts (`held_to`).
+  pub(crate) fn program_starts(&self, thread: &RecordId) -> Result<()> {
+    if !self.ceilings_of(thread)?.is_empty() {
+      let mut held = self.held_programs.lock().expect("held programs lock");
+      held.threads.insert(thread.clone());
+    }
+    Ok(())
+  }
+
+  /// The same, for the check of a schedule under `ceilings`.
+  pub(crate) fn check_starts(&self, ceilings: &crate::toolset::Ceilings) {
+    if !ceilings.is_empty() {
+      let mut held = self.held_programs.lock().expect("held programs lock");
+      held.checks = std::mem::take(&mut held.checks).and(ceilings.clone());
+    }
+  }
+
+  /// What a caller on the socket may not go past, in what it starts or
+  /// changes, and the thread to ask the user as (design §2.14). A thread's
+  /// shell: its thread's ceilings. A child of the node that is no thread's
+  /// shell may be a program Otter ran for a thread: those, as they are now,
+  /// of every held thread that had one started since the node did. The
+  /// user: none.
+  pub(crate) fn held_to(&self, caller: &crate::peer::Caller) -> Result<Held> {
+    let (threads, mut held) = match caller {
+      crate::peer::Caller::User => return Ok(Held::default()),
+      crate::peer::Caller::Thread(t) => (vec![t.clone()], Held::default()),
+      crate::peer::Caller::Node => {
+        let held = self.held_programs.lock().expect("held programs lock");
+        (
+          held.threads.iter().cloned().collect(),
+          Held {
+            ceilings: held.checks.clone(),
+            by: None,
+          },
+        )
+      }
+    };
+    for t in threads {
+      let c = self.ceilings_of(&t)?;
+      if !c.is_empty() {
+        held.ceilings = held.ceilings.and(c);
+        held.by.get_or_insert(t);
+      }
+    }
+    Ok(held)
+  }
+
+  /// Tool entries being written (`spawn`, a schedule, `stitch thread
+  /// tools`, a chat's), refused when one names nothing any node has.
+  pub(crate) fn tool_entries(&self, list: &[String]) -> Result<Vec<Entry>> {
+    let entries = crate::toolset::parse_all(list)?;
+    if !entries.is_empty() {
+      self.mcp.configure(&self.mcp_settings().servers);
+      let mut servers: Vec<String> = self.mcp.servers().iter().map(|s| s.name.clone()).collect();
+      let others = crate::remote::listing(self);
+      servers.extend(others.shared.into_iter().map(|r| r.server));
+      servers.extend(others.unshared.into_iter().map(|(_, s)| s));
+      servers.sort();
+      servers.dedup();
+      crate::toolset::check_known(&entries, &servers)?;
+    }
+    Ok(entries)
   }
 
   /// The shell's approval mode now.
@@ -2195,8 +2310,12 @@ impl Shared {
           && let Some(g) = &b.group
           && group_offered(selection, fixer, g.name)
         {
-          s.lazy_tools
-            .extend(b.group_lazy().into_iter().map(str::to_owned));
+          s.lazy_tools.extend(
+            b.group_lazy()
+              .into_iter()
+              .filter(|t| tool_offered(selection, fixer, t))
+              .map(str::to_owned),
+          );
         }
         s
       })
@@ -2385,7 +2504,7 @@ impl Shared {
   /// What a thread is told about its tools (design §2.14): those that run
   /// on another node, and entries that are on but name nothing here.
   fn tool_notes(&self, selection: &Selection) -> Vec<String> {
-    use crate::toolset::group_named;
+    use crate::toolset::built_in_name;
     let others = crate::remote::listing(self);
     let mut out = Vec::new();
     for r in &others.shared {
@@ -2405,7 +2524,7 @@ impl Shared {
     let mut said: Vec<&str> = Vec::new();
     for e in selection.tools.iter().rev() {
       let p = e.pattern.as_str();
-      if said.contains(&p) || p.contains('*') || p.contains("__") || group_named(p).is_some() {
+      if said.contains(&p) || p.contains('*') || p.contains("__") || built_in_name(p) {
         continue;
       }
       said.push(p);
@@ -3698,6 +3817,7 @@ async fn start_inner(
     decide: Default::default(),
     digests: Default::default(),
     rooms: Default::default(),
+    held_programs: Default::default(),
     list_reads: tokio::sync::Semaphore::new(LIST_READS),
     notices: Default::default(),
     rings: Default::default(),
@@ -4795,8 +4915,15 @@ async fn push_to_phones(s: &Arc<Shared>, push: &crate::apns::Push<'_>) -> Vec<St
 /// Whether a thread with `selection` is offered the tools of `group`: the
 /// selection has it on, and a fixer is never given the user's own browser,
 /// signed in as them. The tools and the prompt's skills list agree here.
+/// A group is, when any of its tools is.
 fn group_offered(selection: &Selection, fixer: bool, group: &str) -> bool {
   selection.group_on(group) && !(fixer && matches!(group, "browser" | "phone"))
+}
+
+/// The same, of one built-in tool.
+fn tool_offered(selection: &Selection, fixer: bool, tool: &str) -> bool {
+  selection.builtin_on(tool)
+    && crate::toolset::group_of(tool).is_some_and(|g| group_offered(selection, fixer, g))
 }
 
 /// What the model is told of its thread's mode once the user switched it.
@@ -5211,6 +5338,7 @@ fn stop_text(s: &StopReason) -> String {
   }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn chat(
   s: &Arc<Shared>,
   req: Request,
@@ -5219,6 +5347,7 @@ async fn chat(
   steer: chat::Steer,
   owner_default: bool,
   user: bool,
+  ceilings: crate::toolset::Ceilings,
 ) -> Result<Reply> {
   // A turn for someone a client serves (the Discord bridge): its model
   // calls say who, for a key-holding proxy to account by (design §2.21);
@@ -5234,12 +5363,17 @@ async fn chat(
       let headers = vec![("x-stitch-end-user".to_owned(), u)];
       stitch_providers::with_attribution(
         headers,
-        crate::heap::on_heap(|| chat_steered(s, req, tx, approver, &steer, owner_default, false)),
+        crate::heap::on_heap(|| {
+          chat_steered(s, req, tx, approver, &steer, owner_default, false, ceilings)
+        }),
       )
       .await
     }
     None => {
-      crate::heap::on_heap(|| chat_steered(s, req, tx, approver, &steer, owner_default, user)).await
+      crate::heap::on_heap(|| {
+        chat_steered(s, req, tx, approver, &steer, owner_default, user, ceilings)
+      })
+      .await
     }
   };
   // What it did not take is the client's to send.
@@ -5247,6 +5381,9 @@ async fn chat(
   reply
 }
 
+/// `ceilings`: what a new thread may not go past, from the thread whose
+/// shell started it.
+#[allow(clippy::too_many_arguments)]
 async fn chat_steered(
   s: &Arc<Shared>,
   req: Request,
@@ -5255,6 +5392,7 @@ async fn chat_steered(
   steer: &chat::Steer,
   owner_default: bool,
   user: bool,
+  ceilings: crate::toolset::Ceilings,
 ) -> Result<Reply> {
   // Resuming is a chat with no message, on a thread, whose loop goes on
   // from what is written (`chat::resume`).
@@ -5317,7 +5455,16 @@ async fn chat_steered(
     Some(id) => Some(id.parse()?),
   };
   // A thread compacted into another goes on there.
+  // Its changes, checked before anything is written.
+  let mut sets = crate::toolset::Changes {
+    tools: s.tool_entries(&tool_changes)?,
+    skills: crate::toolset::parse_all(&skill_changes)?,
+    ceilings: Default::default(),
+  };
   let mut thread = thread.map(|t| crate::fork::current(s, &t));
+  if thread.is_none() {
+    sets.ceilings = ceilings;
+  }
   // A room's message: its participants answer, each in its own thread
   // (design §2.27); the room itself runs no model.
   if let Some(t) = &thread
@@ -5381,8 +5528,7 @@ async fn chat_steered(
     let new = crate::elsewhere::NewThread {
       text: &text,
       folder: folder.as_ref(),
-      tools: &crate::toolset::parse_all(&tool_changes)?,
-      skills: &crate::toolset::parse_all(&skill_changes)?,
+      sets: &sets,
       memory: chosen_memory,
       ttl_secs,
     };
@@ -5541,11 +5687,12 @@ async fn chat_steered(
   crate::checkout::ensure(s, &place, Some(this), thread.as_ref().map(|_| &root)).await?;
   let _folder_turn = crate::folders::turn(s, &place, Some(this)).await;
   let start = s.start_dir(&place, cwd.as_deref().map(Path::new), Some(this));
-  let mut tool_entries = crate::toolset::parse_all(&tool_changes)?;
   // A turn for someone a client serves (the Discord bridge's users):
   // never the groups that are off by default, whatever was asked.
   if end_user.is_some() {
-    tool_entries.retain(|e| crate::toolset::enables_guarded(std::slice::from_ref(e)).is_none());
+    sets
+      .tools
+      .retain(|e| crate::toolset::enables_guarded(std::slice::from_ref(e)).is_none());
     let (guarded, _) =
       crate::toolset::thread_changes(&state.index.lock().expect("index lock"), this);
     for g in crate::toolset::OFF_BY_DEFAULT {
@@ -5555,18 +5702,11 @@ async fn chat_steered(
         .find(|e| e.pattern == *g)
         .is_none_or(|e| e.on)
       {
-        tool_entries.push(crate::toolset::Entry::off(g));
+        sets.tools.push(crate::toolset::Entry::off(g));
       }
     }
   }
-  crate::toolset::write_changes(
-    &root,
-    &state.index,
-    &state.node,
-    this,
-    &tool_entries,
-    &crate::toolset::parse_all(&skill_changes)?,
-  )?;
+  crate::toolset::write_changes(&root, &state.index, &state.node, this, &sets)?;
   // The model picked is the thread's from now, kept as its turn starts:
   // a turn a restart (or a failure) cuts never reaches its end, and the
   // client forgets a new chat's pick once its stream ends, so the next
@@ -6713,6 +6853,103 @@ async fn remember(s: &Arc<Shared>, thread: &str, on: bool, cwd: Option<&str>) ->
   }]))
 }
 
+/// The held threads (something is off for them) Otter ran a program for, and
+/// the ceilings of the schedules whose checks ran one (`Shared::held_to`).
+#[derive(Default)]
+struct HeldPrograms {
+  threads: std::collections::BTreeSet<RecordId>,
+  checks: crate::toolset::Ceilings,
+}
+
+/// What a caller on the socket is held to (`Shared::held_to`).
+#[derive(Default)]
+pub(crate) struct Held {
+  pub(crate) ceilings: crate::toolset::Ceilings,
+  /// The thread the user is asked as.
+  by: Option<RecordId>,
+}
+
+/// The other end of a connection, for what is held to its limits: one that
+/// cannot be told may be a held thread's command that exited, so what it
+/// asked is refused.
+async fn told(s: &Arc<Shared>, peer: crate::peer::Peer) -> Result<crate::peer::Caller> {
+  crate::peer::told(s, peer).await.ok_or_else(|| {
+    Error::Config(
+      "the calling process cannot be told; it must stay until its request is answered".into(),
+    )
+  })
+}
+
+/// `Shared::held_to`, of the other end of a connection.
+async fn held(s: &Arc<Shared>, peer: crate::peer::Peer) -> Result<Held> {
+  s.held_to(&told(s, peer).await?)
+}
+
+/// Refuses entries turning on what only the user may (`self_improve`), from
+/// anyone else.
+async fn refuse_guarded(s: &Arc<Shared>, peer: crate::peer::Peer, tools: &[String]) -> Result<()> {
+  match crate::toolset::enables_guarded(&crate::toolset::parse_all(tools)?) {
+    Some(g) if !told(s, peer).await?.is_user() => Err(crate::toolset::not_handed_on(g)),
+    _ => Ok(()),
+  }
+}
+
+/// What a chat started by `peer` may not go past, when it is not the
+/// user's; changing an existing thread's sets with it asks the user first.
+async fn chat_ceilings(
+  s: &Arc<Shared>,
+  peer: crate::peer::Peer,
+  req: &Request,
+) -> Result<crate::toolset::Ceilings> {
+  let Request::Chat {
+    thread,
+    tools,
+    skills,
+    ..
+  } = req
+  else {
+    return Ok(Default::default());
+  };
+  refuse_guarded(s, peer, tools).await?;
+  if let Some(t) = thread {
+    if !(tools.is_empty() && skills.is_empty()) {
+      let what = format!("change {t}'s tools and skills");
+      asks_beyond(s, peer, &what, tools, skills).await?;
+    }
+    return Ok(Default::default());
+  }
+  Ok(held(s, peer).await?.ceilings)
+}
+
+/// A thread something was turned off for does not turn it on again from
+/// its shell, for itself or another: what would is asked of the user,
+/// whatever the approval mode. The user, and a thread nothing holds, are
+/// not asked here.
+async fn asks_beyond(
+  s: &Arc<Shared>,
+  peer: crate::peer::Peer,
+  what: &str,
+  tools: &[String],
+  skills: &[String],
+) -> Result<()> {
+  // Refused as it would be written, before the user is asked.
+  s.tool_entries(tools)?;
+  let held = held(s, peer).await?;
+  if held.ceilings.is_empty() {
+    return Ok(());
+  }
+  let Some(t) = &held.by else {
+    // A check's program: there is no thread to ask the user in.
+    return Err(Error::Config(format!(
+      "{what}: only the user does, not a schedule's check with tools turned off"
+    )));
+  };
+  let said: Vec<String> = (tools.iter().cloned())
+    .chain(skills.iter().map(|k| format!("skill {k}")))
+    .collect();
+  crate::hazard::ask_user(s, t, &format!("{what}: {}", said.join(" "))).await
+}
+
 /// A thread's tool and skill sets (`Request::Toolset`): the changes given
 /// written first; without a thread, a new one's in the place of `cwd`,
 /// the changes applied but not written.
@@ -6724,10 +6961,11 @@ fn toolset(
   tools: &[String],
   skills: &[String],
 ) -> Result<Reply> {
-  let (tools, skills) = (
-    crate::toolset::parse_all(tools)?,
-    crate::toolset::parse_all(skills)?,
-  );
+  let sets = crate::toolset::Changes {
+    tools: s.tool_entries(tools)?,
+    skills: crate::toolset::parse_all(skills)?,
+    ceilings: Default::default(),
+  };
   let here = s.place_of_dir(cwd);
   let thread: Option<RecordId> = match thread {
     None => None,
@@ -6735,13 +6973,14 @@ fn toolset(
       s.last_thread(&here.0)?
         .ok_or_else(|| Error::Config("no thread yet".into()))?,
     ),
-    Some(id) => Some(id.parse()?),
+    // Compacted since: the thread it goes on in, whose sets count.
+    Some(id) => Some(crate::fork::current(s, &id.parse()?)),
   };
   let state = s.state();
   let (place, selection) = match &thread {
     Some(t) => {
       let (root, place) = s.thread_place(t)?;
-      crate::toolset::write_changes(&root, &state.index, &state.node, t, &tools, &skills)?;
+      crate::toolset::write_changes(&root, &state.index, &state.node, t, &sets)?;
       let start = s.start_dir(&place, cwd.map(Path::new), Some(t));
       (
         place.clone(),
@@ -6756,8 +6995,8 @@ fn toolset(
       };
       let start = s.start_dir(&place, cwd.map(Path::new), None);
       let mut sel = s.selection(&place, start.as_deref(), None);
-      sel.tools.extend(tools);
-      sel.skills.extend(skills);
+      sel.tools.extend(sets.tools);
+      sel.skills.extend(sets.skills);
       (place, sel)
     }
   };
@@ -7030,8 +7269,14 @@ where
             let approve = approver(s.clone(), tx.clone(), waiting, peer);
             // Told from the connecting process, never from what it says.
             let user = crate::peer::is_the_user(&s, peer).await;
-            let reply = crate::heap::on_heap(|| chat(&s, req, &tx, approve, steer, owner_default, user))
+            let reply = async {
+              let ceilings = chat_ceilings(&s, peer, &req).await?;
+              crate::heap::on_heap(|| {
+                chat(&s, req, &tx, approve, steer, owner_default, user, ceilings)
+              })
               .await
+            }
+            .await
               .unwrap_or_else(|e| {
                 if matches!(e, Error::Kept { .. }) {
                   let _ = tx.send(Reply::Kept);
@@ -7087,7 +7332,7 @@ where
             cwd,
             global,
             place: None,
-            toolset: crate::toolset::parse_all(&tools)?,
+            toolset: s.tool_entries(&tools)?,
             skills: crate::toolset::parse_all(&skills)?,
             wake: !keep,
             // `--memory` remembers it; recalling is every spawned
@@ -7098,7 +7343,10 @@ where
             fix: None,
             own_budget: false,
           };
-          crate::weave::spawn_scoped_ttl(s, parent.as_ref(), None, spec, &scopes, ttl_secs)
+          refuse_guarded(s, peer, &tools).await?;
+          // Told from the process: `parent` is only what it says.
+          let under = held(s, peer).await?.ceilings;
+          crate::weave::spawn_scoped_ttl(s, parent.as_ref(), None, spec, &scopes, ttl_secs, under)
             .await
             .map(|spawned| Reply::Detached(spawned.id.to_string()))
         }
@@ -7592,7 +7840,15 @@ where
             no_tools,
             summarize,
             as_chat,
+            // More than what it is a fork of had: what who asks may not.
+            ceilings: held(s, peer).await?.ceilings,
           };
+          if !as_chat
+            && !crate::fork::is_compaction(&spec)
+            && crate::rooms::is_room_here(s, &spec.thread)
+          {
+            asks_beyond(s, peer, "fork a room, its participants with their own tools", &[], &[]).await?;
+          }
           // What it reads that is on other nodes only (a summary reads the
           // attachments) is fetched once, and the fork tried again.
           // "Summarize and truncate" at its latest message is a
@@ -7644,8 +7900,14 @@ where
         Ok(Reply::Lines(text.lines().map(str::to_owned).collect()))
       }
       Request::Schedule { input, cwd } => {
-        let input: crate::schedules::Input =
+        let mut input: crate::schedules::Input =
           serde_json::from_str(&input).map_err(|e| Error::Config(e.to_string()))?;
+        refuse_guarded(s, peer, &input.toolset).await?;
+        let caller = told(s, peer).await?;
+        if !caller.is_user() {
+          input.refuse_guarded_check()?;
+        }
+        input.ceilings = s.held_to(&caller)?.ceilings;
         let text = crate::schedules::act(s, crate::schedules::Caller::User { cwd }, input).await?;
         Ok(Reply::Lines(text.lines().map(str::to_owned).collect()))
       }
@@ -7701,19 +7963,25 @@ where
         mode,
         hop_cap,
         budget_usd,
-      } => crate::rooms::create(
-        s,
-        crate::rooms::Create {
-          title,
-          place,
-          from_thread,
-          participants,
-          scopes,
-          mode,
-          hop_cap,
-          budget_usd,
-        },
-      )
+      } => async {
+        // Its participants are threads of their own, with their places'
+        // sets: more than a held thread may start from its shell.
+        asks_beyond(s, peer, "make a room, its participants with their own tools", &[], &[]).await?;
+        crate::rooms::create(
+          s,
+          crate::rooms::Create {
+            title,
+            place,
+            from_thread,
+            participants,
+            scopes,
+            mode,
+            hop_cap,
+            budget_usd,
+          },
+        )
+        .await
+      }
       .await
       .map(|v| Reply::Lines(vec![v.to_string()])),
       Request::RoomInfo { thread } => thread
@@ -7730,6 +7998,9 @@ where
         mode,
         hop_cap,
       } => async {
+        if !add.is_empty() {
+          asks_beyond(s, peer, "add room participants with their own tools", &[], &[]).await?;
+        }
         let t: RecordId = thread.parse()?;
         let t = crate::fork::current(s, &t);
         crate::rooms::update(
@@ -8497,14 +8768,23 @@ where
         global,
         tools,
         skills,
-      } => toolset(
-        s,
-        thread.as_deref(),
-        cwd.as_deref(),
-        global,
-        &tools,
-        &skills,
-      ),
+      } => {
+        async {
+          refuse_guarded(s, peer, &tools).await?;
+          if thread.is_some() && !(tools.is_empty() && skills.is_empty()) {
+            asks_beyond(s, peer, &format!("change {}'s tools and skills", thread.as_deref().unwrap_or_default()), &tools, &skills).await?;
+          }
+          toolset(
+            s,
+            thread.as_deref(),
+            cwd.as_deref(),
+            global,
+            &tools,
+            &skills,
+          )
+        }
+        .await
+      }
       Request::Memory {
         thread,
         cwd,
@@ -9072,6 +9352,140 @@ mod inline_approval_tests {
     drop(client);
     let _ = task.await;
     reply
+  }
+
+  /// A command that writes its request and exits is gone when it is served,
+  /// so whose it was cannot be told: nothing a held thread is held in is
+  /// done for it (design §2.14).
+  #[tokio::test]
+  async fn a_caller_gone_before_it_is_told_starts_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let home = data.join("home");
+    crate::config::Config {
+      node: Some("laptop".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let root =
+      stitch_store::RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home)
+        .unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    let t = root
+      .publish(
+        &me,
+        Draft::new(kinds::THREAD, Author::user(me.clone())).unwrap(),
+      )
+      .unwrap()
+      .id
+      .to_string();
+    s.state().index.lock().unwrap().refresh(&root).unwrap();
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    let count = |kind: &str| {
+      let index = s.state().index.lock().unwrap();
+      index.records(Some(kind)).unwrap().len()
+    };
+
+    let chat = |thread: Option<String>| api::Request::Chat {
+      thread,
+      text: "go".into(),
+      attachments: vec![],
+      model: None,
+      repo: None,
+      cwd: None,
+      global: true,
+      env: Vec::new(),
+      tools: vec!["+web".into()],
+      skills: vec![],
+      place: None,
+      memory: None,
+      end_user: None,
+      node: None,
+      spoken: false,
+      scopes: Vec::new(),
+      ttl_secs: None,
+    };
+    let toolset = |tool: &str| api::Request::Toolset {
+      thread: Some(t.clone()),
+      cwd: None,
+      global: false,
+      tools: vec![tool.into()],
+      skills: vec![],
+    };
+    for req in [
+      toolset("+web"),
+      toolset("+self_improve"),
+      chat(None),
+      chat(Some(t.clone())),
+      api::Request::Detach {
+        goal: "go".into(),
+        model: None,
+        repo: None,
+        cwd: None,
+        parent: None,
+        budget_usd: None,
+        budget_tokens: None,
+        budget_minutes: None,
+        max_steps: None,
+        global: true,
+        node: None,
+        context: None,
+        no_tools: false,
+        tools: vec![],
+        skills: vec![],
+        keep: true,
+        memory: false,
+        read_only: false,
+        scopes: Vec::new(),
+        ttl_secs: None,
+      },
+      api::Request::Fork {
+        thread: t.clone(),
+        upto: None,
+        last: None,
+        no_attachments: false,
+        no_tools: false,
+        summarize: false,
+        as_chat: false,
+      },
+      api::Request::RoomCreate {
+        title: None,
+        place: Some("global".into()),
+        from_thread: None,
+        participants: vec![],
+        scopes: vec![],
+        mode: None,
+        hop_cap: None,
+        budget_usd: None,
+      },
+      api::Request::Schedule {
+        input: r#"{"action": "create", "goal": "go", "every": "@daily"}"#.into(),
+        cwd: None,
+      },
+    ] {
+      let r = roundtrip_as(&s, crate::peer::Peer::Process(Some(pid)), &req).await;
+      let refused = matches!(&r, Reply::Error(e) if e.contains("cannot be told"));
+      assert!(refused, "{req:?}: {r:?}");
+    }
+    assert_eq!(count(kinds::TOOLSET), 0);
+    assert_eq!(count(kinds::SCHEDULE), 0);
+    assert_eq!(count(kinds::THREAD), 1);
+    node.stop().await.unwrap();
   }
 
   #[tokio::test]

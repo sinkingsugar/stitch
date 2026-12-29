@@ -129,7 +129,7 @@ pub(crate) fn definitions(peers: &[String], me: &str, model: &str) -> Vec<ToolDe
           "budget_usd": {"type": "number", "description": "Stop it after spending this much (it never gets more than this thread has left)."},
           "budget_minutes": {"type": "integer", "description": "Stop it after this long."},
           "max_steps": {"type": "integer", "description": "Model calls each of its turns may take before it stops and reports (default: the node's, 50 unless configured). Raise it for long work: builds, test runs, driving another agent."},
-          "toolset": {"type": "array", "items": {"type": "string"}, "description": "Changes to its tools, on top of its place's defaults: `+github` (an MCP server), `-web` (a built-in group: shell, web, viewer, weave, memory), `+github__get_*` (a pattern). It does not get this thread's changes otherwise."},
+          "toolset": {"type": "array", "items": {"type": "string"}, "description": "Changes to its tools, on top of its place's defaults, the last entry matching a tool deciding: `+github` (an MCP server), `-web` (a built-in group: shell, web, viewer, files, weave, memory), `+notify` (one built-in tool; `spawn` names all of weave, so `-spawn` turns the whole group off: to leave out spawning alone, list the tools wanted after `-weave` or `-*`), `+github__get_*` (a pattern). `[\"-*\", \"+notify\"]`: only notify. A name nothing has is an error. It does not get this thread's changes otherwise, but never has a tool or skill turned off for this thread, whatever is asked here."},
           "skills": {"type": "array", "items": {"type": "string"}, "description": "Changes to its skills: `-release`, `+mail`."},
           "wake": {"type": "boolean", "description": "Its report wakes this thread (default true; reports that come while it is idle wake it once, together). false: the report is kept for the user, shown when they open this thread, and never wakes it."},
           "recall": {"type": "boolean", "description": "Let it search memory (`recall`): the user's earlier conversations and what remembered threads left (default true). false for work that must not lean on the past (a fresh, independent look) or that only runs given steps."},
@@ -366,6 +366,12 @@ pub(crate) async fn tool(
       let r = async {
         let mut i: SpawnInput =
           serde_json::from_value(input).map_err(|e| Error::Config(e.to_string()))?;
+        // Its sets, checked before anything is asked, started or written.
+        let toolset = s.tool_entries(&i.toolset)?;
+        if let Some(g) = crate::toolset::enables_guarded(&toolset) {
+          return Err(crate::toolset::not_handed_on(g));
+        }
+        let skills = crate::toolset::parse_all(&i.skills)?;
         // How its model is chosen (design §2.7, "Spawn resolution"), kept
         // on the thread apart from the model. `default` and `quick` are
         // the user's own choices: never refused.
@@ -414,13 +420,6 @@ pub(crate) async fn tool(
             }
           }
         }
-        let toolset = crate::toolset::parse_all(&i.toolset)?;
-        if let Some(g) = crate::toolset::enables_guarded(&toolset) {
-          return Err(Error::Config(format!(
-            "`{g}` cannot be handed on: only the user turns it on for a thread (`stitch \
-             toolset`)"
-          )));
-        }
         let (remember, recall) = i.memory();
         let scopes = i
           .scopes
@@ -462,7 +461,7 @@ pub(crate) async fn tool(
           global: false,
           place: i.place.filter(|p| !p.trim().is_empty()),
           toolset,
-          skills: crate::toolset::parse_all(&i.skills)?,
+          skills,
           wake: i.wake != Some(false),
           remember,
           recall,
@@ -563,6 +562,7 @@ pub(crate) async fn tool(
           writable,
           Some(&chosen),
           ttl_secs,
+          Default::default(),
         ))
         .await?;
         let ttl_said = ttl_secs
@@ -883,10 +883,23 @@ pub(crate) async fn spawn_scoped(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
 ) -> Result<Spawned> {
-  spawn_with(s, parent, call, spec, scopes, false, false, None, None).await
+  spawn_with(
+    s,
+    parent,
+    call,
+    spec,
+    scopes,
+    false,
+    false,
+    None,
+    None,
+    Default::default(),
+  )
+  .await
 }
 
-/// `spawn_scoped`, with an optional idle TTL in seconds (`ttl_secs`).
+/// `spawn_scoped`, with an optional idle TTL in seconds (`ttl_secs`), and
+/// what whoever asked on the socket is held to (`under`).
 pub(crate) async fn spawn_scoped_ttl(
   s: &Arc<Shared>,
   parent: Option<&RecordId>,
@@ -894,8 +907,12 @@ pub(crate) async fn spawn_scoped_ttl(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
   ttl_secs: Option<u64>,
+  under: crate::toolset::Ceilings,
 ) -> Result<Spawned> {
-  spawn_with(s, parent, call, spec, scopes, false, false, None, ttl_secs).await
+  spawn_with(
+    s, parent, call, spec, scopes, false, false, None, ttl_secs, under,
+  )
+  .await
 }
 
 /// `spawn_scoped`, given the spawner's Linux sandbox (`guest`: written as
@@ -904,7 +921,8 @@ pub(crate) async fn spawn_scoped_ttl(
 /// the user let a read-only spawner's thread be writable (a room's
 /// question, design §2.27); otherwise it inherits the spawner's read-only.
 /// `chosen`: how an agent's spawn chose the model, kept on the thread;
-/// none for the user's own.
+/// none for the user's own. `under`: the ceilings of whoever asked for it,
+/// told from its process (`Shared::held_to`), whoever `parent` is said to be.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_with(
   s: &Arc<Shared>,
@@ -916,6 +934,7 @@ pub(crate) async fn spawn_with(
   writable: bool,
   chosen: Option<&Chosen>,
   ttl_secs: Option<u64>,
+  under: crate::toolset::Ceilings,
 ) -> Result<Spawned> {
   if spec.goal.trim().is_empty() {
     return Err(Error::Config("goal must say what to do".into()));
@@ -928,6 +947,11 @@ pub(crate) async fn spawn_with(
   let me = s.state().node.to_string();
   let node = spec.node.clone().unwrap_or_else(|| me.clone());
   known(s, &node)?;
+  // Never more than whoever starts it was allowed (design §2.14).
+  let ceilings = match parent {
+    Some(t) => s.ceilings_of(t)?.and(under),
+    None => under,
+  };
   // Another node is asked first whether it is reached at all: one that is
   // not is asked nothing more (each question would wait out its own
   // timeout), its assignment is queued all the same, and the result says
@@ -1106,6 +1130,7 @@ pub(crate) async fn spawn_with(
       no_tools: !spec.tools,
       tools: spec.toolset,
       skills: spec.skills,
+      ceilings,
       keep: !spec.wake,
       remember: spec.remember,
       recall: spec.recall,
@@ -1233,14 +1258,22 @@ pub(crate) async fn spawn_with(
     if let Some(c) = &continues {
       draft = c.write(draft)?;
     }
-    // Its sets are there before the assignment, wherever it starts.
+    // Its sets are written before the assignment, but a sync may bring them
+    // after it: it says there are ceilings, and is not taken without them
+    // (`claim`; an older build ignores this, as it does ceilings).
+    if !ceilings.is_empty() {
+      draft = draft.field("ceilings", true)?;
+    }
     crate::toolset::write_changes(
       &root,
       &s.state().index,
       &s.state().node,
       &id,
-      &spec.toolset,
-      &spec.skills,
+      &crate::toolset::Changes {
+        tools: spec.toolset.clone(),
+        skills: spec.skills.clone(),
+        ceilings,
+      },
     )?;
     publish(s, &root, draft)?;
     let step = waits_for_step.then(|| {
@@ -2146,6 +2179,23 @@ pub(crate) async fn send_as(
   Ok((owner, Sent::Turn))
 }
 
+/// Whether a record here says what `thread` may not go past.
+fn has_ceilings(s: &Shared, thread: &RecordId) -> Result<bool> {
+  let index = s.state().index.lock().expect("index lock");
+  Ok(!crate::toolset::changes(&index, thread)?.ceilings.is_empty())
+}
+
+/// Fails while an assignment says its thread has ceilings and their record
+/// is not here: a sync brings each record on its own.
+fn ceilings_here(s: &Shared, record: &stitch_records::Record, thread: &RecordId) -> Result<()> {
+  if record.field_bool("ceilings") == Some(true) && !has_ceilings(s, thread)? {
+    return Err(Error::Config(format!(
+      "the tools {thread} may not have are not synced here yet"
+    )));
+  }
+  Ok(())
+}
+
 /// A message for a thread that runs on another node (`owner`): an
 /// assignment there, which it takes as its next turn, or weaves into the
 /// turn running (`interject`); its reply is reported to `from`. `chat`:
@@ -2177,6 +2227,10 @@ pub(crate) fn forward(
     .field("continue", true)?
     // Every node reads the thread as working from it on (`turn_open`).
     .reference("thread", Ref::to(thread.clone()))?;
+  // As a spawn's: a new chat's sets may arrive after its first message.
+  if has_ceilings(s, thread)? {
+    draft = draft.field("ceilings", true)?;
+  }
   if let Some(f) = from {
     draft = draft.reference("reports-to", Ref::to(f.clone()))?;
   }
@@ -3230,6 +3284,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     {
       return Ok(());
     }
+    ceilings_here(s, &record, &thread)?;
     let Some(_claim_guard) = crate::detached::begin_claim(s, &thread) else {
       return Ok(());
     };
@@ -3430,6 +3485,9 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
   {
     return failed(e, false);
   }
+  if let Err(e) = ceilings_here(s, &record, &thread) {
+    return failed(e, false);
+  }
   let at = match near.as_ref().map(|t| s.thread_place(t)).transpose() {
     Ok(at) => at,
     Err(e) => return failed(e, false),
@@ -3464,7 +3522,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     || to
       .as_ref()
       .is_some_and(|p| crate::selfimprove::in_fixer_mode(s, p));
-  let spec = crate::detached::Spec {
+  let mut spec = crate::detached::Spec {
     goal,
     // As named (`quick`, `default`), resolved here; else the model itself.
     model: record
@@ -3500,6 +3558,9 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     attachments: Vec::new(),
     scope: crate::scopes::of_record(s, &record).await,
     profile: None,
+    // Written with its sets before the assignment (copied below, for a
+    // thread in another repository).
+    ceilings: Default::default(),
     ttl_secs: record
       .fields
       .get("ttl_secs")
@@ -3507,6 +3568,19 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
       .and_then(|n| u64::try_from(n).ok())
       .filter(|&n| n > 0),
   };
+  // Its sets are in the assignment's repository. A thread that starts in
+  // another gets them there too: a node may hold only that one.
+  let placed = match crate::detached::placed(s, &spec) {
+    Ok((at, _)) => at,
+    Err(e) => return failed(e, false),
+  };
+  if placed.repo() != root.repo() {
+    let sets = crate::toolset::changes(&state.index.lock().expect("index lock"), &thread);
+    match sets {
+      Ok(c) => (spec.tools, spec.skills, spec.ceilings) = (c.tools, c.skills, c.ceilings),
+      Err(e) => return failed(e, false),
+    }
+  }
   // A fixer of Stitch: admitted here, the node that runs it (its daily
   // cap, one at a time, the issue's attempts), or not started at all.
   let fix = crate::selfimprove::Ticket::read(&record);

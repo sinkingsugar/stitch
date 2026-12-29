@@ -2512,6 +2512,7 @@ mod tests {
       guest_switch: None,
       guest_work: None,
       enabled: true,
+      starts: None,
     });
     let out = tools
       .call(&thread(), "proc_echo", &json!({"msg": "works"}))
@@ -2651,6 +2652,7 @@ fi
       guest_switch: None,
       guest_work: None,
       enabled: true,
+      starts: None,
     });
     let out = tools
       .call(&thread(), "query_list", &json!({"pid": "4242"}))

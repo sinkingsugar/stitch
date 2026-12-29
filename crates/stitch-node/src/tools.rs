@@ -237,8 +237,8 @@ pub(crate) struct NodeTools {
   pub mcp: crate::mcp::McpTools,
   /// Tools written in Otter, from the thread's skills.
   pub otter: crate::otter::OtterTools,
-  /// The built-in groups the thread's tool set has on (`crate::toolset`).
-  pub groups: Vec<&'static str>,
+  /// The built-in tools the thread's tool set has on (`crate::toolset`).
+  pub builtins: Vec<&'static str>,
   /// Its skills whose files are another node's, for `read_skill`.
   pub remote_skills: Vec<crate::toolset::RemoteSkill>,
   /// Lazy tools the thread's reading of their skill put in its tool list
@@ -381,8 +381,17 @@ impl NodeTools {
     })
   }
 
+  /// Whether some tool of `group` is on: `offered` leaves out those that
+  /// are not, and `call` asks `tool_on`.
   fn on(&self, group: &str) -> bool {
-    self.groups.contains(&group)
+    crate::toolset::GROUPS
+      .iter()
+      .any(|(g, tools)| *g == group && tools.iter().any(|t| self.tool_on(t)))
+  }
+
+  /// Whether built-in tool `tool` itself is on.
+  fn tool_on(&self, tool: &str) -> bool {
+    self.builtins.contains(&tool)
   }
 
   /// The skill a built-in group's tool `name` is lazy behind here, if it
@@ -472,12 +481,23 @@ impl NodeTools {
   fn not_offered(&self, thread: &RecordId, name: &str) -> String {
     use crate::toolset::{group_of, how_to_change};
     if let Some(g) = group_of(name) {
-      return if self.on(g) {
+      return if self.tool_on(name) {
         format!("{name} is not available on this node.")
+      } else if crate::toolset::tool_named(name).is_none() || !self.on(g) {
+        // Its group is off whole, or its name is the group's.
+        format!(
+          "{name} is off for this thread (the {g} tools). The user can turn them on with {}{}.",
+          how_to_change(thread, g, true),
+          match crate::toolset::tool_named(name) {
+            Some(t) => format!(" (`+{t}` for {t} alone)"),
+            None => String::new(),
+          }
+        )
       } else {
         format!(
-          "{name} is off for this thread (the {g} tools). The user can turn them on with {}.",
-          how_to_change(thread, g, true)
+          "{name} is off for this thread (others of the {g} tools are on). The user can turn it \
+           on with {}.",
+          how_to_change(thread, name, true)
         )
       };
     }
@@ -1162,6 +1182,8 @@ impl NodeTools {
         }),
       });
     }
+    // A group is here when any of its tools is on: only those are.
+    out.retain(|d| crate::toolset::group_of(&d.name).is_none() || self.tool_on(&d.name));
     out.extend(self.otter.definitions());
     out.extend(self.mcp.definitions());
     // An app's thread's containers, as its grants stand (design §2.23).
@@ -1241,7 +1263,7 @@ impl ToolRunner for NodeTools {
     let offered = match crate::toolset::group_of(name) {
       // Not there at all without its skill, listed or called by name.
       Some("phone") if !self.reads_built_in(crate::phone::SKILL) => false,
-      Some(g) => self.on(g),
+      Some(_) => self.tool_on(name),
       None if name == "read_skill" => self.reads_skills(),
       None if name == "app_command" || name == "app_shell" => self.guard.is_some(),
       None => self.otter.has(name) || self.mcp.has(name),

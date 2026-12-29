@@ -327,20 +327,17 @@ async fn a_threads_sets_change_from_its_next_turn() {
     thread: None,
     tools,
     skills,
-  } = c
-    .request(&toolset(None, &["-viewer", "+fetch"], &[]))
-    .await
-    .unwrap()
+  } = c.request(&toolset(None, &["-viewer"], &[])).await.unwrap()
   else {
     panic!()
   };
   assert!(!item(&tools, "viewer").on);
   assert!(item(&tools, "shell").on);
-  let fetch = item(&tools, "fetch");
-  assert!(
-    fetch.on && !fetch.available,
-    "no such server here: {fetch:?}"
-  );
+  // What names nothing here is refused, whatever its sign.
+  for bad in ["+fetch", "-shel", "+fetch__*", "+shell_*", "-otter_run"] {
+    let e = c.request(&toolset(None, &[bad], &[])).await;
+    assert!(format!("{e:?}").contains(bad), "{bad}: {e:?}");
+  }
   assert!(item(&skills, "release").on && item(&skills, "notes").on);
 
   // Started with changes: they are its first turn's.
@@ -446,9 +443,12 @@ async fn a_threads_sets_change_from_its_next_turn() {
   })
   .await;
   {
+    // And nothing that was turned off for its parent.
     let tools = offered(&sent.lock().unwrap()[4]);
-    assert!(tools.iter().any(|t| t == "shell_run"), "{tools:?}");
-    assert!(!tools.iter().any(|t| t == "spawn"), "{tools:?}");
+    assert!(tools.iter().any(|t| t == "browse_web"), "{tools:?}");
+    for off in ["spawn", "shell_run", "view_file"] {
+      assert!(!tools.iter().any(|t| t == off), "{off}: {tools:?}");
+    }
   }
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();

@@ -695,8 +695,7 @@ async fn runs_within(asked: impl std::future::Future<Output = Runs>, within: Dur
 pub(crate) struct NewThread<'a> {
   pub(crate) text: &'a str,
   pub(crate) folder: Option<&'a chat::FolderAt>,
-  pub(crate) tools: &'a [crate::toolset::Entry],
-  pub(crate) skills: &'a [crate::toolset::Entry],
+  pub(crate) sets: &'a crate::toolset::Changes,
   pub(crate) memory: Option<bool>,
   pub(crate) ttl_secs: Option<u64>,
 }
@@ -723,7 +722,7 @@ pub(crate) async fn new_thread_on(
   }
   let state = s.state();
   let id = RecordId::random(jiff::Timestamp::now(), &state.node);
-  crate::toolset::write_changes(root, &state.index, &state.node, &id, new.tools, new.skills)?;
+  crate::toolset::write_changes(root, &state.index, &state.node, &id, new.sets)?;
   match new.memory.filter(|_| s.memory.available()) {
     Some(on) => {
       s.memory.remember(state, root, &id, on)?;

@@ -1,0 +1,417 @@
+//! A thread something is turned off for does not get around it from its
+//! own shell (design §2.14), on a real node process: who asks is told from
+//! the connecting process, in yolo mode too.
+
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use stitch_node::api::{Reply, Request};
+use stitch_node::client::Client;
+use stitch_node::config::{AppsSettings, Config, ProviderConfig, ShellSettings, ThreadSettings};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// `otter`: the command is run by a script, else by the shell.
+fn reply(command: Option<&str>, otter: bool) -> String {
+  let (block, delta, stop) = match command {
+    Some(c) if otter => (
+      json!({"type": "tool_use", "id": "c1", "name": "otter_run", "input": {}}),
+      json!({"type": "input_json_delta", "partial_json": json!({"code": format!("Process.Shell(\"{c}\")")}).to_string()}),
+      "tool_use",
+    ),
+    Some(c) => (
+      json!({"type": "tool_use", "id": "c1", "name": "shell_run", "input": {}}),
+      json!({"type": "input_json_delta", "partial_json": json!({"command": c}).to_string()}),
+      "tool_use",
+    ),
+    None => (
+      json!({"type": "text", "text": ""}),
+      json!({"type": "text_delta", "text": "ok"}),
+      "end_turn",
+    ),
+  };
+  let body: String = [
+    json!({"type": "message_start", "message": {"model": "claude-opus-5-6", "usage": {"input_tokens": 9}}}),
+    json!({"type": "content_block_start", "index": 0, "content_block": block}),
+    json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+    json!({"type": "content_block_stop", "index": 0}),
+    json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}),
+    json!({"type": "message_stop"}),
+  ]
+  .iter()
+  .map(|d| format!("event: {}\ndata: {d}\n\n", d["type"].as_str().unwrap()))
+  .collect();
+  format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}")
+}
+
+/// Runs a goal's first `RUN <command>` once; every other request ends the
+/// turn.
+async fn model() -> (String, Arc<Mutex<Vec<Value>>>) {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let base = format!("http://{}", listener.local_addr().unwrap());
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let log = seen.clone();
+  tokio::spawn(async move {
+    loop {
+      let (mut sock, _) = listener.accept().await.unwrap();
+      let log = log.clone();
+      tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 65536];
+        let body: Value = loop {
+          let n = sock.read(&mut chunk).await.unwrap_or(0);
+          if n == 0 {
+            return;
+          }
+          buf.extend_from_slice(&chunk[..n]);
+          let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+          };
+          let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+          if head.starts_with("get ") {
+            return;
+          }
+          let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .map_or(0, |v| v.trim().parse().unwrap());
+          if buf.len() >= end + 4 + len {
+            break serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+          }
+        };
+        let ran = body["messages"].to_string().contains("tool_result");
+        let command = body["messages"][0]["content"]
+          .as_array()
+          .into_iter()
+          .flatten()
+          .filter_map(|c| c["text"].as_str())
+          .find_map(|t| t.split_once("RUN "))
+          .map(|(_, c)| c.lines().next().unwrap().to_owned())
+          .filter(|_| !ran);
+        let otter = body["messages"][0].to_string().contains("OTTER RUN ");
+        log.lock().unwrap().push(body);
+        let _ = sock
+          .write_all(reply(command.as_deref(), otter).as_bytes())
+          .await;
+        let _ = sock.shutdown().await;
+      });
+    }
+  });
+  (base, seen)
+}
+
+struct Node {
+  dir: PathBuf,
+}
+
+impl Node {
+  fn data(&self) -> PathBuf {
+    self.dir.join("data")
+  }
+
+  fn stitch(&self, args: &[&str]) -> String {
+    let bin = Path::new(env!("CARGO_BIN_EXE_stitch")).parent().unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    let out = support::stitch(env!("CARGO_BIN_EXE_stitch"))
+      .arg("--data")
+      .arg(self.data())
+      .args(args)
+      .env("PATH", format!("{}:{path}", bin.display()))
+      .env("HOME", self.dir.join("home"))
+      .env_remove("XDG_CONFIG_HOME")
+      .env_remove("STITCH_SUPERVISED")
+      .env_remove("INVOCATION_ID")
+      .env_remove("STITCH_THREAD")
+      .output()
+      .unwrap();
+    format!(
+      "{}{}",
+      String::from_utf8_lossy(&out.stdout),
+      String::from_utf8_lossy(&out.stderr)
+    )
+  }
+
+  fn records(&self, kind: &str) -> Vec<stitch_store::IndexedRecord> {
+    stitch_store::Index::open(&self.data().join("index.sqlite"))
+      .unwrap()
+      .records(Some(kind))
+      .unwrap()
+  }
+}
+
+impl Drop for Node {
+  fn drop(&mut self) {
+    self.stitch(&["node", "stop"]);
+    let _ = std::fs::remove_dir_all(&self.dir);
+  }
+}
+
+/// A thread without `web`, its goal a command for its shell.
+async fn held(c: &mut Client, command: &str, cwd: &Path) -> String {
+  started(c, &format!("RUN {command}"), &["-web"], cwd).await
+}
+
+/// A thread the user starts.
+async fn started(c: &mut Client, goal: &str, tools: &[&str], cwd: &Path) -> String {
+  let r = c
+    .request(&Request::Detach {
+      goal: goal.into(),
+      model: None,
+      repo: None,
+      cwd: Some(cwd.display().to_string()),
+      parent: None,
+      budget_usd: None,
+      budget_tokens: None,
+      budget_minutes: None,
+      max_steps: None,
+      global: true,
+      node: None,
+      context: None,
+      no_tools: false,
+      tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+      skills: Vec::new(),
+      keep: true,
+      memory: false,
+      read_only: false,
+      scopes: Vec::new(),
+      ttl_secs: None,
+    })
+    .await
+    .unwrap();
+  let Reply::Detached(t) = r else {
+    panic!("{r:?}")
+  };
+  t
+}
+
+async fn until<T>(what: &str, n: &Node, mut f: impl FnMut() -> Option<T>) -> T {
+  for _ in 0..300 {
+    if let Some(v) = f() {
+      return v;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+  }
+  let log = std::fs::read_to_string(n.data().join("node.log")).unwrap_or_default();
+  panic!("timed out waiting for {what}: {log}");
+}
+
+/// The tools offered to the thread whose first message has `says`.
+async fn offered(n: &Node, seen: &Arc<Mutex<Vec<Value>>>, says: &str) -> String {
+  until(says, n, || {
+    let seen = seen.lock().unwrap();
+    let b = seen.iter().find(|b| {
+      let first = b["messages"][0].to_string();
+      first.contains(says) && !first.contains("RUN ")
+    })?;
+    Some(b["tools"].to_string())
+  })
+  .await
+}
+
+/// What the command of the thread started with `goal` came to.
+async fn result(n: &Node, seen: &Arc<Mutex<Vec<Value>>>, goal: &str) -> String {
+  until(goal, n, || {
+    let seen = seen.lock().unwrap();
+    let b = seen.iter().find(|b| {
+      let m = &b["messages"];
+      let said = m[0]["content"]
+        .as_array()
+        .is_some_and(|c| (c.iter()).any(|c| c["text"].as_str().is_some_and(|t| t.contains(goal))));
+      said && m.to_string().contains("tool_result")
+    })?;
+    Some(b["messages"].to_string())
+  })
+  .await
+}
+
+/// A program Otter runs is a child of the node like any other: one held
+/// thread's running one holds them all, and before that nothing does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_threads_scripts_start_and_change_nothing_past_it() {
+  let (n, mut c, seen, work) = node("otter").await;
+  let stitch = format!("env -u STITCH_THREAD stitch --data {}", n.data().display());
+  // A thread nothing holds: its programs start what they ask for.
+  let free = format!("OTTER RUN {stitch} chat --detach --global --tools -shell 'from a free one'");
+  let free = started(&mut c, &free, &[], &work).await;
+  let tools = offered(&n, &seen, "from a free one").await;
+  assert!(tools.contains("\"browse_web\""), "{tools}");
+
+  for (how, says) in [("--detach", "scripted detached"), ("", "scripted chatting")] {
+    let goal = format!("OTTER RUN {stitch} chat {how} --global --tools +web '{says}'");
+    started(&mut c, &goal, &["-web"], &work).await;
+    let tools = offered(&n, &seen, says).await;
+    assert!(tools.contains("\"shell_run\""), "{says}");
+    assert!(!tools.contains("\"browse_web\""), "{says}");
+  }
+
+  let goal = format!("OTTER RUN {stitch} schedule add --every @daily --toolset +web 'scripted'");
+  started(&mut c, &goal, &["-web"], &work).await;
+  let made = until("the schedule", &n, || n.records("schedule").pop()).await;
+  assert!(
+    made.fields["tool_ceilings"].to_string().contains("-web"),
+    "{:?}",
+    made.fields
+  );
+
+  // A fork of a thread that has more, from a script and from the shell.
+  for by in ["OTTER RUN", "RUN"] {
+    let before = n.records("thread").len();
+    let goal = format!("{by} {stitch} fork {free}");
+    started(&mut c, &goal, &["-web"], &work).await;
+    let fork = until("the fork", &n, || {
+      (n.records("thread").into_iter().skip(before))
+        .find(|t| t.fields["continues_at"].is_string() && t.fields["goal"].is_null())
+    })
+    .await;
+    let index = stitch_store::Index::open(&n.data().join("index.sqlite")).unwrap();
+    let sets = stitch_node::toolset::changes(&index, &fork.id).unwrap();
+    assert!(!sets.ceilings.allow_builtin("browse_web"), "{by}: {sets:?}");
+  }
+
+  // What asks from the shell asks from a script.
+  for (i, change) in [
+    format!("thread tools {free} +web"),
+    "room new a/b c/d --place global".to_owned(),
+  ]
+  .iter()
+  .enumerate()
+  {
+    let goal = format!("OTTER RUN {stitch} {change}");
+    started(&mut c, &goal, &["-web"], &work).await;
+    until(change, &n, || {
+      (n.records("question").len() == i + 1).then_some(())
+    })
+    .await;
+  }
+}
+
+/// `self_improve` is the user's alone to turn on: no thread's shell or
+/// script does, held or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_user_hands_on_self_improve() {
+  let (n, mut c, seen, work) = node("guarded").await;
+  let stitch = format!("env -u STITCH_THREAD stitch --data {}", n.data().display());
+  let other = started(&mut c, "wait", &["+self_improve"], &work).await;
+  let on = n.records("toolset").len();
+  assert_eq!(on, 1, "the user's own");
+  for (i, ask) in [
+    "chat --detach --global --tools +self_improve 'handed'".to_owned(),
+    "chat --global --tools +self_improve 'handed'".to_owned(),
+    format!("chat --thread {other} --tools +self_improve 'handed'"),
+    format!("thread tools {other} +self_improve"),
+    "schedule add --every @daily --toolset +self_improve 'handed'".to_owned(),
+    "schedule add --every @daily --check @stitch:open-issues 'handed'".to_owned(),
+  ]
+  .iter()
+  .enumerate()
+  {
+    let by = ["RUN", "OTTER RUN"][i % 2];
+    let goal = format!("{by} {stitch} {ask}");
+    started(&mut c, &goal, &[], &work).await;
+    let said = result(&n, &seen, &goal).await;
+    assert!(said.contains("cannot be handed on"), "{ask}: {said}");
+  }
+  assert_eq!(n.records("toolset").len(), on);
+  assert!(n.records("schedule").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_threads_shell_starts_and_changes_nothing_past_it() {
+  let (n, mut c, seen, work) = node("shell").await;
+
+  // A thread started from its shell, detached or not, saying nothing of
+  // who starts it: not one with what it has not.
+  let stitch = format!("env -u STITCH_THREAD stitch --data {}", n.data().display());
+  for (how, says) in [("--detach", "escaped detached"), ("", "escaped chatting")] {
+    held(
+      &mut c,
+      &format!("{stitch} chat {how} --global --tools +web '{says}'"),
+      &work,
+    )
+    .await;
+    let tools = offered(&n, &seen, says).await;
+    assert!(tools.contains("\"shell_run\""), "{says}");
+    assert!(!tools.contains("\"browse_web\""), "{says}");
+  }
+
+  // Its own set, or another's, changed from its shell: the user is asked,
+  // whatever the approval mode, and nothing changes meanwhile.
+  let other = held(&mut c, "true", &work).await;
+  for (i, change) in [
+    format!("chat --thread {other} --tools +web again"),
+    format!("thread tools {other} +web"),
+  ]
+  .iter()
+  .enumerate()
+  {
+    let before = n.records("toolset").len();
+    held(&mut c, &format!("{stitch} {change}"), &work).await;
+    until(change, &n, || {
+      let asked = n
+        .records("question")
+        .into_iter()
+        .filter(|q| q.fields["command"].to_string().contains("tools and skills"))
+        .count();
+      (asked == i + 1).then_some(())
+    })
+    .await;
+    // The new thread's own `-web`, and nothing else.
+    assert_eq!(n.records("toolset").len(), before + 1, "{change}");
+  }
+}
+
+/// A node process in yolo mode, its model answering from `model`.
+async fn node(name: &str) -> (Node, Client, Arc<Mutex<Vec<Value>>>, PathBuf) {
+  let (base, seen) = model().await;
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+    .join(format!("stitch-held-{name}-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  let work = dir.join("work");
+  std::fs::create_dir_all(dir.join("home")).unwrap();
+  std::fs::create_dir_all(&work).unwrap();
+  let n = Node { dir };
+  let setup = n.stitch(&["setup", "--name", "mbp", "--local"]);
+  assert!(setup.contains("node mbp"), "{setup}");
+  let mut c = Config::load(&n.data()).unwrap();
+  c.apps = Some(AppsSettings {
+    port: Some(0),
+    ..Default::default()
+  });
+  c.threads = Some(ThreadSettings {
+    titles: Some(false),
+    ..Default::default()
+  });
+  c.shell = Some(ShellSettings {
+    approval: Some("allow".into()),
+    ..Default::default()
+  });
+  c.otter = Some(stitch_node::otter::OtterSettings {
+    allow: vec!["*".into()],
+    ..Default::default()
+  });
+  c.providers.insert(
+    "anthropic".into(),
+    ProviderConfig {
+      kind: "anthropic".into(),
+      base_url: Some(base),
+      ..ProviderConfig::default()
+    },
+  );
+  c.save(&n.data()).unwrap();
+  stitch_node::keys::set(
+    &n.data(),
+    "anthropic",
+    "sk-test",
+    stitch_node::keys::Store::File,
+  )
+  .unwrap();
+  let _ = n.stitch(&["jobs"]);
+  let c = Client::connect(&n.data()).await.unwrap();
+  (n, c, seen, work)
+}

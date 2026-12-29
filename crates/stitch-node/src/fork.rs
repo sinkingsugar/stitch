@@ -31,6 +31,9 @@ pub struct ForkSpec {
   pub summarize: bool,
   /// On a room: fork into a 1:1 chat instead of keeping the room.
   pub as_chat: bool,
+  /// What it may not go past besides what it is a fork of: whoever asked's
+  /// (a compaction, the same conversation going on, takes none).
+  pub ceilings: crate::toolset::Ceilings,
 }
 
 const NOTHING_TO_SUMMARIZE: &str = "nothing to summarize";
@@ -379,10 +382,12 @@ async fn fork_with(
       crate::profile::successor_taint(&state.index.lock().expect("index lock"), &spec.thread)?;
     crate::profile::inherit(s, &root, &id, &taint)?;
     if !stay_room {
-      // Its tools and skills as the thread had them changed.
-      let (tools, skills) =
-        crate::toolset::thread_changes(&state.index.lock().expect("index lock"), &spec.thread);
-      crate::toolset::write_changes(&root, &state.index, &state.node, &id, &tools, &skills)?;
+      // Its tools and skills as the thread had them changed, under the
+      // same ceilings, and whoever asked's.
+      let mut sets =
+        crate::toolset::changes(&state.index.lock().expect("index lock"), &spec.thread)?;
+      sets.ceilings = sets.ceilings.and(spec.ceilings.clone());
+      crate::toolset::write_changes(&root, &state.index, &state.node, &id, &sets)?;
     }
 
     let draft = if spec.summarize
@@ -412,6 +417,7 @@ async fn fork_with(
         folder.as_ref(),
         spec.summarize,
         &taint,
+        &spec.ceilings,
       )
     } else {
       Ok(())
@@ -1251,7 +1257,7 @@ pub(crate) async fn compaction_bound(
 /// `/compact` mean it. A plain fork, a summary of all of it (`/summarize`)
 /// and a fork up to a message or without attachments or tool calls stay
 /// forks the user made.
-fn is_compaction(spec: &ForkSpec) -> bool {
+pub(crate) fn is_compaction(spec: &ForkSpec) -> bool {
   spec.summarize
     && spec.last.is_some()
     && spec.upto.is_none()
@@ -1517,6 +1523,7 @@ fn compaction_spec(thread: &RecordId, keep: usize) -> ForkSpec {
     no_tools: false,
     summarize: true,
     as_chat: false,
+    ceilings: Default::default(),
   }
 }
 

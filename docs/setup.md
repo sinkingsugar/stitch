@@ -1366,8 +1366,19 @@ Entry syntax:
     on with `spawn`).
   - An MCP server (`github`: everything it offers).
   - A pattern over namespaced MCP tools (`github__get_*`).
-  - A bare name is a group when it names one, else a server. `<name>__*`
-    always means the server, for a server named like a group (`memory__*`).
+  - One built-in tool (`notify`): `-*`, `+notify`, `+call_user` leaves only
+    those two. `spawn` is not one: it names all of `weave`, so `-spawn` turns
+    the whole group off. To leave out spawning alone, write `-weave` (or
+    `-*`) and then the tools wanted (`+notify`, `+send`).
+  - A bare name is a group when it names one, else a built-in tool, else a
+    server. `<name>__*` always means the server, for a server named like a
+    group or a tool (`memory__*`). An entry stored before single tools could
+    be named, for a server called like one (`notify`, `jobs`), now means the
+    tool: write `notify__*` for the server. Patterns match groups and
+    servers, not single built-in tools.
+  - A name nothing has (no group, tool, or MCP server of any of your nodes)
+    is an error, with `+` or `-`. Entries already stored are kept as they are.
+  - Programs run from Otter (`Process.*`, `Shell.*`) need `shell_run` on.
 - **Skill entries:** a skill's name, or a pattern (`-*` then `+mail`: only
   mail).
 
@@ -1413,7 +1424,18 @@ toggles listed items only; write patterns with `stitch thread tools`.
 `spawn` (the model's tool) takes `toolset` (an array of tool entries) and
 `skills` (an array of skill entries). It writes them before the thread
 starts, wherever it starts. A spawned thread starts from its own place's
-defaults; it does not inherit its parent's changes.
+defaults; it does not inherit its parent's changes, but it never gets a tool
+or skill that was turned off for its parent (by the configuration, the place
+or a change), whatever `toolset` asks, and neither does what it spawns. Only
+your own later `stitch thread tools <thread> +x` gives it more. A thread that
+keeps the shell can use what the `stitch` command offers there (`stitch
+notify`, `stitch browser`), so an allow-list for untrusted input should leave
+the shell off.
+
+`stitch schedule add --toolset -*,+notify --skills -release` (and the `schedule`
+tool's `toolset` and `skills`) sets what the threads a schedule starts have;
+`stitch schedule show` lists it. A schedule made by a thread also keeps that
+thread's limits.
 
 A call to something that is off fails, and the result says how to turn it
 on: "/tools in the TUI, or `stitch thread tools <thread> +x`". A call to a

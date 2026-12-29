@@ -164,12 +164,12 @@ impl McpSettings {
       }
     }
     // These lists only ever named servers: one named like a built-in
-    // group (`memory`) is that server, not the group.
+    // group (`memory`) or tool (`notify`) is that server, not Stitch's.
     out
       .iter()
       .filter_map(|e| match Entry::parse(e) {
         Ok(mut e) => {
-          if crate::toolset::group_named(&e.pattern).is_some() {
+          if crate::toolset::built_in_name(&e.pattern) {
             e.pattern = format!("{}{SEPARATOR}*", e.pattern);
           }
           Some(e)
@@ -1083,6 +1083,8 @@ pub struct McpTools {
   enabled: Vec<Arc<Server>>,
   /// The thread's tool entries, every layer in order (`crate::toolset`).
   entries: Vec<Entry>,
+  /// What it may not go past, whatever they say (`toolset::Ceilings`).
+  ceilings: Vec<Vec<Entry>>,
   /// Every server configured here, for saying why a tool is not offered.
   configured: Vec<String>,
   /// Every call runs without asking (yolo).
@@ -1156,6 +1158,7 @@ impl McpTools {
     McpTools {
       enabled,
       entries: entries.to_vec(),
+      ceilings: Vec::new(),
       configured: servers.iter().map(|s| s.name.clone()).collect(),
       yolo: false,
       read_only: false,
@@ -1166,6 +1169,24 @@ impl McpTools {
       others: Others::default(),
       hazard: None,
     }
+  }
+
+  /// Under ceilings: a server they turn off whole is not started, nor
+  /// said to be down.
+  pub fn under(mut self, ceilings: Vec<Vec<Entry>>) -> McpTools {
+    self.enabled.retain(|s| {
+      ceilings.iter().all(|c| {
+        decide(c, true, |p| {
+          // An entry for some of its tools may leave one on.
+          let whole = !p.contains("__") || p == format!("{}{SEPARATOR}*", s.name);
+          whole && may_match_server(p, &s.name)
+        }) || c
+          .iter()
+          .any(|e| e.on && e.pattern.contains("__") && may_match_server(&e.pattern, &s.name))
+      })
+    });
+    self.ceilings = ceilings;
+    self
   }
 
   /// With other nodes' servers: those shared that are not configured here
@@ -1194,6 +1215,10 @@ impl McpTools {
   /// Whether a tool of `server` named `name` is on.
   fn on(&self, server: &str, name: &str) -> bool {
     decide(&self.entries, false, |p| matches_tool(p, server, name))
+      && self
+        .ceilings
+        .iter()
+        .all(|c| decide(c, true, |p| matches_tool(p, server, name)))
   }
 
   /// Starts what is not running and lists the tools (cached between
@@ -1316,7 +1341,7 @@ impl McpTools {
     let enable = format!("{server}__*");
     let turn_on = crate::toolset::how_to_change(
       thread,
-      if crate::toolset::group_named(server).is_some() {
+      if crate::toolset::built_in_name(server) {
         &enable
       } else {
         server

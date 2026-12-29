@@ -1359,6 +1359,9 @@ pub(crate) struct Spec {
   /// (design §2.14).
   pub tools: Vec<crate::toolset::Entry>,
   pub skills: Vec<crate::toolset::Entry>,
+  /// What it may not go past, whatever its entries say: what whoever
+  /// started it was not allowed.
+  pub ceilings: crate::toolset::Ceilings,
   /// Its report is kept for the user, waking nothing (`wake = false`).
   pub keep: bool,
   /// Memory remembers it; else it is out of memory from its start
@@ -2458,8 +2461,11 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
     &s.state().index,
     &s.state().node,
     &id,
-    &spec.tools,
-    &spec.skills,
+    &crate::toolset::Changes {
+      tools: spec.tools.clone(),
+      skills: spec.skills.clone(),
+      ceilings: spec.ceilings.clone(),
+    },
   )?;
   // Out of memory before its first step, unless asked: nothing of it is
   // observed, and nothing of it recalled anywhere (the fact syncs with the

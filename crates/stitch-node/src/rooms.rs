@@ -4688,7 +4688,7 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
 
 /// Copies `from_room`'s roster and policy onto a newly forked or compacted
 /// room `to_room`, spawning fresh participant threads matching each member's
-/// model, mode, tools/skills, node pin and muted state.
+/// model, mode, tools/skills (`under` more ceilings), node pin and muted state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clone_room_state(
   s: &Arc<Shared>,
@@ -4700,6 +4700,7 @@ pub(crate) fn clone_room_state(
   folder: Option<&Value>,
   fresh_system: bool,
   room_taint: &[crate::profile::Profile],
+  under: &crate::toolset::Ceilings,
 ) -> Result<()> {
   let (src_members, pol) = {
     let index = s.state().index.lock().expect("index lock");
@@ -4708,7 +4709,7 @@ pub(crate) fn clone_room_state(
   let mut new_members = Vec::with_capacity(src_members.len());
   for m in src_members {
     let src = crate::fork::current(s, &m.thread);
-    let (model, no_tools, read_only, guest, tools, skills) = {
+    let (model, no_tools, read_only, guest, sets) = {
       let index = s.state().index.lock().expect("index lock");
       let rec = index.record(&src)?;
       let model = crate::meta::thread_model(&index, &src).unwrap_or_else(|| "default".into());
@@ -4719,8 +4720,9 @@ pub(crate) fn clone_room_state(
         == Some(false);
       let read_only = crate::meta::successor_read_only(&index, &src);
       let guest = crate::meta::guest_on(&index, &src);
-      let (tools, skills) = crate::toolset::thread_changes(&index, &src);
-      (model, no_tools, read_only, guest, tools, skills)
+      let mut sets = crate::toolset::changes(&index, &src)?;
+      sets.ceilings = sets.ceilings.and(under.clone());
+      (model, no_tools, read_only, guest, sets)
     };
     let runner = crate::weave::pinned_elsewhere(s, &src).or_else(|| {
       (!crate::meta::can_run_programs())
@@ -4802,16 +4804,7 @@ pub(crate) fn clone_room_state(
     crate::profile::inherit(s, root, &id, room_taint)?;
     root.publish_record(&record)?;
     s.state().index.lock().expect("index lock").refresh(root)?;
-    if !tools.is_empty() || !skills.is_empty() {
-      crate::toolset::write_changes(
-        root,
-        &s.state().index,
-        &s.state().node,
-        &id,
-        &tools,
-        &skills,
-      )?;
-    }
+    crate::toolset::write_changes(root, &s.state().index, &s.state().node, &id, &sets)?;
     // Out of memory, recalling: the room is what memory observes.
     s.memory.switch(s.state(), root, &id, false, true)?;
     if let Some(n) = runner {
@@ -5058,6 +5051,16 @@ mod tests {
     };
     let old = publish(None);
     let member = publish(None);
+    // The member's ceilings, and those of whoever asks for the clone.
+    let ceiling = |e: &str| crate::toolset::Ceilings {
+      tools: vec![vec![crate::toolset::Entry::off(e)]],
+      skills: Vec::new(),
+    };
+    let sets = crate::toolset::Changes {
+      ceilings: ceiling("shell"),
+      ..Default::default()
+    };
+    crate::toolset::write_changes(&root, &state.index, &state.node, &member, &sets).unwrap();
     save_roster(
       s,
       &old,
@@ -5093,9 +5096,13 @@ mod tests {
       None,
       false,
       &snapshot,
+      &ceiling("web"),
     )
     .unwrap();
     let cloned = roster(&state.index.lock().unwrap(), &next);
+    let held = s.ceilings_of(&cloned[0].thread).unwrap();
+    assert!(!held.allow_builtin("shell_run") && !held.allow_builtin("browse_web"));
+    assert!(held.allow_builtin("notify"));
     assert_eq!(read(&cloned[0].thread), snapshot);
     node.stop().await.unwrap();
   }

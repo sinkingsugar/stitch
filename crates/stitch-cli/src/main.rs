@@ -1163,6 +1163,13 @@ enum ScheduleCommand {
     max_steps: Option<u64>,
     #[arg(long)]
     read_only: bool,
+    /// Changes to the tools of the threads it starts (`-*,+notify`), as
+    /// `chat --tools` takes them (here `--tools` is the profile's).
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    toolset: Vec<String>,
+    /// Changes to their skills.
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    skills: Vec<String>,
     /// Each firing's budget.
     #[arg(long)]
     budget_usd: Option<f64>,
@@ -5113,6 +5120,8 @@ fn run(cli: Cli) -> Result<()> {
           model,
           max_steps,
           read_only,
+          toolset,
+          skills,
           budget_usd,
           budget_tokens,
           budget_minutes,
@@ -5139,6 +5148,7 @@ fn run(cli: Cli) -> Result<()> {
             "budget_usd": budget_usd, "budget_tokens": budget_tokens,
             "budget_minutes": budget_minutes, "daily_cap_usd": daily_cap_usd,
             "check": check, "check_file": check_file, "reports_to": reports_to,
+            "toolset": toolset, "skills": skills,
           });
           if *read_only {
             i["read_only"] = true.into();

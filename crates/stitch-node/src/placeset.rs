@@ -365,6 +365,18 @@ fn same(a: &PlaceFiles, b: &PlaceFiles) -> bool {
   strip(a) == strip(b)
 }
 
+/// Fails when what `of` would answer from cannot be read (it would answer
+/// with less): the place's files here, or its record. Having none is no
+/// failure.
+pub(crate) fn readable(index: &std::sync::Mutex<Index>, dir: Option<&Path>) -> Result<()> {
+  if let Some(d) = dir {
+    read(d)?;
+  }
+  let index = index.lock().expect("index lock");
+  index.records_shared(kinds::PLACE)?;
+  Ok(())
+}
+
 /// The settings and skills of the place `key`, whose directory here is
 /// `dir`: read from its files when it is here (and published when they
 /// changed since this node last did), else from the latest record.
