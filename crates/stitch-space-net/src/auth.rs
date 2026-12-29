@@ -375,7 +375,7 @@ pub async fn auth_initiator(
       );
 
       // Fast path: check existing roster first without full re-evaluation.
-      let fast_ok = authorized_device(&g.store.view().roster, &member, &log, &device_key)
+      let fast_ok = authorized_device(g.store.roster(), &member, &log, &device_key)
         .is_some_and(|b| b.verify(DOMAIN, &rt, &proof));
 
       if !fast_ok {
@@ -482,7 +482,7 @@ pub async fn auth_responder(
 
   let fast = {
     let g = entry.lock().expect("lock");
-    let roster = &g.store.view().roster;
+    let roster = g.store.roster();
     if let Some(bundle) = authorized_device(roster, &init.member, &init.log, &init.device_key) {
       if bundle.verify(DOMAIN, &init_t, &init.proof) {
         // Also check whether incoming statements carry a removal of this peer
@@ -576,14 +576,9 @@ pub async fn auth_responder(
     }
     let local_key_id = g.device_key.key_id();
     // Re-check both peer and local active status after ingesting incoming statements.
-    let both_ok = authorized_device(
-      &g.store.view().roster,
-      &init.member,
-      &init.log,
-      &init.device_key,
-    )
-    .is_some()
-      && authorized_device(&g.store.view().roster, &g.member, &g.log, &local_key_id).is_some();
+    let both_ok = authorized_device(g.store.roster(), &init.member, &init.log, &init.device_key)
+      .is_some()
+      && authorized_device(g.store.roster(), &g.member, &g.log, &local_key_id).is_some();
     if !both_ok {
       None
     } else {

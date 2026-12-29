@@ -291,14 +291,7 @@ pub async fn serve_sync_stream(
     let entry = manager.space_entry(&space)?;
     {
       let g = entry.lock().expect("lock");
-      if authorized_device(
-        &g.store.view().roster,
-        &peer.member,
-        &peer.log,
-        &peer.device_key,
-      )
-      .is_none()
-      {
+      if authorized_device(g.store.roster(), &peer.member, &peer.log, &peer.device_key).is_none() {
         return Err(Error::Refused("peer no longer authorized".into()));
       }
     }
@@ -594,6 +587,13 @@ async fn pull_from_peer(
     let g = entry.lock().expect("lock");
     g.store.plan(allowance)
   };
+  // What is new counts against its author's day; the backlog does not.
+  let news: HashMap<RecordHash, (MemberId, u64)> = plan
+    .payloads
+    .iter()
+    .filter(|f| !f.backlog)
+    .map(|f| (f.record, (f.member, f.len as u64)))
+    .collect();
   for chunk in plan.payloads.chunks(MAX_PAYLOADS_BATCH) {
     let ids: Vec<RecordHash> = chunk.iter().map(|f| f.record).collect();
     write_frame(send, &SyncFrame::GetPayloads(ids), MAX_SYNC_FRAME).await?;
@@ -606,6 +606,9 @@ async fn pull_from_peer(
         Some(p) => {
           if g.store.ingest_payload(record, &p).unwrap_or(false) {
             report.payloads_in += 1;
+            if let Some((author, len)) = news.get(&record) {
+              manager.spend(&space, *author, *len);
+            }
           }
         }
         None => {
@@ -786,5 +789,7 @@ pub async fn sweep_tips_from_peer(
   let _ = send.finish();
 
   let g = entry.lock().expect("lock");
-  Ok(g.store.view().pins(&member))
+  g.store
+    .pins(&member, false)
+    .map_err(|e| Error::Store(e.to_string()))
 }

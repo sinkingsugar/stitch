@@ -86,6 +86,12 @@ impl SpaceManager {
     Arc::new(Self::default())
   }
 
+  /// Counts `bytes` of a new payload by `author` against their day here.
+  pub(crate) fn spend(&self, space: &SpaceId, author: MemberId, bytes: u64) {
+    let mut map = self.allowances.lock().expect("lock");
+    map.entry(*space).or_default().spend(author, bytes);
+  }
+
   /// Allowance used when this node acts as the responder and pulls from a
   /// dialing peer during bidirectional sync (Finding 1 & Finding 10).
   pub fn responder_allowance(&self, space: &SpaceId) -> stitch_space::Allowance {
@@ -161,7 +167,7 @@ impl SpaceManager {
     let Ok(entry) = self.space_entry(space) else {
       return;
     };
-    let roster = entry.lock().expect("lock").store.view().roster.clone();
+    let roster = entry.lock().expect("lock").store.roster().clone();
     let mut to_close = Vec::new();
     {
       let mut conns = self.active_conns.lock().expect("lock");

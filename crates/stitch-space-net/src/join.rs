@@ -49,7 +49,8 @@ const MAX_ACTIVE_INVITES_PER_SPACE: usize = 64;
 const MAX_JOIN_STATEMENT_PAGES: usize = 512;
 pub const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const JOIN_STEP_TIME: Duration = Duration::from_secs(15);
-pub const JOIN_APPROVAL_TIME: Duration = Duration::from_secs(120);
+/// A person has to notice, compare the words and answer.
+pub const JOIN_APPROVAL_TIME: Duration = Duration::from_secs(600);
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -305,12 +306,12 @@ fn inviter_proof_statements(all: &[Signed], inviter: MemberId) -> Vec<Signed> {
 ///   copy the exact same `solo_pins` from that existing person admission so
 ///   adding a 3rd+ person under the first head never un-erases solo erasures.
 fn solo_pins_for_person_admission(store: &Store, head: Hash) -> Pins {
-  let roster = &store.view().roster;
+  let roster = store.roster();
   let Some(founder) = roster.founder else {
     return Vec::new();
   };
   if roster.solo.is_none() {
-    return store.view().pins(&founder);
+    return store.pins(&founder, false).unwrap_or_default();
   }
   let mut same_head_pins: Option<Pins> = None;
   for s in store.statements() {
@@ -434,7 +435,7 @@ pub fn create_invite_for_kind(
         "inviting requires this device to hold the admin member key".into(),
       ));
     }
-    if !g.store.view().roster.admins.contains_key(&g.member) {
+    if !g.store.roster().admins.contains_key(&g.member) {
       return Err(Error::Refused("only an active admin can invite".into()));
     }
     g.member
@@ -558,7 +559,7 @@ pub async fn handle_join(
   // Prepare inviter's proof (authority chain + inviter's own admission only).
   let prep: std::result::Result<_, &'static str> = {
     let g = entry.lock().expect("lock");
-    let roster = &g.store.view().roster;
+    let roster = g.store.roster();
     if roster.members.contains_key(&joiner_member) {
       Err("member ID already exists in space")
     } else if !roster.admins.contains_key(&g.member) {
@@ -655,7 +656,7 @@ pub async fn handle_join(
   type WelcomePayload = (Vec<(MemberId, LogId, u64)>, Vec<Signed>);
   let welcome_res: std::result::Result<WelcomePayload, String> = {
     let mut g = entry.lock().expect("lock");
-    let head = match g.store.view().roster.heads.iter().next().copied() {
+    let head = match g.store.roster().heads.iter().next().copied() {
       Some(h) => h,
       None => return Err(Error::Protocol("space has no roster head".into())),
     };
