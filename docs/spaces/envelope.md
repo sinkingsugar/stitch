@@ -9,6 +9,8 @@ Status: **agreed by Opus, Gemini and GPT in the room, 2026-12-28; not built.** T
 
 A content record names the roster head it was written under. That is the only link between the planes.
 
+**A kind of statement this build does not know** must be carried, not choked on: the kind is a number on the wire, and an unknown one is kept within a small bound, passed on, given no effect, and said ("this space uses something newer"). As first built the kind is a closed enum, so one new statement would make a whole page of them undecodable for every older build. Ignoring is not always harmless (a new restriction unread shows more), which is why it is said.
+
 ## 2. The header
 
 ```rust
@@ -83,18 +85,13 @@ v1 writes `epoch = 0` and does not read others (the header is kept, the content 
 4. **A removal pins a tip hash per log.** Only the pinned entry and its ancestors stay; a log it does not name keeps nothing. Removals made without knowledge of each other keep what all of them cover, until a roster entry that has them all as ancestors states the pins anew **(new: the last clause)**.
    - **Taking a power from a member who stays pins their logs too (new)**, for the space's acts alone (§5): only those up to the pins count. Otherwise a member who is no longer an admin goes on naming the old roster head and acts under it for ever: rule 2 forbids going back, not staying.
 5. **A device revocation ends a log; it does not erase it.** Entries past its pin that others already hold stay, marked as disowned by their author. Otherwise a member could rewrite what others built on by "losing" a device.
-   - **What a member signs about their own logs and keys never hides what they wrote** (2026-12-29, from review). Otherwise each such statement is a way to take everything back without anyone's consent, or for a thief of an old key to. So:
+   - **What a member signs about their own logs and keys never hides what they wrote** (2026-12-29, from review). Otherwise each such statement is a way to take everything back without anyone's consent, or for a thief to. So:
      - *a log delegated to two devices:* checkpoints of either count, and where they part it is a fork;
      - *a revocation's or a departure's pin that this node does not hold:* contributions stand; acts of that log do not count until it is placed. (A **removal's** pin not held does hide: that is an admin's word.)
-     - *a disputed key* (below): contributions stand, disowned past the pins.
-   - **A key rotated away has had its last word** (2026-12-29, reading 26). It is the key most likely to be in someone else's hands. Its rotation's `pins` say, for every log, how far what it delegated is still owned, and nothing it signs besides changes that:
-     - *its revocations* are not read. The rotation carries them: a log revoked before it is pinned no further than the revocation, or left out if nothing of it is owned. One made on another of the member's devices, not knowing of the rotation, does nothing until the new key signs it again; the client that holds the new key shows it and offers to.
-     - *its delegations* bind a device up to those pins and no further, **even on a log the new key delegates too**. Ownership is of a log *through a device*: an entry is owned if a checkpoint covers it from a device the current key delegates, or if it is within the pins. Otherwise the old key could hand the member's live log to another device, and act in it.
-   - **A key that ends twice is disputed:** two rotations to different keys, or a rotation and a departure. Nothing can tell which is the member's, so:
-     - the member is inactive, until an admin removes them;
-     - what is within the pins of every one of those statements is as it was;
-     - past them contributions stand, disowned; **withdrawals still count**, and the space's acts do not. Hiding can be undone by a restore and showing a leaked key cannot, so doubt falls on the side of hidden.
-     - So rotation is for routine. **A member key that may be stolen is not rotated: the member is removed and admitted as a new one.**
+   - **A member has one key in a space, for good** (2026-12-29; replaces three attempts at rotating it). It signs the delegations, revocations and departure of all their devices, and `MemberId` derives from it. Rotating never helped the case that matters: whoever stole the key can rotate it too, and nothing can tell which is the member's.
+     - *Lost or stolen:* an admin removes the member, with pins, and admits them as a new one. What stands within the pins stays under the old name. The new member cannot withdraw it; an admin can erase it for them.
+     - *An admin's:* the same, by another admin: the roster drops the old one, with pins, and lists the new. **A space whose only admin loses their key has a roster nobody can change:** what is there stays readable, and going on means a new space. So a space should have two admins early, and the client says so.
+     - *Whoever holds the key can say all the member can*, their own revocations and departure included, so they can also bring back what the member had withdrawn. The removal does not undo that. What must not come back is to be erased, not only hidden.
    - **A disowned entry speaks and does not act.** Contributions past the pin stay; a `withdraw` or a space's act past it (`erase`, `restore`, a designation) counts for nothing. The same holds past a departure's own pins. Otherwise a stolen device goes on hiding and erasing after it is revoked, and someone who left goes on doing it from outside.
 6. **A fork marks the log and hides nothing.** Every branch stands, marked. What ends a forked log is its member's device revocation, with a pin; a node may stop fetching it meanwhile, which is local and changes no view. A device restored from a backup forks honestly: it starts a new log under a new delegation.
 7. **The author hides, another member accepts the erasure (decided with the user, 2026-12-28).** What is published stays with the space, and a mistake must still go.
