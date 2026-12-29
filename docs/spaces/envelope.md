@@ -22,6 +22,7 @@ struct Header {
   roster: Hash,            // the roster head the writer had
   after: Vec<RecordHash>,  // heads of other logs it had seen; at most 32
   kind: u16,               // §5
+  target: Option<RecordHash>, // what an act names (§5)
   epoch: u32,              // 0 in v1 (§6)
   payload: PayloadRef,     // { hash: [u8; 32], len: u32 }
 }
@@ -30,6 +31,7 @@ struct Header {
 - **Encoding:** postcard, at most 4 KiB. What is hashed is the exact bytes carried, never a re-serialization (as identity v2's statements).
 - **ID:** `RecordHash = blake3::derive_key("stitch space record 1", header bytes)`. Nobody can take another record's ID or choose one, and it holds no node name, thread ID or path. Records refer to each other by it.
 - **A log is `(member, log)`**, never `log` alone, so a member announcing someone else's `LogId` makes a different log.
+- **`target` is in the header, not the payload** (2026-12-29, from building it): otherwise a node holding only headers shows what was withdrawn, and an act's payload could never be dropped. `withdraw` and `erase` name the contribution, `restore` the withdrawal; these three must have it and carry an empty payload. Other acts may have one (`product.md`). A contribution has none, and one with a target is refused.
 - **No time, author name or source here.** Those are claims and sit in the payload. No authority rule may read them. `member` is the author that counts, proven by §4.
 
 ## 3. The payload
@@ -75,18 +77,22 @@ v1 writes `epoch = 0` and does not read others (the header is kept, the content 
 
 ## 7. Rules every node applies
 
-1. **`prev` and `seq` are exact**, `space` is this space, `version` is known. Otherwise the header is refused, with all that builds on it.
-2. **`roster` only moves forward in a log:** each entry names its predecessor's head or a descendant of it. A roster head not received yet leaves the entry waiting; it is not refused.
+1. **`prev` and `seq` are exact**, `space` is this space. Otherwise the header is refused, with all that builds on it. A header of a **version this build does not know waits**, kept with what follows it: refusing it would let a store drop what the next build can read.
+2. **`roster` only moves forward in a log:** each entry names its predecessor's head or a descendant of it. A roster head not received yet leaves the entry waiting; it is not refused. So while the roster is forked, a device goes on naming its own side until an entry merges them: a header that jumps across ends its log.
 3. **`after` is a claim.** A hash nobody can find never holds a record back.
 4. **A removal pins a tip hash per log.** Only the pinned entry and its ancestors stay; a log it does not name keeps nothing. Removals made without knowledge of each other keep what all of them cover, until a roster entry that has them all as ancestors states the pins anew **(new: the last clause)**.
    - **Taking a power from a member who stays pins their logs too (new)**, for the space's acts alone (§5): only those up to the pins count. Otherwise a member who is no longer an admin goes on naming the old roster head and acts under it for ever: rule 2 forbids going back, not staying.
 5. **A device revocation ends a log; it does not erase it.** Entries past its pin that others already hold stay, marked as disowned by their author. Otherwise a member could rewrite what others built on by "losing" a device.
+   - **What a member signs about their own logs and keys never hides what they wrote** (2026-12-29, from review). Otherwise each such statement is a way to take everything back without anyone's consent, or for a thief of an old key to. So:
+     - *a log delegated to two devices:* checkpoints of either count, and where they part it is a fork;
+     - *a revocation's or a departure's pin that this node does not hold:* contributions stand; acts of that log do not count until it is placed. (A **removal's** pin not held does hide: that is an admin's word.)
+     - *a key rotated twice, to different ones:* the member is inactive, and what any bundle a valid rotation reached has delegated stands, disowned from the split on, until an admin removes or admits them anew.
    - **A disowned entry speaks and does not act.** Contributions past the pin stay; a `withdraw` or a space's act past it (`erase`, `restore`, a designation) counts for nothing. The same holds past a departure's own pins. Otherwise a stolen device goes on hiding and erasing after it is revoked, and someone who left goes on doing it from outside.
 6. **A fork marks the log and hides nothing.** Every branch stands, marked. What ends a forked log is its member's device revocation, with a pin; a node may stop fetching it meanwhile, which is local and changes no view. A device restored from a backup forks honestly: it starts a new log under a new delegation.
 7. **The author hides, another member accepts the erasure (decided with the user, 2026-12-28).** What is published stays with the space, and a mistake must still go.
    - `withdraw` is the author's, checked against `member`, not `log`, and holds whichever arrives first. The target is folded away for everyone at once: out of search, recall, triage and a newcomer's fetch. Its bytes stay where they are.
-   - `erase` is the space's act (96–127), by an admin **other than the record's author**; where the author is the only admin, any other member; alone in a space, the author, **until the first admission**: that statement pins the founder's logs (`solo_pins`), and an erasure of one's own record counts only up to those pins, even if the space is later down to one member. Otherwise an offline device that still believes it is alone could erase for ever. Then the payload, its salt and the blobs only it names are dropped, and the header stays. It stands by itself, so it is also how an admin takes down what should not be there, under their name.
-   - `restore` is the space's act too, by the same people: a withdrawal it names no longer hides. A restore and an erase that do not know of each other: erased.
+   - `erase` is the space's act (96–127), by an admin **other than the record's author**; where the author is the only admin, any other member, once the author has withdrawn it; `can_act` is not enough for either act; alone in a space, the author, **until the first admission**: that statement pins the founder's logs (`solo_pins`), and an erasure of one's own record counts only up to those pins, even if the space is later down to one member. Otherwise an offline device that still believes it is alone could erase for ever. Then the payload, its salt and the blobs only it names are dropped, and the header stays. It stands by itself, so it is also how an admin takes down what should not be there, under their name.
+   - `restore` is the space's act too, by the same people: a withdrawal it names no longer hides. Where it rests on the author being the only admin, that must be so at the head it names **and at every current head**: otherwise a member whose log still names an old head could show again what is hidden. (For `erase` the named head is enough: the author asked, and bytes are gone.) A restore and an erase that do not know of each other: erased.
    - So a member who withdraws everything and leaves has hidden it until someone restores it, and destroyed nothing. If their removal pins earlier than the withdrawals, these never stood, and nothing was lost by it.
    - Erasing is cooperative: a member who kept a copy has it.
    - What remains of the review's B6: an admin's `erase` cut off by a later pin on that admin no longer stands, and some nodes have dropped the bytes. The pinning admin's node lists such erasures, to be made again under their own name.
@@ -96,4 +102,4 @@ A reader can therefore tell these states apart: content **here**, **not fetched 
 
 ## 8. Size
 
-A header is about 220 bytes with two entries in `after`, and at most 4 KiB. A checkpoint is about 3.5 KB, one kept per log.
+A header is about 220 bytes with two entries in `after`, 33 more with a target, and at most 4 KiB. A checkpoint is about 3.5 KB, one kept per log.

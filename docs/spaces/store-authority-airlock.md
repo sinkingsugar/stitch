@@ -42,7 +42,7 @@ Scoping each query is possible. But `index.rs` and `purge.rs` have about 50 `SEL
 - **What is mine about a space stays mine**, as ordinary records in my home workspace: that I am in it, what I have seen, muted, adopted, approved for publication, and the private sources of what I published. These sync between my nodes as today and never enter the space.
 - **My own nodes** replicate a space through the space protocol like any member's, never through `stitch/node/*`. So there is one path in, with one set of checks.
 - **Not writable by a sandboxed shell**: `spaces/` is not among `DATA_WRITABLE` (`stitch-node/sandbox.rs`), and must not be added. **Not readable either**: otherwise any thread could `cat` a peer's text and skip the seal. That needs the masking of §3.4 in every sandboxed session. A session outside the sandbox (yolo, `outside: true`) still reads it; said in §5.
-- **Nor read through the node:** a confined caller on the node's socket (`peer::confined`) is refused a space's text and a sealed thread's transcript. Otherwise `stitch show` in an ordinary thread's shell is the `cat` just closed.
+- **Nor read through the node:** a space's text and a sealed thread's transcript go only to a caller `peer::identify` finds to be the user. An agent's shell is refused, sandboxed or not, and told to use the tool that seals; so is a caller that cannot be told. Outside a sandbox a process can detach and pass for the user's: that is yolo's gap (§5). Otherwise `stitch show` in an ordinary thread's shell is the `cat` just closed.
 - **Leaving** is removing `spaces/<space>`, after the user has chosen what to keep; their sealed threads are a separate choice (§3.7).
 
 The cost: a blob in both a space and a project is stored twice, and a search over everything asks several indexes.
@@ -73,7 +73,7 @@ Past a limit the node stops fetching from that member's logs, says so once, and 
 ### 2.1 One function
 
 ```
-view(genesis, statements, logs, checkpoints) -> { records, marks, waiting, refused }
+view(genesis, statements, headers, checkpoints) -> { records, marks, waiting, refused }
 ```
 
 Pure, deterministic, no clock, no network, no order of arrival: as `trust::evaluate` for identity v2. It runs in two steps: the roster from the statements (Gemini's part), then the records under it. The index is its cache. The property test is the design's main one: **any order, any split into batches, and any duplicates give the same view**.
@@ -82,14 +82,14 @@ Pure, deterministic, no clock, no network, no order of arrival: as `trust::evalu
 
 For a log `(m, l)`, in this order:
 
-1. **The delegation.** A valid one binds `l` to a device bundle for `m`, and `m` was admitted. Otherwise nothing of the log stands.
+1. **The delegation.** A valid one, by any bundle of `m`'s keys, binds `l` to a device bundle, and `m` was admitted. Otherwise nothing of the log stands. Two that bind it to different devices both hold (envelope §7, rule 5).
 2. **The chain.** From a checkpoint signed by that bundle back to `seq` 0 by exact `prev`, with roster heads only moving forward.
 3. **The roster it names** is known, and `m` is a member at it. Not known yet: *waiting*.
 4. **Removals of `m`** in the current roster. The entry stands only if, for each, it is the pinned tip of `l` or an ancestor of it. A log a removal does not name keeps nothing.
 5. **Revocations of the device** by `m`, and `m`'s departure. Past the pin: a contribution stands, marked *disowned*; an act (64–127) does not.
 6. **Forks.** Every branch that passes 1–5 stands, marked *forked*, and goes on standing as it grows, until its member revokes that device with a pin. No branch is chosen: choosing would let the order of arrival, or the forger, decide.
 
-If this node does not hold the pinned tip yet, entries it cannot place are *waiting* and hidden, until the headers from the tip backwards arrive.
+If this node does not hold the tip a **removal** pins, entries it cannot place are *waiting* and hidden, until the headers from the tip backwards arrive. For the member's **own** pins (a revocation, a departure) contributions stand meanwhile, and acts do not count.
 
 ### 2.3 Whose word counts
 
