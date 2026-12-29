@@ -4097,14 +4097,7 @@ fn run(cli: Cli) -> Result<()> {
           .ok()
           .map(|d| d.display().to_string()),
         global: *global,
-        // The terminal's environment, for the turn's shells. Not a
-        // sandboxed shell's: a thread's command gives the turn it starts
-        // no environment of its own (the node refuses it).
-        env: if stitch_node::sandbox::confined_here() {
-          Vec::new()
-        } else {
-          stitch_node::client::client_env()
-        },
+        env: stitch_node::client::client_env(),
         tools: tools.clone(),
         skills: skills.clone(),
         place: None,

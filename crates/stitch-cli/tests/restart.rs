@@ -265,28 +265,8 @@ fn script(at: &Path, label: &str, then: &str) {
   std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// This test acts as the user on the node's socket, which a process in a
-/// sandbox is not (the node serves it what a sandboxed shell does, no
-/// more): not run there, said; CI runs it unsandboxed.
-fn in_a_sandbox(test: &str) -> bool {
-  if !stitch_node::sandbox::confined_here() {
-    return false;
-  }
-  assert!(
-    std::env::var_os("CI").is_none(),
-    "{test}: sandboxed under CI: it must run unsandboxed there"
-  );
-  eprintln!(
-    "{test}: acts as the user, which a sandboxed process is not: not run (run it unsandboxed)"
-  );
-  true
-}
-
 #[test]
 fn a_node_restarts_itself_and_says_its_build() {
-  if in_a_sandbox("a_node_restarts_itself_and_says_its_build") {
-    return;
-  }
   let node = Node::new("restarttest");
   let version = node.stitch(&["--version"]);
   let build = version

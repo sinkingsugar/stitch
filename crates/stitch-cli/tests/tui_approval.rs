@@ -460,28 +460,8 @@ impl Drop for Tui {
   }
 }
 
-/// This test acts as the user on the node's socket, which a process in a
-/// sandbox is not (the node serves it what a sandboxed shell does, no
-/// more): not run there, said; CI runs it unsandboxed.
-fn in_a_sandbox(test: &str) -> bool {
-  if !stitch_node::sandbox::confined_here() {
-    return false;
-  }
-  assert!(
-    std::env::var_os("CI").is_none(),
-    "{test}: sandboxed under CI: it must run unsandboxed there"
-  );
-  eprintln!(
-    "{test}: acts as the user, which a sandboxed process is not: not run (run it unsandboxed)"
-  );
-  true
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn y_runs_the_command() {
-  if in_a_sandbox("y_runs_the_command") {
-    return;
-  }
   let w = World::new("tui-y", model("touch made.txt").await);
   let tui = Tui::start(&w);
   tui.ask(&w).await;
@@ -496,9 +476,6 @@ async fn y_runs_the_command() {
 /// that client without the keychain.
 #[tokio::test(flavor = "multi_thread")]
 async fn y_runs_the_command_while_the_keychain_does_not_answer() {
-  if in_a_sandbox("y_runs_the_command_while_the_keychain_does_not_answer") {
-    return;
-  }
   let w = World::new("tui-keychain", model("touch made.txt").await);
   let tui = Tui::start(&w);
   tui.ask(&w).await;

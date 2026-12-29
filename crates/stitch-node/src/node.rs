@@ -9376,17 +9376,7 @@ mod inline_approval_tests {
     // (command, peer, user_only on the record, on the request, a review,
     // offered inline)
     for (command, peer, recorded, asked, review, offered) in [
-      // Nor is it offered anything: it may be a sandbox's (`standing`).
-      ("ordinary", stranger, false, false, false, false),
-      // A process in no sandbox (this one) is.
-      (
-        "ordinary, unconfined",
-        Peer::Process(Some(std::process::id())),
-        false,
-        false,
-        false,
-        true,
-      ),
+      ("ordinary", stranger, false, false, false, true),
       ("asked", stranger, false, true, false, false),
       ("review", stranger, false, false, true, false),
       ("recorded", stranger, true, false, false, false),

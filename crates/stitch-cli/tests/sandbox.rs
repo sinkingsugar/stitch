@@ -750,15 +750,8 @@ async fn stitch_commands_in_a_masked_session() {
   std::thread::sleep(Duration::from_millis(300));
   check(!started_mark.exists(), "the MCP server was started", "");
 
-  // The socket serves a process in a sandbox what its shell does unasked,
-  // and nothing the rules ask the user for, whatever sends the request.
+  // The address that lets a browser in is the user's own terminal's.
   for (command, what) in [
-    ("yolo on", "Yolo"),
-    ("mode yolo", "Mode"),
-    ("secret set openai --keep-value --device-only", "Secret"),
-    ("invite", "Invite"),
-    ("issue settings --on", "Issue"),
-    // The address that lets a browser in is the user's own terminal's.
     ("client --no-open", "Client"),
     ("client", "Client"),
     ("dashboard", "Dashboard"),
@@ -801,17 +794,13 @@ async fn stitch_commands_in_a_masked_session() {
     "chat --attach a key",
     &out,
   );
-  // This shell is no thread's: its commands start no thread.
-  let out = run(&s, &stitch_in("chat hello")).await;
+  // Self-improvement's settings are the user's: a sandboxed process that
+  // is no thread's shell (however its ancestry reads) is not taken for
+  // the user.
+  let out = run(&s, &stitch_in("issue settings --on")).await;
   check(
-    out.contains("no thread's command") && out.ends_with("\n1"),
-    "chat from no thread's shell",
-    &out,
-  );
-  let out = run(&s, &stitch_in("chat --detach hello")).await;
-  check(
-    out.contains("no thread's command") && out.ends_with("\n1"),
-    "chat --detach from no thread's shell",
+    out.contains("neither the user nor a thread") && out.ends_with("\n1"),
+    "issue settings --on",
     &out,
   );
   // The user's own terminal gets the address with the token, and its

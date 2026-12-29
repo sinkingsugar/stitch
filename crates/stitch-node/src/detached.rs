@@ -1900,12 +1900,8 @@ async fn ask_and_wait_inner(
   // Asked on the client's connection too, while it is there.
   let mut decided = None;
   let mut _prompted = None;
-  // Never on a connection from a sandbox: a thread's command that starts
-  // a chat there does not answer the questions of what it started
-  // (`standing`: the node takes no `Approval` from it either).
   if let Some(inline) = inline
     && (!user_only || crate::peer::the_user_alone(s, inline.peer).await.is_ok())
-    && crate::standing::of(s, inline.peer).await != crate::standing::Standing::Confined
   {
     let (answer, rx) = oneshot::channel();
     inline

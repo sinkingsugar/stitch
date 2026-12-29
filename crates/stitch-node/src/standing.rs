@@ -1,57 +1,44 @@
-//! What the node serves on its socket to whom (design §2.3, masking: "the
-//! node's socket"). A thread's sandboxed shell reaches the socket, as its
-//! `stitch` commands must; so who connects is told from the connecting
-//! process itself (`peer`), once per connection, and what it is served
-//! follows from that, not from the command line it claims to be.
+//! What of the node's own secrets the node hands to whom on its socket
+//! (design §2.3, masking). A thread's sandboxed shell reaches the socket,
+//! as its `stitch` commands must; so masking the files would be for
+//! nothing if the node read them out to whoever asks. Who connects is
+//! told from the connecting process itself (`peer`), once per connection
+//! (`Who`), and three things follow, no more:
 //!
-//! - **The user** (`Standing::User`): their app, their web client, a
-//!   terminal of theirs: everything, as before.
-//! - **A thread's command, unconfined** (`Standing::Thread`): a command
-//!   the user let run outside the sandbox (an approved `stitch yolo on`),
-//!   a shell of a node in yolo, an MCP server. It runs with the user's
-//!   powers because the user let it: served as the user, but never a
-//!   secret's value, a path kept from a thread as an attachment, or an
-//!   address carrying the apps' token.
-//! - **A confined process** (`Standing::Confined`): in a sandbox, so a
-//!   command the user did not approve. It is served what `stitch` does
-//!   from a sandboxed shell without asking (`rules::beyond`: reading,
-//!   chatting, sending, spawning, notifying, filing an issue), and none
-//!   of what those rules ask the user for first: such a command runs
-//!   outside the sandbox once approved, and connects unconfined. A
-//!   program that writes to the socket itself gets no further than the
-//!   command line would.
+//! - **No secret's value** (`Secret` Get, the Gmail client's secret),
+//!   **no file kept from threads as an attachment** (the node would read
+//!   it into the conversation), and **no address carrying the apps'
+//!   token** in any reply, to a connection that is not the user's own: a
+//!   process in a sandbox (`Standing::Confined`), and, best effort, a
+//!   thread's command that runs outside one (`Standing::Thread`).
+//! - **The web client's, the dashboard's and an app's address are not a
+//!   confined process's to ask for** (`Client`, `Dashboard`, `AppOpen`),
+//!   nor does the node open a browser for any but the user
+//!   (`OpenInBrowser`).
+//! - **Handlers that weigh who asks take the connection's `Who`**
+//!   (`Who::caller`): the user only from no sandbox. A sandboxed process
+//!   that left its shell (`setsid`, a double fork) reads as the user by
+//!   its ancestry, and was taken for the user by self-improvement's
+//!   settings, the mode and the decision profiles.
 //!
-//! A confined process is tied to a thread when it is one of that thread's
-//! shell's (`peer::identify`); what it starts or instructs stays within
-//! that thread's reach (`tied`): no tools, skills or environment of its
-//! choosing, no thread in another place or on another node, none more
-//! than its own (writable from a read-only one), and messages only to its
-//! own thread's tree. One tied to no thread (it left its shell: `setsid`,
-//! a double fork) starts and messages nothing.
-//!
-//! **What this is not.** Thread against User is told from the process's
-//! ancestry, which an unconfined process arranges as it likes (`setsid`
-//! and a double fork make it nobody's child): best effort, not a
-//! boundary; an unconfined command has the user's powers because the
-//! user let it run. Confined against the rest is the kernel's word (a
-//! sandbox is not left). **And on Linux the rule binds fixers only**,
-//! until ordinary threads are masked there: an ordinary thread's sandbox
-//! reads `apps.token` and reaches the loopback port, where that token
-//! makes it the user's web client. A fixer's sandbox masks the token.
+//! **This is not the socket's boundary.** Everything else a sandboxed
+//! process asks is served as before (chats, sends, spawns, answers, the
+//! records it reads): what a confined caller may do on the socket at
+//! large is its own design (branch `socket-standing`). Thread against
+//! user is told from ancestry, which an unconfined process arranges: best
+//! effort. And on Linux an ordinary thread's sandbox reads `apps.token`
+//! (not masked there) and reaches the loopback port, where the token
+//! makes it the user's web client: there these rules bind fixers only.
 //! On Linux a process with `no_new_privs` counts as confined
 //! (`peer::confined`): a terminal of the user's inside Flatpak or a
-//! hardened unit is refused what a sandboxed shell is, and told so.
-//!
-//! Every request is named in `confined_allows`, so a new one needs a
-//! decision here. Handlers that weigh who asks take the connection's
-//! `Who` (`Who::caller`), never the process's ancestry again.
+//! hardened unit is refused these few things, and told so.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use stitch_records::RecordId;
 
-use crate::api::{GmailOp, Reply, Request, SecretOp, SshOp};
+use crate::api::{GmailOp, Reply, Request, SecretOp};
 use crate::node::Shared;
 use crate::peer::{Caller, Peer};
 
@@ -123,204 +110,6 @@ pub(crate) async fn who(s: &Arc<Shared>, peer: Peer) -> Who {
   Who { standing, thread }
 }
 
-/// The peer's standing, from its process.
-pub(crate) async fn of(s: &Arc<Shared>, peer: Peer) -> Standing {
-  who(s, peer).await.standing
-}
-/// The action of a request whose input is JSON (`{"action": …}`).
-fn action(input: &str) -> String {
-  serde_json::from_str::<serde_json::Value>(input)
-    .ok()
-    .and_then(|v| v["action"].as_str().map(str::to_owned))
-    .unwrap_or_default()
-}
-
-/// Whether a confined process is served `r` (the module's doc says the
-/// rule). Every variant is named.
-pub(crate) fn confined_allows(r: &Request) -> bool {
-  match r {
-    // Reading: lists, transcripts, state, search, models.
-    Request::Hello { .. }
-    | Request::Status
-    | Request::Threads { .. }
-    | Request::Transcript { .. }
-    | Request::InFlight { .. }
-    | Request::Models { .. }
-    | Request::EffectiveModel { .. }
-    | Request::Runners
-    | Request::RunsOn { .. }
-    | Request::SearchWords { .. }
-    | Request::Search { .. }
-    | Request::Live { .. }
-    | Request::Artefacts { .. }
-    | Request::Touched { .. }
-    | Request::Jobs
-    | Request::RoomInfo { .. }
-    | Request::EventStatus { .. }
-    | Request::ScreenTargets { .. }
-    | Request::ScreenHandoffs
-    | Request::Scope { .. }
-    | Request::GuestStatus
-    | Request::GuestInfo
-    // The node's endpoint and peers (`stitch id`, `peer ls`), and its MCP
-    // servers as they are (none started for a confined caller).
-    | Request::Trust { .. }
-    | Request::McpCheck { .. }
-    // Memory: read.
-    | Request::Memory { .. }
-    | Request::MemoryAudit
-    | Request::MemoryNotes
-    | Request::MemoryRecall { .. }
-    | Request::MemoryGists { .. }
-    | Request::MemoryShow { .. }
-    // What agents do with `stitch` in their shell, unasked: chat, spawn,
-    // send, steer the chat they run, fork, name, pin, cancel, notify,
-    // publish an event, sync. Whom they start and message: `tied`.
-    | Request::Chat { .. }
-    | Request::Interject { .. }
-    | Request::Retract { .. }
-    | Request::Interrupt
-    | Request::Resume { .. }
-    | Request::Suspend
-    | Request::Detach { .. }
-    | Request::Send { .. }
-    | Request::Fork { .. }
-    | Request::Rename { .. }
-    | Request::Pin { .. }
-    | Request::Cancel { .. }
-    | Request::Notify { .. }
-    | Request::Event { .. }
-    | Request::Sync { .. }
-    | Request::SyncRepo { .. }
-    | Request::FetchBlobs { .. }
-    // Read marks of the conversations it reads.
-    | Request::Read { .. }
-    | Request::ReadAll { .. }
-    | Request::Opened { .. }
-    | Request::Quote { .. }
-    // Apps: listed (no token is handed out), pinned, exported;
-    // publishing has its own question.
-    | Request::Apps
-    | Request::AppPin { .. }
-    | Request::AppUnpin { .. }
-    | Request::AppExport { .. }
-    | Request::AppPublish { .. }
-    // The user's own browser, as `stitch browser call` has it: its own
-    // rules ask (and cannot, from here).
-    | Request::BrowserCall { .. } => true,
-
-    // Reading forms of what also changes, spends or forgets.
-    Request::Yolo { on } => on.is_none(),
-    Request::Digest { update, .. } => !update.unwrap_or(false),
-    Request::DigestStatus { sweep } => !sweep.unwrap_or(false),
-    Request::LooseEnds { check, dismiss } => !check && dismiss.is_none(),
-    Request::BrowserProfiles { disable } => disable.is_none(),
-    // What a shared file would hold, never the file.
-    Request::Share { preview, .. } => *preview,
-    // Issues: read, reported, and what a thread does about its own (the
-    // node weighs it by the thread: `selfimprove::request`); never the
-    // settings, starting a fixer, reverting, the schedule.
-    Request::Issue { input, .. } => {
-      let v: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
-      match v["action"].as_str().unwrap_or("list") {
-        "list" | "show" | "report" | "propose" | "set" | "land" | "push" | "ci" | "fetch" => true,
-        "settings" => crate::selfimprove::SETTINGS
-          .iter()
-          .all(|k| v.get(*k).is_none_or(serde_json::Value::is_null)),
-        _ => false,
-      }
-    }
-
-    // Reading forms of requests that also change.
-    Request::Mode { mode, .. } => mode.is_none(),
-    Request::Instructions { set, .. } => set.is_none(),
-    Request::Toolset { tools, skills, .. } => tools.is_empty() && skills.is_empty(),
-    Request::LooseEndsAuto { mode, rules } => mode.is_none() && rules.is_none(),
-    Request::Schedule { input, .. } => matches!(action(input).as_str(), "list" | "show" | "next"),
-    Request::Events { input, .. } => matches!(action(input).as_str(), "" | "ls" | "list"),
-    Request::ModelSettings { input } => matches!(action(input).as_str(), "" | "ls" | "list" | "stats"),
-    Request::Decide { input } => matches!(action(input).as_str(), "" | "profiles" | "log"),
-    Request::AppStorage { remove } => remove.is_none(),
-    // Names and scopes, never a value; setting and removing are the user's.
-    Request::Secret { op, .. } => matches!(op, SecretOp::List),
-    Request::Gmail { op } => matches!(op, GmailOp::List),
-    Request::Ssh { op } => matches!(
-      op,
-      SshOp::Hosts | SshOp::HostKeys | SshOp::Key | SshOp::Authorizations
-    ),
-
-    // The user's alone: the approval mode and answers, the thread's own
-    // mode and tools, what is trusted, the node's lifecycle, its shells
-    // and screen, deleting and rewinding, grants to apps, transfers.
-    Request::Answer { .. }
-    | Request::Approval { .. }
-    | Request::Press { .. }
-    | Request::ReadOnly { .. }
-    | Request::SetExpiry { .. }
-    | Request::SetAvailability { .. }
-    | Request::Split { .. }
-    | Request::Rebind { .. }
-    | Request::DeleteThreads { .. }
-    | Request::Rewind { .. }
-    | Request::RunOn { .. }
-    | Request::Stop
-    | Request::Restart { .. }
-    | Request::Invite { .. }
-    | Request::FleetInvite { .. }
-    | Request::RegisterDevice { .. }
-    | Request::RegisterVoip { .. }
-    | Request::RingOutcome { .. }
-    | Request::ApnsTest
-    | Request::FolderSync { .. }
-    | Request::Transfer { .. }
-    | Request::ProjectFetch { .. }
-    | Request::ProjectCloneQuestion { .. }
-    | Request::ProjectClone { .. }
-    | Request::ProjectSwitch { .. }
-    | Request::ProjectDiscard { .. }
-    | Request::ProjectCommit { .. }
-    | Request::GuestRemove
-    | Request::GuestReset { .. }
-    | Request::GuestSet { .. }
-    | Request::GuestInstall
-    | Request::Guest { .. }
-    | Request::ShellAttach { .. }
-    | Request::ShellInput(_)
-    | Request::StopJob { .. }
-    | Request::AppLive { .. }
-    | Request::AppThreads { .. }
-    | Request::AppContainer { .. }
-    | Request::AppServices { .. }
-    | Request::BrowserLink { .. }
-    | Request::BrowserMsg(_)
-    | Request::Import { .. }
-    | Request::ScreenAttach { .. }
-    | Request::ScreenInput(_)
-    | Request::ScreenHandBack { .. }
-    | Request::ScreenSelect { .. }
-    | Request::ScreenTune { .. }
-    | Request::ScreenDetach
-    | Request::WebLoginInspect { .. }
-    | Request::WebLoginApprove { .. }
-    | Request::WebSessions { .. }
-    | Request::WebSessionRevoke { .. }
-    | Request::WebRelayConnect { .. }
-    // The address that lets a browser in, and the node opening one: the
-    // user's own terminal's.
-    | Request::Client
-    | Request::Dashboard
-    | Request::AppOpen { .. }
-    | Request::OpenInBrowser { .. }
-    // What forgets, and a thread's memory switched.
-    | Request::MemoryForget { .. }
-    | Request::MemoryPenalize { .. }
-    | Request::Remember { .. }
-    // Rooms are the user's to make and change.
-    | Request::RoomCreate { .. }
-    | Request::RoomUpdate { .. } => false,
-  }
-}
-
 /// A request's name, for a refusal.
 fn name(r: &Request) -> String {
   let what = format!("{r:?}");
@@ -331,7 +120,8 @@ fn name(r: &Request) -> String {
     .to_owned()
 }
 
-/// Why the node does not serve `r` to this connection, if it does not.
+/// Why the node does not serve `r` to this connection, if it does not:
+/// only what would hand it one of the node's own secrets.
 pub(crate) fn refuses(s: &Shared, who: &Who, r: &Request) -> Option<String> {
   if who.standing == Standing::User {
     return None;
@@ -375,167 +165,25 @@ pub(crate) fn refuses(s: &Shared, who: &Who, r: &Request) -> Option<String> {
       }
     }
   }
-  if who.standing != Standing::Confined {
-    return None;
-  }
-  if !confined_allows(r) {
-    return Some(format!(
-      "the node does not serve {} to a process that runs in a sandbox: it is the user's (the \
-       app, or a terminal of theirs). A thread's command that needs it runs outside the \
-       sandbox (`outside: true`), which asks the user",
-      name(r)
-    ));
-  }
-  tied(s, who.thread.as_ref(), r).map(|why| {
-    format!(
-      "the node does not serve this {} to a process that runs in a sandbox: {why}. Outside \
-       the sandbox (`outside: true`, which asks the user) it is served",
-      name(r)
+  // The address that lets a browser in, and the node opening one: not a
+  // sandboxed process's (the reply would carry no token anyway; refused,
+  // it says why).
+  if who.standing == Standing::Confined
+    && matches!(
+      r,
+      Request::Client
+        | Request::Dashboard
+        | Request::AppOpen { .. }
+        | Request::OpenInBrowser { .. }
     )
-  })
-}
-
-/// Why a confined process, of thread `me`'s shell (none: of no thread's),
-/// may not start or instruct what `r` asks: beyond its own thread's reach.
-fn tied(s: &Shared, me: Option<&RecordId>, r: &Request) -> Option<String> {
-  let starts = matches!(
-    r,
-    Request::Chat { .. } | Request::Detach { .. } | Request::Resume { .. }
-  );
-  let target: Option<&str> = match r {
-    Request::Chat { thread, .. } => thread.as_deref(),
-    Request::Resume { thread, .. }
-    | Request::Send { thread, .. }
-    | Request::Fork { thread, .. }
-    | Request::Cancel { thread }
-    | Request::Rename { thread, .. }
-    | Request::Pin { thread, .. } => Some(thread.as_str()),
-    Request::Detach { .. } => None,
-    _ => return None,
-  };
-  let Some(me) = me else {
-    return Some(
-      "it is no thread's command (it left its shell), so it starts and messages no thread".into(),
-    );
-  };
-  // A thread named: one of its own tree, by its ID.
-  if let Some(t) = target {
-    let Ok(t) = t.parse::<RecordId>() else {
-      return Some(format!(
-        "`{t}` is no thread's ID (from a sandbox a thread is named by its ID, and is one of \
-         this thread's own tree)"
-      ));
-    };
-    if !own_tree(s, me, &t) {
-      return Some(format!(
-        "{t} is not of this thread's own tree ({me}, the threads above it and those it spawned)"
-      ));
-    }
-  }
-  if !starts {
-    return None;
-  }
-  // Nothing of its own choosing in what the turn runs with.
-  let (tools, skills, env): (&[String], &[String], &[(String, String)]) = match r {
-    Request::Chat {
-      tools, skills, env, ..
-    } => (tools, skills, env),
-    Request::Detach { tools, skills, .. } => (tools, skills, &[]),
-    _ => (&[], &[], &[]),
-  };
-  if !tools.is_empty() || !skills.is_empty() {
-    return Some("it changes the tools or skills of the turn it starts".into());
-  }
-  if !env.is_empty() {
-    return Some(
-      "it gives the turn's shells an environment of its own (`PATH`, `BASH_ENV`, …)".into(),
-    );
-  }
-  // A new thread: where its own thread is, and no more than it.
-  let (repo, cwd, global, node, place) = match r {
-    Request::Chat {
-      thread: None,
-      repo,
-      cwd,
-      global,
-      node,
-      place,
-      ..
-    } => (repo, cwd, *global, node, place.as_deref()),
-    Request::Detach {
-      repo,
-      cwd,
-      global,
-      node,
-      parent,
-      read_only,
-      budget_usd,
-      budget_tokens,
-      budget_minutes,
-      max_steps,
-      ..
-    } => {
-      if parent.as_deref() != Some(me.as_str()) {
-        return Some(format!(
-          "what it spawns is its own thread's child (`--parent {me}`, as `STITCH_THREAD` says)"
-        ));
-      }
-      if s.read_only(me) && !read_only {
-        return Some("a read-only thread spawns read-only threads".into());
-      }
-      // Its parent's budget holds (`weave`); none of its own is raised
-      // above it here.
-      let _ = (budget_usd, budget_tokens, budget_minutes, max_steps);
-      (repo, cwd, *global, node, None)
-    }
-    _ => return None,
-  };
-  if matches!(r, Request::Chat { .. }) && s.read_only(me) {
-    return Some(
-      "a read-only thread starts no chat of its own (it spawns read-only threads)".into(),
-    );
-  }
-  if node.is_some() {
-    return Some("it starts a thread on another node".into());
-  }
-  let mine = s.thread_place(me).ok().map(|(_, p)| p.key());
-  let asked = if global {
-    Some("global".to_owned())
-  } else if let Some(p) = place {
-    Some(p.to_owned())
-  } else if let Some(r) = repo {
-    Some(format!("project:{r}"))
-  } else {
-    Some(s.place_of_dir(cwd.as_deref()).0.key())
-  };
-  if mine.is_none() || mine != asked {
+  {
     return Some(format!(
-      "it starts a thread in another place ({}) than its own thread's ({})",
-      asked.as_deref().unwrap_or("?"),
-      mine.as_deref().unwrap_or("unknown")
+      "the node does not serve {} to a process that runs in a sandbox: the address that lets \
+       a browser in is the user's (run it in a terminal of theirs)",
+      name(r)
     ));
   }
   None
-}
-
-/// Whether `other` is `me`, a thread above it, or one below it.
-fn own_tree(s: &Shared, me: &RecordId, other: &RecordId) -> bool {
-  if me == other {
-    return true;
-  }
-  let index = s.state().index.lock().expect("index lock");
-  let above = |from: &RecordId, to: &RecordId| {
-    let mut cur = from.clone();
-    for _ in 0..64 {
-      match crate::meta::parent(&index, &cur) {
-        Some(p) if &p == to => return true,
-        Some(p) => cur = p,
-        None => return false,
-      }
-    }
-    false
-  };
-  above(me, other) || above(other, me)
 }
 
 /// A reply as a connection that is not the user's gets it: no address
@@ -565,115 +213,24 @@ pub(crate) fn untokened(reply: Reply, token: &str) -> Reply {
 mod tests {
   use super::*;
   use serde_json::json;
-  use stitch_records::{Author, Draft, Ref, kinds};
+  use stitch_records::{Author, Draft, kinds};
 
   fn req(v: serde_json::Value) -> Request {
     serde_json::from_value(v).unwrap()
   }
 
-  fn chat(thread: Option<&str>) -> serde_json::Value {
+  fn chat() -> serde_json::Value {
     json!({"Chat": {
-      "thread": thread, "text": "hi", "attachments": [], "model": null,
+      "thread": null, "text": "hi", "attachments": [], "model": null,
       "repo": null, "cwd": null,
     }})
   }
 
-  fn detach(parent: Option<&str>) -> serde_json::Value {
-    json!({"Detach": {
-      "goal": "g", "model": null, "repo": null, "cwd": null, "parent": parent,
-      "budget_usd": null, "budget_tokens": null, "budget_minutes": null,
-    }})
-  }
-
-  /// A confined process (a sandboxed shell's command, or a program of its
-  /// own on the socket) is served what `stitch` does unasked there, and
-  /// nothing the rules ask the user for, in its reading forms only.
-  #[test]
-  fn a_confined_process_is_served_what_a_sandboxed_shell_does_unasked() {
-    let issue =
-      |v: serde_json::Value| req(json!({"Issue": {"input": v.to_string(), "thread": null}}));
-    let refused = [
-      req(json!({"Yolo": {"on": true}})),
-      req(json!({"Mode": {"mode": "yolo", "cwd": null}})),
-      req(json!({"Answer": {"question": "q", "allow": true, "reason": null, "always": false}})),
-      req(json!({"ReadOnly": {"thread": "t", "on": false}})),
-      req(
-        json!({"Secret": {"op": {"Set": {"name": "x", "scope": "", "value": "v", "device_only": null, "file": false}}, "cwd": null}}),
-      ),
-      req(json!({"Invite": {"ttl_secs": 60}})),
-      req(json!({"Restart": {"now": true, "successor": true}})),
-      req(json!("Stop")),
-      req(json!({"ShellInput": [1, 2]})),
-      req(json!({"Schedule": {"input": "{\"action\":\"create\"}", "cwd": null}})),
-      req(json!({"Events": {"input": "{\"action\":\"subscribe\"}", "cwd": null}})),
-      req(json!({"StopJob": {"id": "j"}})),
-      // The address that lets a browser in, and the node opening one.
-      req(json!("Client")),
-      req(json!("Dashboard")),
-      req(json!({"AppOpen": {"what": "x"}})),
-      req(json!({"OpenInBrowser": {"url": "http://localhost:1/"}})),
-      // Self-improvement's settings, a fixer started, a fix reverted.
-      issue(json!({"action": "settings", "on": true})),
-      issue(json!({"action": "settings", "delivery": "maintainer"})),
-      issue(json!({"action": "fix", "issue": "i"})),
-      issue(json!({"action": "revert", "issue": "i"})),
-      issue(json!({"action": "schedule"})),
-      issue(json!({"action": "anything-new"})),
-      // Forms that change, spend or forget.
-      req(json!({"BrowserProfiles": {"disable": "p"}})),
-      req(json!({"Digest": {"thread": "t", "update": true}})),
-      req(json!({"DigestStatus": {"sweep": true}})),
-      req(json!({"LooseEnds": {"check": true, "dismiss": null}})),
-      req(json!({"LooseEnds": {"check": false, "dismiss": "t"}})),
-      req(json!({"Decide": {"input": "{\"action\":\"set\"}"}})),
-      req(json!({"Decide": {"input": "{\"action\":\"try\"}"}})),
-      req(json!({"MemoryForget": {"targets": ["t"]}})),
-      req(json!({"MemoryPenalize": {"targets": ["t"]}})),
-      req(json!({"Remember": {"thread": "t", "on": false, "cwd": null}})),
-      req(
-        json!({"Share": {"thread": "t", "effort": false, "level": "all", "preview": false, "confirm": null}}),
-      ),
-    ];
-    for r in &refused {
-      assert!(!confined_allows(r), "{r:?}");
-    }
-    let served = [
-      req(json!("Status")),
-      req(json!("Jobs")),
-      req(json!({"Trust": {"what": "id"}})),
-      req(json!({"McpCheck": {"cwd": null}})),
-      req(json!({"Mode": {"mode": null, "cwd": null}})),
-      // `stitch yolo`, alone: the mode, read.
-      req(json!({"Yolo": {"on": null}})),
-      req(json!({"Secret": {"op": "List", "cwd": null}})),
-      req(json!({"Notify": {"title": null, "body": "b", "thread": null}})),
-      req(json!({"Schedule": {"input": "{\"action\":\"list\"}", "cwd": null}})),
-      issue(json!({})),
-      issue(json!({"action": "show", "issue": "i"})),
-      issue(json!({"action": "report", "title": "t", "what_happened": "w"})),
-      issue(json!({"action": "set", "issue": "i", "note": "n"})),
-      issue(json!({"action": "land", "issue": "i", "commit": "c"})),
-      issue(json!({"action": "settings"})),
-      req(json!({"BrowserProfiles": {"disable": null}})),
-      req(json!({"Digest": {"thread": "t", "update": null}})),
-      req(json!({"Decide": {"input": "{}"}})),
-      req(
-        json!({"Share": {"thread": "t", "effort": false, "level": "all", "preview": true, "confirm": null}}),
-      ),
-      req(json!({"Event": {"topic": "a/b", "payload": "{}", "ask": null, "wait": false}})),
-    ];
-    for r in &served {
-      assert!(confined_allows(r), "{r:?}");
-    }
-  }
-
-  /// A node with a thread, its child, and a thread of another tree.
+  /// A node with a thread.
   async fn node() -> (
     tempfile::TempDir,
     crate::node::NodeHandle,
     Arc<Shared>,
-    RecordId,
-    RecordId,
     RecordId,
   ) {
     let dir = tempfile::tempdir().unwrap();
@@ -701,181 +258,125 @@ mod tests {
     let node = crate::start(&data).await.unwrap();
     let s = node.shared().clone();
     let me = s.state().node.clone();
-    let publish = |d: Draft| {
-      let id = root.publish(&me, d).unwrap().id;
-      s.state().index.lock().unwrap().refresh(&root).unwrap();
-      id
-    };
-    let thread = publish(Draft::new(kinds::THREAD, Author::user(me.clone())).unwrap());
-    let child = publish(
-      Draft::new(kinds::THREAD, Author::node(me.clone()))
-        .unwrap()
-        .reference("spawned-by", Ref::to(thread.clone()))
-        .unwrap(),
-    );
-    let other = publish(Draft::new(kinds::THREAD, Author::user(me.clone())).unwrap());
-    (dir, node, s, thread, child, other)
+    let thread = root
+      .publish(
+        &me,
+        Draft::new(kinds::THREAD, Author::user(me.clone())).unwrap(),
+      )
+      .unwrap()
+      .id;
+    s.state().index.lock().unwrap().refresh(&root).unwrap();
+    (dir, node, s, thread)
   }
 
-  /// A confined process starts and messages within its own thread's
-  /// reach: nothing when it is no thread's; no tools, skills or
-  /// environment of its choosing; no other place or node; only its own
-  /// thread's tree. The user, and a thread's unconfined command, as
-  /// before.
+  /// The node hands none of its secrets to a connection that is not the
+  /// user's: no secret's value, no kept file as an attachment; a process
+  /// in a sandbox is not told the address that lets a browser in. And
+  /// nothing else is refused: what a thread's commands do with `stitch`
+  /// is served as before.
   #[tokio::test]
-  async fn a_confined_process_stays_within_its_own_threads_reach() {
-    let (_dir, node, s, thread, child, other) = node().await;
-    let of = |t: &RecordId| Who {
-      standing: Standing::Confined,
-      thread: Some(t.clone()),
-    };
-    let nobody = Who {
-      standing: Standing::Confined,
-      thread: None,
-    };
-    let with = |base: serde_json::Value, key: &str, v: serde_json::Value| {
-      let mut b = base;
-      let (name, fields) = b.as_object_mut().unwrap().iter_mut().next().unwrap();
-      let _ = name;
-      fields[key] = v;
-      req(b)
-    };
-    let (t, c, o) = (thread.as_str(), child.as_str(), other.as_str());
-    let send = |to: &str| req(json!({"Send": {"thread": to, "text": "x"}}));
-    // Tied to no thread (it left its shell): nothing started, no one told.
-    for r in [req(chat(None)), req(detach(None)), send(t)] {
-      let why = refuses(&s, &nobody, &r);
-      assert!(
-        why.is_some_and(|w| w.contains("no thread's command")),
-        "{r:?}"
-      );
-    }
-    // Reading stays.
-    assert_eq!(refuses(&s, &nobody, &req(json!("Status"))), None);
-    // Its own thread's shell: a chat where its thread is, a child of its
-    // own, messages within its tree.
-    for r in [
-      req(chat(None)),
-      req(chat(Some(c))),
-      req(detach(Some(t))),
-      send(c),
-      send(t),
-      req(json!({"Cancel": {"thread": c}})),
-    ] {
-      assert_eq!(refuses(&s, &of(&thread), &r), None, "{r:?}");
-    }
-    // The child messages the thread above it.
-    assert_eq!(refuses(&s, &of(&child), &send(t)), None);
-    for (r, why) in [
-      (send(o), "not of this thread's own tree"),
-      (req(chat(Some(o))), "not of this thread's own tree"),
-      (req(chat(Some("last"))), "no thread's ID"),
-      (
-        req(json!({"Cancel": {"thread": o}})),
-        "not of this thread's own tree",
-      ),
-      (
-        req(
-          json!({"Fork": {"thread": o, "upto": null, "last": null, "no_attachments": false, "no_tools": false, "summarize": false}}),
-        ),
-        "not of this thread's own tree",
-      ),
-      (
-        with(chat(None), "tools", json!(["+shell"])),
-        "tools or skills",
-      ),
-      (with(chat(None), "skills", json!(["+x"])), "tools or skills"),
-      (
-        with(chat(None), "env", json!([["BASH_ENV", "/tmp/x"]])),
-        "environment",
-      ),
-      (with(chat(None), "node", json!("gamer")), "another node"),
-      (with(chat(None), "repo", json!("abc")), "another place"),
-      (
-        with(detach(Some(t)), "tools", json!(["+shell"])),
-        "tools or skills",
-      ),
-      (
-        with(detach(Some(t)), "node", json!("gamer")),
-        "another node",
-      ),
-      (req(detach(None)), "its own thread's child"),
-      (req(detach(Some(o))), "its own thread's child"),
-    ] {
-      let said = refuses(&s, &of(&thread), &r);
-      assert!(
-        said.as_deref().is_some_and(|w| w.contains(why)),
-        "{r:?}: {said:?}"
-      );
-    }
-    // The user, and a thread's command the user let run outside.
-    for standing in [Standing::User, Standing::Thread] {
-      let who = Who {
-        standing,
-        thread: Some(thread.clone()),
-      };
-      for r in [
-        send(o),
-        with(chat(None), "env", json!([["PATH", "/x"]])),
-        req(detach(None)),
-      ] {
-        assert_eq!(refuses(&s, &who, &r), None, "{standing:?} {r:?}");
-      }
-    }
-    node.stop().await.unwrap();
-  }
-
-  /// No secret's value to a thread's command, confined or not; no file
-  /// kept from threads as an attachment; and who a handler weighs is the
-  /// user only for a connection of the user's standing.
-  #[tokio::test]
-  async fn a_threads_command_gets_no_secret_and_attaches_none() {
-    let (_dir, node, s, thread, _, _) = node().await;
+  async fn only_the_nodes_secrets_are_refused_to_a_threads_command() {
+    let (_dir, node, s, thread) = node().await;
     std::os::unix::fs::symlink(s.data.join("node.key"), s.data.join("link.png")).unwrap();
     std::fs::write(s.data.join("notes.txt"), "plain").unwrap();
     let p = |name: &str| s.data.join(name).display().to_string();
     let attach = |paths: &[String]| {
-      let mut c = chat(None);
+      let mut c = chat();
       c["Chat"]["attachments"] = json!(paths);
       req(c)
     };
+    let with = |key: &str, v: serde_json::Value| {
+      let mut c = chat();
+      c["Chat"][key] = v;
+      req(c)
+    };
+    // Honest use from a sandboxed shell, tied to a thread or not: served.
+    let served = [
+      req(chat()),
+      with("thread", json!("last")),
+      with("tools", json!(["+shell"])),
+      with("node", json!("gamer")),
+      with("env", json!([["PATH", "/bin"]])),
+      req(
+        json!({"Detach": {"goal": "g", "model": null, "repo": null, "cwd": null,
+        "parent": null, "budget_usd": null, "budget_tokens": null, "budget_minutes": null}}),
+      ),
+      req(json!({"Send": {"thread": "2026-01-01T000000Z-other-abcd", "text": "x"}})),
+      req(json!({"Cancel": {"thread": "t"}})),
+      req(json!({"Yolo": {"on": null}})),
+      req(json!({"Yolo": {"on": true}})),
+      req(json!({"Answer": {"question": "q", "allow": true, "reason": null, "always": false}})),
+      req(json!({"Issue": {"input": "{\"action\":\"fix\",\"issue\":\"i\"}", "thread": null}})),
+      req(json!({"MemoryForget": {"targets": ["t"]}})),
+      req(json!({"Digest": {"thread": "t", "update": true}})),
+      req(json!({"Secret": {"op": "List", "cwd": null}})),
+      req(json!({"Trust": {"what": "id"}})),
+      req(json!({"McpCheck": {"cwd": null}})),
+      req(json!("Status")),
+      attach(&[p("notes.txt")]),
+      attach(&[format!("blake3:{}", "0".repeat(64))]),
+    ];
     for standing in [Standing::Thread, Standing::Confined] {
-      let who = Who {
-        standing,
-        thread: Some(thread.clone()),
-      };
-      for r in [
-        req(json!({"Secret": {"op": {"Get": {"name": "openai", "scope": ""}}, "cwd": null}})),
-        req(json!({"Gmail": {"op": "GetClient"}})),
-      ] {
-        let why = refuses(&s, &who, &r);
-        assert!(
-          why.is_some_and(|w| w.contains("to the user alone")),
-          "{r:?}"
-        );
+      for thread in [Some(thread.clone()), None] {
+        let who = Who { standing, thread };
+        for r in &served {
+          assert_eq!(refuses(&s, &who, r), None, "{standing:?} {r:?}");
+        }
+        for r in [
+          req(json!({"Secret": {"op": {"Get": {"name": "openai", "scope": ""}}, "cwd": null}})),
+          req(json!({"Gmail": {"op": "GetClient"}})),
+        ] {
+          let why = refuses(&s, &who, &r);
+          assert!(
+            why.is_some_and(|w| w.contains("to the user alone")),
+            "{r:?}"
+          );
+        }
+        for kept in [
+          "node.key",
+          "link.png",
+          "identity/bundle.key",
+          "credentials.toml",
+        ] {
+          let why = refuses(&s, &who, &attach(&[p("notes.txt"), p(kept)]));
+          assert!(why.is_some_and(|w| w.contains("not attached")), "{kept}");
+        }
+        // The address that lets a browser in: not a sandboxed process's.
+        for r in [
+          req(json!("Client")),
+          req(json!("Dashboard")),
+          req(json!({"AppOpen": {"what": "x"}})),
+          req(json!({"OpenInBrowser": {"url": "http://localhost:1/"}})),
+        ] {
+          assert_eq!(
+            refuses(&s, &who, &r).is_some(),
+            standing == Standing::Confined,
+            "{standing:?} {r:?}"
+          );
+        }
       }
-      for kept in [
-        "node.key",
-        "link.png",
-        "identity/bundle.key",
-        "credentials.toml",
-      ] {
-        let why = refuses(&s, &who, &attach(&[p("notes.txt"), p(kept)]));
-        assert!(why.is_some_and(|w| w.contains("not attached")), "{kept}");
-      }
-      assert_eq!(refuses(&s, &who, &attach(&[p("notes.txt")])), None);
-      let blob = format!("blake3:{}", "0".repeat(64));
-      assert_eq!(refuses(&s, &who, &attach(&[blob])), None);
-      assert_eq!(who.caller(), Caller::Thread(thread.clone()));
     }
+    // The user: everything.
     let user = Who {
       standing: Standing::User,
       thread: None,
     };
-    assert_eq!(refuses(&s, &user, &attach(&[p("node.key")])), None);
-    assert_eq!(user.caller(), Caller::User);
-    // A confined process of no thread is neither, however its ancestry
+    for r in [
+      attach(&[p("node.key")]),
+      req(json!("Client")),
+      req(json!({"Secret": {"op": {"Get": {"name": "openai", "scope": ""}}, "cwd": null}})),
+    ] {
+      assert_eq!(refuses(&s, &user, &r), None, "{r:?}");
+    }
+    // Who a handler weighs: the user only for the user's standing; a
+    // confined process of no thread is neither, however its ancestry
     // reads (`setsid`, a double fork).
+    assert_eq!(user.caller(), Caller::User);
+    let tied = Who {
+      standing: Standing::Confined,
+      thread: Some(thread.clone()),
+    };
+    assert_eq!(tied.caller(), Caller::Thread(thread));
     let nobody = Who {
       standing: Standing::Confined,
       thread: None,
