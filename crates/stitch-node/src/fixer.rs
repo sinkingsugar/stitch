@@ -221,6 +221,8 @@ pub(crate) enum Connection {
   /// A sandboxed process that is no thread's shell (detached from one,
   /// `setsid`), while self-improvement is on: it could be a fixer's.
   Confined,
+  /// Still confined, but a separate systemd user service may publish.
+  Service,
 }
 
 /// Who `peer` is, once per connection.
@@ -233,6 +235,7 @@ pub(crate) async fn connection(s: &std::sync::Arc<Shared>, peer: crate::peer::Pe
   classify(
     caller,
     confined,
+    || crate::peer::sibling_service(pid as i32),
     |t| crate::selfimprove::in_fixer_mode(s, t),
     // Read only for a sandboxed process of no thread: the settings are
     // read from the configuration each time.
@@ -241,13 +244,15 @@ pub(crate) async fn connection(s: &std::sync::Arc<Shared>, peer: crate::peer::Pe
 }
 
 /// `connection`, from what was told of the peer. A sandboxed process
-/// that is no thread's shell is `Confined` whatever its ancestry reads:
+/// that is no thread's shell stays confined even with user ancestry
+/// (only a verified sibling service gets the publish exception):
 /// one that left a fixer's shell for good (`setsid`, a double fork) is
 /// init's child, which reads as the user's, and the sandbox is what it
 /// cannot leave.
 fn classify(
   caller: crate::peer::Caller,
   confined: bool,
+  service: impl Fn() -> bool,
   fixer: impl Fn(&RecordId) -> bool,
   on: impl Fn() -> bool,
 ) -> Connection {
@@ -255,7 +260,11 @@ fn classify(
     crate::peer::Caller::Thread(t) if fixer(&t) => Connection::Fixer(t),
     crate::peer::Caller::Thread(_) => Connection::Free,
     crate::peer::Caller::Node | crate::peer::Caller::User if confined && on() => {
-      Connection::Confined
+      if caller.is_user() && service() {
+        Connection::Service
+      } else {
+        Connection::Confined
+      }
     }
     _ => Connection::Free,
   }
@@ -271,7 +280,8 @@ pub(crate) fn refuses(s: &Shared, who: &Connection, req: &crate::api::Request) -
   let thread = match who {
     Connection::Free => return None,
     Connection::Fixer(t) => Some(t),
-    Connection::Confined => None,
+    Connection::Service if matches!(req, R::Event { ask: None, .. }) => return None,
+    Connection::Confined | Connection::Service => None,
   };
   let served = match req {
     R::Issue { .. }
@@ -565,7 +575,7 @@ mod tests {
     let s = node.shared().clone();
     let thread: RecordId = "2026-11-13T100000Z-laptop-abcd".parse().unwrap();
     use crate::api::Request as R;
-    for who in [Connection::Fixer(thread), Connection::Confined] {
+    for who in [Connection::Fixer(thread.clone()), Connection::Confined] {
       assert_eq!(refuses(&s, &who, &R::Trust { what: "id".into() }), None);
       assert!(refuses(&s, &who, &R::McpCheck { cwd: None }).is_some());
     }
@@ -573,6 +583,25 @@ mod tests {
       refuses(&s, &Connection::Free, &R::McpCheck { cwd: None }),
       None
     );
+    let publish = R::Event {
+      topic: "test/unused".into(),
+      payload: "{}".into(),
+      ask: None,
+      wait: true,
+    };
+    let service = classify(crate::peer::Caller::User, true, || true, |_| false, || true);
+    assert_eq!(refuses(&s, &service, &publish), None);
+    assert!(refuses(&s, &service, &R::McpCheck { cwd: None }).is_some());
+    assert!(refuses(&s, &Connection::Confined, &publish).is_some());
+    assert!(refuses(&s, &Connection::Fixer(thread), &publish).is_some());
+    let mut ask = publish;
+    if let R::Event { ask, .. } = &mut ask {
+      *ask = Some(crate::api::EventAsk {
+        deadline_ms: 100,
+        schema: None,
+      });
+    }
+    assert!(refuses(&s, &service, &ask).is_some());
     node.stop().await.unwrap();
   }
 
@@ -587,27 +616,27 @@ mod tests {
     let fixer = |x: &RecordId| x.as_str().ends_with("abcd");
     let other: RecordId = "2026-11-13T100000Z-laptop-zzzz".parse().unwrap();
     assert_eq!(
-      classify(Caller::Thread(t.clone()), true, fixer, || true),
+      classify(Caller::Thread(t.clone()), true, || false, fixer, || true),
       Connection::Fixer(t)
     );
     assert_eq!(
-      classify(Caller::User, true, fixer, || true),
+      classify(Caller::User, true, || false, fixer, || true),
       Connection::Confined
     );
     assert_eq!(
-      classify(Caller::Node, true, fixer, || true),
+      classify(Caller::Node, true, || false, fixer, || true),
       Connection::Confined
     );
     assert_eq!(
-      classify(Caller::User, false, fixer, || true),
+      classify(Caller::User, false, || false, fixer, || true),
       Connection::Free
     );
     assert_eq!(
-      classify(Caller::User, true, fixer, || false),
+      classify(Caller::User, true, || false, fixer, || false),
       Connection::Free
     );
     assert_eq!(
-      classify(Caller::Thread(other), true, fixer, || true),
+      classify(Caller::Thread(other), true, || false, fixer, || true),
       Connection::Free
     );
   }

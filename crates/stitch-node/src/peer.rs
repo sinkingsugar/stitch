@@ -227,6 +227,67 @@ pub(crate) fn confined(pid: i32) -> bool {
   }
 }
 
+/// NoNewPrivileges is also ordinary systemd hardening. For publishing only,
+/// recognize another user service started by the node's own user manager.
+/// Neither a service-looking command line nor ancestry alone is enough:
+/// the manager can adopt orphans, but detaching keeps the shell's cgroup.
+pub(crate) fn sibling_service(pid: i32) -> bool {
+  cfg!(target_os = "linux")
+    && service_tree(pid, std::process::id() as i32, |p| {
+      let (parent, _) = parent_and_session(p)?;
+      let group = std::fs::read_to_string(format!("/proc/{p}/cgroup")).ok()?;
+      Some((parent, group))
+    })
+}
+
+fn service_tree(pid: i32, node: i32, lookup: impl Fn(i32) -> Option<(i32, String)>) -> bool {
+  let Some((manager, own)) = lookup(node) else {
+    return false;
+  };
+  let Some((1, init)) = lookup(manager) else {
+    return false;
+  };
+  let Some(root) = init.strip_suffix("/init.scope\n") else {
+    return false;
+  };
+  if !root.starts_with("0::/user.slice/user-") || !root.ends_with(".service") || root.contains('\n')
+  {
+    return false;
+  }
+  let service = |group: &str| {
+    let Some(path) = group
+      .strip_prefix(root)
+      .and_then(|p| p.strip_prefix('/'))
+      .and_then(|p| p.strip_suffix(".service\n"))
+    else {
+      return false;
+    };
+    let mut parts = path.rsplit('/');
+    !path.contains('\n')
+      && parts.next().is_some_and(|unit| !unit.is_empty())
+      && parts.all(|p| p.ends_with(".slice"))
+  };
+  let Some((mut parent, group)) = lookup(pid) else {
+    return false;
+  };
+  if group == own || !service(&own) || !service(&group) {
+    return false;
+  }
+  for _ in 0..128 {
+    if parent == manager {
+      return true;
+    }
+    let Some((next, ancestor)) = lookup(parent) else {
+      return false;
+    };
+    if ancestor != group {
+      return false;
+    }
+    parent = next;
+  }
+  false
+}
+
 /// Whether the peer may answer a question that is the user's alone (a
 /// landing, the fixers' settings): the user, from a process no thread
 /// started (its ancestry) and in no sandbox (which a thread's sandboxed
@@ -311,6 +372,40 @@ fn classify(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn only_a_separate_service_under_the_same_manager() {
+    let check = |unit: &str, parent| {
+      service_tree(40, 20, |pid| {
+        let (ppid, path) = match pid {
+          10 => (1, "init.scope"),
+          20 => (10, "app.slice/node.service"),
+          30 => (10, "app.slice/producer.service"),
+          40 => (parent, unit),
+          _ => return None,
+        };
+        Some((
+          ppid,
+          format!("0::/user.slice/user-1000.slice/user@1000.service/{path}\n"),
+        ))
+      })
+    };
+    assert!(check("app.slice/producer.service", 30));
+    assert!(check("background.slice/job.service", 10));
+    // Orphans adopted by the manager still carry their original group.
+    for unit in [
+      "app.slice/node.service",
+      "app.slice/stitch-sh-a.scope",
+      "app.slice/node.service/job.service",
+      "init.scope",
+      "",
+    ] {
+      assert!(!check(unit, 10));
+    }
+    for parent in [1, 20, 30, 99] {
+      assert!(!check("app.slice/other.service", parent));
+    }
+  }
 
   #[test]
   fn callers_are_told_by_their_ancestry() {
