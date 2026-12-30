@@ -247,6 +247,8 @@ For Otter scripts, instances stay short-lived per step, and Otter never needs to
 
 ### 2.5 Storage: records in folders, not a database
 
+Separate from these records, [storage review](storage.md) is a local, opt-in CLI dry run for explicitly declared project allocations. Idleness follows use of the allocation, not the age or lifetime of its thread. A lease protects it; only an explicit ask can wake its owner through the events system. No automatic reclamation.
+
 Folders of record files are the source of truth:
 - files that people, Claude, Codex and grep can read and fix;
 - the format code work already uses.

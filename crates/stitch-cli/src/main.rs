@@ -29,6 +29,7 @@ mod noderun;
 mod phone;
 mod service;
 mod spaces;
+mod storage;
 mod tui;
 mod upgrade;
 mod vault;
@@ -235,6 +236,11 @@ enum Command {
   Schedule {
     #[command(subcommand)]
     action: ScheduleCommand,
+  },
+  /// Opt-in storage accounting and dry-run decisions. Never moves or deletes data.
+  Storage {
+    #[command(subcommand)]
+    action: storage::Action,
   },
   /// Events from outside programs (docs/events.md): publish one, list
   /// them, subscribe a thread or a schedule to a topic pattern.
@@ -5257,6 +5263,7 @@ fn run(cli: Cli) -> Result<()> {
       })?;
       println!("{id}");
     }
+    Command::Storage { action } => storage::run(&cli, action)?,
     Command::Event { action } => event_command(&cli, action)?,
     Command::Schedule { action } => {
       let input = match action {
