@@ -22,6 +22,8 @@ use stitch_store::{BlobStore, Index, RecordRoot, Role};
 use tokio::sync::mpsc;
 
 uniffi::setup_scaffolding!();
+mod dashboard;
+pub use dashboard::{DashboardCard, DashboardSnapshot};
 mod mobile;
 pub use mobile::*;
 
@@ -1787,6 +1789,14 @@ impl Stitch {
   /// the open transcript again only when it changed.
   pub async fn revision(self: Arc<Self>) -> u64 {
     self.blocking(|s| s.revision_now()).await.unwrap_or(0)
+  }
+
+  /// A compact local overview; `running` includes live conversations.
+  pub async fn dashboard(self: Arc<Self>, running: Vec<String>) -> Result<DashboardSnapshot> {
+    let queued = std::time::Instant::now();
+    self
+      .blocking(move |s| s.dashboard_now(queued, running))
+      .await?
   }
 
   /// Every thread, the pinned first, then the latest.
@@ -4374,13 +4384,11 @@ impl Stitch {
     changed
   }
 
-  /// The thread list. The index lock is held to list the rows, then
-  /// again for each row's facts, one row at a time, never for the whole
-  /// build: the app's other reads (`newest`, `runs_on`, a transcript)
-  /// take the same lock, and waited behind a list of hundreds of rows.
+  /// One private WAL snapshot, so neither the list nor its individual
+  /// rows contend with transcripts, questions or index refreshes.
   fn threads_now(&self) -> Result<Vec<ThreadInfo>> {
+    let index = Index::snapshot(&self.data.join("index.sqlite")).map_err(StitchError::of)?;
     let (threads, home, places) = {
-      let index = self.index.lock().expect("index lock");
       let roots = roots(&index);
       let home = roots
         .iter()
@@ -4400,10 +4408,7 @@ impl Stitch {
         .into_iter()
         .map(|(r, at, p)| {
           let room = r.fields.get("room") == Some(&serde_json::Value::Bool(true));
-          let facts = {
-            let index = self.index.lock().expect("index lock");
-            RowFacts::read(&index, &r, room)
-          };
+          let facts = RowFacts::read(&index, &r, room);
           let origin = facts.origin;
           let context_window = facts.context.and_then(|_| {
             facts.window.or_else(|| {

@@ -367,6 +367,22 @@ impl Index {
     Index::with(Connection::open(path)?)
   }
 
+  /// A short-lived reader of an already initialized index. A single WAL
+  /// snapshot for a multi-query projection, without holding up other reads on
+  /// the writer's mutex or acquiring a new SQLite read lock per statement.
+  /// Drop promptly to let checkpoints advance.
+  pub fn snapshot(path: &Path) -> Result<Self> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("BEGIN; SELECT 1 FROM records LIMIT 1;")?;
+    Ok(Index {
+      conn,
+      feed: ChangeFeed::default(),
+      fingerprints: HashMap::new(),
+      polled: None,
+      kept: Default::default(),
+    })
+  }
+
   pub fn open_in_memory() -> Result<Self> {
     Index::with(Connection::open_in_memory()?)
   }
@@ -757,11 +773,8 @@ impl Index {
     Ok(
       self
         .conn
-        .query_row(
-          &format!("{SELECT_RECORD} WHERE id = ?1"),
-          [id.as_str()],
-          row_record,
-        )
+        .prepare_cached(&format!("{SELECT_RECORD} WHERE id = ?1"))?
+        .query_row([id.as_str()], row_record)
         .optional()?,
     )
   }
@@ -875,7 +888,7 @@ impl Index {
   }
 
   fn query_edges<P: rusqlite::Params>(&self, sql: &str, p: P) -> Result<Vec<Edge>> {
-    let mut st = self.conn.prepare(sql)?;
+    let mut st = self.conn.prepare_cached(sql)?;
     let rows = st.query_map(p, |r| {
       let sub: String = r.get(3)?;
       let repo: Option<String> = r.get(4)?;
@@ -938,6 +951,9 @@ impl Index {
       .into_iter()
       .filter(|r| r.fields.get("field").and_then(Json::as_str) == Some(field))
       .collect();
+    if all.is_empty() {
+      return Ok(None);
+    }
     let counts = |r: &IndexedRecord| !by_user || (r.by_user && r.run.is_none());
     let sets: Vec<&IndexedRecord> = all.iter().filter(|r| counts(r)).collect();
     // What each `set` supersedes. A counted `set` also supersedes what the
@@ -1183,16 +1199,23 @@ impl Index {
   /// those (the phone's approvals, read every few seconds), without the
   /// findings and tasks.
   pub fn open_questions(&self) -> Result<Vec<(RecordId, Option<String>)>> {
+    self.first_open_questions(u32::MAX)
+  }
+
+  /// Limit before resolving titles and loading any question details.
+  pub fn first_open_questions(&self, limit: u32) -> Result<Vec<(RecordId, Option<String>)>> {
     // In one query (one per question took 37 ms of a TUI's every refresh
-    // with 465 of them).
+    // with 465 of them). Probe by destination: SQLite otherwise picked
+    // edges_rel and scanned every answer for each question (~300 ms for
+    // 3,000 questions instead of 2 ms).
     let open: Vec<String> = {
       let mut st = self.conn.prepare(
         "SELECT q.id FROM records q WHERE q.kind = ?1 AND NOT EXISTS (
-           SELECT 1 FROM edges e JOIN records a ON a.id = e.src
+           SELECT 1 FROM edges e INDEXED BY edges_dst CROSS JOIN records a ON a.id = e.src
            WHERE e.dst = q.id AND e.rel = 'answers' AND e.dst_sub = '' AND a.kind = ?2)
-         ORDER BY q.created, q.id",
+         ORDER BY q.created, q.id LIMIT ?3",
       )?;
-      st.query_map([kinds::QUESTION, kinds::ANSWER], |r| r.get(0))?
+      st.query_map((kinds::QUESTION, kinds::ANSWER, limit), |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?
     };
     let mut out = Vec::new();
@@ -1347,7 +1370,13 @@ impl Index {
   pub fn threads(&self) -> Result<Vec<(IndexedRecord, Timestamp)>> {
     let out = self.threads_active()?;
     // Pinned first (a `set` of `pinned`), then the latest.
-    Ok(self.pinned_first(out, |r| self.pinned(&r.id)))
+    Ok(
+      self
+        .pinned_first(out, |r| self.pinned(&r.id))
+        .into_iter()
+        .map(|(r, t, _)| (r, t))
+        .collect(),
+    )
   }
 
   /// Counts of immutable segments and rewind records by thread. A change
@@ -1394,7 +1423,7 @@ impl Index {
     &self,
     threads: Vec<(IndexedRecord, Timestamp)>,
     pinned: impl Fn(&IndexedRecord) -> bool,
-  ) -> Vec<(IndexedRecord, Timestamp)> {
+  ) -> Vec<(IndexedRecord, Timestamp, bool)> {
     let mut out: Vec<(IndexedRecord, Timestamp, bool)> = threads
       .into_iter()
       .map(|(r, at)| {
@@ -1403,7 +1432,7 @@ impl Index {
       })
       .collect();
     out.sort_by(|a, b| (b.2, b.1, &b.0.id).cmp(&(a.2, a.1, &a.0.id)));
-    out.into_iter().map(|(r, at, _)| (r, at)).collect()
+    out
   }
 
   /// The threads as lists show them (design §2.15, "One conversation"):
@@ -1411,6 +1440,17 @@ impl Index {
   /// the threads compacted into another are left out. Pinned first by
   /// `lineage_pinned`, then the latest.
   pub fn listed_threads(&self) -> Result<Vec<(IndexedRecord, Timestamp)>> {
+    Ok(
+      self
+        .listed_with_pins()?
+        .into_iter()
+        .map(|(r, t, _)| (r, t))
+        .collect(),
+    )
+  }
+
+  /// As `listed_threads`, retaining the pin already resolved for sorting.
+  pub fn listed_with_pins(&self) -> Result<Vec<(IndexedRecord, Timestamp, bool)>> {
     let all = self.threads_active()?;
     let mut compacted_away: HashSet<RecordId> = HashSet::new();
     let mut compactions: HashSet<RecordId> = HashSet::new();

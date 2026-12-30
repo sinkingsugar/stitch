@@ -7873,6 +7873,8 @@ name = "stitch-ffi"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "libc",
+ "rusqlite",
  "serde_json",
  "stitch-memory",
  "stitch-net",
