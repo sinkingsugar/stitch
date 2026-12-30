@@ -116,6 +116,16 @@ function Words({ text }: { text: string }) {
   return <div class="md" onClick={follow} onAuxClick={follow} dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
+/** The node asking the user's agent to answer: a line, not the user's message. */
+export function AskedEntry({ names, space, text }: { names: string; space: string; text: string }) {
+  return (
+    <details class="note sasked">
+      <summary>Stitch asked your agent to answer {names} (from {space})</summary>
+      <p>{text}</p>
+    </details>
+  );
+}
+
 /** In the user's own thread: what a teammate wrote there, never as the user's. */
 export function TeammateEntry({ mate }: { mate: { name: string; space: string | null; text: string } }) {
   return (

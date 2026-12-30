@@ -7,6 +7,7 @@ import { attention, initLive, refreshLive, setSection } from "./home/state";
 import * as D from "./deltas";
 import { homeView, threads } from "./home/source";
 import * as Spaces from "./spaces/state";
+import { fromTranscript } from "./spaces/logic";
 import { coalesced, debounced } from "./coalesce";
 import { initRuns, replyEvent, loadRuns, runOn, runners, pinned } from "./runs/state";
 import type { Entry, LiveEvent, ThreadItem, TurnStatus } from "./model";
@@ -664,6 +665,9 @@ export function apply(id: string, e: LiveEvent) {
     // Taken: it goes after what streamed so far, and what streams next goes
     // after it (a room takes it after the reply being written, design §2.27).
     if (ours) { entries.value = woven; return; }
+    // A teammate's message, or the node asking for an answer to it: a note does not
+    // say who sent it, the transcript does (a turn another node runs is not in it yet).
+    if (fromTranscript(e.Note) && !passing.has(id)) { reloadSoon(); return; }
     // Another client's of files alone: the transcript shows them.
     if (!e.Note.trim()) return;
     // A room's round (design §2.27): a speaker's `[Name · model]` opens its

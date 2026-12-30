@@ -1,4 +1,5 @@
 // Wording helpers ported from the dashboard (apps/dashboard/app.js).
+import { preview } from "../spaces/logic";
 import { signal } from "@preact/signals";
 import type { ThreadItem } from "../model";
 import { blocked } from "./state";
@@ -118,7 +119,7 @@ export function titleOf(t: ThreadItem): string {
 
 /** What came of a thread, short. */
 export function outcomeOf(t: ThreadItem): string {
-  const words = sentence(t.last_words);
+  const words = sentence(preview(t.last_words));
   if (t.state === "working") return words || "working…";
   if (t.question) return `waits for you to run ${t.question.command}`;
   const how = t.state === "cancelled" ? "cancelled" : t.outcome || t.said || "";

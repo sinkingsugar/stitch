@@ -32,6 +32,8 @@ aside .row .sline { padding-left: 26px; }
 .ssay .sayrow { display: flex; gap: 8px; align-items: flex-end; }
 .ssay textarea { flex: 1; min-width: 0; resize: vertical; }
 .ssay .sperr { padding: 0; }
+.sasked summary { cursor: pointer; }
+.sasked p { margin: 6px 0 0; }
 /* A teammate's words in one's own thread: not one's own bubble. */
 .msg.teammate { border: 1px solid var(--edge); border-left: 3px solid var(--apricot); overflow-wrap: anywhere; }
 .msg.teammate .swho { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }

@@ -1,3 +1,4 @@
+import { preview } from "../spaces/logic";
 import { signal } from "@preact/signals";
 import * as A from "../actions/state";
 import * as S from "../store";
@@ -63,7 +64,7 @@ function Card() {
       {d && !d.fresh && <div class="hc-stale">stale: the conversation moved since this digest</div>}
       {line && <div class="hc-counts">{line}</div>}
       {goal && goal !== title && <div class="hc-goal">{goal}</div>}
-      {!d && t.last_words && <div class="hc-head">{t.last_words}</div>}
+      {!d && t.last_words && <div class="hc-head">{preview(t.last_words)}</div>}
       <div class="hc-meta">
         {t.place} · {t.node} · {t.state}{t.cost != null ? ` · ${money(t.cost)}` : ""}
         {t.expires_at && <><br />⏳ ephemeral · expires in {A.expiresIn(t.expires_at)}</>}
@@ -135,7 +136,7 @@ function Row({ n, depth, tree, place }: { n: H.TreeNode; depth: number; tree: bo
             </span>
             {t.digest
               ? <span class={"words dg" + (t.digest.fresh ? "" : " stale")} title={t.digest.fresh ? undefined : "stale: the conversation moved since this digest"}>{t.digest.headline}</span>
-              : <span class="words">{t.last_words ?? ""}</span>}
+              : <span class="words">{preview(t.last_words) ?? ""}</span>}
           </span>
         </button>
       </div>

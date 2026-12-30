@@ -1,3 +1,4 @@
+import { preview } from "../spaces/logic";
 import { signal } from "@preact/signals";
 import * as S from "../store";
 import * as H from "../home/state";
@@ -19,7 +20,7 @@ function Kid({ n, depth }: { n: H.TreeNode; depth: number }) {
         <span class="rt">
           <span class="title">{titleOf(t)}</span>
           <span class="meta">{t.state}{t.outcome ? ` · ${t.outcome.replace(/-/g, " ")}` : ""}{t.cost ? ` · ${money(t.cost)}` : ""} · {ago(t.last_step)}</span>
-          {t.last_words && <span class="words2">{sentence(t.last_words, 140)}</span>}
+          {t.last_words && <span class="words2">{sentence(preview(t.last_words), 140)}</span>}
         </span>
       </button>
       {n.kids.map((k) => <Kid key={k.t.id} n={k} depth={depth + 1} />)}
