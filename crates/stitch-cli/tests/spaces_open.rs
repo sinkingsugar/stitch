@@ -271,6 +271,11 @@ impl World {
 
 impl Drop for World {
   fn drop(&mut self) {
+    // What the node said, for a failure that does not come twice.
+    if std::thread::panicking() {
+      let log = std::fs::read_to_string(self.data.join("node.log")).unwrap_or_default();
+      eprintln!("--- {}\n{log}", self.data.display());
+    }
     let _ = self.stitch(&["node", "stop"]);
     let _ = std::fs::remove_dir_all(&self.dir);
   }

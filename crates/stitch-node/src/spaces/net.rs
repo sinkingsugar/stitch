@@ -738,36 +738,101 @@ pub(super) async fn sync_with(
   }
 }
 
+/// What waits before a sync that failed is tried again, when there is news
+/// for the others: one lost connection must not hold a message until the
+/// next round. After these it does wait for that.
+const RETRIES: [Duration; 4] = [
+  Duration::from_millis(500),
+  Duration::from_secs(2),
+  Duration::from_secs(5),
+  Duration::from_secs(15),
+];
+
 /// Syncs with one device beside everything else. One being synced with is
-/// synced with once more after, for what came since.
-fn sync_beside(spaces: &Arc<Spaces>, ep: &Arc<SpacesEndpoint>, space: SpaceId, to: [u8; 32]) {
+/// synced with once more after, for what came since. With `news` (something
+/// was published here) a sync that fails is tried again soon.
+fn sync_beside(
+  spaces: &Arc<Spaces>,
+  ep: &Arc<SpacesEndpoint>,
+  space: SpaceId,
+  to: [u8; 32],
+  news: bool,
+) {
   let key = (space, to);
-  if let Some(again) = spaces.net.busy.lock().expect("busy lock").get_mut(&key) {
-    *again = true;
-    return;
+  {
+    let mut busy = spaces.net.busy.lock().expect("busy lock");
+    if let Some(again) = busy.get_mut(&key) {
+      *again |= news;
+      return;
+    }
+    busy.insert(key, false);
   }
-  spaces
-    .net
-    .busy
-    .lock()
-    .expect("busy lock")
-    .insert(key, false);
   let (spaces, ep) = (Arc::downgrade(spaces), Arc::downgrade(ep));
-  tokio::spawn(async move {
-    loop {
-      let (Some(s), Some(ep)) = (spaces.upgrade(), ep.upgrade()) else {
-        return;
-      };
-      let reached = sync_with(&s, &ep, space, to).await.is_ok();
+  tokio::spawn(until_given(
+    news,
+    {
+      let spaces = spaces.clone();
+      move || {
+        let (spaces, ep) = (spaces.clone(), ep.clone());
+        async move {
+          let (s, ep) = (spaces.upgrade()?, ep.upgrade()?);
+          Some(sync_with(&s, &ep, space, to).await.map(drop))
+        }
+      }
+    },
+    move |last| {
+      let s = spaces.upgrade()?;
       let mut busy = s.net.busy.lock().expect("busy lock");
-      // One that cannot be reached waits for the next round.
-      if !reached || busy.get(&key) != Some(&true) {
+      let again = busy.get(&key) == Some(&true);
+      if last && !again {
         busy.remove(&key);
+      } else {
+        busy.insert(key, false);
+      }
+      Some(again)
+    },
+  ));
+}
+
+/// Runs `sync` until what is new was given. `came` says whether more came
+/// since it was last asked, and is told when this would be the end; none
+/// from either: the node is going away.
+async fn until_given<F: Future<Output = Option<std::result::Result<(), String>>>>(
+  mut news: bool,
+  sync: impl Fn() -> F,
+  came: impl Fn(bool) -> Option<bool>,
+) {
+  let mut failed = 0;
+  loop {
+    let Some(done) = sync().await else { return };
+    let wait = match &done {
+      Ok(()) => None,
+      Err(_) => RETRIES.get(failed).copied().filter(|_| news),
+    };
+    let Some(more) = came(wait.is_none()) else {
+      return;
+    };
+    if more {
+      // Something new: tried afresh.
+      news = true;
+      failed = 0;
+      if done.is_err() {
+        tokio::time::sleep(RETRIES[0]).await;
+      }
+      continue;
+    }
+    match (done, wait) {
+      (Err(_), Some(wait)) => {
+        failed += 1;
+        tokio::time::sleep(wait).await;
+      }
+      (Err(e), None) if news => {
+        eprintln!("spaces: a member's device was not reached, tried again in a minute: {e}");
         return;
       }
-      busy.insert(key, false);
+      _ => return,
     }
-  });
+  }
 }
 
 /// The user asks for a sync now.
@@ -794,6 +859,8 @@ pub(crate) async fn sync(spaces: &Arc<Spaces>, place: &Place, space: &str) -> Re
 /// Syncs every space now and then, and soon after something is published
 /// here. Ends with the node (it holds neither the spaces nor the endpoint).
 async fn rounds(spaces: Weak<Spaces>, ep: Weak<SpacesEndpoint>, place: Place) {
+  // What was published before the endpoint was up counts as news.
+  let mut news = true;
   loop {
     {
       let (Some(s), Some(ep)) = (spaces.upgrade(), ep.upgrade()) else {
@@ -814,12 +881,13 @@ async fn rounds(spaces: Weak<Spaces>, ep: Weak<SpacesEndpoint>, place: Place) {
         match others(&s, &ep, &place.root, id, PEOPLE).await {
           Ok(to) => to
             .into_iter()
-            .for_each(|(_, to)| sync_beside(&s, &ep, id, to)),
+            .for_each(|(_, to)| sync_beside(&s, &ep, id, to, news)),
           Err(e) => eprintln!("space {name}: {e}"),
         }
       }
     }
     // Waited for in turns, so that a node gone is noticed.
+    news = false;
     let until = tokio::time::Instant::now() + EVERY;
     while tokio::time::Instant::now() < until {
       let Some(s) = spaces.upgrade() else { return };
@@ -837,6 +905,7 @@ async fn rounds(spaces: Weak<Spaces>, ep: Weak<SpacesEndpoint>, place: Place) {
       if kicked {
         drop(s);
         tokio::time::sleep(SETTLE).await;
+        news = true;
         break;
       }
     }
@@ -845,6 +914,60 @@ async fn rounds(spaces: Weak<Spaces>, ep: Weak<SpacesEndpoint>, place: Place) {
 
 #[cfg(test)]
 mod tests {
+  use std::cell::{Cell, RefCell};
+  use std::time::Duration;
+
+  use super::{EVERY, until_given};
+
+  /// Runs `until_given` with syncs that end as `script` says: when each
+  /// was tried.
+  async fn tried(news: bool, script: &[bool], came_at: Option<usize>) -> Vec<Duration> {
+    let start = tokio::time::Instant::now();
+    let at = RefCell::new(Vec::new());
+    let told = Cell::new(false);
+    until_given(
+      news,
+      || async {
+        let n = at.borrow().len();
+        at.borrow_mut().push(start.elapsed());
+        Some(match script.get(n) {
+          Some(true) => Ok(()),
+          _ => Err("lost".into()),
+        })
+      },
+      |_| Some(came_at == Some(at.borrow().len()) && !told.replace(true)),
+    )
+    .await;
+    at.into_inner()
+  }
+
+  /// A push that fails once is made again at once, not at the next round.
+  #[tokio::test(start_paused = true)]
+  async fn a_push_that_fails_is_tried_again_soon() {
+    let at = tried(true, &[false, true], None).await;
+    assert_eq!(at.len(), 2);
+    assert!(at[1] <= Duration::from_secs(1), "{at:?}");
+  }
+
+  /// One who is away is tried a few times, then left to the rounds; with
+  /// nothing new, once.
+  #[tokio::test(start_paused = true)]
+  async fn one_who_is_away_is_not_dialed_for_ever() {
+    let at = tried(true, &[], None).await;
+    assert_eq!(at.len(), 5);
+    assert!(*at.last().unwrap() < EVERY, "{at:?}");
+    assert_eq!(tried(false, &[], None).await.len(), 1);
+  }
+
+  /// What is published during a sync goes after it, a failed one too.
+  #[tokio::test(start_paused = true)]
+  async fn what_comes_during_a_sync_goes_after_it() {
+    assert_eq!(tried(true, &[true, true], Some(1)).await.len(), 2);
+    let at = tried(false, &[false, true], Some(1)).await;
+    assert_eq!(at.len(), 2);
+    assert!(at[1] <= Duration::from_secs(1), "{at:?}");
+  }
+
   /// `stitch-space-net` cannot reach the personal node (its crate graph is
   /// tested); this file is in the crate that can, and must not.
   #[test]

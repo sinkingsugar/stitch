@@ -46,6 +46,10 @@ use crate::{Error, REVOKED, Result, SpaceManager};
 pub const DEFAULT_NEW_BYTES_PER_DAY: u64 = 32 << 20;
 /// Timeout per sync frame read/write (Finding 10: prevents stalling pulls).
 pub const SYNC_FRAME_TIME: Duration = Duration::from_secs(30);
+/// How long a kept connection has to give its first answer. One whose peer
+/// slept or changed network says nothing at all, and a live message must
+/// not wait `SYNC_FRAME_TIME` to find out: past this it is dialed anew.
+pub const KEPT_ANSWER_TIME: Duration = Duration::from_secs(5);
 /// Overall timeout for a pre-removal `Tips` sweep against one peer (Finding 12).
 pub const TIPS_SWEEP_TIME: Duration = Duration::from_secs(10);
 /// Max reverse-header fetch rounds during a single pre-removal `Tips` sweep.
@@ -560,7 +564,7 @@ pub async fn serve_sync_stream(
         // Responder pulls from the dialer over this same stream, spending from
         // its persistent per-member daily allowance.
         let allowance = manager.allowance_snapshot(&space);
-        pull_from_peer(send, recv, manager, space, &allowance).await?;
+        pull_from_peer(send, recv, manager, space, &allowance, SYNC_FRAME_TIME).await?;
         write_sync_frame(send, &SyncFrame::Done).await?;
         let _ = send.finish();
         return Ok(());
@@ -584,6 +588,7 @@ async fn pull_from_peer(
   manager: &SpaceManager,
   space: SpaceId,
   allowance: &Allowance,
+  first_answer: Duration,
 ) -> Result<SyncReport> {
   let mut report = SyncReport::default();
   let entry = manager.space_entry(&space)?;
@@ -604,7 +609,10 @@ async fn pull_from_peer(
   )
   .await?;
 
-  match read_sync_frame(recv).await? {
+  let first = tokio::time::timeout(first_answer, read_sync_frame(recv))
+    .await
+    .map_err(|_| Error::Net("no first answer in time".into()))?;
+  match first? {
     SyncFrame::TrustMatch => {}
     SyncFrame::TrustHashesPage { more, .. } => {
       if more {
@@ -775,12 +783,33 @@ pub async fn sync_with_peer(
   space: SpaceId,
   allowance: &Allowance,
 ) -> Result<SyncReport> {
+  sync_answered_in(conn, peer, manager, space, allowance, SYNC_FRAME_TIME).await
+}
+
+/// `sync_with_peer`, given up when the first answer takes longer than
+/// `first_answer`.
+pub(crate) async fn sync_answered_in(
+  conn: &Connection,
+  peer: &PeerAuth,
+  manager: &SpaceManager,
+  space: SpaceId,
+  allowance: &Allowance,
+  first_answer: Duration,
+) -> Result<SyncReport> {
   let (mut send, mut recv) = conn
     .open_bi()
     .await
     .map_err(|e| Error::Net(format!("open sync stream: {e}")))?;
 
-  let report = pull_from_peer(&mut send, &mut recv, manager, space, allowance).await?;
+  let report = pull_from_peer(
+    &mut send,
+    &mut recv,
+    manager,
+    space,
+    allowance,
+    first_answer,
+  )
+  .await?;
   write_sync_frame(&mut send, &SyncFrame::Flip).await?;
   // Serve the responder's pull pass on the exact same stream until `Done`.
   serve_sync_stream(manager, peer, &mut send, &mut recv, false).await?;

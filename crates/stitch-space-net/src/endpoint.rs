@@ -19,7 +19,10 @@ use tokio::time::timeout;
 use crate::auth::{HANDSHAKE_TIME, PeerAuth, auth_initiator, auth_responder};
 use crate::join::{JoinConfirmer, JoinedSpace, handle_join, join_space_with_confirm};
 use crate::pq::shared_crypto_provider;
-use crate::sync::{SyncReport, serve_sync_stream, sweep_tips_from_peer, sync_with_peer, tell_peer};
+use crate::sync::{
+  KEPT_ANSWER_TIME, SyncReport, serve_sync_stream, sweep_tips_from_peer, sync_answered_in,
+  sync_with_peer, tell_peer,
+};
 use crate::wire::{EndpointHint, SPACE_ALPN_1, SPACE_JOIN_ALPN_1, SpaceInvite};
 use crate::{Error, Result, SpaceManager};
 
@@ -263,7 +266,15 @@ impl SpacesEndpoint {
   ) -> Result<SyncReport> {
     let allowance = self.manager.allowance_snapshot(&space);
     if let Some((conn, auth)) = self.manager.reuse_connection(&space, peer_addr.id) {
-      match sync_with_peer(&conn, &auth, &self.manager, space, &allowance).await {
+      let done = sync_answered_in(
+        &conn,
+        &auth,
+        &self.manager,
+        space,
+        &allowance,
+        KEPT_ANSWER_TIME,
+      );
+      match done.await {
         Ok(report) => return Ok(report),
         Err(_) => {
           self.manager.unregister_connection(&auth, &conn);
