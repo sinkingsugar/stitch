@@ -1395,6 +1395,60 @@ async fn a_turn_begun_before_the_opening_is_not_shared() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_who_hears_of_their_removal_has_their_threads_closed() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let (model_a, _) = serve_model(vec![]).await;
+  let (model_b, _) = serve_model(vec![answer("Ready.")]).await;
+  let (one, two) = (World::new("out1", model_a), World::new("out2", model_b));
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+  two.stitch(&["chat", "--global", "Let us look at the restart."]);
+  let thread = two.thread();
+  open(&mut bea, &thread, false).await;
+  let change = SpaceChange::Remove {
+    member: "bea".into(),
+  };
+  let p: ChangePreview = ask(
+    &mut ada,
+    SpaceOp::Change {
+      space: SPACE.into(),
+      change: change.clone(),
+    },
+  )
+  .await;
+  let _: Changed = ask(
+    &mut ada,
+    SpaceOp::Make {
+      space: SPACE.into(),
+      change,
+      confirm: p.confirm,
+    },
+  )
+  .await;
+  // Nobody tells who is removed: the statements put there by hand, as from
+  // a member that had not heard.
+  one.stop().await;
+  two.stop().await;
+  let from = one.space().join("store/statements");
+  for f in std::fs::read_dir(from).unwrap() {
+    let f = f.unwrap();
+    let to = two.space().join("store/statements").join(f.file_name());
+    if !to.exists() {
+      std::fs::copy(f.path(), to).unwrap();
+    }
+  }
+  let mut bea = two.start().await;
+  let start = Instant::now();
+  while sharing(&mut bea).await.unwrap().open {
+    assert!(start.elapsed() < Duration::from_secs(20), "still open");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_participant_of_an_open_room_recalls_none_of_its_users_memory() {
   if stitch_node::sandbox::confined_here() {
     return;

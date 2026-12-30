@@ -169,10 +169,7 @@ fn space_id(hex: &str) -> Option<SpaceId> {
 /// `None`: never opened, as far as this node has heard.
 fn told(s: &Shared, chain: &[RecordId]) -> Option<(Option<SpaceId>, String)> {
   let index = s.state().index.lock().expect("index lock");
-  let set = chain
-    .iter()
-    .filter_map(|t| index.current_user_value(t, FIELD).ok().flatten())
-    .max_by(|a, b| a.record.cmp(&b.record))?;
+  let set = index.lineage_user_value(chain.first()?, FIELD)?;
   Some((
     set.value.as_str().and_then(space_id),
     set.record.node().to_owned(),
@@ -1237,14 +1234,86 @@ mod tests {
     }
   }
 
-  /// With no space here, nothing of spaces is scheduled: no endpoint, and
-  /// the follower looks once and then waits to be told of a thread. With
-  /// one open it looks; with none again, it waits again.
+  /// Whether a turn is in the open is settled as it begins, by what this
+  /// node was told, whichever node opened the thread, and for all of it.
   #[tokio::test]
-  async fn nothing_runs_with_no_space() {
-    use std::sync::atomic::Ordering;
+  async fn a_turn_is_in_the_open_or_not_for_the_whole_of_it() {
+    use stitch_records::{Author, Draft, Msg, Role, kinds};
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("data");
+    let (_node, s, home) = quiet_node(dir.path()).await;
+    let me = s.state().node.clone();
+    let record = |compacts: Option<&RecordId>| {
+      let mut d = Draft::new(kinds::THREAD, Author::user(me.clone())).unwrap();
+      if let Some(t) = compacts {
+        d = d
+          .field("compacted", true)
+          .unwrap()
+          .reference("continues", stitch_records::Ref::to(t.clone()))
+          .unwrap();
+      }
+      let id = home.publish(&me, d).unwrap().id;
+      s.state().index.lock().unwrap().refresh(&home).unwrap();
+      id
+    };
+    let thread = record(None);
+    let space = SpaceId([7; 32]);
+    let name = Some(space.to_string());
+    let chain = [thread.clone()];
+
+    // Begun before: it is not, though the thread is opened meanwhile, and
+    // the next is; there is no such space here.
+    let before = turn(&s, &thread, None);
+    tell(&s, &chain, Some(space)).unwrap();
+    assert_eq!(now(&s, &thread), name);
+    assert_eq!((before.open(), of_turn(&s, &thread)), (None, None));
+    // Its thread compacted under it, here or as a turn of its own.
+    let next = record(Some(&thread));
+    carry(&s, &thread, &next);
+    let after = turn(&s, &next, None);
+    assert_eq!((after.open(), of_turn(&s, &next)), (None, None));
+    drop((before, after));
+    let open = turn(&s, &next, None);
+    assert_eq!(open.open(), name);
+    tell(&s, &chain, None).unwrap();
+    assert_eq!(now(&s, &next), None);
+    assert_eq!(of_turn(&s, &next), Some(space), "closed meanwhile");
+    drop(open);
+    assert_eq!(of_turn(&s, &next), None);
+
+    // One a stop cut goes on as it was, by what it wrote.
+    let ctx = crate::chat::ChatContext {
+      node: &me,
+      root: &home,
+      index: &s.state().index,
+      blobs: &s.state().blobs,
+    };
+    let ask = |open: Option<String>| {
+      let m = Msg {
+        id: "m1".into(),
+        at: Timestamp::now(),
+        role: Role::User,
+        from: Some("user".into()),
+        model: None,
+        parts: vec![],
+        native: None,
+      };
+      let t = record(None);
+      tell(&s, std::slice::from_ref(&t), Some(space)).unwrap();
+      crate::chat::append_messages_and(&ctx, &t, |_| vec![(m, open)], vec![]).unwrap();
+      resumed(&s, &ctx, &t).open()
+    };
+    assert_eq!(ask(None), None);
+    assert_eq!(ask(name.clone()), name);
+  }
+
+  async fn quiet_node(
+    dir: &Path,
+  ) -> (
+    crate::node::NodeHandle,
+    Arc<Shared>,
+    stitch_store::RecordRoot,
+  ) {
+    let data = dir.join("data");
     crate::config::Config {
       node: Some("quiet".into()),
       discovery: Some("local".into()),
@@ -1257,11 +1326,29 @@ mod tests {
     }
     .save(&data)
     .unwrap();
-    let home = dir.path().join("home");
-    stitch_store::RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home)
+    let home = stitch_store::RecordRoot::init(
+      &dir.join("home"),
+      "home".parse().unwrap(),
+      stitch_store::Role::Home,
+    )
+    .unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&home)
       .unwrap();
     let node = crate::start(&data).await.unwrap();
-    let s = node.shared();
+    let s = node.shared().clone();
+    (node, s, home)
+  }
+
+  /// With no space here, nothing of spaces is scheduled: no endpoint, and
+  /// the follower looks once and then waits to be told of a thread. With
+  /// one open it looks; with none again, it waits again.
+  #[tokio::test]
+  async fn nothing_runs_with_no_space() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (node, s, _) = quiet_node(dir.path()).await;
     let looks = || s.spaces.looks.load(Ordering::SeqCst);
     tokio::time::sleep(LOOK * 4).await;
     assert_eq!(looks(), 1, "it looked for nothing");

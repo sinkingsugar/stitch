@@ -22,6 +22,8 @@ export type OpenThread = {
     answers: boolean;
     /** Why something teammates wrote waits, when it does. */
     held: string | null;
+    /** What was said in it and held back, and why, until more of it is given; absent from an older node. */
+    unshared?: string | null;
   } | null;
 };
 export type OpenMessage = { record: string; by: MemberLine; model: string | null; at: number | null; text: string };
@@ -85,7 +87,7 @@ export const behind = (w: Window, read: OpenRead) => w.from + w.messages.length 
 export type Status =
   /** Nothing read says it was ever shared. */
   | { state: "none" }
-  | { state: "on"; space: string; record: string; answers: boolean; held: string | null }
+  | { state: "on"; space: string; record: string; answers: boolean; held: string | null; unshared?: string }
   | { state: "off"; space: string; record: string };
 
 /** `ids`: the thread's and its compaction chain's. `lists`: each space's conversations, by space ID. */
@@ -94,7 +96,7 @@ export function status(ids: string[], lists: Record<string, OpenThread[]>): Stat
   for (const [space, list] of Object.entries(lists)) {
     for (const t of list) {
       if (!t.mine || !ids.includes(t.mine) || !t.sharing) continue;
-      if (t.sharing.open) return { state: "on", space, record: t.record, answers: t.sharing.answers, held: t.sharing.held };
+      if (t.sharing.open) return { state: "on", space, record: t.record, answers: t.sharing.answers, held: t.sharing.held, unshared: t.sharing.unshared ?? undefined };
       off = { state: "off", space, record: t.record };
     }
   }

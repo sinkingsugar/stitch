@@ -21,9 +21,10 @@ export function ShareChip({ t }: { t: ThreadItem }) {
   }, [t.id]);
   const s = statusOf(t);
   if (s.state === "none") return null;
-  const said = s.state === "off" ? "Sharing stopped" : `Shared · ${spaceName(s.space)}${s.held ? " · messages waiting" : s.answers ? " · answers" : ""}`;
+  const said = s.state === "off" ? "Sharing stopped" : `Shared · ${spaceName(s.space)}${s.held ? " · messages waiting" : s.unshared ? " · a turn not shared" : s.answers ? " · answers" : ""}`;
+  const why = s.state === "on" ? s.held ?? s.unshared : undefined;
   return (
-    <button class={"sharechip " + (s.state === "on" && s.held ? "held" : s.state)} title={s.state === "on" && s.held ? s.held : "Sharing with a space"} onClick={() => (A.dialog.value = { k: "share", thread: t.id })}>
+    <button class={"sharechip " + (why ? "held" : s.state)} title={why ?? "Sharing with a space"} onClick={() => (A.dialog.value = { k: "share", thread: t.id })}>
       {said}
     </button>
   );
@@ -81,6 +82,7 @@ export function ShareDialog({ t }: { t: ThreadItem }) {
           </label>
           <AnswerNote />
           {s.held && <p class="sstate held">Teammates’ messages wait: {s.held}</p>}
+          {s.unshared && <p class="sstate held">{s.unshared[0]!.toUpperCase() + s.unshared.slice(1)}.</p>}
           <div class="btns"><button class="danger" disabled={busy} onClick={() => void run(() => P.stopSharing(idsOf(t)))}>Stop sharing</button></div>
         </>
       )}
