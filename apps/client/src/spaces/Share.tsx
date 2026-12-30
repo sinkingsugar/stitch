@@ -85,6 +85,7 @@ export function ShareDialog({ t }: { t: ThreadItem }) {
           <AnswerNote />
           {s.held && <p class="sstate held">Teammates’ messages wait: {s.held}</p>}
           {s.unshared && <p class="sstate held">{s.unshared[0]!.toUpperCase() + s.unshared.slice(1)}.</p>}
+          {s.recalled && <p class="sstate held">Your memory was recalled in this chat before you shared it. Your agent still has it in view and may repeat it. For a clean start, share a new chat instead.</p>}
           <div class="btns"><button class="danger" disabled={busy} onClick={() => void run(() => P.stopSharing(idsOf(t)))}>Stop sharing</button></div>
         </>
       )}

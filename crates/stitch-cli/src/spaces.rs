@@ -856,6 +856,12 @@ pub(crate) async fn run(
         );
       }
       println!("Your memory is not searched from it. To stop: stitch space close {thread}");
+      if t.sharing.is_some_and(|s| s.recalled) {
+        println!(
+          "Note: your memory was recalled in it before now. Your agent still has that in view and \
+           may repeat it: for a clean start, open a new thread instead."
+        );
+      }
     }
     SpaceCommand::Answer { thread, on } => {
       let t: OpenThread = ask(

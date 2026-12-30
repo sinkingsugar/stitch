@@ -269,6 +269,12 @@ impl World {
 
   /// The one thread there is here.
   fn thread(&self) -> String {
+    let mut ids = self.threads();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    ids.remove(0)
+  }
+
+  fn threads(&self) -> Vec<String> {
     let home = self.data.join("home");
     let mut ids: Vec<String> = Vec::new();
     let mut dirs = vec![home];
@@ -286,8 +292,7 @@ impl World {
     }
     ids.sort();
     ids.dedup();
-    assert_eq!(ids.len(), 1, "{ids:?}");
-    ids.remove(0)
+    ids
   }
 }
 
@@ -727,6 +732,7 @@ async fn a_teammate_writes_in_an_open_thread_and_starts_nothing() {
     answers: false,
     held: None,
     unshared: None,
+    recalled: false,
   };
   assert_eq!(opened.sharing, Some(on.clone()));
   let r = open_with(&mut bea, 0).await;
@@ -1509,4 +1515,13 @@ async fn a_participant_of_an_open_room_recalls_none_of_its_users_memory() {
       ("ada", true, "Nobody here knows it.")
     ]
   );
+  assert!(!sharing(&mut ada).await.unwrap().recalled);
+  // The chat it was recalled in says so when it is opened.
+  let private = one
+    .threads()
+    .into_iter()
+    .find(|t| one.told(t, "It is the one you said") > 0)
+    .expect("the chat that recalled");
+  let opened = open(&mut ada, &private, false).await;
+  assert!(opened.sharing.unwrap().recalled);
 }

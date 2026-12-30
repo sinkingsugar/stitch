@@ -79,6 +79,9 @@ pub(super) struct Shown {
   /// Why something said in it was not given, until the next that is.
   #[serde(default)]
   unshared: Option<String>,
+  /// `Sharing::recalled`.
+  #[serde(default)]
+  recalled: bool,
   /// Closed: nothing more is given. What was, stays.
   #[serde(default)]
   pub(super) closed: bool,
@@ -122,6 +125,10 @@ pub struct Sharing {
   /// until something more of it is given.
   #[serde(default)]
   pub unshared: Option<String>,
+  /// The user's memory was recalled in it before it was opened: the agent
+  /// still reads that, and may say it.
+  #[serde(default)]
+  pub recalled: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -158,6 +165,8 @@ fn lineage(s: &Shared, thread: &RecordId) -> Vec<RecordId> {
 
 /// The field of the `set` that says which space a thread is open to.
 const FIELD: &str = "open_space";
+/// Threads spawned one from another looked up through, at most.
+const MAX_SPAWNED: usize = 32;
 
 fn space_id(hex: &str) -> Option<SpaceId> {
   let bytes = data_encoding::HEXLOWER.decode(hex.as_bytes()).ok()?;
@@ -226,12 +235,27 @@ fn open_itself(s: &Shared, thread: &RecordId) -> Option<SpaceId> {
 
 /// Which space `thread` is open to now, if any: private memory stays out of
 /// it, since what it says goes to others. A room's participant is as its
-/// room, where its replies go.
+/// room, where its replies go; and a thread spawned from one that is open
+/// as that one, which reads its report. (Nothing of a spawned thread is
+/// itself given.)
 pub(crate) fn open_space(s: &Shared, thread: &RecordId) -> Option<SpaceId> {
-  open_itself(s, thread).or_else(|| {
-    let (room, _) = crate::rooms::room_of(s, thread)?;
-    open_itself(s, &room)
-  })
+  let mut at = thread.clone();
+  let mut seen = std::collections::HashSet::new();
+  while seen.len() < MAX_SPAWNED && seen.insert(at.clone()) {
+    let open = open_itself(s, &at).or_else(|| {
+      let (room, _) = crate::rooms::room_of(s, &at)?;
+      open_itself(s, &room)
+    });
+    if open.is_some() {
+      return open;
+    }
+    let chain = lineage(s, &at);
+    let index = s.state().index.lock().expect("index lock");
+    at = chain
+      .iter()
+      .find_map(|t| crate::scopes::spawned_by(&index, t))?;
+  }
+  None
 }
 
 /// `open_space` as `ChatInput::open` takes it.
@@ -528,6 +552,7 @@ pub(super) fn share(
   let now = Some(Timestamp::now());
   let said = said_since(s, &chain, None)?.pop();
   let end = said.map(|(t, m)| (t.to_string(), m.id));
+  let recalled = recalled_in(s, &chain)?;
   // From here a turn of it is in the open, on whichever node.
   tell(s, &chain, Some(id))?;
   match known {
@@ -536,6 +561,7 @@ pub(super) fn share(
       list[i].answer = answer;
       list[i].since = Some(super::now());
       list[i].unshared = None;
+      list[i].recalled = recalled;
       // What was said while it was closed stays out.
       if history {
         list[i].before = end;
@@ -552,6 +578,7 @@ pub(super) fn share(
       last: end.clone().filter(|_| !history),
       before: end.filter(|_| history),
       unshared: None,
+      recalled,
       closed: false,
       answer,
       since: None,
@@ -649,10 +676,31 @@ pub(super) fn mine(spaces: &Spaces, dir: &Path) -> Mine {
         answers: t.answer,
         held: held.get(&t.record).filter(|_| !t.closed).cloned(),
         unshared: t.unshared.filter(|_| !t.closed),
+        recalled: t.recalled && !t.closed,
       };
       (t.record, (t.thread, sharing))
     })
     .collect()
+}
+
+/// Whether the user's memory was recalled anywhere in a conversation.
+fn recalled_in(s: &Shared, chain: &[RecordId]) -> Result<bool> {
+  let state = s.state();
+  for thread in chain {
+    let Ok((records, _)) = s.thread_place(thread) else {
+      continue;
+    };
+    let ctx = crate::chat::ChatContext {
+      node: &state.node,
+      root: &records,
+      index: &state.index,
+      blobs: &state.blobs,
+    };
+    if crate::chat::recalled(&ctx, thread)? {
+      return Ok(true);
+    }
+  }
+  Ok(false)
 }
 
 /// What was said in a conversation, in order, each with its thread: from
@@ -1280,6 +1328,27 @@ mod tests {
     drop(open);
     assert_eq!(of_turn(&s, &next), None);
 
+    // A thread spawned from an open one, and one spawned from that, are in
+    // the open: what they find is read there.
+    let spawned = |by: &RecordId| {
+      let d = Draft::new(kinds::THREAD, Author::node(me.clone()))
+        .unwrap()
+        .reference("spawned-by", stitch_records::Ref::to(by.clone()))
+        .unwrap();
+      let id = home.publish(&me, d).unwrap().id;
+      s.state().index.lock().unwrap().refresh(&home).unwrap();
+      id
+    };
+    let child = spawned(&next);
+    let grandchild = spawned(&child);
+    assert_eq!(now(&s, &grandchild), None);
+    tell(&s, &chain, Some(space)).unwrap();
+    assert_eq!(
+      (now(&s, &child), now(&s, &grandchild)),
+      (name.clone(), name.clone())
+    );
+    tell(&s, &chain, None).unwrap();
+
     // One a stop cut goes on as it was, by what it wrote.
     let ctx = crate::chat::ChatContext {
       node: &me,
@@ -1363,6 +1432,7 @@ mod tests {
       last: None,
       before: None,
       unshared: None,
+      recalled: false,
       closed: false,
       answer: false,
       since: None,
@@ -1407,6 +1477,7 @@ mod tests {
       last: last.map(|(t, id)| (t.to_string(), id.to_owned())),
       before,
       unshared: None,
+      recalled: false,
       closed: false,
       answer: false,
       since: None,

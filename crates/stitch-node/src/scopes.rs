@@ -201,6 +201,16 @@ fn parent_of(index: &Index, thread: &RecordId) -> Option<RecordId> {
     .filter(|p| p != thread)
 }
 
+/// The thread that spawned `thread`, if one did.
+pub(crate) fn spawned_by(index: &Index, thread: &RecordId) -> Option<RecordId> {
+  let edges = index.edges_from(thread).ok()?;
+  edges
+    .into_iter()
+    .find(|e| e.rel == "spawned-by")
+    .map(|e| e.dst.id)
+    .filter(|p| p != thread)
+}
+
 /// Threads spawned by (or reporting to) `thread`, oldest first.
 fn children_of(index: &Index, thread: &RecordId) -> Vec<RecordId> {
   let mut out: Vec<(Timestamp, RecordId)> = Vec::new();

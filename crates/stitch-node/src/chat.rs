@@ -1955,6 +1955,17 @@ pub(crate) struct Said {
   pub after: Vec<stitch_space::RecordHash>,
 }
 
+/// Whether the user's memory was recalled in a thread: unasked, or by the
+/// `recall` tool.
+pub(crate) fn recalled(ctx: &ChatContext<'_>, thread: &RecordId) -> Result<bool> {
+  let (segments, _) = chain(ctx, thread)?;
+  Ok(segments.iter().flat_map(|s| &s.events).any(|e| match e {
+    Event::Msg(m) => m.parts.iter().any(|p| matches!(p, Part::Recalled { .. })),
+    Event::ToolCall(c) => c.name == "recall",
+    _ => false,
+  }))
+}
+
 /// What the user typed and what the agent said in a thread, in order, and
 /// nothing else: not what tools printed, what was recalled, a briefing, nor
 /// what another thread, a teammate or the node wrote. An attachment is said, not given.
