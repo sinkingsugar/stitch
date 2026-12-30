@@ -372,9 +372,15 @@ fn same(a: &PlaceFiles, b: &PlaceFiles) -> bool {
 /// Fails when what `of` would answer from cannot be read (it would answer
 /// with less): the place's files here, or its record. Having none is no
 /// failure.
-pub(crate) fn readable(index: &std::sync::Mutex<Index>, dir: Option<&Path>) -> Result<()> {
+pub(crate) fn readable(
+  index: &std::sync::Mutex<Index>,
+  dir: Option<&Path>,
+  kept: &Kept,
+) -> Result<()> {
   if let Some(d) = dir {
-    read(d)?;
+    // As `of` reads them: a settings file that is a link to what is kept
+    // is one that cannot be read.
+    read(d, kept)?;
   }
   let index = index.lock().expect("index lock");
   index.records_shared(kinds::PLACE)?;

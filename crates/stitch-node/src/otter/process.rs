@@ -1538,6 +1538,7 @@ mod tests {
         mode: "sandbox".into(),
         ..Rules::default()
       },
+      starts: None,
       approver: None,
       hazard: None,
       sandbox: Some(sb),

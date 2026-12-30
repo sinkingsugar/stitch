@@ -1955,7 +1955,11 @@ impl Shared {
       (thread, place)
     };
     if place != Place::Global {
-      crate::placeset::readable(&state.index, self.place_dir(&place).as_deref())?;
+      crate::placeset::readable(
+        &state.index,
+        self.place_dir(&place).as_deref(),
+        &self.context_kept(),
+      )?;
     }
     let cwd = self.thread_local_cwd(&thread);
     let start = self.start_dir(&place, cwd.as_deref(), Some(&thread));
