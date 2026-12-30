@@ -598,6 +598,10 @@ pub(super) fn share(
 pub(super) fn close(s: &Arc<Shared>, thread: &str) -> Result<()> {
   let id: RecordId = thread.parse()?;
   let chain = lineage(s, &id);
+  // Held from what is told to what is written here: the follower, who
+  // closes here what was told closed (`agree`), would come in between, and
+  // this find nothing left to close.
+  let one = s.spaces.publishing.lock().expect("publishing lock");
   let open = matches!(told(s, &chain), Some((Some(_), _)));
   if open {
     tell(s, &chain, None)?;
@@ -605,7 +609,7 @@ pub(super) fn close(s: &Arc<Shared>, thread: &str) -> Result<()> {
   if open && opened_here(s, &chain).is_none() {
     return Ok(());
   }
-  change(s, thread, |t| t.closed = true).map(drop)
+  change_held(s, &chain, &one, |t| t.closed = true).map(drop)
 }
 
 /// The directory of the space this node gives a conversation to.
@@ -631,9 +635,18 @@ fn change(
   thread: &str,
   f: impl FnOnce(&mut Shown),
 ) -> Result<(stitch_space::SpaceId, RecordHash)> {
-  let thread: RecordId = thread.parse()?;
-  let chain = lineage(s, &thread);
-  let _one = s.spaces.publishing.lock().expect("publishing lock");
+  let chain = lineage(s, &thread.parse()?);
+  let one = s.spaces.publishing.lock().expect("publishing lock");
+  change_held(s, &chain, &one, f)
+}
+
+/// `change`, for who holds the publishing lock.
+fn change_held(
+  s: &Arc<Shared>,
+  chain: &[RecordId],
+  _one: &std::sync::MutexGuard<'_, ()>,
+  f: impl FnOnce(&mut Shown),
+) -> Result<(stitch_space::SpaceId, RecordHash)> {
   let root = root(s);
   for (id, _) in all(&root)? {
     let dir = root.join(id.to_string());
@@ -649,7 +662,7 @@ fn change(
       return Ok((id, record));
     }
   }
-  if let Some((Some(_), node)) = told(s, &chain) {
+  if let Some((Some(_), node)) = told(s, chain) {
     return refuse(format!(
       "that thread is open to a space from your node {node}: change how it is shared there"
     ));
@@ -890,6 +903,17 @@ fn stamp(s: &Arc<Shared>, thread: &str) -> Option<Stamp> {
   Some((now.to_string(), segments, written))
 }
 
+/// At the node's start, before it serves anyone: which threads are open. A
+/// request that came first would find none, and one opened again then would
+/// pass over what was not given yet.
+pub(super) fn load(s: &Shared) {
+  let root = root(s);
+  for (id, _) in all(&root).unwrap_or_default() {
+    let dir = root.join(id.to_string());
+    remember(&s.spaces, &dir, &shown(&dir));
+  }
+}
+
 /// Starts the follower, once.
 pub(super) fn start(s: &Arc<Shared>) {
   use std::sync::atomic::Ordering;
@@ -904,13 +928,6 @@ pub(super) fn start(s: &Arc<Shared>) {
 async fn follow(s: Weak<Shared>) {
   let mut seen: HashMap<String, Stamp> = HashMap::new();
   let mut hearing = say::Hearing::default();
-  if let Some(s) = s.upgrade() {
-    let root = root(&s);
-    for (id, _) in all(&root).unwrap_or_default() {
-      let dir = root.join(id.to_string());
-      remember(&s.spaces, &dir, &shown(&dir));
-    }
-  }
   loop {
     let Some(now) = s.upgrade() else { return };
     #[cfg(test)]
@@ -1446,6 +1463,74 @@ mod tests {
     tokio::time::sleep(LOOK * 4).await;
     assert_eq!(looks(), before);
     drop(node);
+  }
+
+  /// A space's directory as this node keeps it, `thread` open to it.
+  fn kept_open(s: &Shared, space: SpaceId, thread: &RecordId) -> std::path::PathBuf {
+    let dir = root(s).join(space.to_string());
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    write_json(&dir.join("local/space.json"), &json!({"name": "team"})).unwrap();
+    let one = json!([{
+      "thread": thread.to_string(), "record": vec![0; 32], "title": "",
+      "upto": null, "last": null,
+    }]);
+    write_json(&file(&dir), &one).unwrap();
+    dir
+  }
+
+  /// The threads open to a space are known as soon as the node started, not
+  /// once something in the background has read them: one opened again
+  /// meanwhile would skip what was not given yet.
+  #[tokio::test]
+  async fn what_is_open_is_known_from_the_start() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (_node, s, _) = quiet_node(dir.path()).await;
+    let thread: RecordId = "2026-10-31T080000Z-home-aaaa".parse().unwrap();
+    let at = kept_open(&s, SpaceId([7; 32]), &thread);
+    s.spaces.following.store(false, Ordering::SeqCst);
+    // Nothing else runs until this test waits.
+    crate::spaces::start(&s);
+    assert_eq!(opened_here(&s, &[thread]), Some(at));
+  }
+
+  /// Closing a thread tells the user's nodes, and the follower closes here
+  /// what they were told is closed: whichever is first, it is closed, and
+  /// the user is not told that it was not open.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_thread_closed_as_the_follower_looks_is_closed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use stitch_records::{Author, Draft, kinds};
+    let dir = tempfile::tempdir().unwrap();
+    let (_node, s, home) = quiet_node(dir.path()).await;
+    let me = s.state().node.clone();
+    let d = Draft::new(kinds::THREAD, Author::user(me.clone())).unwrap();
+    let thread = home.publish(&me, d).unwrap().id;
+    s.state().index.lock().unwrap().refresh(&home).unwrap();
+    let space = SpaceId([7; 32]);
+    let done = Arc::new(AtomicBool::new(false));
+    let looking = {
+      let (s, thread, done) = (s.clone(), thread.to_string(), done.clone());
+      std::thread::spawn(move || {
+        while !done.load(Ordering::SeqCst) {
+          agree(&s, &thread).unwrap();
+        }
+      })
+    };
+    let mut failed = Vec::new();
+    for _ in 0..50 {
+      tell(&s, std::slice::from_ref(&thread), Some(space)).unwrap();
+      let at = kept_open(&s, space, &thread);
+      remember(&s.spaces, &at, &shown(&at));
+      if let Err(e) = close(&s, thread.as_str()) {
+        failed.push(e.to_string());
+      }
+      assert!(shown(&at)[0].closed);
+      assert_eq!(opened_here(&s, std::slice::from_ref(&thread)), None);
+    }
+    done.store(true, Ordering::SeqCst);
+    looking.join().unwrap();
+    assert!(failed.is_empty(), "{} of 50: {}", failed.len(), failed[0]);
   }
 
   #[test]

@@ -1015,6 +1015,7 @@ pub(crate) fn start(s: &Arc<Shared>) {
   if cfg!(mobile) && !any() {
     return;
   }
+  open::load(s);
   tokio::spawn(net::start(s.spaces.clone(), place));
   open::start(s);
 }

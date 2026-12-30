@@ -783,6 +783,15 @@ async fn a_teammate_writes_in_an_open_thread_and_starts_nothing() {
     assert_eq!(store.record(&mine).unwrap().unwrap().0.after, vec![hers]);
   }
   let mut ada = one.start().await;
+  // Known to be open from the node's first moment.
+  let again = SpaceOp::Open {
+    space: SPACE.into(),
+    thread: thread.clone(),
+    history: false,
+    answer: false,
+  };
+  let e = refused(&mut ada, again).await;
+  assert!(e.contains("open to a space already"), "{e}");
   let mut bea = reunite(&mut ada, &two).await;
 
   // Refused: her own thread, what is no conversation, nothing said.
