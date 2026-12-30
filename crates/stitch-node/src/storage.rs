@@ -159,6 +159,14 @@ impl Allocation {
     if !known {
       return "unknown-owner";
     }
+    if let Some(d) = &self.managed {
+      if d.operation.is_some() {
+        return "operation-held";
+      }
+      if d.measured.is_none() && matches!(self.activity, Activity::Idle(_)) {
+        return "unknown-size";
+      }
+    }
     let since = match self.activity {
       Activity::Leased => return "leased",
       Activity::Idle(t) if t <= at => t,

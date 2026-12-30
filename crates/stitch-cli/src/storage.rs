@@ -5,6 +5,26 @@ mod tests;
 #[derive(clap::Subcommand, serde::Serialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub(super) enum Action {
+  /// User only: verify a new copy below an existing absolute mounted root.
+  Archive {
+    id: String,
+    #[arg(long)]
+    root: std::path::PathBuf,
+  },
+  /// User only: verify and restore the current receipt into a new absolute directory.
+  Restore {
+    id: String,
+    #[arg(long)]
+    to: std::path::PathBuf,
+  },
+  /// User only: recover a disconnected lease or interrupted operation after checking all users.
+  Recover {
+    id: String,
+    #[arg(long)]
+    revision: u64,
+    #[arg(long, required = true)]
+    attest_idle: bool,
+  },
   /// Run a cooperative foreground command with a real, private STITCH_STORAGE_DIR.
   Run {
     id: String,
@@ -54,7 +74,7 @@ pub(super) enum Action {
 // catches ordinary descendants even after setsid; the group catches those that
 // close extra descriptors. Neither proves containment for daemonizing programs.
 #[allow(unsafe_code)]
-fn foreground(argv: &[String], path: &str) -> Result<std::process::ExitStatus> {
+async fn foreground(argv: &[String], path: &str) -> Result<std::process::ExitStatus> {
   use std::io::Read;
   use std::os::fd::AsRawFd;
   use std::os::unix::{net::UnixStream, process::CommandExt};
@@ -75,12 +95,33 @@ fn foreground(argv: &[String], path: &str) -> Result<std::process::ExitStatus> {
       Ok(())
     });
   }
+  use tokio::signal::unix::{SignalKind, signal};
+  let mut interrupt = signal(SignalKind::interrupt())?;
+  let mut terminate = signal(SignalKind::terminate())?;
   let mut child = command.spawn()?;
   drop(guard);
   let group = i32::try_from(child.id())?;
-  let status = child.wait()?;
+  let mut interrupted = false;
+  let status = loop {
+    if let Some(status) = child.try_wait()? {
+      break status;
+    }
+    let sig = tokio::select! {
+      _=interrupt.recv()=>libc::SIGINT,
+      _=terminate.recv()=>libc::SIGTERM,
+      _=tokio::time::sleep(std::time::Duration::from_millis(50))=>continue,
+    };
+    interrupted = true;
+    // SAFETY: the unreaped child pins its group ID. Never signal our own group.
+    if group > 1 {
+      unsafe {
+        libc::kill(-group, sig);
+      }
+    }
+  };
   // SAFETY: signal zero probes the child's private process group, sends nothing.
-  if status.code().is_none()
+  if interrupted
+    || status.code().is_none()
     || !matches!(probe.read(&mut [0]), Ok(0))
     || group <= 1
     || unsafe { libc::kill(-group, 0) } != -1
@@ -117,7 +158,7 @@ pub(super) fn run(cli: &Cli, action: &Action) -> Result<()> {
     let start =
       rpc(serde_json::json!({"action":"start","id":id,"owner":owner,"ask_below":ask_below}))?;
     let path = start["path"].as_str().ok_or("missing managed directory")?;
-    let status = foreground(command, path)?;
+    let status = rt.block_on(foreground(command, path))?;
     let report = rpc(serde_json::json!({"action":"complete"}))?;
     eprintln!("storage: {report}");
     if !status.success() {

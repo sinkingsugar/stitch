@@ -598,6 +598,7 @@ pub(crate) struct Shared {
   /// Events from outside programs, their asks and the wakes gathering
   /// (docs/events.md).
   pub(crate) events: crate::events::Events,
+  pub(crate) storage_busy: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
   /// Loose ends: whether their pass runs (design §2.10).
   pub(crate) loose_ends: crate::loose::LooseEnds,
   /// Decisions: the service's cache (design §2.29).
@@ -707,6 +708,9 @@ impl Shared {
   /// commands running in shells.
   async fn busy_parts(&self) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::new();
+    if !self.storage_busy.lock().expect("storage busy").is_empty() {
+      out.push("managed storage in use".into());
+    }
     // Chats waiting on a held loop that has their message: written, and
     // answered once the loop resumes. They would wait for nothing.
     let followers = {
@@ -3914,6 +3918,7 @@ async fn start_inner(
     apps: Default::default(),
     schedules: Default::default(),
     events: Default::default(),
+    storage_busy: Default::default(),
     loose_ends: Default::default(),
     decide: Default::default(),
     digests: Default::default(),

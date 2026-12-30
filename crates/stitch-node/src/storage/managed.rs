@@ -2,8 +2,31 @@
 //! timeout, PID lookup or restart can turn its lease into idle.
 use super::*;
 use rustix::fs::{self as at, AtFlags, Mode, OFlags};
+use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
+mod archive;
+
+struct Busy(Arc<std::sync::Mutex<HashSet<String>>>, String);
+impl Busy {
+  fn claim(s: &Shared, id: &str) -> Result<Self> {
+    if !s
+      .storage_busy
+      .lock()
+      .expect("storage busy")
+      .insert(id.into())
+    {
+      return Err("active storage session".into());
+    }
+    Ok(Self(s.storage_busy.clone(), id.into()))
+  }
+}
+impl Drop for Busy {
+  fn drop(&mut self) {
+    self.0.lock().expect("storage busy").remove(&self.1);
+  }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Directory {
@@ -11,7 +34,13 @@ pub(super) struct Directory {
   dev: u64,
   ino: u64,
   last_auto: Option<u64>,
-  measured: Option<u64>,
+  pub(super) measured: Option<u64>,
+  #[serde(default)]
+  marker: String,
+  #[serde(default)]
+  pub(super) operation: Option<String>,
+  #[serde(default)]
+  receipt: Option<archive::Receipt>,
 }
 fn directory_flags() -> OFlags {
   OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY
@@ -21,8 +50,18 @@ impl Directory {
     let name = format!("allocation-{:032x}", rand::random::<u128>());
     let path = data.join(&name);
     fs::DirBuilder::new().mode(0o700).create(&path)?;
-    let m = fs::symlink_metadata(path)?;
+    let marker = format!("{:032x}", rand::random::<u128>());
+    let mut stamp = File::create_new(path.join("identity"))?;
+    stamp.write_all(marker.as_bytes())?;
+    stamp.sync_all()?;
+    fs::DirBuilder::new()
+      .mode(0o700)
+      .create(path.join("payload"))?;
+    let m = fs::symlink_metadata(path.join("payload"))?;
     Ok(Self {
+      marker,
+      operation: None,
+      receipt: None,
       name,
       dev: m.dev(),
       ino: m.ino(),
@@ -43,6 +82,26 @@ impl Directory {
       directory_flags(),
       Mode::empty(),
     )?);
+    let mut marker = String::new();
+    let stamp = File::from(at::openat(
+      &dir,
+      "identity",
+      OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+      Mode::empty(),
+    )?);
+    if !stamp.metadata()?.is_file() {
+      return Err("not an identity file".into());
+    }
+    stamp.take(33).read_to_string(&mut marker)?;
+    if marker.len() != 32 || marker != self.marker {
+      return Err("allocation marker changed".into());
+    }
+    let dir = File::from(at::openat(
+      &dir,
+      "payload",
+      directory_flags(),
+      Mode::empty(),
+    )?);
     let m = dir.metadata()?;
     if (m.dev(), m.ino()) != (self.dev, self.ino) {
       return Err("allocation identity changed".into());
@@ -53,7 +112,7 @@ impl Directory {
 
 // Physical blocks, not logical lengths. Never traverse symlinks, open special
 // files, or cross devices. Unsupported trees stay protected rather than guessed.
-fn measure(dir: &File, depth: u8, left: &mut usize) -> Result<u64> {
+fn measure(dir: &File, depth: u8, left: &mut usize, seen: &mut HashSet<u64>) -> Result<u64> {
   if depth > 96 {
     return Err("allocation too deep".into());
   }
@@ -77,9 +136,10 @@ fn measure(dir: &File, depth: u8, left: &mut usize) -> Result<u64> {
         if meta.dev() != m.dev() || meta.ino() != st.st_ino {
           return Err("tree changed".into());
         }
-        measure(&child, depth + 1, left)?
+        measure(&child, depth + 1, left, seen)?
       }
-      at::FileType::RegularFile if st.st_nlink == 1 => u64::try_from(st.st_blocks)?
+      at::FileType::RegularFile | at::FileType::Symlink if !seen.insert(st.st_ino) => 0,
+      at::FileType::RegularFile | at::FileType::Symlink => u64::try_from(st.st_blocks)?
         .checked_mul(512)
         .ok_or("size overflow")?,
       _ => return Err("links or special files in allocation".into()),
@@ -109,6 +169,7 @@ pub(super) fn reserve(db: &mut Ledger, id: &str, revision: u64, at: u64) -> Resu
 }
 
 struct Run {
+  busy: Busy,
   id: String,
   token: u64,
   dir: Directory,
@@ -125,6 +186,19 @@ enum Command {
     ask_below: Option<u64>,
   },
   Complete,
+  Recover {
+    id: String,
+    revision: u64,
+    attest_idle: bool,
+  },
+  Archive {
+    id: String,
+    root: PathBuf,
+  },
+  Restore {
+    id: String,
+    to: PathBuf,
+  },
 }
 impl Session {
   pub(crate) async fn run(
@@ -140,6 +214,38 @@ impl Session {
       return Err("managed execution requires the local user".into());
     }
     match op {
+      Command::Archive { id, root } => archive::transfer(s, &id, root, false).await,
+      Command::Restore { id, to } => archive::transfer(s, &id, to, true).await,
+      Command::Recover {
+        id,
+        revision,
+        attest_idle,
+      } => {
+        let _busy = Busy::claim(s, &id)?;
+        transaction(&s.data, |db| {
+          let a = db.get_mut(&id).ok_or("unknown allocation")?;
+          authorize(s, caller, &a.owner)?;
+          let d = a.managed.as_mut().ok_or("not managed")?;
+          if !attest_idle
+            || a.revision != revision
+            || (a.activity != Activity::Leased && d.operation.is_none())
+          {
+            return Err("attest idle at the held revision".into());
+          }
+          d.open(&s.data)?;
+          d.operation = None;
+          d.measured = None;
+          d.receipt = None;
+          a.bump()?;
+          a.activity = Activity::Idle(now()?);
+          a.bytes = 0;
+          a.review = None;
+          if a.decision == Decision::Release {
+            a.decision = Decision::Pending;
+          }
+          Ok(json!({"id":id,"revision":a.revision,"status":"unknown-size"}))
+        })
+      }
       Command::Start {
         id,
         owner,
@@ -155,6 +261,7 @@ impl Session {
           return Err("invalid or already running allocation".into());
         }
         authorize(s, caller, &owner)?;
+        let busy = Busy::claim(s, &id)?;
         let run = transaction(&s.data, |db| {
           let a = match db.entry(id.clone()) {
             std::collections::btree_map::Entry::Vacant(v) => v.insert(Allocation {
@@ -169,26 +276,34 @@ impl Session {
             std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
           };
           same_owner(s, &owner.parse()?, &a.owner.parse()?)?;
-          let dir = a
+          let d = a
             .managed
-            .clone()
+            .as_mut()
             .ok_or("cannot adopt a declared allocation")?;
+          if d.operation.is_some() {
+            return Err("interrupted operation; recovery required".into());
+          }
+          d.receipt = None;
+          d.measured = None;
+          let dir = d.clone();
           dir.open(&s.data)?;
           a.set_activity(Activity::Leased, None)?;
           Ok(Run {
+            busy,
             id,
             token: a.revision,
             dir,
             ask_below,
           })
         })?;
-        let path = s.data.join(&run.dir.name).canonicalize()?;
+        let path = s.data.canonicalize()?.join(&run.dir.name).join("payload");
         let response = json!({"path":path,"id":run.id});
         self.0 = Some(run);
         Ok(response)
       }
       Command::Complete => {
         let Run {
+          busy: _busy,
           id,
           token,
           dir,
@@ -199,7 +314,7 @@ impl Session {
         let (bytes, available) = tokio::task::spawn_blocking(move || -> Result<_> {
           let mut budget = 1_000_000;
           Ok((
-            measure(&root, 0, &mut budget)?,
+            measure(&root, 0, &mut budget, &mut HashSet::new()).ok(),
             crate::transfer::available_disk_space(&path),
           ))
         })
@@ -213,8 +328,8 @@ impl Session {
           dir.open(&s.data)?;
           let at = now()?;
           a.set_activity(Activity::Idle(at), Some(token))?;
-          a.bytes = bytes;
-          a.managed.as_mut().expect("checked").measured = Some(at);
+          a.bytes = bytes.unwrap_or(0);
+          a.managed.as_mut().expect("checked").measured = bytes.map(|_| at);
           Ok(a.revision)
         })?;
         let pressure = ask_below

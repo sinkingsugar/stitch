@@ -587,6 +587,9 @@ Opt-in storage accounting and dry-run decisions. Never moves or deletes data
 Usage: stitch storage [OPTIONS] <COMMAND>
 
 Commands:
+  archive   User only: verify a new copy below an existing absolute mounted root
+  restore   User only: verify and restore the current receipt into a new absolute directory
+  recover   User only: recover a disconnected lease or interrupted operation after checking all users
   run       Run a cooperative foreground command with a real, private STITCH_STORAGE_DIR
   register  Declare an opaque allocation, initially protected (unknown activity)
   lease     Acquire an exclusive, non-expiring lease. Prints the token needed by idle
@@ -600,6 +603,60 @@ Options:
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
+```
+
+#### `stitch storage archive`
+
+```text
+User only: verify a new copy below an existing absolute mounted root
+
+Usage: stitch storage archive [OPTIONS] --root <ROOT> <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch storage restore`
+
+```text
+User only: verify and restore the current receipt into a new absolute directory
+
+Usage: stitch storage restore [OPTIONS] --to <TO> <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --to <TO>
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch storage recover`
+
+```text
+User only: recover a disconnected lease or interrupted operation after checking all users
+
+Usage: stitch storage recover [OPTIONS] --revision <REVISION> --attest-idle <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --data <DATA>          The node's data directory [env: STITCH_DATA]
+      --revision <REVISION>
+      --attest-idle
+      --root <ROOT>          The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>          Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help                 Print help
 ```
 
 #### `stitch storage run`
