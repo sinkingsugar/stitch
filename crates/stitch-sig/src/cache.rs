@@ -11,6 +11,7 @@ pub struct Cache {
   order: VecDeque<[u8; 32]>,
   capacity: usize,
   /// Successful checks made since `take_fresh`, for whoever keeps them.
+  /// At most `capacity` of them: not everyone takes them.
   fresh: Vec<[u8; 32]>,
   /// A scratch cache's base: read through (only what it verified), never
   /// written; what the scratch verified joins it only through `absorb`
@@ -145,9 +146,43 @@ impl Cache {
     }
     let v = bundle.verify(domain, body, sig);
     self.insert(key, v);
-    if v && self.capacity > 0 {
+    // Bounded as the memo is: a holder that never takes them (a node's
+    // authentication cache) must not grow by a key per check for ever.
+    // One left out is only verified again at the next opening.
+    if v && self.fresh.len() < self.capacity {
       self.fresh.push(key);
     }
     v
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::keys::SecretBundle;
+
+  /// A cache nobody takes the fresh checks of (a node's authentication
+  /// cache) keeps no more of them than its capacity.
+  #[test]
+  fn fresh_checks_nobody_takes_stay_within_the_capacity() {
+    let key = SecretBundle::generate();
+    let public = key.public();
+    let mut cache = Cache::with_capacity(3);
+    for i in 0..8u8 {
+      let body = [i];
+      let sig = key.sign("stitch/test/1", &body);
+      assert!(cache.verify(public, "stitch/test/1", &body, &sig));
+    }
+    assert_eq!(cache.fresh(), 3);
+    // Taken, there is room again.
+    assert_eq!(cache.take_fresh().len(), 3);
+    let sig = key.sign("stitch/test/1", b"more");
+    assert!(cache.verify(public, "stitch/test/1", b"more", &sig));
+    assert_eq!(cache.fresh(), 1);
+    // A cache that remembers nothing collects nothing.
+    let mut none = Cache::with_capacity(0);
+    let sig = key.sign("stitch/test/1", b"x");
+    assert!(none.verify(public, "stitch/test/1", b"x", &sig));
+    assert_eq!(none.fresh(), 0);
   }
 }
