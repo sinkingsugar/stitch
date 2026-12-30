@@ -293,6 +293,9 @@ async fn one_removed_while_away_gets_nothing_new_and_the_rest_keep_what_they_wro
   found(&mut ada).await;
   admit(&mut ada, &mut bea, "bea").await;
   admit(&mut ada, &mut cyd, "cyd").await;
+  // Bea publishes what she previewed: were cyd's admission to reach her
+  // between the two, the node would rightly ask her to preview again.
+  sees(&mut bea, |s| s.members.len() == 3).await;
   publish(&mut bea, "The timer dangles, says bea")
     .await
     .unwrap();
