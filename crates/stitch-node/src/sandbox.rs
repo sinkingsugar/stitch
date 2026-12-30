@@ -70,8 +70,11 @@ const MASKED: &[&str] = &[
   // carries the bearer token of the node's loopback server for another
   // thread's tools.
   "antigravity",
-  // Reserved: the spaces' stores, and sealed threads (not made yet).
+  // The spaces' stores, their members' and devices' keys among them, and
+  // the stores' index, which holds the text of what members wrote.
   "spaces",
+  "spaces-index",
+  // Reserved: sealed threads (not made yet).
   "sealed",
 ];
 
@@ -525,6 +528,7 @@ mod tests {
         "vault.off-1700000000",
         "antigravity",
         "spaces",
+        "spaces-index",
         "sealed",
         // Whether or not signed in yet, and one this build does not know.
         "oauth-anthropic.json",
@@ -622,6 +626,7 @@ mod tests {
       "data/home/../identity/bundle.key",
       "data/credentials.toml",
       "data/spaces/x/log",
+      "data/spaces-index/x/index.sqlite",
     ] {
       assert!(kept.refuses(&root.join(path)).is_some(), "{path}");
     }
