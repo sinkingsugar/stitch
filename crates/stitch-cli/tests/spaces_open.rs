@@ -1441,11 +1441,19 @@ async fn one_who_hears_of_their_removal_has_their_threads_closed() {
     }
   }
   let mut bea = two.start().await;
+  let list = two.space().join("local/open.json");
   let start = Instant::now();
-  while sharing(&mut bea).await.unwrap().open {
-    assert!(start.elapsed() < Duration::from_secs(20), "still open");
+  loop {
+    let l: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+    if l[0]["closed"] == json!(true) {
+      break;
+    }
+    assert!(start.elapsed() < Duration::from_secs(20), "still open: {l}");
     tokio::time::sleep(Duration::from_millis(200)).await;
   }
+  // Nor do her other nodes take it for open: nothing is left to close.
+  let e = refused(&mut bea, SpaceOp::Close { thread }).await;
+  assert!(e.contains("not open"), "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
