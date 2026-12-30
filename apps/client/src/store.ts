@@ -111,6 +111,9 @@ export const turn = signal<{ phase: Phase; since: number } | null>(null);
 /** Where the open thread's turns stand on the node, as it says when followed
  * and on each change (none: not said yet, or a node from before it). */
 export const turnStatus = signal<TurnStatus | null>(null);
+/** The thread whose turn was running when the connection was lost: its
+ * `Ended` may have gone with it (a node restart). */
+let cutOff: string | null = null;
 /** A new thread being created: its first message, shown pending until the node names the thread. */
 export const creating = signal<{ text: string; images: Staged[]; scopes?: StagedScope[] } | null>(null);
 /** Where the next new thread goes (`PlaceInfo.key`; none: global). */
@@ -222,6 +225,7 @@ export function init(a: Api) {
   }
   a.onState((s) => {
     connState.value = s;
+    if (s !== "open" && turn.peek()) cutOff = selected.peek();
     if (s === "open") {
       // Also after a reconnect: what happened meanwhile is read again (with
       // deltas, the node sends the list whole itself).
@@ -235,6 +239,18 @@ export function init(a: Api) {
   // things go quiet (500 ms, at most 2 s), itself one in flight and one queued.
   effect(() => { void current.value; void atEnd.value; void focused.value; void entries.value; void homeView.value; considerRead(); });
   a.onThreadsChanged(debounced(() => { void refresh(); void refreshLive(); changeTick.value++; }));
+  // A thread another node runs streams nothing here: what it wrote arrives by
+  // sync, so the open transcript is read again when its row moves. Not under a
+  // turn streaming from there (a message typed here): its end reads it.
+  let seen: { id: string; at: string } | null = null;
+  effect(() => {
+    const t = current.value;
+    const here = attention.value?.node;
+    if (!t || !here || t.node === here) { seen = null; return; }
+    const at = `${t.state} ${t.last_step}`;
+    if (seen?.id === t.id && seen.at !== at && !turn.peek()) reloadSoon();
+    seen = { id: t.id, at };
+  });
 }
 
 /** The list's version as last applied (`list` frames, `deltas.ts`). */
@@ -506,6 +522,7 @@ export async function select(id: string, asWas = false, how: "push" | "replace" 
   lastOpen.value = id;
   turn.value = null;
   turnStatus.value = null;
+  cutOff = null;
   speaking.value = null;
   { const r = threads.value.find((x) => x.id === id); room.value = r ? roomOfRow(r) : null; }
   homeView.value = false;
@@ -524,7 +541,7 @@ export async function select(id: string, asWas = false, how: "push" | "replace" 
   }
   unfollow = api.follow(id, (f) => {
     if ("gap" in f) reloadSoon();
-    else if ("turn" in f) { if (selected.value === id) turnStatus.value = f.turn; }
+    else if ("turn" in f) { if (selected.value === id) stands(id, f.turn); }
     else apply(id, f.event);
   });
   return opened;
@@ -613,6 +630,15 @@ export async function reveal(match: (e: Entry) => boolean, route = nav.peek()): 
     if (!(await loadEarlier())) break;
   }
   return nav.peek() === route && entries.peek().some(match);
+}
+
+/** Where the open thread's turns stand, as the node says. Said after a lost
+ * connection, none running: the turn shown here is over. */
+function stands(id: string, status: TurnStatus) {
+  turnStatus.value = status;
+  if (cutOff !== id) return;
+  cutOff = null;
+  if (turn.value && !status.running && !status.queued) apply(id, "Ended");
 }
 
 export function apply(id: string, e: LiveEvent) {

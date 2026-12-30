@@ -2369,7 +2369,9 @@ fn messages(s: &Arc<Shared>, first: &RecordId, after: i64) -> Response {
 /// text}` (why, as `crate::failed` says it; a declined reply is one too,
 /// `chat::refusal_shown`); a room's note (a
 /// participant's question settled, design §2.27) `{n, kind: "note", at,
-/// text}`. `n`
+/// text}`; a turn cut by a stop of the node or its app (not the user's:
+/// `chat::SUSPENDED`) the same with `suspended: true` (the client offers
+/// to continue). `n`
 /// numbers the lineage's events; `after` skips those up to it; `next` is
 /// what to ask from next. A fork's entries start with what it inherits
 /// (`inherited: true`: its source's messages as the fork takes them, a
@@ -2757,6 +2759,21 @@ pub(crate) fn transcript(s: &Arc<Shared>, thread: &RecordId, window: Window) -> 
           "kind": "failed",
           "at": v.get("at").and_then(Value::as_str).unwrap_or_default(),
           "text": crate::chat::refusal_shown(e).unwrap_or_default(),
+        }));
+      }
+      // A turn cut by a stop of the node, not of the user's: why it ends
+      // there. A note, so a client from before it shows the text.
+      Event::Other(v)
+        if v.get("t").and_then(Value::as_str) == Some("interrupted")
+          && v.get("why").and_then(Value::as_str) == Some(crate::chat::SUSPENDED) =>
+      {
+        out.push(json!({
+          "n": n,
+          "inherited": inherited.contains(&n),
+          "kind": "note",
+          "at": v.get("at").and_then(Value::as_str).unwrap_or_default(),
+          "suspended": true,
+          "text": "Stitch restarted or was stopped before this turn finished.",
         }));
       }
       _ => {}
