@@ -15,6 +15,8 @@
 //! - `store`: a space on disk: what is held, each thing proven before it
 //!   is stored; the view as a cache; an index to search; what to fetch
 //!   within this node's limits. No network.
+//! - `change`: what changes who is in it (a removal, the admins, leaving),
+//!   planned to be shown before it is signed.
 //! - `write`: what signs a space: statements with their fields and pins
 //!   as the rules read them, the next header of a log, its checkpoint.
 //!
@@ -28,6 +30,7 @@
 //! types are this crate's, and the node's store is not reachable from it
 //! (`tests/graph.rs`).
 
+pub mod change;
 pub mod content;
 pub mod engine;
 pub mod envelope;
@@ -38,6 +41,7 @@ pub mod trust;
 pub mod view;
 pub mod write;
 
+pub use change::RosterChange;
 pub use content::{Attachment, Post};
 pub use engine::Changes;
 pub use envelope::{

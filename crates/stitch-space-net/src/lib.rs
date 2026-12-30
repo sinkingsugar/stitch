@@ -58,6 +58,10 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The code a connection is closed with when its member is out of the
+/// space.
+pub(crate) const REVOKED: u32 = 5;
+
 /// One space registered on this node's `SpaceManager`.
 pub struct SpaceEntry {
   pub store: Store,
@@ -245,7 +249,7 @@ impl SpaceManager {
       }
     }
     for conn in to_close {
-      conn.close(5u32.into(), b"revoked");
+      conn.close(REVOKED.into(), b"revoked");
     }
   }
 

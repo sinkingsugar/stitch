@@ -19,7 +19,7 @@ use tokio::time::timeout;
 use crate::auth::{HANDSHAKE_TIME, PeerAuth, auth_initiator, auth_responder};
 use crate::join::{JoinConfirmer, JoinedSpace, handle_join, join_space_with_confirm};
 use crate::pq::shared_crypto_provider;
-use crate::sync::{SyncReport, serve_sync_stream, sweep_tips_from_peer, sync_with_peer};
+use crate::sync::{SyncReport, serve_sync_stream, sweep_tips_from_peer, sync_with_peer, tell_peer};
 use crate::wire::{EndpointHint, SPACE_ALPN_1, SPACE_JOIN_ALPN_1, SpaceInvite};
 use crate::{Error, Result, SpaceManager};
 
@@ -294,6 +294,21 @@ impl SpacesEndpoint {
     self.manager.unregister_connection(&auth, &conn);
     conn.close(0u32.into(), b"tips done");
     pins
+  }
+
+  /// Hands `statements` (this member's departure) to a peer: whether they
+  /// ended this member's access there (`sync::tell_peer`).
+  pub async fn tell(
+    &self,
+    space: stitch_space::SpaceId,
+    peer_addr: EndpointAddr,
+    statements: Vec<stitch_space::Signed>,
+  ) -> Result<bool> {
+    let (conn, auth) = self.connect_space(space, peer_addr).await?;
+    let told = tell_peer(&conn, statements).await;
+    self.manager.unregister_connection(&auth, &conn);
+    conn.close(0u32.into(), b"told");
+    told
   }
 
   pub async fn shutdown(self) {

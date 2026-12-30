@@ -53,7 +53,7 @@ use crate::envelope::{Checkpoint, decode_exact};
 use crate::ids::{LogId, MemberId, RecordHash, SpaceId};
 use crate::statement::{
   Admission, Authority, Body, Delegation, Departure, DeviceRevocation, Kind, MAX_STATEMENT,
-  MemberKind, Pins, ReissuedBatch, Removal, Route, Signed, VERSION,
+  MemberKind, Pins, ReissuedBatch, ReissuedMember, Removal, Route, Signed, Source, VERSION,
 };
 use crate::statement::{DOMAIN, ENDORSEMENT, signed_bytes};
 
@@ -227,6 +227,19 @@ impl Log {
   }
 }
 
+/// By what a member is in the space: their candidate admissions, taken
+/// together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Grant {
+  /// Who signed them.
+  by: BTreeSet<KeyId>,
+  kind: u8,
+  roles: u32,
+  seq: u64,
+  /// The admission first made.
+  source: Source,
+}
+
 /// What a log's entries are judged by, acts aside (`SpaceRoster::basis`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Basis {
@@ -279,9 +292,50 @@ pub struct SpaceRoster {
   counted: BTreeMap<Hash, BTreeSet<KeyId>>,
   signers: BTreeMap<KeyId, MemberId>,
   history: History,
+  grants: BTreeMap<MemberId, Grant>,
 }
 
 impl SpaceRoster {
+  /// The admins any current head lists: `admins`, and those a fork leaves
+  /// out.
+  pub fn listed_admins(&self) -> BTreeSet<MemberId> {
+    self
+      .heads
+      .iter()
+      .filter_map(|h| self.admins_at(h))
+      .flatten()
+      .copied()
+      .collect()
+  }
+
+  /// The members an entry listing `admins` has to re-issue, or they would
+  /// not be active under it: those no admin of it admitted, and those with
+  /// more than one admission standing.
+  pub fn to_carry(&self, admins: &BTreeSet<MemberId>) -> Vec<ReissuedMember> {
+    let keys: BTreeSet<KeyId> = admins
+      .iter()
+      .filter_map(|m| self.members.get(m))
+      .map(|m| m.key.key_id())
+      .collect();
+    self
+      .members
+      .iter()
+      .filter(|(_, m)| m.status == Status::Member)
+      .filter_map(|(id, m)| Some((id, m, self.grants.get(id)?)))
+      .filter(|(_, m, g)| m.conflict || g.by.is_disjoint(&keys))
+      .map(|(id, m, g)| ReissuedMember {
+        member: *id,
+        name: m.name.clone(),
+        initial_bundle: m.key.clone(),
+        seq: g.seq,
+        can_act: m.can_act,
+        kind: g.kind,
+        roles: g.roles,
+        source: Some(g.source),
+      })
+      .collect()
+  }
+
   pub fn forked(&self) -> bool {
     self.heads.len() > 1
   }
@@ -1360,6 +1414,7 @@ pub fn evaluate_with<'s>(
     by_member.entry(*m).or_default().push((*a, *s, c, g));
   }
   let mut members = BTreeMap::new();
+  let mut grants = BTreeMap::new();
   let none = Vec::new();
   let no_res = Vec::new();
   let chain = &chain;
@@ -1458,6 +1513,31 @@ pub fn evaluate_with<'s>(
       .iter()
       .fold(u32::MAX, |r, (_, _, c, _)| r & c.roles);
     let kind = MemberKind::of(candidates.first().map_or(0, |(_, _, c, _)| c.kind), roles);
+    let first = candidates
+      .iter()
+      .flat_map(|(a, s, _, g)| {
+        g.origins.iter().map(|o| {
+          let (at, seq) = o.source.unwrap_or((*a, *s));
+          Source {
+            authority: chain.entries[at].hash,
+            seq,
+          }
+        })
+      })
+      .min();
+    if let Some(source) = first {
+      let grant = Grant {
+        by: candidates
+          .iter()
+          .flat_map(|(_, _, _, g)| g.origins.iter().map(|o| o.by))
+          .collect(),
+        kind: candidates[0].2.kind,
+        roles,
+        seq: candidates.iter().map(|c| c.1).max().unwrap_or_default(),
+        source,
+      };
+      grants.insert(*member, grant);
+    }
     members.insert(
       *member,
       Member {
@@ -1680,5 +1760,6 @@ pub fn evaluate_with<'s>(
     counted,
     signers,
     history,
+    grants,
   })
 }

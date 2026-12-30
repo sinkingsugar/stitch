@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use stitch_sig::{Cache, DualSignature, Hash, KeyBundle, KeyId};
-use stitch_space::statement::{Admission, Delegation, Departure, DeviceRevocation, Kind, Removal};
+use stitch_space::statement::{
+  Admission, Authority, Delegation, Departure, DeviceRevocation, Kind, Removal,
+};
 use stitch_space::{Limits, LogId, MemberId, Signed, SpaceId, SpaceRoster, evaluate_with};
 use tokio::sync::Semaphore;
 
@@ -321,6 +323,18 @@ fn extract_known_admin_updates(
       }
     }
   }
+  // With an entry, the batch it names: without it, whoever the entry
+  // re-issues would lapse here, and could not bring it.
+  let named: HashSet<Hash> = verified
+    .iter()
+    .filter_map(|s| s.decode::<Authority>().ok()?.reissued)
+    .collect();
+  verified.extend(
+    incoming
+      .iter()
+      .filter(|s| s.kind() == Some(Kind::Batch) && named.contains(&s.hash()))
+      .cloned(),
+  );
   verified
 }
 

@@ -39,7 +39,7 @@ use crate::wire::{
   MAX_HEADERS_BATCH, MAX_PAYLOADS_BATCH, MAX_STATEMENT_PAGES, MAX_SYNC_FRAME, MAX_TIPS_PAGES,
   SyncFrame, paginate_statements, read_frame, statements_fingerprint, write_frame,
 };
-use crate::{Error, Result, SpaceManager};
+use crate::{Error, REVOKED, Result, SpaceManager};
 
 /// Default daily unasked new-payload allowance per member (32 MiB/day,
 /// store §1.3).
@@ -176,12 +176,15 @@ fn classify_store_error(err: StoreError, report: &mut SyncReport) -> Result<()> 
 /// ship before delegations and routes so removals converge even under flood.
 fn statement_priority(s: &Signed) -> u8 {
   match s.kind() {
-    Some(Kind::Authority | Kind::Batch) => 0,
-    Some(Kind::Removal | Kind::Departure) => 1,
-    Some(Kind::Admission) => 2,
-    Some(Kind::Delegation | Kind::DeviceRevocation) => 3,
-    Some(Kind::Route) => 4,
-    None => 5,
+    // A batch after the entry that names it: one that comes before is not
+    // taken, and whom it re-issues would lapse until the next sync.
+    Some(Kind::Authority) => 0,
+    Some(Kind::Batch) => 1,
+    Some(Kind::Removal | Kind::Departure) => 2,
+    Some(Kind::Admission) => 3,
+    Some(Kind::Delegation | Kind::DeviceRevocation) => 4,
+    Some(Kind::Route) => 5,
+    None => 6,
   }
 }
 
@@ -829,6 +832,30 @@ pub async fn fetch_space_blob(
     }
   }
   Ok(Some(buf))
+}
+
+/// Hands `statements` (a departure) to an authenticated peer: whether they
+/// took them and so ended this member's access, which is how it is known.
+/// The peer closes the connection as soon as the member is out
+/// (`SpaceManager::enforce_cutoffs`); one that only answers did not find
+/// the statement to count.
+pub async fn tell_peer(conn: &Connection, statements: Vec<Signed>) -> Result<bool> {
+  let (mut send, mut recv) = conn
+    .open_bi()
+    .await
+    .map_err(|e| Error::Net(format!("open tell stream: {e}")))?;
+  send_statements_paged(&mut send, statements).await?;
+  match read_sync_frame(&mut recv).await {
+    Ok(_) => Ok(false),
+    Err(e) => match tokio::time::timeout(Duration::from_secs(5), conn.closed()).await {
+      Ok(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+        if c.error_code == REVOKED.into() =>
+      {
+        Ok(true)
+      }
+      _ => Err(e),
+    },
+  }
 }
 
 /// Pre-removal tip sweep (§1.5, Finding 12): bounded by `TIPS_SWEEP_TIME` and

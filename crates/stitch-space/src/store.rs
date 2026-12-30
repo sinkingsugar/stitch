@@ -1260,6 +1260,28 @@ impl Store {
     Ok(pins)
   }
 
+  /// Of the contributions held of a member, how many a removal keeping
+  /// what is held (`pins`) leaves, and how many it cuts: those past where
+  /// a log parts, and those waiting for something not here.
+  pub fn kept_and_cut(&self, member: &MemberId) -> Result<(u64, u64)> {
+    let db = self.db();
+    let mut kept = 0i64;
+    for (log, tip) in self.pins(member, false)? {
+      kept += db
+        .prepare_cached(
+          "SELECT count(*) FROM h WHERE member = ?1 AND log = ?2 AND st = 0
+           AND kind BETWEEN 1 AND 63 AND seq <= (SELECT seq FROM h WHERE hash = ?3)",
+        )?
+        .query_row(params![member.0, log.0, tip.0], |r| r.get::<_, i64>(0))?;
+    }
+    let all: i64 = db
+      .prepare_cached(
+        "SELECT count(*) FROM h WHERE member = ?1 AND st < 20 AND kind BETWEEN 1 AND 63",
+      )?
+      .query_row(params![member.0], |r| r.get(0))?;
+    Ok((kept as u64, (all - kept).max(0) as u64))
+  }
+
   // ---- batches ----------------------------------------------------------
 
   /// Many calls as one: one transaction, the engine applied once at the
