@@ -1187,10 +1187,20 @@ pub(crate) const CLIENT: &[(&str, &str)] = &[
     "space.js",
     include_str!("../../../../apps/client/dist/space.js"),
   ),
+  // TinyASR Web Worker for on-device browser speech recognition (dictation & calls).
+  (
+    "asr-worker.js",
+    include_str!("../../../../apps/client/dist/asr-worker.js"),
+  ),
 ];
+/// Binary assets bundled beside `CLIENT` (served from the client's own origin).
+pub(crate) const CLIENT_BIN: &[(&str, &[u8])] = &[(
+  "tinyasr.wasm",
+  include_bytes!("../../../../apps/client/dist/tinyasr.wasm"),
+)];
 /// Raised when the client changes: a node with a newer one moves the pin
 /// to it, never back.
-pub(crate) const CLIENT_VERSION: u64 = 3;
+pub(crate) const CLIENT_VERSION: u64 = 4;
 /// Its `builtin` on the pin.
 pub(crate) const CLIENT_KEY: &str = "client";
 
@@ -1218,7 +1228,11 @@ pub(crate) fn serving_manifest(
   {
     return Ok(*m);
   }
-  let files: Vec<(&str, &[u8])> = CLIENT.iter().map(|(p, t)| (*p, t.as_bytes())).collect();
+  let files: Vec<(&str, &[u8])> = CLIENT
+    .iter()
+    .map(|(p, t)| (*p, t.as_bytes()))
+    .chain(CLIENT_BIN.iter().copied())
+    .collect();
   let m = super::snapshot_files(blobs, &files, "Stitch", false, None)?.manifest;
   let _ = LOCAL.set(m);
   Ok(m)
@@ -1227,7 +1241,11 @@ pub(crate) fn serving_manifest(
 /// Pins the built-in client, or moves its pin to this node's version.
 pub(crate) fn client(s: &Shared) -> Result<Pinned> {
   let state = s.state();
-  let files: Vec<(&str, &[u8])> = CLIENT.iter().map(|(p, t)| (*p, t.as_bytes())).collect();
+  let files: Vec<(&str, &[u8])> = CLIENT
+    .iter()
+    .map(|(p, t)| (*p, t.as_bytes()))
+    .chain(CLIENT_BIN.iter().copied())
+    .collect();
   let v = super::snapshot_files(&state.blobs, &files, "Stitch", false, None)?;
   let existing = super::pinned_all(&state.index.lock().expect("index lock"))?
     .into_iter()

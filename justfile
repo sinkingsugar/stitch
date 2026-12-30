@@ -270,6 +270,9 @@ client:
     bun build src/main.tsx --minify --target browser --format iife --outdir dist --entry-naming 'app.[ext]'
     # Space, the map in 3D (three.js): its own ES module, loaded by `import()` the first time 3D is shown (design §2.24).
     bun build src/map/space/entry.ts --minify --target browser --format esm --outdir dist --entry-naming 'space.[ext]'
+    # TinyASR Web Worker (self-origin worker + SIMD128 WASM for on-device dictation and voice calls).
+    bun build src/asr/worker.ts --minify --target browser --format iife --outdir dist --entry-naming 'asr-worker.[ext]'
+    cp src/asr/tinyasr.wasm dist/tinyasr.wasm
     cp src/index.html dist/index.html
     # The built-in dashboard (design §2.10): the home view on `stitch.live`.
     bun build src/dashboard/main.tsx --minify --target browser --format iife --outdir dist/dashboard --entry-naming 'app.[ext]'
@@ -280,6 +283,14 @@ client:
     bun build src/appshim/sw.ts --minify --target browser --format iife --outdir dist/appshim --entry-naming 'sw.[ext]'
     cp src/appshim/shim.html dist/appshim/shim.html
     ls dist dist/dashboard dist/appshim
+
+# Rebuild the TinyASR WebAssembly runtime (SIMD128, single-threaded) from the
+# vendored Apache-2.0 source into apps/client/src/asr/tinyasr.wasm.
+asr-wasm:
+    RUSTFLAGS="-C target-feature=+simd128 --remap-path-prefix=$(pwd)=/stitch --remap-path-prefix=$HOME=/home" \
+        cargo build --release --target wasm32-unknown-unknown --manifest-path crates/stitch-asr/wasm/Cargo.toml
+    cp crates/stitch-asr/wasm/target/wasm32-unknown-unknown/release/stitch_asr_wasm.wasm apps/client/src/asr/tinyasr.wasm
+    @ls -lh apps/client/src/asr/tinyasr.wasm
 
 # Fail when rebuilding the client gives other files than the committed dist/.
 client-check: client

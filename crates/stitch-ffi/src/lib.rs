@@ -22,7 +22,9 @@ use stitch_store::{BlobStore, Index, RecordRoot, Role};
 use tokio::sync::mpsc;
 
 uniffi::setup_scaffolding!();
+mod asr;
 mod mobile;
+pub use asr::{AsrEventFfi, AsrPackInfo, AsrProgress, AsrSessionFfi, AsrTranscriptFfi};
 pub use mobile::*;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -1729,6 +1731,8 @@ pub struct Stitch {
   signing_in: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
   /// Stops the GitHub sign-in waiting for its code (`cancel_github_sign_in`).
   github_signing_in: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+  /// On-device TinyASR speech recognition store (`<data_dir>/asr/`).
+  asr: Arc<stitch_asr::AsrStore>,
 }
 
 #[uniffi::export]
@@ -1765,6 +1769,7 @@ impl Stitch {
       index: Mutex::new(Index::open(&data.join("index.sqlite")).map_err(StitchError::of)?),
       seen: Mutex::default(),
       blobs: BlobStore::open(&data.join("blobs")).map_err(StitchError::of)?,
+      asr: Arc::new(stitch_asr::AsrStore::new(data.join("asr"))),
       rt,
       data,
       name,

@@ -1,4 +1,5 @@
 /target/
+/crates/stitch-asr/wasm/target/
 .DS_Store
 
 # In a worktree made by `just worktree`, links to the main checkout's.

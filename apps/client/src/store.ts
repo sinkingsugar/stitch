@@ -702,20 +702,21 @@ async function guarded(f: () => Promise<unknown>) {
 }
 
 const NEW = "new";
-const chatRequest = (thread: string | null, text: string, attachments: Staged[], scopes: StagedScope[] = []) => ({
+const chatRequest = (thread: string | null, text: string, attachments: Staged[], scopes: StagedScope[] = [], spoken = false) => ({
   Chat: {
     thread, text, attachments: attachments.map(attachmentArg), model: picks.value[thread ?? NEW] || null, repo: null, cwd: null, global: true, env: [],
     tools: [], skills: [], place: thread ? null : newPlace.value, memory: null, end_user: null,
-    node: thread ? null : newNode.value, spoken: false, scopes: scopeTargets(scopes),
+    node: thread ? null : newNode.value, spoken, scopes: scopeTargets(scopes),
     ttl_secs: thread ? null : newTtl.value,
   },
 });
 
 /** A message sent from here, shown until the node's transcript has it (its scopes as chips). */
-export const optimistic = (text: string, files: Staged[], scopes: StagedScope[] = []): O.UserEntry => ({
+export const optimistic = (text: string, files: Staged[], scopes: StagedScope[] = [], spoken = false): O.UserEntry => ({
   n: -1, kind: "user", from: null, at: new Date().toISOString(), text,
   images: files.filter((f) => f.type.startsWith("image/")),
   files: files.filter((f) => !f.type.startsWith("image/")),
+  ...(spoken ? { spoken: true } : {}),
   ...(scopes.length ? { scopes: chipsOf(scopes) } : {}),
   pending: true, outgoing: "sending",
 });
@@ -748,7 +749,7 @@ export const resolveOffline = async (node: string | null | "drop") => {
 /** Sends a message to a thread: the open one, or `thread` when the message
  * was submitted there earlier (held back, released after the user moved on):
  * the target is fixed when the user submits, never read at the send. */
-export const send = (text: string, files: Staged[] = [], checked = false, scopes: StagedScope[] = [], thread?: string): Promise<void> =>
+export const send = (text: string, files: Staged[] = [], checked = false, scopes: StagedScope[] = [], thread?: string, spoken = false): Promise<void> =>
   guarded(async () => {
     const cur = current.value;
     const away = !!thread && cur?.id !== thread;
@@ -769,7 +770,7 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
         return;
       }
     }
-    const mine = optimistic(text, files, scopes);
+    const mine = optimistic(text, files, scopes, spoken);
     if (away) outboxes.set(t.id, [...(outboxes.get(t.id) ?? []), mine]);
     else entries.value = [...entries.value, mine];
     const set = (to: O.Outgoing, why?: string) => {
@@ -804,7 +805,7 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
         let shows = first();
         if (shows) apply(t.id, "Started");
         try {
-          await api.stream(chatRequest(t.id, text, files, scopes), (r) => {
+          await api.stream(chatRequest(t.id, text, files, scopes, spoken), (r) => {
             if (typeof r === "object" && "ChatDone" in r && r.ChatDone.stop === "queued") queued = true;
             const ev = replyEvent(r);
             if (!ev || !first()) return;
@@ -820,12 +821,12 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
         }
         return;
       }
-      // Attachments go with a chat turn (`Send` has none): the files are
-      // already in the node's store (`blake3:…`); its turn streams to followers.
-      if (files.length || (picks.value[t.id] && !runningNow(t))) {
+      // Attachments and voice call messages go with a chat turn (`Send` has none):
+      // the files are already in the node's store (`blake3:…`); its turn streams to followers.
+      if (spoken || files.length || (picks.value[t.id] && !runningNow(t))) {
         const sentPick = picks.value[t.id] ?? null;
         set(runningNow(t) ? "queued" : "starting");
-        await api.stream(chatRequest(t.id, text, files, scopes), () => {});
+        await api.stream(chatRequest(t.id, text, files, scopes, spoken), () => {});
         clearPick(t.id, sentPick);
         return;
       }
@@ -865,7 +866,7 @@ const provisionalRow = (id: string, text: string): ThreadItem => {
 
 /** A new thread: `Chat` streams on its own request; the thread is named by
  * its first reply, then followed like any other (its events come as events). */
-export const newThread = (text: string, files: Staged[] = [], scopes: StagedScope[] = []) =>
+export const newThread = (text: string, files: Staged[] = [], scopes: StagedScope[] = [], spoken = false) =>
   guarded(async () => {
     let opened: Promise<void> = Promise.resolve();
     let named: string | null = null;
@@ -878,7 +879,7 @@ export const newThread = (text: string, files: Staged[] = [], scopes: StagedScop
     const at = nav.value;
     const done = () => { if (creating.value?.text === text) creating.value = null; };
     try {
-      await api.stream(chatRequest(null, text, files, scopes), (r) => {
+      await api.stream(chatRequest(null, text, files, scopes, spoken), (r) => {
         if (typeof r === "object" && "ChatDone" in r && r.ChatDone.stop === "queued") queued = true;
         if (typeof r === "object" && "Thread" in r) {
           named = r.Thread;
@@ -892,7 +893,7 @@ export const newThread = (text: string, files: Staged[] = [], scopes: StagedScop
             await select(r.Thread);
             done();
             // The node writes the message with the turn's first step.
-            if (!entries.value.some((x) => x.kind === "user")) entries.value = [{ ...optimistic(text, files, scopes), outgoing: "running" }, ...entries.value];
+            if (!entries.value.some((x) => x.kind === "user")) entries.value = [{ ...optimistic(text, files, scopes, spoken), outgoing: "running" }, ...entries.value];
             if (!turn.value && current.value?.state === "working") turn.value = { phase: "waiting", since: Date.now() };
           });
         }

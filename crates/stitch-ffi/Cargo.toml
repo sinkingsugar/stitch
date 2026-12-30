@@ -24,6 +24,7 @@ bindgen = ["uniffi/cli"]
 [dependencies]
 walkdir = "2.5.0"
 jiff = "0.2.38"
+stitch-asr = { version = "0.1.0", path = "../stitch-asr" }
 stitch-net = { version = "0.1.0", path = "../stitch-net" }
 stitch-node = { version = "0.1.0", path = "../stitch-node" }
 stitch-providers = { version = "0.1.0", path = "../stitch-providers" }

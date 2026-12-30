@@ -12,6 +12,7 @@ import { ModelChip } from "./ModelChip";
 import type { RoomParticipant } from "../payload";
 import { addressed, insertMention, mentionAt, mentionMatches, shortModel, speakerColor } from "../room/logic";
 import { mention } from "../room/state";
+import { DictateButton } from "../asr/DictateButton";
 
 /** Each thread's unsent draft (text, staged files, scopes), kept while another
  * thread is open: a composer's state belongs to its thread and never carries
@@ -191,6 +192,12 @@ export function RichComposer({ onSend, placeholder, thread, room }: { onSend: (t
         />
       </div>
       <input ref={pick} type="file" multiple hidden onChange={(e) => { void add([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} />
+      <DictateButton
+        getText={() => now.current.text}
+        setText={(next) => setText(next)}
+        contextTitle={S.current.peek()?.title ?? undefined}
+        contextDescription={room ? room.map((p) => p.name).join(", ") : undefined}
+      />
       <button title="Attach files" onClick={() => pick.current?.click()}>📎</button>
       <ScopePicker scopes={scopes} onToggle={(s) => setScopes((l) => toggleScope(l, s))} />
       {room ? <RoomTarget text={text} room={room} /> : <ModelChip key={thread ?? "new"} thread={thread} />}

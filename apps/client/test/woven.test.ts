@@ -73,6 +73,7 @@ afterEach(() => {
   S.selected.value = null;
   S.entries.value = [];
   S.turn.value = null;
+  attention.value = null;
 });
 
 test("a transcript read before the node wrote the message keeps it above what follows it", async () => {

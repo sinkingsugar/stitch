@@ -385,6 +385,21 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
       .await,
     );
   }
+  // TinyASR speech models cached on this node for the web client.
+  if path.split('?').next().is_some_and(super::asr::is_asr_path) {
+    return to_http(
+      super::asr::serve(
+        s,
+        &name,
+        &format!("http://{host}"),
+        &method,
+        &path,
+        origin.as_deref(),
+        site.as_deref(),
+      )
+      .await,
+    );
+  }
   if launcher && !public {
     return to_http(list(s, d));
   }
