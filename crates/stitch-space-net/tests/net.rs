@@ -1238,8 +1238,17 @@ async fn single_invite_raises_at_most_one_concurrent_approval_prompt() {
   entered.notified().await;
 
   // Bob2 tries to use the exact same invite while Bob1's prompt is open ->
-  // must be refused immediately without triggering a second approval prompt!
-  assert!(bob2.ep.join(&ticket, "Bob2".into()).await.is_err());
+  // must be refused immediately with an in-progress reason without triggering a second prompt!
+  let err_in_flight = bob2
+    .ep
+    .join(&ticket, "Bob2".into())
+    .await
+    .err()
+    .expect("in-flight invite must refuse second joiner");
+  assert!(
+    err_in_flight.to_string().contains("already in progress"),
+    "expected in-progress refusal, got: {err_in_flight}"
+  );
   assert_eq!(prompt_count.load(Ordering::SeqCst), 1);
 
   // Release Bob1's approval prompt; Bob1 succeeds cleanly.
@@ -1315,4 +1324,202 @@ async fn kept_connection_sync_reuses_quic_and_recovers_after_peer_close() {
 
   alice.ep.shutdown().await;
   bob.ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_join_releases_invite_drops_pending_prompt_and_allows_retry() {
+  use std::sync::atomic::AtomicUsize;
+  use tokio::sync::Notify;
+
+  struct DropGuard(Arc<Notify>);
+  impl Drop for DropGuard {
+    fn drop(&mut self) {
+      self.0.notify_one();
+    }
+  }
+
+  let alice = TestNode::new().await;
+  let bob = TestNode::new().await;
+  let (space, _, _) = alice.create_space("Alice");
+
+  let prompt_entered = Arc::new(Notify::new());
+  let prompt_dropped = Arc::new(Notify::new());
+  let allow_admit = Arc::new(AtomicBool::new(false));
+  let prompt_count = Arc::new(AtomicUsize::new(0));
+
+  let pe = prompt_entered.clone();
+  let pd = prompt_dropped.clone();
+  let aa = allow_admit.clone();
+  let pc = prompt_count.clone();
+  let approver: JoinApprover = Arc::new(move |_cand: JoinCandidate| {
+    let pe = pe.clone();
+    let pd = pd.clone();
+    let aa = aa.clone();
+    let pc = pc.clone();
+    Box::pin(async move {
+      let _guard = DropGuard(pd);
+      pc.fetch_add(1, Ordering::SeqCst);
+      pe.notify_one();
+      if aa.load(Ordering::SeqCst) {
+        return JoinDecision::Admit { can_act: false };
+      }
+      // Stay pending until the joiner cancels (must be dropped by conn.closed() / send.stopped()).
+      std::future::pending::<JoinDecision>().await
+    })
+  });
+
+  let ticket = create_invite(
+    &alice.manager,
+    space,
+    "Trial".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    approver,
+  )
+  .unwrap();
+
+  // Attempt 1: Bob connects and reaches Alice's approval prompt, then cancels by dropping the join.
+  {
+    let join_fut = bob.ep.join(&ticket, "Bob".into());
+    tokio::select! {
+      res = join_fut => panic!(
+        "first join should stay pending until approved, got err={:?}",
+        res.err()
+      ),
+      wait = tokio::time::timeout(Duration::from_secs(10), prompt_entered.notified()) => {
+        wait.expect("first join should reach approval prompt");
+      }
+    }
+  }
+  assert_eq!(prompt_count.load(Ordering::SeqCst), 1);
+
+  // Alice's pending prompt must be dropped promptly and no phantom member admitted.
+  tokio::time::timeout(Duration::from_secs(5), prompt_dropped.notified())
+    .await
+    .expect("cancelled join must drop pending approval prompt promptly");
+  {
+    let entry = alice.manager.space_entry(&space).unwrap();
+    let g = entry.lock().unwrap();
+    assert_eq!(
+      g.store.roster().members.len(),
+      1,
+      "cancelled join must not admit anyone"
+    );
+  }
+
+  // Attempt 2: Bob immediately retries the exact same ticket; Alice approves cleanly.
+  allow_admit.store(true, Ordering::SeqCst);
+  let joined = bob
+    .ep
+    .join(&ticket, "Bob".into())
+    .await
+    .expect("same ticket must remain usable after cancelled join");
+  assert_eq!(joined.space, space);
+  assert_eq!(prompt_count.load(Ordering::SeqCst), 2);
+  {
+    let entry = alice.manager.space_entry(&space).unwrap();
+    let g = entry.lock().unwrap();
+    assert_eq!(g.store.roster().members.len(), 2);
+  }
+
+  // Attempt 3: Once consumed, retrying the real ticket reports "already used".
+  let err_used = bob
+    .ep
+    .join(&ticket, "BobAgain".into())
+    .await
+    .err()
+    .expect("used invite must be refused");
+  assert!(
+    err_used.to_string().contains("already used"),
+    "expected 'already used', got: {err_used}"
+  );
+
+  alice.ep.shutdown().await;
+  bob.ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn invite_refusal_reasons_for_declined_expired_and_opaque_for_forged() {
+  let alice = TestNode::new().await;
+  let bob = TestNode::new().await;
+  let stranger = TestNode::new().await;
+  let (space, _, _) = alice.create_space("Alice");
+
+  // 1. Declined invitation: real secret holder sees "declined"; forged secret stays opaque.
+  let deny_approver: JoinApprover =
+    Arc::new(|_cand: JoinCandidate| Box::pin(async { JoinDecision::Deny }));
+  let t_deny = create_invite(
+    &alice.manager,
+    space,
+    "Team".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    DEFAULT_INVITE_TTL,
+    deny_approver,
+  )
+  .unwrap();
+  let err_first = bob
+    .ep
+    .join(&t_deny, "Bob".into())
+    .await
+    .err()
+    .expect("denied join must fail");
+  assert!(
+    err_first.to_string().contains("denied"),
+    "expected denial on first try, got: {err_first}"
+  );
+  let err_retry_denied = bob
+    .ep
+    .join(&t_deny, "Bob".into())
+    .await
+    .err()
+    .expect("declined invite retry must fail");
+  assert!(
+    err_retry_denied.to_string().contains("declined"),
+    "expected 'declined' on retry with real secret, got: {err_retry_denied}"
+  );
+
+  // 2. Expired invitation: real secret holder sees "invitation expired"; forged secret stays opaque.
+  let t_exp = create_invite(
+    &alice.manager,
+    space,
+    "Team".into(),
+    "Alice".into(),
+    vec![alice.ep.endpoint_hint()],
+    Duration::from_millis(60),
+    approve_all(false, Arc::new(AtomicBool::new(false))),
+  )
+  .unwrap();
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  let err_expired = bob
+    .ep
+    .join(&t_exp, "Bob".into())
+    .await
+    .err()
+    .expect("expired invite must fail");
+  assert!(
+    err_expired.to_string().contains("invitation expired"),
+    "expected 'invitation expired', got: {err_expired}"
+  );
+
+  // 3. Forged secret against the same space stays strictly opaque ("invalid or expired invitation").
+  let mut forged = t_exp.clone();
+  forged.secret = [0x55; 32];
+  let err_forged = stranger
+    .ep
+    .join(&forged, "Mallory".into())
+    .await
+    .err()
+    .expect("forged secret must fail");
+  assert!(
+    err_forged
+      .to_string()
+      .contains("invalid or expired invitation"),
+    "forged secret must remain opaque, got: {err_forged}"
+  );
+
+  alice.ep.shutdown().await;
+  bob.ep.shutdown().await;
+  stranger.ep.shutdown().await;
 }
