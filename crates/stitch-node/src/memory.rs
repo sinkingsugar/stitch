@@ -619,11 +619,35 @@ impl Memory {
     Some(self.suspend(!on))
   }
 
-  /// Frees the encoder's model while it is suspended (since `epoch`, when
-  /// given); whether it was freed. Waits for an encoding under way: run
-  /// it on a blocking thread.
+  /// Frees the encoder's model (unconditionally when `epoch` is `None`, or
+  /// while still suspended at `epoch`); whether it was freed. Waits for an
+  /// encoding under way: run it on a blocking thread.
   pub fn release(&self, epoch: Option<u64>) -> bool {
-    self.encoder.as_ref().is_some_and(|e| e.release(epoch))
+    let freed = self.encoder.as_ref().is_some_and(|e| e.release(epoch));
+    if epoch.is_none() || freed {
+      self.release_caches();
+    }
+    freed
+  }
+
+  /// Drops rebuildable in-memory search caches (`archive`, `sample`,
+  /// `search_cues`) so backgrounded or memory-pressured processes return their
+  /// pages to the OS. They rebuild lazily on the next search or recall.
+  pub fn release_caches(&self) {
+    {
+      let mut archive = self.archive.lock().expect("archive lock");
+      archive.threads.clear();
+      archive.threads.shrink_to_fit();
+    }
+    {
+      let mut sample = self.sample.lock().expect("sample lock");
+      sample.clear();
+      sample.shrink_to_fit();
+    }
+    if let Ok(mut cues) = self.search_cues.try_lock() {
+      cues.clear();
+      cues.shrink_to_fit();
+    }
   }
 
   /// The encoder is suspended: a sleep waits, since its gist could not be
@@ -677,43 +701,75 @@ impl Memory {
 
   /// Folds the memory records not folded yet (after a write, a sync, a
   /// start); what each new record's observations did.
+  ///
+  /// Reads only record IDs from the covering `records_kind` index first and
+  /// streams `fields` JSON one unseen record at a time so repeated syncs and
+  /// cold starts never materialize the entire `memory` table as `Value`s.
   pub fn refresh(&self, state: &NodeState) -> HashMap<String, Vec<Applied>> {
-    let records = state
+    let all_ids = state
       .index
       .lock()
       .expect("index lock")
-      .records(Some(kinds::MEMORY))
+      .record_ids(kinds::MEMORY)
       .unwrap_or_default();
-    let mut s = self.state.lock().expect("memory lock");
-    let mut new: Vec<(At, Fact)> = Vec::new();
-    for r in records {
-      let id = r.id.to_string();
-      if s.folded.contains(&id) {
-        continue;
-      }
-      s.folded.insert(id.clone());
-      if r.fields.get("model").and_then(Value::as_str) != Some(tag().as_str()) {
-        continue;
-      }
-      let secs = r.id.timestamp().as_second();
-      for (i, f) in r
-        .fields
-        .get("facts")
-        .and_then(Value::as_array)
+    let (unseen, deleted) = {
+      let s = self.state.lock().expect("memory lock");
+      let unseen: Vec<RecordId> = all_ids
         .into_iter()
-        .flatten()
-        .enumerate()
-      {
-        if let Some(fact) = parse(f) {
-          if observes(&fact, &s.deleted) {
-            continue;
-          }
-          if fact == Fact::Sleep && s.last_sleep.as_ref().is_none_or(|l| &r.id > l) {
-            s.last_sleep = Some(r.id.clone());
-          }
-          new.push((At::new(id.clone(), i as u32, secs), fact));
-        }
+        .filter(|id| !s.folded.contains(id.as_str()))
+        .collect();
+      if unseen.is_empty() {
+        return HashMap::new();
       }
+      (unseen, s.deleted.clone())
+    };
+    let expected_model = tag();
+    let mut seen_ids: Vec<String> = Vec::with_capacity(unseen.len());
+    let mut parsed: Vec<(RecordId, At, Fact)> = Vec::new();
+    {
+      let index = state.index.lock().expect("index lock");
+      let _ = index.visit_record_fields_by_ids(&unseen, |r_id, raw_fields| {
+        let id = r_id.to_string();
+        seen_ids.push(id.clone());
+        let Ok(fields) = serde_json::from_str::<Value>(raw_fields) else {
+          return;
+        };
+        if fields.get("model").and_then(Value::as_str) != Some(expected_model.as_str()) {
+          return;
+        }
+        let secs = r_id.timestamp().as_second();
+        for (i, f) in fields
+          .get("facts")
+          .and_then(Value::as_array)
+          .into_iter()
+          .flatten()
+          .enumerate()
+        {
+          if let Some(fact) = parse(f) {
+            if observes(&fact, &deleted) {
+              continue;
+            }
+            parsed.push((r_id.clone(), At::new(id.clone(), i as u32, secs), fact));
+          }
+        }
+      });
+    }
+    let mut s = self.state.lock().expect("memory lock");
+    let mut newly_seen: BTreeSet<String> = BTreeSet::new();
+    for id in seen_ids {
+      if s.folded.insert(id.clone()) {
+        newly_seen.insert(id);
+      }
+    }
+    let mut new: Vec<(At, Fact)> = Vec::new();
+    for (r_id, at, fact) in parsed {
+      if !newly_seen.contains(&at.record) || observes(&fact, &s.deleted) {
+        continue;
+      }
+      if fact == Fact::Sleep && s.last_sleep.as_ref().is_none_or(|l| &r_id > l) {
+        s.last_sleep = Some(r_id);
+      }
+      new.push((at, fact));
     }
     s.folding.add(new)
   }
@@ -721,17 +777,25 @@ impl Memory {
   /// The memory records holding only what came from `threads` (see
   /// `only_of`), to go with them.
   pub fn records_only_of(&self, state: &NodeState, threads: &BTreeSet<RecordId>) -> Vec<RecordId> {
+    if threads.is_empty() {
+      return Vec::new();
+    }
     let threads: BTreeSet<String> = threads.iter().map(ToString::to_string).collect();
-    state
-      .index
-      .lock()
-      .expect("index lock")
-      .records(Some(kinds::MEMORY))
-      .unwrap_or_default()
-      .into_iter()
-      .filter(|r| only_of(&r.fields, &threads))
-      .map(|r| r.id)
-      .collect()
+    let mut matched = Vec::new();
+    let index = state.index.lock().expect("index lock");
+    let _ = index.visit_record_fields(kinds::MEMORY, |id, raw_fields| {
+      // Fast raw-JSON prefilter: RecordIds are ASCII and never JSON-escaped, so
+      // a record whose raw JSON mentions none of `threads` cannot satisfy `only_of`.
+      if !threads.iter().any(|t| raw_fields.contains(t.as_str())) {
+        return;
+      }
+      if let Ok(fields) = serde_json::from_str::<Value>(raw_fields)
+        && only_of(&fields, &threads)
+      {
+        matched.push(id);
+      }
+    });
+    matched
   }
 
   /// Forgets deleted threads (design §2.5, "Deleting a thread"): the
@@ -4820,5 +4884,114 @@ mod tests {
       canonical_dest("gist:0123456789abcdef"),
       "gist:0123456789abcdef"
     );
+  }
+
+  #[test]
+  fn release_caches_clears_archive_and_incremental_refresh_handles_only_of() {
+    use stitch_net::{BlobPolicy, Peers, Policy};
+    use stitch_store::{BlobStore, Index};
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let home = RecordRoot::init(
+      &d.join("home"),
+      "home".parse().unwrap(),
+      stitch_store::Role::Home,
+    )
+    .unwrap();
+    let index = Index::open(&d.join("index.sqlite")).unwrap();
+    let mut roots = std::collections::BTreeMap::new();
+    roots.insert(home.repo().clone(), home.clone());
+    let state = NodeState::new(
+      "test".parse().unwrap(),
+      roots,
+      index,
+      BlobStore::open(&d.join("blobs")).unwrap(),
+      Peers::default(),
+      None,
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    );
+    let emb = |seed: usize| -> Vec<i8> {
+      (0..stitch_memory::center().dim)
+        .map(|i| if i == seed { 100 } else { 0 })
+        .collect()
+    };
+    let memory = Memory::new(d, &MemorySettings::default());
+    let now = Timestamp::now();
+    let t1 = RecordId::random(now, &state.node);
+    let t2 = RecordId::random(now, &state.node);
+    for (t, title, body) in [(&t1, "First", "hello world"), (&t2, "Second", "other text")] {
+      let rec = Draft::new(kinds::THREAD, Author::node(state.node.clone()))
+        .unwrap()
+        .field("title", title)
+        .unwrap()
+        .into_record(t.clone(), now);
+      home.publish_record(&rec).unwrap();
+      home
+        .append_step_from(
+          &state.node,
+          t,
+          None,
+          None,
+          vec![Event::Msg(Msg {
+            id: "m1".into(),
+            at: now,
+            role: Role::User,
+            from: None,
+            model: None,
+            parts: vec![Part::Text { text: body.into() }],
+            native: None,
+          })],
+        )
+        .unwrap();
+    }
+    state.index.lock().unwrap().refresh(&home).unwrap();
+
+    // Populate archive & sample caches, then verify release_caches clears them.
+    {
+      let mut archive = memory.archive.lock().unwrap();
+      archive.refresh(&state);
+      assert_eq!(archive.threads.len(), 2);
+    }
+    memory.sample.lock().unwrap().insert("k".into(), None);
+    memory.release_caches();
+    assert!(memory.archive.lock().unwrap().threads.is_empty());
+    assert!(memory.sample.lock().unwrap().is_empty());
+
+    // Write observations for t1 and t2, verify incremental refresh + records_only_of.
+    memory
+      .write(
+        &state,
+        &home,
+        vec![Fact::Observe {
+          place: format!("home:{t1}#m1"),
+          embedding: emb(1),
+          demand: 0.0,
+          own: true,
+          supersedes: false,
+        }],
+      )
+      .unwrap();
+    memory
+      .write(
+        &state,
+        &home,
+        vec![Fact::Observe {
+          place: format!("home:{t2}#m1"),
+          embedding: emb(2),
+          demand: 0.0,
+          own: true,
+          supersedes: false,
+        }],
+      )
+      .unwrap();
+    // Second refresh with nothing new is a fast no-op.
+    assert!(memory.refresh(&state).is_empty());
+    let only_t1 = memory.records_only_of(&state, &BTreeSet::from([t1.clone()]));
+    assert_eq!(only_t1.len(), 1);
+    let only_none = memory.records_only_of(&state, &BTreeSet::new());
+    assert!(only_none.is_empty());
   }
 }

@@ -2748,3 +2748,57 @@ async fn service_tunnels_ride_svc_2_and_a_revocation_closes_them() {
     .unwrap();
   assert!(ta.net.open_svc(tb.addr(), &open).await.is_err());
 }
+
+/// `forget_connections` closes accepted connections too (not only dialed ones),
+/// so a peer whose network changed does not leave orphan connections open.
+#[tokio::test(flavor = "multi_thread")]
+async fn forget_connections_closes_accepted_connections() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let f = Fleet::new();
+  let (a, b) = (Who::new("a"), Who::new("b"));
+  let adm_a = f.admit(&a, 1, f.pin.genesis);
+  let adm_b = f.admit(&b, 1, f.pin.genesis);
+  let ta = spawn(
+    d,
+    &a,
+    Opts {
+      fleet: Some(&f),
+      statements: vec![&adm_a, &adm_b],
+      ..Opts::default()
+    },
+  )
+  .await;
+  let tb = spawn(
+    d,
+    &b,
+    Opts {
+      fleet: Some(&f),
+      statements: vec![&adm_a, &adm_b],
+      ..Opts::default()
+    },
+  )
+  .await;
+  ta.net.sync_with(tb.addr(), &home_repo()).await.unwrap();
+  for _ in 0..50 {
+    if tb.pooled(&PeerKey::Node(a.node)) {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(tb.pooled(&PeerKey::Node(a.node)), "tb accepted ta");
+  // `tb` only accepted the connection (never dialed `ta`). Forgetting must
+  // actually close it so `ta` sees its pooled dialed connection close too.
+  tb.net.forget_connections();
+  assert!(!tb.pooled(&PeerKey::Node(a.node)));
+  for _ in 0..50 {
+    if !ta.pooled(&PeerKey::Node(b.node)) {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(
+    !ta.pooled(&PeerKey::Node(b.node)),
+    "ta's dialed connection should observe tb closing its accepted side"
+  );
+}

@@ -402,6 +402,7 @@ impl NodeHandle {
     seq: Option<u64>,
   ) -> impl std::future::Future<Output = bool> + Send + 'static {
     let memory = self.shared.memory.clone();
+    let state = self.shared.state().clone();
     async move {
       let Some(epoch) = memory.foreground(on, seq) else {
         return false;
@@ -411,26 +412,41 @@ impl NodeHandle {
       // (in the app's process: no work may reach Metal in the
       // background); coming back admits again, loading nothing.
       crate::local::set_foreground(on).await;
-      if !on && let Some(epoch) = epoch {
-        tokio::spawn(async move {
-          tokio::time::sleep(crate::memory::RELEASE_AFTER).await;
-          let _ = tokio::task::spawn_blocking(move || memory.release(Some(epoch))).await;
-        });
+      if !on {
+        // Drop rebuildable caches immediately before the OS suspends the app.
+        let mem = memory.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+          mem.release_caches();
+          state.index.lock().expect("index lock").shrink_memory();
+        })
+        .await;
+        if let Some(epoch) = epoch {
+          tokio::spawn(async move {
+            tokio::time::sleep(crate::memory::RELEASE_AFTER).await;
+            let _ = tokio::task::spawn_blocking(move || memory.release(Some(epoch))).await;
+          });
+        }
       }
       true
     }
   }
 
-  /// Frees memory's encoder now, when it is suspended (the app's time in
-  /// the background running out before `RELEASE_AFTER`); whether it was
-  /// loaded. Run on the node's runtime.
+  /// Frees memory's encoder and rebuildable caches now (the app's time in
+  /// the background running out before `RELEASE_AFTER`, or an OS memory
+  /// warning); whether the encoder was loaded. Run on the node's runtime.
   pub fn release_memory(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
     let memory = self.shared.memory.clone();
+    let state = self.shared.state().clone();
     async move {
       crate::local::release().await;
-      tokio::task::spawn_blocking(move || memory.release(None))
-        .await
-        .unwrap_or(false)
+      tokio::task::spawn_blocking(move || {
+        let freed = memory.release(None);
+        memory.release_caches();
+        state.index.lock().expect("index lock").shrink_memory();
+        freed
+      })
+      .await
+      .unwrap_or(false)
     }
   }
 

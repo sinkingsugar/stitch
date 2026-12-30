@@ -94,14 +94,18 @@ impl Encoder {
     self.state.load(Ordering::SeqCst) & 1 == 1
   }
 
-  /// Frees the model while the encoder is suspended (by the suspension of
-  /// `epoch`, when given: not if resumed or suspended again since);
-  /// whether it was loaded and freed. Waits for a call under way.
+  /// Frees the loaded model: unconditionally when `epoch` is `None` (an
+  /// explicit memory-pressure release), or while still suspended at `epoch`
+  /// when `Some(epoch)` (a delayed background release that does nothing if
+  /// the app resumed or suspended again since). Returns whether a model was
+  /// loaded and freed. Waits for a call under way.
   pub fn release(&self, epoch: Option<u64>) -> bool {
     let mut guard = self.inner.lock().expect("encoder lock");
-    let s = self.state.load(Ordering::SeqCst);
-    if s & 1 == 0 || epoch.is_some_and(|e| s >> 1 != e) {
-      return false;
+    if let Some(e) = epoch {
+      let s = self.state.load(Ordering::SeqCst);
+      if s & 1 == 0 || s >> 1 != e {
+        return false;
+      }
     }
     guard.take().is_some()
   }

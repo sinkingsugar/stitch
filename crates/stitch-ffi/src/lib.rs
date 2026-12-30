@@ -1757,11 +1757,17 @@ impl Stitch {
         name
       }
     };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-      .enable_all()
-      .thread_name("stitch")
-      .build()
-      .map_err(StitchError::of)?;
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all().thread_name("stitch");
+    // On mobile OSes (iOS/visionOS), Tokio's default 512-thread blocking pool
+    // lets bursty filesystem/index work spawn dozens of threads with 2 MiB
+    // stacks, malloc magazines, and open FDs. Cap both pools tightly.
+    #[cfg(any(target_os = "ios", target_os = "visionos"))]
+    builder
+      .worker_threads(4)
+      .max_blocking_threads(16)
+      .thread_keep_alive(std::time::Duration::from_secs(5));
+    let rt = builder.build().map_err(StitchError::of)?;
     let node = rt
       .block_on(stitch_node::start(&data))
       .map_err(StitchError::of)?;
@@ -4293,15 +4299,18 @@ impl Stitch {
     self.foreground(on, Some(seq)).await
   }
 
-  /// Frees memory's model now, when the encoder is suspended (the app's
-  /// background time running out before it was freed); whether it was
-  /// loaded. On the node's runtime.
+  /// Frees loaded models and rebuildable caches now (the app's background
+  /// time running out or an OS memory warning); whether a model was loaded.
+  /// On the node's runtime.
   pub async fn release_memory(&self) -> bool {
+    let asr_freed = self.asr.release_cached();
+    self.index.lock().expect("index lock").shrink_memory();
     let release = match self.node.lock().await.as_ref() {
       Some(n) => n.release_memory(),
-      None => return false,
+      None => return asr_freed,
     };
-    self.rt.spawn(release).await.unwrap_or(false)
+    let node_freed = self.rt.spawn(release).await.unwrap_or(false);
+    node_freed || asr_freed
   }
 
   /// Stops the node (the app is going away).
@@ -4326,7 +4335,7 @@ impl Stitch {
       Some(n) => (n.foreground(on, seq), on.then(|| n.network_change())),
       None => return false,
     };
-    self
+    let applied = self
       .rt
       .spawn(async move {
         let applied = apply.await;
@@ -4337,7 +4346,12 @@ impl Stitch {
         applied
       })
       .await
-      .unwrap_or(false)
+      .unwrap_or(false);
+    if applied && !on {
+      let _ = self.asr.release_cached();
+      self.index.lock().expect("index lock").shrink_memory();
+    }
+    applied
   }
 }
 

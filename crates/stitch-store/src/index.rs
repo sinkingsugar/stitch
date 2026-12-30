@@ -1257,6 +1257,74 @@ impl Index {
     Ok(rows)
   }
 
+  /// Record IDs of a kind, oldest first. Reads only the `records_kind` index
+  /// without loading or parsing `fields` JSON.
+  pub fn record_ids(&self, kind: &str) -> Result<Vec<RecordId>> {
+    let mut st = self
+      .conn
+      .prepare_cached("SELECT id FROM records WHERE kind = ?1 ORDER BY created, id")?;
+    let rows = st.query_map([kind], |r| record_id(r.get(0)?))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+  }
+
+  /// Visits `(id, fields_json)` of every record of `kind` one row at a time,
+  /// without materializing all rows or parsing `fields` JSON up front.
+  pub fn visit_record_fields(
+    &self,
+    kind: &str,
+    mut visit: impl FnMut(RecordId, &str),
+  ) -> Result<()> {
+    let mut st = self
+      .conn
+      .prepare_cached("SELECT id, fields FROM records WHERE kind = ?1 ORDER BY created, id")?;
+    let mut rows = st.query([kind])?;
+    while let Some(row) = rows.next()? {
+      let id = record_id(row.get(0)?)?;
+      let fields = row.get_ref(1)?.as_str().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
+      })?;
+      visit(id, fields);
+    }
+    Ok(())
+  }
+
+  /// Visits `(id, fields_json)` for each ID in `ids` present in the index,
+  /// one row at a time.
+  pub fn visit_record_fields_by_ids(
+    &self,
+    ids: &[RecordId],
+    mut visit: impl FnMut(RecordId, &str),
+  ) -> Result<()> {
+    if ids.is_empty() {
+      return Ok(());
+    }
+    let mut st = self
+      .conn
+      .prepare_cached("SELECT fields FROM records WHERE id = ?1")?;
+    for id in ids {
+      let mut rows = st.query([id.as_str()])?;
+      if let Some(row) = rows.next()? {
+        let fields = row.get_ref(0)?.as_str().map_err(|e| {
+          rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        visit(id.clone(), fields);
+      }
+    }
+    Ok(())
+  }
+
+  /// Drops cached `records_shared` snapshots and asks SQLite to release as
+  /// much page-cache memory as possible (e.g. when an app enters the
+  /// background or receives a memory warning).
+  pub fn shrink_memory(&self) {
+    let mut kept = self.kept.borrow_mut();
+    kept.stamp = None;
+    kept.kinds.clear();
+    kept.kinds.shrink_to_fit();
+    drop(kept);
+    let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+  }
+
   /// `records(Some(kind))`, shared: read once and kept until the index
   /// changes (a write here, or another connection's), for the readers that
   /// ask for the same kind again and again (a list asks for the `place`
@@ -3258,5 +3326,62 @@ mod scanned {
     let r3 = index.refresh(&root).unwrap();
     assert_eq!(r3.records, 1);
     assert_eq!(index.items(root.repo()).unwrap().len(), 2);
+  }
+
+  #[test]
+  fn streaming_record_queries_and_shrink_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), Role::Home).unwrap();
+    let node: stitch_records::NodeName = "n".parse().unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+
+    let mut published = Vec::new();
+    for i in 0..3 {
+      let rec = root
+        .publish(
+          &node,
+          Draft::new(kinds::MEMORY, Author::node(node.clone()))
+            .unwrap()
+            .field("seq", i as i64)
+            .unwrap(),
+        )
+        .unwrap();
+      published.push(rec.id);
+    }
+    index.refresh(&root).unwrap();
+
+    let ids = index.record_ids(kinds::MEMORY).unwrap();
+    assert_eq!(ids.len(), 3);
+    for id in &published {
+      assert!(ids.contains(id));
+    }
+
+    let mut visited = Vec::new();
+    index
+      .visit_record_fields(kinds::MEMORY, |id, raw| {
+        visited.push((id, raw.to_owned()));
+      })
+      .unwrap();
+    assert_eq!(visited.len(), 3);
+    assert!(visited.iter().all(|(_, raw)| raw.contains("\"seq\"")));
+
+    let subset = vec![ids[0].clone(), ids[2].clone()];
+    let mut by_id = Vec::new();
+    index
+      .visit_record_fields_by_ids(&subset, |id, raw| {
+        by_id.push((id, raw.to_owned()));
+      })
+      .unwrap();
+    assert_eq!(by_id.len(), 2);
+    assert_eq!(by_id[0].0, subset[0]);
+    assert_eq!(by_id[1].0, subset[1]);
+
+    // `records_shared` populates `kept`; `shrink_memory` drops it.
+    let shared = index.records_shared(kinds::MEMORY).unwrap();
+    assert_eq!(shared.len(), 3);
+    assert!(!index.kept.borrow().kinds.is_empty());
+    index.shrink_memory();
+    assert!(index.kept.borrow().kinds.is_empty());
+    assert!(index.kept.borrow().stamp.is_none());
   }
 }

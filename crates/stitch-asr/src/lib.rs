@@ -306,9 +306,20 @@ impl AsrStore {
 
   /// Releases all cached models from RAM (e.g. under memory pressure).
   pub fn release_memory(&self) {
-    self.models.lock().expect("asr models lock").clear();
-    *self.vad.lock().expect("asr vad lock") = None;
-    *self.lid.lock().expect("asr lid lock") = None;
+    let _ = self.release_cached();
+  }
+
+  /// Releases all cached models from RAM and reports whether any were loaded.
+  /// Active [`AsrSession`]s hold their own `Arc` handles and keep running.
+  pub fn release_cached(&self) -> bool {
+    let mut models = self.models.lock().expect("asr models lock");
+    let had_models = !models.is_empty();
+    models.clear();
+    models.shrink_to_fit();
+    drop(models);
+    let had_vad = self.vad.lock().expect("asr vad lock").take().is_some();
+    let had_lid = self.lid.lock().expect("asr lid lock").take().is_some();
+    had_models || had_vad || had_lid
   }
 
   fn load_vad(&self) -> Result<Arc<tinyasr::Vad>, Error> {

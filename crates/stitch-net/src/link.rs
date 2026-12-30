@@ -436,18 +436,25 @@ impl Net {
   /// Drops every kept connection (the network changed: a phone back from
   /// suspension); the next operation dials afresh.
   pub fn forget_connections(&self) {
-    let (held, transfers): (Vec<Held>, Vec<Connection>) = {
+    let (held, transfers, transfer_accepted): (Vec<Held>, Vec<Connection>, Vec<Connection>) = {
       let mut pool = self.state.pool.lock().expect("pool lock");
       let held = pool.peers.drain().map(|(_, h)| h).collect();
       let transfers = pool.transfer_peers.drain().map(|(_, (c, _))| c).collect();
-      (held, transfers)
+      let transfer_accepted = pool.transfer_accepted.drain(..).map(|(c, _)| c).collect();
+      (held, transfers, transfer_accepted)
     };
     for h in held {
       if let Some((c, _)) = h.dialed {
         c.close(0u32.into(), b"network changed");
       }
+      if let Some((c, _)) = h.accepted {
+        c.close(0u32.into(), b"network changed");
+      }
     }
     for c in transfers {
+      c.close(0u32.into(), b"network changed");
+    }
+    for c in transfer_accepted {
       c.close(0u32.into(), b"network changed");
     }
   }
@@ -574,11 +581,27 @@ impl Net {
       let (conn, authed) = self.dial_v2(peer, node, NODE_ALPN_2, connect).await?;
       // Pooled only now that it authenticated, by node ID.
       self.state.note_reached(&peer.id, &conn);
-      {
+      let (conn, duplicate) = {
         let mut pool = self.state.pool.lock().expect("pool lock");
         let held = pool.peers.entry(key).or_default();
-        held.dialed = Some((conn.clone(), Some(VERSION)));
-        held.auth = Some((authed.key, authed.statements.clone()));
+        if let Some((existing, _)) = &held.dialed
+          && alive(existing)
+        {
+          (existing.clone(), Some(conn))
+        } else {
+          held.dialed = Some((conn.clone(), Some(VERSION)));
+          held.auth = Some((authed.key, authed.statements.clone()));
+          (conn, None)
+        }
+      };
+      if let Some(dup) = duplicate {
+        dup.close(0u32.into(), b"duplicate");
+        return Ok(Link {
+          key,
+          conn,
+          fresh: false,
+          version: Some(VERSION),
+        });
       }
       let (state, served) = (self.state.clone(), conn.clone());
       tokio::spawn(async move { serve_conn(state, served, authed.name).await });
@@ -612,10 +635,26 @@ impl Net {
     }
     let conn = self.dial(peer, ALPN, &[], connect).await?;
     self.state.note_reached(&peer.id, &conn);
-    {
+    let (conn, existing_version, duplicate) = {
       let mut pool = self.state.pool.lock().expect("pool lock");
       let held = pool.peers.entry(key).or_default();
-      held.dialed = Some((conn.clone(), None));
+      if let Some((existing, v)) = &held.dialed
+        && alive(existing)
+      {
+        (existing.clone(), *v, Some(conn))
+      } else {
+        held.dialed = Some((conn.clone(), None));
+        (conn, None, None)
+      }
+    };
+    if let Some(dup) = duplicate {
+      dup.close(0u32.into(), b"duplicate");
+      return Ok(Link {
+        key,
+        conn,
+        fresh: false,
+        version: existing_version,
+      });
     }
     // The peer may open streams on it too (not to a node of version 2).
     let state = self.state.clone();
@@ -745,8 +784,20 @@ impl Net {
     match dialed {
       Ok((conn, auth)) => {
         self.state.note_reached(&peer.id, &conn);
-        let mut pool = self.state.pool.lock().expect("pool lock");
-        pool.transfer_peers.insert(key, (conn.clone(), auth));
+        let (conn, duplicate) = {
+          let mut pool = self.state.pool.lock().expect("pool lock");
+          if let Some((existing, _)) = pool.transfer_peers.get(&key)
+            && alive(existing)
+          {
+            (existing.clone(), Some(conn))
+          } else {
+            pool.transfer_peers.insert(key, (conn.clone(), auth));
+            (conn, None)
+          }
+        };
+        if let Some(dup) = duplicate {
+          dup.close(0u32.into(), b"duplicate");
+        }
         Ok((key, conn, true))
       }
       Err(transfer_err) => {
