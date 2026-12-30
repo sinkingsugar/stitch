@@ -41,6 +41,8 @@ pub(super) struct Directory {
   pub(super) operation: Option<String>,
   #[serde(default)]
   receipt: Option<archive::Receipt>,
+  #[serde(default)]
+  pub(super) reclaimed: bool,
 }
 fn directory_flags() -> OFlags {
   OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY
@@ -62,6 +64,7 @@ impl Directory {
       marker,
       operation: None,
       receipt: None,
+      reclaimed: false,
       name,
       dev: m.dev(),
       ino: m.ino(),
@@ -69,7 +72,7 @@ impl Directory {
       measured: None,
     })
   }
-  pub(super) fn open(&self, data: &Path) -> Result<File> {
+  fn container(&self, data: &Path) -> Result<File> {
     if !self
       .name
       .strip_prefix("allocation-")
@@ -96,6 +99,10 @@ impl Directory {
     if marker.len() != 32 || marker != self.marker {
       return Err("allocation marker changed".into());
     }
+    Ok(dir)
+  }
+  pub(super) fn open(&self, data: &Path) -> Result<File> {
+    let dir = self.container(data)?;
     let dir = File::from(at::openat(
       &dir,
       "payload",
@@ -176,10 +183,16 @@ struct Run {
   ask_below: Option<u64>,
 }
 #[derive(Default)]
-pub(crate) struct Session(Option<Run>);
+pub(crate) struct Session(Option<Run>, Option<archive::Consent>);
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
+  Reclaim {
+    id: String,
+  },
+  Confirm {
+    answer: String,
+  },
   Start {
     id: String,
     owner: String,
@@ -214,6 +227,19 @@ impl Session {
       return Err("managed execution requires the local user".into());
     }
     match op {
+      Command::Reclaim { id } => {
+        self.1 = None;
+        let s = s.clone();
+        let (consent, info) =
+          tokio::task::spawn_blocking(move || archive::preview(&s, id)).await??;
+        self.1 = Some(consent);
+        Ok(info)
+      }
+      Command::Confirm { answer } => {
+        let c = self.1.take().ok_or("no current confirmation")?;
+        let s = s.clone();
+        tokio::task::spawn_blocking(move || archive::confirm(&s, c, answer)).await?
+      }
       Command::Archive { id, root } => archive::transfer(s, &id, root, false).await,
       Command::Restore { id, to } => archive::transfer(s, &id, to, true).await,
       Command::Recover {
@@ -231,6 +257,14 @@ impl Session {
             || (a.activity != Activity::Leased && d.operation.is_none())
           {
             return Err("attest idle at the held revision".into());
+          }
+          d.container(&s.data)?;
+          if let Some(op) = &d.operation {
+            if op.starts_with("reclaim-") {
+              return archive::recover(&s.data, d);
+            }
+            d.operation = None;
+            return Ok(json!({"id":id,"revision":revision,"recovered":true}));
           }
           d.open(&s.data)?;
           d.operation = None;
@@ -280,7 +314,7 @@ impl Session {
             .managed
             .as_mut()
             .ok_or("cannot adopt a declared allocation")?;
-          if d.operation.is_some() {
+          if d.reclaimed || d.operation.is_some() {
             return Err("interrupted operation; recovery required".into());
           }
           d.receipt = None;

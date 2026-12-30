@@ -237,7 +237,7 @@ enum Command {
     #[command(subcommand)]
     action: ScheduleCommand,
   },
-  /// Opt-in storage accounting and dry-run decisions. Never moves or deletes data.
+  /// Managed storage: run, review, archive, restore and interactive reclamation.
   Storage {
     #[command(subcommand)]
     action: storage::Action,

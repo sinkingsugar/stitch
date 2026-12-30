@@ -151,6 +151,53 @@ fn run_holds_survivors_and_accounts_only_owned_storage() {
   recover(interrupted["one"]["revision"].as_u64().unwrap()).unwrap();
   execute("one", "true").unwrap();
   let folder = data.join(interrupted["one"]["managed"]["name"].as_str().unwrap());
+  archive().unwrap();
+  rt.block_on(async {
+    let mut c = Client::connect(&data).await.unwrap();
+    let request = |v: Value| Request::Storage {
+      input: v.to_string(),
+    };
+    let preview = request(serde_json::json!({"action":"reclaim","id":"one"}));
+    let confirm = |answer: Value| request(serde_json::json!({"action":"confirm","answer":answer}));
+    let Reply::Lines(lines) = c
+      .request(&request(
+        serde_json::json!({"action":"plan","pressure_bytes":1}),
+      ))
+      .await
+      .unwrap()
+    else {
+      panic!()
+    };
+    assert!(
+      !lines[0].contains("marker")
+        && !lines[0].contains("snapshot-")
+        && !lines[0].contains("nonce")
+    );
+    assert!(c.request(&confirm(Value::from("release"))).await.is_err());
+    for changed in [true, false] {
+      let Reply::Lines(lines) = c.request(&preview).await.unwrap() else {
+        panic!()
+      };
+      let value: Value = serde_json::from_str(&lines[0]).unwrap();
+      let response = confirm(value["challenge"].clone());
+      let file = folder.join("payload/file");
+      if changed {
+        std::fs::write(&file, b"changed").unwrap();
+        assert!(c.request(&response).await.is_err());
+        assert!(file.exists());
+        std::fs::write(&file, b"data\n").unwrap();
+      } else {
+        c.request(&response).await.unwrap();
+        assert!(!file.exists());
+        assert!(c.request(&response).await.is_err());
+      }
+    }
+  });
+  restore("after-reclaim").unwrap();
+  assert_eq!(
+    std::fs::read(base.join("after-reclaim/file")).unwrap(),
+    b"data\n"
+  );
   std::fs::write(folder.join("identity"), "tampered").unwrap();
   assert!(archive().is_err());
   rt.block_on(node.stop()).unwrap();

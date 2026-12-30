@@ -1,6 +1,13 @@
 //! Verified copies only. Never remove a source or a partial destination.
 use super::*;
 use std::ffi::CStr;
+mod reclaim;
+pub(super) use reclaim::{Consent, confirm, preview, recover};
+fn same(a: &File, b: &File) -> Result<bool> {
+  let x = a.metadata()?;
+  let y = b.metadata()?;
+  Ok((x.dev(), x.ino()) == (y.dev(), y.ino()))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Receipt {
@@ -57,7 +64,10 @@ fn file_digest(src: &File, dst: Option<&File>, name: &CStr, ino: u64) -> Result<
   let mut buf = vec![0; 128 * 1024];
   let mut bytes = 0u64;
   loop {
-    let n = input.read(&mut buf)?;
+    let n = match input.read(&mut buf) {
+      Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+      n => n?,
+    };
     if n == 0 {
       break;
     }
@@ -143,7 +153,7 @@ fn copy(
   path: PathBuf,
   restore: bool,
 ) -> Result<Receipt> {
-  let live = d.open(data)?;
+  d.container(data)?;
   let (src, destination, expected) = if restore {
     let r = d
       .receipt
@@ -160,7 +170,7 @@ fn copy(
     (src, path, Some(&r.digest))
   } else {
     (
-      live,
+      d.open(data)?,
       path.join(format!("snapshot-{:032x}", rand::random::<u128>())),
       None,
     )
@@ -172,12 +182,16 @@ fn copy(
   )?;
   let hash = digest(&src, Some(&out))?;
   if expected.is_some_and(|h| h != &hash)
-    || digest(&external(&destination, data)?, None)? != hash
+    || digest(&out, None)? != hash
+    || !same(&out, &external(&destination, data)?)?
     || digest(&src, None)? != hash
   {
     return Err("source or destination changed during transfer".into());
   }
-  d.open(data)?;
+  d.container(data)?;
+  if !restore && !same(&src, &d.open(data)?)? {
+    return Err("source replaced".into());
+  }
   Ok(Receipt {
     path: destination,
     revision,
@@ -207,7 +221,10 @@ pub(super) async fn transfer(
     if d.operation.is_some() {
       return Err("operation already held".into());
     }
-    d.open(&data)?;
+    d.container(&data)?;
+    if !restore {
+      d.open(&data)?;
+    }
     if restore && !d.receipt.as_ref().is_some_and(|r| r.revision == a.revision) {
       return Err("no current receipt".into());
     }

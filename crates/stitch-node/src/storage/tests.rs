@@ -45,8 +45,10 @@ fn lease_invalidates_release_and_archive_survives_racing_use() {
       .is_err()
   );
   assert!(a.finish(&r, &json!({"action":"release"}), 150).is_err());
-  a.finish(&r, &json!({"action":"archive"}), 150).unwrap();
+  assert!(a.finish(&r, &json!({"action":"archive"}), 150).is_err());
   a.set_activity(Activity::Idle(160), Some(token)).unwrap();
+  let r = a.begin(161, 1).unwrap();
+  a.finish(&r, &json!({"action":"archive"}), 162).unwrap();
   assert_eq!(a.status(true, 999999, 10), "preserve-unverified-archive");
 }
 #[test]
@@ -57,7 +59,7 @@ fn no_stale_release_after_reuse_or_timeout() {
   a.set_activity(Activity::Idle(103), Some(a.revision))
     .unwrap();
   assert!(a.finish(&r, &json!({"action":"release"}), 105).is_err());
-  assert!(a.begin(106, 1).is_err());
+  assert!(a.review.is_none());
   assert!(a.finish(&r, &json!({"action":"release"}), 191).is_err());
   let next = a.begin(191, 1).unwrap();
   assert_ne!(r.nonce, next.nonce);

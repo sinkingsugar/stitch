@@ -5,6 +5,8 @@ mod tests;
 #[derive(clap::Subcommand, serde::Serialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub(super) enum Action {
+  /// Interactive local user only: discard a single idle archived file after fresh verification.
+  Reclaim { id: String },
   /// User only: verify a new copy below an existing absolute mounted root.
   Archive {
     id: String,
@@ -133,6 +135,34 @@ async fn foreground(argv: &[String], path: &str) -> Result<std::process::ExitSta
 }
 
 pub(super) fn run(cli: &Cli, action: &Action) -> Result<()> {
+  if let Action::Reclaim { id } = action {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+      return Err("reclaim requires an interactive terminal".into());
+    }
+    let rt = super::runtime()?;
+    let mut client = rt.block_on(Client::connect(&super::data_dir(cli)?))?;
+    let mut rpc = |value: serde_json::Value| -> Result<String> {
+      let Reply::Lines(lines) = rt.block_on(client.request(&Request::Storage {
+        input: value.to_string(),
+      }))?
+      else {
+        return Err("unexpected reply".into());
+      };
+      Ok(lines.join("\n"))
+    };
+    let preview = rpc(serde_json::json!({"action":"reclaim","id":id}))?;
+    eprintln!(
+      "{preview}\nPermanently delete this disposable local file. Confirm all users have stopped by typing the challenge exactly:"
+    );
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    println!(
+      "{}",
+      rpc(serde_json::json!({"action":"confirm","answer":answer.trim_end()}))?
+    );
+    return Ok(());
+  }
   if let Action::Run {
     id,
     owner,

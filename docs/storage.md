@@ -1,6 +1,6 @@
-# Managed storage (reclamation is a dry run)
+# Managed storage (review is advisory; interactive reclaim deletes a file)
 
-Use a matching CLI and already running node. `Request::Storage` manages a local ledger. There are two separate modes: real foreground allocations and declared estimates. No cleanup, automatic subscriptions, scheduled work or network client. Only an explicit user command copies files to an already mounted root. No result authorizes deletion.
+Use a matching CLI and already running node. `Request::Storage` manages a local ledger. There are two separate modes: real foreground allocations and declared estimates. No automatic cleanup, automatic subscriptions, scheduled work or network client. Only an explicit user command copies files to an already mounted root. No result authorizes deletion.
 
 ## Real foreground allocations
 
@@ -49,7 +49,7 @@ Answer with `event_reply` on the delivered ask ID. The event schema accepts:
 
 - `{"action":"release"}` → `would-release` for this idle generation only.
 - `{"action":"retain","hours":24}` → protected for 1–168 whole hours; expiry means ask again, never release.
-- `{"action":"archive"}` → preserve indefinitely. A valid archive hold survives a racing lease without changing its token. No reply ever authorizes a copy or removal.
+- `{"action":"archive"}` → preserve indefinitely. An existing archive hold survives reuse; reuse cancels any still-pending review, including a late archive answer. No reply ever authorizes a copy or removal.
 
 ## User-only verified copies and recovery
 
@@ -63,7 +63,15 @@ These are **real operations**, independent of advisory decisions. Only managed a
 
 A receipt binds the revision, path, verification time and BLAKE3 tree hash of sorted names, types and regular file contents. The node streams the copy, syncs, then re-reads both trees. This is not a filesystem snapshot or metadata backup: no modes, timestamps, ACLs, extended attributes or sparse layout. Links and special files are refused for copying. Do not mutate either tree during an operation. Only the latest successful archive receipt is retained. Reuse invalidates it. The receipt and any archive request are never reclamation permission.
 
-An interrupted operation leaves a persisted exclusive hold. Inspect `plan` and independently confirm all clients, descendants and transfers have stopped **before** attesting idle at the recorded revision. Recovery refuses active sessions and stale revisions, invalidates the receipt, and returns to idle with unknown size. No automatic recovery.
+An interrupted operation leaves a persisted exclusive hold. Inspect `plan` and independently confirm all clients, descendants and transfers have stopped **before** attesting idle at the recorded revision. Recovery refuses active sessions and stale revisions. Recovering a lease invalidates the receipt and returns to idle with unknown size. Recovering a copy operation keeps the last verified receipt. Restore can read the archive even after loss of the payload, provided the allocation container and marker remain. No automatic recovery.
+
+## Interactive reclaim (destructive)
+
+`stitch storage reclaim ID` is deliberately limited to **one disposable regular file** at the top level of a managed allocation, with one link, an idle measured revision and a current archive. No caller path, multi-file tree, pending review, active retain, archive hold or unknown activity is eligible. `plan`, automatic pressure and event replies never authorize this operation. Plan requires the local user and omits markers, nonces and paths.
+
+Ensure all writers and users have stopped, including detached descendants. Only use this with trusted local programs, a private, quiescent allocation and a trusted mounted backup. The CLI shows the file, size, revision and hash. Typing the exact one-shot challenge at the terminal within two minutes designates that file disposable. The challenge is bound to the local user connection and pinned snapshot. Local programs with the user's own standing are trusted, not defended against as hostile peers.
+
+Confirmation rechecks the ledger and archive, persists an operation hold, exclusively renames the payload into quarantine, checks identity and hashes again, and unlinks the one file relative to the pinned directory. No recursive removal. The empty tombstone, identity and receipt remain; restore to a fresh destination. If interrupted, `recover` never resumes deletion: it rolls back an intact quarantine without replacement or retires an empty one. Mismatches remain held. These checks are not a filesystem snapshot or a defense against concurrent same-user tampering.
 
 ## Contract and limits
 

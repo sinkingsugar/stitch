@@ -136,7 +136,8 @@ fn authorize(s: &Shared, caller: &Caller, owner: &str) -> Result<()> {
     }
     Caller::Thread(t) => {
       same_owner(s, &owner, t)?;
-      if !s.ceilings_of(t)?.is_empty() {
+      let current = resolve(&s.state().index.lock().expect("index lock"), t)?;
+      if !s.ceilings_of(t)?.is_empty() || !s.ceilings_of(&current)?.is_empty() {
         return Err("restricted thread".into());
       }
       let index = s.state().index.lock().expect("index lock");
@@ -160,6 +161,9 @@ impl Allocation {
       return "unknown-owner";
     }
     if let Some(d) = &self.managed {
+      if d.reclaimed {
+        return "reclaimed";
+      }
       if d.operation.is_some() {
         return "operation-held";
       }
@@ -190,6 +194,7 @@ impl Allocation {
     }
     self.bump()?;
     self.activity = next;
+    self.review = None;
     if self.decision == Decision::Release {
       self.decision = Decision::Pending;
     }
@@ -202,7 +207,7 @@ impl Allocation {
     }
     let review = Review {
       nonce: format!("{:032x}", rand::random::<u128>()),
-      deadline: at.checked_add(90).ok_or("deadline overflow")?,
+      deadline: at.checked_add(96).ok_or("deadline overflow")?,
       revision: self.revision,
     };
     self.review = Some(review.clone());
@@ -263,7 +268,7 @@ fn plan(
       );
       (
         key,
-        json!({"id":id,"allocation":a,"current_owner":owner,"idle_seconds":age,"status":status}),
+        json!({"id":id,"allocation":{"owner":a.owner,"revision":a.revision,"bytes":a.bytes,"activity":a.activity,"decision":a.decision,"managed":a.managed.is_some()},"current_owner":owner,"idle_seconds":age,"status":status}),
       )
     })
     .collect();
@@ -339,6 +344,9 @@ pub(crate) async fn run(s: &Arc<Shared>, caller: &Caller, input: &str) -> Result
   let action: Action = serde_json::from_str(input)?;
   match action {
     Action::Plan { pressure_bytes } => {
+      if !caller.is_user() {
+        return Err("plan requires a local user".into());
+      }
       let mut db = read(&s.data)?;
       for a in db.values_mut() {
         if a.managed.as_ref().is_some_and(|d| d.open(&s.data).is_err()) {

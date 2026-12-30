@@ -19,7 +19,7 @@ Commands:
   answer        Answer an approval a thread is waiting on (see `stitch attention`)
   cancel        Stop a running detached thread
   schedule      Schedules: Stitch waking on its own at times, continuing a detached thread at each firing (design §2.3)
-  storage       Opt-in storage accounting and dry-run decisions. Never moves or deletes data
+  storage       Managed storage: run, review, archive, restore and interactive reclamation
   event         Events from outside programs (docs/events.md): publish one, list them, subscribe a thread or a schedule to a topic pattern
   rename        Name a thread (its title, on every node)
   pin           Pin a thread: first in lists, on every node (`--off` unpins)
@@ -582,11 +582,12 @@ Options:
 ### `stitch storage`
 
 ```text
-Opt-in storage accounting and dry-run decisions. Never moves or deletes data
+Managed storage: run, review, archive, restore and interactive reclamation
 
 Usage: stitch storage [OPTIONS] <COMMAND>
 
 Commands:
+  reclaim   Interactive local user only: discard a single idle archived file after fresh verification
   archive   User only: verify a new copy below an existing absolute mounted root
   restore   User only: verify and restore the current receipt into a new absolute directory
   recover   User only: recover a disconnected lease or interrupted operation after checking all users
@@ -597,6 +598,23 @@ Commands:
   plan      Rank declared allocations; never publishes events. Simulate a byte shortfall
   ask       User only: ask one subscribed owner (can wake it and spend its budget)
   help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch storage reclaim`
+
+```text
+Interactive local user only: discard a single idle archived file after fresh verification
+
+Usage: stitch storage reclaim [OPTIONS] <ID>
+
+Arguments:
+  <ID>
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]

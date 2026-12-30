@@ -8115,6 +8115,8 @@ where
       .await
       .map(Reply::Event),
       Request::Storage { input } => {
+        if !matches!(peer,crate::peer::Peer::Process(Some(_))) {return Err(Error::Config("storage requires a local process".into()));}
+        if who.caller().is_user() {crate::peer::the_user_alone(s,peer).await.map_err(Error::Config)?;}
         let output = storage_session.run(s, &who.caller(), &input).await
           .map_err(|e| Error::Config(e.to_string()))?;
         Ok(Reply::Lines(vec![output.to_string()]))
