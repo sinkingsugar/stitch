@@ -178,8 +178,18 @@ impl SpacesEndpoint {
       let addr = hint.to_addr()?;
       match self.endpoint.connect(addr, SPACE_JOIN_ALPN_1).await {
         Ok(conn) => {
+          struct CloseOnDrop<'a>(&'a Connection, bool);
+          impl Drop for CloseOnDrop<'_> {
+            fn drop(&mut self) {
+              if !self.1 {
+                self.0.close(0u32.into(), b"join cancelled");
+              }
+            }
+          }
+          let mut guard = CloseOnDrop(&conn, false);
           let res =
             join_space_with_confirm(&conn, self.id(), invite, display_name, confirmer).await;
+          guard.1 = true;
           conn.close(0u32.into(), b"join done");
           return res;
         }

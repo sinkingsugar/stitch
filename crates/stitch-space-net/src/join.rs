@@ -18,7 +18,7 @@
 //!   approval by `JOIN_APPROVAL_TIME` (Finding 11).
 //! - The same 6-byte SAS is exposed to both inviter and joiner (Finding 12).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -46,6 +46,8 @@ const EXPORTER: &[u8] = b"EXPORTER-stitch-space-join-1";
 const DOMAIN: &str = "stitch/space-join/1";
 const MAX_ATTEMPTS: u32 = 5;
 const MAX_ACTIVE_INVITES_PER_SPACE: usize = 64;
+const MAX_CLOSED_INVITES_PER_SPACE: usize = 256;
+const CLOSED_INVITE_TTL: Duration = Duration::from_secs(24 * 3600);
 const MAX_JOIN_STATEMENT_PAGES: usize = 512;
 pub const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const JOIN_STEP_TIME: Duration = Duration::from_secs(15);
@@ -132,18 +134,100 @@ impl Drop for InviteLease {
   }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClosedReason {
+  Used,
+  Denied,
+  Expired,
+}
+
+struct ClosedInvite {
+  kind: MemberKind,
+  secret: [u8; 32],
+  reason: ClosedReason,
+  recorded_at: Instant,
+}
+
+pub(crate) enum ClaimOutcome {
+  Claimed(ActiveInvite),
+  InFlight,
+  Closed(ClosedReason),
+  NoMatch,
+}
+
+#[derive(Default)]
+struct RegistryState {
+  active: HashMap<SpaceId, Vec<ActiveInvite>>,
+  closed: HashMap<SpaceId, VecDeque<ClosedInvite>>,
+}
+
+impl RegistryState {
+  fn record_closed(
+    &mut self,
+    space: SpaceId,
+    kind: MemberKind,
+    secret: [u8; 32],
+    reason: ClosedReason,
+    now: Instant,
+  ) {
+    let list = self.closed.entry(space).or_default();
+    while list
+      .front()
+      .is_some_and(|c| now.saturating_duration_since(c.recorded_at) >= CLOSED_INVITE_TTL)
+    {
+      list.pop_front();
+    }
+    if list.len() >= MAX_CLOSED_INVITES_PER_SPACE {
+      list.pop_front();
+    }
+    list.push_back(ClosedInvite {
+      kind,
+      secret,
+      reason,
+      recorded_at: now,
+    });
+  }
+
+  fn prune(&mut self, space: SpaceId, now: Instant) {
+    if let Some(closed) = self.closed.get_mut(&space) {
+      while closed
+        .front()
+        .is_some_and(|c| now.saturating_duration_since(c.recorded_at) >= CLOSED_INVITE_TTL)
+      {
+        closed.pop_front();
+      }
+    }
+    let mut expired = Vec::new();
+    if let Some(active) = self.active.get_mut(&space) {
+      active.retain(|i| {
+        if i.failures >= MAX_ATTEMPTS {
+          return false;
+        }
+        if !i.in_flight && now >= i.expires {
+          expired.push((i.kind, i.secret));
+          return false;
+        }
+        true
+      });
+    }
+    for (kind, secret) in expired {
+      self.record_closed(space, kind, secret, ClosedReason::Expired, now);
+    }
+  }
+}
+
 /// Supports multiple concurrent active invitations per space (Finding 9).
 #[derive(Default)]
 pub struct InviteRegistry {
-  inner: Mutex<HashMap<SpaceId, Vec<ActiveInvite>>>,
+  inner: Mutex<RegistryState>,
 }
 
 impl InviteRegistry {
   pub(crate) fn insert(&self, invite: ActiveInvite) {
-    let mut map = self.inner.lock().expect("lock");
+    let mut state = self.inner.lock().expect("lock");
     let now = Instant::now();
-    let list = map.entry(invite.space).or_default();
-    list.retain(|i| now < i.expires && i.failures < MAX_ATTEMPTS);
+    state.prune(invite.space, now);
+    let list = state.active.entry(invite.space).or_default();
     if list.len() >= MAX_ACTIVE_INVITES_PER_SPACE {
       list.remove(0);
     }
@@ -153,32 +237,50 @@ impl InviteRegistry {
   /// Atomically claim the specific active invitation whose secret and intended
   /// kind match `hello_tag`, marking `in_flight = true` so a single invite can
   /// never raise multiple simultaneous approval prompts.
+  ///
+  /// Specific refusal outcomes (`InFlight`, `Closed`) are returned **only**
+  /// after `verify_tag` proves the caller holds the invite secret, preserving
+  /// zero-oracle opacity for callers without a valid secret.
   pub(crate) fn claim_matching(
     &self,
     space: &SpaceId,
     kind: MemberKind,
     hello_input: &[u8],
     hello_tag: &[u8; 32],
-  ) -> Option<ActiveInvite> {
-    let mut map = self.inner.lock().expect("lock");
+  ) -> ClaimOutcome {
+    let mut state = self.inner.lock().expect("lock");
     let now = Instant::now();
-    let list = map.get_mut(space)?;
-    list.retain(|i| now < i.expires && i.failures < MAX_ATTEMPTS);
-    for inv in list.iter_mut() {
-      if !inv.in_flight && inv.kind == kind {
-        let k = derive_mac_key(&inv.secret);
-        if verify_tag(&k, b"hello", hello_input, hello_tag) {
-          inv.in_flight = true;
-          return Some(inv.clone());
+    state.prune(*space, now);
+    if let Some(list) = state.active.get_mut(space) {
+      for inv in list.iter_mut() {
+        if inv.kind == kind {
+          let k = derive_mac_key(&inv.secret);
+          if verify_tag(&k, b"hello", hello_input, hello_tag) {
+            if inv.in_flight {
+              return ClaimOutcome::InFlight;
+            }
+            inv.in_flight = true;
+            return ClaimOutcome::Claimed(inv.clone());
+          }
         }
       }
     }
-    None
+    if let Some(closed) = state.closed.get(space) {
+      for inv in closed.iter().rev() {
+        if inv.kind == kind {
+          let k = derive_mac_key(&inv.secret);
+          if verify_tag(&k, b"hello", hello_input, hello_tag) {
+            return ClaimOutcome::Closed(inv.reason);
+          }
+        }
+      }
+    }
+    ClaimOutcome::NoMatch
   }
 
   pub(crate) fn release(&self, space: &SpaceId, secret: &[u8; 32]) {
-    let mut map = self.inner.lock().expect("lock");
-    if let Some(list) = map.get_mut(space) {
+    let mut state = self.inner.lock().expect("lock");
+    if let Some(list) = state.active.get_mut(space) {
       for inv in list.iter_mut() {
         if inv.secret == *secret {
           inv.in_flight = false;
@@ -188,8 +290,8 @@ impl InviteRegistry {
   }
 
   pub(crate) fn record_failure(&self, space: &SpaceId, secret: &[u8; 32]) {
-    let mut map = self.inner.lock().expect("lock");
-    if let Some(list) = map.get_mut(space) {
+    let mut state = self.inner.lock().expect("lock");
+    if let Some(list) = state.active.get_mut(space) {
       for inv in list.iter_mut() {
         if inv.secret == *secret {
           inv.failures += 1;
@@ -199,12 +301,15 @@ impl InviteRegistry {
     }
   }
 
-  pub(crate) fn consume(&self, space: &SpaceId, secret: &[u8; 32]) -> bool {
-    let mut map = self.inner.lock().expect("lock");
-    if let Some(list) = map.get_mut(space) {
-      let before = list.len();
-      list.retain(|i| i.secret != *secret);
-      return list.len() < before;
+  pub(crate) fn consume(&self, space: &SpaceId, secret: &[u8; 32], reason: ClosedReason) -> bool {
+    let mut state = self.inner.lock().expect("lock");
+    let removed = state.active.get_mut(space).and_then(|list| {
+      let pos = list.iter().position(|i| i.secret == *secret)?;
+      Some(list.remove(pos))
+    });
+    if let Some(inv) = removed {
+      state.record_closed(*space, inv.kind, inv.secret, reason, Instant::now());
+      return true;
     }
     false
   }
@@ -572,12 +677,35 @@ pub async fn handle_join(
     kind_code,
     roles,
   );
-  let Some(invite) = manager
+  let invite = match manager
     .invites
     .claim_matching(&space, member_kind, &hello_input, &hello_tag)
-  else {
-    manager.auth_guard.record_failure(joiner_ep);
-    return refuse_join(&conn, &mut send, "invalid or expired invitation").await;
+  {
+    ClaimOutcome::Claimed(inv) => inv,
+    ClaimOutcome::InFlight => {
+      return refuse_join(
+        &conn,
+        &mut send,
+        "another join with this invitation is already in progress",
+      )
+      .await;
+    }
+    ClaimOutcome::Closed(ClosedReason::Used) => {
+      manager.auth_guard.record_failure(joiner_ep);
+      return refuse_join(&conn, &mut send, "invitation already used").await;
+    }
+    ClaimOutcome::Closed(ClosedReason::Denied) => {
+      manager.auth_guard.record_failure(joiner_ep);
+      return refuse_join(&conn, &mut send, "invitation was declined").await;
+    }
+    ClaimOutcome::Closed(ClosedReason::Expired) => {
+      manager.auth_guard.record_failure(joiner_ep);
+      return refuse_join(&conn, &mut send, "invitation expired").await;
+    }
+    ClaimOutcome::NoMatch => {
+      manager.auth_guard.record_failure(joiner_ep);
+      return refuse_join(&conn, &mut send, "invalid or expired invitation").await;
+    }
   };
   let _lease = InviteLease {
     manager: manager.clone(),
@@ -675,16 +803,33 @@ pub async fn handle_join(
     reads_existing_history: member_kind.syncs_content(),
     is_second_member,
   };
-  let decision = match timeout(JOIN_APPROVAL_TIME, (invite.approver)(candidate)).await {
-    Ok(d) => d,
-    Err(_) => return refuse_join(&conn, &mut send, "approval timed out").await,
+  let approver_fut = (invite.approver)(candidate);
+  let decision = tokio::select! {
+    d = approver_fut => d,
+    _ = conn.closed() => {
+      return Err(Error::Net("joiner disconnected before approval".into()));
+    }
+    _ = send.stopped() => {
+      return Err(Error::Net("joiner cancelled before approval".into()));
+    }
+    _ = tokio::time::sleep(JOIN_APPROVAL_TIME) => {
+      return refuse_join(&conn, &mut send, "approval timed out").await;
+    }
   };
   let JoinDecision::Admit { can_act } = decision else {
-    manager.invites.consume(&space, &invite.secret);
+    manager
+      .invites
+      .consume(&space, &invite.secret, ClosedReason::Denied);
     return refuse_join(&conn, &mut send, "admission denied by inviter").await;
   };
+  if conn.close_reason().is_some() {
+    return Err(Error::Net("joiner disconnected before admission".into()));
+  }
 
-  if !manager.invites.consume(&space, &invite.secret) {
+  if !manager
+    .invites
+    .consume(&space, &invite.secret, ClosedReason::Used)
+  {
     return refuse_join(&conn, &mut send, "invitation already used").await;
   }
 
