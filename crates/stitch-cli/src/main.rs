@@ -19,6 +19,7 @@ use stitch_node::client::Client;
 use stitch_node::config::Config;
 use stitch_node::keys::{self, Store};
 use stitch_node::place::{self, Place};
+use stitch_node::trustview;
 use stitch_records::{Attachment, Author, Draft, NodeName, RecordId, Ref, kinds};
 use stitch_store::sync::sync_roots;
 use stitch_store::{AssignmentStatus, AttentionItem, BlobStore, Index, RecordRoot, Role};
@@ -27,6 +28,7 @@ mod doomed;
 mod noderun;
 mod phone;
 mod service;
+mod spaces;
 mod tui;
 mod upgrade;
 mod vault;
@@ -94,6 +96,13 @@ enum Command {
     /// Direct addresses only: no relays, nothing published to discovery.
     #[arg(long)]
     local: bool,
+  },
+  /// Spaces shared with other people: threads you open to them, and what
+  /// you publish. Experimental: for people you trust, and a space may have
+  /// to be made again if the format changes.
+  Space {
+    #[command(subcommand)]
+    action: spaces::SpaceCommand,
   },
   /// Run the node in the foreground, or control the running one.
   Node {
@@ -736,6 +745,9 @@ enum RoomCommand {
     /// Models added have no tools.
     #[arg(long)]
     no_tools: bool,
+    /// Add models your settings reserve (`stitch model ls`) all the same.
+    #[arg(long)]
+    reserved: bool,
   },
 }
 
@@ -755,6 +767,9 @@ struct RoomOpts {
   /// Models added have no tools.
   #[arg(long)]
   no_tools: bool,
+  /// Add models your settings reserve (`stitch model ls`) all the same.
+  #[arg(long)]
+  reserved: bool,
 }
 
 /// A participant as typed: `thread:<id>`, else a model.
@@ -762,6 +777,7 @@ fn room_participant(
   arg: &str,
   writable: bool,
   no_tools: bool,
+  reserved: bool,
 ) -> stitch_node::api::RoomParticipantSpec {
   let (thread, model) = match arg.strip_prefix("thread:") {
     Some(t) => (Some(t.to_owned()), None),
@@ -775,6 +791,7 @@ fn room_participant(
     node: None,
     tools: !no_tools,
     read_only: !writable,
+    reserved_ok: reserved,
   }
 }
 
@@ -1187,6 +1204,13 @@ enum ScheduleCommand {
     max_steps: Option<u64>,
     #[arg(long)]
     read_only: bool,
+    /// Changes to the tools of the threads it starts (`-*,+notify`), as
+    /// `chat --tools` takes them (here `--tools` is the profile's).
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    toolset: Vec<String>,
+    /// Changes to their skills.
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    skills: Vec<String>,
     /// Each firing's budget.
     #[arg(long)]
     budget_usd: Option<f64>,
@@ -3100,13 +3124,74 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
 /// A client of this data directory's node, started if needed.
 /// Opens `url` in the user's browser; where none can be started, prints it.
 fn open_in_browser(url: &str) {
+  if untokened(url) {
+    println!("{url}\n{NOT_LET_IN}");
+    return;
+  }
   if !launch_browser(url) {
     println!("{url}");
   }
 }
 
+/// Said with an address of the node's apps that lets no browser in.
+const NOT_LET_IN: &str = "(this command runs as a thread's: it is not told the address that lets a \
+  browser in, and the node opens no browser for it. Run it in a terminal of your own.)";
+
+/// Whether `url` is an address of the node's apps (`http://…localhost…`).
+fn app_address(url: &str) -> Option<(&str, &str)> {
+  let rest = url.strip_prefix("http://")?;
+  let (at, after) = rest.split_once('/').unwrap_or((rest, ""));
+  let host = at.rsplit_once(':').map_or(at, |(h, _)| h);
+  (host == "localhost" || host.ends_with(".localhost")).then_some((at, after))
+}
+
+/// Whether `url` is an address of the node's apps without its token: what
+/// the node tells a thread's command (design §2.3, the node's socket).
+/// Opened, it would only show the sign-in refused.
+fn untokened(url: &str) -> bool {
+  app_address(url).is_some_and(|(_, after)| {
+    let query = after
+      .split_once('?')
+      .map_or("", |(_, q)| q.split('#').next().unwrap_or(""));
+    !query.split('&').any(|p| p.starts_with("k="))
+  })
+}
+
+/// The data directory of this run, for what opens a browser from where
+/// the command line is not at hand (the TUI).
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// Opens `url` in the user's browser, printing nothing: whether it could.
+/// An address of the node's apps is opened by the node
+/// (`Request::OpenInBrowser`), which hands the opener a nonce taken once:
+/// this command's own command line for an opener would show the token to
+/// every process of the user, a sandboxed one too.
 fn launch_browser(url: &str) -> bool {
+  if app_address(url).is_some() {
+    let (Some(data), url) = (DATA_DIR.get().cloned(), url.to_owned()) else {
+      return false;
+    };
+    // On a thread of its own: this may be called inside a runtime.
+    return std::thread::spawn(move || {
+      let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+      else {
+        return false;
+      };
+      rt.block_on(async {
+        let Ok(mut c) = Client::connect(&data).await else {
+          return false;
+        };
+        matches!(
+          c.request(&Request::OpenInBrowser { url }).await,
+          Ok(Reply::Ok)
+        )
+      })
+    })
+    .join()
+    .unwrap_or(false);
+  }
   let opener = if cfg!(target_os = "macos") {
     Some("open")
   } else if cfg!(target_os = "linux") {
@@ -3398,62 +3483,54 @@ fn read_stdin() -> Result<String> {
 /// `stitch mcp`: every configured server started here (not in the node),
 /// its tools listed, then stopped.
 async fn check_mcp(data: &Path) -> Result<()> {
-  use stitch_node::mcp::{Mcp, McpTools};
-  let settings = Config::load(data)?.mcp.unwrap_or_default();
-  if settings.servers.is_empty() {
-    println!(
-      "no MCP servers: add [mcp.servers.<name>] to {}",
-      data.join("config.toml").display()
-    );
-    return Ok(());
-  }
-  let hub = Mcp::new(data);
-  hub.configure(&settings.servers);
   let cwd = std::env::current_dir().ok();
-  let here = McpTools::new(
-    &hub,
-    &settings.enabled(cwd.as_deref()),
-    data.join("downloads"),
-  );
-  here.prepare().await;
-  let enabled: std::collections::BTreeSet<String> =
-    here.definitions().into_iter().map(|d| d.name).collect();
-  for server in hub.servers() {
-    match server.tools().await {
-      Ok(tools) => {
-        println!(
-          "{}: {} tool(s){}",
-          server.name,
-          tools.len(),
-          if server.settings.share == Some(true) {
-            ", shared with your other nodes"
-          } else {
-            ""
-          }
-        );
-        for t in tools {
-          let name = stitch_node::mcp::exposed_name(&server.name, &t.name)
-            .unwrap_or_else(|| format!("{} (name too long: left out)", t.name));
-          println!(
-            "  {name}{}{}",
-            if enabled.contains(&name) {
-              "  [enabled here]"
-            } else {
-              ""
-            },
-            if server.allows(&t.name) {
-              "  [runs without asking]"
-            } else {
-              ""
-            }
-          );
+  // In a sandbox that masks the node's secrets, the servers started here
+  // would get none of their keys: the node starts its own and answers.
+  if stitch_node::sandbox::masked_here(data) {
+    let mut c = Client::connect(data).await.map_err(|e| {
+      format!(
+        "{e}: this shell's sandbox keeps the servers' keys from `stitch mcp` (the node's own \
+         secrets are masked in it), so the running node checks them, and none runs"
+      )
+    })?;
+    let req = Request::McpCheck {
+      cwd: cwd.as_ref().map(|d| d.display().to_string()),
+    };
+    return match c.request(&req).await? {
+      Reply::Lines(lines) => {
+        for l in lines {
+          println!("{l}");
         }
+        Ok(())
       }
-      Err(e) => println!("{}: {e}", server.name),
-    }
+      Reply::Error(e) => Err(e.into()),
+      other => Err(format!("unexpected reply: {other:?}").into()),
+    };
+  }
+  let settings = Config::load(data)?.mcp.unwrap_or_default();
+  let hub = stitch_node::mcp::Mcp::new(data);
+  for l in stitch_node::mcp::check(&hub, &settings, cwd.as_deref(), data, true).await {
+    println!("{l}");
   }
   hub.stop_all().await;
   Ok(())
+}
+
+/// Refuses a command that reads the node's own secrets itself (`what`:
+/// which, and why it is not a thread's to run) in a shell whose sandbox
+/// masks them (design §2.3), saying so rather than failing on a file.
+fn not_masked(cli: &Cli, command: &str, what: &str) -> Result<()> {
+  if !stitch_node::sandbox::masked_here(&data_dir(cli)?) {
+    return Ok(());
+  }
+  Err(
+    format!(
+      "`{command}` does not run in this shell: its sandbox masks the node's own secrets, and \
+       {what}. It is the user's to run, in a terminal of theirs; a thread that needs it runs it \
+       outside the sandbox (`outside: true`), which asks the user."
+    )
+    .into(),
+  )
 }
 
 /// Asks on the terminal; `None` when there is none (the approval then
@@ -3650,6 +3727,9 @@ fn tui(cli: &Cli) -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
   stitch_node::set_build(env!("STITCH_BUILD"));
+  if let Ok(data) = data_dir(&cli) {
+    let _ = DATA_DIR.set(data);
+  }
   let Some(command) = &cli.command else {
     return tui(&cli);
   };
@@ -3672,9 +3752,25 @@ fn run(cli: Cli) -> Result<()> {
         println!("home workspace {}", root.dir().display());
       }
     }
-    Command::Vault { v4: false, action } => vault::run(&cli, action)?,
-    Command::Vault { v4: true, action } => vault_v4::run(&cli, action)?,
+    Command::Vault { v4, action } => {
+      not_masked(
+        &cli,
+        "stitch vault",
+        "the vault's commands work with its device key and recovery kit, which decrypt every \
+         backup",
+      )?;
+      if *v4 {
+        vault_v4::run(&cli, action)?
+      } else {
+        vault::run(&cli, action)?
+      }
+    }
     Command::Proxy { dir, action } => {
+      not_masked(
+        &cli,
+        "stitch proxy",
+        "the proxy holds the provider keys and spends them for the tokens it gives out",
+      )?;
       let data = data_dir(&cli)?;
       let dir = dir.clone().unwrap_or_else(|| data.join("proxy"));
       match action {
@@ -3999,9 +4095,12 @@ fn run(cli: Cli) -> Result<()> {
       if text.trim().is_empty() {
         return Err("nothing to send".into());
       }
+      // By its whole path, not looked at here: the node reads it, and
+      // says so when it does not (a file kept from a thread's command,
+      // which this command's own sandbox would refuse with less words).
       let attachments = attachments
         .iter()
-        .map(|p| std::fs::canonicalize(p).map(|p| p.display().to_string()))
+        .map(|p| std::path::absolute(p).map(|p| p.display().to_string()))
         .collect::<std::io::Result<Vec<_>>>()?;
       if *detach {
         if !attachments.is_empty() || thread.is_some() {
@@ -4339,6 +4438,19 @@ fn run(cli: Cli) -> Result<()> {
           }
         }
         Ok::<_, Box<dyn Error>>(())
+      })?;
+    }
+    Command::Space { action } => {
+      // An `@file` is read here, where the path was typed.
+      let text = match action {
+        spaces::SpaceCommand::Draft { text, .. } => Some(text_arg(text)?),
+        spaces::SpaceCommand::Say { text, .. } if text == "-" => Some(read_stdin()?),
+        spaces::SpaceCommand::Say { text, .. } => Some(text_arg(text)?),
+        _ => None,
+      };
+      runtime()?.block_on(async {
+        let mut c = client(&cli).await?;
+        spaces::run(&mut c, action, text).await
       })?;
     }
     Command::Notify {
@@ -4784,7 +4896,7 @@ fn run(cli: Cli) -> Result<()> {
           from_thread: None,
           participants: participants
             .iter()
-            .map(|p| room_participant(p, opts.writable, opts.no_tools))
+            .map(|p| room_participant(p, opts.writable, opts.no_tools, opts.reserved))
             .collect(),
           scopes: scopes
             .iter()
@@ -4804,7 +4916,7 @@ fn run(cli: Cli) -> Result<()> {
           from_thread: Some(thread.clone()),
           participants: models
             .iter()
-            .map(|p| room_participant(p, opts.writable, opts.no_tools))
+            .map(|p| room_participant(p, opts.writable, opts.no_tools, opts.reserved))
             .collect(),
           scopes: Vec::new(),
           mode: opts.mode.clone(),
@@ -4824,11 +4936,12 @@ fn run(cli: Cli) -> Result<()> {
           hop_cap,
           writable,
           no_tools,
+          reserved,
         } => Request::RoomUpdate {
           thread: room.clone(),
           add: add
             .iter()
-            .map(|p| room_participant(p, *writable, *no_tools))
+            .map(|p| room_participant(p, *writable, *no_tools, *reserved))
             .collect(),
           remove: remove.clone(),
           mute: mute.clone(),
@@ -5158,6 +5271,8 @@ fn run(cli: Cli) -> Result<()> {
           model,
           max_steps,
           read_only,
+          toolset,
+          skills,
           budget_usd,
           budget_tokens,
           budget_minutes,
@@ -5184,6 +5299,7 @@ fn run(cli: Cli) -> Result<()> {
             "budget_usd": budget_usd, "budget_tokens": budget_tokens,
             "budget_minutes": budget_minutes, "daily_cap_usd": daily_cap_usd,
             "check": check, "check_file": check_file, "reports_to": reports_to,
+            "toolset": toolset, "skills": skills,
           });
           if *read_only {
             i["read_only"] = true.into();
@@ -5813,7 +5929,9 @@ fn run(cli: Cli) -> Result<()> {
           // carries it over), and the client reads it at start.
           let url = format!("{url}{route}");
           println!("{url}");
-          if !*no_open && !launch_browser(&url) {
+          if untokened(&url) {
+            eprintln!("{NOT_LET_IN}");
+          } else if !*no_open && !launch_browser(&url) {
             eprintln!("(no browser could be started here: open the address above)");
           }
         }
@@ -6521,12 +6639,9 @@ fn run(cli: Cli) -> Result<()> {
         Ok::<_, Box<dyn Error>>(())
       })?;
     }
-    Command::Identity => identity_command(&cli)?,
+    Command::Identity => print_trust(&cli, trustview::IDENTITY)?,
     Command::Fleet(cmd) => fleet_command(&cli, cmd)?,
-    Command::Id => {
-      let key = load_or_create_key(&data_dir(&cli)?.join("node.key"))?;
-      println!("{}", key.public());
-    }
+    Command::Id => print_trust(&cli, trustview::ID)?,
     Command::Peer(PeerCommand::Add { name, id, addrs }) => {
       let path = data_dir(&cli)?.join("peers.toml");
       let mut peers = Peers::load(&path)?;
@@ -6538,26 +6653,7 @@ fn run(cli: Cli) -> Result<()> {
       std::fs::create_dir_all(data_dir(&cli)?)?;
       peers.save(&path)?;
     }
-    Command::Peer(PeerCommand::Ls) => {
-      let state = trust(&cli)?;
-      // What the running node last knew of each (`peers-seen.toml`).
-      let seen = state
-        .seen_path()
-        .map(|p| stitch_net::SeenPeers::load(&p))
-        .unwrap_or_default();
-      for p in state.known_peers()? {
-        let addrs: Vec<String> = p.addrs.iter().map(ToString::to_string).collect();
-        println!("{:<12} {}  {}", p.name, p.id, addrs.join(" "));
-        if let Some(s) = seen.peer.get(&p.name) {
-          println!("{:<12} {}", "", seen_line(s));
-        }
-      }
-      // Peer identity v2: who has access, the admins, the legacy list.
-      if state.identity().is_some() {
-        println!();
-        print_status(&state.fleet_status()?);
-      }
-    }
+    Command::Peer(PeerCommand::Ls) => print_trust(&cli, trustview::PEERS)?,
     Command::Peer(PeerCommand::Remove { name }) => {
       let state = trust(&cli)?;
       let target = state
@@ -7379,39 +7475,6 @@ fn run(cli: Cli) -> Result<()> {
   Ok(())
 }
 
-/// A peer's reachability: `reached 2m ago, direct 192.168.0.20:4433, 3 ms;
-/// last sync 0.81s`, then the failure since, if any.
-fn seen_line(s: &stitch_net::Seen) -> String {
-  let mut parts = Vec::new();
-  match s.reached {
-    Some(at) => {
-      let mut p = format!("reached {}", stitch_net::ago(at));
-      match s.path {
-        Some(stitch_net::PathKind::Direct) => {
-          p.push_str(", direct");
-          if let Some(a) = &s.addr {
-            p.push_str(&format!(" {a}"));
-          }
-        }
-        Some(stitch_net::PathKind::Relay) => p.push_str(", relay"),
-        None => {}
-      }
-      if let Some(ms) = s.rtt_ms {
-        p.push_str(&format!(", {ms} ms"));
-      }
-      parts.push(p);
-    }
-    None => parts.push("never reached".into()),
-  }
-  if let Some(ms) = s.sync_ms {
-    parts.push(format!("last sync {:.2}s", ms as f64 / 1000.0));
-  }
-  if let (Some(at), Some(e)) = (s.failed, &s.error) {
-    parts.push(format!("failed {}: {e}", stitch_net::ago(at)));
-  }
-  parts.join("; ")
-}
-
 /// The trust view (local list and peer records) without a running node.
 fn trust(cli: &Cli) -> Result<NodeState> {
   let data = data_dir(cli)?;
@@ -7456,82 +7519,53 @@ fn text_arg(v: &str) -> Result<String> {
   }
 }
 
-fn identity_command(cli: &Cli) -> Result<()> {
+/// Prints a view of the node's identity and trust (`trustview`): the
+/// running node's, so that this command reads no key itself (a thread's
+/// sandbox may mask them, design §2.3); with no node running, or one from
+/// before it answered, from the data directory as before.
+fn print_trust(cli: &Cli, what: &str) -> Result<()> {
   let data = data_dir(cli)?;
-  let local = stitch_net::fleet::Local::load_or_create(&data.join("identity"))?;
-  println!("node ID:      {}", local.node);
-  println!("fingerprint:  {}", local.fingerprint());
-  let endpoint = load_or_create_key(&data.join("node.key"))?.public();
-  println!("endpoint:     {endpoint} (a routing hint only)");
-  match stitch_net::trust::FleetPin::load(&data.join("identity/fleet.toml"))? {
-    Some(pin) => println!(
-      "fleet:        {} (genesis {})",
-      pin.fleet,
-      pin.genesis.fingerprint()
-    ),
-    None => println!("fleet:        none pinned (v1 only, as before)"),
+  let asked = runtime()?.block_on(async {
+    let mut c = match Client::connect(&data).await {
+      Ok(c) => c,
+      // No node: read here.
+      Err(stitch_node::Error::NotRunning) => return Ok(None),
+      // A node of another version, or one restarting: said, not read
+      // around.
+      Err(e) => return Err(e.to_string()),
+    };
+    let req = Request::Trust {
+      what: what.to_owned(),
+    };
+    match c.request(&req).await {
+      Ok(Reply::Lines(lines)) => Ok(Some(lines)),
+      // What the node said stands: nothing is read here after it.
+      Ok(Reply::Error(e)) => Err(e),
+      Ok(other) => Err(format!("unexpected reply: {other:?}")),
+      Err(e) => Err(e.to_string()),
+    }
+  })?;
+  let lines = match asked {
+    Some(lines) => lines,
+    None if stitch_node::sandbox::masked_here(&data) => {
+      return Err(
+        "no node runs for this data directory, and this shell's sandbox masks the node's keys, \
+         which this command would read itself: the running node answers it"
+          .into(),
+      );
+    }
+    None => match what {
+      trustview::ID => vec![trustview::endpoint(&data)?],
+      trustview::IDENTITY => trustview::identity(&data, &trustview::endpoint(&data)?)?,
+      trustview::PEERS => trustview::peers(&trust(cli)?)?,
+      trustview::MIGRATE => trustview::migrate(&data),
+      _ => trustview::fleet(&trust(cli)?)?,
+    },
+  };
+  for l in lines {
+    println!("{l}");
   }
   Ok(())
-}
-
-fn print_status(st: &stitch_net::fleet::Status) {
-  println!(
-    "fleet {} (genesis {})",
-    st.pin.fleet,
-    st.pin.genesis.fingerprint()
-  );
-  println!(
-    "this node: {} {}{}",
-    st.node,
-    st.fingerprint,
-    if st.admin { " (admin)" } else { "" }
-  );
-  if let Some(o) = &st.overflow {
-    println!("ROSTER REFUSED: {o}: nobody is let in on /2");
-  }
-  if st.foreign_bundle {
-    println!("WARNING: an admission of this node's ID binds a bundle not its own");
-  }
-  if st.heads > 1 {
-    println!(
-      "WARNING: the authority chain is forked ({} heads): merge it",
-      st.heads
-    );
-  }
-  println!("admins (A*):");
-  for (name, fp) in &st.admins {
-    println!("  {name:<12} {fp}");
-  }
-  println!("nodes with access:");
-  for (name, node, fp, seq, admin) in &st.members {
-    let a = if *admin { " admin" } else { "" };
-    println!("  {name:<12} {node} {fp} seq {seq}{a}");
-  }
-  for n in &st.conflicts {
-    println!("  CONFLICT: {n} has conflicting admissions (denied until resolved)");
-  }
-  for n in &st.name_clashes {
-    println!("  NAME CLASH: `{n}` names more than one node: rename one");
-  }
-  let l = &st.legacy;
-  println!(
-    "legacy (v1) list{}:",
-    if l.disabled {
-      " (disabled: /1 off)"
-    } else {
-      ""
-    }
-  );
-  for p in &l.peers {
-    let state = match (&p.upgraded, p.removed) {
-      (Some(n), _) => format!("upgraded ({n}): /1 refused"),
-      (None, true) => "removed: /1 refused".into(),
-      (None, false) if l.disabled => "/1 off".into(),
-      (None, false) => "still on /1".into(),
-    };
-    println!("  {:<12} {}  {state}", p.name, p.endpoint);
-  }
-  println!("verified statements kept: {}", st.verified);
 }
 
 fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
@@ -7550,7 +7584,7 @@ fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
     _ => stitch_net::trust::Reason::Lost,
   };
   match cmd {
-    FleetCommand::Status => print_status(&pinned()?.fleet_status()?),
+    FleetCommand::Status => print_trust(cli, trustview::FLEET)?,
     FleetCommand::Genesis { replace } => {
       user_only("the genesis")?;
       let state = trust(cli)?;
@@ -7720,7 +7754,9 @@ fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
           println!("not paused");
         }
       }
-      println!("{}", stitch_node::fleet_migrate::status(&data));
+      // The journal is in `identity/`, which a thread's sandbox may mask:
+      // the running node says where it stands.
+      print_trust(cli, trustview::MIGRATE)?;
     }
     FleetCommand::Legacy(FleetLegacyCommand::Disable { force }) => {
       user_only("disabling the legacy list")?;

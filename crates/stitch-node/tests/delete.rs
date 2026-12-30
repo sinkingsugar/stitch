@@ -713,12 +713,38 @@ async fn ephemeral_stale_offline_node_never_deletes_and_remote_spawn_carries_ttl
   };
   assert_eq!(kept, vec!["permanent"]);
 
+  // The inviter knows only the Mac's ID from the peer record. Local
+  // discovery cannot resolve it after restart. Supply the actual bound
+  // address so expiry itself can sync, without waiting for a reverse dial
+  // or pre-syncing the Keep from the Mac.
+  let path = phone.join("peers.toml");
+  let mut peers = Peers::load(&path).unwrap();
+  let port = Config::load(&mac).unwrap().port.unwrap();
+  peers
+    .add(stitch_net::Peer {
+      name: "mac".into(),
+      id: stitch_net::load_or_create_key(&mac.join("node.key"))
+        .unwrap()
+        .public()
+        .to_string(),
+      addrs: vec![([127, 0, 0, 1], port).into()],
+    })
+    .unwrap();
+  peers.save(&path).unwrap();
   // Restart stale phone: startup must NOT reap, and expire_at syncs with mac
   // first, sees the Keep, and leaves the thread alive on both nodes.
   let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
   assert_eq!(phone_node.expire_at(way_future).await, 0);
   assert!(has(&phone, &t), "stale phone synced Keep and did not reap");
+  assert_eq!(
+    stitch_node::meta::thread_ttl(
+      &Index::open(&phone.join("index.sqlite")).unwrap(),
+      &t.parse().unwrap(),
+    ),
+    None,
+    "the phone actually synced Keep, not just skipped expiry while offline"
+  );
   assert!(has(&mac, &t), "mac still has kept thread");
 
   // Remote spawn from phone onto mac with a 2h TTL carries ttl_secs across the assignment.

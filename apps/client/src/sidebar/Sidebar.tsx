@@ -1,16 +1,19 @@
+import { preview } from "../spaces/logic";
 import { signal } from "@preact/signals";
 import * as A from "../actions/state";
 import * as S from "../store";
 import * as H from "../home/state";
 import { dotOf, money, short, titleOf, useTick, now } from "../home/util";
 import { SearchBox } from "../actions/Search";
+import { SpacesSection } from "../spaces/Spaces";
+import { PendingBadge } from "../spaces/Manage";
 import { useEffect, useState } from "preact/hooks";
 import { group, openByDefault, type Section } from "./groups";
 import { asksTitle, rowCounts } from "../digest/logic";
 import { ago } from "../home/util";
 import { contextSaid, overWindow } from "../context";
 import { cardTop, resetSideWidth, setSideWidth, sideWidth, toggleSide } from "./width";
-import { mapShown } from "../nav";
+import { mapShown, route } from "../nav";
 import type { ThreadItem } from "../model";
 import { remoteSession, signOut } from "../remote";
 
@@ -62,7 +65,7 @@ function Card() {
       {d && !d.fresh && <div class="hc-stale">stale: the conversation moved since this digest</div>}
       {line && <div class="hc-counts">{line}</div>}
       {goal && goal !== title && <div class="hc-goal">{goal}</div>}
-      {!d && t.last_words && <div class="hc-head">{t.last_words}</div>}
+      {!d && t.last_words && <div class="hc-head">{preview(t.last_words)}</div>}
       <div class="hc-meta">
         {t.place} · {t.node} · {t.state}{t.cost != null ? ` · ${money(t.cost)}` : ""}
         {t.expires_at && <><br />⏳ ephemeral · expires in {A.expiresIn(t.expires_at)}</>}
@@ -134,7 +137,7 @@ function Row({ n, depth, tree, place }: { n: H.TreeNode; depth: number; tree: bo
             </span>
             {t.digest
               ? <span class={"words dg" + (t.digest.fresh ? "" : " stale")} title={t.digest.fresh ? undefined : "stale: the conversation moved since this digest"}>{t.digest.headline}</span>
-              : <span class="words">{t.last_words ?? ""}</span>}
+              : <span class="words">{preview(t.last_words) ?? ""}</span>}
           </span>
         </button>
       </div>
@@ -232,10 +235,11 @@ export function Sidebar({ onNew, onNewRoom }: { onNew: () => void; onNewRoom?: (
       <Grip />
       <Card />
       <div class="side-top">
-        <button class={"apptitle" + (S.homeView.value ? " sel" : "")} onClick={() => S.goHome()}>
+        <button class={"apptitle" + (S.homeView.value && route.value.kind !== "shared" && route.value.kind !== "spaces" ? " sel" : "")} onClick={() => S.goHome()}>
           Stitch
           {needs > 0 && <span class="badge" title="Waiting on you">{needs}</span>}
         </button>
+        <PendingBadge />
         {anyUnread && <button class="markall" title="Mark every conversation read" onClick={() => { if (confirm("Mark every conversation as read?")) void S.markAllRead(); }}>✓ all read</button>}
         {mapShown.value && <button class="collapse" title="Hide the sidebar (the map takes the width)" aria-label="Hide the sidebar" onClick={toggleSide}>«</button>}
         {onNewRoom && <button class="newroom" title="New room: models and threads talking together (design §2.27)" onClick={onNewRoom}>＋ Room</button>}
@@ -250,6 +254,7 @@ export function Sidebar({ onNew, onNewRoom }: { onNew: () => void; onNewRoom?: (
       <SearchBox />
       <div class="rows" onScroll={hideNow}>
         {!q && <Apps />}
+        {!q && <SpacesSection />}
         {g.pinned.length > 0 && (
           <div class="section">
             <div class="sec">

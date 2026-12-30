@@ -602,6 +602,112 @@ async fn an_app_is_shown_served_kept_pinned_and_reports() {
     .unwrap();
   assert_eq!(forged.status(), 403, "a POST from another origin");
 
+  // The cookie is a session made from the token, never the token itself.
+  assert!(!cookie.contains(token), "{cookie}");
+  // The launcher's page carries nothing that lets a browser in: its
+  // links are followed through the launcher, which hands a nonce good
+  // once, at that app's address.
+  let list = http.get(&launcher).send().await.unwrap();
+  assert_eq!(list.status(), 303);
+  let mine = list.headers()["set-cookie"]
+    .to_str()
+    .unwrap()
+    .split(';')
+    .next()
+    .unwrap()
+    .to_owned();
+  let list = http
+    .get(format!("http://localhost:{port}/"))
+    .header("cookie", &mine)
+    .send()
+    .await
+    .unwrap();
+  let page = list.text().await.unwrap();
+  assert!(!page.contains("k=") && !page.contains(token), "{page}");
+  let link = page
+    .split("href=\"")
+    .filter_map(|l| l.split('"').next())
+    .find(|l| l.starts_with("/_open"))
+    .expect("a link to the pinned app")
+    .to_owned();
+  assert!(link.starts_with("/_open?h="), "{link}");
+  let follow = http
+    .get(format!("http://localhost:{port}{link}"))
+    .header("cookie", &mine)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(follow.status(), 303);
+  let to = follow.headers()["location"].to_str().unwrap().to_owned();
+  assert!(to.contains("?n=") && !to.contains(token), "{to}");
+  assert_eq!(http.get(&to).send().await.unwrap().status(), 303);
+  assert_eq!(http.get(&to).send().await.unwrap().status(), 403, "once");
+  assert_eq!(
+    http
+      .get(format!("http://localhost:{port}{link}"))
+      .send()
+      .await
+      .unwrap()
+      .status(),
+    403,
+    "the launcher's links are the user's browser's"
+  );
+
+  // What the node's own browser presents for a thread's web tools
+  // (`browse_web`, `web_eval`) lets it into an app's pages, and not into
+  // the launcher, the built-in web client, nor the node's WebSocket.
+  let key = blake3::derive_key("stitch apps tools v1", token.as_bytes());
+  let tools = format!("stitch=t{}", blake3::keyed_hash(&key, b"tools").to_hex());
+  let with_tools = |url: String| {
+    let http = http.clone();
+    let tools = tools.clone();
+    async move {
+      http
+        .get(url)
+        .header("cookie", tools)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+    }
+  };
+  assert_eq!(with_tools(format!("{origin}/")).await, 200, "an app's page");
+  assert_eq!(with_tools(format!("http://localhost:{port}/")).await, 403);
+  assert_eq!(
+    with_tools(format!("http://localhost:{port}{link}")).await,
+    403
+  );
+  let Reply::App {
+    url: Some(client), ..
+  } = c.request(&Request::Client).await.unwrap()
+  else {
+    panic!("the web client's address");
+  };
+  let client = client
+    .split('?')
+    .next()
+    .unwrap()
+    .trim_end_matches('/')
+    .to_owned();
+  assert_eq!(
+    with_tools(format!("{client}/")).await,
+    403,
+    "the web client"
+  );
+  assert_eq!(with_tools(format!("{client}/_stitch/ws")).await, 403);
+  assert_ne!(
+    http
+      .get(format!("{client}/"))
+      .header("cookie", &mine.replace("localhost", "x"))
+      .send()
+      .await
+      .unwrap()
+      .status(),
+    403,
+    "the user's own browser reads the web client"
+  );
+
   // A report wakes the thread with the data (past the rate limit).
   tokio::time::sleep(Duration::from_secs(2)).await;
   let r = node

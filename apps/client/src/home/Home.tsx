@@ -1,3 +1,4 @@
+import { preview } from "../spaces/logic";
 import { useEffect, useState } from "preact/hooks";
 import { canOpen, DAYS, recentThreads, src, threads } from "./source";
 import type { ThreadItem } from "../model";
@@ -186,7 +187,7 @@ export function Working() {
                 <div class="running"><i class="spin" />running {t.in_flight.headline}{t.in_flight.since ? ` · ${spoken(t.in_flight.since)}` : ""}</div>
               </>
             ) : (
-              <div class="meta">{sentence(t.last_words) || (t.last_step ? "working…" : t.said) || "working…"}</div>
+              <div class="meta">{sentence(preview(t.last_words)) || (t.last_step ? "working…" : t.said) || "working…"}</div>
             )}
             <div class="meta">{t.node} · {t.place} · {t.last_step ? "last step" : "sent"} {ago(lastOf(t))}</div>
           </div>

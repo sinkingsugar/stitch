@@ -220,7 +220,8 @@ five dates, a search then a read of each hit.
   allowed runs unasked; a read-only thread refuses what it refuses). The
   rest of the code asks for its own effects as usual.
 - A failed call fails the shard with the tool's message: `Maybe` catches
-  it (Maybe may log, so a run with it asks once for itself).
+  it (it logs what it caught, so a run with it asks once for itself; not
+  with `silent: true`).
 - Images a tool returns (a screenshot, a capture) come back with
   `otter_run`'s result, at most 8 a run (the latest); the String says so.
 - Not callable: `otter_run`, `spawn`, `send`, `wait`, `cancel`, `wake_at`,

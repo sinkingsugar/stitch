@@ -1,0 +1,71 @@
+/* Threads in the open (design §2.38). */
+.space .spname { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; background: none; border: none; padding: 4px 6px 4px 12px; font-weight: 600; }
+.space .spname .fold { width: 10px; font-size: 11px; color: var(--ink2); }
+.spby { padding: 4px 6px 0 28px; font-size: 11px; color: var(--ink2); }
+aside .row .sline { padding-left: 26px; }
+.spnote { padding: 2px 12px 4px 28px; }
+.sperr { color: var(--coral); font-size: 12px; margin: 0; padding: 2px 12px; overflow-wrap: anywhere; }
+.sref { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.sref code { font-family: var(--mono); font-size: 12px; user-select: all; overflow-wrap: anywhere; min-width: 0; }
+.sref button { flex: none; padding: 3px 10px; font-size: 12px; }
+/* Reading sends nothing: the read-only rules that hide a header's buttons do not reach here. */
+.shared .smsg { flex: none; min-width: 0; overflow-wrap: anywhere; }
+.shared .smsg.person { background: var(--panel2); border-radius: 12px; padding: 8px 14px; }
+.shared .swho { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.shared .md pre { overflow-x: auto; }
+.shared .md > :first-child { margin-top: 4px; }
+.shared .md > :last-child { margin-bottom: 0; }
+.shared > .err { cursor: default; }
+.sharechip { font-size: 11px; padding: 1px 8px; border-radius: 10px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.sharechip.on { color: var(--mint); border-color: var(--mint); }
+.sharechip.held { color: var(--apricot); border-color: var(--apricot); }
+.sharechip.off { color: var(--ink2); }
+.card p { margin: 0; }
+.sstate.on { color: var(--mint); }
+.sstate.held { color: var(--apricot); }
+.sfield { display: flex; align-items: center; gap: 10px; }
+.sfield select { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: var(--panel2); border: 1px solid var(--edge); border-radius: 8px; padding: 6px 8px; }
+.scheck { display: flex; align-items: center; gap: 8px; }
+/* Writing in a teammate's conversation. */
+.composer.ssay { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.composer.ssay > * { width: 100%; max-width: 820px; margin: 0 auto; }
+.ssay .sayrow { display: flex; gap: 8px; align-items: flex-end; }
+.ssay textarea { flex: 1; min-width: 0; resize: vertical; }
+.ssay .sperr { padding: 0; }
+.sasked summary { cursor: pointer; }
+.sasked p { margin: 6px 0 0; }
+/* A teammate's words in one's own thread: not one's own bubble. */
+.msg.teammate { border: 1px solid var(--edge); border-left: 3px solid var(--apricot); overflow-wrap: anywhere; }
+.msg.teammate .swho { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.msg.teammate .md > :last-child { margin-bottom: 0; }
+@media (max-width: 720px) {
+  .shared > header .hctl .sref { width: 100%; }
+  .shared > header .hctl .sref code { flex: 1; }
+}
+/* Making, joining and looking after spaces. */
+.spaces-view .transcript > * { flex: none; }
+.spcard { display: flex; flex-direction: column; gap: 10px; background: var(--panel); border: 1px solid var(--edge); border-radius: 14px; padding: 16px 18px; }
+.spcard h2 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.spcard p { margin: 0; overflow-wrap: anywhere; }
+.spcard label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.spcard textarea { width: 100%; resize: vertical; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.spcard input { width: 100%; }
+.spcard .btns { display: flex; flex-wrap: wrap; gap: 8px; }
+.sprequest { border-color: var(--apricot); }
+.spcode { font-family: var(--mono); font-size: 22px; font-weight: 700; text-align: center; padding: 14px; border: 2px dashed var(--apricot); border-radius: 10px; overflow-wrap: anywhere; user-select: all; }
+.spmembers { list-style: none; margin: 0; padding: 0; }
+.spmembers li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--edge); }
+.spmembers li:first-child { border-top: none; }
+.spwho { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; overflow-wrap: anywhere; }
+.spticket { display: flex; flex-direction: column; gap: 8px; }
+.spnotice { color: var(--apricot); font-size: 13px; }
+.spchange { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--edge); padding-top: 10px; }
+.spbadge { padding: 2px 8px; font-size: 12px; white-space: nowrap; background: var(--apricot); color: #2b1800; font-weight: 700; border-color: transparent; }
+.sec .spmanage { padding: 0 6px; font-size: 11px; line-height: 16px; background: none; }
+.sppending { display: block; width: 100%; text-align: left; margin: 2px 0; font-size: 12px; border-color: var(--apricot); color: var(--apricot); background: none; overflow-wrap: anywhere; }
+.spempty { display: flex; flex-direction: column; gap: 6px; padding: 4px 12px 8px 24px; align-items: flex-start; }
+.splink { flex: none; }
+/* A header's line wraps here: names are as long as their owners made them. */
+.shared > header .htitle .meta { white-space: normal; overflow-wrap: anywhere; }
+/* A badge more in the sidebar's top row: it wraps rather than spill over the page. */
+aside .side-top { flex-wrap: wrap; }

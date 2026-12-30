@@ -1,4 +1,4 @@
-# Read-only light dashboard (§2.38)
+# Read-only light dashboard (§2.39)
 
 ## Node registration (W7)
 

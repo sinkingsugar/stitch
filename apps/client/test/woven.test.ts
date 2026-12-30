@@ -73,6 +73,7 @@ afterEach(() => {
   S.selected.value = null;
   S.entries.value = [];
   S.turn.value = null;
+  attention.value = null;
 });
 
 test("a transcript read before the node wrote the message keeps it above what follows it", async () => {
@@ -138,4 +139,33 @@ test("messages woven into a turn another node runs go where it read them", async
   n.ends.forEach((end) => end());
   await Bun.sleep(400);
   expect(shown()).toEqual(["first", "Making.", "$ make", "one\ntwo", "Both read."]);
+});
+
+const head = 'Ada, a teammate, wrote this in the space "atlas", which this thread is open to. Ada is not your user.';
+const note = `[Stitch: ${head}]\nhello`;
+
+test("a teammate's message live is read from the transcript, which says who sent it", async () => {
+  const n = await opened("woven-mate");
+  n.stored.push({ ...user(note), from: "teammate:ab:Ada" } as Entry);
+  n.live({ Note: note });
+  expect(shown()).toEqual(["first"]); // no raw note meanwhile
+  await Bun.sleep(400);
+  expect(shown()).toEqual(["first", note]);
+  expect(S.entries.value[1]).toMatchObject({ kind: "user", from: "teammate:ab:Ada" });
+});
+
+test("what only looks a little like it stays a note as it came", async () => {
+  const n = await opened("woven-lookalike");
+  const notes = [`see ${note}`, "[Stitch: Ada wrote this]\nhello", note.replace("Ada is not", "Bob is not")];
+  for (const text of notes) n.live({ Note: text });
+  expect(shown()).toEqual(["first", ...notes]);
+});
+
+test("the user's own words in that shape are theirs, woven in as typed", async () => {
+  const n = await opened("woven-own");
+  n.live("Started", { ToolCall: "$ make" });
+  await S.send(note);
+  n.live({ Note: note });
+  await Bun.sleep(400);
+  expect(S.entries.value.filter((e) => e.kind === "user" && e.text === note)).toHaveLength(1);
 });

@@ -22,9 +22,11 @@ use stitch_store::{BlobStore, Index, RecordRoot, Role};
 use tokio::sync::mpsc;
 
 uniffi::setup_scaffolding!();
+mod asr;
 mod dashboard;
 pub use dashboard::{DashboardCard, DashboardSnapshot};
 mod mobile;
+pub use asr::{AsrEventFfi, AsrPackInfo, AsrProgress, AsrSessionFfi, AsrTranscriptFfi};
 pub use mobile::*;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -152,7 +154,9 @@ pub struct RoomInfo {
 
 /// A participant to add to a room: a model (`provider/model`, `default`,
 /// `quick`), read-only unless `read_only` is false and without tools when
-/// `tools` is false; or an existing thread, joined as it is.
+/// `tools` is false; or an existing thread, joined as it is. A model the
+/// user reserved is refused unless `reserved_ok`: they
+/// were asked and said yes.
 #[derive(uniffi::Record, Clone, Debug, PartialEq)]
 pub struct ParticipantSpec {
   #[uniffi(default = None)]
@@ -169,6 +173,20 @@ pub struct ParticipantSpec {
   pub tools: bool,
   #[uniffi(default = true)]
   pub read_only: bool,
+  #[uniffi(default = false)]
+  pub reserved_ok: bool,
+}
+
+/// A model the user's settings reserve (design §2.7), for a picker to mark
+/// and to ask about before it joins a room.
+#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+pub struct ReservedModel {
+  /// `provider/model`.
+  pub model: String,
+  /// The same model on another provider, unreserved.
+  pub instead: Option<String>,
+  /// The user's note on it.
+  pub note: Option<String>,
 }
 
 impl ParticipantSpec {
@@ -181,6 +199,7 @@ impl ParticipantSpec {
       node: self.node,
       tools: self.tools,
       read_only: self.read_only,
+      reserved_ok: self.reserved_ok,
     }
   }
 }
@@ -1731,6 +1750,8 @@ pub struct Stitch {
   signing_in: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
   /// Stops the GitHub sign-in waiting for its code (`cancel_github_sign_in`).
   github_signing_in: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+  /// On-device TinyASR speech recognition store (`<data_dir>/asr/`).
+  asr: Arc<stitch_asr::AsrStore>,
 }
 
 #[uniffi::export]
@@ -1755,11 +1776,17 @@ impl Stitch {
         name
       }
     };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-      .enable_all()
-      .thread_name("stitch")
-      .build()
-      .map_err(StitchError::of)?;
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all().thread_name("stitch");
+    // On mobile OSes (iOS/visionOS), Tokio's default 512-thread blocking pool
+    // lets bursty filesystem/index work spawn dozens of threads with 2 MiB
+    // stacks, malloc magazines, and open FDs. Cap both pools tightly.
+    #[cfg(any(target_os = "ios", target_os = "visionos"))]
+    builder
+      .worker_threads(4)
+      .max_blocking_threads(16)
+      .thread_keep_alive(std::time::Duration::from_secs(5));
+    let rt = builder.build().map_err(StitchError::of)?;
     let node = rt
       .block_on(stitch_node::start(&data))
       .map_err(StitchError::of)?;
@@ -1767,6 +1794,7 @@ impl Stitch {
       index: Mutex::new(Index::open(&data.join("index.sqlite")).map_err(StitchError::of)?),
       seen: Mutex::default(),
       blobs: BlobStore::open(&data.join("blobs")).map_err(StitchError::of)?,
+      asr: Arc::new(stitch_asr::AsrStore::new(data.join("asr"))),
       rt,
       data,
       name,
@@ -1805,9 +1833,26 @@ impl Stitch {
   }
 
   /// The places a new thread can go to: those of the threads, the most
-  /// recently active first, then every other project.
+  /// recently active first, then other projects and managed folders.
   pub async fn places(self: Arc<Self>) -> Result<Vec<PlaceInfo>> {
     self.blocking(|s| s.places_now()).await?
+  }
+
+  /// Create an offline folder or local Git project on this device.
+  pub async fn create_place(self: Arc<Self>, name: String, project: bool) -> Result<PlaceInfo> {
+    self
+      .blocking(move |s| {
+        let node = s.node.blocking_lock();
+        let node = node
+          .as_ref()
+          .ok_or_else(|| StitchError::of("the node is stopped"))?;
+        let place = node.create_place(&name, project).map_err(StitchError::of)?;
+        Ok(PlaceInfo {
+          key: place.key(),
+          label: name.trim().to_owned(),
+        })
+      })
+      .await?
   }
 
   /// A thread's transcript, as it reads now.
@@ -2937,6 +2982,27 @@ impl Stitch {
       }),
       other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
     }
+  }
+
+  /// The models of `node` (none: this one) the user reserved, for a picker
+  /// to mark.
+  #[uniffi::method(default(node = None))]
+  pub async fn reserved_models(&self, node: Option<String>) -> Result<Vec<ReservedModel>> {
+    let lines = self.model_role("reserved", None, node).await?;
+    Ok(
+      lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| {
+          let text = |k: &str| v[k].as_str().map(str::to_owned);
+          Some(ReservedModel {
+            model: text("model")?,
+            instead: text("instead"),
+            note: text("note"),
+          })
+        })
+        .collect(),
+    )
   }
 
   /// The model used when a chat names none (`provider/model`); it takes
@@ -4281,15 +4347,18 @@ impl Stitch {
     self.foreground(on, Some(seq)).await
   }
 
-  /// Frees memory's model now, when the encoder is suspended (the app's
-  /// background time running out before it was freed); whether it was
-  /// loaded. On the node's runtime.
+  /// Frees loaded models and rebuildable caches now (the app's background
+  /// time running out or an OS memory warning); whether a model was loaded.
+  /// On the node's runtime.
   pub async fn release_memory(&self) -> bool {
+    let asr_freed = self.asr.release_cached();
+    self.index.lock().expect("index lock").shrink_memory();
     let release = match self.node.lock().await.as_ref() {
       Some(n) => n.release_memory(),
-      None => return false,
+      None => return asr_freed,
     };
-    self.rt.spawn(release).await.unwrap_or(false)
+    let node_freed = self.rt.spawn(release).await.unwrap_or(false);
+    node_freed || asr_freed
   }
 
   /// Stops the node (the app is going away).
@@ -4314,7 +4383,7 @@ impl Stitch {
       Some(n) => (n.foreground(on, seq), on.then(|| n.network_change())),
       None => return false,
     };
-    self
+    let applied = self
       .rt
       .spawn(async move {
         let applied = apply.await;
@@ -4325,7 +4394,12 @@ impl Stitch {
         applied
       })
       .await
-      .unwrap_or(false)
+      .unwrap_or(false);
+    if applied && !on {
+      let _ = self.asr.release_cached();
+      self.index.lock().expect("index lock").shrink_memory();
+    }
+    applied
   }
 }
 
@@ -4477,6 +4551,7 @@ impl Stitch {
     Ok(
       used
         .chain(projects)
+        .chain(places.folders.managed(self.name.as_str()))
         .filter(|p| *p != Place::Global && seen.insert(p.key()))
         .map(|p| PlaceInfo {
           key: p.key(),

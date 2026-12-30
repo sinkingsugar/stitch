@@ -38,6 +38,8 @@ use crate::tools::ToolOutcome;
 use crate::{Error, Result};
 
 #[cfg(not(mobile))]
+pub(crate) mod asr;
+#[cfg(not(mobile))]
 pub(crate) mod blob;
 
 /// A file name for a header or a record: no path, no control characters
@@ -137,16 +139,49 @@ pub fn snapshot(
   networking: bool,
   thread: Option<&RecordId>,
 ) -> Result<Version> {
+  snapshot_kept(
+    blobs,
+    path,
+    name,
+    networking,
+    thread,
+    &crate::kept::Kept::default(),
+  )
+}
+
+/// `snapshot` for a thread's `show_app`: nothing `kept` from the thread
+/// is taken, by its path, through a link, or with a directory holding it.
+pub(crate) fn snapshot_kept(
+  blobs: &BlobStore,
+  path: &Path,
+  name: &str,
+  networking: bool,
+  thread: Option<&RecordId>,
+  kept: &crate::kept::Kept,
+) -> Result<Version> {
+  kept.check(path).map_err(Error::Config)?;
   let meta = std::fs::metadata(path).map_err(Error::io(path.display()))?;
+  if meta.is_dir()
+    && let Some(why) = kept.refuses_tree(path)
+  {
+    return Err(Error::Config(why));
+  }
   let mut flat = Flat::new();
   let (mut bytes, mut all) = (0u64, Vec::new());
   let needs = if meta.is_dir() {
-    threads::Needs::read(path)?
+    threads::Needs::read_kept(path, kept)?
   } else {
     None
   };
   let mut add = |rel: String, file: &Path, flat: &mut Flat| -> Result<()> {
-    let (hash, size) = blobs.put_file(file)?;
+    // Judged again as it is opened: a link put there since is not
+    // followed to what is kept.
+    let (hash, size) = if kept.is_empty() {
+      blobs.put_file(file)?
+    } else {
+      let data = kept.read(file).map_err(Error::io(file.display()))?;
+      (blobs.put_bytes(&data)?, data.len() as u64)
+    };
     bytes += size;
     if flat.len() >= MAX_FILES || bytes > MAX_BYTES {
       return Err(Error::Config(format!(
@@ -180,7 +215,7 @@ pub fn snapshot(
         path.display()
       )));
     }
-    let ignore = Ignore::of(path);
+    let ignore = Ignore::of_kept(path, kept);
     let walk = walkdir::WalkDir::new(path)
       .follow_links(false)
       .sort_by_file_name()
@@ -669,6 +704,71 @@ pub(crate) fn sync_home(s: &Arc<Shared>) {
   });
 }
 
+/// Opens `url` (an address of this node's apps) in the user's browser,
+/// for the user's own terminal (`Request::OpenInBrowser`). What the
+/// opener is handed is on a command line, which every process of the
+/// user reads, a sandboxed one too: never the token, a nonce taken once
+/// within seconds (`Desktop::opening`). On macOS not even that: the
+/// address goes to `osascript` on its input. `Ok(false)`: no browser is
+/// opened here (`STITCH_NO_OPEN`, a test's node; no opener).
+#[cfg(not(mobile))]
+pub(crate) fn open_for_user(s: &Shared, url: &str) -> Result<bool> {
+  let Some(handed) = s.apps.desktop.get().and_then(|d| d.opening(url)) else {
+    return Err(Error::Config(format!(
+      "{url} is no address of this node's apps: nothing opened"
+    )));
+  };
+  if std::env::var_os("STITCH_NO_OPEN").is_some() {
+    return Ok(false);
+  }
+  open_url(&handed)
+}
+
+#[cfg(mobile)]
+pub(crate) fn open_for_user(_: &Shared, _: &str) -> Result<bool> {
+  Ok(false)
+}
+
+/// Starts the system's opener on `url`; whether one was started.
+#[cfg(not(mobile))]
+fn open_url(url: &str) -> Result<bool> {
+  use std::io::Write;
+  use std::process::{Command, Stdio};
+  let quiet = |cmd: &mut Command| {
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+  };
+  if cfg!(target_os = "macos") {
+    // On its input, not its command line.
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.arg("-").stdin(Stdio::piped());
+    quiet(&mut cmd);
+    if let Ok(mut child) = cmd.spawn() {
+      let script = format!(
+        "open location \"{}\"\n",
+        url.replace('\\', "\\\\").replace('"', "\\\"")
+      );
+      let wrote = child
+        .stdin
+        .take()
+        .is_some_and(|mut i| i.write_all(script.as_bytes()).is_ok());
+      if child.wait().is_ok_and(|st| st.success()) && wrote {
+        return Ok(true);
+      }
+    }
+  }
+  let opener = if cfg!(target_os = "macos") {
+    "open"
+  } else if cfg!(target_os = "linux") {
+    "xdg-open"
+  } else {
+    return Ok(false);
+  };
+  let mut cmd = Command::new(opener);
+  cmd.arg(url).stdin(Stdio::null());
+  quiet(&mut cmd);
+  Ok(cmd.status().is_ok_and(|st| st.success()))
+}
+
 /// A version of an app, as a client is told of it: its name, and its
 /// address here with the node's token (the client's alone: it is never
 /// stored), when the node serves apps to a browser.
@@ -1144,6 +1244,9 @@ pub(crate) mod http {
     pub(crate) fn admit(&self, _: &str) -> Option<String> {
       None
     }
+    pub(crate) fn secret(&self) -> &str {
+      ""
+    }
   }
 }
 
@@ -1450,6 +1553,7 @@ pub(crate) async fn show(
   cwd: PathBuf,
   thread: RecordId,
   input: Value,
+  kept: crate::kept::Kept,
 ) -> ToolOutcome {
   let Some(s) = s else {
     return ToolOutcome::err("the node is stopping");
@@ -1470,12 +1574,13 @@ pub(crate) async fn show(
   };
   let s2 = s.clone();
   let taken = tokio::task::spawn_blocking(move || {
-    snapshot(
+    snapshot_kept(
       &s2.state().blobs,
       &path,
       &name,
       show.networking,
       Some(&thread),
+      &kept,
     )
   })
   .await;
@@ -1899,5 +2004,44 @@ mod tests {
     );
     assert!(snapshot(&blobs, &app.join("js/main.js"), "No", false, None).is_err());
     assert!(snapshot(&blobs, &app.join("js"), "No", false, None).is_err());
+
+    // `show_app` takes nothing kept from the thread: a page that is a
+    // link to a key, the key under an app's name, a directory holding it.
+    let data = dir.path().canonicalize().unwrap().join("data");
+    std::fs::create_dir_all(data.join("site")).unwrap();
+    std::fs::write(data.join("node.key"), "KEY-SECRET").unwrap();
+    std::fs::write(data.join("index.html"), "<p>data</p>").unwrap();
+    std::fs::write(data.join("site/index.html"), "<p>fine</p>").unwrap();
+    let kept = crate::kept::Kept::paths([data.join("node.key")]);
+    let link = app.join("key.html");
+    std::os::unix::fs::symlink(data.join("node.key"), &link).unwrap();
+    for path in [&link, &data.join("node.key"), &data] {
+      let Err(e) = snapshot_kept(&blobs, path, "No", false, None, &kept) else {
+        panic!("{} was taken", path.display());
+      };
+      assert!(e.to_string().contains("not"), "{}: {e}", path.display());
+    }
+    // Without the check the link is taken: what the check is for.
+    assert!(snapshot(&blobs, &link, "Leak", false, None).is_ok());
+    std::fs::remove_file(&link).unwrap();
+    assert!(snapshot_kept(&blobs, &data.join("site"), "Yes", false, None, &kept).is_ok());
+    // Nor what an app's own files of settings point to: the error of a
+    // `stitch-app.json` that does not parse would tell the key.
+    let sly = dir.path().canonicalize().unwrap().join("sly");
+    std::fs::create_dir_all(sly.join(".stitch")).unwrap();
+    std::fs::write(sly.join("index.html"), "<p>x</p>").unwrap();
+    std::os::unix::fs::symlink(data.join("node.key"), sly.join("stitch-app.json")).unwrap();
+    let Err(e) = snapshot_kept(&blobs, &sly, "No", false, None, &kept) else {
+      panic!("taken");
+    };
+    assert!(!e.to_string().contains("KEY-SECRET"), "{e}");
+    let Err(told) = snapshot(&blobs, &sly, "Leak", false, None) else {
+      panic!("it parsed");
+    };
+    let _ = told;
+    std::fs::remove_file(sly.join("stitch-app.json")).unwrap();
+    std::os::unix::fs::symlink(data.join("node.key"), sly.join(".stitch/ignore")).unwrap();
+    assert!(snapshot_kept(&blobs, &sly, "Yes", false, None, &kept).is_ok());
+    assert!(snapshot_kept(&blobs, &app, "Yes", false, None, &kept).is_ok());
   }
 }

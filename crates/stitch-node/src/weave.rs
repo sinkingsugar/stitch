@@ -129,7 +129,7 @@ pub(crate) fn definitions(peers: &[String], me: &str, model: &str) -> Vec<ToolDe
           "budget_usd": {"type": "number", "description": "Stop it after spending this much (it never gets more than this thread has left)."},
           "budget_minutes": {"type": "integer", "description": "Stop it after this long."},
           "max_steps": {"type": "integer", "description": "Model calls each of its turns may take before it stops and reports (default: the node's, 50 unless configured). Raise it for long work: builds, test runs, driving another agent."},
-          "toolset": {"type": "array", "items": {"type": "string"}, "description": "Changes to its tools, on top of its place's defaults: `+github` (an MCP server), `-web` (a built-in group: shell, web, viewer, weave, memory), `+github__get_*` (a pattern). It does not get this thread's changes otherwise."},
+          "toolset": {"type": "array", "items": {"type": "string"}, "description": "Changes to its tools, on top of its place's defaults, the last entry matching a tool deciding: `+github` (an MCP server), `-web` (a built-in group: shell, web, viewer, files, weave, memory), `+notify` (one built-in tool; `spawn` names all of weave, so `-spawn` turns the whole group off: to leave out spawning alone, list the tools wanted after `-weave` or `-*`), `+github__get_*` (a pattern). `[\"-*\", \"+notify\"]`: only notify. A name nothing has is an error. It does not get this thread's changes otherwise, but never has a tool or skill turned off for this thread, whatever is asked here."},
           "skills": {"type": "array", "items": {"type": "string"}, "description": "Changes to its skills: `-release`, `+mail`."},
           "wake": {"type": "boolean", "description": "Its report wakes this thread (default true; reports that come while it is idle wake it once, together). false: the report is kept for the user, shown when they open this thread, and never wakes it."},
           "recall": {"type": "boolean", "description": "Let it search memory (`recall`): the user's earlier conversations and what remembered threads left (default true). false for work that must not lean on the past (a fresh, independent look) or that only runs given steps."},
@@ -366,6 +366,12 @@ pub(crate) async fn tool(
       let r = async {
         let mut i: SpawnInput =
           serde_json::from_value(input).map_err(|e| Error::Config(e.to_string()))?;
+        // Its sets, checked before anything is asked, started or written.
+        let toolset = s.tool_entries(&i.toolset)?;
+        if let Some(g) = crate::toolset::enables_guarded(&toolset) {
+          return Err(crate::toolset::not_handed_on(g));
+        }
+        let skills = crate::toolset::parse_all(&i.skills)?;
         // How its model is chosen (design §2.7, "Spawn resolution"), kept
         // on the thread apart from the model. `default` and `quick` are
         // the user's own choices: never refused.
@@ -414,13 +420,6 @@ pub(crate) async fn tool(
             }
           }
         }
-        let toolset = crate::toolset::parse_all(&i.toolset)?;
-        if let Some(g) = crate::toolset::enables_guarded(&toolset) {
-          return Err(Error::Config(format!(
-            "`{g}` cannot be handed on: only the user turns it on for a thread (`stitch \
-             toolset`)"
-          )));
-        }
         let (remember, recall) = i.memory();
         let scopes = i
           .scopes
@@ -462,7 +461,7 @@ pub(crate) async fn tool(
           global: false,
           place: i.place.filter(|p| !p.trim().is_empty()),
           toolset,
-          skills: crate::toolset::parse_all(&i.skills)?,
+          skills,
           wake: i.wake != Some(false),
           remember,
           recall,
@@ -563,6 +562,7 @@ pub(crate) async fn tool(
           writable,
           Some(&chosen),
           ttl_secs,
+          Default::default(),
         ))
         .await?;
         let ttl_said = ttl_secs
@@ -883,10 +883,23 @@ pub(crate) async fn spawn_scoped(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
 ) -> Result<Spawned> {
-  spawn_with(s, parent, call, spec, scopes, false, false, None, None).await
+  spawn_with(
+    s,
+    parent,
+    call,
+    spec,
+    scopes,
+    false,
+    false,
+    None,
+    None,
+    Default::default(),
+  )
+  .await
 }
 
-/// `spawn_scoped`, with an optional idle TTL in seconds (`ttl_secs`).
+/// `spawn_scoped`, with an optional idle TTL in seconds (`ttl_secs`), and
+/// what whoever asked on the socket is held to (`under`).
 pub(crate) async fn spawn_scoped_ttl(
   s: &Arc<Shared>,
   parent: Option<&RecordId>,
@@ -894,8 +907,12 @@ pub(crate) async fn spawn_scoped_ttl(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
   ttl_secs: Option<u64>,
+  under: crate::toolset::Ceilings,
 ) -> Result<Spawned> {
-  spawn_with(s, parent, call, spec, scopes, false, false, None, ttl_secs).await
+  spawn_with(
+    s, parent, call, spec, scopes, false, false, None, ttl_secs, under,
+  )
+  .await
 }
 
 /// `spawn_scoped`, given the spawner's Linux sandbox (`guest`: written as
@@ -904,7 +921,8 @@ pub(crate) async fn spawn_scoped_ttl(
 /// the user let a read-only spawner's thread be writable (a room's
 /// question, design §2.27); otherwise it inherits the spawner's read-only.
 /// `chosen`: how an agent's spawn chose the model, kept on the thread;
-/// none for the user's own.
+/// none for the user's own. `under`: the ceilings of whoever asked for it,
+/// told from its process (`Shared::held_to`), whoever `parent` is said to be.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_with(
   s: &Arc<Shared>,
@@ -916,6 +934,7 @@ pub(crate) async fn spawn_with(
   writable: bool,
   chosen: Option<&Chosen>,
   ttl_secs: Option<u64>,
+  under: crate::toolset::Ceilings,
 ) -> Result<Spawned> {
   if spec.goal.trim().is_empty() {
     return Err(Error::Config("goal must say what to do".into()));
@@ -928,6 +947,11 @@ pub(crate) async fn spawn_with(
   let me = s.state().node.to_string();
   let node = spec.node.clone().unwrap_or_else(|| me.clone());
   known(s, &node)?;
+  // Never more than whoever starts it was allowed (design §2.14).
+  let ceilings = match parent {
+    Some(t) => s.ceilings_of(t)?.and(under),
+    None => under,
+  };
   // Another node is asked first whether it is reached at all: one that is
   // not is asked nothing more (each question would wait out its own
   // timeout), its assignment is queued all the same, and the result says
@@ -1106,6 +1130,7 @@ pub(crate) async fn spawn_with(
       no_tools: !spec.tools,
       tools: spec.toolset,
       skills: spec.skills,
+      ceilings,
       keep: !spec.wake,
       remember: spec.remember,
       recall: spec.recall,
@@ -1233,14 +1258,22 @@ pub(crate) async fn spawn_with(
     if let Some(c) = &continues {
       draft = c.write(draft)?;
     }
-    // Its sets are there before the assignment, wherever it starts.
+    // Its sets are written before the assignment, but a sync may bring them
+    // after it: it says there are ceilings, and is not taken without them
+    // (`claim`; an older build ignores this, as it does ceilings).
+    if !ceilings.is_empty() {
+      draft = draft.field("ceilings", true)?;
+    }
     crate::toolset::write_changes(
       &root,
       &s.state().index,
       &s.state().node,
       &id,
-      &spec.toolset,
-      &spec.skills,
+      &crate::toolset::Changes {
+        tools: spec.toolset.clone(),
+        skills: spec.skills.clone(),
+        ceilings,
+      },
     )?;
     publish(s, &root, draft)?;
     let step = waits_for_step.then(|| {
@@ -1304,6 +1337,9 @@ pub(crate) const MAX_SPAWN_DEPTH: usize = 6;
 /// part of it, 0.35.
 const SAME_GOAL: f64 = 0.8;
 
+/// How many times at most a goal is handed on, node to node (A, B, C).
+const MAX_GOAL_HOPS: usize = 2;
+
 /// A goal's words, lowercased, for `same_goal`.
 fn goal_words(goal: &str) -> std::collections::BTreeSet<String> {
   goal
@@ -1349,6 +1385,76 @@ fn lineage_goals(s: &Shared, thread: &RecordId) -> Vec<(RecordId, Option<String>
     out.push((t, goal));
   }
   out
+}
+
+/// A thread of a spawn's lineage, as `handed_on` judges it.
+struct Ancestor {
+  thread: RecordId,
+  goal: Option<String>,
+  /// Where it started and where it runs now.
+  nodes: [String; 2],
+  /// Its record is held here.
+  here: bool,
+}
+
+/// Whether `goal` may be handed to a thread on `target` by the first thread
+/// of `lineage`, which runs on `me` (wherever it started). A goal nobody in
+/// the lineage has may go anywhere. The same goal, or nearly, goes only to
+/// another node, never back to one of a thread above that had it (a chat's
+/// or a distinct goal's node is not one), and `MAX_GOAL_HOPS` times at most.
+fn handed_on(lineage: &[Ancestor], goal: &str, me: &str, target: &str) -> Result<()> {
+  let same: Vec<(usize, &Ancestor)> = lineage
+    .iter()
+    .enumerate()
+    .filter(|(_, a)| a.goal.as_deref().is_some_and(|g| same_goal(goal, g)))
+    .collect();
+  let (Some((n, first)), Some(caller)) = (same.first(), lineage.first()) else {
+    return Ok(());
+  };
+  let thread = &caller.thread;
+  let refused = |why: String| {
+    Err(Error::Config(format!(
+      "refused: {why} Do it yourself, here, with your own tools. Spawn only for a separate part \
+       of it (a goal of its own). If you cannot do it here, end your turn with `Blocked:` and \
+       say why."
+    )))
+  };
+  if target == me {
+    let whose = if *n == 0 {
+      format!("your own goal (you are thread {thread})")
+    } else {
+      format!(
+        "the goal of thread {}, which spawned you or your spawner",
+        first.thread
+      )
+    };
+    return refused(format!(
+      "this goal is {whose}, nearly word for word. It was handed to you to do; only another \
+       node may be handed it, for work this one cannot do."
+    ));
+  }
+  if let Some((_, a)) = same
+    .iter()
+    .find(|(n, a)| *n > 0 && a.nodes.iter().any(|node| node == target))
+  {
+    return refused(format!(
+      "this goal already ran on {target} (thread {}); handing it back would loop.",
+      a.thread
+    ));
+  }
+  if same.len() > MAX_GOAL_HOPS {
+    return refused(format!(
+      "this goal has been handed on {MAX_GOAL_HOPS} times already."
+    ));
+  }
+  if let Some(a) = lineage.iter().skip(1).find(|a| !a.here) {
+    return refused(format!(
+      "thread {}, above you, is not held here (not synced yet, or deleted), so where this goal \
+       has been is not known.",
+      a.thread
+    ));
+  }
+  Ok(())
 }
 
 /// How an agent's spawn chose its thread's model (design §2.7, "Spawn
@@ -1540,31 +1646,32 @@ async fn reserved_asked(
 }
 
 /// Refuses a spawn (with tools) that hands `thread`'s own goal, or the
-/// goal of a thread above it, straight back down, or that goes deeper than
-/// `MAX_SPAWN_DEPTH` (design §2.7, "Delegation does not recurse"). One
-/// exception: a thread on a node that runs no programs (a phone) hands its
-/// goal to another node, which is how work for a machine gets there.
+/// goal of a thread above it, straight back down or round in a loop
+/// (`handed_on`), or that goes deeper than `MAX_SPAWN_DEPTH` (design §2.7,
+/// "Delegation does not recurse").
 fn redelegation(s: &Shared, thread: &RecordId, goal: &str, node: &str) -> Result<()> {
-  let lineage = lineage_goals(s, thread);
   let me = s.state().node.to_string();
-  let handing_on = node != me && !stitch_shell::CAN_SPAWN;
-  if !handing_on
-    && let Some((t, _)) = lineage
-      .iter()
-      .find(|(_, g)| g.as_deref().is_some_and(|g| same_goal(goal, g)))
-  {
-    let whose = if t == thread {
-      format!("your own goal (you are thread {thread})")
-    } else {
-      format!("the goal of thread {t}, which spawned you or your spawner")
-    };
-    return Err(Error::Config(format!(
-      "refused: this goal is {whose}, nearly word for word. It was handed to you to do: do it \
-       yourself, here, with your own tools. Spawn only for a separate part of it (a goal of \
-       its own), or for work another node must do. If you cannot do it here, end your turn \
-       with `Blocked:` and say why."
-    )));
-  }
+  let lineage: Vec<Ancestor> = lineage_goals(s, thread)
+    .into_iter()
+    .map(|(t, goal)| {
+      let started = t.node().to_owned();
+      let current = runner(s, &t, &started);
+      let here = s
+        .state()
+        .index
+        .lock()
+        .expect("index lock")
+        .record(&t)
+        .is_ok_and(|r| r.is_some());
+      Ancestor {
+        nodes: [started, current],
+        thread: t,
+        goal,
+        here,
+      }
+    })
+    .collect();
+  handed_on(&lineage, goal, &me, node)?;
   // The thread itself and those above it: its depth is one less.
   if lineage.len() > MAX_SPAWN_DEPTH {
     return Err(Error::Config(format!(
@@ -2072,6 +2179,23 @@ pub(crate) async fn send_as(
   Ok((owner, Sent::Turn))
 }
 
+/// Whether a record here says what `thread` may not go past.
+fn has_ceilings(s: &Shared, thread: &RecordId) -> Result<bool> {
+  let index = s.state().index.lock().expect("index lock");
+  Ok(!crate::toolset::changes(&index, thread)?.ceilings.is_empty())
+}
+
+/// Fails while an assignment says its thread has ceilings and their record
+/// is not here: a sync brings each record on its own.
+fn ceilings_here(s: &Shared, record: &stitch_records::Record, thread: &RecordId) -> Result<()> {
+  if record.field_bool("ceilings") == Some(true) && !has_ceilings(s, thread)? {
+    return Err(Error::Config(format!(
+      "the tools {thread} may not have are not synced here yet"
+    )));
+  }
+  Ok(())
+}
+
 /// A message for a thread that runs on another node (`owner`): an
 /// assignment there, which it takes as its next turn, or weaves into the
 /// turn running (`interject`); its reply is reported to `from`. `chat`:
@@ -2103,6 +2227,10 @@ pub(crate) fn forward(
     .field("continue", true)?
     // Every node reads the thread as working from it on (`turn_open`).
     .reference("thread", Ref::to(thread.clone()))?;
+  // As a spawn's: a new chat's sets may arrive after its first message.
+  if has_ceilings(s, thread)? {
+    draft = draft.field("ceilings", true)?;
+  }
   if let Some(f) = from {
     draft = draft.reference("reports-to", Ref::to(f.clone()))?;
   }
@@ -2585,17 +2713,20 @@ pub(crate) fn spawn_assignment(
   s: &Shared,
   thread: &RecordId,
 ) -> Result<Option<stitch_store::IndexedRecord>> {
+  let assignments = s
+    .state()
+    .index
+    .lock()
+    .expect("index lock")
+    .records_shared(kinds::ASSIGNMENT)?;
   Ok(
-    s.state()
-      .index
-      .lock()
-      .expect("index lock")
-      .records(Some(kinds::ASSIGNMENT))?
-      .into_iter()
+    assignments
+      .iter()
       .find(|a| {
         a.fields.get("thread").and_then(Value::as_str) == Some(thread.as_str())
           && a.fields.get("continue").and_then(Value::as_bool) != Some(true)
-      }),
+      })
+      .cloned(),
   )
 }
 
@@ -3086,24 +3217,20 @@ pub(crate) async fn claim_all(s: &Arc<Shared>) {
   let me = state.node.to_string();
   let mine: Vec<stitch_store::IndexedRecord> = {
     let index = state.index.lock().expect("index lock");
+    let deleted = index.deleted_threads_shared().unwrap_or_default();
     index
-      .records(Some(kinds::ASSIGNMENT))
+      .unclaimed_assignments(&me)
       .unwrap_or_default()
       .into_iter()
       .filter(|a| {
-        // A room's round names the node that runs it apart (`forward_round`).
-        ["node", "host"]
-          .iter()
-          .any(|k| a.fields.get(*k).and_then(Value::as_str) == Some(me.as_str()))
-      })
-      .filter(|a| {
-        // Taken: a thread started for it, or a claim on it.
-        index
-          .sources(kinds::THREAD, "assignment", &a.id, None)
-          .is_ok_and(|t| t.is_empty())
-          && index
-            .sources(kinds::CLAIM, "claims", &a.id, None)
-            .is_ok_and(|c| c.is_empty())
+        // An assignment whose thread was already deleted (e.g. an expired
+        // ephemeral thread whose assignment outlived the purge) can never be
+        // started or reported on.
+        a.fields
+          .get("thread")
+          .and_then(Value::as_str)
+          .and_then(|t| t.parse::<RecordId>().ok())
+          .is_none_or(|t| !deleted.contains(&t))
       })
       .collect()
   };
@@ -3145,6 +3272,14 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
   else {
     return Err(Error::Config("an assignment without its thread".into()));
   };
+  if state
+    .index
+    .lock()
+    .expect("index lock")
+    .is_deleted(&thread)?
+  {
+    return Ok(());
+  }
   if record.field_bool("continue") == Some(true) {
     // A message for a thread here.
     if state
@@ -3156,6 +3291,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     {
       return Ok(());
     }
+    ceilings_here(s, &record, &thread)?;
     let Some(_claim_guard) = crate::detached::begin_claim(s, &thread) else {
       return Ok(());
     };
@@ -3356,6 +3492,9 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
   {
     return failed(e, false);
   }
+  if let Err(e) = ceilings_here(s, &record, &thread) {
+    return failed(e, false);
+  }
   let at = match near.as_ref().map(|t| s.thread_place(t)).transpose() {
     Ok(at) => at,
     Err(e) => return failed(e, false),
@@ -3390,7 +3529,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     || to
       .as_ref()
       .is_some_and(|p| crate::selfimprove::in_fixer_mode(s, p));
-  let spec = crate::detached::Spec {
+  let mut spec = crate::detached::Spec {
     goal,
     // As named (`quick`, `default`), resolved here; else the model itself.
     model: record
@@ -3426,6 +3565,9 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     attachments: Vec::new(),
     scope: crate::scopes::of_record(s, &record).await,
     profile: None,
+    // Written with its sets before the assignment (copied below, for a
+    // thread in another repository).
+    ceilings: Default::default(),
     ttl_secs: record
       .fields
       .get("ttl_secs")
@@ -3433,6 +3575,19 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
       .and_then(|n| u64::try_from(n).ok())
       .filter(|&n| n > 0),
   };
+  // Its sets are in the assignment's repository. A thread that starts in
+  // another gets them there too: a node may hold only that one.
+  let placed = match crate::detached::placed(s, &spec) {
+    Ok((at, _)) => at,
+    Err(e) => return failed(e, false),
+  };
+  if placed.repo() != root.repo() {
+    let sets = crate::toolset::changes(&state.index.lock().expect("index lock"), &thread);
+    match sets {
+      Ok(c) => (spec.tools, spec.skills, spec.ceilings) = (c.tools, c.skills, c.ceilings),
+      Err(e) => return failed(e, false),
+    }
+  }
   // A fixer of Stitch: admitted here, the node that runs it (its daily
   // cap, one at a time, the issue's attempts), or not started at all.
   let fix = crate::selfimprove::Ticket::read(&record);
@@ -3470,11 +3625,57 @@ fn give_up_start(first: Timestamp, tries: u32, now: Timestamp) -> bool {
   tries >= START_GIVE_UP_TRIES && !failing.is_negative() && failing.unsigned_abs() >= START_GIVE_UP
 }
 
+/// Serialises and coalesces concurrent [`after_sync`] calls: at most one pass
+/// runs at a time, and callers that arrive while a pass is already running
+/// trigger at most one follow-up pass once it finishes. Re-entrant calls on
+/// the same task (e.g. `claim` -> `scopes::of_record` -> `sync_all` ->
+/// `after_sync`) record a follow-up request and return immediately instead of
+/// self-deadlocking on `gate`.
+#[derive(Default)]
+pub(crate) struct AfterSync {
+  gate: tokio::sync::Mutex<()>,
+  wanted: std::sync::atomic::AtomicU64,
+  done: std::sync::atomic::AtomicU64,
+}
+
+tokio::task_local! {
+  static IN_AFTER_SYNC: Arc<std::sync::atomic::AtomicBool>;
+}
+
 /// After records arrived by sync: memory folds them, approvals waiting
 /// here look again, detached threads cancelled elsewhere stop,
 /// assignments for this node are taken, and reports for threads here are
 /// delivered.
 pub(crate) async fn after_sync(s: &Arc<Shared>) {
+  use std::sync::atomic::{AtomicBool, Ordering};
+  let my = s.after_sync.wanted.fetch_add(1, Ordering::AcqRel) + 1;
+  if IN_AFTER_SYNC
+    .try_with(|reentered| {
+      reentered.store(true, Ordering::Release);
+    })
+    .is_ok()
+  {
+    return;
+  }
+  let _guard = s.after_sync.gate.lock().await;
+  if s.after_sync.done.load(Ordering::Acquire) >= my {
+    return;
+  }
+  let reentered = Arc::new(AtomicBool::new(false));
+  for _ in 0..3 {
+    reentered.store(false, Ordering::Release);
+    let target = s.after_sync.wanted.load(Ordering::Acquire);
+    IN_AFTER_SYNC
+      .scope(reentered.clone(), after_sync_once(s))
+      .await;
+    s.after_sync.done.store(target, Ordering::Release);
+    if !reentered.load(Ordering::Acquire) {
+      break;
+    }
+  }
+}
+
+async fn after_sync_once(s: &Arc<Shared>) {
   // Threads the user deleted elsewhere go first: nothing below sees them.
   crate::delete::honour(s).await;
   // Turns here on threads the user rewound elsewhere since they started.
@@ -4170,14 +4371,19 @@ pub(crate) fn first_lines(text: &str, n: usize) -> String {
 pub(crate) fn listed(s: &Arc<Shared>, me: Option<&RecordId>, all: bool) -> Vec<RecordId> {
   if all {
     let index = s.state().index.lock().expect("index lock");
-    let mut detached: Vec<stitch_store::IndexedRecord> = index
-      .records(Some(kinds::THREAD))
-      .unwrap_or_default()
-      .into_iter()
+    let threads = index.records_shared(kinds::THREAD).unwrap_or_default();
+    let mut rows: Vec<_> = threads
+      .iter()
       .filter(|t| t.fields.get("detached").and_then(Value::as_bool) == Some(true))
+      .map(|t| (t.created, t.id.clone()))
       .collect();
-    let mut rows: Vec<_> = detached.drain(..).map(|t| (t.created, t.id)).collect();
-    for a in index.records(Some(kinds::ASSIGNMENT)).unwrap_or_default() {
+    let mut seen: std::collections::HashSet<RecordId> =
+      rows.iter().map(|(_, id)| id.clone()).collect();
+    for a in index
+      .records_shared(kinds::ASSIGNMENT)
+      .unwrap_or_default()
+      .iter()
+    {
       if a.fields.get("continue").and_then(Value::as_bool) == Some(true) {
         continue;
       }
@@ -4186,17 +4392,18 @@ pub(crate) fn listed(s: &Arc<Shared>, me: Option<&RecordId>, all: bool) -> Vec<R
         .get("thread")
         .and_then(Value::as_str)
         .and_then(|id| id.parse::<RecordId>().ok())
-        && !rows.iter().any(|(_, t)| *t == id)
+        && seen.insert(id.clone())
       {
         rows.push((a.created, id));
       }
     }
     rows.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
     // A compaction chain is one row, its newest thread (design §2.15).
+    let compacted_away = index.compacted_away().unwrap_or_default();
     rows
       .into_iter()
       .map(|(_, id)| id)
-      .filter(|id| index.compacted_into(id).is_none())
+      .filter(|id| !compacted_away.contains(id))
       .collect()
   } else {
     me.map(|me| mine(s, me)).unwrap_or_default()
@@ -6025,6 +6232,52 @@ mod tests {
   }
 
   #[test]
+  fn a_goal_is_handed_to_another_node_and_never_round() {
+    let goal = "run the sandbox tests on this Mac and report";
+    let near = "run the sandbox tests on this Mac and report back";
+    let at = |started: &str, current: &str, goal: Option<&str>| Ancestor {
+      thread: format!("2026-01-01T120000Z-{started}-abcd")
+        .parse()
+        .unwrap(),
+      goal: goal.map(str::to_owned),
+      nodes: [started.into(), current.into()],
+      here: true,
+    };
+    let why = |l: &[Ancestor], me, to| handed_on(l, near, me, to).unwrap_err().to_string();
+    // The caller by where it runs (`b`), not where it started (`a`).
+    let one = [at("a", "b", Some(goal))];
+    assert!(why(&one, "b", "b").contains("your own goal"));
+    assert!(handed_on(&one, near, "b", "a").is_ok());
+    assert!(handed_on(&one, near, "b", "c").is_ok());
+    // A chat's node, or a distinct goal's, is no return.
+    let below = [
+      at("b", "b", Some(goal)),
+      at("c", "c", Some("release the app")),
+      at("d", "d", None),
+    ];
+    assert!(handed_on(&below, near, "b", "c").is_ok());
+    assert!(handed_on(&below, near, "b", "d").is_ok());
+    // A matching ancestor's, where it started or runs now.
+    let two = [at("b", "b", Some(goal)), at("a", "x", Some(goal))];
+    assert!(why(&two, "b", "a").contains("already ran on a"));
+    assert!(why(&two, "b", "x").contains("already ran on x"));
+    assert!(handed_on(&two, near, "b", "c").is_ok());
+    // A, B, C, and no further.
+    let three = [
+      at("c", "c", Some(goal)),
+      at("b", "b", Some(goal)),
+      at("a", "a", Some(goal)),
+    ];
+    assert!(why(&three, "c", "a").contains("already ran on a"));
+    assert!(why(&three, "c", "d").contains("handed on 2 times"));
+    // An ancestor not held: no handing on, other goals as ever.
+    let mut cut = [at("b", "b", Some(goal)), at("a", "a", None)];
+    cut[1].here = false;
+    assert!(why(&cut, "b", "c").contains("is not held here"));
+    assert!(handed_on(&cut, "check the screws", "b", "c").is_ok());
+  }
+
+  #[test]
   fn a_goal_reworded_is_the_same_goal_and_a_part_of_it_is_not() {
     let goal = "Redesign the gate adapter in ~/home-notes/projects/gate-adapter/ with the \
                 corrected measurements from the user's photos. Only change files there. Read \
@@ -6129,6 +6382,7 @@ mod tests {
       "user",
       "look",
       &[attachment],
+      None,
       Error::Config("offline".into()),
     );
     let segment = chat::line_to(&ctx, &parent, None)
@@ -6692,7 +6946,7 @@ mod tests {
         index: &state.index,
         blobs: &state.blobs,
       };
-      chat::write_unrun(&ctx, &parent, "stitch", &msg_text, "").unwrap();
+      chat::write_unrun(&ctx, &parent, "stitch", &msg_text, "", None).unwrap();
     }
     let parent2 = publish_for_test(
       &s,
@@ -6773,7 +7027,7 @@ mod tests {
         index: &state.index,
         blobs: &state.blobs,
       };
-      chat::write_unrun(&ctx, &parent, "stitch", &msg_p2, "").unwrap();
+      chat::write_unrun(&ctx, &parent, "stitch", &msg_p2, "", None).unwrap();
     }
     s.detached.delivered.lock().unwrap().clear();
     let implicit_p2 =
@@ -7339,6 +7593,85 @@ mod tests {
       "expected B's report: {}",
       waited2.text
     );
+    node.stop().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn claim_all_skips_assignment_for_deleted_thread() {
+    let (_dir, node, s, root) = test_wait_node().await;
+    let remote: NodeName = "gamer".parse().unwrap();
+    let local = s.state().node.clone();
+    let ghost_thread: RecordId = "2026-12-26T165331Z-mac-rvkq".parse().unwrap();
+
+    // Tombstone from an expired ephemeral thread whose assignment survived purge.
+    let _del = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::DELETION, Author::node(local.clone()))
+        .unwrap()
+        .field("reason", "expired")
+        .unwrap()
+        .reference("deletes", Ref::to(ghost_thread.clone()))
+        .unwrap(),
+    );
+    let assignment = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::ASSIGNMENT, Author::node(remote))
+        .unwrap()
+        .field("node", local.as_str())
+        .unwrap()
+        .field("thread", ghost_thread.as_str())
+        .unwrap()
+        .field("goal", "ephemeral task")
+        .unwrap(),
+    );
+
+    claim_all(&s).await;
+    // Also verify `claim()` itself returns Ok(()) cleanly if called directly.
+    let rec = s
+      .state()
+      .index
+      .lock()
+      .unwrap()
+      .record(&assignment)
+      .unwrap()
+      .unwrap();
+    claim(&s, &rec).await.unwrap();
+
+    assert!(
+      s.detached.start_failures.lock().unwrap().is_empty(),
+      "deleted-thread assignment must not record start failures or retry"
+    );
+    assert!(
+      s.detached.claimed.lock().unwrap().is_empty(),
+      "deleted-thread assignment must not be claimed"
+    );
+    node.stop().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn after_sync_reentrant_call_does_not_deadlock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, node, s, _root) = test_wait_node().await;
+    let reentered = Arc::new(AtomicBool::new(false));
+    let s2 = s.clone();
+    // Simulate a call to `after_sync` while already inside `after_sync_once`
+    // (e.g. `claim` -> `scopes::of_record` -> `sync_all` -> `after_sync`).
+    let _guard = s.after_sync.gate.lock().await;
+    tokio::time::timeout(
+      Duration::from_secs(2),
+      IN_AFTER_SYNC.scope(reentered.clone(), async move {
+        after_sync(&s2).await;
+      }),
+    )
+    .await
+    .expect("re-entrant after_sync must not deadlock on gate");
+    assert!(
+      reentered.load(Ordering::Acquire),
+      "re-entrant call must mark follow-up pass needed"
+    );
+    drop(_guard);
     node.stop().await.unwrap();
   }
 }

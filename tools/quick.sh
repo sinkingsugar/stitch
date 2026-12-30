@@ -81,8 +81,10 @@ web() {
   [ "$(dist_sum | cksum)" = "$before" ] || step client-stale bash -c 'echo "dist/ differed from a rebuild: it is rebuilt now; commit it"; exit 1'
 }
 
+# The web client first, not beside the Rust chain: `just client` empties
+# dist/ as it rebuilds, and stitch-node includes its files as it compiles.
+if $client; then chain web web; steps_wait; fi
 chain rust rust
-if $client; then chain web web; fi
 steps_wait
 tools/dev-link.sh warn
 steps_summary

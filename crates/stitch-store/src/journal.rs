@@ -119,6 +119,7 @@ impl RecordRoot {
           let _ = f.set_len(len);
           return Err(e).at(&path);
         }
+        self.note_journal_changed();
         Ok(id)
       }
       open => {
@@ -149,6 +150,7 @@ impl RecordRoot {
         if let Ok(d) = fs::File::open(&dir) {
           let _ = d.sync_all();
         }
+        self.note_journal_changed();
         Ok(id)
       }
     }

@@ -164,11 +164,18 @@ pub(crate) fn describe(peer: Peer) -> String {
 }
 
 /// Who the peer is. A socket peer whose process cannot be told is never
-/// the user.
+/// the user: it is taken for the node's own. What holds a caller to its
+/// thread's limits asks `told`, since that one may be a thread's.
 pub(crate) async fn identify(s: &Arc<Shared>, peer: Peer) -> Caller {
+  told(s, peer).await.unwrap_or(Caller::Node)
+}
+
+/// Who the peer is, `None` when its process cannot be told (no ID, or gone
+/// before it was looked at: a thread's command may write and exit).
+pub(crate) async fn told(s: &Arc<Shared>, peer: Peer) -> Option<Caller> {
   let pid = match peer {
-    Peer::App | Peer::Web | Peer::RemoteWeb => return Caller::User,
-    Peer::Process(None) => return Caller::Node,
+    Peer::App | Peer::Web | Peer::RemoteWeb => return Some(Caller::User),
+    Peer::Process(None) => return None,
     Peer::Process(Some(p)) => p,
   };
   let shells = shells(s).await;
@@ -261,42 +268,44 @@ pub(crate) async fn is_the_user(s: &Arc<Shared>, peer: Peer) -> bool {
   identify(s, peer).await.is_user() && (pid == std::process::id() as i32 || !confined(pid))
 }
 
-/// `identify`, with the process table given (for tests).
+/// `told`, with the process table given (for tests).
 fn classify(
   pid: i32,
   node: i32,
   shells: &[(i32, RecordId)],
   lookup: impl Fn(i32) -> Option<(i32, i32)>,
-) -> Caller {
+) -> Option<Caller> {
   let thread_of = |p: i32| shells.iter().find(|(s, _)| *s == p).map(|(_, t)| t.clone());
   // The node's own process (its code, not a child's): as the app is.
   if pid == node {
-    return Caller::User;
+    return Some(Caller::User);
   }
   let mut cur = pid;
-  let mut first = true;
   for _ in 0..128 {
     if let Some(t) = thread_of(cur) {
-      return Caller::Thread(t);
+      return Some(Caller::Thread(t));
     }
     if cur == node {
-      return Caller::Node;
+      return Some(Caller::Node);
     }
     let Some((parent, sid)) = lookup(cur) else {
-      // Gone, or not to be read: not the user's for sure only when it is
-      // the caller itself we cannot read.
-      return if first { Caller::Node } else { Caller::User };
+      // Gone, or not to be read, the caller or one above it: not told.
+      // Not the user's for sure, and not taken for theirs (a thread's
+      // command whose parent is gone would otherwise be), nor for the
+      // node's own child where a thread's limits are asked (`told`).
+      // Best effort all the same: an unconfined process arranges its
+      // own ancestry (`standing`).
+      return None;
     };
     if let Some(t) = thread_of(sid) {
-      return Caller::Thread(t);
+      return Some(Caller::Thread(t));
     }
-    first = false;
     if parent <= 1 {
-      return Caller::User;
+      return Some(Caller::User);
     }
     cur = parent;
   }
-  Caller::Node
+  None
 }
 
 #[cfg(test)]
@@ -323,23 +332,25 @@ mod tests {
       // The user's terminal.
       900 => Some((850, 850)),
       850 => Some((1, 850)),
+      // A process whose parent (851) cannot be read: gone meanwhile.
+      910 => Some((851, 910)),
       _ => None,
     };
-    assert_eq!(
-      classify(700, 100, &shells, table),
-      Caller::Thread(t.clone())
-    );
-    assert_eq!(
-      classify(710, 100, &shells, table),
-      Caller::Thread(t.clone())
-    );
-    assert_eq!(classify(720, 100, &shells, table), Caller::Thread(t));
-    assert_eq!(classify(800, 100, &shells, table), Caller::Node);
-    assert_eq!(classify(900, 100, &shells, table), Caller::User);
-    // A caller whose process cannot be read is not taken for the user.
-    assert_eq!(classify(999, 100, &shells, table), Caller::Node);
+    let who = |p: i32| classify(p, 100, &shells, table);
+    assert_eq!(who(700), Some(Caller::Thread(t.clone())));
+    assert_eq!(who(710), Some(Caller::Thread(t.clone())));
+    assert_eq!(who(720), Some(Caller::Thread(t)));
+    assert_eq!(who(800), Some(Caller::Node));
+    assert_eq!(who(900), Some(Caller::User));
+    // A caller whose process cannot be read, or whose parents never end,
+    // is not told: neither the user nor the node's own.
+    assert_eq!(who(999), None);
+    assert_eq!(classify(5, 100, &shells, |p| Some((p, 5))), None);
+    // Nor is one whose ancestor is gone: what it came from is not known
+    // (`identify` takes it for the node's, never for the user).
+    assert_eq!(who(910), None);
     // The node's own code, in its process.
-    assert_eq!(classify(100, 100, &shells, table), Caller::User);
+    assert_eq!(who(100), Some(Caller::User));
   }
 
   /// The test runs outside any sandbox (as `just quick` does): itself not

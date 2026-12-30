@@ -20,8 +20,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
+use std::sync::Arc;
 
-use rusqlite::params;
 use stitch_records::{BlobHash, Record, RecordId, kinds};
 
 use crate::{BlobStore, Index, ItemPath, RecordRoot, Result};
@@ -68,33 +68,69 @@ impl Index {
   /// agent's run). Any other node- or agent-written `deletion` counts for
   /// nothing.
   pub fn deleted_threads(&self) -> Result<BTreeSet<RecordId>> {
-    let mut st = self.conn.prepare(
+    Ok((*self.deleted_threads_shared()?).clone())
+  }
+
+  /// Cached `deleted_threads` snapshot, kept until the index changes.
+  pub fn deleted_threads_shared(&self) -> Result<Arc<BTreeSet<RecordId>>> {
+    let autocommit = self.conn.is_autocommit();
+    let stamp = if autocommit {
+      let s = self.stamp()?;
+      let mut kept = self.kept.borrow_mut();
+      kept.sync(s);
+      if let Some(v) = &kept.deleted {
+        return Ok(v.clone());
+      }
+      Some(s)
+    } else {
+      None
+    };
+    let mut st = self.conn.prepare_cached(
       "SELECT DISTINCT e.dst FROM edges e JOIN records r ON r.id = e.src
        WHERE r.kind = ?1
          AND (r.by_user = 1 OR (r.run IS NULL AND json_extract(r.fields, '$.reason') = 'expired'))
          AND e.rel = 'deletes' AND e.derived = 0",
     )?;
     let rows = st.query_map([kinds::DELETION], |r| r.get::<_, String>(0))?;
-    Ok(
-      rows
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter_map(|s| s.parse().ok())
-        .collect(),
-    )
+    let set: BTreeSet<RecordId> = rows
+      .collect::<rusqlite::Result<Vec<_>>>()?
+      .into_iter()
+      .filter_map(|s| s.parse().ok())
+      .collect();
+    let v = Arc::new(set);
+    if let Some(s) = stamp {
+      let mut kept = self.kept.borrow_mut();
+      kept.sync(s);
+      kept.deleted = Some(v.clone());
+    }
+    Ok(v)
   }
 
   /// Whether this thread was deleted (by the user or by an expiry tombstone).
+  /// Uses the warm `deleted_threads_shared` cache when present, otherwise a
+  /// single indexed point lookup so write-heavy paths avoid rebuilding the set.
   pub fn is_deleted(&self, thread: &RecordId) -> Result<bool> {
-    let n: i64 = self.conn.query_row(
-      "SELECT COUNT(*) FROM edges e JOIN records r ON r.id = e.src
-       WHERE e.dst = ?1 AND e.rel = 'deletes' AND e.derived = 0
-         AND r.kind = ?2
-         AND (r.by_user = 1 OR (r.run IS NULL AND json_extract(r.fields, '$.reason') = 'expired'))",
-      params![thread.as_str(), kinds::DELETION],
-      |r| r.get(0),
+    if self.conn.is_autocommit() {
+      let stamp = self.stamp()?;
+      let kept = self.kept.borrow();
+      if kept.stamp == Some(stamp)
+        && let Some(set) = &kept.deleted
+      {
+        return Ok(set.contains(thread));
+      }
+    }
+    let mut st = self.conn.prepare_cached(
+      "SELECT EXISTS(
+         SELECT 1 FROM edges e JOIN records r ON r.id = e.src
+         WHERE e.dst = ?1 AND e.rel = 'deletes' AND e.derived = 0
+           AND r.kind = ?2
+           AND (r.by_user = 1 OR (r.run IS NULL AND json_extract(r.fields, '$.reason') = 'expired'))
+       )",
     )?;
-    Ok(n > 0)
+    let exists: i64 = st.query_row(rusqlite::params![thread.as_str(), kinds::DELETION], |r| {
+      r.get(0)
+    })?;
+    Ok(exists != 0)
   }
 
   /// What deleting `threads` (with `more`, records the caller adds) takes
@@ -268,6 +304,7 @@ pub fn purge(
       continue;
     };
     if fs::remove_file(root.path_of(&item)).is_ok() {
+      root.note_files_changed();
       out.files += 1;
     }
   }
@@ -277,8 +314,8 @@ pub fn purge(
         root.dir().join("threads").join(t.as_str()),
         root.dir().join("journal").join(t.as_str()),
       ] {
-        if dir.exists() {
-          let _ = fs::remove_dir_all(&dir);
+        if dir.exists() && fs::remove_dir_all(&dir).is_ok() {
+          root.note_files_changed();
         }
       }
     }

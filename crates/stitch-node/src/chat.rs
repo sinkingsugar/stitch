@@ -647,6 +647,10 @@ pub struct ChatInput {
   pub window: Option<u64>,
   /// Idle TTL in seconds for a new ephemeral thread; `None` for permanent.
   pub ttl_secs: Option<u64>,
+  /// The space (its ID) the turn is in the open to, as decided when it
+  /// began (`spaces::open::turn`): each step says so of the messages it
+  /// writes, and only those are given to the space.
+  pub open: Option<String>,
 }
 
 /// What a new detached thread records about itself.
@@ -1314,6 +1318,30 @@ fn context_note(context: &str) -> String {
   }
 }
 
+/// The instructions a conversation's model goes by: the latest update sent
+/// (`context_note`, which replaces the earlier ones), else its system prompt.
+/// `None` for an update when `bridged`: a provider with a session of its own
+/// (Antigravity) may leave older messages out, the system prompt never.
+fn told_instructions<'a>(
+  system: Option<&'a str>,
+  messages: &'a [Message],
+  bridged: bool,
+) -> Option<&'a str> {
+  let update = messages
+    .iter()
+    .rev()
+    .flat_map(|m| m.content.iter().rev())
+    .find_map(|c| match c {
+      Content::Developer(t) => Some(t.as_str()),
+      _ => None,
+    });
+  match update {
+    Some(_) if bridged => None,
+    Some(u) => Some(u),
+    None => system,
+  }
+}
+
 /// Prefix identifying the divergent-continuation excerpt `fork_note` appends.
 /// Those excerpts quote arbitrary conversation messages and must never be
 /// promoted to `Content::Developer`.
@@ -1540,6 +1568,8 @@ pub fn unfinished(ctx: &ChatContext<'_>, thread: &RecordId) -> Result<Option<Unf
           Some("refusal") => None,
           _ => continue,
         },
+        // It waits for the user: the turn before it is as it was.
+        Event::Msg(m) if crate::spaces::say::teammate(m).is_some() => continue,
         Event::Msg(m) => match m.role {
           Role::Assistant => None,
           Role::User | Role::System => Some(CUT_OFF),
@@ -1905,6 +1935,156 @@ fn chain_to(
   Ok((line.segments, line.forked))
 }
 
+/// What was said in a thread, for others to read.
+pub(crate) struct Said {
+  /// The message's ID in the thread.
+  pub id: String,
+  /// The node that wrote it.
+  pub node: String,
+  /// The room's participant who said it, by its handle.
+  pub speaker: Option<String>,
+  /// The space it was written in the open to, as its segment says
+  /// (`spaces::open::mark`).
+  pub open: Option<String>,
+  pub at: Timestamp,
+  /// The model that said it; none: the user typed it.
+  pub model: Option<String>,
+  pub text: String,
+  /// The teammates' messages (their records in the space) that came into
+  /// the thread between this and what was said before it.
+  pub after: Vec<stitch_space::RecordHash>,
+}
+
+/// Whether the user's memory was recalled in a thread: unasked, or by the
+/// `recall` tool.
+pub(crate) fn recalled(ctx: &ChatContext<'_>, thread: &RecordId) -> Result<bool> {
+  let (segments, _) = chain(ctx, thread)?;
+  Ok(segments.iter().flat_map(|s| &s.events).any(|e| match e {
+    Event::Msg(m) => m.parts.iter().any(|p| matches!(p, Part::Recalled { .. })),
+    Event::ToolCall(c) => c.name == "recall",
+    _ => false,
+  }))
+}
+
+/// What the user typed and what the agent said in a thread, in order, and
+/// nothing else: not what tools printed, what was recalled, a briefing, nor
+/// what another thread, a teammate or the node wrote. An attachment is said, not given.
+pub(crate) fn said(ctx: &ChatContext<'_>, thread: &RecordId) -> Result<Vec<Said>> {
+  let (segments, _) = chain(ctx, thread)?;
+  let mut out = Vec::new();
+  let mut after = Vec::new();
+  for (node, open, m) in segments.into_iter().flat_map(|s| {
+    let node = s.header.node.to_string();
+    let open = crate::spaces::open::marked(&s.events);
+    s.events
+      .into_iter()
+      .filter_map(move |e| match e {
+        Event::Msg(m) => Some((node.clone(), open.get(&m.id).cloned(), m)),
+        _ => None,
+      })
+      .collect::<Vec<_>>()
+  }) {
+    if let Some((record, _)) = crate::spaces::say::teammate(&m) {
+      after.push(record);
+      continue;
+    }
+    let agent = m.role == Role::Assistant;
+    if unshown(&m) || !(agent || by_user(&m)) || crate::share::is_shared(m.from.as_deref()) {
+      continue;
+    }
+    let mut text = String::new();
+    for p in &m.parts {
+      let line = match p {
+        Part::Text { text } => text.clone(),
+        Part::Attachment { att } => {
+          format!(
+            "[{}: {}]",
+            att.media_type,
+            att.name.as_deref().unwrap_or("")
+          )
+        }
+        _ => continue,
+      };
+      if !text.is_empty() {
+        text.push_str("\n\n");
+      }
+      text.push_str(&line);
+    }
+    let text = stitch_memory::without_markers(&text);
+    if text.trim().is_empty() {
+      continue;
+    }
+    out.push(Said {
+      id: m.id,
+      node,
+      speaker: m
+        .from
+        .as_deref()
+        .and_then(crate::rooms::speaker_of)
+        .map(|(slug, _)| slug),
+      open,
+      at: m.at,
+      model: agent.then(|| m.model.unwrap_or_else(|| "an agent".into())),
+      text,
+      after: std::mem::take(&mut after),
+    });
+  }
+  Ok(out)
+}
+
+/// The space the turn a loop left unfinished in `thread` was in the open
+/// to, as it was decided when that turn began: its step kept, else its last
+/// message, says so.
+pub(crate) fn open_turn(ctx: &ChatContext<'_>, thread: &RecordId) -> Result<Option<String>> {
+  let line = line_to(ctx, thread, None)?;
+  let head = line.segments.last().map(|s| s.header.segment.clone());
+  if let Some(p) = pending_step(ctx, thread).filter(|p| p.prev == head) {
+    return Ok(p.open);
+  }
+  Ok(
+    line
+      .segments
+      .iter()
+      .rev()
+      .find_map(|s| {
+        let open = crate::spaces::open::marked(&s.events);
+        s.events.iter().rev().find_map(|e| match e {
+          Event::Msg(m) if crate::spaces::say::teammate(m).is_none() => {
+            Some(open.get(&m.id).cloned())
+          }
+          _ => None,
+        })
+      })
+      .flatten(),
+  )
+}
+
+/// The teammates' messages in a thread (their records in the space), and
+/// whether nothing came after the last of them: no reply, no message of
+/// the user's or the node's, no turn that failed.
+pub(crate) fn teammates_in(
+  ctx: &ChatContext<'_>,
+  thread: &RecordId,
+) -> Result<(std::collections::HashSet<stitch_space::RecordHash>, bool)> {
+  let (segments, _) = chain(ctx, thread)?;
+  let mut records = std::collections::HashSet::new();
+  let mut last = false;
+  for e in segments.iter().flat_map(|s| &s.events) {
+    match e {
+      Event::Msg(m) => match crate::spaces::say::teammate(m) {
+        Some((record, _)) => {
+          records.insert(record);
+          last = true;
+        }
+        None => last = false,
+      },
+      e if is_failed(e) => last = false,
+      _ => {}
+    }
+  }
+  Ok((records, last))
+}
+
 /// A line of a thread: its segments in order, each cut where a rewind
 /// branched off it (design §2.15, "Rewinding a thread").
 pub(crate) struct Line {
@@ -1977,6 +2157,10 @@ pub(crate) fn line_to(
     cur = prev.clone();
   }
   out.reverse();
+  // From here a teammate's message is one of the thread's (`say`).
+  for s in &mut out {
+    crate::spaces::say::take_in(&mut s.events);
+  }
   // A segment starting a rewind's branch cuts the one before it.
   for i in 1..out.len() {
     if out[i].header.rewind.is_some()
@@ -1998,16 +2182,20 @@ pub(crate) fn line_to(
   })
 }
 
+/// How many of `events` are messages with a number (`m12`): not the
+/// teammates', which an older build does not see and would count past.
+pub(crate) fn numbered<'e>(events: impl IntoIterator<Item = &'e Event>) -> usize {
+  events
+    .into_iter()
+    .filter(|e| matches!(e, Event::Msg(m) if crate::spaces::say::teammate(m).is_none()))
+    .count()
+}
+
 /// The next message number of a thread: past every message it holds, on
 /// any branch, so that a message off the line and one on it never share
 /// an ID (memory and search name messages by it).
 pub(crate) fn next_msg_n(ctx: &ChatContext<'_>, thread: &RecordId, line: &Line) -> Result<usize> {
-  let on_line = line
-    .segments
-    .iter()
-    .flat_map(|s| &s.events)
-    .filter(|e| matches!(e, Event::Msg(_)))
-    .count();
+  let on_line = numbered(line.segments.iter().flat_map(|s| &s.events));
   if !line.rewound {
     return Ok(on_line);
   }
@@ -2498,12 +2686,13 @@ pub(crate) fn write_unrun(
   from: &str,
   text: &str,
   note: &str,
+  open: Option<&str>,
 ) -> Result<RecordId> {
   let line = line_to(ctx, thread, None)?;
   let n = next_msg_n(ctx, thread, &line)?;
   let prev = line.segments.last().map(|s| s.header.segment.clone());
   let rewind = line.open.map(|r| (r.id, r.upto));
-  let events = vec![
+  let mut events = vec![
     Event::Msg(Msg {
       id: format!("m{}", n + 1),
       at: now(),
@@ -2527,6 +2716,7 @@ pub(crate) fn write_unrun(
       native: None,
     }),
   ];
+  crate::spaces::open::mark(&mut events, open);
   let segment = ctx
     .root
     .append_step_from(ctx.node, thread, prev, rewind, events)?;
@@ -2537,19 +2727,24 @@ pub(crate) fn write_unrun(
 
 /// Appends messages to a thread with no model call (a room's, design
 /// §2.27): `build` gets the number of the thread's last message and makes
-/// them; their IDs. With `then` after them in the same step (an owed reply
-/// written with the event that settles it).
+/// them, each with the space it is written in the open to; their IDs. With
+/// `then` after them in the same step (an owed reply written with the event
+/// that settles it).
 pub(crate) fn append_messages_and(
   ctx: &ChatContext<'_>,
   thread: &RecordId,
-  build: impl FnOnce(usize) -> Vec<Msg>,
+  build: impl FnOnce(usize) -> Vec<(Msg, Option<String>)>,
   then: Vec<Event>,
 ) -> Result<Vec<String>> {
   let line = line_to(ctx, thread, None)?;
   let n = next_msg_n(ctx, thread, &line)?;
-  let msgs = build(n);
-  let ids = msgs.iter().map(|m| m.id.clone()).collect();
-  let mut events: Vec<Event> = msgs.into_iter().map(Event::Msg).collect();
+  let (mut ids, mut events) = (Vec::new(), Vec::new());
+  for (m, open) in build(n) {
+    ids.push(m.id.clone());
+    let mut said = vec![Event::Msg(m)];
+    crate::spaces::open::mark(&mut said, open.as_deref());
+    events.extend(said);
+  }
   events.extend(then);
   append_line(ctx, thread, line, events)?;
   Ok(ids)
@@ -2598,6 +2793,7 @@ pub(crate) fn failed_before_call(
   from: &str,
   text: &str,
   attachments: &[Attachment],
+  open: Option<&str>,
   e: Error,
 ) -> Error {
   let failed = crate::failed::before_call(&e);
@@ -2619,7 +2815,7 @@ pub(crate) fn failed_before_call(
         .cloned()
         .map(|att| Part::Attachment { att }),
     );
-    let events = vec![
+    let mut events = vec![
       Event::Msg(Msg {
         id: format!("m{}", n + 1),
         at: now(),
@@ -2631,6 +2827,7 @@ pub(crate) fn failed_before_call(
       }),
       failed,
     ];
+    crate::spaces::open::mark(&mut events, open);
     ctx
       .root
       .append_step_from(ctx.node, thread, prev, rewind, events)?;
@@ -3386,12 +3583,14 @@ pub async fn send(
     steer: input.steer.clone(),
     replay: None,
     window: input.window,
+    open: input.open,
   };
   run.steps(messages, events, on_event).await
 }
 
 /// Continues a thread whose loop stopped (a node restarted mid-loop):
-/// `None` when its last message is already an answer.
+/// `None` when its last message is already an answer. `open` as
+/// `ChatInput::open`, of the turn that stopped (`open_turn`).
 #[allow(clippy::too_many_arguments)]
 pub async fn resume(
   ctx: &ChatContext<'_>,
@@ -3402,6 +3601,7 @@ pub async fn resume(
   tools: &dyn ToolRunner,
   steer: Option<Steer>,
   window: Option<u64>,
+  open: Option<String>,
   on_event: &mut (dyn FnMut(ChatEvent) + Send),
 ) -> Result<Option<ChatOutcome>> {
   let history = history(ctx, thread)?;
@@ -3445,6 +3645,7 @@ pub async fn resume(
     steer,
     replay,
     window,
+    open,
   };
   run
     .steps(history.messages, Vec::new(), on_event)
@@ -3477,6 +3678,8 @@ struct Run<'a> {
   /// The model's window, written on each step's usage
   /// (`Usage::context_window`).
   window: Option<u64>,
+  /// `ChatInput::open`.
+  open: Option<String>,
 }
 
 /// A step written only once its calls ran, kept meanwhile for this node
@@ -3498,6 +3701,8 @@ pub(crate) struct PendingStep {
   waiting: Option<String>,
   /// The call that had run something by then (`call_ran_something`).
   entered: Option<String>,
+  /// `ChatInput::open` of its turn; none too when an older build kept it.
+  open: Option<String>,
 }
 
 /// A pending step made ready to run again: its events, the messages they
@@ -3660,6 +3865,7 @@ pub(crate) fn pending_step(ctx: &ChatContext<'_>, thread: &RecordId) -> Option<P
     started: v.get("started").map(|_| id_at("/started")),
     waiting: id_at("/waiting"),
     entered: id_at("/entered"),
+    open: id_at("/open"),
   })
 }
 
@@ -3690,9 +3896,11 @@ fn keep_pending(
   prev: Option<&RecordId>,
   msg_n: usize,
   events: &[Event],
+  open: Option<&str>,
   running: Option<&str>,
 ) {
   let mut v = json!({
+    "open": open,
     "prev": prev.map(|p| p.to_string()),
     "msg_n": msg_n,
     "events": events.iter().map(Event::to_value).collect::<Vec<_>>(),
@@ -4390,6 +4598,7 @@ impl Run<'_> {
           self.prev.as_ref(),
           self.msg_n,
           &events,
+          self.open.as_deref(),
           None,
         );
       }
@@ -4426,6 +4635,7 @@ impl Run<'_> {
             self.prev.as_ref(),
             self.msg_n,
             &events,
+            self.open.as_deref(),
             Some(id),
           );
           let _in_flight = InFlightGuard {
@@ -4472,6 +4682,24 @@ impl Run<'_> {
           outcome
             .output
             .push_str(crate::replies::reply_note(name, !text.trim().is_empty()));
+        }
+        // A file its instructions hold as it is now is not sent again. Here,
+        // not in the tool: only the model's own reads (a script's
+        // `Tool.Call` wants the text), against what it was sent.
+        if outcome.ok
+          && had.is_none()
+          && name == "view_file"
+          && ["start_line", "lines"]
+            .iter()
+            .all(|k| call_input.get(k).is_none_or(Value::is_null))
+          && let Some(note) = told_instructions(
+            self.system.as_deref(),
+            &messages,
+            matches!(self.provider, Provider::External(_)),
+          )
+          .and_then(|told| crate::context::already_told(told, &outcome.output))
+        {
+          outcome.output = note;
         }
         // No secret's value reaches the model or a record (design §2.19).
         outcome.output = self.tools.redact(std::mem::take(&mut outcome.output));
@@ -4594,6 +4822,7 @@ impl Run<'_> {
               self.prev.as_ref(),
               self.msg_n,
               &events,
+              self.open.as_deref(),
               None,
             );
           }
@@ -4840,7 +5069,7 @@ impl Run<'_> {
 
   /// Writes a step's events as the next segment (a new thread's record
   /// first); its ID, or the last one when there was nothing to write.
-  fn write_step(&mut self, events: Vec<Event>) -> Result<Option<RecordId>> {
+  fn write_step(&mut self, mut events: Vec<Event>) -> Result<Option<RecordId>> {
     let ctx = self.ctx;
     if let Some(record) = self.new_record.take() {
       ctx.root.publish_record(&record)?;
@@ -4849,6 +5078,7 @@ impl Run<'_> {
     if events.is_empty() {
       return Ok(self.prev.clone());
     }
+    crate::spaces::open::mark(&mut events, self.open.as_deref());
     // On the turn's open segment, sealed when the turn ends (`steps`).
     let segment = ctx.root.append_step_from(
       ctx.node,
@@ -5639,7 +5869,10 @@ fn push_shown(e: Event, out: &mut Vec<Shown>) {
       let who = match m.role {
         Role::User if m.from.as_deref() == Some("tool") => "output".to_owned(),
         Role::User if m.from.as_deref() == Some("memory") => "memory".to_owned(),
-        Role::User => "you".to_owned(),
+        Role::User => match crate::spaces::say::teammate(&m) {
+          Some((_, name)) => format!("{name} (teammate)"),
+          None => "you".to_owned(),
+        },
         // A room's reply: who said it, then on what.
         Role::Assistant => match (
           m.from.as_deref().and_then(crate::rooms::speaker_of),
@@ -5800,6 +6033,20 @@ pub fn call_summary(name: &str, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_latest_update_is_what_the_model_goes_by() {
+    let update = |t: &str| Message::user(vec![Content::Developer(t.into())]);
+    let said = Message::user(vec![Content::Text("hi".into())]);
+    assert_eq!(
+      told_instructions(Some("sys"), std::slice::from_ref(&said), true),
+      Some("sys")
+    );
+    let m = [update("one"), update("two"), said];
+    assert_eq!(told_instructions(Some("sys"), &m, false), Some("two"));
+    // It may not have reached a bridged session: nothing is taken as told.
+    assert_eq!(told_instructions(Some("sys"), &m, true), None);
+  }
 
   #[test]
   fn changed_context_note_replaces_the_system_prompts() {
@@ -6254,6 +6501,10 @@ mod tests {
     std::fs::write(&file, &png).unwrap();
     assert_eq!(crate::node::media_type(&file), "image/jpeg");
     assert_eq!(crate::node::media_type_of(&file), "image/png");
+    // From bytes in hand, the path is not opened (it need not be there).
+    let gone = dir.path().join("gone/Photo.jpg");
+    assert_eq!(crate::node::media_type_from(&png, &gone), "image/png");
+    assert_eq!(crate::node::media_type_from(b"text", &gone), "image/jpeg");
     let labelled = |data: &[u8], media_type: &str| Attachment {
       hash: blobs.put_bytes(data).unwrap(),
       media_type: media_type.into(),
@@ -6475,7 +6726,7 @@ mod tests {
       base_url: base,
       ..stitch_providers::Anthropic::new("k")
     });
-    let stale = crate::prompt::root(None, "oldnode", false, "");
+    let stale = crate::prompt::root(None, "oldnode", false, "", &Default::default());
     assert!(stale.contains("- name: oldnode"));
     let thread = RecordId::random(Timestamp::now(), &"oldnode".parse().unwrap());
     let input = |t: Option<&RecordId>, text: &str, system: Option<String>| ChatInput {
@@ -6500,6 +6751,7 @@ mod tests {
       room_turn: None,
       window: None,
       ttl_secs: None,
+      open: None,
     };
     let mut quiet = |_: ChatEvent| {};
     send(
@@ -6765,6 +7017,7 @@ mod tests {
       room_turn: None,
       window: None,
       ttl_secs: None,
+      open: None,
     };
     let stopped = || {
       if let Stop::Crash = stop {
@@ -6803,6 +7056,7 @@ mod tests {
         &tools,
         None,
         None,
+        None,
         &mut quiet,
       );
       tokio::select! {
@@ -6824,6 +7078,7 @@ mod tests {
         "claude-opus-5-5",
         Limits::default(),
         &tools,
+        None,
         None,
         None,
         &mut quiet,

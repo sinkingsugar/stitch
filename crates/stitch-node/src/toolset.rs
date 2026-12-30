@@ -4,14 +4,24 @@
 //!
 //! - **Tools:** a built-in group (`shell`, `web`, `viewer`, `files`, `weave`, `apps`,
 //!   `memory`, `browser`, `calendar`, `maps`), an MCP server (`github`: all it offers), or a pattern over
-//!   namespaced MCP tool names (`github__get_*`). A bare name is a group
-//!   when it names one, else a server; `<name>__*` always means the server.
+//!   namespaced MCP tool names (`github__get_*`), or one built-in tool
+//!   (`notify`). A bare name is a group when it names one (`spawn` names
+//!   all of `weave`), else a built-in tool, else a server; `<name>__*`
+//!   always means the server. A pattern matches groups and servers, never
+//!   single built-in tools.
 //! - **Skills:** a skill's name, or a pattern.
 //!
 //! Layers, in order: the built-in default (groups on, MCP tools off,
 //! skills on), the node's `[mcp]` enable lists, the place's settings, then
 //! the thread's own changes: `toolset` records in its repository, folded in
 //! the order written, so changes made on two nodes offline both count.
+//!
+//! **Ceilings:** a thread another one started never gets more than that one
+//! was allowed. What the parent's entries turn off explicitly (what is
+//! merely not turned on restricts nothing) is kept with the child as
+//! [`Ceilings`]: lists an item must pass too, whatever the child's own
+//! entries say. Only what is written for the child later (the user's
+//! `stitch thread tools`) comes after them and wins.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -108,6 +118,65 @@ pub fn group_named(pattern: &str) -> Option<&'static str> {
   GROUPS.iter().find(|(g, _)| *g == pattern).map(|(g, _)| *g)
 }
 
+/// The single built-in tool an entry's pattern names exactly, when it
+/// names no group.
+pub fn tool_named(pattern: &str) -> Option<&'static str> {
+  if group_named(pattern).is_some() {
+    return None;
+  }
+  GROUPS
+    .iter()
+    .flat_map(|(_, tools)| tools.iter().copied())
+    .find(|t| *t == pattern)
+}
+
+/// Whether a bare name is Stitch's own (a group or a tool), so never an
+/// MCP server's: that one is `<name>__*`.
+pub fn built_in_name(pattern: &str) -> bool {
+  group_named(pattern).is_some() || tool_named(pattern).is_some()
+}
+
+/// Refuses entries that name nothing: neither a group, a built-in tool nor
+/// one of `servers` (every MCP server some node of the user's has). For
+/// entries being written; stored ones are read whatever they name.
+pub fn check_known(entries: &[Entry], servers: &[String]) -> Result<()> {
+  for e in entries {
+    let p = e.pattern.as_str();
+    let known = p == "*"
+      || match p.split_once("__") {
+        Some((server, _)) => servers.iter().any(|s| glob(server, s)),
+        None => {
+          built_in_name(p)
+            || servers.iter().any(|s| glob(p, s))
+            || (p.contains('*') && GROUPS.iter().any(|(g, _)| glob(p, g)))
+        }
+      };
+    if known {
+      continue;
+    }
+    let skills = p.starts_with("otter_") || p == "read_skill";
+    return Err(Error::Config(if skills {
+      format!(
+        "`{e}`: {p} is not in the tool set: the otter_* tools and read_skill follow the \
+         thread's skills (turn skills on or off instead, as `-otter`)"
+      )
+    } else {
+      let groups: Vec<&str> = GROUPS.iter().map(|(g, _)| *g).collect();
+      format!(
+        "`{e}` names no tool: give a group ({}), one built-in tool (`notify`), an MCP server \
+         ({}), or a pattern matching a group, a server or a server's tools (`github__get_*`)",
+        groups.join(", "),
+        if servers.is_empty() {
+          "none is configured".to_owned()
+        } else {
+          servers.join(", ")
+        }
+      )
+    }));
+  }
+  Ok(())
+}
+
 /// One change: something turned on or off.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -202,11 +271,20 @@ pub fn matches_group(pattern: &str, group: &str) -> bool {
   }
 }
 
+/// Whether `pattern` matches built-in tool `tool`: its name, or its
+/// group's.
+pub fn matches_builtin(pattern: &str, tool: &str) -> bool {
+  match tool_named(pattern) {
+    Some(t) => t == tool,
+    None => group_of(tool).is_some_and(|g| matches_group(pattern, g)),
+  }
+}
+
 /// Whether `pattern` matches MCP tool `name` (namespaced) of `server`.
 pub fn matches_tool(pattern: &str, server: &str, name: &str) -> bool {
   if pattern.contains("__") {
     glob(pattern, name)
-  } else if group_named(pattern).is_some() {
+  } else if built_in_name(pattern) {
     false
   } else {
     glob(pattern, server)
@@ -217,8 +295,148 @@ pub fn matches_tool(pattern: &str, server: &str, name: &str) -> bool {
 pub fn may_match_server(pattern: &str, server: &str) -> bool {
   match pattern.split_once("__") {
     Some((s, _)) => glob(s, server),
-    None => group_named(pattern).is_none() && glob(pattern, server),
+    None => !built_in_name(pattern) && glob(pattern, server),
   }
+}
+
+/// What a thread may not go past, from whoever started it: lists of
+/// entries, each of which an item must pass (on unless the last entry
+/// matching it turns it off), on top of the thread's own entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ceilings {
+  pub tools: Vec<Vec<Entry>>,
+  pub skills: Vec<Vec<Entry>>,
+}
+
+impl Ceilings {
+  pub fn is_empty(&self) -> bool {
+    self.tools.is_empty() && self.skills.is_empty()
+  }
+
+  /// These and `more`, each list once; one that turns nothing off holds
+  /// nothing and is left out.
+  pub fn and(mut self, more: Ceilings) -> Ceilings {
+    let add = |to: &mut Vec<Vec<Entry>>, lists: Vec<Vec<Entry>>| {
+      for l in lists {
+        if l.iter().any(|e| !e.on) && !to.contains(&l) {
+          to.push(l);
+        }
+      }
+    };
+    add(&mut self.tools, more.tools);
+    add(&mut self.skills, more.skills);
+    self
+  }
+
+  /// Whether they let built-in tool `tool` be on.
+  pub fn allow_builtin(&self, tool: &str) -> bool {
+    self
+      .tools
+      .iter()
+      .all(|c| decide(c, true, |p| matches_builtin(p, tool)))
+  }
+
+  /// As a record's lists of entry lists.
+  pub fn to_toml(lists: &[Vec<Entry>]) -> toml::Value {
+    toml::Value::Array(lists.iter().map(|l| entries_toml(l)).collect())
+  }
+
+  /// A record's `key`. A list this build cannot read turns everything
+  /// off: a ceiling is never lost.
+  pub fn read(fields: &serde_json::Map<String, Value>, key: &str) -> Vec<Vec<Entry>> {
+    let closed = || vec![Entry::off("*")];
+    match fields.get(key) {
+      None | Some(Value::Null) => Vec::new(),
+      Some(Value::Array(lists)) => lists
+        .iter()
+        .map(|l| {
+          l.as_array()
+            .and_then(|l| {
+              l.iter()
+                .map(|e| e.as_str().and_then(|e| Entry::parse(e).ok()))
+                .collect::<Option<Vec<Entry>>>()
+            })
+            .unwrap_or_else(closed)
+        })
+        .collect(),
+      Some(_) => vec![closed()],
+    }
+  }
+}
+
+/// Changes to a thread's sets: entries, and the ceilings under them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+  pub tools: Vec<Entry>,
+  pub skills: Vec<Entry>,
+  pub ceilings: Ceilings,
+}
+
+impl Changes {
+  pub fn is_empty(&self) -> bool {
+    self.tools.is_empty() && self.skills.is_empty() && self.ceilings.is_empty()
+  }
+
+  /// A record's own (a `toolset`, a `schedule` whose tool entries are
+  /// `tools_key`).
+  pub fn read(fields: &serde_json::Map<String, Value>, tools_key: &str) -> Changes {
+    let list = |key: &str| -> Vec<Entry> {
+      fields
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+          a.iter()
+            .filter_map(Value::as_str)
+            .filter_map(|s| Entry::parse(s).ok())
+            .collect()
+        })
+        .unwrap_or_default()
+    };
+    Changes {
+      tools: list(tools_key),
+      skills: list("skills"),
+      ceilings: Ceilings {
+        tools: Ceilings::read(fields, "tool_ceilings"),
+        skills: Ceilings::read(fields, "skill_ceilings"),
+      },
+    }
+  }
+
+  /// Written on `draft`, what is empty left out.
+  pub fn write(&self, mut draft: Draft, tools_key: &str) -> Result<Draft> {
+    if !self.tools.is_empty() {
+      draft = draft.field(tools_key, entries_toml(&self.tools))?;
+    }
+    if !self.skills.is_empty() {
+      draft = draft.field("skills", entries_toml(&self.skills))?;
+    }
+    if !self.ceilings.tools.is_empty() {
+      draft = draft.field("tool_ceilings", Ceilings::to_toml(&self.ceilings.tools))?;
+    }
+    if !self.ceilings.skills.is_empty() {
+      draft = draft.field("skill_ceilings", Ceilings::to_toml(&self.ceilings.skills))?;
+    }
+    Ok(draft)
+  }
+
+  /// With `later`, written after these: its entries win over these
+  /// ceilings too, its own ceilings over neither.
+  fn then(&mut self, later: Changes) {
+    for c in &mut self.ceilings.tools {
+      c.extend(later.tools.iter().cloned());
+    }
+    for c in &mut self.ceilings.skills {
+      c.extend(later.skills.iter().cloned());
+    }
+    self.tools.extend(later.tools);
+    self.skills.extend(later.skills);
+    self.ceilings.tools.extend(later.ceilings.tools);
+    self.ceilings.skills.extend(later.ceilings.skills);
+  }
+}
+
+fn entries_toml(l: &[Entry]) -> toml::Value {
+  toml::Value::Array(l.iter().map(|e| e.to_string().into()).collect())
 }
 
 /// The last entry matching, or `default`.
@@ -235,6 +453,8 @@ pub fn decide(entries: &[Entry], default: bool, matches: impl Fn(&str) -> bool) 
 pub struct Selection {
   pub tools: Vec<Entry>,
   pub skills: Vec<Entry>,
+  /// What whoever started the thread was not allowed.
+  pub ceilings: Ceilings,
   /// The skills it has whose files are another node's: `read_skill`
   /// returns their text.
   pub remote_skills: Vec<RemoteSkill>,
@@ -276,24 +496,60 @@ pub struct RemoteSkill {
 }
 
 impl Selection {
-  /// Whether group `group` is on (on unless an entry turns it off).
-  pub fn group_on(&self, group: &str) -> bool {
+  /// Whether built-in tool `tool` is on (on unless an entry turns it, or
+  /// its group, off).
+  pub fn builtin_on(&self, tool: &str) -> bool {
+    let Some(group) = group_of(tool) else {
+      return false;
+    };
     // A group off by default is turned on by its name only, never by a
     // pattern (`+*` turns the others on again, not it).
-    if OFF_BY_DEFAULT.contains(&group) {
-      return decide(&self.tools, false, |p| p == group);
-    }
-    decide(&self.tools, true, |p| matches_group(p, group))
+    let on = if OFF_BY_DEFAULT.contains(&group) {
+      decide(&self.tools, false, |p| p == group)
+    } else {
+      decide(&self.tools, true, |p| matches_builtin(p, tool))
+    };
+    on && self.ceilings.allow_builtin(tool)
+  }
+
+  /// The tools of `group` that are on.
+  pub fn group_tools(&self, group: &str) -> Vec<&'static str> {
+    GROUPS
+      .iter()
+      .filter(|(g, _)| *g == group)
+      .flat_map(|(_, tools)| tools.iter().copied())
+      .filter(|t| self.builtin_on(t))
+      .collect()
+  }
+
+  /// Whether some tool of `group` is on.
+  pub fn group_on(&self, group: &str) -> bool {
+    !self.group_tools(group).is_empty()
   }
 
   /// Whether MCP tool `name` of `server` is on (off until listed).
   pub fn tool_on(&self, server: &str, name: &str) -> bool {
-    decide(&self.tools, false, |p| matches_tool(p, server, name))
+    self.mcp_on(|p| matches_tool(p, server, name))
+  }
+
+  /// Whether what `matches` of the MCP tools is on.
+  pub fn mcp_on(&self, matches: impl Fn(&str) -> bool) -> bool {
+    decide(&self.tools, false, &matches)
+      && self
+        .ceilings
+        .tools
+        .iter()
+        .all(|c| decide(c, true, &matches))
   }
 
   /// Whether skill `name` is on (on unless turned off).
   pub fn skill_on(&self, name: &str) -> bool {
     decide(&self.skills, true, |p| glob(p, name))
+      && self
+        .ceilings
+        .skills
+        .iter()
+        .all(|c| decide(c, true, |p| glob(p, name)))
   }
 
   /// The tool entries that turn MCP tools on or off, for `McpTools`.
@@ -301,37 +557,79 @@ impl Selection {
     self
       .tools
       .iter()
-      .filter(|e| e.pattern.contains("__") || group_named(&e.pattern).is_none())
+      .filter(|e| e.pattern.contains("__") || !built_in_name(&e.pattern))
       .cloned()
       .collect()
   }
+
+  /// What a thread started by this one may not go past: its own entries
+  /// (every layer) and what it may not go past itself. None of a list
+  /// that turns nothing off.
+  pub fn for_children(&self) -> Ceilings {
+    Ceilings::default()
+      .and(Ceilings {
+        tools: vec![self.tools.clone()],
+        skills: vec![self.skills.clone()],
+      })
+      .and(self.ceilings.clone())
+  }
 }
 
-/// A thread's own changes, in the order written: tools, then skills.
-pub fn thread_changes(index: &Index, thread: &RecordId) -> (Vec<Entry>, Vec<Entry>) {
-  let mut records = index
-    .sources(kinds::TOOLSET, "thread", thread, None)
-    .unwrap_or_default();
-  records.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
-  let mut tools = Vec::new();
-  let mut skills = Vec::new();
-  for r in records {
-    let list = |key: &str| -> Vec<Entry> {
-      r.fields
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|a| {
-          a.iter()
-            .filter_map(Value::as_str)
-            .filter_map(|s| Entry::parse(s).ok())
-            .collect()
-        })
-        .unwrap_or_default()
-    };
-    tools.extend(list("tools"));
-    skills.extend(list("skills"));
+/// A thread's own changes, folded in the order written; of those written in
+/// the same millisecond, the ones with ceilings first, so that a change
+/// lifting them counts. None recorded is no change; an index that cannot be
+/// read is an error, never "nothing holds it".
+pub fn changes(index: &Index, thread: &RecordId) -> Result<Changes> {
+  Ok(fold(
+    index
+      .sources(kinds::TOOLSET, "thread", thread, None)?
+      .into_iter()
+      .filter_map(|r| {
+        let read = Changes::read(r.fields.as_object()?, "tools");
+        Some((r.created, r.id, read))
+      })
+      .collect(),
+  ))
+}
+
+fn fold(mut records: Vec<(jiff::Timestamp, RecordId, Changes)>) -> Changes {
+  records.sort_by(|(at, a, x), (bt, b, y)| {
+    (at, x.ceilings.is_empty(), a).cmp(&(bt, y.ceilings.is_empty(), b))
+  });
+  let mut out = Changes::default();
+  for (_, _, c) in records {
+    out.then(c);
   }
-  (tools, skills)
+  out
+}
+
+/// `changes`, for the thread's own turn: what cannot be read lets it have
+/// nothing.
+pub fn changes_or_closed(index: &Index, thread: &RecordId) -> Changes {
+  changes(index, thread).unwrap_or_else(|e| {
+    eprintln!("thread {thread}: its tool set cannot be read, so everything is off: {e}");
+    Changes {
+      ceilings: Ceilings {
+        tools: vec![vec![Entry::off("*")]],
+        skills: vec![vec![Entry::off("*")]],
+      },
+      ..Changes::default()
+    }
+  })
+}
+
+/// A thread's own entries, in the order written: tools, then skills. What
+/// they come to is `changes`', under its ceilings.
+pub fn thread_changes(index: &Index, thread: &RecordId) -> (Vec<Entry>, Vec<Entry>) {
+  let c = changes_or_closed(index, thread);
+  (c.tools, c.skills)
+}
+
+/// The refusal of a group only the user turns on (`enables_guarded`).
+pub fn not_handed_on(group: &str) -> Error {
+  Error::Config(format!(
+    "`{group}` cannot be handed on: only the user turns it on for a thread (`stitch thread tools`)"
+  ))
 }
 
 /// Writes changes to a thread's sets as a `toolset` record in `root`, its
@@ -342,25 +640,28 @@ pub fn write_changes(
   index: &std::sync::Mutex<Index>,
   node: &NodeName,
   thread: &RecordId,
-  tools: &[Entry],
-  skills: &[Entry],
+  changes: &Changes,
 ) -> Result<()> {
-  if tools.is_empty() && skills.is_empty() {
+  let mut changes = changes.clone();
+  // A group off by default that the ceilings refuse is not even written
+  // as asked for.
+  changes.tools.retain(|e| {
+    !(e.on
+      && OFF_BY_DEFAULT.contains(&e.pattern.as_str())
+      && !changes.ceilings.allow_builtin(&e.pattern))
+  });
+  if changes.is_empty() {
     return Ok(());
   }
-  let list = |l: &[Entry]| toml::Value::Array(l.iter().map(|e| e.to_string().into()).collect());
-  let mut said: Vec<String> = tools.iter().map(Entry::to_string).collect();
-  said.extend(skills.iter().map(|e| format!("skill {e}")));
-  let mut draft = Draft::new(kinds::TOOLSET, Author::user(node.clone()))?
+  let mut said: Vec<String> = changes.tools.iter().map(Entry::to_string).collect();
+  said.extend(changes.skills.iter().map(|e| format!("skill {e}")));
+  if !changes.ceilings.is_empty() {
+    said.push("(never more than what started it)".into());
+  }
+  let draft = Draft::new(kinds::TOOLSET, Author::user(node.clone()))?
     .reference("thread", Ref::to(thread.clone()))?
     .body(format!("# {}\n", said.join(" ")));
-  if !tools.is_empty() {
-    draft = draft.field("tools", list(tools))?;
-  }
-  if !skills.is_empty() {
-    draft = draft.field("skills", list(skills))?;
-  }
-  root.publish(node, draft)?;
+  root.publish(node, changes.write(draft, "tools")?)?;
   index.lock().expect("index lock").refresh(root)?;
   Ok(())
 }
@@ -374,6 +675,7 @@ pub fn how_to_change(thread: &RecordId, name: &str, on: bool) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
 
   fn entries(list: &[&str]) -> Vec<Entry> {
     list.iter().map(|s| Entry::parse(s).unwrap()).collect()
@@ -424,6 +726,201 @@ mod tests {
     );
     assert!(s.skill_on("mail"));
     assert!(!s.skill_on("release"));
+  }
+
+  #[test]
+  fn a_single_tool_is_named_between_groups_and_servers() {
+    let s = Selection {
+      tools: entries(&["-*", "+notify", "+self_improve"]),
+      ..Selection::default()
+    };
+    assert_eq!(s.group_tools("weave"), ["notify"]);
+    assert!(s.group_on("weave") && !s.group_on("shell"));
+    // A server of that name is `notify__*`; a pattern names no tool.
+    assert!(!s.tool_on("notify", "notify__push"));
+    let s = Selection {
+      tools: entries(&["-*", "+shell_*", "+notify__*"]),
+      ..Selection::default()
+    };
+    assert!(!s.builtin_on("shell_run") && s.tool_on("notify", "notify__push"));
+    // `spawn` is the group, both ways.
+    let s = Selection {
+      tools: entries(&["-spawn", "+send"]),
+      ..Selection::default()
+    };
+    assert_eq!(s.group_tools("weave"), ["send"]);
+  }
+
+  #[test]
+  fn a_ceiling_holds_what_was_turned_off_until_a_later_change() {
+    let parent = Selection {
+      tools: entries(&["+github", "-shell", "-github__create_*"]),
+      skills: entries(&["-release"]),
+      ..Selection::default()
+    };
+    // What is merely not on restricts nothing.
+    assert!(Selection::default().for_children().is_empty());
+    let plain = Selection {
+      tools: entries(&["+github"]),
+      ..Selection::default()
+    };
+    assert!(plain.for_children().is_empty());
+    let mut own = Changes {
+      tools: entries(&["+*", "+shell", "+shell_run", "+self_improve"]),
+      skills: entries(&["+*"]),
+      ceilings: parent.for_children(),
+    };
+    let sel = |c: &Changes| Selection {
+      tools: c.tools.clone(),
+      skills: c.skills.clone(),
+      ceilings: c.ceilings.clone(),
+      ..Selection::default()
+    };
+    let child = sel(&own);
+    assert!(!child.builtin_on("shell_run") && child.builtin_on("spawn"));
+    assert!(child.tool_on("github", "github__get_issue"));
+    assert!(!child.tool_on("github", "github__create_issue"));
+    assert!(child.tool_on("fetch", "fetch__fetch"), "never turned off");
+    assert!(!child.skill_on("release") && child.skill_on("mail"));
+    // Its own children: its entries turn nothing off, so only the same.
+    assert_eq!(child.for_children(), parent.for_children());
+
+    // Written and read again, then the user's change.
+    let draft = Draft::new(kinds::TOOLSET, Author::user("a".parse().unwrap())).unwrap();
+    let record = own.write(draft, "tools").unwrap().into_record(
+      "2026-12-29T000000Z-a-aaaa".parse().unwrap(),
+      jiff::Timestamp::now(),
+    );
+    let fields = serde_json::to_value(&record.fields).unwrap();
+    assert_eq!(Changes::read(fields.as_object().unwrap(), "tools"), own);
+    own.then(Changes {
+      tools: entries(&["+shell"]),
+      ..Changes::default()
+    });
+    assert!(sel(&own).builtin_on("shell_run"));
+    assert!(!sel(&own).skill_on("release"));
+
+    // One this build cannot read holds everything.
+    let odd = json!({"tool_ceilings": [["-web", 3]]});
+    let c = Changes::read(odd.as_object().unwrap(), "tools").ceilings;
+    assert!(!c.allow_builtin("view_file"));
+  }
+
+  #[test]
+  fn a_lift_in_the_same_millisecond_counts() {
+    let at = jiff::Timestamp::now();
+    let held = Changes {
+      ceilings: Ceilings {
+        tools: vec![entries(&["-shell"])],
+        skills: Vec::new(),
+      },
+      ..Changes::default()
+    };
+    let lift = Changes {
+      tools: entries(&["+shell"]),
+      ..Changes::default()
+    };
+    // The lift's ID sorts first.
+    let (a, b) = ("2026-12-29T000000Z-a-aaaa", "2026-12-29T000000Z-a-bbbb");
+    let c = fold(vec![
+      (at, a.parse().unwrap(), lift),
+      (at, b.parse().unwrap(), held),
+    ]);
+    assert!(c.ceilings.allow_builtin("shell_run"));
+  }
+
+  /// A thread's sets written in two repositories: held where both are, in
+  /// either order, until a change that lifts both.
+  #[test]
+  fn two_copies_of_a_threads_sets_hold_and_lift_as_one() {
+    let at = jiff::Timestamp::now();
+    let later = |s: i64| at + jiff::SignedDuration::from_secs(s);
+    let id: RecordId = "2026-12-29T000000Z-a-aaaa".parse().unwrap();
+    let sets = Changes {
+      tools: entries(&["+*", "+shell"]),
+      skills: entries(&["+*"]),
+      ceilings: Ceilings {
+        tools: vec![entries(&["-shell"])],
+        skills: vec![entries(&["-release"])],
+      },
+    };
+    let lift = Changes {
+      tools: entries(&["+shell"]),
+      skills: entries(&["+release"]),
+      ..Changes::default()
+    };
+    let sel = |records: Vec<(jiff::Timestamp, RecordId, Changes)>| {
+      let c = fold(records);
+      Selection {
+        tools: c.tools,
+        skills: c.skills,
+        ceilings: c.ceilings,
+        ..Selection::default()
+      }
+    };
+    // As `claim` copies it: what the first record folds to.
+    let copy = fold(vec![(at, id.clone(), sets.clone())]);
+    let one = (at, id.clone(), sets);
+    // Its clock ahead of the first's, or behind.
+    for when in [later(1), later(-1)] {
+      let both = vec![one.clone(), (when, id.clone(), copy.clone())];
+      let held = sel(both.clone());
+      assert!(!held.builtin_on("shell_run") && !held.skill_on("release"));
+      assert!(!held.for_children().allow_builtin("shell_run"));
+      let mut lifted = both;
+      lifted.push((later(2), id.clone(), lift.clone()));
+      let lifted = sel(lifted);
+      assert!(lifted.builtin_on("shell_run") && lifted.skill_on("release"));
+    }
+  }
+
+  #[test]
+  fn sets_that_cannot_be_read_turn_everything_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.sqlite");
+    let index = Index::open(&path).unwrap();
+    let t: RecordId = "2026-12-29T000000Z-a-aaaa".parse().unwrap();
+    assert_eq!(changes(&index, &t).unwrap(), Changes::default());
+    // Its tables gone under it.
+    rusqlite::Connection::open(&path)
+      .unwrap()
+      .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE edges;")
+      .unwrap();
+    assert!(changes(&index, &t).is_err());
+    let c = changes_or_closed(&index, &t).ceilings;
+    assert!(!c.allow_builtin("shell_run") && !c.allow_builtin("notify"));
+    assert!(!c.skills.is_empty());
+  }
+
+  #[test]
+  fn an_entry_that_names_nothing_is_not_known() {
+    let servers = ["github".to_owned()];
+    let ok = [
+      "*",
+      "-*",
+      "shell",
+      "spawn",
+      "-notify",
+      "web*",
+      "github",
+      "git*",
+      "github__get_*",
+      "*__get",
+    ];
+    check_known(&entries(&ok), &servers).unwrap();
+    for bad in [
+      "-shel",
+      "fetch",
+      "fetch__x",
+      "shell_*",
+      "otter_run",
+      "read_skill",
+    ] {
+      let e = check_known(&entries(&[bad]), &servers)
+        .unwrap_err()
+        .to_string();
+      assert!(e.contains(bad), "{e}");
+    }
   }
 
   #[test]

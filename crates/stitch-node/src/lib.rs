@@ -56,6 +56,7 @@ mod images;
 pub mod instructions;
 mod issues;
 mod jobs;
+pub mod kept;
 pub mod keys;
 #[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
 pub mod light;
@@ -63,6 +64,7 @@ mod live;
 pub mod local;
 pub mod logstamp;
 mod loose;
+mod managed;
 pub mod mcp;
 pub mod memory;
 pub mod meta;
@@ -98,12 +100,15 @@ mod selfimprove;
 pub mod setup;
 pub mod share;
 mod sound;
+pub mod spaces;
 mod ssh;
+mod standing;
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 mod toasts;
 pub mod tools;
 pub mod toolset;
 pub mod transfer;
+pub mod trustview;
 mod video;
 mod viewer;
 mod weave;
@@ -124,7 +129,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// The version local clients and the node must agree on: the package's,
 /// and the local protocol's, bumped whenever `api` changes shape.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/local-95");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/local-101");
 
 /// The format of the store (records, segments, the index) this build
 /// writes: bumped by a migration an older build cannot read after
@@ -154,7 +159,7 @@ pub fn build() -> &'static str {
 /// same version but another shape misreads every message (an old
 /// browser-host retried for hours against a node with two new requests).
 #[cfg(test)]
-const API_SHAPE: &str = "a8c8462dc060678b";
+const API_SHAPE: &str = "266a3e1679832a3f";
 
 /// What `STORE_FORMAT` stands for: a hash of the code that reads and
 /// writes the store's files (the migrations, the record and segment
@@ -180,8 +185,10 @@ const API_SHAPE: &str = "a8c8462dc060678b";
 // disk or a crash leaves (2026-12-26): segments are written as before, so
 // it stays again. `BlobStore::prune_stale_partials` (2026-12-26): removes
 // stale `tmp/partial-*` files without changing the store format, so
-// STORE_FORMAT stays.
-const STORE_SHAPE: &str = "7ab34aba72ef22a4";
+// STORE_FORMAT stays. In-memory mutation counters on `RecordRoot` /
+// `journal` (`files_gen`, `journal_gen`, 2026-12-30): on-disk layout is
+// unchanged, so STORE_FORMAT stays.
+const STORE_SHAPE: &str = "f93caa76c4ec6acb";
 
 #[cfg(test)]
 mod store_format {

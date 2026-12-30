@@ -4,6 +4,7 @@ import * as A from "./state";
 import type { Entry } from "../model";
 import { blobUrl, isImage, type Staged } from "../transcript/blob";
 import { focusDid } from "../digest/state";
+import { asked, teammate } from "../spaces/logic";
 
 /** Edit & resend, as the TUI and the phone: the thread goes back to the message before
  * this one (what came after is set aside) and the composer holds its text and files. */
@@ -47,6 +48,7 @@ export function Msg({ e, children }: { e: Entry; children: preact.ComponentChild
   }
   if (!tid || (e.kind !== "user" && e.kind !== "assistant") || !e.id || S.latest.value) return marked(children);
   const id = e.id;
+  const words = (e.kind === "user" && teammate(e.from, e.text)?.text) || e.text;
   // What a fork inherits is its source's: only that thread can fork or rewind there.
   const own = !e.inherited;
   return (
@@ -55,9 +57,9 @@ export function Msg({ e, children }: { e: Entry; children: preact.ComponentChild
       <div class="mact">
         {own && <button title="New thread from here" onClick={() => (A.dialog.value = { k: "fork", upto: id, preset: "fork" })}>Fork</button>}
         {own && <button title="Go on from here in this thread" onClick={() => (A.dialog.value = { k: "rewind", id, text: e.text })}>Rewind</button>}
-        {own && e.kind === "user" && !S.currentWorking.value && <button title="Rewind to before this message and edit it" onClick={() => void edit(tid, e)}>Edit</button>}
-        <button title="Quote into the message box" onClick={() => A.quote(e.text)}>Quote</button>
-        <button title="Copy the text" onClick={() => void A.copy(e.text)}>Copy</button>
+        {own && e.kind === "user" && !teammate(e.from, e.text) && !asked(e.from, e.text) && !S.currentWorking.value && <button title="Rewind to before this message and edit it" onClick={() => void edit(tid, e)}>Edit</button>}
+        <button title="Quote into the message box" onClick={() => A.quote(words)}>Quote</button>
+        <button title="Copy the text" onClick={() => void A.copy(words)}>Copy</button>
       </div>
     </div>
   );

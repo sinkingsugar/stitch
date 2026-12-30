@@ -436,18 +436,25 @@ impl Net {
   /// Drops every kept connection (the network changed: a phone back from
   /// suspension); the next operation dials afresh.
   pub fn forget_connections(&self) {
-    let (held, transfers): (Vec<Held>, Vec<Connection>) = {
+    let (held, transfers, transfer_accepted): (Vec<Held>, Vec<Connection>, Vec<Connection>) = {
       let mut pool = self.state.pool.lock().expect("pool lock");
       let held = pool.peers.drain().map(|(_, h)| h).collect();
       let transfers = pool.transfer_peers.drain().map(|(_, (c, _))| c).collect();
-      (held, transfers)
+      let transfer_accepted = pool.transfer_accepted.drain(..).map(|(c, _)| c).collect();
+      (held, transfers, transfer_accepted)
     };
     for h in held {
       if let Some((c, _)) = h.dialed {
         c.close(0u32.into(), b"network changed");
       }
+      if let Some((c, _)) = h.accepted {
+        c.close(0u32.into(), b"network changed");
+      }
     }
     for c in transfers {
+      c.close(0u32.into(), b"network changed");
+    }
+    for c in transfer_accepted {
       c.close(0u32.into(), b"network changed");
     }
   }
@@ -574,11 +581,27 @@ impl Net {
       let (conn, authed) = self.dial_v2(peer, node, NODE_ALPN_2, connect).await?;
       // Pooled only now that it authenticated, by node ID.
       self.state.note_reached(&peer.id, &conn);
-      {
+      let (conn, duplicate) = {
         let mut pool = self.state.pool.lock().expect("pool lock");
         let held = pool.peers.entry(key).or_default();
-        held.dialed = Some((conn.clone(), Some(VERSION)));
-        held.auth = Some((authed.key, authed.statements.clone()));
+        if let Some((existing, _)) = &held.dialed
+          && alive(existing)
+        {
+          (existing.clone(), Some(conn))
+        } else {
+          held.dialed = Some((conn.clone(), Some(VERSION)));
+          held.auth = Some((authed.key, authed.statements.clone()));
+          (conn, None)
+        }
+      };
+      if let Some(dup) = duplicate {
+        dup.close(0u32.into(), b"duplicate");
+        return Ok(Link {
+          key,
+          conn,
+          fresh: false,
+          version: Some(VERSION),
+        });
       }
       let (state, served) = (self.state.clone(), conn.clone());
       tokio::spawn(async move { serve_conn(state, served, authed.name).await });
@@ -612,10 +635,26 @@ impl Net {
     }
     let conn = self.dial(peer, ALPN, &[], connect).await?;
     self.state.note_reached(&peer.id, &conn);
-    {
+    let (conn, existing_version, duplicate) = {
       let mut pool = self.state.pool.lock().expect("pool lock");
       let held = pool.peers.entry(key).or_default();
-      held.dialed = Some((conn.clone(), None));
+      if let Some((existing, v)) = &held.dialed
+        && alive(existing)
+      {
+        (existing.clone(), *v, Some(conn))
+      } else {
+        held.dialed = Some((conn.clone(), None));
+        (conn, None, None)
+      }
+    };
+    if let Some(dup) = duplicate {
+      dup.close(0u32.into(), b"duplicate");
+      return Ok(Link {
+        key,
+        conn,
+        fresh: false,
+        version: existing_version,
+      });
     }
     // The peer may open streams on it too (not to a node of version 2).
     let state = self.state.clone();
@@ -745,8 +784,20 @@ impl Net {
     match dialed {
       Ok((conn, auth)) => {
         self.state.note_reached(&peer.id, &conn);
-        let mut pool = self.state.pool.lock().expect("pool lock");
-        pool.transfer_peers.insert(key, (conn.clone(), auth));
+        let (conn, duplicate) = {
+          let mut pool = self.state.pool.lock().expect("pool lock");
+          if let Some((existing, _)) = pool.transfer_peers.get(&key)
+            && alive(existing)
+          {
+            (existing.clone(), Some(conn))
+          } else {
+            pool.transfer_peers.insert(key, (conn.clone(), auth));
+            (conn, None)
+          }
+        };
+        if let Some(dup) = duplicate {
+          dup.close(0u32.into(), b"duplicate");
+        }
         Ok((key, conn, true))
       }
       Err(transfer_err) => {
@@ -918,11 +969,8 @@ impl Net {
     seal: bool,
     connect: Duration,
   ) -> std::result::Result<Option<Vec<RepoState>>, AskError> {
-    let st = self.state.clone();
-    let list = repos.to_vec();
-    let mine = tokio::task::spawn_blocking(move || fingerprints(&st, &list, seal))
+    let mine = fingerprints(&self.state, repos, seal)
       .await
-      .map_err(|e| AskError::Failed(Error::net(e)))?
       .map_err(AskError::Failed)?;
     let frame = Frame::Summary {
       version: VERSION,
@@ -1415,20 +1463,35 @@ struct Offer {
 }
 
 /// Each repository's whole fingerprint here (its open turns sealed first
-/// when `seal`). The index's lock is not held while a root is walked
-/// (`NodeState::refresh_root`).
-fn fingerprints(state: &NodeState, repos: &[RepoId], seal: bool) -> Result<Vec<Fingerprint>> {
-  let mut out = Vec::with_capacity(repos.len());
+/// when `seal`). Refreshes run singleflight via `NodeState::refresh_root_async`
+/// so concurrent sync/summary callers never pile up Tokio blocking threads, and
+/// cached fingerprints are read in one short index lock at the end.
+async fn fingerprints(
+  state: &Arc<NodeState>,
+  repos: &[RepoId],
+  seal: bool,
+) -> Result<Vec<Fingerprint>> {
   for repo in repos {
-    match state.root(repo) {
-      Some(root) => {
-        state.refresh_root(&root, seal, None)?;
-        out.push(state.index.lock().expect("index lock").fingerprint(repo)?);
-      }
-      None => out.push(Fingerprint::default()),
+    if let Some(root) = state.root(repo) {
+      state.refresh_root_async(&root, seal, None).await?;
     }
   }
-  Ok(out)
+  let st = state.clone();
+  let list = repos.to_vec();
+  tokio::task::spawn_blocking(move || -> Result<Vec<Fingerprint>> {
+    let mut index = st.index.lock().expect("index lock");
+    let mut out = Vec::with_capacity(list.len());
+    for repo in &list {
+      if st.root(repo).is_some() {
+        out.push(index.fingerprint(repo)?);
+      } else {
+        out.push(Fingerprint::default());
+      }
+    }
+    Ok(out)
+  })
+  .await
+  .map_err(Error::net)?
 }
 
 /// When the peer closed the connection with a reason (it does not know this
@@ -1718,33 +1781,27 @@ async fn serve_stream(
       repos,
     } => {
       speaks_v3(state, conn);
-      let st = state.clone();
-      let mine = tokio::task::spawn_blocking(move || -> Result<Vec<Option<Fingerprint>>> {
-        let ids: Vec<Option<RepoId>> = repos.iter().map(|(r, _)| r.parse().ok()).collect();
-        // A project this node has not heard of yet may be listed by now.
-        if ids.iter().flatten().any(|r| st.root(r).is_none()) {
-          let _ = st.hold_projects();
-        }
-        let held: Vec<RepoId> = ids
-          .iter()
-          .flatten()
-          .filter(|r| st.root(r).is_some())
-          .cloned()
-          .collect();
-        let prints = fingerprints(&st, &held, seal)?;
-        Ok(
-          ids
-            .iter()
-            .map(|r| {
-              r.as_ref()
-                .and_then(|r| held.iter().position(|h| h == r))
-                .map(|i| prints[i])
-            })
-            .collect(),
-        )
-      })
-      .await
-      .map_err(Error::net)??;
+      let ids: Vec<Option<RepoId>> = repos.iter().map(|(r, _)| r.parse().ok()).collect();
+      // A project this node has not heard of yet may be listed by now.
+      if ids.iter().flatten().any(|r| state.root(r).is_none()) {
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || st.hold_projects()).await;
+      }
+      let held: Vec<RepoId> = ids
+        .iter()
+        .flatten()
+        .filter(|r| state.root(r).is_some())
+        .cloned()
+        .collect();
+      let prints = fingerprints(state, &held, seal).await?;
+      let mine: Vec<Option<Fingerprint>> = ids
+        .iter()
+        .map(|r| {
+          r.as_ref()
+            .and_then(|r| held.iter().position(|h| h == r))
+            .map(|i| prints[i])
+        })
+        .collect();
       write_frame(
         &mut send,
         &Frame::Summaries {
@@ -1949,35 +2006,45 @@ async fn exchange(
   report.received = received.received;
   report.conflicts.extend(received.conflicts);
   report.rejected = received.rejected;
-  // Index what arrived (the change feed hears where it came from).
-  let st = state.clone();
-  let r = root.clone();
-  let origin = origin.map(str::to_owned);
-  let received_any = !report.received.is_empty();
-  let wanted = tokio::task::spawn_blocking(move || -> Result<_> {
-    st.refresh_root(&r, false, origin.as_deref())?;
-    if received_any && r.config().role == Role::Home {
-      // `peer` and `revoke` records may have come: trust is read afresh,
-      // and a node revoked loses its connections.
-      st.recheck_trust();
-    }
-    let index = st.index.lock().expect("index lock");
-    if version > LEGACY {
-      return Ok(Vec::new());
-    }
-    let wanted: Vec<[u8; 32]> = match st.policy.blobs {
-      BlobPolicy::Lazy => Vec::new(),
-      BlobPolicy::All => index
+  // Index only the files that actually arrived (the change feed hears where
+  // they came from), avoiding a full directory walk when zero or a handful of
+  // files were received.
+  let received_paths = report.received.clone();
+  let received_any = !received_paths.is_empty();
+  let need_blobs = version <= LEGACY && state.policy.blobs == BlobPolicy::All;
+  let wanted = if received_any || need_blobs {
+    let st = state.clone();
+    let r = root.clone();
+    let origin = origin.map(str::to_owned);
+    tokio::task::spawn_blocking(move || -> Result<_> {
+      if !received_paths.is_empty() {
+        st.index
+          .lock()
+          .expect("index lock")
+          .index_paths(&r, &received_paths, origin.as_deref())?;
+      }
+      if received_any && r.config().role == Role::Home {
+        // `peer` and `revoke` records may have come: trust is read afresh,
+        // and a node revoked loses its connections.
+        st.recheck_trust();
+      }
+      if !need_blobs {
+        return Ok(Vec::new());
+      }
+      let index = st.index.lock().expect("index lock");
+      let wanted: Vec<[u8; 32]> = index
         .blob_refs(r.repo())?
         .into_iter()
         .filter(|h| !st.blobs.contains(h))
         .map(|h| *h.0.as_bytes())
-        .collect(),
-    };
-    Ok(wanted)
-  })
-  .await
-  .map_err(Error::net)??;
+        .collect();
+      Ok(wanted)
+    })
+    .await
+    .map_err(Error::net)??
+  } else {
+    Vec::new()
+  };
   if version > LEGACY {
     return Ok(report);
   }
@@ -1995,17 +2062,15 @@ async fn exchange(
 }
 
 async fn refreshed_items(state: &Arc<NodeState>, root: &RecordRoot, seal: bool) -> Result<ItemSet> {
+  // Turns running here are sealed first (under the index's lock, and indexed
+  // before it is let go), then the root is refreshed singleflight: what syncs
+  // has every step written so far without piling up blocking threads.
+  state.refresh_root_async(root, seal, None).await?;
   let st = state.clone();
-  let r = root.clone();
-  tokio::task::spawn_blocking(move || -> Result<ItemSet> {
-    // Turns running here are sealed first (under the index's lock, and
-    // indexed before it is let go), then the root is walked: what syncs
-    // has every step written so far.
-    st.refresh_root(&r, seal, None)?;
-    Ok(st.index.lock().expect("index lock").items(r.repo())?)
-  })
-  .await
-  .map_err(Error::net)?
+  let repo = root.repo().clone();
+  tokio::task::spawn_blocking(move || Ok(st.index.lock().expect("index lock").items(&repo)?))
+    .await
+    .map_err(Error::net)?
 }
 
 async fn send_files(send: &mut SendStream, root: &RecordRoot, paths: &[String]) -> Result<usize> {

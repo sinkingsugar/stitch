@@ -3,9 +3,11 @@
 //! their hashes (for sync), the records, the graph's edges, segments and
 //! usage, and answers the derived-status questions.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -266,8 +268,332 @@ const CACHE_KIB: u32 = 64 * 1024;
 #[cfg(any(target_os = "ios", target_os = "visionos"))]
 const CACHE_KIB: u32 = 16 * 1024;
 
+/// Unique ID assigned to each `Index` instance.
+static NEXT_INDEX_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Minimum age of a directory's timestamps relative to the start of a scan
+/// before its entry list is considered settled (guarding against same-tick /
+/// coarse-mtime filesystem races).
+const MTIME_SETTLE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirStamp {
+  modified: Option<SystemTime>,
+  #[cfg(unix)]
+  ctime_sec: i64,
+  #[cfg(unix)]
+  ctime_nsec: i64,
+  #[cfg(unix)]
+  dev: u64,
+  #[cfg(unix)]
+  ino: u64,
+}
+
+fn dir_stamp(path: &Path) -> std::io::Result<Option<DirStamp>> {
+  match std::fs::metadata(path) {
+    Ok(m) => {
+      #[cfg(unix)]
+      let stamp = {
+        use std::os::unix::fs::MetadataExt;
+        DirStamp {
+          modified: m.modified().ok(),
+          ctime_sec: m.ctime(),
+          ctime_nsec: m.ctime_nsec(),
+          dev: m.dev(),
+          ino: m.ino(),
+        }
+      };
+      #[cfg(not(unix))]
+      let stamp = DirStamp {
+        modified: m.modified().ok(),
+      };
+      Ok(Some(stamp))
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    Err(e) => Err(e),
+  }
+}
+
+fn is_settled(stamp: &DirStamp, scan_started: SystemTime) -> bool {
+  let Some(modified) = stamp.modified else {
+    return false;
+  };
+  let Ok(age) = scan_started.duration_since(modified) else {
+    return false;
+  };
+  if age < MTIME_SETTLE {
+    return false;
+  }
+  #[cfg(unix)]
+  {
+    if let Ok(since_epoch) = scan_started.duration_since(SystemTime::UNIX_EPOCH) {
+      let ctime = Duration::new(
+        stamp.ctime_sec.max(0) as u64,
+        stamp.ctime_nsec.clamp(0, 999_999_999) as u32,
+      );
+      if since_epoch.saturating_sub(ctime) < MTIME_SETTLE {
+        return false;
+      }
+    }
+  }
+  true
+}
+
+/// Sorted two-pointer diff: pushes elements only in `new` into `added`, and
+/// elements only in `old` into `removed`.
+fn diff_sorted(old: &[String], new: &[String], added: &mut Vec<String>, removed: &mut Vec<String>) {
+  let (mut i, mut j) = (0, 0);
+  while i < old.len() && j < new.len() {
+    match old[i].cmp(&new[j]) {
+      std::cmp::Ordering::Equal => {
+        i += 1;
+        j += 1;
+      }
+      std::cmp::Ordering::Less => {
+        removed.push(old[i].clone());
+        i += 1;
+      }
+      std::cmp::Ordering::Greater => {
+        added.push(new[j].clone());
+        j += 1;
+      }
+    }
+  }
+  removed.extend(old[i..].iter().cloned());
+  added.extend(new[j..].iter().cloned());
+}
+
+#[derive(Clone, Debug, Default)]
+struct SubdirCache {
+  stamp: Option<DirStamp>,
+  settled: bool,
+  files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TopCache {
+  stamp: Option<DirStamp>,
+  settled: bool,
+  subdirs: BTreeMap<String, SubdirCache>,
+}
+
+/// What changed on disk since a `ScanCache`'s previous scan.
+#[derive(Clone, Debug, Default)]
+pub struct ScanDelta {
+  full: bool,
+  added: Vec<String>,
+  removed: Vec<String>,
+  dirs_read: usize,
+}
+
+impl ScanDelta {
+  /// Number of directories on which `read_dir` was actually called.
+  pub fn dirs_read(&self) -> usize {
+    self.dirs_read
+  }
+
+  /// Whether any files were added or removed relative to the previous scan
+  /// (always false on the first full scan; check `is_full()`).
+  pub fn is_empty(&self) -> bool {
+    !self.full && self.added.is_empty() && self.removed.is_empty()
+  }
+
+  /// Whether this scan populated the cache for the first time.
+  pub fn is_full(&self) -> bool {
+    self.full
+  }
+}
+
+/// Directory-metadata cache for incremental root scanning (`ScanCache::scan`
+/// + `Index::refresh_cached`).
+///
+/// Files in a `RecordRoot` are immutable once created and live strictly two
+/// levels deep under `records/` and `threads/`. A directory whose metadata
+/// (`mtime`, `ctime`, `dev`, `ino`) has not changed and was already at least
+/// `MTIME_SETTLE` older than the previous scan cannot have gained or lost
+/// entries, so its `read_dir` is skipped.
+#[derive(Clone, Debug, Default)]
+pub struct ScanCache {
+  dir: PathBuf,
+  initialized: bool,
+  tops: [TopCache; 2],
+  /// `(index_id, repo_gen, data_version)` at which this cache was last
+  /// reconciled with an `Index`.
+  synced: Option<(u64, u64, i64)>,
+}
+
+impl ScanCache {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Walks `root`, skipping `read_dir` on settled unchanged directories, and
+  /// returns the incremental delta since the previous scan.
+  pub fn scan(&mut self, root: &RecordRoot) -> Result<ScanDelta> {
+    self.scan_at(root, SystemTime::now())
+  }
+
+  fn scan_at(&mut self, root: &RecordRoot, scan_started: SystemTime) -> Result<ScanDelta> {
+    if !self.initialized || self.dir != root.dir() {
+      self.dir = root.dir().to_owned();
+      self.tops = Default::default();
+      self.initialized = false;
+      self.synced = None;
+    }
+    let first = !self.initialized;
+    let mut delta = ScanDelta {
+      full: first,
+      added: Vec::new(),
+      removed: Vec::new(),
+      dirs_read: 0,
+    };
+    for (idx, top) in ["records", "threads"].iter().enumerate() {
+      let top_path = root.dir().join(top);
+      let cur_top = dir_stamp(&top_path).at(&top_path)?;
+      let top_cache = &mut self.tops[idx];
+      let Some(top_stamp) = cur_top else {
+        if !first {
+          for sub in top_cache.subdirs.values() {
+            delta.removed.extend(sub.files.iter().cloned());
+          }
+        }
+        top_cache.subdirs.clear();
+        top_cache.stamp = None;
+        top_cache.settled = false;
+        continue;
+      };
+      if !(top_cache.settled && top_cache.stamp == Some(top_stamp)) {
+        let entries = match std::fs::read_dir(&top_path) {
+          Ok(e) => {
+            delta.dirs_read += 1;
+            Some(e)
+          }
+          Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+          Err(e) => return Err(e).at(&top_path),
+        };
+        let mut present = BTreeSet::new();
+        if let Some(entries) = entries {
+          for sub in entries {
+            let sub = sub.at(&top_path)?;
+            if !sub.file_type().at(&sub.path())?.is_dir() {
+              continue;
+            }
+            let sub_name = sub.file_name();
+            let Some(sub_name) = sub_name.to_str() else {
+              continue;
+            };
+            present.insert(sub_name.to_owned());
+          }
+        }
+        let dropped: Vec<String> = top_cache
+          .subdirs
+          .keys()
+          .filter(|k| !present.contains(*k))
+          .cloned()
+          .collect();
+        for k in dropped {
+          if let Some(sub) = top_cache.subdirs.remove(&k)
+            && !first
+          {
+            delta.removed.extend(sub.files);
+          }
+        }
+        for sub_name in present {
+          top_cache.subdirs.entry(sub_name).or_default();
+        }
+        top_cache.stamp = Some(top_stamp);
+        top_cache.settled = is_settled(&top_stamp, scan_started);
+      }
+
+      let mut vanished = Vec::new();
+      for (sub_name, sub_cache) in &mut top_cache.subdirs {
+        let sub_path = top_path.join(sub_name);
+        let cur_sub = dir_stamp(&sub_path).at(&sub_path)?;
+        let Some(sub_stamp) = cur_sub else {
+          vanished.push(sub_name.clone());
+          continue;
+        };
+        if sub_cache.settled && sub_cache.stamp == Some(sub_stamp) {
+          continue;
+        }
+        let entries = match std::fs::read_dir(&sub_path) {
+          Ok(f) => {
+            delta.dirs_read += 1;
+            f
+          }
+          Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            vanished.push(sub_name.clone());
+            continue;
+          }
+          Err(e) => return Err(e).at(&sub_path),
+        };
+        let mut new_files = Vec::new();
+        for file in entries {
+          let file = file.at(&sub_path)?;
+          let name = file.file_name();
+          let Some(name) = name.to_str() else { continue };
+          new_files.push(format!("{top}/{sub_name}/{name}"));
+        }
+        new_files.sort_unstable();
+        if !first {
+          diff_sorted(
+            &sub_cache.files,
+            &new_files,
+            &mut delta.added,
+            &mut delta.removed,
+          );
+        }
+        sub_cache.files = new_files;
+        sub_cache.stamp = Some(sub_stamp);
+        sub_cache.settled = is_settled(&sub_stamp, scan_started);
+      }
+      if !vanished.is_empty() {
+        for v in vanished {
+          if let Some(sub) = top_cache.subdirs.remove(&v)
+            && !first
+          {
+            delta.removed.extend(sub.files);
+          }
+        }
+        top_cache.settled = false;
+      }
+    }
+    self.initialized = true;
+    Ok(delta)
+  }
+
+  /// Every cached root-relative path, sorted.
+  fn all_paths(&self) -> Vec<String> {
+    let total: usize = self
+      .tops
+      .iter()
+      .flat_map(|t| t.subdirs.values())
+      .map(|s| s.files.len())
+      .sum();
+    let mut out = Vec::with_capacity(total);
+    for top in &self.tops {
+      for sub in top.subdirs.values() {
+        out.extend(sub.files.iter().cloned());
+      }
+    }
+    out.sort_unstable();
+    out
+  }
+}
+
 pub struct Index {
   pub(crate) conn: Connection,
+  /// Unique ID of this `Index` instance (for `ScanCache` reconciliation).
+  id: u64,
+  /// Bumped on `reset` (all repos) and per repo on `forget` so `ScanCache`s
+  /// know when rows were dropped from SQLite while files remain on disk.
+  generation: u64,
+  repo_gens: HashMap<String, u64>,
+  /// Per-index atomic counter bumped on `reset` and `forget`, shareable with
+  /// callers that check freshness without locking the index.
+  invalidations: Arc<AtomicU64>,
+  /// Per-repo directory scan caches used by `Index::refresh` / `refresh_from`.
+  scan_caches: HashMap<String, ScanCache>,
   /// Who is told of what comes in (`changes`).
   feed: ChangeFeed,
   /// Each repository's whole fingerprint, kept once asked for and brought
@@ -275,14 +601,28 @@ pub struct Index {
   fingerprints: HashMap<String, Fingerprint>,
   /// `PRAGMA data_version` at the last `poll_changes`.
   polled: Option<i64>,
-  /// What `records_shared` read, while the index has not changed.
-  kept: std::cell::RefCell<Kept>,
+  /// What `records_shared` and derived lookup tables read, while the index has
+  /// not changed.
+  pub(crate) kept: std::cell::RefCell<Kept>,
 }
 
 #[derive(Default)]
-struct Kept {
-  stamp: Option<(i64, u64)>,
-  kinds: HashMap<String, Arc<Vec<IndexedRecord>>>,
+pub(crate) struct Kept {
+  pub(crate) stamp: Option<(i64, u64)>,
+  pub(crate) kinds: HashMap<String, Arc<Vec<IndexedRecord>>>,
+  pub(crate) set_targets: HashMap<String, Arc<HashSet<RecordId>>>,
+  pub(crate) deleted: Option<Arc<BTreeSet<RecordId>>>,
+}
+
+impl Kept {
+  pub(crate) fn sync(&mut self, stamp: (i64, u64)) {
+    if self.stamp != Some(stamp) {
+      self.stamp = Some(stamp);
+      self.kinds.clear();
+      self.set_targets.clear();
+      self.deleted = None;
+    }
+  }
 }
 
 fn ms(t: Timestamp) -> i64 {
@@ -374,8 +714,14 @@ impl Index {
   pub fn snapshot(path: &Path) -> Result<Self> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.execute_batch("BEGIN; SELECT 1 FROM records LIMIT 1;")?;
+    conn.set_prepared_statement_cache_capacity(64);
     Ok(Index {
       conn,
+      id: NEXT_INDEX_ID.fetch_add(1, Ordering::Relaxed),
+      generation: 0,
+      repo_gens: HashMap::new(),
+      invalidations: Arc::new(AtomicU64::new(0)),
+      scan_caches: HashMap::new(),
       feed: ChangeFeed::default(),
       fingerprints: HashMap::new(),
       polled: None,
@@ -397,6 +743,7 @@ impl Index {
     // the OS, hundreds of MB a second on a large index. Pages are only
     // held once read, so a small index costs no more.
     conn.execute_batch(&format!("PRAGMA cache_size = -{CACHE_KIB};"))?;
+    conn.set_prepared_statement_cache_capacity(64);
     let version: Option<i64> = conn
       .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
         r.get::<_, String>(0)
@@ -406,6 +753,11 @@ impl Index {
       .and_then(|v| v.parse().ok());
     let mut index = Index {
       conn,
+      id: NEXT_INDEX_ID.fetch_add(1, Ordering::Relaxed),
+      generation: 0,
+      repo_gens: HashMap::new(),
+      invalidations: Arc::new(AtomicU64::new(0)),
+      scan_caches: HashMap::new(),
       feed: ChangeFeed::default(),
       fingerprints: HashMap::new(),
       polled: None,
@@ -460,7 +812,18 @@ impl Index {
     )?;
     tx.commit()?;
     self.fingerprints.clear();
+    self.generation = self.generation.wrapping_add(1);
+    self.repo_gens.clear();
+    self.scan_caches.clear();
+    self.invalidations.fetch_add(1, Ordering::Release);
     Ok(())
+  }
+
+  /// A shareable atomic counter bumped whenever this index drops rows while
+  /// files remain on disk (`reset`, `forget`), so external freshness caches
+  /// can detect invalidation without locking the index.
+  pub fn invalidation_counter(&self) -> Arc<AtomicU64> {
+    self.invalidations.clone()
   }
 
   /// The feed that tells of files coming in (`changes`).
@@ -523,8 +886,136 @@ impl Index {
   /// `refresh`, for files a sync with `origin` brought: the change it
   /// reports says where they came from.
   pub fn refresh_from(&mut self, root: &RecordRoot, origin: Option<&str>) -> Result<RefreshReport> {
-    let scanned = Index::scan(root)?;
-    self.refresh_scanned(root, &scanned, origin)
+    let repo = root.repo().to_string();
+    let mut cache = self.scan_caches.remove(&repo).unwrap_or_default();
+    let delta = cache.scan(root)?;
+    let report = self.refresh_cached(root, &mut cache, &delta, origin)?;
+    self.scan_caches.insert(repo, cache);
+    Ok(report)
+  }
+
+  /// Current invalidation generation for `repo` (changes on `reset` or
+  /// `forget` of `repo`).
+  fn repo_gen(&self, repo: &str) -> u64 {
+    self
+      .generation
+      .wrapping_mul(31)
+      .wrapping_add(self.repo_gens.get(repo).copied().unwrap_or(0))
+  }
+
+  /// Indexes specific root-relative `paths` already written to `root`, without
+  /// walking any directory. Paths already in `files`, paths that do not fit the
+  /// layout, or files gone from disk are skipped.
+  pub fn index_paths(
+    &mut self,
+    root: &RecordRoot,
+    paths: &[String],
+    origin: Option<&str>,
+  ) -> Result<RefreshReport> {
+    if paths.is_empty() {
+      return Ok(RefreshReport::default());
+    }
+    let repo = root.repo().to_string();
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut new = Vec::new();
+    {
+      let mut st = self
+        .conn
+        .prepare_cached("SELECT 1 FROM files WHERE repo = ?1 AND path = ?2")?;
+      for p in paths {
+        if !seen.insert(p.as_str()) {
+          continue;
+        }
+        let Some(item) = ItemPath::parse(p) else {
+          continue;
+        };
+        if !st.exists(params![repo, p])? {
+          new.push((p.clone(), item));
+        }
+      }
+    }
+    let dir = root.dir().display().to_string();
+    if new.is_empty() {
+      let stored: Option<String> = self
+        .conn
+        .prepare_cached("SELECT dir FROM roots WHERE repo = ?1")?
+        .query_row([&repo], |r| r.get(0))
+        .optional()?;
+      if stored.as_deref() == Some(dir.as_str()) {
+        return Ok(RefreshReport::default());
+      }
+    }
+    self.index_files(root, &dir, new.iter(), &[], origin)
+  }
+
+  /// Applies an incremental `ScanDelta` produced by `cache.scan(root)` without
+  /// re-reading all rows of `files` when `cache` is already reconciled with
+  /// this index and no external SQLite writer changed `data_version`.
+  pub fn refresh_cached(
+    &mut self,
+    root: &RecordRoot,
+    cache: &mut ScanCache,
+    delta: &ScanDelta,
+    origin: Option<&str>,
+  ) -> Result<RefreshReport> {
+    let repo = root.repo().to_string();
+    let cur_dv = self.data_version()?;
+    let cur_rgen = self.repo_gen(&repo);
+    let expected = Some((self.id, cur_rgen, cur_dv));
+    if !delta.full && cache.synced == expected {
+      if delta.added.is_empty() && delta.removed.is_empty() {
+        return Ok(RefreshReport::default());
+      }
+      let mut new = Vec::new();
+      let mut gone = Vec::new();
+      {
+        let mut st = self
+          .conn
+          .prepare_cached("SELECT 1 FROM files WHERE repo = ?1 AND path = ?2")?;
+        for p in &delta.added {
+          let Some(item) = ItemPath::parse(p) else {
+            continue;
+          };
+          if !st.exists(params![repo, p])? {
+            new.push((p.clone(), item));
+          }
+        }
+        for p in &delta.removed {
+          if !root.dir().join(p.as_str()).exists() && st.exists(params![repo, p])? {
+            gone.push(p.clone());
+          }
+        }
+      }
+      if new.is_empty() && gone.is_empty() {
+        return Ok(RefreshReport::default());
+      }
+      let dir = root.dir().display().to_string();
+      let report = match self.index_files(root, &dir, new.iter(), &gone, origin) {
+        Ok(r) => r,
+        Err(e) => {
+          cache.synced = None;
+          return Err(e);
+        }
+      };
+      cache.synced = Some((self.id, self.repo_gen(&repo), self.data_version()?));
+      return Ok(report);
+    }
+
+    // Full reconciliation (first scan, or after reset / forget / external
+    // SQLite write). Leave `self.fingerprints` intact so `poll_changes` still
+    // detects external SQLite writes on tracked repositories.
+    let scanned = Scanned {
+      paths: cache.all_paths(),
+    };
+    let report = match self.refresh_scanned(root, &scanned, origin) {
+      Ok(r) => r,
+      Err(e) => {
+        cache.synced = None;
+        return Err(e);
+      }
+    };
+    cache.synced = Some((self.id, self.repo_gen(&repo), self.data_version()?));
+    Ok(report)
   }
 
   /// What a root holds on disk, for `refresh_scanned`: the slow part of
@@ -800,6 +1291,77 @@ impl Index {
     Ok(rows)
   }
 
+  /// Record IDs of a kind, oldest first. Reads only the `records_kind` index
+  /// without loading or parsing `fields` JSON.
+  pub fn record_ids(&self, kind: &str) -> Result<Vec<RecordId>> {
+    let mut st = self
+      .conn
+      .prepare_cached("SELECT id FROM records WHERE kind = ?1 ORDER BY created, id")?;
+    let rows = st.query_map([kind], |r| record_id(r.get(0)?))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+  }
+
+  /// Visits `(id, fields_json)` of every record of `kind` one row at a time,
+  /// without materializing all rows or parsing `fields` JSON up front.
+  pub fn visit_record_fields(
+    &self,
+    kind: &str,
+    mut visit: impl FnMut(RecordId, &str),
+  ) -> Result<()> {
+    let mut st = self
+      .conn
+      .prepare_cached("SELECT id, fields FROM records WHERE kind = ?1 ORDER BY created, id")?;
+    let mut rows = st.query([kind])?;
+    while let Some(row) = rows.next()? {
+      let id = record_id(row.get(0)?)?;
+      let fields = row.get_ref(1)?.as_str().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
+      })?;
+      visit(id, fields);
+    }
+    Ok(())
+  }
+
+  /// Visits `(id, fields_json)` for each ID in `ids` present in the index,
+  /// one row at a time.
+  pub fn visit_record_fields_by_ids(
+    &self,
+    ids: &[RecordId],
+    mut visit: impl FnMut(RecordId, &str),
+  ) -> Result<()> {
+    if ids.is_empty() {
+      return Ok(());
+    }
+    let mut st = self
+      .conn
+      .prepare_cached("SELECT fields FROM records WHERE id = ?1")?;
+    for id in ids {
+      let mut rows = st.query([id.as_str()])?;
+      if let Some(row) = rows.next()? {
+        let fields = row.get_ref(0)?.as_str().map_err(|e| {
+          rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        visit(id.clone(), fields);
+      }
+    }
+    Ok(())
+  }
+
+  /// Drops cached `records_shared` snapshots and asks SQLite to release as
+  /// much page-cache memory as possible (e.g. when an app enters the
+  /// background or receives a memory warning).
+  pub fn shrink_memory(&self) {
+    let mut kept = self.kept.borrow_mut();
+    kept.stamp = None;
+    kept.kinds.clear();
+    kept.kinds.shrink_to_fit();
+    kept.set_targets.clear();
+    kept.set_targets.shrink_to_fit();
+    kept.deleted = None;
+    drop(kept);
+    let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+  }
+
   /// `records(Some(kind))`, shared: read once and kept until the index
   /// changes (a write here, or another connection's), for the readers that
   /// ask for the same kind again and again (a list asks for the `place`
@@ -808,23 +1370,106 @@ impl Index {
   /// past its page cache, so `records` of such a kind reads megabytes each
   /// call however large the cache.
   pub fn records_shared(&self, kind: &str) -> Result<Arc<Vec<IndexedRecord>>> {
-    let stamp = self.stamp()?;
-    let mut kept = self.kept.borrow_mut();
-    if kept.stamp != Some(stamp) {
-      kept.stamp = Some(stamp);
-      kept.kinds.clear();
+    if !self.conn.is_autocommit() {
+      return Ok(Arc::new(self.records(Some(kind))?));
     }
-    if let Some(v) = kept.kinds.get(kind) {
-      return Ok(v.clone());
+    let stamp = self.stamp()?;
+    {
+      let mut kept = self.kept.borrow_mut();
+      kept.sync(stamp);
+      if let Some(v) = kept.kinds.get(kind) {
+        return Ok(v.clone());
+      }
     }
     let v = Arc::new(self.records(Some(kind))?);
+    let mut kept = self.kept.borrow_mut();
+    kept.sync(stamp);
     kept.kinds.insert(kind.to_owned(), v.clone());
     Ok(v)
   }
 
+  /// Target IDs that have at least one `set` record for `field`, cached until
+  /// the index changes: lets bulk list queries skip `current_value` for the
+  /// vast majority of threads that have never had that field set.
+  fn set_targets(&self, field: &str) -> Result<Arc<HashSet<RecordId>>> {
+    let autocommit = self.conn.is_autocommit();
+    let stamp = if autocommit {
+      let s = self.stamp()?;
+      let mut kept = self.kept.borrow_mut();
+      kept.sync(s);
+      if let Some(v) = kept.set_targets.get(field) {
+        return Ok(v.clone());
+      }
+      Some(s)
+    } else {
+      None
+    };
+    let mut st = self.conn.prepare_cached(
+      "SELECT DISTINCT e.dst
+       FROM records r JOIN edges e ON e.src = r.id
+       WHERE r.kind = ?1 AND e.rel = 'target'
+         AND json_extract(r.fields, '$.field') = ?2",
+    )?;
+    let rows = st.query_map(params![kinds::SET, field], |r| r.get::<_, String>(0))?;
+    let set: HashSet<RecordId> = rows
+      .collect::<rusqlite::Result<Vec<_>>>()?
+      .into_iter()
+      .filter_map(|s| s.parse().ok())
+      .collect();
+    let v = Arc::new(set);
+    if let Some(s) = stamp {
+      let mut kept = self.kept.borrow_mut();
+      kept.sync(s);
+      kept.set_targets.insert(field.to_owned(), v.clone());
+    }
+    Ok(v)
+  }
+
+  /// Unclaimed assignments targeting `node` (by `node` or `host`), oldest
+  /// first: excludes any assignment that already has a `thread` (`assignment`
+  /// edge) or `claim` (`claims` edge), and any non-continue, non-room-round
+  /// assignment with a `cancelled` or `failed` `report` (`assignment` edge).
+  pub fn unclaimed_assignments(&self, node: &str) -> Result<Vec<IndexedRecord>> {
+    let mut st = self.conn.prepare_cached(
+      "SELECT a.id, a.repo, a.path, a.kind, a.created, a.node, a.by_user, a.run, a.title, a.fields
+       FROM records a
+       WHERE a.kind = ?1
+         AND (json_extract(a.fields, '$.node') = ?2 OR json_extract(a.fields, '$.host') = ?2)
+         AND NOT EXISTS (
+           SELECT 1 FROM edges e JOIN records t ON t.id = e.src
+           WHERE e.dst = a.id AND e.rel = 'assignment' AND t.kind = ?3
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM edges e JOIN records c ON c.id = e.src
+           WHERE e.dst = a.id AND e.rel = 'claims' AND c.kind = ?4
+         )
+         AND (
+           json_type(a.fields, '$.continue') = 'true'
+           OR json_type(a.fields, '$.room_round') = 'true'
+           OR NOT EXISTS (
+             SELECT 1 FROM edges e JOIN records r ON r.id = e.src
+             WHERE e.dst = a.id AND e.rel = 'assignment' AND r.kind = ?5
+               AND json_extract(r.fields, '$.outcome') IN ('cancelled', 'failed')
+           )
+         )
+       ORDER BY a.created, a.id",
+    )?;
+    let rows = st.query_map(
+      params![
+        kinds::ASSIGNMENT,
+        node,
+        kinds::THREAD,
+        kinds::CLAIM,
+        kinds::REPORT
+      ],
+      row_record,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+  }
+
   /// What moves whenever the index changes: `PRAGMA data_version` (other
   /// connections' commits) and this connection's own changes.
-  fn stamp(&self) -> Result<(i64, u64)> {
+  pub(crate) fn stamp(&self) -> Result<(i64, u64)> {
     Ok((self.data_version()?, self.conn.total_changes()))
   }
 
@@ -956,6 +1601,9 @@ impl Index {
     }
     let counts = |r: &IndexedRecord| !by_user || (r.by_user && r.run.is_none());
     let sets: Vec<&IndexedRecord> = all.iter().filter(|r| counts(r)).collect();
+    if sets.is_empty() {
+      return Ok(None);
+    }
     // What each `set` supersedes. A counted `set` also supersedes what the
     // ones it supersedes that do not count (an agent's, when only the
     // user's count) superseded in turn: the user replacing an agent's
@@ -966,7 +1614,7 @@ impl Index {
     {
       let mut st = self
         .conn
-        .prepare("SELECT dst FROM edges WHERE src = ?1 AND rel = 'supersedes'")?;
+        .prepare_cached("SELECT dst FROM edges WHERE src = ?1 AND rel = 'supersedes'")?;
       for s in &all {
         let mut dsts = Vec::new();
         for d in st.query_map([s.id.as_str()], |r| r.get::<_, String>(0))? {
@@ -1369,12 +2017,51 @@ impl Index {
   /// newest first.
   pub fn threads(&self) -> Result<Vec<(IndexedRecord, Timestamp)>> {
     let out = self.threads_active()?;
+    let pinned_targets = self.set_targets("pinned")?;
     // Pinned first (a `set` of `pinned`), then the latest.
     Ok(
       self
-        .pinned_first(out, |r| self.pinned(&r.id))
+        .pinned_first(out, |r| {
+          pinned_targets.contains(&r.id) && self.pinned(&r.id)
+        })
         .into_iter()
         .map(|(r, t, _)| (r, t))
+        .collect(),
+    )
+  }
+
+  /// Latest segment timestamp per thread, in one pass.
+  pub fn last_segment_times(&self) -> Result<HashMap<RecordId, Timestamp>> {
+    let mut st = self
+      .conn
+      .prepare_cached("SELECT thread, MAX(created) FROM segments GROUP BY thread")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    let mut out = HashMap::new();
+    for row in rows {
+      let (thread, ts) = row?;
+      if let Ok(id) = thread.parse() {
+        out.insert(id, from_ms(ts));
+      }
+    }
+    Ok(out)
+  }
+
+  /// Threads that have been compacted into a newer thread, in one pass.
+  pub fn compacted_away(&self) -> Result<HashSet<RecordId>> {
+    let mut st = self.conn.prepare_cached(
+      "SELECT DISTINCT e.dst
+       FROM records r JOIN edges e ON e.src = r.id
+       WHERE r.kind = ?1
+         AND json_type(r.fields, '$.compacted') = 'true'
+         AND e.rel = 'continues'
+         AND e.dst != r.id",
+    )?;
+    let rows = st.query_map([kinds::THREAD], |r| r.get::<_, String>(0))?;
+    Ok(
+      rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|s| s.parse().ok())
         .collect(),
     )
   }
@@ -1398,13 +2085,11 @@ impl Index {
   /// Every thread with its last activity (its newest segment, else its
   /// creation), in no order.
   fn threads_active(&self) -> Result<Vec<(IndexedRecord, Timestamp)>> {
-    let mut out = Vec::new();
-    let mut last_at = self
-      .conn
-      .prepare_cached("SELECT MAX(created) FROM segments WHERE thread = ?1")?;
-    for r in self.records_shared(kinds::THREAD)?.iter() {
-      let last: Option<i64> = last_at.query_row([r.id.as_str()], |row| row.get(0))?;
-      let at = last.map(from_ms).unwrap_or(r.created);
+    let latest = self.last_segment_times()?;
+    let threads = self.records_shared(kinds::THREAD)?;
+    let mut out = Vec::with_capacity(threads.len());
+    for r in threads.iter() {
+      let at = latest.get(&r.id).copied().unwrap_or(r.created);
       out.push((r.clone(), at));
     }
     Ok(out)
@@ -1464,14 +2149,31 @@ impl Index {
       .into_iter()
       .filter(|(r, _)| !compacted_away.contains(&r.id))
       .collect();
+    let pinned_targets = self.set_targets("pinned")?;
     // A thread never compacted is its own chain: its own pin.
     Ok(self.pinned_first(shown, |r| {
+      if pinned_targets.is_empty() {
+        return false;
+      }
       if compactions.contains(&r.id) {
-        self.lineage_pinned(&r.id)
+        self.lineage_pinned_among(&r.id, &pinned_targets)
       } else {
-        self.pinned(&r.id)
+        pinned_targets.contains(&r.id) && self.pinned(&r.id)
       }
     }))
+  }
+
+  fn lineage_pinned_among(&self, thread: &RecordId, candidates: &HashSet<RecordId>) -> bool {
+    self
+      .compaction_lineage(thread)
+      .iter()
+      .filter(|t| candidates.contains(*t))
+      .filter_map(|t| self.current_value(t, "pinned").ok().flatten())
+      .max_by_key(|v| {
+        let at = self.record(&v.record).ok().flatten().map(|r| r.created);
+        (at, v.record.clone())
+      })
+      .is_some_and(|v| v.value.as_bool() == Some(true))
   }
 
   /// The thread a compaction continues: what `r` continues, when it is
@@ -1823,6 +2525,8 @@ impl Index {
     }
     tx.commit()?;
     self.fingerprints.remove(repo.as_str());
+    *self.repo_gens.entry(repo.to_string()).or_insert(0) += 1;
+    self.invalidations.fetch_add(1, Ordering::Release);
     Ok(())
   }
 
@@ -2704,5 +3408,415 @@ mod scanned {
     assert!(index.lineage_user_pinned(&eph));
     assert!(!index.lineage_user_pinned(&set_by_agent));
     assert!(!index.lineage_user_pinned(&perm));
+  }
+
+  #[test]
+  fn scan_cache_skips_settled_dirs_and_catches_changes_and_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+      RecordRoot::init(&dir.path().join("r"), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let a = publish(&root, "a");
+    let b = publish(&root, "b");
+
+    // First scan reads top dirs + records/<month>.
+    let mut cache = ScanCache::new();
+    let d1 = cache.scan(&root).unwrap();
+    assert!(d1.is_full());
+    assert!(d1.dirs_read() >= 2);
+    let r1 = index.refresh_cached(&root, &mut cache, &d1, None).unwrap();
+    assert_eq!(r1.records, 2);
+
+    // Immediately after creation (< MTIME_SETTLE): directory is not settled yet,
+    // so a same-tick write is always caught.
+    let c = publish(&root, "c");
+    let d2 = cache.scan(&root).unwrap();
+    assert!(!d2.is_full());
+    assert!(d2.dirs_read() >= 1);
+    let r2 = index.refresh_cached(&root, &mut cache, &d2, None).unwrap();
+    assert_eq!(r2.records, 1);
+    assert_eq!(index.items(root.repo()).unwrap().len(), 3);
+
+    // Once the scan runs past MTIME_SETTLE, dirs become settled; the next scan
+    // skips every `read_dir` (`dirs_read() == 0`) and finds an empty delta.
+    let future = SystemTime::now() + MTIME_SETTLE + Duration::from_secs(5);
+    let d3 = cache.scan_at(&root, future).unwrap();
+    assert!(d3.is_empty());
+    let d4 = cache
+      .scan_at(&root, future + Duration::from_secs(1))
+      .unwrap();
+    assert_eq!(d4.dirs_read(), 0);
+    assert!(d4.is_empty());
+    let r4 = index.refresh_cached(&root, &mut cache, &d4, None).unwrap();
+    assert_eq!((r4.records, r4.segments, r4.removed), (0, 0, 0));
+
+    // Wait briefly or write/remove so dir mtime/ctime changes -> cache misses
+    // immediately even if settled.
+    std::fs::remove_file(root.path_of(&a)).unwrap();
+    let d5 = cache.scan(&root).unwrap();
+    let r5 = index.refresh_cached(&root, &mut cache, &d5, None).unwrap();
+    assert_eq!(r5.removed, 1);
+    let mut want = vec![b.to_string(), c.to_string()];
+    want.sort();
+    assert_eq!(paths(&index, &root), want);
+
+    // `forget` and `reset` bump the index invalidation counter and force full
+    // reconciliation on the next `refresh_cached`.
+    let inval = index.invalidation_counter();
+    let g0 = inval.load(Ordering::Acquire);
+    index.forget(root.repo(), &[b.to_string()]).unwrap();
+    assert!(inval.load(Ordering::Acquire) > g0);
+    let d6 = cache.scan(&root).unwrap();
+    let r6 = index.refresh_cached(&root, &mut cache, &d6, None).unwrap();
+    assert_eq!(r6.records, 1);
+    assert_eq!(paths(&index, &root), want);
+
+    let g1 = inval.load(Ordering::Acquire);
+    index.reset().unwrap();
+    assert!(inval.load(Ordering::Acquire) > g1);
+    let d7 = cache.scan(&root).unwrap();
+    let r7 = index.refresh_cached(&root, &mut cache, &d7, None).unwrap();
+    assert_eq!(r7.records, 2);
+    assert_eq!(paths(&index, &root), want);
+  }
+
+  #[test]
+  fn index_paths_indexes_only_given_files_with_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+      RecordRoot::init(&dir.path().join("r"), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+      let events = events.clone();
+      index.changes().subscribe(move |c| {
+        events.lock().unwrap().push(c.clone());
+      });
+    }
+
+    // Empty slice is a no-op and emits nothing.
+    let r0 = index.index_paths(&root, &[], Some("peer-a")).unwrap();
+    assert_eq!((r0.records, r0.segments, r0.removed), (0, 0, 0));
+    assert!(events.lock().unwrap().is_empty());
+
+    let a = publish(&root, "a");
+    let _b = publish(&root, "b");
+    let a_path = a.to_string();
+
+    // Index only `a` (plus a duplicate and an invalid path); `b` stays unindexed.
+    let r1 = index
+      .index_paths(
+        &root,
+        &[a_path.clone(), a_path.clone(), "not/a/record.txt".into()],
+        Some("peer-a"),
+      )
+      .unwrap();
+    assert_eq!(r1.records, 1);
+    assert_eq!(paths(&index, &root), vec![a_path.clone()]);
+    {
+      let mut evs = events.lock().unwrap();
+      assert_eq!(evs.len(), 1);
+      assert_eq!(evs[0].origin.as_deref(), Some("peer-a"));
+      assert_eq!(evs[0].added, vec![a_path.clone()]);
+      evs.clear();
+    }
+
+    // Re-indexing the same path is a no-op.
+    let r2 = index.index_paths(&root, &[a_path], Some("peer-b")).unwrap();
+    assert_eq!(r2.records, 0);
+    assert!(events.lock().unwrap().is_empty());
+
+    // Subsequent `refresh` catches `b` cleanly.
+    let r3 = index.refresh(&root).unwrap();
+    assert_eq!(r3.records, 1);
+    assert_eq!(index.items(root.repo()).unwrap().len(), 2);
+  }
+
+  #[test]
+  fn streaming_record_queries_and_shrink_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = RecordRoot::init(dir.path(), "home".parse().unwrap(), Role::Home).unwrap();
+    let node: stitch_records::NodeName = "n".parse().unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+
+    let mut published = Vec::new();
+    for i in 0..3 {
+      let rec = root
+        .publish(
+          &node,
+          Draft::new(kinds::MEMORY, Author::node(node.clone()))
+            .unwrap()
+            .field("seq", i as i64)
+            .unwrap(),
+        )
+        .unwrap();
+      published.push(rec.id);
+    }
+    index.refresh(&root).unwrap();
+
+    let ids = index.record_ids(kinds::MEMORY).unwrap();
+    assert_eq!(ids.len(), 3);
+    for id in &published {
+      assert!(ids.contains(id));
+    }
+
+    let mut visited = Vec::new();
+    index
+      .visit_record_fields(kinds::MEMORY, |id, raw| {
+        visited.push((id, raw.to_owned()));
+      })
+      .unwrap();
+    assert_eq!(visited.len(), 3);
+    assert!(visited.iter().all(|(_, raw)| raw.contains("\"seq\"")));
+
+    let subset = vec![ids[0].clone(), ids[2].clone()];
+    let mut by_id = Vec::new();
+    index
+      .visit_record_fields_by_ids(&subset, |id, raw| {
+        by_id.push((id, raw.to_owned()));
+      })
+      .unwrap();
+    assert_eq!(by_id.len(), 2);
+    assert_eq!(by_id[0].0, subset[0]);
+    assert_eq!(by_id[1].0, subset[1]);
+
+    // `records_shared` populates `kept`; `shrink_memory` drops it.
+    let shared = index.records_shared(kinds::MEMORY).unwrap();
+    assert_eq!(shared.len(), 3);
+    assert!(!index.kept.borrow().kinds.is_empty());
+    index.shrink_memory();
+    assert!(index.kept.borrow().kinds.is_empty());
+    assert!(index.kept.borrow().stamp.is_none());
+  }
+
+  #[test]
+  fn unclaimed_assignments_and_cached_deleted_and_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+      RecordRoot::init(&dir.path().join("r"), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let gamer: NodeName = "gamer".parse().unwrap();
+    let mac: NodeName = "mac".parse().unwrap();
+
+    // Two threads: t1 (will be pinned, then deleted), t2 (will be compacted into t3).
+    let t1 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::THREAD, Author::user(mac.clone()))
+          .unwrap()
+          .body("# T1"),
+      )
+      .unwrap()
+      .id;
+    let t2 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::THREAD, Author::user(mac.clone()))
+          .unwrap()
+          .body("# T2"),
+      )
+      .unwrap()
+      .id;
+    let t3 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::THREAD, Author::user(mac.clone()))
+          .unwrap()
+          .body("# T3")
+          .field("compacted", true)
+          .unwrap()
+          .reference("continues", Ref::to(t2.clone()))
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    index.refresh(&root).unwrap();
+
+    // Compacted away detects t2 without touching t1 or t3.
+    let away = index.compacted_away().unwrap();
+    assert!(away.contains(&t2));
+    assert!(!away.contains(&t1));
+    assert!(!away.contains(&t3));
+
+    // Pin t2 (ancestor of t3): listed_threads must put t3 first; then explicit
+    // unpin (value = false) on t3 must override the inherited pin.
+    let _pin_t2 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::SET, Author::user(mac.clone()))
+          .unwrap()
+          .field("field", "pinned")
+          .unwrap()
+          .field("value", true)
+          .unwrap()
+          .reference("target", Ref::to(t2.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    index.refresh(&root).unwrap();
+    let listed = index.listed_threads().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].0.id, t3);
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _unpin_t3 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::SET, Author::user(mac.clone()))
+          .unwrap()
+          .field("field", "pinned")
+          .unwrap()
+          .field("value", false)
+          .unwrap()
+          .reference("target", Ref::to(t3.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    index.refresh(&root).unwrap();
+    assert!(!index.lineage_pinned(&t3));
+    // Pin t1 so t1 now sorts before unpinned t3.
+    let _pin_t1 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::SET, Author::user(mac.clone()))
+          .unwrap()
+          .field("field", "pinned")
+          .unwrap()
+          .field("value", true)
+          .unwrap()
+          .reference("target", Ref::to(t1.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    index.refresh(&root).unwrap();
+    let listed = index.listed_threads().unwrap();
+    assert_eq!(listed[0].0.id, t1);
+
+    // Rollback must not poison `Kept`: a deletion queried inside a rolled-back
+    // transaction must not persist after ROLLBACK.
+    index.conn.execute_batch("BEGIN").unwrap();
+    index
+      .conn
+      .execute(
+        "INSERT INTO records(id, repo, path, kind, created, node, by_user, run, title, fields)
+         VALUES ('2026-12-30T000099Z-mac-rb01', 'home', 'records/rb.md', 'deletion', 1, 'mac', 1, NULL, NULL, '{}')",
+        [],
+      )
+      .unwrap();
+    index
+      .conn
+      .execute(
+        "INSERT INTO edges(src, rel, dst, dst_sub, dst_repo, created, derived)
+         VALUES ('2026-12-30T000099Z-mac-rb01', 'deletes', ?1, '', NULL, 1, 0)",
+        [t3.as_str()],
+      )
+      .unwrap();
+    assert!(index.is_deleted(&t3).unwrap());
+    assert!(index.deleted_threads_shared().unwrap().contains(&t3));
+    index.conn.execute_batch("ROLLBACK").unwrap();
+    assert!(!index.is_deleted(&t3).unwrap());
+    assert!(!index.deleted_threads_shared().unwrap().contains(&t3));
+
+    // Deleted cache starts empty, then reflects an expiry deletion tombstone.
+    assert!(!index.is_deleted(&t1).unwrap());
+    let _del_t1 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::DELETION, Author::node(mac.clone()))
+          .unwrap()
+          .field("reason", "expired")
+          .unwrap()
+          .reference("deletes", Ref::to(t1.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    index.refresh(&root).unwrap();
+    assert!(index.is_deleted(&t1).unwrap());
+    assert!(!index.is_deleted(&t3).unwrap());
+
+    // Unclaimed assignments: keep live pending + continue + room_round, exclude
+    // those with a thread, claim, or cancelled/failed report.
+    let pending = root
+      .publish(
+        &gamer,
+        Draft::new(kinds::ASSIGNMENT, Author::node(gamer.clone()))
+          .unwrap()
+          .field("node", "mac")
+          .unwrap()
+          .field("thread", "2026-12-30T000001Z-mac-aaaa")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    let claimed = root
+      .publish(
+        &gamer,
+        Draft::new(kinds::ASSIGNMENT, Author::node(gamer.clone()))
+          .unwrap()
+          .field("node", "mac")
+          .unwrap()
+          .field("thread", "2026-12-30T000002Z-mac-bbbb")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    let _claim = root
+      .publish(
+        &mac,
+        Draft::new(kinds::CLAIM, Author::node(mac.clone()))
+          .unwrap()
+          .reference("claims", Ref::to(claimed.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    let cancelled = root
+      .publish(
+        &gamer,
+        Draft::new(kinds::ASSIGNMENT, Author::node(gamer.clone()))
+          .unwrap()
+          .field("node", "mac")
+          .unwrap()
+          .field("thread", "2026-12-30T000003Z-mac-cccc")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    let _cancel_rep = root
+      .publish(
+        &gamer,
+        Draft::new(kinds::REPORT, Author::node(gamer.clone()))
+          .unwrap()
+          .field("outcome", "cancelled")
+          .unwrap()
+          .reference("assignment", Ref::to(cancelled.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    let other_node = root
+      .publish(
+        &gamer,
+        Draft::new(kinds::ASSIGNMENT, Author::node(gamer.clone()))
+          .unwrap()
+          .field("node", "beast")
+          .unwrap()
+          .field("thread", "2026-12-30T000004Z-beast-dddd")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    index.refresh(&root).unwrap();
+
+    let unclaimed: Vec<RecordId> = index
+      .unclaimed_assignments("mac")
+      .unwrap()
+      .into_iter()
+      .map(|r| r.id)
+      .collect();
+    assert_eq!(unclaimed, vec![pending]);
+    assert!(!unclaimed.contains(&other_node));
+
+    index.shrink_memory();
+    assert!(index.kept.borrow().set_targets.is_empty());
+    assert!(index.kept.borrow().deleted.is_none());
   }
 }

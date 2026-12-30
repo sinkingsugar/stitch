@@ -57,3 +57,7 @@ opt-level = 3
 # Apple silicon.
 [profile.dev.package.blake3]
 opt-level = 3
+# On-device speech recognition (TinyASR) optimized in debug builds too so live
+# dictation and voice calls run in real time during development.
+[profile.dev.package.tinyasr]
+opt-level = 3

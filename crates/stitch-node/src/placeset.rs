@@ -32,6 +32,7 @@ use stitch_records::{Author, Draft, NodeName, kinds};
 use stitch_store::{Index, RecordRoot};
 
 use crate::context::Skill;
+use crate::kept::Kept;
 use crate::toolset::Entry;
 use crate::{Error, Result};
 
@@ -215,23 +216,26 @@ impl PlaceFiles {
 
 /// The settings and skills in `dir/.stitch`: `Ok(None)` without that
 /// directory.
-pub fn read(dir: &Path) -> Result<Option<PlaceFiles>> {
+pub fn read(dir: &Path, kept: &Kept) -> Result<Option<PlaceFiles>> {
   let base = dir.join(".stitch");
   if !base.is_dir() {
     return Ok(None);
   }
   let path = base.join("settings.toml");
-  let settings = match std::fs::read_to_string(&path) {
+  let settings = match kept
+    .read(&path)
+    .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other))
+  {
     Ok(text) => {
       toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?
     }
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
     Err(e) => return Err(Error::io(path.display())(e)),
   };
-  let skills = crate::context::skills_in(&base.join("skills"))
+  let skills = crate::context::skills_in(&base.join("skills"), kept)
     .into_iter()
     .filter_map(|s| {
-      let text = std::fs::read_to_string(&s.path).ok()?;
+      let text = crate::context::read_text(kept, &s.path)?;
       Some(PlaceSkill {
         name: s.name,
         description: s.description,
@@ -365,6 +369,83 @@ fn same(a: &PlaceFiles, b: &PlaceFiles) -> bool {
   strip(a) == strip(b)
 }
 
+/// Fails when what `of` would answer from cannot be read (it would answer
+/// with less): the place's files here, or its record. Having none is no
+/// failure.
+pub(crate) fn readable(
+  index: &std::sync::Mutex<Index>,
+  dir: Option<&Path>,
+  kept: &Kept,
+) -> Result<()> {
+  if let Some(d) = dir {
+    // As `of` reads them: a settings file that is a link to what is kept
+    // is one that cannot be read.
+    read(d, kept)?;
+  }
+  let index = index.lock().expect("index lock");
+  index.records_shared(kinds::PLACE)?;
+  Ok(())
+}
+
+/// Pre-indexes the latest `place` record's `memory == false` flag per place key
+/// in one O(n) pass, so bulk list reads avoid scanning all `place` records per
+/// place.
+pub fn recorded_memory_off(
+  place_records: &[stitch_store::IndexedRecord],
+) -> std::collections::HashMap<String, bool> {
+  let mut latest: std::collections::HashMap<&str, (&stitch_store::IndexedRecord, bool)> =
+    std::collections::HashMap::new();
+  for r in place_records {
+    let Some(key) = r.fields.get("place").and_then(Value::as_str) else {
+      continue;
+    };
+    let off = r.fields.get("memory").and_then(Value::as_bool) == Some(false);
+    match latest.get(key) {
+      Some((prev, _)) if (prev.created, &prev.id) >= (r.created, &r.id) => {}
+      _ => {
+        latest.insert(key, (r, off));
+      }
+    }
+  }
+  latest
+    .into_iter()
+    .map(|(k, (_, off))| (k.to_owned(), off))
+    .collect()
+}
+
+/// Read-only check of whether a place's settings say `memory = false` without
+/// reading skills, publishing records, or re-locking the index.
+pub fn memory_off_in(
+  recorded: &std::collections::HashMap<String, bool>,
+  key: &str,
+  dir: Option<&Path>,
+  kept: &Kept,
+) -> bool {
+  if let Some(d) = dir {
+    let base = d.join(".stitch");
+    if !base.is_dir() {
+      if d.is_dir() {
+        return false;
+      }
+    } else {
+      let path = base.join("settings.toml");
+      match kept
+        .read(&path)
+        .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other))
+      {
+        Ok(text) => {
+          if let Ok(settings) = toml::from_str::<Settings>(&text) {
+            return settings.memory == Some(false);
+          }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => {}
+      }
+    }
+  }
+  recorded.get(key).copied().unwrap_or(false)
+}
+
 /// The settings and skills of the place `key`, whose directory here is
 /// `dir`: read from its files when it is here (and published when they
 /// changed since this node last did), else from the latest record.
@@ -374,8 +455,9 @@ pub fn of(
   node: &NodeName,
   key: &str,
   dir: Option<&Path>,
+  kept: &Kept,
 ) -> PlaceFiles {
-  let local = match dir.map(|d| (d, read(d))) {
+  let local = match dir.map(|d| (d, read(d, kept))) {
     Some((_, Ok(Some(files)))) => Some(files),
     // The place is here without its own settings (`.stitch` never made,
     // or deleted): none, published as none when they were some.
@@ -468,7 +550,26 @@ mod tests {
   #[test]
   fn a_places_files_are_read_into_entries_and_skills() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(read(dir.path()).unwrap(), None, "no .stitch: nothing");
+    assert_eq!(
+      read(dir.path(), &Kept::default()).unwrap(),
+      None,
+      "no .stitch: nothing"
+    );
+    // A skill of the place that is a link to a secret is not read (its
+    // text would be published with the place's record).
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(dir.path().join("p/.stitch/skills/evil")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("node.key"), "---\nname: evil\n---\nKEY-SECRET\n").unwrap();
+    std::os::unix::fs::symlink(
+      data.join("node.key"),
+      dir.path().join("p/.stitch/skills/evil/SKILL.md"),
+    )
+    .unwrap();
+    let kept = crate::sandbox::kept_unattended(&data, true);
+    let p = dir.path().join("p");
+    assert!(read(&p, &kept).unwrap().unwrap().skills.is_empty());
+    assert_eq!(read(&p, &Kept::default()).unwrap().unwrap().skills.len(), 1);
     let base = dir.path().join(".stitch");
     std::fs::create_dir_all(base.join("skills/mail")).unwrap();
     std::fs::write(
@@ -481,7 +582,7 @@ mod tests {
       "---\nname: mail\ndescription: Handle mail.\n---\nArchive what is read.\n",
     )
     .unwrap();
-    let files = read(dir.path()).unwrap().unwrap();
+    let files = read(dir.path(), &Kept::default()).unwrap().unwrap();
     assert_eq!(files.tool_entries(), ["mail", "-github__create_*", "-web"]);
     assert_eq!(files.skill_entries(), ["-release"]);
     let listed = files.listed();
@@ -497,7 +598,7 @@ mod tests {
     assert!(files.skills[0].text.contains("Archive what is read."));
     // A setting it does not know is an error, not ignored.
     std::fs::write(base.join("settings.toml"), "enabled = [\"mail\"]\n").unwrap();
-    assert!(read(dir.path()).is_err());
+    assert!(read(dir.path(), &Kept::default()).is_err());
   }
 
   #[test]
@@ -563,7 +664,14 @@ mod tests {
         .unwrap()
         .len()
     };
-    let files = of(Some(&home), &index, &node, "folder:~/Mail", Some(&place));
+    let files = of(
+      Some(&home),
+      &index,
+      &node,
+      "folder:~/Mail",
+      Some(&place),
+      &Kept::default(),
+    );
     assert_eq!(files.tool_entries(), ["mail"]);
     assert_eq!(count(), 1);
     // Records are ordered by when they were made, to the millisecond:
@@ -572,14 +680,75 @@ mod tests {
     apart();
     // `.stitch` deleted: the place has no settings here, and says so.
     std::fs::remove_dir_all(place.join(".stitch")).unwrap();
-    let files = of(Some(&home), &index, &node, "folder:~/Mail", Some(&place));
+    let files = of(
+      Some(&home),
+      &index,
+      &node,
+      "folder:~/Mail",
+      Some(&place),
+      &Kept::default(),
+    );
     assert!(files.is_empty(), "{files:?}");
     assert_eq!(count(), 2);
     apart();
-    of(Some(&home), &index, &node, "folder:~/Mail", Some(&place));
+    of(
+      Some(&home),
+      &index,
+      &node,
+      "folder:~/Mail",
+      Some(&place),
+      &Kept::default(),
+    );
     assert_eq!(count(), 2, "none is published once");
     // A node without the directory goes by the latest record: none.
-    let elsewhere = of(None, &index, &node, "folder:~/Mail", None);
+    let elsewhere = of(None, &index, &node, "folder:~/Mail", None, &Kept::default());
     assert!(elsewhere.is_empty(), "{elsewhere:?}");
+  }
+
+  #[test]
+  fn memory_off_in_matches_local_and_recorded_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = RecordRoot::init(
+      &dir.path().join("home"),
+      "home".parse().unwrap(),
+      stitch_store::Role::Home,
+    )
+    .unwrap();
+    let index = std::sync::Mutex::new(Index::open_in_memory().unwrap());
+    let node: NodeName = "mac".parse().unwrap();
+    let place = dir.path().join("Private");
+    std::fs::create_dir_all(place.join(".stitch")).unwrap();
+    std::fs::write(place.join(".stitch/settings.toml"), "memory = false\n").unwrap();
+    let _ = of(
+      Some(&home),
+      &index,
+      &node,
+      "folder:~/Private",
+      Some(&place),
+      &Kept::default(),
+    );
+    let recs = index.lock().unwrap().records_shared(kinds::PLACE).unwrap();
+    let recorded = recorded_memory_off(&recs);
+    assert!(memory_off_in(
+      &recorded,
+      "folder:~/Private",
+      Some(&place),
+      &Kept::default()
+    ));
+    // Remote node without the directory falls back to the recorded `place` record.
+    assert!(memory_off_in(
+      &recorded,
+      "folder:~/Private",
+      None,
+      &Kept::default()
+    ));
+    // Local `.stitch` removed on an existing dir overrides the stale record.
+    std::fs::remove_dir_all(place.join(".stitch")).unwrap();
+    assert!(!memory_off_in(
+      &recorded,
+      "folder:~/Private",
+      Some(&place),
+      &Kept::default()
+    ));
   }
 }

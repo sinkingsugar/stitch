@@ -24,6 +24,16 @@ pub enum Error {
   Stale,
 }
 
+impl From<stitch_sig::Error> for Error {
+  fn from(e: stitch_sig::Error) -> Self {
+    match e {
+      stitch_sig::Error::Io { path, source } => Error::Io { path, source },
+      stitch_sig::Error::Protocol(m) => Error::Protocol(m),
+      stitch_sig::Error::Config(m) => Error::Config(m),
+    }
+  }
+}
+
 impl Error {
   pub(crate) fn net(e: impl std::fmt::Display) -> Self {
     Error::Net(e.to_string())

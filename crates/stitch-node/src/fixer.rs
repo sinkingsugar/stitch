@@ -52,6 +52,9 @@ pub(crate) fn confine_rules(fixer: bool, rules: &mut Rules) {
 ///   homes, whose `bin`s are on the user's PATH.
 /// - it reads none of the credentials (`unreadable`): SSH keys, the `gh`
 ///   token, git's credential stores, the keychains.
+/// - nor the node's own secrets (`masked`, design §2.3), on Linux too,
+///   where an ordinary thread's sandbox is not masked: a fixer's already
+///   lists what it reads entry by entry.
 pub(crate) fn confine_sandbox(
   fixer: bool,
   sandbox: &mut stitch_shell::Sandbox,
@@ -92,6 +95,8 @@ pub(crate) fn confine_sandbox(
     sandbox.writable.push(cargo.join("git"));
   }
   sandbox.unreadable = unreadable;
+  sandbox.masked = crate::sandbox::masked(data);
+  sandbox.masked_like = crate::sandbox::masked_like(data);
 }
 
 /// A fixer's own worktree (the stitch-dev skill's step 1, `just worktree
@@ -223,13 +228,33 @@ pub(crate) async fn connection(s: &std::sync::Arc<Shared>, peer: crate::peer::Pe
   let crate::peer::Peer::Process(Some(pid)) = peer else {
     return Connection::Free;
   };
-  match crate::peer::identify(s, peer).await {
-    crate::peer::Caller::Thread(t) if crate::selfimprove::in_fixer_mode(s, &t) => {
-      Connection::Fixer(t)
-    }
-    crate::peer::Caller::Node
-      if crate::peer::confined(pid as i32) && crate::selfimprove::settings(s).on =>
-    {
+  let caller = crate::peer::identify(s, peer).await;
+  let confined = pid != std::process::id() && crate::peer::confined(pid as i32);
+  classify(
+    caller,
+    confined,
+    |t| crate::selfimprove::in_fixer_mode(s, t),
+    // Read only for a sandboxed process of no thread: the settings are
+    // read from the configuration each time.
+    || crate::selfimprove::settings(s).on,
+  )
+}
+
+/// `connection`, from what was told of the peer. A sandboxed process
+/// that is no thread's shell is `Confined` whatever its ancestry reads:
+/// one that left a fixer's shell for good (`setsid`, a double fork) is
+/// init's child, which reads as the user's, and the sandbox is what it
+/// cannot leave.
+fn classify(
+  caller: crate::peer::Caller,
+  confined: bool,
+  fixer: impl Fn(&RecordId) -> bool,
+  on: impl Fn() -> bool,
+) -> Connection {
+  match caller {
+    crate::peer::Caller::Thread(t) if fixer(&t) => Connection::Fixer(t),
+    crate::peer::Caller::Thread(_) => Connection::Free,
+    crate::peer::Caller::Node | crate::peer::Caller::User if confined && on() => {
       Connection::Confined
     }
     _ => Connection::Free,
@@ -252,6 +277,8 @@ pub(crate) fn refuses(s: &Shared, who: &Connection, req: &crate::api::Request) -
     R::Issue { .. }
     | R::Notify { .. }
     | R::Status
+    // Its sandbox masks the keys `stitch id` and the like would read.
+    | R::Trust { .. }
     | R::Jobs
     | R::Search { .. }
     | R::Models { .. }
@@ -344,7 +371,7 @@ impl Asker {
 
 #[cfg(test)]
 mod tests {
-  use std::path::{Path, PathBuf};
+  use std::path::PathBuf;
 
   use super::*;
 
@@ -513,32 +540,93 @@ mod tests {
     }
   }
 
-  #[test]
-  fn view_file_reads_no_credential_for_a_fixer() {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let denied = unreadable(&[]);
-    for path in [
-      "~/.ssh/id_ed25519",
-      "~/.config/gh/hosts.yml",
-      "~/.config/gh",
-    ] {
-      let why =
-        crate::viewer::unreadable(&serde_json::json!({"path": path}), Path::new("/"), &denied);
-      assert!(why.is_some(), "{path}");
+  /// A fixer's commands may ask the node who it is (their sandbox masks
+  /// the keys `stitch id` would read), never have it start MCP servers.
+  #[tokio::test]
+  async fn a_fixers_commands_ask_the_nodes_identity_and_start_no_server() {
+    use stitch_records::RecordId;
+    let dir = tempfile::tempdir().unwrap();
+    let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+    crate::config::Config {
+      node: Some("laptop".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
     }
-    let why = crate::viewer::unreadable(
-      &serde_json::json!({"path": "../.ssh/config"}),
-      &home.join("devel"),
-      &denied,
+    .save(&data)
+    .unwrap();
+    stitch_store::RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared().clone();
+    let thread: RecordId = "2026-11-13T100000Z-laptop-abcd".parse().unwrap();
+    use crate::api::Request as R;
+    for who in [Connection::Fixer(thread), Connection::Confined] {
+      assert_eq!(refuses(&s, &who, &R::Trust { what: "id".into() }), None);
+      assert!(refuses(&s, &who, &R::McpCheck { cwd: None }).is_some());
+    }
+    assert_eq!(
+      refuses(&s, &Connection::Free, &R::McpCheck { cwd: None }),
+      None
     );
-    assert!(why.is_some());
-    assert!(
-      crate::viewer::unreadable(
-        &serde_json::json!({"path": "~/.config/other.toml"}),
-        Path::new("/"),
-        &denied
-      )
-      .is_none()
+    node.stop().await.unwrap();
+  }
+
+  /// A sandboxed process that left its shell (`setsid`, a double fork: it
+  /// reads as the user's by its ancestry) is still held to what a fixer
+  /// is served while self-improvement is on; the user's own terminal,
+  /// and an ordinary thread's shell, are not.
+  #[test]
+  fn a_fixer_that_left_its_shell_is_still_confined() {
+    use crate::peer::Caller;
+    let t: RecordId = "2026-11-13T100000Z-laptop-abcd".parse().unwrap();
+    let fixer = |x: &RecordId| x.as_str().ends_with("abcd");
+    let other: RecordId = "2026-11-13T100000Z-laptop-zzzz".parse().unwrap();
+    assert_eq!(
+      classify(Caller::Thread(t.clone()), true, fixer, || true),
+      Connection::Fixer(t)
     );
+    assert_eq!(
+      classify(Caller::User, true, fixer, || true),
+      Connection::Confined
+    );
+    assert_eq!(
+      classify(Caller::Node, true, fixer, || true),
+      Connection::Confined
+    );
+    assert_eq!(
+      classify(Caller::User, false, fixer, || true),
+      Connection::Free
+    );
+    assert_eq!(
+      classify(Caller::User, true, fixer, || false),
+      Connection::Free
+    );
+    assert_eq!(
+      classify(Caller::Thread(other), true, fixer, || true),
+      Connection::Free
+    );
+  }
+
+  /// A fixer's tools read no credential (`Kept`), sandboxed or not.
+  #[test]
+  fn a_fixers_tools_read_no_credential() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let kept = crate::kept::Kept::of(None, true, &[]);
+    for path in [
+      home.join(".ssh/id_ed25519"),
+      home.join(".config/gh/hosts.yml"),
+      home.join(".config/gh"),
+      home.join("devel/../.ssh/config"),
+    ] {
+      assert!(kept.refuses(&path).is_some(), "{}", path.display());
+    }
+    assert!(kept.refuses(&home.join(".config/other.toml")).is_none());
+    // Anyone else's, unsandboxed: nothing kept.
+    assert!(crate::kept::Kept::of(None, false, &[]).is_empty());
   }
 }

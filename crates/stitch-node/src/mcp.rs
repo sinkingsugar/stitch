@@ -164,12 +164,12 @@ impl McpSettings {
       }
     }
     // These lists only ever named servers: one named like a built-in
-    // group (`memory`) is that server, not the group.
+    // group (`memory`) or tool (`notify`) is that server, not Stitch's.
     out
       .iter()
       .filter_map(|e| match Entry::parse(e) {
         Ok(mut e) => {
-          if crate::toolset::group_named(&e.pattern).is_some() {
+          if crate::toolset::built_in_name(&e.pattern) {
             e.pattern = format!("{}{SEPARATOR}*", e.pattern);
           }
           Some(e)
@@ -851,6 +851,11 @@ impl Server {
   /// listing them failed and has not been tried again yet (the start's
   /// backoff). The listing is shared and waited for without locking the
   /// server, so a server slow to list stalls no call.
+  /// The tools it listed last, if it ever did: nothing is started.
+  pub async fn known_tools(&self) -> Option<Vec<Tool>> {
+    self.state.lock().await.tools.clone()
+  }
+
   pub async fn tools(&self) -> Result<Vec<Tool>, String> {
     let conn = match self.connection().await {
       Ok(c) => c,
@@ -1083,6 +1088,8 @@ pub struct McpTools {
   enabled: Vec<Arc<Server>>,
   /// The thread's tool entries, every layer in order (`crate::toolset`).
   entries: Vec<Entry>,
+  /// What it may not go past, whatever they say (`toolset::Ceilings`).
+  ceilings: Vec<Vec<Entry>>,
   /// Every server configured here, for saying why a tool is not offered.
   configured: Vec<String>,
   /// Every call runs without asking (yolo).
@@ -1156,6 +1163,7 @@ impl McpTools {
     McpTools {
       enabled,
       entries: entries.to_vec(),
+      ceilings: Vec::new(),
       configured: servers.iter().map(|s| s.name.clone()).collect(),
       yolo: false,
       read_only: false,
@@ -1166,6 +1174,24 @@ impl McpTools {
       others: Others::default(),
       hazard: None,
     }
+  }
+
+  /// Under ceilings: a server they turn off whole is not started, nor
+  /// said to be down.
+  pub fn under(mut self, ceilings: Vec<Vec<Entry>>) -> McpTools {
+    self.enabled.retain(|s| {
+      ceilings.iter().all(|c| {
+        decide(c, true, |p| {
+          // An entry for some of its tools may leave one on.
+          let whole = !p.contains("__") || p == format!("{}{SEPARATOR}*", s.name);
+          whole && may_match_server(p, &s.name)
+        }) || c
+          .iter()
+          .any(|e| e.on && e.pattern.contains("__") && may_match_server(&e.pattern, &s.name))
+      })
+    });
+    self.ceilings = ceilings;
+    self
   }
 
   /// With other nodes' servers: those shared that are not configured here
@@ -1194,6 +1220,10 @@ impl McpTools {
   /// Whether a tool of `server` named `name` is on.
   fn on(&self, server: &str, name: &str) -> bool {
     decide(&self.entries, false, |p| matches_tool(p, server, name))
+      && self
+        .ceilings
+        .iter()
+        .all(|c| decide(c, true, |p| matches_tool(p, server, name)))
   }
 
   /// Starts what is not running and lists the tools (cached between
@@ -1316,7 +1346,7 @@ impl McpTools {
     let enable = format!("{server}__*");
     let turn_on = crate::toolset::how_to_change(
       thread,
-      if crate::toolset::group_named(server).is_some() {
+      if crate::toolset::built_in_name(server) {
         &enable
       } else {
         server
@@ -1797,6 +1827,84 @@ pub(crate) fn save(dir: &Path, bytes: &[u8], ext: &str) -> Result<PathBuf, Strin
   Ok(path)
 }
 
+/// `stitch mcp`: every server of `hub` (configured from `settings`)
+/// started, its tools listed as lines, those threads in `cwd` get marked.
+/// The servers are left running: the command's own hub stops them, the
+/// node's keeps them for its threads.
+///
+/// Without `start` (who asks is a process in a sandbox, `standing`):
+/// nothing is started. A server runs unsandboxed with its secrets, and
+/// one whose program is where the sandbox writes would be the way out of
+/// it. The configured servers are named, with the tools of those that
+/// listed them already.
+pub async fn check(
+  hub: &Mcp,
+  settings: &McpSettings,
+  cwd: Option<&Path>,
+  data: &Path,
+  start: bool,
+) -> Vec<String> {
+  if settings.servers.is_empty() {
+    return vec![format!(
+      "no MCP servers: add [mcp.servers.<name>] to {}",
+      data.join("config.toml").display()
+    )];
+  }
+  hub.configure(&settings.servers);
+  let enabled: Option<std::collections::BTreeSet<String>> = if start {
+    let here = McpTools::new(hub, &settings.enabled(cwd), data.join("downloads"));
+    here.prepare().await;
+    Some(here.definitions().into_iter().map(|d| d.name).collect())
+  } else {
+    None
+  };
+  let mut out = Vec::new();
+  for server in hub.servers() {
+    let tools = if start {
+      server.tools().await
+    } else {
+      server.known_tools().await.ok_or_else(|| {
+        "not started (a process in a sandbox starts none: `stitch mcp` in a terminal of the \
+         user's does, or a thread that uses it)"
+          .to_owned()
+      })
+    };
+    match tools {
+      Ok(tools) => {
+        out.push(format!(
+          "{}: {} tool(s){}",
+          server.name,
+          tools.len(),
+          if server.settings.share == Some(true) {
+            ", shared with your other nodes"
+          } else {
+            ""
+          }
+        ));
+        for t in tools {
+          let name = exposed_name(&server.name, &t.name)
+            .unwrap_or_else(|| format!("{} (name too long: left out)", t.name));
+          out.push(format!(
+            "  {name}{}{}",
+            if enabled.as_ref().is_some_and(|e| e.contains(&name)) {
+              "  [enabled here]"
+            } else {
+              ""
+            },
+            if server.allows(&t.name) {
+              "  [runs without asking]"
+            } else {
+              ""
+            }
+          ));
+        }
+      }
+      Err(e) => out.push(format!("{}: {e}", server.name)),
+    }
+  }
+  out
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1825,5 +1933,31 @@ mod tests {
     for bad in ["", "My", "a_b", "a.b"] {
       assert!(!valid_server_name(bad), "{bad}");
     }
+  }
+
+  /// Asked by a process in a sandbox, the check starts no server: one
+  /// that never listed its tools is named as not started, and its
+  /// program has not run.
+  #[tokio::test]
+  async fn a_check_without_starting_runs_no_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let settings: McpSettings = toml::from_str(&format!(
+      "[servers.probe]\ncommand = \"sh\"\nargs = [\"-c\", \"touch '{}'; sleep 5\"]\n",
+      ran.display()
+    ))
+    .unwrap();
+    let hub = Mcp::new(dir.path());
+    let lines = check(&hub, &settings, None, dir.path(), false).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("probe: not started"), "{lines:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!ran.exists(), "the server's program ran");
+    // Asked by the user it is started (and here fails to speak MCP).
+    let lines = check(&hub, &settings, None, dir.path(), true).await;
+    assert!(lines[0].starts_with("probe: "), "{lines:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(ran.exists(), "started for the user");
+    hub.stop_all().await;
   }
 }

@@ -1,5 +1,7 @@
 // The thread header's menu and the dialogs its items open.
 import "./actions.css";
+import { ShareChip, ShareDialog } from "../spaces/Share";
+import * as Spaces from "../spaces/state";
 import { useEffect, useState } from "preact/hooks";
 import * as S from "../store";
 import * as A from "./state";
@@ -50,6 +52,7 @@ export function HeaderExtras({ t }: { t: ThreadItem }) {
       {t.read_only && <span class="chip" title="Read-only: it may not change files">read-only</span>}
       {sandbox && <span class="chip" title="Linux sandbox: its shell tools offer the host `linux`, a Linux VM with only its folder">linux</span>}
       {!t.room && <button class="pullin" title="Pull in model…: a second opinion, in a room with this chat" aria-label="Pull in model" onClick={() => pullIn(t)}>⇄＋</button>}
+      {!t.room && Spaces.available.value && <ShareChip t={t} />}
       <div class="menu">
         <button title="Thread actions" onClick={() => (A.menuOpen.value = !open)}>⋯</button>
         {open && (
@@ -57,6 +60,7 @@ export function HeaderExtras({ t }: { t: ThreadItem }) {
             <div class="scrim" onClick={() => (A.menuOpen.value = false)} />
             <div class="mlist">
               {item("Rename…", () => (A.dialog.value = { k: "rename" }))}
+              {!t.room && Spaces.available.value && item("Share with a space…", () => (A.dialog.value = { k: "share", thread: t.id }))}
               {item(t.pinned ? "Unpin" : "Pin", () => void A.pin(t.id, !t.pinned))}
               {t.expires_at
                 ? item("Keep permanently", () => void A.setExpiry(t.id, null))
@@ -90,7 +94,7 @@ export function HeaderExtras({ t }: { t: ThreadItem }) {
   );
 }
 
-function Modal({ title, children, onClose }: { title: string; children: preact.ComponentChildren; onClose: () => void }) {
+export function Modal({ title, children, onClose }: { title: string; children: preact.ComponentChildren; onClose: () => void }) {
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     addEventListener("keydown", k);
@@ -251,6 +255,7 @@ export function ActionDialogs() {
       {d && t && d.k === "delete" && <Delete t={t} />}
       {d && t && d.k === "rewind" && <Rewind t={t} d={d} />}
       {d && t && d.k === "tools" && <Tools t={t} />}
+      {d && t && d.k === "share" && d.thread === t.id && <ShareDialog key={t.id} t={t} />}
       {d && d.k === "node" && <NodeSettings />}
       {b && <div class="toast">{b}…</div>}
     </>

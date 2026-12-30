@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iroh::endpoint::Connection;
@@ -69,16 +70,30 @@ impl SeenPeers {
   }
 
   pub fn save(&self, path: &Path) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let text = toml::to_string(self).map_err(|e| Error::Config(e.to_string()))?;
-    let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, text).map_err(|e| Error::Io {
-      path: tmp.display().to_string(),
-      source: e,
-    })?;
-    fs::rename(&tmp, path).map_err(|e| Error::Io {
-      path: path.display().to_string(),
-      source: e,
-    })
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path
+      .file_name()
+      .map(|n| n.to_string_lossy())
+      .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{pid}.{seq}.tmp"));
+    if let Err(e) = fs::write(&tmp, text) {
+      let _ = fs::remove_file(&tmp);
+      return Err(Error::Io {
+        path: tmp.display().to_string(),
+        source: e,
+      });
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+      let _ = fs::remove_file(&tmp);
+      return Err(Error::Io {
+        path: path.display().to_string(),
+        source: e,
+      });
+    }
+    Ok(())
   }
 }
 
@@ -198,5 +213,40 @@ mod tests {
       Some(false)
     );
     assert_eq!(Seen::default().on_lan(), None);
+  }
+
+  #[test]
+  fn concurrent_saves_do_not_race_on_temp_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peers-seen.toml");
+    let handles: Vec<_> = (0..8)
+      .map(|i| {
+        let path = path.clone();
+        std::thread::spawn(move || {
+          let mut seen = SeenPeers::default();
+          seen.peer.insert(
+            format!("peer-{i}"),
+            Seen {
+              reached: Some(1_700_000_000 + i),
+              ..Seen::default()
+            },
+          );
+          for _ in 0..25 {
+            seen.save(&path).unwrap();
+          }
+        })
+      })
+      .collect();
+    for h in handles {
+      h.join().unwrap();
+    }
+    assert!(path.is_file());
+    // No leftover temp files.
+    let leftovers: Vec<_> = fs::read_dir(dir.path())
+      .unwrap()
+      .flatten()
+      .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+      .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
   }
 }

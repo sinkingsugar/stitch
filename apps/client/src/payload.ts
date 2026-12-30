@@ -204,8 +204,8 @@ export type TranscriptEntry =
       actions?: ActionButton[];
       set?: string;
     }
-  /** A room's note (design §2.27: a participant's question settled), kept in its transcript. */
-  | { n: number; inherited?: boolean; kind: "note"; at: string; text: string }
+  /** A quiet line kept in the transcript: a room's note (design §2.27: a participant's question settled), a turn cut by a stop. */
+  | { n: number; inherited?: boolean; kind: "note"; at: string; text: string; /** A turn cut by a stop of the node, not the user's: a Continue button (transcript/suspended.ts). */ suspended?: boolean }
   /** An action button pressed: its line ("▶ label: ok"), the call's output. */
   | { n: number; inherited?: boolean; kind: "press"; at: string; text: string; set: string; item: number; label: string; tool: string; ok: boolean; output: string; wake: boolean }
   /** A turn whose model call failed (a sign-in that expired, an account out

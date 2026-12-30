@@ -41,7 +41,7 @@ pub use migrate::{
 };
 pub use node::{
   Answerer, AskError, BlobPolicy, Discovery, Event, NodeState, Policy, SessionReport,
-  TransferSources, bind,
+  TransferSource, TransferSources, bind, file_identity,
 };
 pub use pair::{Joined, PAIR_ALPN, Ticket};
 pub use pair2::{Enrolled, PAIR_ALPN_2, Ticket2};

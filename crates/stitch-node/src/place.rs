@@ -332,6 +332,13 @@ pub struct Folders {
   sync: BTreeMap<String, bool>,
 }
 
+/// A virtual location, never a path to open on the host.
+pub(crate) fn managed_folder(key: &str) -> Option<(&str, &str)> {
+  let (node, rest) = key.split_once(":/.stitch-places/")?;
+  let (_, name) = rest.split_once('/')?;
+  Some((node, name))
+}
+
 impl Folders {
   pub fn load(index: &Index) -> Folders {
     let mut records = index.records(Some(kinds::FOLDER)).unwrap_or_default();
@@ -413,6 +420,15 @@ impl Folders {
   /// asked or answered (design §2.16, "A new folder asks first").
   pub fn sync(&self, key: &str) -> Option<bool> {
     self.sync.get(key).copied()
+  }
+
+  /// Managed folders are registered by their initial sync decision, even
+  /// before any thread exists. Only list unused ones on their own node.
+  pub fn managed<'a>(&'a self, here: &'a str) -> impl Iterator<Item = Place> + 'a {
+    self.sync.keys().filter_map(move |key| {
+      let (node, _) = managed_folder(key)?;
+      (node == here && self.project(key).is_none()).then(|| Place::Folder(key.clone()))
+    })
   }
 
   /// The folders whose latest answer lets them sync.
@@ -499,6 +515,9 @@ impl Folders {
   /// A folder's name seen from `here`: its `~` path, else its path on
   /// `here`, else a path with its node.
   pub fn label(&self, key: &str, here: &str) -> String {
+    if let Some((_, name)) = managed_folder(key) {
+      return name.to_owned();
+    }
     let members = self.members(key);
     if let Some(m) = members.iter().find(|m| m.starts_with('~')) {
       return (*m).to_owned();
@@ -533,6 +552,9 @@ impl Folders {
   /// The folder's directory on `node`: one of its locations there.
   pub fn dir(&self, key: &str, node: &str) -> Option<PathBuf> {
     self.members(key).into_iter().find_map(|m| {
+      if managed_folder(m).is_some() {
+        return None;
+      }
       let path = match m.split_once(':') {
         Some((n, path)) if n == node => path,
         Some(_) => return None,

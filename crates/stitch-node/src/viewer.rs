@@ -106,6 +106,7 @@ pub(crate) async fn view(
   base: &Path,
   aliases: &crate::place::Aliases,
   scratch: &Path,
+  kept: &crate::kept::Kept,
 ) -> ToolOutcome {
   let req: View = match serde_json::from_value(input.clone()) {
     Ok(r) => r,
@@ -114,6 +115,11 @@ pub(crate) async fn view(
   let path = aliases
     .map(&req.path)
     .unwrap_or_else(|| resolve(&req.path, base));
+  // The path as it is read, an alias's included.
+  if let Some(why) = kept.refuses(&path) {
+    return ToolOutcome::err(why);
+  }
+  let kept = kept.clone();
   let pages = (
     req.start_page.unwrap_or(1).max(1),
     req.max_pages.unwrap_or(10).clamp(1, 20),
@@ -132,14 +138,14 @@ pub(crate) async fn view(
         ));
       }
       return Ok(files::Reading {
-        text: lines_of(&path, start, count)?,
+        text: lines_of(&path, start, count, &kept)?,
         images: Vec::new(),
         long: false,
       });
     }
     if meta.is_dir() {
       return Ok(files::Reading {
-        text: list(&path, depth, MAX_ENTRIES)?,
+        text: list(&path, depth, MAX_ENTRIES, &kept)?,
         images: Vec::new(),
         long: false,
       });
@@ -147,7 +153,9 @@ pub(crate) async fn view(
     if meta.len() > MAX_FILE {
       return Err(format!("{} is over {} MiB", path.display(), MAX_FILE >> 20));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = kept
+      .read(&path)
+      .map_err(|e| format!("{}: {e}", path.display()))?;
     let local = files::Fetched::local(path, bytes);
     Ok(files::read(&local, &scratch, pages))
   })
@@ -175,10 +183,15 @@ const MAX_LINES_TEXT: usize = 31_000;
 /// many; within `MAX_LINES_TEXT` characters, saying where to go on when
 /// they stop short. Read as it streams, so a log over `MAX_FILE` reads
 /// too. A file that is not text (a NUL byte, a PDF) is refused.
-fn lines_of(path: &Path, start: usize, count: Option<usize>) -> Result<String, String> {
+fn lines_of(
+  path: &Path,
+  start: usize,
+  count: Option<usize>,
+  kept: &crate::kept::Kept,
+) -> Result<String, String> {
   use std::io::{BufRead, Read};
   let err = |e: std::io::Error| format!("{}: {e}", path.display());
-  let mut file = std::fs::File::open(path).map_err(err)?;
+  let mut file = kept.open(path).map_err(err)?;
   let mut head = [0u8; 8192];
   let n = file.read(&mut head).map_err(err)?;
   let head = &head[..n];
@@ -188,7 +201,7 @@ fn lines_of(path: &Path, start: usize, count: Option<usize>) -> Result<String, S
       path.display()
     ));
   }
-  let file = std::fs::File::open(path).map_err(err)?;
+  let file = kept.open(path).map_err(err)?;
   let mut reader = std::io::BufReader::new(file);
   let end = count.map(|c| start.saturating_add(c));
   let mut body = String::new();
@@ -245,8 +258,9 @@ fn lines_of(path: &Path, start: usize, count: Option<usize>) -> Result<String, S
 /// ones (to `depth` levels) by their path within it after their directory;
 /// directories end in `/`, files have their size, symlinks their target
 /// (never followed). At most `cap` lines (and `MAX_LISTING` characters);
-/// the rest are counted. An error when `dir` itself cannot be read.
-fn list(dir: &Path, depth: usize, cap: usize) -> Result<String, String> {
+/// the rest are counted. An error when `dir` itself cannot be read. A
+/// directory that is `kept` from the thread is named and not entered.
+fn list(dir: &Path, depth: usize, cap: usize, kept: &crate::kept::Kept) -> Result<String, String> {
   struct Walk {
     lines: Vec<String>,
     chars: usize,
@@ -257,7 +271,13 @@ fn list(dir: &Path, depth: usize, cap: usize) -> Result<String, String> {
     stopped: bool,
   }
 
-  fn walk(dir: &Path, prefix: &str, depth: usize, w: &mut Walk) -> std::io::Result<()> {
+  fn walk(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    w: &mut Walk,
+    kept: &crate::kept::Kept,
+  ) -> std::io::Result<()> {
     let mut entries: Vec<(String, std::fs::DirEntry)> = std::fs::read_dir(dir)?
       .filter_map(Result::ok)
       .map(|e| (e.file_name().to_string_lossy().into_owned(), e))
@@ -297,7 +317,13 @@ fn list(dir: &Path, depth: usize, cap: usize) -> Result<String, String> {
       w.full |= !shown;
       if is_dir && depth > 1 {
         let at = w.lines.len();
-        if let Err(e) = walk(&entry.path(), &format!("{path}/"), depth - 1, w)
+        if kept.refuses(&entry.path()).is_some() {
+          if shown {
+            w.lines[at - 1] = format!("{path}/  (not read by this thread)");
+          }
+          continue;
+        }
+        if let Err(e) = walk(&entry.path(), &format!("{path}/"), depth - 1, w, kept)
           && shown
         {
           w.lines[at - 1] = format!("{path}/  (unreadable: {e})");
@@ -318,7 +344,7 @@ fn list(dir: &Path, depth: usize, cap: usize) -> Result<String, String> {
     full: false,
     stopped: false,
   };
-  walk(dir, "", depth, &mut w).map_err(|e| format!("{}: {e}", dir.display()))?;
+  walk(dir, "", depth, &mut w, kept).map_err(|e| format!("{}: {e}", dir.display()))?;
   let shown = w.lines.len();
   let more = w.seen - shown;
   let total = if w.stopped {
@@ -379,58 +405,6 @@ fn cut(text: String) -> String {
   }
   let cut: String = text.chars().take(MAX).collect();
   format!("{cut}\n\n[… cut at {MAX} characters; read the rest with the shell]")
-}
-
-/// Why `view_file` does not read what `input` names for a fixer: a path
-/// its sandbox keeps from being read (`Sandbox::unreadable`: the
-/// credentials), however it is spelled (links followed).
-pub(crate) fn unreadable(input: &Value, base: &Path, unreadable: &[PathBuf]) -> Option<String> {
-  if unreadable.is_empty() {
-    return None;
-  }
-  let path = resolve(input.get("path")?.as_str()?, base);
-  let real = |p: &Path| {
-    let mut rest = Vec::new();
-    let mut cur = p.to_owned();
-    loop {
-      if let Ok(r) = std::fs::canonicalize(&cur) {
-        return rest.into_iter().rev().fold(r, |a: PathBuf, n| a.join(n));
-      }
-      match (cur.parent().map(Path::to_owned), cur.file_name()) {
-        (Some(parent), Some(name)) => {
-          rest.push(name.to_owned());
-          cur = parent;
-        }
-        _ => return p.to_owned(),
-      }
-    }
-  };
-  // `..` taken lexically too (an ancestor that does not exist resolves
-  // nothing).
-  let lexical = path.components().fold(PathBuf::new(), |mut p, c| match c {
-    std::path::Component::ParentDir => {
-      p.pop();
-      p
-    }
-    std::path::Component::CurDir => p,
-    c => {
-      p.push(c);
-      p
-    }
-  });
-  let got = real(&path);
-  unreadable
-    .iter()
-    .any(|u| {
-      let u_real = real(u);
-      got.starts_with(&u_real) || lexical.starts_with(u) || real(&lexical).starts_with(&u_real)
-    })
-    .then(|| {
-      format!(
-        "{} is not read for a fixer of Stitch (credentials: docs/self-improve.md §5)",
-        path.display()
-      )
-    })
 }
 
 pub(crate) fn resolve(path: &str, base: &Path) -> PathBuf {
@@ -505,6 +479,84 @@ pub(crate) async fn zoom(input: &Value, blobs: &BlobStore, scratch: &Path) -> To
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::kept::Kept;
+
+  /// With nothing kept from the thread.
+  async fn view(
+    input: &Value,
+    base: &Path,
+    aliases: &crate::place::Aliases,
+    scratch: &Path,
+  ) -> ToolOutcome {
+    super::view(input, base, aliases, scratch, &Kept::default()).await
+  }
+
+  fn list(dir: &Path, depth: usize, cap: usize) -> Result<String, String> {
+    super::list(dir, depth, cap, &Kept::default())
+  }
+
+  /// What is kept from a thread is not read: by its path, through a link,
+  /// through a folder's alias, by line ranges, nor walked into by a
+  /// listing more than one level deep; the rest is read as before.
+  #[tokio::test]
+  async fn what_is_kept_from_the_thread_is_not_viewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("data/identity/deep")).unwrap();
+    std::fs::create_dir_all(d.join("data/home")).unwrap();
+    std::fs::create_dir_all(d.join("work")).unwrap();
+    std::fs::write(d.join("data/node.key"), "KEY-SECRET\n").unwrap();
+    std::fs::write(d.join("data/identity/bundle.key"), "KEY-SECRET\n").unwrap();
+    std::fs::write(d.join("data/identity/deep/inner-name"), "KEY-SECRET\n").unwrap();
+    std::fs::write(d.join("data/config.toml"), "plain\n").unwrap();
+    std::os::unix::fs::symlink(d.join("data/node.key"), d.join("work/link")).unwrap();
+    let kept = Kept::paths([d.join("data/node.key"), d.join("data/identity")]);
+    // A folder's path on another node, naming the data directory here.
+    let aliases = crate::place::Aliases::new(vec!["~/elsewhere".into()], &d.join("data"));
+    let scratch = d.join("scratch");
+    for input in [
+      json!({"path": "data/node.key"}),
+      json!({"path": "work/link"}),
+      json!({"path": "work/../data/identity/bundle.key"}),
+      json!({"path": "~/elsewhere/node.key"}),
+      json!({"path": "~/elsewhere/identity/bundle.key", "start_line": 1}),
+      json!({"path": "data/identity"}),
+      json!({"path": "data/identity", "depth": 3}),
+    ] {
+      let out = super::view(&input, &d, &aliases, &scratch, &kept).await;
+      assert!(
+        !out.ok && out.output.contains("not read") && !out.output.contains("SECRET"),
+        "{input}: {}",
+        out.output
+      );
+    }
+    let out = super::view(
+      &json!({"path": "data", "depth": 4}),
+      &d,
+      &aliases,
+      &scratch,
+      &kept,
+    )
+    .await;
+    assert!(out.ok, "{}", out.output);
+    assert!(
+      out.output.contains("identity/  (not read by this thread)")
+        && out.output.contains("config.toml")
+        && !out.output.contains("bundle.key")
+        && !out.output.contains("inner-name"),
+      "{}",
+      out.output
+    );
+    let out = super::view(
+      &json!({"path": "~/elsewhere/config.toml"}),
+      &d,
+      &aliases,
+      &scratch,
+      &kept,
+    )
+    .await;
+    assert!(out.ok && out.output.contains("plain"), "{}", out.output);
+  }
 
   fn png(w: u32, h: u32) -> Vec<u8> {
     let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, |x, _| {

@@ -122,6 +122,9 @@ pub(crate) struct Schedule {
   /// (`stitch event subscribe --answers`, docs/events.md): set only as
   /// the subscription is made, by whoever may make it for that thread.
   pub answers: bool,
+  /// The tool and skill sets of each thread it starts, and what those may
+  /// not go past (design §2.14). Fixed at creation, as `profile` is.
+  pub sets: crate::toolset::Changes,
 }
 
 /// The fields a `set` may change.
@@ -238,6 +241,7 @@ impl Schedule {
         .map(|n| n.min(u32::MAX as u64) as u32),
       profile,
       answers: b("answers") == Some(true),
+      sets: crate::toolset::Changes::read(fields, "toolset"),
     })
   }
 
@@ -1069,11 +1073,14 @@ pub(crate) async fn wake(
     // `self_improve`, off for every other thread, is on for it.
     tools: match &sch.check {
       Some(Check::Builtin(b)) if b == "open-issues" => {
-        vec![crate::toolset::Entry::on("self_improve")]
+        let mut tools = vec![crate::toolset::Entry::on("self_improve")];
+        tools.extend(sch.sets.tools.iter().cloned());
+        tools
       }
-      _ => Vec::new(),
+      _ => sch.sets.tools.clone(),
     },
-    skills: Vec::new(),
+    skills: sch.sets.skills.clone(),
+    ceilings: sch.sets.ceilings.clone(),
     keep,
     // A tainted thread stays out of memory.
     remember: !untrusted,
@@ -1287,7 +1294,27 @@ fn check_process(
       vault.redact(t)
     })))
   };
-  let enabled = rules.mode != "off";
+  // Programs are `shell_run`'s: not for a check a thread without it wrote
+  // (its own wake-up's, or a schedule it made).
+  let enabled = rules.mode != "off"
+    && sch.sets.ceilings.allow_builtin("shell_run")
+    && (!sch.self_wake
+      || (sch.thread.as_ref()).is_some_and(|t| {
+        s.thread_selection(t)
+          .is_ok_and(|sel| sel.builtin_on("shell_run"))
+      }));
+  let starts = {
+    let (node, thread) = (Arc::downgrade(s), thread.cloned());
+    let ceilings = sch.sets.ceilings.clone();
+    crate::otter::Starts(Arc::new(move || {
+      let s = node.upgrade().ok_or("the node is stopping")?;
+      s.check_starts(&ceilings);
+      match &thread {
+        Some(t) => s.program_starts(t).map_err(|e| e.to_string()),
+        None => Ok(()),
+      }
+    }))
+  };
   let config = crate::otter::ProcessConfig {
     rules,
     approver: None,
@@ -1301,6 +1328,7 @@ fn check_process(
     guest_switch: None,
     guest_work: None,
     enabled,
+    starts: Some(starts),
   };
   crate::otter::process::services(
     Some(&config),
@@ -1370,8 +1398,9 @@ pub(crate) async fn run_check(
   // untrusted/tainted contexts stay fail-closed.
   let process = (s.embedded.is_none() && payload.is_none() && app.is_none() && !untrusted)
     .then(|| check_process(s, sch, &place, &dir, thread, read_only, fixer));
+  let kept = crate::sandbox::kept_unattended(&s.data, fixer);
   let out = tokio::task::spawn_blocking(move || {
-    let mut req = crate::otter::language::Request::parse(&input, &dir)?;
+    let mut req = crate::otter::language::Request::parse_kept(&input, &dir, &kept)?;
     if rule.is_some() {
       req.shards = rule;
     }
@@ -1557,6 +1586,15 @@ pub(crate) struct Input {
   pub reports_to: Option<String>,
   #[serde(default)]
   pub all: bool,
+  /// Changes to the sets of the threads it starts, as `spawn` takes them.
+  #[serde(default)]
+  pub toolset: Vec<String>,
+  #[serde(default)]
+  pub skills: Vec<String>,
+  /// What they may not go past, for a schedule made from a thread's shell
+  /// (told by the node, never by what was sent).
+  #[serde(skip)]
+  pub ceilings: crate::toolset::Ceilings,
   /// An event trigger (docs/events.md §2): a topic pattern; with neither
   /// `at` nor `every`, it fires on events alone.
   #[serde(default)]
@@ -1600,6 +1638,18 @@ pub(crate) fn parse_time(s: &str, tz: &TimeZone, now: Timestamp) -> Result<Times
     })
 }
 
+impl Input {
+  /// Refuses the node's own check whose threads get `self_improve` (`wake`),
+  /// for a schedule the user does not make.
+  pub(crate) fn refuse_guarded_check(&self) -> Result<()> {
+    let own = self.check.as_deref().map(str::trim);
+    if own.and_then(|c| c.strip_prefix(BUILTIN)) == Some("open-issues") {
+      return Err(crate::toolset::not_handed_on("self_improve"));
+    }
+    Ok(())
+  }
+}
+
 pub(crate) fn toml_time(t: Timestamp) -> toml::Value {
   toml::Value::Datetime(
     t.to_string()
@@ -1611,6 +1661,15 @@ pub(crate) fn toml_time(t: Timestamp) -> toml::Value {
 /// Acts on schedules: `create`, `list`, `show`, `next`, `pause`, `resume`,
 /// `run_now`, `delete`. The reply, as text.
 pub(crate) async fn act(s: &Arc<Shared>, caller: Caller<'_>, input: Input) -> Result<String> {
+  if !matches!(input.action.as_str(), "create" | "add")
+    && !(input.toolset.is_empty() && input.skills.is_empty())
+  {
+    return Err(Error::Config(
+      "`toolset` and `skills` are for `create`: they are given to the threads a schedule starts, \
+       never to one that exists (the user changes that one's, `stitch thread tools`)"
+        .into(),
+    ));
+  }
   match input.action.as_str() {
     "create" | "add" => create(s, &caller, input).await,
     "list" => Ok(list(s, input.all)),
@@ -1721,6 +1780,21 @@ async fn create(s: &Arc<Shared>, caller: &Caller<'_>, i: Input) -> Result<String
     .clone()
     .filter(|g| !g.trim().is_empty())
     .ok_or_else(|| Error::Config("a schedule needs a goal".into()))?;
+  let sets = crate::toolset::Changes {
+    tools: s.tool_entries(&i.toolset)?,
+    skills: crate::toolset::parse_all(&i.skills)?,
+    // Its threads never have more than the one that makes it.
+    ceilings: match caller {
+      Caller::Thread { id, .. } => s.ceilings_of(id)?,
+      Caller::User { .. } => i.ceilings.clone(),
+    },
+  };
+  if matches!(caller, Caller::Thread { .. }) {
+    if let Some(g) = crate::toolset::enables_guarded(&sets.tools) {
+      return Err(crate::toolset::not_handed_on(g));
+    }
+    i.refuse_guarded_check()?;
+  }
   let tz = match i.tz.as_deref().filter(|t| !t.is_empty()) {
     Some(t) => Some(
       TimeZone::get(t)
@@ -1864,18 +1938,20 @@ async fn create(s: &Arc<Shared>, caller: &Caller<'_>, i: Input) -> Result<String
     max_per_hour: i.max_per_hour,
     profile: profile.clone(),
     answers: false,
+    sets: sets.clone(),
   };
   let next = probe.next_after(now);
   if next.is_none() && when != When::Events {
     return Err(Error::Config(format!("{} never comes", probe.when_said())));
   }
   let described = format!(
-    "schedule \"{name}\" {} on {node} in {}: {}{}{}",
+    "schedule \"{name}\" {} on {node} in {}: {}{}{}{}",
     probe.when_said(),
     place.key(),
     one_line(&goal),
     budget_said(&probe),
-    profile_said(&probe)
+    profile_said(&probe),
+    sets_said(&probe.sets).map_or_else(String::new, |t| format!(" ({t})"))
   );
   // Yolo skips the question: the result says so, so the agent does not
   // tell the user they were asked.
@@ -1960,6 +2036,7 @@ async fn create(s: &Arc<Shared>, caller: &Caller<'_>, i: Input) -> Result<String
   if let Some(p) = &profile {
     draft = draft.field("profile", p.to_toml())?;
   }
+  draft = sets.write(draft, "toolset")?;
   if let Some((n, p)) = &folder {
     let mut f = toml::Table::new();
     f.insert("node".into(), n.as_str().into());
@@ -2307,6 +2384,28 @@ pub(crate) fn mark(s: &Shared) -> u64 {
   h.finish()
 }
 
+/// The sets of the threads a schedule starts, when it says any.
+fn sets_said(sets: &crate::toolset::Changes) -> Option<String> {
+  let list = |l: &[crate::toolset::Entry]| {
+    let l: Vec<String> = l.iter().map(ToString::to_string).collect();
+    l.join(" ")
+  };
+  let mut out = Vec::new();
+  if !sets.tools.is_empty() {
+    out.push(format!("tools: {}", list(&sets.tools)));
+  }
+  if !sets.skills.is_empty() {
+    out.push(format!("skills: {}", list(&sets.skills)));
+  }
+  for c in &sets.ceilings.tools {
+    out.push(format!("never more tools than: {}", list(c)));
+  }
+  for c in &sets.ceilings.skills {
+    out.push(format!("never more skills than: {}", list(c)));
+  }
+  (!out.is_empty()).then(|| out.join("; "))
+}
+
 fn show(s: &Arc<Shared>, id: &str) -> Result<String> {
   let sch = find(s, id)?;
   let mut out = vec![line(s, &sch)];
@@ -2326,6 +2425,9 @@ fn show(s: &Arc<Shared>, id: &str) -> Result<String> {
   }
   if let Some(p) = &sch.profile {
     out.push(format!("profile: {}", p.said()));
+  }
+  if let Some(t) = sets_said(&sch.sets) {
+    out.push(t);
   }
   out.push(format!(
     "threads: {}{}",
@@ -2423,12 +2525,10 @@ fn show(s: &Arc<Shared>, id: &str) -> Result<String> {
 /// An inline check that does not parse or compile is refused when it is
 /// set, not found out at its first firing (where it was taken for a
 /// failing firing, and a self-wake paused itself with its deadline).
-pub(crate) fn compiles(s: &Shared, code: &str) -> Result<()> {
-  let dir = s.data.as_path();
-  let req =
-    crate::otter::language::Request::parse(&json!({ "code": code }), dir).map_err(Error::Config)?;
-  crate::otter::language::effects(&req, dir)
-    .map(|_| ())
+pub(crate) fn compiles(_: &Shared, code: &str) -> Result<()> {
+  // With no file to include or read (`compiles_alone`): nothing asks
+  // before this runs, and a file's text comes back in a diagnostic.
+  crate::otter::language::compiles_alone(code, false)
     .map_err(|e| Error::Config(format!("the check does not compile:\n{e}")))
 }
 
@@ -2592,7 +2692,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         schedule spends while nobody watches), list, show \
         (with its firings and their cost), next, pause, resume, run_now, delete. Its reports \
         are read when the user looks: to have the user told at once, say so in the goal \
-        (\"notify me when …\"), and its thread uses notify. To continue this thread later, \
+        (\"notify me when …\"), and its thread uses notify. toolset and skills set what the threads it starts have (never \
+        more than this thread was allowed). To continue this thread later, \
         use wake_at instead; to have this thread woken by events, subscribe."
         .into(),
       input_schema: json!({
@@ -2610,6 +2711,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
           "model": {"type": "string", "description": "`provider/model` for its threads."},
           "max_steps": {"type": "integer"},
           "read_only": {"type": "boolean"},
+          "toolset": {"type": "array", "items": {"type": "string"}, "description": "create: changes to the tools of the threads it starts, as spawn takes them: `+x` or `-x`, the last one matching a tool deciding; a group, one built-in tool or an MCP server (`[\"-*\", \"+notify\"]`: only notify)."},
+          "skills": {"type": "array", "items": {"type": "string"}, "description": "create: changes to their skills: `-release`, `+mail`."},
           "budget_usd": {"type": "number", "description": "Each firing's budget in money."},
           "budget_tokens": {"type": "integer"},
           "budget_minutes": {"type": "number"},

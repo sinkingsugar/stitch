@@ -36,6 +36,18 @@ function useModels(node: string | null = null): { list: A.ModelList | null; err:
   return { list, err };
 }
 
+/** The reserved models of `node`, by ID (none until read). */
+function useReserved(node: string | null = null): Map<string, A.ReservedModel> {
+  const [list, setList] = useState<A.ReservedModel[]>([]);
+  useEffect(() => {
+    let live = true;
+    setList([]);
+    void A.reservedModels(node).then((x) => { if (live) setList(x); });
+    return () => { live = false; };
+  }, [node]);
+  return new Map(list.map((r) => [r.model, r]));
+}
+
 // ---- speakers and notes in the transcript
 
 /** A reply's header in a room: who said it, with its model and its own thread. */
@@ -168,13 +180,15 @@ function ModelAdder({ onAdd, exclude = [], label = "Add" }: { onAdd: (p: ModelPi
   const [access, setAccess] = useState<ModelPick["access"]>("read-only");
   const [node, setNode] = useState("");
   const { list: m, err } = useModels(node || null);
+  const reserved = useReserved(node || null);
   const list = (m?.models ?? []).filter((x) => !exclude.includes(x));
-  const chosen = model || list[0] || (m || err ? "default" : "");
+  const chosen = model || list.find((x) => !reserved.has(x)) || (m || err ? "default" : "");
+  const held = reserved.get(chosen);
   const nodes = runners.value.filter((r) => r.runs !== false);
   return (
     <div class="madder">
       <select aria-label="Model" value={chosen} onChange={(e) => setModel(e.currentTarget.value)}>
-        {list.map((x) => <option key={x} value={x}>{x}{x === m?.default ? " (default)" : ""}</option>)}
+        {list.map((x) => <option key={x} value={x}>{x}{x === m?.default ? " (default)" : ""}{reserved.has(x) ? " (reserved)" : ""}</option>)}
         <option value="default">default ({node ? `${node}'s default` : "the node's default"})</option>
         <option value="quick">quick ({node ? `${node}'s quick model` : "the quick model"})</option>
       </select>
@@ -190,6 +204,7 @@ function ModelAdder({ onAdd, exclude = [], label = "Add" }: { onAdd: (p: ModelPi
         </select>
       )}
       <button disabled={!chosen} onClick={() => onAdd({ model: chosen, access, node: node || null })}>{label}</button>
+      {held && <span class="warn">{A.reservedTitle(held)}</span>}
       {!m && !err && <span class="meta">loading models{node ? ` on ${node}` : ""}…</span>}
       {err && <span class="warn">{err}</span>}
     </div>
@@ -278,6 +293,7 @@ export function NewRoomDialog() {
 
 function NewRoomForm({ seed }: { seed: RoomSeed }) {
   const { list: m } = useModels();
+  const reserved = useReserved();
   const [pulled, setPulled] = useState(!!seed.from);
   const from = seed.from ?? (pulled ? seed.pullable ?? null : null);
   const [picks, setPicks] = useState<ModelPick[] | null>(null);
@@ -299,10 +315,13 @@ function NewRoomForm({ seed }: { seed: RoomSeed }) {
   // pulling in, two for a new room); read-only.
   useEffect(() => {
     if (!m || picks) return;
-    const seedPicks = (cur: string | null) => setPicks(secondOpinions(cur, m.models, from ? 1 : 2).map((model) => ({ model, access: "read-only" })));
+    const seedPicks = async (cur: string | null) => {
+      const held = (await A.reservedModels()).map((r) => r.model);
+      setPicks((now) => now ?? secondOpinions(cur, m.models, from ? 1 : 2, held).map((model) => ({ model, access: "read-only" })));
+    };
     const fromNode = from ? (allRows().find((r) => r.id === from.id || r.earlier?.includes(from.id))?.node ?? null) : null;
     if (from) A.effectiveModel(from.id, null, null, fromNode).then(seedPicks, () => seedPicks(null));
-    else seedPicks(null);
+    else void seedPicks(null);
   }, [m]);
   const key = place !== undefined ? place : seed.place != null ? placeKey(seed.place) : S.newPlace.value;
   const offered = [...(seed.offer ?? []), ...extra].filter((t) => t.id !== from?.id);
@@ -330,7 +349,7 @@ function NewRoomForm({ seed }: { seed: RoomSeed }) {
         <div class="plist">
           {models.map((p, i) => (
             <div key={p.model + i} class="prow">
-              <span class="pm">{p.model}{p.node ? <span class="meta"> @{p.node}</span> : null}</span>
+              <span class="pm">{p.model}{p.node ? <span class="meta"> @{p.node}</span> : null}{reserved.has(p.model) && <span class="warn" title={A.reservedTitle(reserved.get(p.model)!)}> reserved</span>}</span>
               <select aria-label="What it may do" value={p.access} onChange={(e) => setPicks(models.map((x, j) => (j === i ? { ...x, access: e.currentTarget.value as ModelPick["access"] } : x)))}>
                 <option value="read-only" title="Reads and searches; a write or a command that changes something asks you first">read-only (asks before writing)</option>
                 <option value="writable" title="Works as any thread of the place, under its rules">can write</option>

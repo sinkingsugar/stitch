@@ -1972,13 +1972,9 @@ pub(crate) struct SubscribeInput {
 
 /// A filter that does not compile is refused as it is set, its input any
 /// value (a payload's shape is known only as it comes).
-fn filter_compiles(s: &Shared, code: &str) -> Result<()> {
-  let dir = s.data.as_path();
-  let req =
-    crate::otter::language::Request::parse(&json!({ "code": code, "input_any": true }), dir)
-      .map_err(Error::Config)?;
-  crate::otter::language::effects(&req, dir)
-    .map(|_| ())
+fn filter_compiles(_: &Shared, code: &str) -> Result<()> {
+  // With no file to include or read (`compiles_alone`).
+  crate::otter::language::compiles_alone(code, true)
     .map_err(|e| Error::Config(format!("the filter does not compile:\n{e}")))
 }
 

@@ -6,6 +6,8 @@ import type { Reply } from "./api/Reply";
 import { attention, initLive, refreshLive, setSection } from "./home/state";
 import * as D from "./deltas";
 import { homeView, threads } from "./home/source";
+import * as Spaces from "./spaces/state";
+import { fromTranscript } from "./spaces/logic";
 import { coalesced, debounced } from "./coalesce";
 import { initRuns, replyEvent, loadRuns, runOn, runners, pinned } from "./runs/state";
 import type { Entry, LiveEvent, ThreadItem, TurnStatus } from "./model";
@@ -109,6 +111,9 @@ export const turn = signal<{ phase: Phase; since: number } | null>(null);
 /** Where the open thread's turns stand on the node, as it says when followed
  * and on each change (none: not said yet, or a node from before it). */
 export const turnStatus = signal<TurnStatus | null>(null);
+/** The thread whose turn was running when the connection was lost: its
+ * `Ended` may have gone with it (a node restart). */
+let cutOff: string | null = null;
 /** A new thread being created: its first message, shown pending until the node names the thread. */
 export const creating = signal<{ text: string; images: Staged[]; scopes?: StagedScope[] } | null>(null);
 /** Where the next new thread goes (`PlaceInfo.key`; none: global). */
@@ -152,6 +157,16 @@ export const openScreenStream = (
 export const picks = signal<Record<string, string>>({});
 /** Reads the open thread's transcript again (after a rewind). */
 export const reloadOpen = () => (selected.value ? reload(selected.value) : Promise.resolve());
+/** Opens a shared conversation to read it (design §2.38). */
+export function openShared(space: string, record: string) {
+  goHome("none");
+  Nav.sharing(space, record);
+}
+/** Opens the user's spaces (design §2.38). */
+export function openSpaces() {
+  goHome("none");
+  Nav.managingSpaces();
+}
 /** Closes the open thread (back to the home view). */
 export function goHome(how: "push" | "replace" | "none" = "push") {
   Nav.homing(how);
@@ -168,6 +183,7 @@ export function init(a: Api) {
   api = a;
   initLive(a, { open: (id) => void select(id), answer: (q, allow, always) => answer(q, allow, always) });
   initRuns(a);
+  Spaces.init((r, ms) => a.call(r, ms));
   setAppOpener(async (what) => {
     const r = await a.call({ AppOpen: { what } });
     return typeof r === "object" && "App" in r ? r.App.url : null;
@@ -209,11 +225,13 @@ export function init(a: Api) {
   }
   a.onState((s) => {
     connState.value = s;
+    if (s !== "open" && turn.peek()) cutOff = selected.peek();
     if (s === "open") {
       // Also after a reconnect: what happened meanwhile is read again (with
       // deltas, the node sends the list whole itself).
       if (!deltas) void refresh();
       void readApps();
+      Spaces.onConnected();
       if (selected.value) void reload(selected.value);
     }
   });
@@ -221,6 +239,18 @@ export function init(a: Api) {
   // things go quiet (500 ms, at most 2 s), itself one in flight and one queued.
   effect(() => { void current.value; void atEnd.value; void focused.value; void entries.value; void homeView.value; considerRead(); });
   a.onThreadsChanged(debounced(() => { void refresh(); void refreshLive(); changeTick.value++; }));
+  // A thread another node runs streams nothing here: what it wrote arrives by
+  // sync, so the open transcript is read again when its row moves. Not under a
+  // turn streaming from there (a message typed here): its end reads it.
+  let seen: { id: string; at: string } | null = null;
+  effect(() => {
+    const t = current.value;
+    const here = attention.value?.node;
+    if (!t || !here || t.node === here) { seen = null; return; }
+    const at = `${t.state} ${t.last_step}`;
+    if (seen?.id === t.id && seen.at !== at && !turn.peek()) reloadSoon();
+    seen = { id: t.id, at };
+  });
 }
 
 /** The list's version as last applied (`list` frames, `deltas.ts`). */
@@ -492,6 +522,7 @@ export async function select(id: string, asWas = false, how: "push" | "replace" 
   lastOpen.value = id;
   turn.value = null;
   turnStatus.value = null;
+  cutOff = null;
   speaking.value = null;
   { const r = threads.value.find((x) => x.id === id); room.value = r ? roomOfRow(r) : null; }
   homeView.value = false;
@@ -510,7 +541,7 @@ export async function select(id: string, asWas = false, how: "push" | "replace" 
   }
   unfollow = api.follow(id, (f) => {
     if ("gap" in f) reloadSoon();
-    else if ("turn" in f) { if (selected.value === id) turnStatus.value = f.turn; }
+    else if ("turn" in f) { if (selected.value === id) stands(id, f.turn); }
     else apply(id, f.event);
   });
   return opened;
@@ -601,6 +632,15 @@ export async function reveal(match: (e: Entry) => boolean, route = nav.peek()): 
   return nav.peek() === route && entries.peek().some(match);
 }
 
+/** Where the open thread's turns stand, as the node says. Said after a lost
+ * connection, none running: the turn shown here is over. */
+function stands(id: string, status: TurnStatus) {
+  turnStatus.value = status;
+  if (cutOff !== id) return;
+  cutOff = null;
+  if (turn.value && !status.running && !status.queued) apply(id, "Ended");
+}
+
 export function apply(id: string, e: LiveEvent) {
   if (id !== selected.value) return;
   if (typeof e === "object" && "Compacted" in e) {
@@ -656,6 +696,9 @@ export function apply(id: string, e: LiveEvent) {
     // Taken: it goes after what streamed so far, and what streams next goes
     // after it (a room takes it after the reply being written, design §2.27).
     if (ours) { entries.value = woven; return; }
+    // A teammate's message, or the node asking for an answer to it: a note does not
+    // say who sent it, the transcript does (a turn another node runs is not in it yet).
+    if (fromTranscript(e.Note) && !passing.has(id)) { reloadSoon(); return; }
     // Another client's of files alone: the transcript shows them.
     if (!e.Note.trim()) return;
     // A room's round (design §2.27): a speaker's `[Name · model]` opens its
@@ -690,20 +733,21 @@ async function guarded(f: () => Promise<unknown>) {
 }
 
 const NEW = "new";
-const chatRequest = (thread: string | null, text: string, attachments: Staged[], scopes: StagedScope[] = []) => ({
+const chatRequest = (thread: string | null, text: string, attachments: Staged[], scopes: StagedScope[] = [], spoken = false) => ({
   Chat: {
     thread, text, attachments: attachments.map(attachmentArg), model: picks.value[thread ?? NEW] || null, repo: null, cwd: null, global: true, env: [],
     tools: [], skills: [], place: thread ? null : newPlace.value, memory: null, end_user: null,
-    node: thread ? null : newNode.value, spoken: false, scopes: scopeTargets(scopes),
+    node: thread ? null : newNode.value, spoken, scopes: scopeTargets(scopes),
     ttl_secs: thread ? null : newTtl.value,
   },
 });
 
 /** A message sent from here, shown until the node's transcript has it (its scopes as chips). */
-export const optimistic = (text: string, files: Staged[], scopes: StagedScope[] = []): O.UserEntry => ({
+export const optimistic = (text: string, files: Staged[], scopes: StagedScope[] = [], spoken = false): O.UserEntry => ({
   n: -1, kind: "user", from: null, at: new Date().toISOString(), text,
   images: files.filter((f) => f.type.startsWith("image/")),
   files: files.filter((f) => !f.type.startsWith("image/")),
+  ...(spoken ? { spoken: true } : {}),
   ...(scopes.length ? { scopes: chipsOf(scopes) } : {}),
   pending: true, outgoing: "sending",
 });
@@ -736,7 +780,7 @@ export const resolveOffline = async (node: string | null | "drop") => {
 /** Sends a message to a thread: the open one, or `thread` when the message
  * was submitted there earlier (held back, released after the user moved on):
  * the target is fixed when the user submits, never read at the send. */
-export const send = (text: string, files: Staged[] = [], checked = false, scopes: StagedScope[] = [], thread?: string): Promise<void> =>
+export const send = (text: string, files: Staged[] = [], checked = false, scopes: StagedScope[] = [], thread?: string, spoken = false): Promise<void> =>
   guarded(async () => {
     const cur = current.value;
     const away = !!thread && cur?.id !== thread;
@@ -757,7 +801,7 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
         return;
       }
     }
-    const mine = optimistic(text, files, scopes);
+    const mine = optimistic(text, files, scopes, spoken);
     if (away) outboxes.set(t.id, [...(outboxes.get(t.id) ?? []), mine]);
     else entries.value = [...entries.value, mine];
     const set = (to: O.Outgoing, why?: string) => {
@@ -792,7 +836,7 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
         let shows = first();
         if (shows) apply(t.id, "Started");
         try {
-          await api.stream(chatRequest(t.id, text, files, scopes), (r) => {
+          await api.stream(chatRequest(t.id, text, files, scopes, spoken), (r) => {
             if (typeof r === "object" && "ChatDone" in r && r.ChatDone.stop === "queued") queued = true;
             const ev = replyEvent(r);
             if (!ev || !first()) return;
@@ -808,12 +852,12 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
         }
         return;
       }
-      // Attachments go with a chat turn (`Send` has none): the files are
-      // already in the node's store (`blake3:…`); its turn streams to followers.
-      if (files.length || (picks.value[t.id] && !runningNow(t))) {
+      // Attachments and voice call messages go with a chat turn (`Send` has none):
+      // the files are already in the node's store (`blake3:…`); its turn streams to followers.
+      if (spoken || files.length || (picks.value[t.id] && !runningNow(t))) {
         const sentPick = picks.value[t.id] ?? null;
         set(runningNow(t) ? "queued" : "starting");
-        await api.stream(chatRequest(t.id, text, files, scopes), () => {});
+        await api.stream(chatRequest(t.id, text, files, scopes, spoken), () => {});
         clearPick(t.id, sentPick);
         return;
       }
@@ -853,7 +897,7 @@ const provisionalRow = (id: string, text: string): ThreadItem => {
 
 /** A new thread: `Chat` streams on its own request; the thread is named by
  * its first reply, then followed like any other (its events come as events). */
-export const newThread = (text: string, files: Staged[] = [], scopes: StagedScope[] = []) =>
+export const newThread = (text: string, files: Staged[] = [], scopes: StagedScope[] = [], spoken = false) =>
   guarded(async () => {
     let opened: Promise<void> = Promise.resolve();
     let named: string | null = null;
@@ -866,7 +910,7 @@ export const newThread = (text: string, files: Staged[] = [], scopes: StagedScop
     const at = nav.value;
     const done = () => { if (creating.value?.text === text) creating.value = null; };
     try {
-      await api.stream(chatRequest(null, text, files, scopes), (r) => {
+      await api.stream(chatRequest(null, text, files, scopes, spoken), (r) => {
         if (typeof r === "object" && "ChatDone" in r && r.ChatDone.stop === "queued") queued = true;
         if (typeof r === "object" && "Thread" in r) {
           named = r.Thread;
@@ -880,7 +924,7 @@ export const newThread = (text: string, files: Staged[] = [], scopes: StagedScop
             await select(r.Thread);
             done();
             // The node writes the message with the turn's first step.
-            if (!entries.value.some((x) => x.kind === "user")) entries.value = [{ ...optimistic(text, files, scopes), outgoing: "running" }, ...entries.value];
+            if (!entries.value.some((x) => x.kind === "user")) entries.value = [{ ...optimistic(text, files, scopes, spoken), outgoing: "running" }, ...entries.value];
             if (!turn.value && current.value?.state === "working") turn.value = { phase: "waiting", since: Date.now() };
           });
         }
@@ -934,7 +978,9 @@ export function compactedSaid(c: Compaction): string {
 
 /** Shows what a route says (the browser's back and forward, a reload, a link). */
 export function applyRoute(r: Route) {
-  if (r.kind === "thread") {
+  // A shared conversation is no thread of this node's: none stays open behind it.
+  if (r.kind === "shared" || r.kind === "spaces") goHome("none");
+  else if (r.kind === "thread") {
     if (selected.value !== r.id || homeView.value) void select(r.id, false, "none");
   } else if (!homeView.value || selected.value) goHome("none");
 }

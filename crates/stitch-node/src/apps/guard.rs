@@ -321,7 +321,7 @@ impl Guard {
       ..Default::default()
     };
     if let Some(group) = crate::toolset::group_of(name) {
-      if !sel.group_on(group) {
+      if !sel.builtin_on(name) {
         return self.refused(&format!("{name} (the {group} tools)"));
       }
       return match name {

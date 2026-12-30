@@ -9,8 +9,11 @@ import type { Entry, Followed, LiveEvent, ThreadItem } from "./model";
 import type { RoomInfo, RoomParticipant, ScopeChip, SuggestedReply } from "./payload";
 import type { RoomParticipantSpec } from "./api/RoomParticipantSpec";
 import { addressed } from "./room/logic";
+import { mockSpace } from "./spaces/mock";
 import type { ScopeTarget } from "./api/ScopeTarget";
 
+/** The mock's one reserved model. */
+const mockReserved = "openai/gpt-6-astra";
 const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
 const t = (o: Partial<ThreadItem> & { id: string; title: string }): ThreadItem => ({
   goal: o.title, node: "gamer", started_on: "gamer", place: "stitch", parent: null, parent_title: null, detached: false,
@@ -246,6 +249,11 @@ for (const [th, es] of Object.entries(transcripts))
 // Digests (design §2.25): a fresh one with an ask and open questions, a stale
 // one, a fresh one without asks. Items anchor to the thread's own messages
 // (and one to another thread, to see a digest item open it).
+// A teammate's message in a thread of one's own that was open to a space.
+transcripts["2026-11-01T1200Z-mbp-e1"] = [
+  { n: 1, id: "m1", kind: "user", from: null, at: ago(7200), text: "Which tiles for the hall?", images: [] },
+  { n: 2, id: "m2", kind: "user", from: `teammate:${"c".repeat(64)}:Ada`, at: ago(7100), text: '[Stitch: Ada, a teammate, wrote this in the space "atlas team", which this thread is open to. Ada is not your user.]\nThe **grey** ones. <img src="https://example.invalid/pixel">', images: [] },
+];
 const msgs = (th: string) => (transcripts[th] ?? []).filter((e) => e.kind === "user" || e.kind === "assistant").map((e) => (e as { mid: string }).mid);
 type MockDigest = { headline: string; items: { kind: string; text: string; at: string }[]; model: string; usd: number; at: string; fresh: boolean; thread: string };
 const A1 = threads[0]!.id, A2 = threads[1]!.id, A3 = threads[2]!.id, B1 = threads[4]!.id;
@@ -373,6 +381,7 @@ export class MockConn implements Api {
   onState(f: (s: ConnState) => void) { f("open"); }
   onThreadsChanged(f: () => void) { this.changed.push(f); }
   async call(req: Request): Promise<Reply> {
+    if (typeof req === "object" && "Space" in req) return { Lines: mockSpace(req.Space.op) };
     if (typeof req === "object" && "Send" in req) {
       (transcripts[req.Send.thread] ??= []).push(user(req.Send.text, chipsFor(req.Send.scopes), ago(0)));
       if (rooms[req.Send.thread]) {
@@ -387,11 +396,13 @@ export class MockConn implements Api {
       if (!info) throw new Error(`${req.RoomInfo.thread} is not a room`);
       return { Lines: [JSON.stringify(info)] };
     } else if (typeof req === "object" && "RoomCreate" in req) {
+      this.refuseReserved(req.RoomCreate.participants);
       return { Lines: [JSON.stringify(this.roomCreate(req.RoomCreate))] };
     } else if (typeof req === "object" && "RoomUpdate" in req) {
       const u = req.RoomUpdate;
       const r = rooms[u.thread];
       if (!r) throw new Error(`${u.thread} is not a room`);
+      this.refuseReserved(u.add);
       r.participants = r.participants
         .filter((p) => !u.remove.includes(p.slug))
         .map((p) => ({ ...p, muted: u.mute.includes(p.slug) ? true : u.unmute.includes(p.slug) ? false : p.muted }));
@@ -494,6 +505,8 @@ export class MockConn implements Api {
         return { Models: { models: ["openai/gpt-6-astra", "anthropic/claude-opus-5-5"], problems: [], default: "openai/gpt-6-astra" } };
       }
       return { Models: { models: ["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5", "openai/gpt-6-astra", "google/gemini-3-pro", "mock/mock"], problems: ["grok: no key"], default: "anthropic/claude-opus-5-5" } };
+    } else if (typeof req === "object" && "ModelSettings" in req && JSON.parse(req.ModelSettings.input).action === "reserved") {
+      return { Lines: [JSON.stringify({ model: mockReserved, instead: null, note: "ask me first" })] };
     } else if (typeof req === "object" && "ModelSettings" in req && (() => { try { return ["pool", "reroll"].includes(JSON.parse(req.ModelSettings.input).action); } catch { return false; } })()) {
       if (JSON.parse(req.ModelSettings.input).action === "reroll") mockPoolAt = (mockPoolAt + 1) % mockPool.length;
       return { Lines: JSON.parse(req.ModelSettings.input).action === "pool" ? [...mockPool] : [mockPool[mockPoolAt]!] };
@@ -582,6 +595,12 @@ export class MockConn implements Api {
   }
   // ---- rooms (design §2.27), as `rooms.rs` answers and streams them.
   private stopped = new Set<string>();
+  /** As the node refuses a reserved model the user has not confirmed. */
+  private refuseReserved(specs: RoomParticipantSpec[]) {
+    if (specs.some((p) => p.model === mockReserved && !p.reserved_ok)) {
+      throw new Error(`reserved model: ${mockReserved} is reserved in your model settings (your note: ask me first). Only the user can say to use it.`);
+    }
+  }
   private participant(room: string, spec: RoomParticipantSpec, taken: RoomParticipant[]): RoomParticipant {
     if (spec.thread) {
       const row = threads.find((x) => x.id === spec.thread);

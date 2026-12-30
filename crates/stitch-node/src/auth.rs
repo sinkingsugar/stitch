@@ -92,21 +92,32 @@ fn write_file(
 ) -> Result<()> {
   use std::io::Write;
   let path = file(data, service);
-  let mut tmp = tempfile::NamedTempFile::new_in(data).map_err(Error::io(data.display()))?;
+  // Under a name a sandbox masks (`sandbox::MASKED_LIKE`), never a random
+  // one: the tokens are not read while they are written.
+  let tmp = data.join(format!(
+    "oauth-{}.{}.json.tmp",
+    service.name(),
+    std::process::id()
+  ));
   let bytes = serde_json::to_vec(&FileState {
     keychain,
     credentials: credentials.cloned(),
   })
   .map_err(|_| Error::Config("cannot encode OAuth credentials".into()))?;
-  tmp.write_all(&bytes).map_err(Error::io(path.display()))?;
-  tmp
-    .as_file()
-    .sync_all()
-    .map_err(Error::io(path.display()))?;
-  tmp
-    .persist(&path)
-    .map_err(|e| Error::io(path.display())(e.error))?;
-  Ok(())
+  let written = (|| {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(&tmp)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, &path)
+  })();
+  if written.is_err() {
+    let _ = std::fs::remove_file(&tmp);
+  }
+  written.map_err(Error::io(path.display()))
 }
 fn save(data: &Path, service: Service, credentials: &Credentials, store: Store) -> Result<Store> {
   if store == Store::Keychain {

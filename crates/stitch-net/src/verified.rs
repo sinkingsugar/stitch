@@ -341,8 +341,8 @@ fn scan(
   };
   let max_b64 = MAX_STATEMENT.div_ceil(3) * 4;
   if let Some(home) = state.home() {
-    let mut index = state.index.lock().expect("index lock");
-    index.refresh(&home)?;
+    state.refresh_root(&home, false, None)?;
+    let index = state.index.lock().expect("index lock");
     if !full && index.last_record_row()? < store.cursors.iter().copied().max().unwrap_or(0) {
       // The index was rebuilt: its rows are numbered anew.
       store.cursors.iter_mut().for_each(|c| *c = 0);

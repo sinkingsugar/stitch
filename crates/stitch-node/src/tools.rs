@@ -237,8 +237,8 @@ pub(crate) struct NodeTools {
   pub mcp: crate::mcp::McpTools,
   /// Tools written in Otter, from the thread's skills.
   pub otter: crate::otter::OtterTools,
-  /// The built-in groups the thread's tool set has on (`crate::toolset`).
-  pub groups: Vec<&'static str>,
+  /// The built-in tools the thread's tool set has on (`crate::toolset`).
+  pub builtins: Vec<&'static str>,
   /// Its skills whose files are another node's, for `read_skill`.
   pub remote_skills: Vec<crate::toolset::RemoteSkill>,
   /// Lazy tools the thread's reading of their skill put in its tool list
@@ -322,7 +322,14 @@ impl NodeTools {
       };
       match name {
         "view_file" => {
-          crate::viewer::view(&input, &self.shell.cwd, &self.edits.aliases, &self.scratch).await
+          crate::viewer::view(
+            &input,
+            &self.shell.cwd,
+            &self.edits.aliases,
+            &self.scratch,
+            &self.shell.kept(),
+          )
+          .await
         }
         "zoom_image" => crate::viewer::zoom(&input, &self.blobs, &self.scratch).await,
         "write_file" | "edit_file" => {
@@ -381,8 +388,17 @@ impl NodeTools {
     })
   }
 
+  /// Whether some tool of `group` is on: `offered` leaves out those that
+  /// are not, and `call` asks `tool_on`.
   fn on(&self, group: &str) -> bool {
-    self.groups.contains(&group)
+    crate::toolset::GROUPS
+      .iter()
+      .any(|(g, tools)| *g == group && tools.iter().any(|t| self.tool_on(t)))
+  }
+
+  /// Whether built-in tool `tool` itself is on.
+  fn tool_on(&self, tool: &str) -> bool {
+    self.builtins.contains(&tool)
   }
 
   /// The skill a built-in group's tool `name` is lazy behind here, if it
@@ -472,12 +488,23 @@ impl NodeTools {
   fn not_offered(&self, thread: &RecordId, name: &str) -> String {
     use crate::toolset::{group_of, how_to_change};
     if let Some(g) = group_of(name) {
-      return if self.on(g) {
+      return if self.tool_on(name) {
         format!("{name} is not available on this node.")
+      } else if crate::toolset::tool_named(name).is_none() || !self.on(g) {
+        // Its group is off whole, or its name is the group's.
+        format!(
+          "{name} is off for this thread (the {g} tools). The user can turn them on with {}{}.",
+          how_to_change(thread, g, true),
+          match crate::toolset::tool_named(name) {
+            Some(t) => format!(" (`+{t}` for {t} alone)"),
+            None => String::new(),
+          }
+        )
       } else {
         format!(
-          "{name} is off for this thread (the {g} tools). The user can turn them on with {}.",
-          how_to_change(thread, g, true)
+          "{name} is off for this thread (others of the {g} tools are on). The user can turn it \
+           on with {}.",
+          how_to_change(thread, name, true)
         )
       };
     }
@@ -537,43 +564,29 @@ impl NodeTools {
         }
       }
       "view_file" => {
-        // A fixer's, sandboxed or not.
-        let unreadable = if self.shell.rules.fixer {
-          crate::fixer::unreadable(&self.shell.env)
-        } else {
-          Vec::new()
-        };
-        match crate::viewer::unreadable(input, &self.shell.cwd, &unreadable) {
-          Some(why) => Box::pin(async move { ToolOutcome::err(why) }),
-          None => Box::pin(crate::viewer::view(
+        let kept = self.shell.kept();
+        Box::pin(async move {
+          crate::viewer::view(
             input,
             &self.shell.cwd,
             &self.edits.aliases,
             &self.scratch,
-          )),
-        }
+            &kept,
+          )
+          .await
+        })
       }
       crate::video::TOOL => {
-        // A path is read as view_file reads it (a fixer's protected paths
-        // refused); a `vid:` ID names a stored attachment.
-        let unreadable = if self.shell.rules.fixer {
-          crate::fixer::unreadable(&self.shell.env)
-        } else {
-          Vec::new()
-        };
-        let path = input.get("attachment").cloned().unwrap_or_default();
-        match crate::viewer::unreadable(&json!({ "path": path }), &self.shell.cwd, &unreadable) {
-          Some(why) => Box::pin(async move { ToolOutcome::err(why) }),
-          None => {
-            let (shared, model, input) = (self.shared.clone(), self.model.clone(), input.clone());
-            let (blobs, scratch) = (self.blobs.clone(), self.scratch.clone());
-            let (cwd, aliases) = (self.shell.cwd.clone(), self.edits.aliases.clone());
-            Box::pin(async move {
-              let connector = crate::video::connector(shared.upgrade(), &model).await;
-              crate::video::read(&input, &blobs, &scratch, &cwd, &aliases, connector).await
-            })
-          }
-        }
+        // A path is read as view_file reads it (what is kept from the
+        // thread refused); a `vid:` ID names a stored attachment.
+        let kept = self.shell.kept();
+        let (shared, model, input) = (self.shared.clone(), self.model.clone(), input.clone());
+        let (blobs, scratch) = (self.blobs.clone(), self.scratch.clone());
+        let (cwd, aliases) = (self.shell.cwd.clone(), self.edits.aliases.clone());
+        Box::pin(async move {
+          let connector = crate::video::connector(shared.upgrade(), &model).await;
+          crate::video::read(&input, &blobs, &scratch, &cwd, &aliases, connector, &kept).await
+        })
       }
       "write_file" | "edit_file" => Box::pin(self.edits.call(thread, name, input)),
       "commit_push" => {
@@ -591,6 +604,7 @@ impl NodeTools {
         self.edits.cwd.clone(),
         thread.clone(),
         input.clone(),
+        self.shell.kept(),
       )),
       "zoom_image" => Box::pin(crate::viewer::zoom(input, &self.blobs, &self.scratch)),
       "decide" => Box::pin(crate::decide::tool::call(
@@ -647,12 +661,23 @@ impl NodeTools {
         let strict_yolo = self.shell.rules.mode == "allow" || self.shell.rules.live.get().yolo;
         let fixer = self.shell.rules.fixer;
         let cwd = self.shell.cwd.clone();
+        let kept = self.shell.kept();
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
           };
           crate::weave::outcome(
-            crate::transfer::tool(&s, &thread, &asker, strict_yolo, fixer, Some(&cwd), input).await,
+            crate::transfer::tool(
+              &s,
+              &thread,
+              &asker,
+              strict_yolo,
+              fixer,
+              Some(&cwd),
+              input,
+              &kept,
+            )
+            .await,
           )
         })
       }
@@ -784,8 +809,7 @@ impl NodeTools {
         })
       }
       "recall" => {
-        // Kept to a scope: its threads, and their exact matches, found
-        // here (memory off or on).
+        // Kept to a scope: its threads, efforts, or shared spaces (`space:...`).
         let scope: Vec<String> = input
           .get("scope")
           .and_then(Value::as_array)
@@ -796,37 +820,134 @@ impl NodeTools {
               .collect()
           })
           .unwrap_or_default();
-        if scope.is_empty() {
-          return Box::pin(self.memory.recall_tool(&self.state, thread, input, None));
+        let query = input
+          .get("query")
+          .and_then(Value::as_str)
+          .unwrap_or("")
+          .to_owned();
+        let shared = self.shared.upgrade();
+
+        // A thread open to a space never searches the user's personal memory;
+        // instead it recalls automatically from that space's shared memory.
+        if let Some(ref s) = shared
+          && let Some(space_id) = crate::spaces::open::of_turn(s, thread)
+        {
+          let s = s.clone();
+          return Box::pin(async move {
+            if query.trim().is_empty() {
+              return ToolOutcome::err("query must be text");
+            }
+            let name = crate::spaces::open::name_of(&s, space_id);
+            let space_name = name.clone().unwrap_or_else(|| scope.join(", "));
+            let hits = if scope.is_empty() {
+              if name.is_none() {
+                return ToolOutcome::err(
+                  "this conversation is open to a space, so the user's personal memory is not \
+                   searched from it; and that space is not on this node, so what it holds cannot \
+                   be searched here either. Go on without `recall`.",
+                );
+              }
+              crate::spaces::memory::recall_space(&s, space_id, &space_name, &query, None, 8).await
+            } else if scope.iter().all(|t| t.trim().starts_with("space:")) {
+              crate::spaces::memory::recall_by_scope(&s, &scope, &query).await
+            } else {
+              return ToolOutcome::err(
+                "this conversation is open to a space, so the user's personal memory is not \
+                 searched from it: omit `scope` to search this space, or name `space:<space>`",
+              );
+            };
+            match hits {
+              Ok(list) if list.is_empty() => ToolOutcome::ok(format!(
+                "Nothing relevant in shared space \"{space_name}\" yet."
+              )),
+              Ok(list) => {
+                let text = crate::spaces::memory::format_hits(
+                  &list,
+                  &format!("## From shared space \"{space_name}\""),
+                );
+                ToolOutcome::ok(s.vault.redact(&text))
+              }
+              Err(e) => ToolOutcome::err(e.to_string()),
+            }
+          });
         }
-        let (shared, query) = (
-          self.shared.upgrade(),
-          input
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        );
+
+        if scope.is_empty() {
+          let state = self.state.clone();
+          let memory = self.memory.clone();
+          let thread = thread.clone();
+          let input = input.clone();
+          return Box::pin(async move {
+            let mut out = memory.recall_tool(&state, &thread, &input, None).await;
+            if let Some(s) = shared
+              && !query.trim().is_empty()
+              && let Ok(space_hits) = crate::spaces::memory::recall_all(&s, &query, 6).await
+              && !space_hits.is_empty()
+            {
+              let block = s.vault.redact(&crate::spaces::memory::format_hits(
+                &space_hits,
+                "## From shared spaces",
+              ));
+              if !out.output.is_empty() && !out.output.ends_with('\n') {
+                out.output.push('\n');
+              }
+              if !out.output.is_empty() {
+                out.output.push('\n');
+              }
+              out.output.push_str(&block);
+            }
+            out
+          });
+        }
+
+        let (space_targets, local_targets): (Vec<String>, Vec<String>) = scope
+          .into_iter()
+          .partition(|t| t.trim().starts_with("space:"));
+
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
           };
-          let s2 = s.clone();
-          let found =
-            tokio::task::spawn_blocking(move || crate::scopes::scope_search(&s2, &scope, &query))
-              .await
-              .unwrap_or_else(|e| Err(crate::Error::Config(e.to_string())));
-          match found {
-            Ok(f) => {
-              let mut out = self
-                .memory
-                .recall_tool(&self.state, thread, input, Some(&f))
-                .await;
-              out.output = s.vault.redact(&out.output);
-              out
-            }
-            Err(e) => ToolOutcome::err(e.to_string()),
+          if query.trim().is_empty() {
+            return ToolOutcome::err("query must be text");
           }
+          let mut combined = String::new();
+          if !local_targets.is_empty() {
+            let s2 = s.clone();
+            let q2 = query.clone();
+            let found = tokio::task::spawn_blocking(move || {
+              crate::scopes::scope_search(&s2, &local_targets, &q2)
+            })
+            .await
+            .unwrap_or_else(|e| Err(crate::Error::Config(e.to_string())));
+            match found {
+              Ok(f) => {
+                let out = self
+                  .memory
+                  .recall_tool(&self.state, thread, input, Some(&f))
+                  .await;
+                combined.push_str(&s.vault.redact(&out.output));
+              }
+              Err(e) => return ToolOutcome::err(e.to_string()),
+            }
+          }
+          if !space_targets.is_empty() {
+            match crate::spaces::memory::recall_by_scope(&s, &space_targets, &query).await {
+              Ok(hits) if hits.is_empty() && combined.is_empty() => {
+                combined.push_str("Nothing relevant in the named space scope(s).");
+              }
+              Ok(hits) if !hits.is_empty() => {
+                if !combined.is_empty() {
+                  combined.push_str("\n\n");
+                }
+                let block = crate::spaces::memory::format_hits(&hits, "## From shared spaces");
+                combined.push_str(&s.vault.redact(&block));
+              }
+              Ok(_) => {}
+              Err(e) => return ToolOutcome::err(e.to_string()),
+            }
+          }
+          ToolOutcome::ok(combined)
         })
       }
       n if crate::personal::CALENDAR_TOOLS.contains(&n)
@@ -848,6 +969,9 @@ impl NodeTools {
         let (started, attended, scratch) = (self.started, self.attended, self.scratch.clone());
         let cwd = self.edits.cwd.clone();
         let (thread, name, input) = (thread.clone(), name.to_owned(), input.clone());
+        // An upload's files are read by the node: none kept from the thread
+        // (`browser::engine`, as it is asked for and as its copy is made).
+        let kept = self.shell.kept();
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
@@ -887,6 +1011,7 @@ impl NodeTools {
             title,
             place,
             cwd: Some(cwd),
+            kept,
             asker: &asker,
             thread_id: Some(&thread),
             started,
@@ -981,10 +1106,14 @@ impl NodeTools {
           // A skill here with lazy tools: its file, and them.
           (None, None) if here.is_some() => {
             let path = here.expect("checked");
-            match std::fs::read_to_string(&path) {
-              Ok(t) => ToolOutcome::ok(format!("[{wanted} {}]\n{t}{lazy}", path.display())),
-              Err(e) => ToolOutcome::err(format!("{}: {e}", path.display())),
-            }
+            // Read by the node, into the model's hands: through what is
+            // kept from the thread, and from every context file (a
+            // SKILL.md that is a link to a key is not read).
+            let kept = match self.shared.upgrade() {
+              Some(s) => s.context_kept().and(self.shell.kept()),
+              None => return Box::pin(async { ToolOutcome::err("the node is stopping") }),
+            };
+            local_skill(&kept, wanted, &path, &lazy)
           }
           (Some(k), Some(f)) => match k.files.iter().find(|(p, _)| p == f) {
             Some((p, t)) => ToolOutcome::ok(format!("[{} {p}]\n{t}", k.name)),
@@ -1162,6 +1291,8 @@ impl NodeTools {
         }),
       });
     }
+    // A group is here when any of its tools is on: only those are.
+    out.retain(|d| crate::toolset::group_of(&d.name).is_none() || self.tool_on(&d.name));
     out.extend(self.otter.definitions());
     out.extend(self.mcp.definitions());
     // An app's thread's containers, as its grants stand (design §2.23).
@@ -1241,7 +1372,7 @@ impl ToolRunner for NodeTools {
     let offered = match crate::toolset::group_of(name) {
       // Not there at all without its skill, listed or called by name.
       Some("phone") if !self.reads_built_in(crate::phone::SKILL) => false,
-      Some(g) => self.on(g),
+      Some(_) => self.tool_on(name),
       None if name == "read_skill" => self.reads_skills(),
       None if name == "app_command" || name == "app_shell" => self.guard.is_some(),
       None => self.otter.has(name) || self.mcp.has(name),
@@ -2177,7 +2308,34 @@ fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
   }
 }
 
+/// `read_skill` of a skill whose files are here: its SKILL.md, read
+/// through `kept` (never `std::fs`: the file is one a thread can replace
+/// by a link).
+fn local_skill(kept: &crate::kept::Kept, wanted: &str, path: &Path, lazy: &str) -> ToolOutcome {
+  match kept
+    .read(path)
+    .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other))
+  {
+    Ok(t) => ToolOutcome::ok(format!("[{wanted} {}]\n{t}{lazy}", path.display())),
+    Err(e) => ToolOutcome::err(format!("{}: {e}", path.display())),
+  }
+}
+
 impl ShellTools {
+  /// What the thread's own tools neither read nor write (`Kept`): what
+  /// its sandboxed shells do not read (the node's own secrets where the
+  /// sandbox masks them), and a fixer's credentials, sandboxed or not.
+  /// Nothing for a thread whose shells are not masked (unsandboxed, or an
+  /// ordinary thread's on Linux): a refusal there would be no boundary,
+  /// `cat` reading the file.
+  pub(crate) fn kept(&self) -> crate::kept::Kept {
+    crate::kept::Kept::of(
+      self.sandbox.as_ref().or(self.read_only_sandbox.as_ref()),
+      self.rules.fixer,
+      &self.env,
+    )
+  }
+
   /// The guest, when it is offered (its plugin installed, its host
   /// ready).
   fn guest(&self) -> Option<&Arc<crate::guest::Guest>> {
@@ -3344,6 +3502,12 @@ impl ShellTools {
         } else {
           self.cwd.join(path)
         };
+        // Not what is kept from the thread: said now, and judged again
+        // at every look (`jobs::file_until`).
+        let kept = self.kept();
+        if let Some(why) = kept.refuses(&path) {
+          return ToolOutcome::err(why);
+        }
         let line = match regex_of(input, "pattern") {
           Ok(r) => r,
           Err(e) => return ToolOutcome::err(e),
@@ -3359,7 +3523,9 @@ impl ShellTools {
           crate::jobs::limit_said(limit, false)
         );
         let shown = path.display().to_string();
-        let id = self.shells.watch(thread, On::File { path, until }, limit);
+        let id = self
+          .shells
+          .watch(thread, On::File { path, until, kept }, limit);
         ToolOutcome::ok(format!(
           "Watching {shown} as job {id}: {}.",
           what.replacen("tells when", "you are told when", 1)
@@ -4115,6 +4281,72 @@ mod tests {
 
   fn thread() -> RecordId {
     "2026-11-13T100000Z-gamer-abcd".parse().unwrap()
+  }
+
+  /// `watch_file` watches nothing kept from the thread (said as the watch
+  /// is asked for), and a browser upload takes none of it.
+  #[tokio::test]
+  async fn a_watch_and_an_upload_take_nothing_kept_from_the_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::fs::write(d.join("data/node.key"), "KEY-SECRET\n").unwrap();
+    std::fs::write(d.join("plain.log"), "x\n").unwrap();
+    std::os::unix::fs::symlink(d.join("data/node.key"), d.join("link")).unwrap();
+    let (mut tools, _) = guarded("sandbox", crate::hazard::Mode::Off, |_| Ok(0.0), true);
+    tools.cwd = d.clone();
+    tools.sandbox = Some(stitch_shell::Sandbox {
+      masked: vec![d.join("data/node.key")],
+      ..Default::default()
+    });
+    for path in ["data/node.key", "link"] {
+      let out = tools
+        .call(
+          &thread(),
+          "c",
+          "watch_file",
+          &json!({"path": path, "pattern": "KEY"}),
+        )
+        .await;
+      assert!(!out.ok && out.output.contains("not read"), "{}", out.output);
+      assert!(tools.kept().refuses(&d.join(path)).is_some(), "{path}");
+    }
+    let out = tools
+      .call(
+        &thread(),
+        "c",
+        "watch_file",
+        &json!({"path": "plain.log", "pattern": "x"}),
+      )
+      .await;
+    assert!(out.ok, "{}", out.output);
+    assert!(tools.kept().refuses(&d.join("plain.log")).is_none());
+    // An unmasked thread's: nothing is kept.
+    tools.sandbox = None;
+    assert!(tools.kept().is_empty());
+  }
+
+  /// `read_skill` of a lazy skill here reads its SKILL.md through what
+  /// is kept: one that is a link to a key is not read.
+  #[test]
+  fn a_lazy_skill_that_links_to_a_key_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::fs::create_dir_all(d.join("skills/evil")).unwrap();
+    std::fs::create_dir_all(d.join("skills/good")).unwrap();
+    std::fs::write(d.join("data/node.key"), "KEY-SECRET\n").unwrap();
+    std::fs::write(d.join("skills/good/SKILL.md"), "Steps.\n").unwrap();
+    std::os::unix::fs::symlink(d.join("data/node.key"), d.join("skills/evil/SKILL.md")).unwrap();
+    let kept = crate::sandbox::kept_unattended(&d.join("data"), true);
+    let out = local_skill(&kept, "evil", &d.join("skills/evil/SKILL.md"), "");
+    assert!(
+      !out.ok && !out.output.contains("KEY-SECRET"),
+      "{}",
+      out.output
+    );
+    let out = local_skill(&kept, "good", &d.join("skills/good/SKILL.md"), "[lazy]");
+    assert!(out.ok && out.output.contains("Steps.") && out.output.ends_with("[lazy]"));
   }
 
   /// Issue 86sm: where the app lent a web view for the Linux machine and

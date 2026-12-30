@@ -906,6 +906,9 @@ pub(crate) struct Said {
   pub by_owner: Option<String>,
   /// How the room stood when its round was decided to run here (`host`).
   pub stand: Option<Stand>,
+  /// A teammate's message, from the space the room is open to: the event
+  /// it is kept as (`spaces::say`), and nothing else of the above.
+  pub teammate: Option<Event>,
 }
 
 fn ctx_of<'a>(s: &'a Shared, root: &'a stitch_store::RecordRoot) -> ChatContext<'a> {
@@ -922,26 +925,27 @@ fn ctx_of<'a>(s: &'a Shared, root: &'a stitch_store::RecordRoot) -> ChatContext<
 /// with the event that says so (`ROUND_EVENT`), then its claim.
 async fn write_said(s: &Arc<Shared>, room: &RecordId, said: Vec<Said>) -> Result<()> {
   let node = s.state().node.clone();
+  let open = crate::spaces::open::now(s, room);
   let drafts = said
     .iter()
+    .filter(|m| m.teammate.is_none())
     .map(|m| MsgDraft {
       role: Role::User,
       from: m.from.clone().unwrap_or_else(|| format!("user@{node}")),
       model: None,
       parts: user_parts(m),
+      open: open.clone(),
     })
     .collect();
+  let mut events: Vec<Event> = said.iter().filter_map(|m| m.teammate.clone()).collect();
   let rounds: Vec<RecordId> = said.into_iter().filter_map(|m| m.round).collect();
-  let events = rounds
-    .iter()
-    .map(|a| {
-      Event::Other(json!({
-        "t": ROUND_EVENT,
-        "at": jiff::Timestamp::now().to_string(),
-        "assignment": a.to_string(),
-      }))
-    })
-    .collect();
+  events.extend(rounds.iter().map(|a| {
+    Event::Other(json!({
+      "t": ROUND_EVENT,
+      "at": jiff::Timestamp::now().to_string(),
+      "assignment": a.to_string(),
+    }))
+  }));
   write_and(s, room, drafts, events).await?;
   let (root, _) = s.thread_place(room)?;
   for a in rounds {
@@ -972,15 +976,7 @@ async fn write_and(
     msgs
       .into_iter()
       .enumerate()
-      .map(|(i, d)| Msg {
-        id: format!("m{}", n + 1 + i),
-        at: jiff::Timestamp::now(),
-        role: d.role,
-        from: Some(d.from),
-        model: d.model,
-        parts: d.parts,
-        native: None,
-      })
+      .map(|(i, d)| d.at(n + 1 + i))
       .collect()
   };
   let ids = chat::append_messages_and(&ctx, room, build, then)?;
@@ -993,6 +989,50 @@ struct MsgDraft {
   from: String,
   model: Option<String>,
   parts: Vec<Part>,
+  /// The space it was written in the open to (`spaces::open::mark`): a
+  /// participant's reply as its own turn was, whichever node ran it.
+  open: Option<String>,
+}
+
+impl MsgDraft {
+  /// The message, as the room's `n`th.
+  fn at(self, n: usize) -> (Msg, Option<String>) {
+    let m = Msg {
+      id: format!("m{n}"),
+      at: jiff::Timestamp::now(),
+      role: self.role,
+      from: Some(self.from),
+      model: self.model,
+      parts: self.parts,
+      native: None,
+    };
+    (m, self.open)
+  }
+}
+
+/// The space a participant's turn on the relay of `room` up to `upto` was in
+/// the open to: only when all it wrote in that turn says so, so that a turn
+/// that could recall, or an older build's, leaves its reply out of it.
+fn turn_open(s: &Arc<Shared>, thread: &RecordId, room: &RecordId, upto: &str) -> Option<String> {
+  let mut open = None;
+  let mut begun = false;
+  for t in crate::fork::lineage(s, thread) {
+    let Ok((root, _)) = s.thread_place(&t) else {
+      continue;
+    };
+    let events = chat::thread_events(&ctx_of(s, &root), &t).ok()?;
+    let marked = crate::spaces::open::marked(&events);
+    for e in &events {
+      let Event::Msg(m) = e else { continue };
+      if relay_at(std::slice::from_ref(m), room, upto).is_some() {
+        begun = true;
+        open = Some(marked.get(&m.id)?.clone());
+      } else if begun && marked.get(&m.id) != open.as_ref() {
+        return None;
+      }
+    }
+  }
+  open
 }
 
 fn user_parts(said: &Said) -> Vec<Part> {
@@ -1172,7 +1212,7 @@ async fn catch_up(s: &Arc<Shared>, room: &RecordId) {
 /// Writes a message no round answers, as the room's only writer: `false`,
 /// not written, while a round runs. One typed meanwhile waits for it, and
 /// has its round after.
-async fn write_unanswered(s: &Arc<Shared>, room: &RecordId, said: Said) -> Result<bool> {
+pub(crate) async fn write_unanswered(s: &Arc<Shared>, room: &RecordId, said: Said) -> Result<bool> {
   let run = Arc::new(Run::new(chat::Steer::open(), None));
   {
     let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
@@ -1868,7 +1908,10 @@ pub(crate) fn delta(
     }
     let label = match (m.role, &speaker) {
       (Role::User, _) if seed => "Stitch".to_owned(),
-      (Role::User, _) => "User".to_owned(),
+      (Role::User, _) => match crate::spaces::say::teammate(m) {
+        Some((_, name)) => format!("{name}, a teammate"),
+        None => "User".to_owned(),
+      },
       (_, Some((slug, _))) => {
         let name = members
           .iter()
@@ -2121,6 +2164,7 @@ async fn speak_inner(
     from: speaker_from(&member.slug, &outcome.thread),
     model: Some(model.clone()),
     parts,
+    open: turn_open(s, &member.thread, room, &d.upto),
   };
   match &owed {
     // Written with what settles it, unless `settle` wrote it already.
@@ -2239,8 +2283,14 @@ pub(crate) fn room_of(s: &Shared, thread: &RecordId) -> Option<(RecordId, String
 /// others are relayed it at their next turn; its author is not (it is its
 /// own, by thread). In a sequential room with `hop_cap > 0`, `@mentions` of
 /// other participants start (or queue onto a running round) a bounded handoff
-/// round. A pass or nothing said writes nothing.
-pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg]) {
+/// round. A pass or nothing said writes nothing. `open`: the space that turn
+/// was in the open to.
+pub(crate) async fn post_reply(
+  s: &Arc<Shared>,
+  thread: &RecordId,
+  turn: &[Msg],
+  open: Option<String>,
+) {
   let Some((room, slug)) = room_of(s, thread) else {
     return;
   };
@@ -2261,6 +2311,7 @@ pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg])
       from: speaker_from(&slug, thread),
       model: Some(model),
       parts,
+      open,
     }],
   )
   .await;
@@ -2552,22 +2603,7 @@ async fn pay(
     let paid = vec![o.paid(how)];
     match reply {
       Some(d) => {
-        chat::append_messages_and(
-          &ctx,
-          room,
-          |n| {
-            vec![Msg {
-              id: format!("m{}", n + 1),
-              at: jiff::Timestamp::now(),
-              role: d.role,
-              from: Some(d.from),
-              model: d.model,
-              parts: d.parts,
-              native: None,
-            }]
-          },
-          paid,
-        )?;
+        chat::append_messages_and(&ctx, room, |n| vec![d.at(n + 1)], paid)?;
       }
       None => chat::append_events(&ctx, room, paid)?,
     }
@@ -2672,6 +2708,7 @@ pub(crate) async fn settle(s: &Arc<Shared>, room: &RecordId, fetch: bool) {
           from: speaker_from(&o.slug, &thread),
           model: Some(model),
           parts,
+          open: turn_open(s, &o.thread, room, &o.upto),
         };
         let paid = pay(s, room, &o, Some(draft), "replied").await;
         if matches!(paid, Ok(true)) {
@@ -3084,6 +3121,7 @@ async fn turn_here(
     limits.usd = Some(left.max(0.0));
   }
   let mut fetched = false;
+  let turn = crate::spaces::open::turn(s, &thread, Some(room));
   loop {
     let input = ChatInput {
       thread: Some(thread.clone()),
@@ -3107,6 +3145,7 @@ async fn turn_here(
       room_turn: Some(part.clone()),
       window: crate::window::known(s, &format!("{provider_name}/{model}")),
       ttl_secs: None,
+      open: turn.open(),
     };
     let key = thread.to_string();
     let ctx = ctx_of(s, &root);
@@ -4020,6 +4059,7 @@ pub(crate) fn take_round(
       round: Some(a.clone()),
       by_owner: (record.field_bool("by_owner") == Some(true)).then_some(typed_on),
       stand: None,
+      teammate: None,
     };
     // Followed through the room's feed: what is told to a chat alone goes
     // nowhere, but `chat` waits, as for one, for a round that takes it.
@@ -4348,6 +4388,59 @@ fn with_folder(draft: Draft, folder: Option<&Value>) -> Result<Draft> {
   Ok(draft.field("folder", toml::Value::Table(t))?)
 }
 
+/// The model a participant is asked on and the node named to run it
+/// (`node`, else `model@node`).
+fn asked_model(spec: &RoomParticipantSpec) -> (&str, Option<String>) {
+  let asked = spec.model.as_deref().unwrap_or("default");
+  let (asked, at) = match asked.rsplit_once('@') {
+    Some((m, n)) if !n.is_empty() && !n.contains('/') => (m, Some(n.to_owned())),
+    _ => (asked, None),
+  };
+  (asked, spec.node.clone().filter(|n| !n.is_empty()).or(at))
+}
+
+/// Refuses participants on models the user's settings reserve (design
+/// §2.7) that they have not confirmed, before anything is written: a
+/// picker lists such a model beside the one meant (an API key's route
+/// beside a plan's), and a room then runs on it turn after turn. The
+/// aliases are the user's own choice, and a thread joins as it is.
+async fn confirmed(
+  s: &Arc<Shared>,
+  place: &crate::place::Place,
+  specs: &[RoomParticipantSpec],
+) -> Result<()> {
+  let settings = crate::modelset::settings(s);
+  let mut found: Vec<crate::modelset::Reserved> = Vec::new();
+  for spec in specs {
+    if spec.reserved_ok || spec.thread.as_deref().is_some_and(|t| !t.is_empty()) {
+      continue;
+    }
+    let (asked, node) = asked_model(spec);
+    if crate::modelset::ALIASES.contains(&asked) {
+      continue;
+    }
+    let here = node.as_deref().is_none_or(|n| n == s.state().node.as_str());
+    let full = if here {
+      crate::modelset::named(s, Some(place), Some(asked)).await
+    } else {
+      asked.to_owned()
+    };
+    if !crate::modelset::reserved(&settings, &full) || found.iter().any(|r| r.model == full) {
+      continue;
+    }
+    // A node that cannot list its models: no other route is told.
+    let models = crate::node::models_of(s, node.as_deref())
+      .await
+      .map(|(m, _, _)| m)
+      .unwrap_or_default();
+    found.extend(crate::modelset::reservation(&settings, &models, &full));
+  }
+  if found.is_empty() {
+    return Ok(());
+  }
+  Err(Error::Config(crate::modelset::reserved_refusal(&found)))
+}
+
 /// A participant as asked: a model (`provider/model`, `default`, `quick`,
 /// with `@node` to run it there) or an existing thread.
 #[allow(clippy::too_many_arguments)]
@@ -4405,12 +4498,7 @@ async fn add_member(
       muted: false,
     });
   }
-  let asked = spec.model.as_deref().unwrap_or("default");
-  let (asked, at) = match asked.rsplit_once('@') {
-    Some((m, n)) if !n.is_empty() && !n.contains('/') => (m, Some(n.to_owned())),
-    _ => (asked, None),
-  };
-  let node = spec.node.clone().filter(|n| !n.is_empty()).or(at);
+  let (asked, node) = asked_model(spec);
   let remote = node.as_deref().filter(|n| *n != s.state().node.as_str());
   // A remote participant with an alias (`default`, `quick`) keeps the alias so
   // it resolves on that node (not against this node's `config.toml`); ask that
@@ -4568,6 +4656,7 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
   }
   let scope = crate::scopes::scoped(s, &targets).await?;
   let (root, place, folder) = place_for(s, from.as_ref(), c.place.as_deref())?;
+  confirmed(s, &place, &c.participants).await?;
   let given = c.title.clone().filter(|t| !t.trim().is_empty());
   let title = given.clone().unwrap_or_else(|| match &from_title {
     Some(t) => format!("{t} · room"),
@@ -4603,6 +4692,7 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
         node: None,
         tools: true,
         read_only: true,
+        reserved_ok: false,
       };
       let mut m = add_member(
         s,
@@ -4679,6 +4769,7 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
         from: SEED_FROM.into(),
         model: None,
         parts: vec![Part::Text { text }, sc.part()],
+        open: None,
       }],
     )
     .await?;
@@ -4688,7 +4779,7 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
 
 /// Copies `from_room`'s roster and policy onto a newly forked or compacted
 /// room `to_room`, spawning fresh participant threads matching each member's
-/// model, mode, tools/skills, node pin and muted state.
+/// model, mode, tools/skills (`under` more ceilings), node pin and muted state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clone_room_state(
   s: &Arc<Shared>,
@@ -4700,6 +4791,7 @@ pub(crate) fn clone_room_state(
   folder: Option<&Value>,
   fresh_system: bool,
   room_taint: &[crate::profile::Profile],
+  under: &crate::toolset::Ceilings,
 ) -> Result<()> {
   let (src_members, pol) = {
     let index = s.state().index.lock().expect("index lock");
@@ -4708,7 +4800,7 @@ pub(crate) fn clone_room_state(
   let mut new_members = Vec::with_capacity(src_members.len());
   for m in src_members {
     let src = crate::fork::current(s, &m.thread);
-    let (model, no_tools, read_only, guest, tools, skills) = {
+    let (model, no_tools, read_only, guest, sets) = {
       let index = s.state().index.lock().expect("index lock");
       let rec = index.record(&src)?;
       let model = crate::meta::thread_model(&index, &src).unwrap_or_else(|| "default".into());
@@ -4719,8 +4811,9 @@ pub(crate) fn clone_room_state(
         == Some(false);
       let read_only = crate::meta::successor_read_only(&index, &src);
       let guest = crate::meta::guest_on(&index, &src);
-      let (tools, skills) = crate::toolset::thread_changes(&index, &src);
-      (model, no_tools, read_only, guest, tools, skills)
+      let mut sets = crate::toolset::changes(&index, &src)?;
+      sets.ceilings = sets.ceilings.and(under.clone());
+      (model, no_tools, read_only, guest, sets)
     };
     let runner = crate::weave::pinned_elsewhere(s, &src).or_else(|| {
       (!crate::meta::can_run_programs())
@@ -4802,16 +4895,7 @@ pub(crate) fn clone_room_state(
     crate::profile::inherit(s, root, &id, room_taint)?;
     root.publish_record(&record)?;
     s.state().index.lock().expect("index lock").refresh(root)?;
-    if !tools.is_empty() || !skills.is_empty() {
-      crate::toolset::write_changes(
-        root,
-        &s.state().index,
-        &s.state().node,
-        &id,
-        &tools,
-        &skills,
-      )?;
-    }
+    crate::toolset::write_changes(root, &s.state().index, &s.state().node, &id, &sets)?;
     // Out of memory, recalling: the room is what memory observes.
     s.memory.switch(s.state(), root, &id, false, true)?;
     if let Some(n) = runner {
@@ -4941,6 +5025,7 @@ pub(crate) async fn update(s: &Arc<Shared>, room: &RecordId, u: Update) -> Resul
       )));
     }
     let (root, place) = s.thread_place(room)?;
+    confirmed(s, &place, &u.add).await?;
     let folder = s
       .state()
       .index
@@ -5058,6 +5143,16 @@ mod tests {
     };
     let old = publish(None);
     let member = publish(None);
+    // The member's ceilings, and those of whoever asks for the clone.
+    let ceiling = |e: &str| crate::toolset::Ceilings {
+      tools: vec![vec![crate::toolset::Entry::off(e)]],
+      skills: Vec::new(),
+    };
+    let sets = crate::toolset::Changes {
+      ceilings: ceiling("shell"),
+      ..Default::default()
+    };
+    crate::toolset::write_changes(&root, &state.index, &state.node, &member, &sets).unwrap();
     save_roster(
       s,
       &old,
@@ -5093,9 +5188,13 @@ mod tests {
       None,
       false,
       &snapshot,
+      &ceiling("web"),
     )
     .unwrap();
     let cloned = roster(&state.index.lock().unwrap(), &next);
+    let held = s.ceilings_of(&cloned[0].thread).unwrap();
+    assert!(!held.allow_builtin("shell_run") && !held.allow_builtin("browse_web"));
+    assert!(held.allow_builtin("notify"));
     assert_eq!(read(&cloned[0].thread), snapshot);
     node.stop().await.unwrap();
   }

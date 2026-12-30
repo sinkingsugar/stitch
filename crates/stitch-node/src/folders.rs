@@ -512,8 +512,17 @@ pub struct Ignore {
 
 impl Ignore {
   pub fn of(dir: &Path) -> Ignore {
+    Ignore::of_kept(dir, &crate::kept::Kept::default())
+  }
+
+  /// `of`, nothing of `kept` read as the list of what to ignore.
+  pub(crate) fn of_kept(dir: &Path, kept: &crate::kept::Kept) -> Ignore {
     let mut patterns: Vec<String> = IGNORED.iter().map(|p| (*p).to_owned()).collect();
-    if let Ok(text) = std::fs::read_to_string(dir.join(".stitch").join("ignore")) {
+    if let Some(text) = kept
+      .read(&dir.join(".stitch").join("ignore"))
+      .ok()
+      .and_then(|b| String::from_utf8(b).ok())
+    {
       patterns.extend(
         text
           .lines()
@@ -1048,20 +1057,29 @@ pub fn copy_dir(data: &Path, key: &str) -> PathBuf {
 /// Where a folder's files are on this node: the folder, or a phone's copy;
 /// `None` where it is not, or no longer a folder (folded into a project).
 pub(crate) fn location(s: &Shared, key: &str) -> Option<PathBuf> {
+  if let Some(origin) = workdir_of(key) {
+    return Some(s.data.join(crate::node::THREAD_FOLDERS).join(origin)).filter(|d| d.is_dir());
+  }
+  location_in(s, key, &s.places())
+}
+
+/// Like [`location`], reusing an already-loaded [`crate::place::Places`].
+pub(crate) fn location_in(s: &Shared, key: &str, places: &crate::place::Places) -> Option<PathBuf> {
   // A working folder is in the data directory, phones' too; only where
   // a turn on its thread made it (`turn`), so a node holds what it does
   // not use as records alone.
   if let Some(origin) = workdir_of(key) {
     return Some(s.data.join(crate::node::THREAD_FOLDERS).join(origin)).filter(|d| d.is_dir());
   }
-  let places = s.places();
   if places.folders.project(key).is_some() {
     return None;
   }
   if let Some(d) = places.folders.dir(key, s.state().node.as_str()) {
     return Some(d);
   }
-  keeps_copies().then(|| copy_dir(&s.data, key))
+  let local =
+    crate::place::managed_folder(key).is_some_and(|(node, _)| node == s.state().node.as_str());
+  (keeps_copies() || local).then(|| copy_dir(&s.data, key))
 }
 
 /// The folders that are places: those with threads; and the working

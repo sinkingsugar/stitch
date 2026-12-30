@@ -199,6 +199,7 @@ fn a_room_pulled_out_of_a_chat_reads_with_speakers_and_scopes_in_the_app() {
       node: None,
       tools: true,
       read_only: true,
+      reserved_ok: false,
     }],
     Vec::new(),
     None,
@@ -273,6 +274,7 @@ fn a_room_pulled_out_of_a_chat_reads_with_speakers_and_scopes_in_the_app() {
     node: None,
     tools,
     read_only,
+    reserved_ok: false,
   };
   let grown = wait(stitch.room_update(
     room.room.clone(),
