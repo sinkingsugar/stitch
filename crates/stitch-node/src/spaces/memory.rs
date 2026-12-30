@@ -34,8 +34,15 @@ const EMBED_BATCH: usize = 48;
 const MAX_HITS: usize = 8;
 /// Maximum snippet characters per hit.
 const SNIPPET_MAX: usize = 360;
-/// Current encoder tag stored alongside cached vectors.
-const ENCODER_TAG: &str = "embeddinggemma-2";
+/// Current encoder tag stored alongside cached vectors (binds both model and
+/// centering artifact so any change invalidates stale vectors).
+fn encoder_tag() -> String {
+  format!(
+    "{}|{:016x}",
+    stitch_memory::MODEL,
+    stitch_memory::center().tag_u64
+  )
+}
 
 const STOP_WORDS: &[&str] = &[
   "the", "and", "for", "that", "this", "with", "from", "have", "what", "when", "where", "which",
@@ -140,6 +147,57 @@ fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
   } else {
     Some(dot / denom)
   }
+}
+
+/// Centered cosine distance (`1 - cos(query - query_center, doc - doc_center)`),
+/// matching `stitch_memory::Fold::query_centered_distance`.
+fn centered_distance(
+  query: &[f32],
+  query_center: &[f32],
+  doc: &[f32],
+  doc_center: &[f32],
+) -> Option<f32> {
+  if query.len() != query_center.len()
+    || doc.len() != doc_center.len()
+    || query.len() != doc.len()
+    || query.is_empty()
+  {
+    return None;
+  }
+  let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+  for ((&q, &qc), (&d, &dc)) in query
+    .iter()
+    .zip(query_center)
+    .zip(doc.iter().zip(doc_center))
+  {
+    let (x, y) = (q - qc, d - dc);
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  let denom = (na * nb).sqrt().max(1e-9);
+  Some(1.0 - dot / denom)
+}
+
+/// Semantic match score for deliberate `query` -> `doc` recall using Stitch's
+/// calibrated EmbeddingGemma 2 search gates (`DELIBERATE_FLOOR_DISTANCE` = 0.340
+/// raw AND `SEARCH_CENTERED_DISTANCE` = 0.60 after centering).
+/// Rejects anisotropic cone chaff whose raw cosine is ~0.71 but whose centered
+/// distance is ~0.83–1.0.
+pub(crate) fn semantic_score(query: &[f32], doc: &[f32]) -> Option<f32> {
+  let c = stitch_memory::center();
+  if query.len() != c.query_center.len() || doc.len() != c.doc_center.len() {
+    return None;
+  }
+  let raw_cos = cosine(query, doc)?;
+  if 1.0 - raw_cos > stitch_memory::DELIBERATE_FLOOR_DISTANCE {
+    return None;
+  }
+  let cdist = centered_distance(query, &c.query_center, doc, &c.doc_center)?;
+  if cdist > stitch_memory::SEARCH_CENTERED_DISTANCE {
+    return None;
+  }
+  Some((1.0 - cdist).clamp(0.0, 1.0))
 }
 
 fn tokenize(text: &str) -> Vec<String> {
@@ -275,6 +333,7 @@ fn reconcile_cache(
   cache: &mut MemoryCache,
   visible: &[VisibleItem],
   need_vecs: bool,
+  tag: &str,
 ) -> (bool, Vec<(RecordHash, String)>) {
   let visible_set: HashSet<[u8; 32]> = visible.iter().map(|i| i.record.0).collect();
   let before = cache.entries.len();
@@ -303,7 +362,7 @@ fn reconcile_cache(
         to_embed.push((item.record, item.text.clone()));
       }
     } else if need_vecs
-      && cur.is_none_or(|e| e.encoder_tag.as_deref() != Some(ENCODER_TAG) || e.vec.is_none())
+      && cur.is_none_or(|e| e.encoder_tag.as_deref() != Some(tag) || e.vec.is_none())
       && to_embed.len() < EMBED_BATCH
     {
       to_embed.push((item.record, item.text.clone()));
@@ -348,15 +407,16 @@ pub(crate) async fn recall_space(
   };
 
   // Reconcile local cache synchronously (invalidating withdrawn/erased/removed).
+  let tag = encoder_tag();
   let mut cache = load_cache(&path);
-  let (mut dirty, to_embed) = reconcile_cache(&mut cache, &visible, need_vecs);
+  let (mut dirty, to_embed) = reconcile_cache(&mut cache, &visible, need_vecs, &tag);
 
   // Embed any unembedded items outside the space lock using the shared Encoder.
   if !to_embed.is_empty() {
     for (rec, text) in to_embed {
       if let Some(v) = s.memory.embed(&text, false).await {
         if let Some(entry) = cache.entries.get_mut(&rec.0) {
-          entry.encoder_tag = Some(ENCODER_TAG.to_owned());
+          entry.encoder_tag = Some(tag.clone());
           entry.vec = Some(v);
           dirty = true;
         }
@@ -386,18 +446,15 @@ pub(crate) async fn recall_space(
       continue;
     }
 
-    // Arm 1: semantic similarity (if encoder available).
+    // Arm 1: centered + raw-gated semantic similarity (if encoder available).
     let mut sem_score = 0.0f32;
     if let Some(qv) = &query_vec
       && let Some(ce) = cache.entries.get(&item.record.0)
-      && ce.encoder_tag.as_deref() == Some(ENCODER_TAG)
+      && ce.encoder_tag.as_deref() == Some(tag.as_str())
       && let Some(dv) = &ce.vec
-      && let Some(cos) = cosine(qv, dv)
+      && let Some(score) = semantic_score(qv, dv)
     {
-      let dist = 1.0 - cos;
-      if dist <= stitch_memory::SEARCH_CENTERED_DISTANCE {
-        sem_score = cos;
-      }
+      sem_score = score;
     }
 
     // Arm 2: FTS5 + multi-word token match (works with zero models).
@@ -572,4 +629,155 @@ pub(crate) fn format_hits(hits: &[SpaceHit], header: &str) -> String {
     "Use `read_thread` with `space:<space>/<id>` to read a teammate's full conversation.\n",
   );
   out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn normalize(mut v: Vec<f32>) -> Vec<f32> {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 1e-12 {
+      for x in &mut v {
+        *x /= n;
+      }
+    }
+    v
+  }
+
+  /// Finds a unit vector orthogonal to both `a` and `b` in high-dimensional space.
+  fn ortho_unit(a: &[f32], b: &[f32], seed_idx: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; a.len()];
+    v[seed_idx % a.len()] = 1.0;
+    for basis in [a, b] {
+      let bn = basis.iter().map(|x| x * x).sum::<f32>();
+      if bn > 1e-12 {
+        let proj = v.iter().zip(basis).map(|(x, y)| x * y).sum::<f32>() / bn;
+        for (x, y) in v.iter_mut().zip(basis) {
+          *x -= proj * y;
+        }
+      }
+    }
+    normalize(v)
+  }
+
+  #[test]
+  fn anisotropic_cone_chaff_is_rejected_by_centered_gate() {
+    let c = stitch_memory::center();
+    let u1 = ortho_unit(&c.query_center, &c.doc_center, 0);
+    let u2 = ortho_unit(&c.query_center, &u1, 1);
+
+    // Unrelated query and doc sitting close to EmbeddingGemma 2's cone centers
+    // with orthogonal centered components: high raw cosine (passes raw gate),
+    // yet centered distance ~ 1.0 -> MUST be rejected!
+    let q_chaff: Vec<f32> = c
+      .query_center
+      .iter()
+      .zip(&u1)
+      .map(|(cm, d)| cm + 0.15 * d)
+      .collect();
+    let d_chaff: Vec<f32> = c
+      .doc_center
+      .iter()
+      .zip(&u2)
+      .map(|(cm, d)| cm + 0.15 * d)
+      .collect();
+    let raw_cos = cosine(&q_chaff, &d_chaff).unwrap();
+    assert!(
+      1.0 - raw_cos <= stitch_memory::DELIBERATE_FLOOR_DISTANCE,
+      "test setup must pass raw floor (got raw_cos={raw_cos})"
+    );
+    assert!(
+      semantic_score(&q_chaff, &d_chaff).is_none(),
+      "anisotropic chaff with high raw cosine must be rejected after centering"
+    );
+
+    // Correlated centered offset along the same direction -> MUST match!
+    let d_match: Vec<f32> = c
+      .doc_center
+      .iter()
+      .zip(&u1)
+      .map(|(cm, d)| cm + 0.15 * d)
+      .collect();
+    let score = semantic_score(&q_chaff, &d_match).expect("aligned centered vector must match");
+    assert!(
+      score > 0.85,
+      "expected high centered similarity, got {score}"
+    );
+  }
+
+  #[test]
+  fn real_encoder_matches_paraphrase_and_rejects_chaff() {
+    let model_path = std::env::var_os("STITCH_EMBED_MODEL")
+      .map(PathBuf::from)
+      .or_else(|| {
+        std::env::var_os("HOME").map(|h| {
+          PathBuf::from(h)
+            .join(".stitch/models")
+            .join(stitch_memory::ModelFiles::MODEL)
+        })
+      });
+    let Some(model_path) = model_path.filter(|p| p.is_file()) else {
+      eprintln!("skipping real_encoder_matches_paraphrase_and_rejects_chaff: model not installed");
+      return;
+    };
+    let files = stitch_memory::ModelFiles {
+      model: model_path,
+      projector: None,
+    };
+    let enc = stitch_memory::Encoder::new(files, false, false, 2048);
+
+    let doc_arch = enc
+      .document("We stopped recycling enemy objects because live timers fired after restart.")
+      .expect("embed doc_arch");
+    let doc_pet = enc
+      .document("We adopted a golden retriever puppy from the animal shelter.")
+      .expect("embed doc_pet");
+    let chaff_texts = [
+      "Send pls",
+      "ok sounds good thanks",
+      "Let's order pepperoni pizza for dinner tonight",
+      "Clear skies and sunny weather in Tokyo tomorrow",
+    ];
+    let chaff_vecs: Vec<(&str, Vec<f32>)> = chaff_texts
+      .iter()
+      .map(|&t| (t, enc.document(t).expect("embed chaff")))
+      .collect();
+
+    // Zero-word-overlap paraphrase queries must match the intended docs.
+    let q_arch = enc
+      .query("why did the game crash when resetting a level")
+      .expect("embed q_arch");
+    let q_pet = enc
+      .query("rescuing a dog from a shelter")
+      .expect("embed q_pet");
+
+    let s_arch =
+      semantic_score(&q_arch, &doc_arch).expect("paraphrase must match architecture decision");
+    let s_pet = semantic_score(&q_pet, &doc_pet).expect("paraphrase must match pet doc");
+    assert!(s_arch >= 0.40, "arch score {s_arch}");
+    assert!(s_pet >= 0.40, "pet score {s_pet}");
+
+    // Cross-topic and chaff docs must be strictly rejected (0 false positives).
+    assert!(
+      semantic_score(&q_arch, &doc_pet).is_none(),
+      "unrelated pet doc must not match architecture query"
+    );
+    assert!(
+      semantic_score(&q_pet, &doc_arch).is_none(),
+      "unrelated arch doc must not match pet query"
+    );
+    for (text, vec) in &chaff_vecs {
+      assert!(
+        semantic_score(&q_arch, vec).is_none(),
+        "chaff {text:?} falsely matched q_arch (raw_cos={:?})",
+        cosine(&q_arch, vec)
+      );
+      assert!(
+        semantic_score(&q_pet, vec).is_none(),
+        "chaff {text:?} falsely matched q_pet (raw_cos={:?})",
+        cosine(&q_pet, vec)
+      );
+    }
+  }
 }
