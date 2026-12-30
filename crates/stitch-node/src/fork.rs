@@ -31,6 +31,9 @@ pub struct ForkSpec {
   pub summarize: bool,
   /// On a room: fork into a 1:1 chat instead of keeping the room.
   pub as_chat: bool,
+  /// What it may not go past besides what it is a fork of: whoever asked's
+  /// (a compaction, the same conversation going on, takes none).
+  pub ceilings: crate::toolset::Ceilings,
 }
 
 const NOTHING_TO_SUMMARIZE: &str = "nothing to summarize";
@@ -371,41 +374,59 @@ async fn fork_with(
     draft = draft.field("cwd_node", cwd_node)?;
   }
   let draft = more(continues.write(draft)?)?;
-  if !stay_room {
-    // Its tools and skills as the thread had them changed.
-    let (tools, skills) =
-      crate::toolset::thread_changes(&state.index.lock().expect("index lock"), &spec.thread);
-    crate::toolset::write_changes(&root, &state.index, &state.node, &id, &tools, &skills)?;
-  }
-  let record = draft.into_record(id, jiff::Timestamp::now());
-  root.publish_record(&record)?;
-  state.index.lock().expect("index lock").refresh(&root)?;
-  // Untrusted events in its history: the fork (a compaction too) is held
-  // as the thread was, its summary included (docs/events.md).
-  let taint = crate::profile::taint_of(&state.index.lock().expect("index lock"), &spec.thread);
-  if !taint.is_empty() {
-    crate::profile::write(s, &record.id, &taint)?;
-  }
-  if stay_room {
-    let folder = state
-      .index
-      .lock()
-      .expect("index lock")
-      .record(&spec.thread)?
-      .and_then(|r| r.fields.get("folder").cloned());
-    if let Err(e) = crate::rooms::clone_room_state(
-      s,
-      &spec.thread,
-      &record.id,
-      &headed,
-      &root,
-      &place,
-      folder.as_ref(),
-      spec.summarize,
-    ) {
-      crate::delete::purge_one(s, &record.id).await;
-      return Err(e);
+  let (record, cloned) = {
+    // Switches and taint merges precede the snapshot or see the indexed
+    // successor. Include the roster, but never hold the gate over an await.
+    let _gate = s.mode_gate.lock().expect("mode gate");
+    let taint =
+      crate::profile::successor_taint(&state.index.lock().expect("index lock"), &spec.thread)?;
+    crate::profile::inherit(s, &root, &id, &taint)?;
+    if !stay_room {
+      // Its tools and skills as the thread had them changed, under the
+      // same ceilings, and whoever asked's.
+      let mut sets =
+        crate::toolset::changes(&state.index.lock().expect("index lock"), &spec.thread)?;
+      sets.ceilings = sets.ceilings.and(spec.ceilings.clone());
+      crate::toolset::write_changes(&root, &state.index, &state.node, &id, &sets)?;
     }
+
+    let draft = if spec.summarize
+      && crate::meta::successor_read_only(&state.index.lock().expect("index lock"), &spec.thread)
+    {
+      draft.field("approval", "read-only")?
+    } else {
+      draft
+    };
+    let record = draft.into_record(id, jiff::Timestamp::now());
+    root.publish_record(&record)?;
+    state.index.lock().expect("index lock").refresh(&root)?;
+    let cloned = if stay_room {
+      let folder = state
+        .index
+        .lock()
+        .expect("index lock")
+        .record(&spec.thread)?
+        .and_then(|r| r.fields.get("folder").cloned());
+      crate::rooms::clone_room_state(
+        s,
+        &spec.thread,
+        &record.id,
+        &headed,
+        &root,
+        &place,
+        folder.as_ref(),
+        spec.summarize,
+        &taint,
+        &spec.ceilings,
+      )
+    } else {
+      Ok(())
+    };
+    (record, cloned)
+  };
+  if let Err(e) = cloned {
+    crate::delete::purge_one(s, &record.id).await;
+    return Err(e);
   }
   Ok(record.id)
 }
@@ -1236,7 +1257,7 @@ pub(crate) async fn compaction_bound(
 /// `/compact` mean it. A plain fork, a summary of all of it (`/summarize`)
 /// and a fork up to a message or without attachments or tool calls stay
 /// forks the user made.
-fn is_compaction(spec: &ForkSpec) -> bool {
+pub(crate) fn is_compaction(spec: &ForkSpec) -> bool {
   spec.summarize
     && spec.last.is_some()
     && spec.upto.is_none()
@@ -1397,7 +1418,6 @@ async fn compact_as(
       "detached",
       "goal",
       "budget",
-      "approval",
       "wake",
       "tools",
       "app",
@@ -1503,6 +1523,7 @@ fn compaction_spec(thread: &RecordId, keep: usize) -> ForkSpec {
     no_tools: false,
     summarize: true,
     as_chat: false,
+    ceilings: Default::default(),
   }
 }
 

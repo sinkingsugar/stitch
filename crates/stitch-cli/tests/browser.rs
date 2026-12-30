@@ -8,6 +8,8 @@
 //! The test's copy of the extension switches itself on: the real one is
 //! switched on only by a click in its popup.
 
+mod support;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -80,7 +82,7 @@ struct Run {
 
 impl Run {
   fn stitch(&self, args: &[&str]) -> (bool, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_stitch"))
+    let out = support::stitch(env!("CARGO_BIN_EXE_stitch"))
       .arg("--data")
       .arg(&self.data)
       .args(args)
@@ -282,7 +284,7 @@ fn the_tools_drive_a_real_chrome_through_the_extension() {
   std::fs::write(work.join(".env"), "KEY=1").unwrap();
   std::fs::write(work.join("cv.txt"), "me").unwrap();
   let upload = |name: &str| {
-    let out = Command::new(env!("CARGO_BIN_EXE_stitch"))
+    let out = support::stitch(env!("CARGO_BIN_EXE_stitch"))
       .current_dir(&work)
       .arg("--data")
       .arg(&run.data)

@@ -215,6 +215,28 @@ pub(crate) fn relayed_ask(index: &Index, part: &Part) -> Option<crate::rules::Ro
   Some(crate::rules::RoomAsk::new(&name, &title))
 }
 
+/// What a read-only participant asks with when woken by a report whose reply
+/// goes to the room (`detached::turn_with`, design §2.27): its roster name in
+/// the room's current roster (`None` if removed from it) and the room's title
+/// (else "Room").
+pub(crate) fn participant_ask(s: &Shared, thread: &RecordId) -> Option<crate::rules::RoomAsk> {
+  let (room, _) = room_of(s, thread)?;
+  let current = crate::fork::current(s, &room);
+  let index = s.state().index.lock().expect("index lock");
+  let mut chain = index.compaction_lineage(thread);
+  if !chain.contains(thread) {
+    chain.push(thread.clone());
+  }
+  let name = roster(&index, &current)
+    .into_iter()
+    .find(|m| chain.contains(&m.thread))?
+    .name;
+  let title = index
+    .lineage_title(&current)
+    .unwrap_or_else(|| "Room".into());
+  Some(crate::rules::RoomAsk::new(&name, &title))
+}
+
 /// A participant's name in a roster line as `roster_said` writes it.
 fn name_said(said: &str, slug: &str) -> Option<String> {
   let rest = said.split(&format!("@{slug} (")).nth(1)?;
@@ -3005,8 +3027,14 @@ async fn turn_here(
   let context = s.context(&place, start.as_deref(), &selection, Some(&thread));
   // Read-only, it asks the user (in the room) for what the read-only
   // mode refuses, instead of being refused (design §2.27, 2026-11-14).
+  // Untrusted / tainted turns never ask.
   let read_only = s.read_only(&thread);
-  let room_ask = read_only.then(|| {
+  let untrusted = crate::profile::is_untrusted(
+    &s.state().index.lock().expect("index lock"),
+    &thread,
+    &selection.profiles,
+  );
+  let room_ask = (read_only && !untrusted).then(|| {
     let title = s
       .state()
       .index
@@ -4663,7 +4691,7 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
 
 /// Copies `from_room`'s roster and policy onto a newly forked or compacted
 /// room `to_room`, spawning fresh participant threads matching each member's
-/// model, mode, tools/skills, node pin and muted state.
+/// model, mode, tools/skills (`under` more ceilings), node pin and muted state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clone_room_state(
   s: &Arc<Shared>,
@@ -4674,19 +4702,17 @@ pub(crate) fn clone_room_state(
   place: &crate::place::Place,
   folder: Option<&Value>,
   fresh_system: bool,
+  room_taint: &[crate::profile::Profile],
+  under: &crate::toolset::Ceilings,
 ) -> Result<()> {
-  let (src_members, pol, room_taint) = {
+  let (src_members, pol) = {
     let index = s.state().index.lock().expect("index lock");
-    (
-      roster(&index, from_room),
-      policy(&index, from_room),
-      crate::profile::taint_of(&index, from_room),
-    )
+    (roster(&index, from_room), policy(&index, from_room))
   };
   let mut new_members = Vec::with_capacity(src_members.len());
   for m in src_members {
     let src = crate::fork::current(s, &m.thread);
-    let (model, no_tools, read_only, guest, tools, skills) = {
+    let (model, no_tools, read_only, guest, sets) = {
       let index = s.state().index.lock().expect("index lock");
       let rec = index.record(&src)?;
       let model = crate::meta::thread_model(&index, &src).unwrap_or_else(|| "default".into());
@@ -4695,10 +4721,11 @@ pub(crate) fn clone_room_state(
         .and_then(|r| r.fields.get("tools"))
         .and_then(Value::as_bool)
         == Some(false);
-      let read_only = crate::meta::read_only(&index, &src);
+      let read_only = crate::meta::successor_read_only(&index, &src);
       let guest = crate::meta::guest_on(&index, &src);
-      let (tools, skills) = crate::toolset::thread_changes(&index, &src);
-      (model, no_tools, read_only, guest, tools, skills)
+      let mut sets = crate::toolset::changes(&index, &src)?;
+      sets.ceilings = sets.ceilings.and(under.clone());
+      (model, no_tools, read_only, guest, sets)
     };
     let runner = crate::weave::pinned_elsewhere(s, &src).or_else(|| {
       (!crate::meta::can_run_programs())
@@ -4777,18 +4804,10 @@ pub(crate) fn clone_room_state(
       }
     }
     let record = draft.into_record(id.clone(), jiff::Timestamp::now());
+    crate::profile::inherit(s, root, &id, room_taint)?;
     root.publish_record(&record)?;
     s.state().index.lock().expect("index lock").refresh(root)?;
-    if !tools.is_empty() || !skills.is_empty() {
-      crate::toolset::write_changes(
-        root,
-        &s.state().index,
-        &s.state().node,
-        &id,
-        &tools,
-        &skills,
-      )?;
-    }
+    crate::toolset::write_changes(root, &s.state().index, &s.state().node, &id, &sets)?;
     // Out of memory, recalling: the room is what memory observes.
     s.memory.switch(s.state(), root, &id, false, true)?;
     if let Some(n) = runner {
@@ -4799,9 +4818,6 @@ pub(crate) fn clone_room_state(
         n.into(),
         Author::user(s.state().node.clone()),
       )?;
-    }
-    if !room_taint.is_empty() {
-      crate::profile::write(s, &id, &room_taint)?;
     }
     new_members.push(Member {
       slug: m.slug,
@@ -4991,6 +5007,108 @@ pub(crate) fn relayed(events: &[Event]) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn taint_handoff_keeps_live_predecessor_and_successor_held() {
+    use crate::profile::{Profile, successor_taint, taint};
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    crate::config::Config {
+      node: Some("localtest".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let home = stitch_store::RecordRoot::init(
+      &dir.path().join("home"),
+      "home".parse().unwrap(),
+      stitch_store::Role::Home,
+    )
+    .unwrap();
+    Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&home)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared();
+    let state = s.state();
+    let root = state.home().unwrap();
+    let publish = |from: Option<&RecordId>| {
+      let mut d = Draft::new(kinds::THREAD, Author::user(state.node.clone())).unwrap();
+      if let Some(t) = from {
+        d = d
+          .field("compacted", true)
+          .unwrap()
+          .reference("continues", Ref::to(t.clone()))
+          .unwrap();
+      }
+      let id = root.publish(&state.node, d).unwrap().id;
+      state.index.lock().unwrap().refresh(&root).unwrap();
+      id
+    };
+    let old = publish(None);
+    let member = publish(None);
+    // The member's ceilings, and those of whoever asks for the clone.
+    let ceiling = |e: &str| crate::toolset::Ceilings {
+      tools: vec![vec![crate::toolset::Entry::off(e)]],
+      skills: Vec::new(),
+    };
+    let sets = crate::toolset::Changes {
+      ceilings: ceiling("shell"),
+      ..Default::default()
+    };
+    crate::toolset::write_changes(&root, &state.index, &state.node, &member, &sets).unwrap();
+    save_roster(
+      s,
+      &old,
+      &[Member {
+        slug: "one".into(),
+        name: "One".into(),
+        thread: member,
+        muted: false,
+      }],
+    )
+    .unwrap();
+    let next = publish(Some(&old));
+    let first = Profile::default();
+    let late = Profile {
+      tools: vec!["write_file".into()],
+      ..Default::default()
+    };
+    taint(s, &next, &first).unwrap();
+    // Delivery selected old before publication, but merges after it.
+    taint(s, &old, &late).unwrap();
+    let read = |t| successor_taint(&state.index.lock().unwrap(), t).unwrap();
+    assert_eq!(read(&old), std::slice::from_ref(&late));
+    let snapshot = read(&next);
+    assert_eq!(snapshot, [first, late]);
+    // The source's current taint differs: clones must use the supplied snapshot.
+    clone_room_state(
+      s,
+      &old,
+      &next,
+      "Room",
+      &root,
+      &crate::place::Place::Global,
+      None,
+      false,
+      &snapshot,
+      &ceiling("web"),
+    )
+    .unwrap();
+    let cloned = roster(&state.index.lock().unwrap(), &next);
+    let held = s.ceilings_of(&cloned[0].thread).unwrap();
+    assert!(!held.allow_builtin("shell_run") && !held.allow_builtin("browse_web"));
+    assert!(held.allow_builtin("notify"));
+    assert_eq!(read(&cloned[0].thread), snapshot);
+    node.stop().await.unwrap();
+  }
 
   fn id(s: &str) -> RecordId {
     format!("2026-11-13T10000{s}Z-gamer-aaaa").parse().unwrap()

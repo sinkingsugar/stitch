@@ -31,6 +31,7 @@ pub mod sync;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -144,15 +145,33 @@ pub(crate) fn link_keychains(opts: &Options, home: &Path) -> Result<()> {
   Ok(())
 }
 
-/// Where agy's sign-in is read from: `STITCH_AGY_HOME` when set (the
-/// workspace's `.cargo/config.toml` sets it for everything cargo runs, so
-/// no test sees the user's sign-in), else the user's home.
-pub fn sign_in_home() -> PathBuf {
-  std::env::var_os("STITCH_AGY_HOME")
-    .filter(|h| !h.is_empty())
-    .or_else(|| std::env::var_os("HOME"))
-    .map(PathBuf::from)
-    .unwrap_or_default()
+/// The sign-in home, in the provider's directory, of a program that may not
+/// use the user's: never made.
+const NO_SIGN_IN: &str = "no-sign-in";
+
+/// Set by `allow_users_sign_in`.
+static USERS_SIGN_IN: AtomicBool = AtomicBool::new(false);
+
+/// This program may use the user's own agy sign-in: called by `stitch`'s
+/// `main` alone. Nothing else reads it: a test binary has no such call, so
+/// none reaches a real sign-in, however it is started; nor does a debug
+/// `stitch` (what tests spawn, by default), unless `STITCH_AGY_HOME` names
+/// a home.
+pub fn allow_users_sign_in() {
+  USERS_SIGN_IN.store(!cfg!(debug_assertions), Ordering::Relaxed);
+}
+
+/// Where agy's sign-in is read from: `STITCH_AGY_HOME` when set, else the
+/// user's home in a program that may (`allow_users_sign_in`), else nowhere.
+fn sign_in_home() -> Option<PathBuf> {
+  let named = std::env::var_os("STITCH_AGY_HOME").filter(|h| !h.is_empty());
+  let users = || {
+    USERS_SIGN_IN
+      .load(Ordering::Relaxed)
+      .then(|| std::env::var_os("HOME"))
+      .flatten()
+  };
+  named.or_else(users).map(PathBuf::from)
 }
 
 /// The token agy writes in `home` once signed in.
@@ -172,9 +191,11 @@ impl Options {
       .map(PathBuf::from)
       .or_else(|| in_path("agy"))
       .unwrap_or_else(|| home.join(".local/bin/agy"));
-    let sign_in_home = sign_in_home();
+    let dir = data.join(KIND);
+    // None to read: a home that is never made.
+    let sign_in_home = sign_in_home().unwrap_or_else(|| dir.join(NO_SIGN_IN));
     Options {
-      dir: data.join(KIND),
+      dir,
       program,
       args: vec!["acp".into()],
       env: Vec::new(),
@@ -203,6 +224,12 @@ impl Options {
     self.sign_in().is_some()
   }
 
+  /// Whether this program may not use the user's sign-in, and was named no
+  /// other home (`sign_in_home`).
+  fn sealed(&self) -> bool {
+    self.sign_in_home == self.dir.join(NO_SIGN_IN)
+  }
+
   /// How things stand, for `stitch auth status`.
   pub fn status(&self) -> String {
     if !self.program.is_file() {
@@ -214,6 +241,7 @@ impl Options {
     match self.sign_in() {
       Some(SignIn::Token) => format!("signed in through agy ({})", self.token.display()),
       Some(SignIn::Keychain) => "signed in through agy (macOS Keychain)".into(),
+      None if self.sealed() => SEALED.into(),
       None => "not signed in (`stitch auth login antigravity` runs agy's sign-in)".into(),
     }
   }
@@ -227,6 +255,9 @@ impl Options {
         "Google's Antigravity CLI (`agy`) is not installed here (not at {}); install it, then sign in again",
         self.program.display()
       ));
+    }
+    if self.sealed() {
+      return Err(SEALED.into());
     }
     let cwd = self.dir.join("login");
     std::fs::create_dir_all(&cwd).map_err(|e| format!("{}: {e}", cwd.display()))?;
@@ -288,6 +319,10 @@ fn cli_model_ids(out: &str) -> Vec<String> {
     .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
     .collect()
 }
+
+/// What a program that may not use the user's sign-in says of it.
+const SEALED: &str = "not signed in (a debug build, or a test, does not use your sign-in: set \
+  STITCH_AGY_HOME to the home that has it)";
 
 /// What signing out is: agy's own, not Stitch's to delete.
 pub const LOGOUT: &str = "Stitch does not remove agy's sign-in: it is agy's own, shared with agy \

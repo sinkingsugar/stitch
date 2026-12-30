@@ -1385,7 +1385,9 @@ fn fixer_guarded_command(words: &[String], named: bool) -> bool {
       // The settings only read (any option changes them, and the node
       // asks the user then).
       "issue" => match sub(1) {
-        "list" | "show" | "report" | "land" | "push" | "ci" | "fetch" | "set" | "" => false,
+        "list" | "show" | "report" | "propose" | "land" | "push" | "ci" | "fetch" | "set" | "" => {
+          false
+        }
         "settings" => words.iter().skip(1).any(|w| w.starts_with('-')),
         _ => true,
       },

@@ -442,3 +442,578 @@ async fn a_threads_context_is_its_conversation_as_stitch_holds_it() {
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
+
+async fn read_only_state(c: &mut Client, thread: &str) -> bool {
+  match c
+    .request(&Request::ReadOnly {
+      thread: thread.to_owned(),
+      on: None,
+    })
+    .await
+    .unwrap()
+  {
+    Reply::Lines(lines) => lines.iter().any(|l| l.contains("read-only")),
+    other => panic!("unexpected ReadOnly reply: {other:?}"),
+  }
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+  for e in std::fs::read_dir(dir).ok()?.flatten() {
+    let p = e.path();
+    if p.is_dir() {
+      if let Some(f) = find_file(&p, name) {
+        return Some(f);
+      }
+    } else if p.file_name().and_then(|n| n.to_str()) == Some(name) {
+      return Some(p);
+    }
+  }
+  None
+}
+
+/// Compaction between turns carries the user's effective read-only/writable
+/// switch in both directions, and ignores agent-authored `set` records of
+/// `approval` (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_carries_user_switched_mode_both_directions() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, sent) = serve(Box::new(|body| {
+    if is_summary(body) {
+      return answer("SUMMARY-TEXT");
+    }
+    let msgs = body["messages"].to_string();
+    if msgs.contains("TRY-WRITE-RO") && !msgs.contains("tool_result") {
+      return call(
+        "toolu_ro",
+        "write_file",
+        json!({"path": "must-not-exist.txt", "content": "nope"}),
+      );
+    }
+    if msgs.contains("TRY-WRITE-RW") && !msgs.contains("tool_result") {
+      return call(
+        "toolu_rw",
+        "write_file",
+        json!({"path": "must-exist.txt", "content": "ok"}),
+      );
+    }
+    answer("Ack.")
+  }))
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base, 1_000_000);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  // Direction 1: writable thread switched read-only by the user -> compacted.
+  let w = chat_done(&mut c, None, "First writable message").await;
+  let w = chat_done(&mut c, Some(&w), "Second writable message").await;
+  assert!(!read_only_state(&mut c, &w).await);
+  c.request(&Request::ReadOnly {
+    thread: w.clone(),
+    on: Some(true),
+  })
+  .await
+  .unwrap();
+  assert!(read_only_state(&mut c, &w).await);
+  let Reply::Forked(w_compacted) = c
+    .request(&Request::Fork {
+      thread: w.clone(),
+      upto: None,
+      last: Some(2),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  assert!(
+    read_only_state(&mut c, &w_compacted).await,
+    "writable thread switched read-only must stay read-only after compaction"
+  );
+  let _ = chat_done(&mut c, Some(&w_compacted), "TRY-WRITE-RO").await;
+  assert!(
+    find_file(&data, "must-not-exist.txt").is_none(),
+    "write_file must be refused on read-only compacted successor"
+  );
+  let ro_tool_reply = sent
+    .lock()
+    .unwrap()
+    .iter()
+    .map(|b| b["messages"].to_string())
+    .find(|m| m.contains("TRY-WRITE-RO") && m.contains("tool_result"))
+    .expect("tool result returned");
+  assert!(
+    ro_tool_reply.contains("read-only"),
+    "expected read-only refusal, got: {ro_tool_reply}"
+  );
+
+  // Direction 2: read-only thread switched writable by the user -> compacted.
+  let Reply::Detached(r) = c
+    .request(&Request::Detach {
+      goal: "Start read-only".into(),
+      model: None,
+      repo: None,
+      cwd: None,
+      parent: None,
+      budget_usd: None,
+      budget_tokens: None,
+      budget_minutes: None,
+      max_steps: None,
+      global: false,
+      node: None,
+      context: None,
+      no_tools: false,
+      tools: Vec::new(),
+      skills: Vec::new(),
+      keep: false,
+      memory: false,
+      read_only: true,
+      scopes: Vec::new(),
+      ttl_secs: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Detached");
+  };
+  for _ in 0..200 {
+    if !records(&home, "report").is_empty() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  let _ = chat_done(&mut c, Some(&r), "Second message on read-only").await;
+  assert!(read_only_state(&mut c, &r).await);
+  c.request(&Request::ReadOnly {
+    thread: r.clone(),
+    on: Some(false),
+  })
+  .await
+  .unwrap();
+  assert!(!read_only_state(&mut c, &r).await);
+  let Reply::Forked(r_compacted) = c
+    .request(&Request::Fork {
+      thread: r.clone(),
+      upto: None,
+      last: Some(2),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  assert!(
+    !read_only_state(&mut c, &r_compacted).await,
+    "read-only thread switched writable must stay writable after compaction"
+  );
+  let _ = chat_done(&mut c, Some(&r_compacted), "TRY-WRITE-RW").await;
+  assert!(
+    find_file(&data, "must-exist.txt").is_some(),
+    "write_file must succeed on writable compacted successor"
+  );
+
+  // Direction 3: agent-authored `set` of `approval = "default"` on a read-only
+  // thread must NOT make its compacted successor writable.
+  let Reply::Detached(ro_agent) = c
+    .request(&Request::Detach {
+      goal: "Stay read-only despite agent set".into(),
+      model: None,
+      repo: None,
+      cwd: None,
+      parent: None,
+      budget_usd: None,
+      budget_tokens: None,
+      budget_minutes: None,
+      max_steps: None,
+      global: false,
+      node: None,
+      context: None,
+      no_tools: false,
+      tools: Vec::new(),
+      skills: Vec::new(),
+      keep: false,
+      memory: false,
+      read_only: true,
+      scopes: Vec::new(),
+      ttl_secs: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Detached");
+  };
+  for _ in 0..200 {
+    if records(&home, "report").len() >= 2 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  let _ = chat_done(&mut c, Some(&ro_agent), "More history for agent-set test").await;
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+
+  let root = RecordRoot::open(&home).unwrap();
+  let node_name: stitch_records::NodeName = "mbp".parse().unwrap();
+  let ro_id: stitch_records::RecordId = ro_agent.parse().unwrap();
+  root
+    .publish(
+      &node_name,
+      stitch_records::Draft::new(
+        stitch_records::kinds::SET,
+        stitch_records::Author::run(node_name.clone(), ro_id.clone()),
+      )
+      .unwrap()
+      .field("field", "approval")
+      .unwrap()
+      .field("value", "default")
+      .unwrap()
+      .reference("target", stitch_records::Ref::to(ro_id.clone()))
+      .unwrap()
+      .reference("supersedes", stitch_records::Ref::to(ro_id))
+      .unwrap(),
+    )
+    .unwrap();
+  Index::open(&data.join("index.sqlite"))
+    .unwrap()
+    .refresh(&root)
+    .unwrap();
+
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::Forked(ro_agent_compacted) = c
+    .request(&Request::Fork {
+      thread: ro_agent.clone(),
+      upto: None,
+      last: Some(2),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  assert!(
+    read_only_state(&mut c, &ro_agent_compacted).await,
+    "agent-authored approval set must not make compacted successor writable"
+  );
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// Summarized forks carry the effective read-only/writable mode in both
+/// directions (and ignore agent-authored sets), while plain forks keep their
+/// existing rule (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn summarized_fork_carries_mode_and_plain_fork_keeps_its_rule() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, _sent) = serve(Box::new(|body| {
+    if is_summary(body) {
+      answer("SUMMARY-FORK")
+    } else {
+      answer("Ack.")
+    }
+  }))
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base, 1_000_000);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  // 1. Writable thread switched read-only -> summarized fork must be read-only;
+  //    plain fork keeps its own rule (writable).
+  let w = chat_done(&mut c, None, "Writable turned read-only").await;
+  c.request(&Request::ReadOnly {
+    thread: w.clone(),
+    on: Some(true),
+  })
+  .await
+  .unwrap();
+  let Reply::Forked(w_sum) = c
+    .request(&Request::Fork {
+      thread: w.clone(),
+      upto: None,
+      last: None,
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  assert!(
+    read_only_state(&mut c, &w_sum).await,
+    "summarized fork of writable->read-only thread must be read-only"
+  );
+  let Reply::Forked(w_plain) = c
+    .request(&Request::Fork {
+      thread: w.clone(),
+      upto: None,
+      last: None,
+      no_attachments: false,
+      no_tools: false,
+      summarize: false,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  assert!(
+    !read_only_state(&mut c, &w_plain).await,
+    "plain fork keeps its existing rule (writable)"
+  );
+
+  // 2. Created read-only -> summarized fork must be read-only; plain fork
+  //    keeps its existing rule (writable); after switching writable, summarized
+  //    fork must be writable.
+  let Reply::Detached(r) = c
+    .request(&Request::Detach {
+      goal: "Created read-only".into(),
+      model: None,
+      repo: None,
+      cwd: None,
+      parent: None,
+      budget_usd: None,
+      budget_tokens: None,
+      budget_minutes: None,
+      max_steps: None,
+      global: false,
+      node: None,
+      context: None,
+      no_tools: false,
+      tools: Vec::new(),
+      skills: Vec::new(),
+      keep: false,
+      memory: false,
+      read_only: true,
+      scopes: Vec::new(),
+      ttl_secs: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Detached");
+  };
+  for _ in 0..200 {
+    if !records(&home, "report").is_empty() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  let Reply::Forked(r_sum_ro) = c
+    .request(&Request::Fork {
+      thread: r.clone(),
+      upto: None,
+      last: None,
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  assert!(
+    read_only_state(&mut c, &r_sum_ro).await,
+    "summarized fork of read-only thread must stay read-only"
+  );
+  let Reply::Forked(r_plain) = c
+    .request(&Request::Fork {
+      thread: r.clone(),
+      upto: None,
+      last: None,
+      no_attachments: false,
+      no_tools: false,
+      summarize: false,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  assert!(
+    !read_only_state(&mut c, &r_plain).await,
+    "plain fork of read-only thread keeps its existing rule (writable)"
+  );
+
+  // Switch `r` writable -> summarized fork must now be writable.
+  c.request(&Request::ReadOnly {
+    thread: r.clone(),
+    on: Some(false),
+  })
+  .await
+  .unwrap();
+  let Reply::Forked(r_sum_rw) = c
+    .request(&Request::Fork {
+      thread: r.clone(),
+      upto: None,
+      last: None,
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Forked");
+  };
+  assert!(
+    !read_only_state(&mut c, &r_sum_rw).await,
+    "summarized fork of read-only->writable thread must be writable"
+  );
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// Interactive mid-turn compaction (`node.rs`) rebuilds `tools`, `selection`
+/// and `context` for the compacted successor so the continued turn runs under
+/// the successor's mode and honors a live read-only switch on the successor
+/// (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn interactive_midway_compaction_rebuilds_tools_for_successor() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (switched_tx, switched_rx) = std::sync::mpsc::channel::<()>();
+  let switched_rx = Arc::new(Mutex::new(switched_rx));
+  let too_long_ro = Arc::new(AtomicUsize::new(0));
+  let too_long_switch = Arc::new(AtomicUsize::new(0));
+  let (ro_c, sw_c, rx_c) = (
+    too_long_ro.clone(),
+    too_long_switch.clone(),
+    switched_rx.clone(),
+  );
+  let (base, sent) = serve(Box::new(move |body| {
+    if is_summary(body) {
+      return answer("SUMMARY-INTERACTIVE");
+    }
+    let msgs = body["messages"].to_string();
+    if msgs.contains("MIDWAY-RO-CHAT") {
+      if ro_c.fetch_add(1, Ordering::SeqCst) == 0 {
+        return TOO_LONG.to_owned();
+      }
+      if !msgs.contains("tool_result") {
+        return call(
+          "toolu_iro",
+          "write_file",
+          json!({"path": "interactive-ro.txt", "content": "nope"}),
+        );
+      }
+      return answer("Done RO.");
+    }
+    if msgs.contains("MIDWAY-SWITCH-NEW") {
+      if sw_c.fetch_add(1, Ordering::SeqCst) == 0 {
+        return TOO_LONG.to_owned();
+      }
+      if !msgs.contains("tool_result") {
+        rx_c
+          .lock()
+          .unwrap()
+          .recv_timeout(Duration::from_secs(15))
+          .expect("new successor switched to read-only");
+        return call(
+          "toolu_isw",
+          "write_file",
+          json!({"path": "interactive-switched-new.txt", "content": "breach"}),
+        );
+      }
+      return answer("Done switched.");
+    }
+    answer("Ack.")
+  }))
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base, 1_000_000);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+
+  // Case A: writable interactive chat switched read-only before mid-turn
+  // compaction -> continued turn on successor refuses write_file.
+  let a = chat_done(&mut c, None, "Seed interactive A").await;
+  c.request(&Request::ReadOnly {
+    thread: a.clone(),
+    on: Some(true),
+  })
+  .await
+  .unwrap();
+  let a_new = chat_done(&mut c, Some(&a), "MIDWAY-RO-CHAT").await;
+  assert_ne!(a_new, a, "should have compacted mid-turn");
+  assert!(read_only_state(&mut c, &a_new).await);
+  assert!(
+    find_file(&data, "interactive-ro.txt").is_none(),
+    "write_file must be refused on read-only interactive mid-turn successor"
+  );
+
+  // Case B: writable interactive chat compacts mid-turn into `b_new`; the user
+  // switches `b_new` (not `b`) to read-only before the continued turn writes ->
+  // rebuilt tools watch `b_new`'s live mode and refuse write_file.
+  let b = chat_done(&mut c, None, "Seed interactive B").await;
+  let (compacted_tx, mut compacted_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+  let data_for_switch = data.clone();
+  let switcher = tokio::spawn(async move {
+    let new_id = compacted_rx.recv().await.expect("compacted event");
+    let mut c2 = Client::connect(&data_for_switch).await.unwrap();
+    c2.request(&Request::ReadOnly {
+      thread: new_id,
+      on: Some(true),
+    })
+    .await
+    .unwrap();
+    let _ = switched_tx.send(());
+  });
+  let reply = c
+    .chat(&chat(Some(&b), "MIDWAY-SWITCH-NEW"), move |r| {
+      if let Reply::Compacted(said) = r {
+        let _ = compacted_tx.send(said.to.clone());
+      }
+      None
+    })
+    .await
+    .unwrap();
+  switcher.await.unwrap();
+  let Reply::ChatDone { thread: b_new, .. } = reply else {
+    panic!("expected ChatDone: {reply:?}");
+  };
+  assert_ne!(b_new, b, "should have compacted mid-turn");
+  assert!(read_only_state(&mut c, &b_new).await);
+  assert!(
+    find_file(&data, "interactive-switched-new.txt").is_none(),
+    "rebuilt tools must honor live read-only switch on the new successor"
+  );
+  let sw_reply = sent
+    .lock()
+    .unwrap()
+    .iter()
+    .map(|b| b["messages"].to_string())
+    .find(|m| m.contains("MIDWAY-SWITCH-NEW") && m.contains("tool_result"))
+    .expect("tool result returned for switched successor");
+  assert!(
+    sw_reply.contains("read-only"),
+    "expected read-only refusal on switched successor, got: {sw_reply}"
+  );
+
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}

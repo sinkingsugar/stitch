@@ -1588,6 +1588,190 @@ async fn a_long_command_holds_a_new_build_only_so_long() {
   node.wait().await.unwrap();
 }
 
+// SIGTERM and the drain setting are process-wide. Run each case alone,
+// never signalling the test runner that hosts the other nodes.
+#[test]
+fn plain_chat_shutdown() {
+  const CASE: &str = "STITCH_TEST_CHAT_SHUTDOWN";
+  if let Ok(case) = std::env::var(CASE) {
+    check_plain_chat_shutdown(&case);
+    return;
+  }
+  let mut failed = Vec::new();
+  for case in ["now", "drain", "stop", "term", "build"] {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "plain_chat_shutdown", "--nocapture"])
+      .env(CASE, case)
+      .env("STITCH_DRAIN_SECS", "0")
+      .output()
+      .unwrap();
+    if !output.status.success() {
+      eprintln!(
+        "{case}: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+      );
+      failed.push(case);
+    }
+  }
+  assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn check_plain_chat_shutdown(case: &str) {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, sent) = serve(vec![
+    answer("Hello."),
+    HANG.into(),
+    answer("Here."),
+    answer("Extra."),
+  ])
+  .await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::ChatDone { thread, .. } = c.chat(&typed(None, "Hi"), |_| None).await.unwrap() else {
+    panic!()
+  };
+  let message = typed(Some(&thread), "CUT-FIRST");
+  let chatting = tokio::spawn(async move { c.chat(&message, |_| None).await });
+  until("first model call", || {
+    (sent.lock().unwrap().len() == 2).then_some(())
+  })
+  .await;
+  let mut control = Client::connect(&data).await.unwrap();
+  // Node-owned sends, not typing still in a client's queue.
+  for text in ["CUT-SECOND", "CUT-THIRD"] {
+    let reply = control
+      .request(&Request::Send {
+        thread: thread.clone(),
+        text: text.into(),
+        from: None,
+        keep: false,
+        interject: true,
+        scopes: Vec::new(),
+      })
+      .await
+      .unwrap();
+    assert!(
+      matches!(&reply, Reply::Lines(l) if l[0].contains("woven")),
+      "{reply:?}"
+    );
+  }
+  // A second chat is still waiting for its first step. Its relayed
+  // message belongs to its client unless the running loop takes it.
+  let mut waiting = Client::connect(&data).await.unwrap();
+  let unsent = typed(Some(&thread), "CUT-UNSENT");
+  let ready = Arc::new(tokio::sync::Notify::new());
+  let notified = ready.clone();
+  let pending = tokio::spawn(async move {
+    waiting
+      .chat(&unsent, |r| {
+        if matches!(r, Reply::Waiting(true)) {
+          notified.notify_one();
+        }
+        None
+      })
+      .await
+  });
+  tokio::time::timeout(Duration::from_secs(10), ready.notified())
+    .await
+    .unwrap();
+  match case {
+    "now" | "drain" => {
+      control
+        .request(&Request::Restart {
+          now: case == "now",
+          successor: true,
+        })
+        .await
+        .unwrap();
+    }
+    "stop" => {
+      control.request(&Request::Stop).await.unwrap();
+    }
+    "term" => {
+      assert!(
+        std::process::Command::new("/bin/kill")
+          .args(["-TERM", &std::process::id().to_string()])
+          .status()
+          .unwrap()
+          .success()
+      );
+    }
+    "build" => node.restart_when_idle_noticing(Duration::ZERO, Duration::ZERO)("new build".into()),
+    _ => unreachable!(),
+  }
+  let successor = tokio::time::timeout(Duration::from_secs(20), node.wait_restart())
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    successor.is_some(),
+    matches!(case, "now" | "drain" | "build")
+  );
+  // The service can exit now. Nothing may depend on the old runtime
+  // getting another poll, or on starting a successor to save the text.
+  {
+    let root = RecordRoot::open(&home).unwrap();
+    let index = Mutex::new(Index::open(&data.join("index.sqlite")).unwrap());
+    index.lock().unwrap().refresh(&root).unwrap();
+    let ctx = stitch_node::chat::ChatContext {
+      node: &"test".parse().unwrap(),
+      root: &root,
+      index: &index,
+      blobs: &stitch_store::BlobStore::open(&data.join("blobs")).unwrap(),
+    };
+    let id = thread.parse().unwrap();
+    let said = stitch_node::chat::transcript(&ctx, &id).unwrap();
+    // A run from one sender can share a transcript entry.
+    let text = said
+      .iter()
+      .map(|(_, t)| t.as_str())
+      .collect::<Vec<_>>()
+      .join("\n");
+    assert!(!text.contains("CUT-UNSENT"), "{said:?}");
+    let mut rest = text.as_str();
+    for marker in ["CUT-FIRST", "CUT-SECOND", "CUT-THIRD"] {
+      assert_eq!(text.matches(marker).count(), 1, "{marker}: {said:?}");
+      rest = rest.split_once(marker).expect("in send order").1;
+    }
+    let turn = stitch_node::chat::unfinished(&ctx, &id)
+      .unwrap()
+      .expect("interrupted");
+    assert_eq!(turn.why, "suspended");
+  }
+  let reply = tokio::time::timeout(Duration::from_secs(2), pending)
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert!(matches!(reply, Reply::Unsent), "{reply:?}");
+  match tokio::time::timeout(Duration::from_secs(2), chatting)
+    .await
+    .unwrap()
+    .unwrap()
+  {
+    Ok(Reply::ChatDone { stop, .. }) => assert_eq!(stop, "suspended"),
+    other => panic!("{other:?}"),
+  }
+  let node = restart(&data).await;
+  let mut c = Client::connect(&data).await.unwrap();
+  c.chat(&typed(Some(&thread), "CUT-NEXT"), |_| None)
+    .await
+    .unwrap();
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+  let calls = sent.lock().unwrap();
+  assert_eq!(calls.len(), 3, "no automatic rerun");
+  let next = calls[2]["messages"].to_string();
+  for text in ["CUT-FIRST", "CUT-SECOND", "CUT-THIRD", "CUT-NEXT"] {
+    assert_eq!(next.matches(text).count(), 1, "{next}");
+  }
+}
+
 /// A plain chat cut at the bound in its first step keeps the message typed,
 /// marked as interrupted, and its client is told so. A turn queued behind
 /// it runs once after the restart, with that history.
@@ -3644,4 +3828,213 @@ async fn the_users_message_to_an_idle_thread_takes_the_chat_steps_and_asks_for_m
 
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
+}
+
+/// Mid-turn compaction (`compact_midway` in `turn_with`'s retry loop) carries
+/// the user's effective read-only/writable mode onto the continuation and runs
+/// the continued turn under that mode (issue 2026-12-28T195437Z-gamer-q6sm).
+#[tokio::test(flavor = "multi_thread")]
+async fn midway_compaction_carries_user_switched_mode_both_directions() {
+  let write_tool = |id: &str, path: &str, content: &str| {
+    sse(vec![
+      (
+        "message_start",
+        json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 80}}}),
+      ),
+      (
+        "content_block_start",
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": id, "name": "write_file", "input": {}}}),
+      ),
+      (
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json!({"path": path, "content": content}).to_string()}}),
+      ),
+      (
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 0}),
+      ),
+      (
+        "message_delta",
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}}),
+      ),
+      ("message_stop", json!({"type": "message_stop"})),
+    ])
+  };
+
+  // Direction 1: writable thread switched read-only by the user -> compacts
+  // mid-turn -> continued turn MUST stay read-only (refuses write_file).
+  {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    let workdir = d.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let target = workdir.join("must-not-be-written.txt");
+    let (base, sent) = serve(vec![
+      answer("First writable turn done."),
+      tool_use("t1", "echo STEP-ONE"),
+      too_long(),
+      answer("SUMMARY-MIDWAY-RO"),
+      write_tool("t2", target.to_str().unwrap(), "breach"),
+      answer("Done after refusal."),
+    ])
+    .await;
+    let (data, home) = (d.join("data"), d.join("home"));
+    setup(&data, &home, &base);
+    let mut config = Config::load(&data).unwrap();
+    config
+      .providers
+      .get_mut("anthropic")
+      .unwrap()
+      .context_window = Some(1_000_000);
+    config.save(&data).unwrap();
+    let node = stitch_node::start(&data).await.unwrap();
+    let mut c = Client::connect(&data).await.unwrap();
+
+    let mut req = detach("Writable then switched read-only", None, None);
+    if let Request::Detach { cwd, .. } = &mut req {
+      *cwd = Some(workdir.to_str().unwrap().to_owned());
+    }
+    let Reply::Detached(child) = c.request(&req).await.unwrap() else {
+      panic!()
+    };
+    until("first report", || {
+      records(&home, "report").into_iter().next()
+    })
+    .await;
+
+    c.request(&Request::ReadOnly {
+      thread: child.clone(),
+      on: Some(true),
+    })
+    .await
+    .unwrap();
+
+    c.request(&Request::Send {
+      thread: child.clone(),
+      text: "CONTINUE-RO".into(),
+      from: None,
+      keep: false,
+      interject: false,
+      scopes: Vec::new(),
+    })
+    .await
+    .unwrap();
+    until("second report", || {
+      (records(&home, "report").len() >= 2).then_some(())
+    })
+    .await;
+
+    let index = {
+      let root = RecordRoot::open(&home).unwrap();
+      let mut index = Index::open_in_memory().unwrap();
+      index.refresh(&root).unwrap();
+      index
+    };
+    let new = index
+      .compacted_into(&child.parse().unwrap())
+      .expect("compacted midway");
+    assert!(
+      stitch_node::meta::read_only(&index, &new),
+      "mid-turn compacted successor of writable->read-only thread must be read-only"
+    );
+    assert!(
+      !target.exists(),
+      "write_file must NOT succeed in mid-turn continuation of read-only thread"
+    );
+    let calls = shown_calls(&sent);
+    assert!(
+      calls.last().unwrap().contains("read-only"),
+      "continued turn should see read-only refusal: {:?}",
+      calls.last()
+    );
+
+    c.request(&Request::Stop).await.unwrap();
+    node.wait().await.unwrap();
+  }
+
+  // Direction 2: read-only thread switched writable by the user -> compacts
+  // mid-turn -> continued turn MUST stay writable (write_file succeeds).
+  {
+    let dir = tempfile::tempdir().unwrap();
+    let d = std::fs::canonicalize(dir.path()).unwrap();
+    let workdir = d.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let target = workdir.join("must-be-written.txt");
+    let (base, _sent) = serve(vec![
+      answer("First read-only turn done."),
+      tool_use("t1", "echo STEP-ONE"),
+      too_long(),
+      answer("SUMMARY-MIDWAY-RW"),
+      write_tool("t2", target.to_str().unwrap(), "allowed"),
+      answer("Done after write."),
+    ])
+    .await;
+    let (data, home) = (d.join("data"), d.join("home"));
+    setup(&data, &home, &base);
+    let mut config = Config::load(&data).unwrap();
+    config
+      .providers
+      .get_mut("anthropic")
+      .unwrap()
+      .context_window = Some(1_000_000);
+    config.save(&data).unwrap();
+    let node = stitch_node::start(&data).await.unwrap();
+    let mut c = Client::connect(&data).await.unwrap();
+
+    let mut req = detach("Read-only then switched writable", None, None);
+    if let Request::Detach { cwd, read_only, .. } = &mut req {
+      *cwd = Some(workdir.to_str().unwrap().to_owned());
+      *read_only = true;
+    }
+    let Reply::Detached(child) = c.request(&req).await.unwrap() else {
+      panic!()
+    };
+    until("first report", || {
+      records(&home, "report").into_iter().next()
+    })
+    .await;
+
+    c.request(&Request::ReadOnly {
+      thread: child.clone(),
+      on: Some(false),
+    })
+    .await
+    .unwrap();
+
+    c.request(&Request::Send {
+      thread: child.clone(),
+      text: "CONTINUE-RW".into(),
+      from: None,
+      keep: false,
+      interject: false,
+      scopes: Vec::new(),
+    })
+    .await
+    .unwrap();
+    until("second report", || {
+      (records(&home, "report").len() >= 2).then_some(())
+    })
+    .await;
+
+    let index = {
+      let root = RecordRoot::open(&home).unwrap();
+      let mut index = Index::open_in_memory().unwrap();
+      index.refresh(&root).unwrap();
+      index
+    };
+    let new = index
+      .compacted_into(&child.parse().unwrap())
+      .expect("compacted midway");
+    assert!(
+      !stitch_node::meta::read_only(&index, &new),
+      "mid-turn compacted successor of read-only->writable thread must be writable"
+    );
+    assert_eq!(
+      std::fs::read_to_string(&target).expect("write_file must succeed after mid-turn compaction"),
+      "allowed"
+    );
+
+    c.request(&Request::Stop).await.unwrap();
+    node.wait().await.unwrap();
+  }
 }

@@ -70,6 +70,7 @@ fn tools_on(guest: Arc<Guest>, work: &Path, shells: Arc<Shells>) -> ShellTools {
     guest_switch: None,
     guest_work: Some((work.to_owned(), false)),
     fresh_opened: Default::default(),
+    ceiling: Default::default(),
   }
 }
 

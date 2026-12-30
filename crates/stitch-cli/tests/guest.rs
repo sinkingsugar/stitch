@@ -3,8 +3,10 @@
 //! `STITCH_GUEST_ASSETS`, else `~/.cache/stitch/guest`), its status, and
 //! removed; no node running. Skipped (passing) without those files.
 
+mod support;
+
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn assets() -> Option<PathBuf> {
   let dir = std::env::var_os("STITCH_GUEST_ASSETS")
@@ -23,7 +25,7 @@ fn assets() -> Option<PathBuf> {
 }
 
 fn stitch(data: &std::path::Path, args: &[&str]) -> (bool, String) {
-  let out = Command::new(env!("CARGO_BIN_EXE_stitch"))
+  let out = support::stitch(env!("CARGO_BIN_EXE_stitch"))
     .arg("--data")
     .arg(data)
     .args(args)

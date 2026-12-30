@@ -3,7 +3,7 @@ import { canOpen, DAYS, recentThreads, src, threads } from "./source";
 import type { ThreadItem } from "../model";
 import * as H from "./state";
 import type { AutoMode, LiveJob, LooseAuto, Schedule, Question } from "./payload";
-import { ago, dayOf, dotOf, hhmm, lastOf, outcomeOf, sentence, spoken, titleOf, until, useTick, when, now, type Dot } from "./util";
+import { ago, dayOf, diskBytes, dotOf, hhmm, lastOf, outcomeOf, sentence, spoken, titleOf, until, useTick, when, now, type Dot } from "./util";
 import { desktopHandoffOf, openScreen } from "../screen/state";
 import { alwaysTitle, grantOf } from "../approval";
 
@@ -124,7 +124,7 @@ export function Needs() {
 
 interface CpuNode {
   node: string;
-  sample: null | { cores: number; working: number; busy: number; daemon: number; children: number; top: { thread: string; cpu: number }[] };
+  sample: null | { disk?: { available: number; total: number }; cores: number; working: number; busy: number; daemon: number; children: number; top: { thread: string; cpu: number }[] };
 }
 const pct = (n: number) => n > 0 && n < 0.1 ? "<0.1%" : `${+n.toFixed(1)}%`;
 
@@ -150,7 +150,7 @@ export function NodeCpu() {
   }, []);
   if (!nodes.length) return null;
   const titles = new Map(threads.value.map(t => [t.id, titleOf(t)]));
-  return <Section title="Node CPU" sub="100% = all logical CPUs">
+  return <Section title="Node CPU & disk" sub="CPU: 100% = all logical CPUs · Disk: data volume">
     <div class="cpu-grid">{nodes.map(({ node, sample: s }) => {
       if (!s) return <div key={node}><b>{node}</b> <span class="meta">unavailable</span></div>;
       const other = Math.max(0, s.busy - s.daemon - s.children);
@@ -158,6 +158,10 @@ export function NodeCpu() {
         <div class="cpu-head"><b>{node}</b><span class="meta">{s.cores} CPUs · {s.working} working</span><strong>{pct(s.busy)}</strong></div>
         <div class="cpu-bar" aria-hidden="true"><i style={{ width: `${s.daemon}%` }} /><i style={{ width: `${s.children}%` }} /><i style={{ width: `${other}%` }} /></div>
         <div class="cpu-key meta"><span>Daemon {pct(s.daemon)}</span><span>Children {pct(s.children)}</span><span title="Other host load, including processes missed between samples">Other {pct(other)}</span></div>
+        {s.disk && <div class="disk-row">
+          <div class="cpu-head meta">Disk<strong>{diskBytes(s.disk.available)} free of {diskBytes(s.disk.total)}</strong></div>
+          <div class="cpu-bar" aria-hidden="true"><i style={{ width: `${100 * (1 - s.disk.available / s.disk.total)}%` }} /></div>
+        </div>}
         {s.top.map(t => <div class="cpu-thread meta" key={t.thread}>{pct(t.cpu)} <TLink id={t.thread}>{titles.get(t.thread) || t.thread}</TLink></div>)}
       </div>;
     })}</div>

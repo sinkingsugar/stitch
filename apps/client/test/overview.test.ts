@@ -5,6 +5,15 @@ import { expect, test } from "bun:test";
 import { DAYS, recentThreads } from "../src/home/source";
 import type { ThreadItem } from "../src/model";
 
+import { diskBytes } from "../src/home/util";
+
+test("disk capacity uses compact decimal units, including a full disk", () => {
+  expect(diskBytes(0)).toBe("0 B");
+  expect(diskBytes(512_000_000)).toBe("512 MB");
+  expect(diskBytes(27_500_000_000)).toBe("27.5 GB");
+  expect(diskBytes(2_000_000_000_000)).toBe("2 TB");
+});
+
 const SECTIONS = ["Stats", "NodeCpu", "Availability", "Needs", "Loose", "Working", "Scheduled", "Threads", "Timeline"];
 const read = (p: string) => Bun.file(new URL("../src/" + p, import.meta.url)).text();
 

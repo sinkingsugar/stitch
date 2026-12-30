@@ -3,6 +3,13 @@ import { signal } from "@preact/signals";
 import type { ThreadItem } from "../model";
 import { blocked } from "./state";
 
+export function diskBytes(bytes: number): string {
+  const units = ["B", "kB", "MB", "GB", "TB", "PB", "EB"];
+  let i = 0;
+  while (bytes >= 1000 && i < units.length - 1) { bytes /= 1000; i++; }
+  return `${+bytes.toFixed(1)} ${units[i]}`;
+}
+
 /** Ticks every second while something that shows elapsed time is mounted. */
 export const now = signal(Date.now());
 let ticking = 0;

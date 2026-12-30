@@ -14,7 +14,7 @@ rustflags = ["-C", "llvm-args=-align-all-nofallthru-blocks=4"]
 
 # Where Google's `agy` sign-in is read from (the `antigravity` provider,
 # design §2.8): for everything cargo runs (tests, `cargo run`), a home with
-# no sign-in, so no test node sees the user's and none starts agy. An
-# installed `stitch` reads the user's home.
+# no sign-in. Tests do not depend on it: only a release `stitch` reads the
+# user's home (`stitch_antigravity::allow_users_sign_in`).
 [env]
 STITCH_AGY_HOME = { value = "target/no-agy-sign-in", relative = true, force = true }

@@ -94,6 +94,49 @@ pub fn service_wait() -> Duration {
   Duration::from_secs(secs)
 }
 
+/// How long a client waits for a node that is starting (its process alive,
+/// or its lock held) to serve: 2 minutes, which only a start that hangs
+/// takes; `STITCH_START_WAIT_SECS` for tests. A disk that stalls holds a
+/// start up for longer than any short limit, before it takes its lock too
+/// (issue dps4: the client gave up after 10 s, saying no node ran).
+fn start_wait() -> Duration {
+  let secs = std::env::var("STITCH_START_WAIT_SECS")
+    .ok()
+    .and_then(|s| s.parse().ok())
+    .unwrap_or(120);
+  Duration::from_secs(secs)
+}
+
+/// What a client says of a node that has not served within its wait.
+fn still_starting(data: &Path, pid: &str, waited: Duration) -> Error {
+  Error::Config(format!(
+    "the node (pid {pid}) is starting and does not answer after {} s: try again in a while, or see {}",
+    waited.as_secs(),
+    data.join("node.log").display()
+  ))
+}
+
+/// Connects to the node holding the lock, waiting for it to serve (it takes
+/// the lock first, then checks its build and opens its store) for `limit`
+/// at most; `NotRunning` once none holds it.
+async fn connect_to_holder(data: &Path, limit: Duration) -> Result<Client> {
+  let since = std::time::Instant::now();
+  loop {
+    match Client::connect(data).await {
+      Err(Error::NotRunning) => {}
+      other => return other,
+    }
+    let Some(pid) = crate::node::holder(data) else {
+      // Between the two looks it may have served, or gone.
+      return Client::connect(data).await;
+    };
+    if since.elapsed() >= limit {
+      return Err(still_starting(data, &pid, limit));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+}
+
 /// Starts the service of a node (it may be starting or restarting already).
 pub fn start_service(data: &Path, kind: &str, name: &str) -> Result<()> {
   let out = if kind == "systemd" {
@@ -364,7 +407,7 @@ impl Client {
             return Ok(c);
           }
         }
-        return Client::connect(data).await;
+        return connect_to_holder(data, start_wait()).await;
       }
       let err = log.try_clone().map_err(Error::io(log_path.display()))?;
       let mut cmd = Command::new(exe);
@@ -378,12 +421,20 @@ impl Client {
       #[cfg(unix)]
       std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
       let mut child = cmd.spawn().map_err(Error::io(exe.display()))?;
-      for _ in 0..100 {
+      let since = std::time::Instant::now();
+      let limit = start_wait();
+      // As long as its process lives, however late it takes the lock.
+      loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Ok(c) = Client::connect(data).await {
           return Ok(c);
         }
         if let Ok(Some(status)) = child.try_wait() {
+          // Another node took the lock before it (another client's, started
+          // at the same moment): that one is waited for.
+          if running(data) {
+            break;
+          }
           let log = std::fs::read_to_string(&log_path).unwrap_or_default();
           let tail: Vec<&str> = log.lines().rev().take(5).collect();
           let tail: Vec<&str> = tail.into_iter().rev().collect();
@@ -392,19 +443,13 @@ impl Client {
             tail.join("\n")
           )));
         }
-      }
-    }
-    // A node holding the lock but not serving yet (starting: it takes the
-    // lock first, then checks its build and opens its store) is waited for.
-    for _ in 0..300 {
-      match Client::connect(data).await {
-        Err(Error::NotRunning) if running(data) => {
-          tokio::time::sleep(Duration::from_millis(100)).await;
+        if since.elapsed() >= limit {
+          return Err(still_starting(data, &child.id().to_string(), limit));
         }
-        other => return other,
       }
     }
-    Client::connect(data).await
+    // A node holding the lock but not serving yet is waited for.
+    connect_to_holder(data, start_wait()).await
   }
 
   /// Sends a request and returns its single reply.
@@ -596,6 +641,31 @@ async fn next(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A node that holds the lock and does not serve yet is said to be
+  /// starting, never that none runs; with the lock free, none does.
+  #[tokio::test]
+  async fn a_node_that_starts_slowly_is_not_said_to_be_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let wait = || connect_to_holder(dir.path(), Duration::from_millis(300));
+    let lock = crate::node::lock_wait(dir.path(), None).unwrap();
+    let Err(e) = wait().await else {
+      panic!("nothing serves")
+    };
+    let pid = std::process::id();
+    assert!(
+      e.to_string()
+        .contains(&format!("the node (pid {pid}) is starting")),
+      "{e}"
+    );
+    drop(lock);
+    // A process forked by a test beside this one may hold the lock's
+    // descriptor until it executes.
+    while crate::node::holder(dir.path()).is_some() {
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(matches!(wait().await, Err(Error::NotRunning)));
+  }
 
   #[test]
   fn hellos_of_every_version_are_read() {

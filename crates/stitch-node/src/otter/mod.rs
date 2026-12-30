@@ -50,7 +50,7 @@ pub(crate) mod process;
 
 pub use host::{GmailHost, OtterTools};
 pub(crate) use host::{Scripts, lazy_section};
-pub(crate) use process::ProcessConfig;
+pub(crate) use process::{ProcessConfig, Starts};
 
 /// The catalog scripts compile against (a capability profile's shard rule
 /// is checked over it).

@@ -5,6 +5,8 @@
 #![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
+mod support;
+
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -264,7 +266,7 @@ impl World {
   }
 
   fn command(&self) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_stitch"));
+    let mut c = support::stitch(env!("CARGO_BIN_EXE_stitch"));
     c.arg("--data")
       .arg(self.data())
       .current_dir(self.dir.join("work"))

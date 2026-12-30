@@ -2813,7 +2813,11 @@ async fn a_thread_spawned_to_a_place_on_another_node_works_in_it() {
   )
   .await;
   let mut results = Vec::new();
-  p.chat(&global_chat(None, "Have the Mac look at otter."), |r| {
+  let mut chat = global_chat(None, "Have the Mac look at otter.");
+  if let Request::Chat { tools, .. } = &mut chat {
+    *tools = vec!["-web".into()];
+  }
+  p.chat(&chat, |r| {
     if let Reply::ToolResult { ok, output } = r {
       results.push((*ok, output.clone()));
     }
@@ -2842,6 +2846,21 @@ async fn a_thread_spawned_to_a_place_on_another_node_works_in_it() {
   // The thread works in the checkout: its instructions are there.
   let body = mac_sent.lock().unwrap()[0].clone();
   assert!(body["system"].to_string().contains("OTTER RULES"), "{body}");
+  // What its spawner may not have is written beside it too, for a node
+  // that holds the checkout's records alone.
+  let index = Index::open(&d.join("mac/index.sqlite")).unwrap();
+  let threads = index.records(Some("thread")).unwrap();
+  let child = (threads.iter())
+    .find(|t| t.fields["goal"] == "Look at the repo.")
+    .unwrap();
+  let held: Vec<_> = index
+    .sources("toolset", "thread", &child.id, None)
+    .unwrap()
+    .into_iter()
+    .filter(|r| r.fields["tool_ceilings"].to_string().contains("-web"))
+    .collect();
+  assert!(held.iter().any(|r| r.repo == child.repo), "{held:?}");
+  assert!(held.iter().any(|r| r.repo != child.repo), "{held:?}");
 
   p.request(&Request::Stop).await.unwrap();
   phone_node.wait().await.unwrap();
@@ -3520,6 +3539,75 @@ async fn a_spawned_thread_knows_itself_and_does_its_goal_itself() {
 
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
+}
+
+/// A thread hands its own goal to another node (issue n328: a Linux thread
+/// with macOS-only work was refused); the thread it starts there hands it
+/// neither back, reworded or not, nor straight down again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_goes_to_another_node_and_not_back() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let goal = "CHILD: run the sandbox tests on this Mac";
+  let near = "CHILD: run the sandbox tests on this Mac, please";
+  let (phone_node, mac_node, mut p, phone_sent, mac_sent) = keyed_pair(
+    &d,
+    vec![
+      (
+        "TALK",
+        vec![
+          tool_call("t1", "spawn", json!({"goal": goal})),
+          answer("On it."),
+          answer("Heard."),
+        ],
+      ),
+      (
+        "CHILD",
+        vec![
+          tool_call("c1", "spawn", json!({"node": "mac", "goal": near})),
+          answer("Handed to the Mac."),
+          answer("Heard."),
+        ],
+      ),
+    ],
+    vec![(
+      "CHILD",
+      vec![
+        tool_call("m1", "spawn", json!({"node": "phone", "goal": near})),
+        tool_call("m2", "spawn", json!({"node": "mac", "goal": goal})),
+        answer("Ran them here."),
+      ],
+    )],
+    false,
+  )
+  .await;
+  p.chat(&global_chat(None, "TALK: start it"), |_| None)
+    .await
+    .unwrap();
+  until("the phone child's two steps", || {
+    of(&phone_sent, "CHILD").len() >= 2
+  })
+  .await;
+  let handed = of(&phone_sent, "CHILD")[1]["messages"].to_string();
+  assert!(handed.contains("Spawned thread "), "{handed}");
+  until("the Mac child's three steps", || {
+    of(&mac_sent, "CHILD").len() >= 3
+  })
+  .await;
+  let steps = of(&mac_sent, "CHILD");
+  let back = steps[1]["messages"].to_string();
+  assert!(back.contains("already ran on phone"), "{back}");
+  let local = steps[2]["messages"].to_string();
+  assert!(
+    local.contains("refused: this goal is your own goal"),
+    "{local}"
+  );
+
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  let mut m = Client::connect(&d.join("mac")).await.unwrap();
+  m.request(&Request::Stop).await.unwrap();
+  mac_node.wait().await.unwrap();
 }
 
 /// The phone and the Mac, paired and running, each node's model answering
@@ -4765,6 +4853,163 @@ async fn an_assignment_a_sync_of_one_repository_brings_is_taken() {
   })
   .await;
   drop(m);
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
+/// An assignment that says its thread has ceilings (design §2.14) is not
+/// taken before the record with them came, in a later sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assignment_waits_for_its_threads_ceilings() {
+  waits_for_ceilings(false).await;
+}
+
+/// Nor is a message for a thread already here (a new chat's first, put on
+/// another node).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_waits_for_its_threads_ceilings() {
+  waits_for_ceilings(true).await;
+}
+
+async fn waits_for_ceilings(message: bool) {
+  use stitch_records::{Author, Draft, Ref, kinds};
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let made = d.join("made");
+  let touch = json!({"command": format!("touch {}", made.display())});
+  let (phone_node, mac_node, mut p, _, mac_sent) = keyed_pair(
+    d,
+    Vec::new(),
+    vec![(
+      "CHILD",
+      vec![tool_call("m1", "shell_run", touch), answer("Child done.")],
+    )],
+    false,
+  )
+  .await;
+  let mut m = Client::connect(&d.join("mac")).await.unwrap();
+  let root = RecordRoot::open(&d.join("phone-home")).unwrap();
+  let phone: stitch_records::NodeName = "phone".parse().unwrap();
+  let mut thread = "2026-12-26T120000Z-mac-abcd".to_owned();
+  if message {
+    // The Mac's own, so its turns run there.
+    let mac: stitch_records::NodeName = "mac".parse().unwrap();
+    let draft = Draft::new(kinds::THREAD, Author::user(mac.clone())).unwrap();
+    thread = root.publish(&mac, draft).unwrap().id.to_string();
+  }
+  let mut draft = Draft::new(kinds::ASSIGNMENT, Author::user(phone.clone()))
+    .and_then(|r| r.field("node", "mac"))
+    .and_then(|r| r.field("goal", "CHILD: look into it"))
+    .and_then(|r| r.field("thread", thread.as_str()))
+    .and_then(|r| r.field("wake", false))
+    .and_then(|r| r.field("ceilings", true))
+    .unwrap();
+  if message {
+    draft = draft
+      .field("continue", true)
+      .and_then(|r| r.reference("thread", Ref::to(thread.parse().unwrap())))
+      .unwrap();
+  }
+  root.publish(&phone, draft).unwrap();
+  let sync = Request::SyncRepo {
+    peer: "phone".into(),
+    repo: "home".into(),
+  };
+  m.request(&sync).await.unwrap();
+  tokio::time::sleep(Duration::from_secs(3)).await;
+  assert!(
+    mac_sent.lock().unwrap().is_empty(),
+    "started with no ceiling"
+  );
+
+  let held = toml::Value::Array(vec![toml::Value::Array(vec!["-shell".into()])]);
+  let draft = Draft::new(kinds::TOOLSET, Author::user(phone.clone()))
+    .and_then(|r| r.reference("thread", Ref::to(thread.parse().unwrap())))
+    .and_then(|r| r.field("tool_ceilings", held))
+    .unwrap();
+  root.publish(&phone, draft).unwrap();
+  m.request(&sync).await.unwrap();
+  until("the assignment taken", || {
+    !mac_sent.lock().unwrap().is_empty()
+  })
+  .await;
+  let tools = offered(&mac_sent.lock().unwrap()[0]);
+  assert!(!tools.is_empty() && !tools.contains(&"shell_run".to_owned()));
+  // The script answers a thread by its first text, here the goal's only for
+  // a new one.
+  if !message {
+    until("its tool called", || of(&mac_sent, "CHILD").len() >= 2).await;
+    let result = of(&mac_sent, "CHILD")[1]["messages"].to_string();
+    assert!(
+      result.contains("shell_run is off for this thread"),
+      "{result}"
+    );
+  }
+  assert!(!made.exists());
+  drop(m);
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
+}
+
+/// What is off for a thread is off for the one it starts on another node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ceiling_crosses_to_another_node() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let made = d.join("made");
+  let touch = json!({"command": format!("touch {}", made.display())});
+  let (phone_node, mac_node, mut p, _, mac_sent) = keyed_pair(
+    d,
+    vec![(
+      "TALK",
+      vec![
+        tool_call(
+          "t1",
+          "spawn",
+          json!({"node": "mac", "goal": "CHILD: touch it", "toolset": ["+*", "+shell"]}),
+        ),
+        answer("On it."),
+        answer("Heard."),
+      ],
+    )],
+    vec![(
+      "CHILD",
+      vec![tool_call("m1", "shell_run", touch), answer("Tried.")],
+    )],
+    false,
+  )
+  .await;
+  let mut chat = global_chat(None, "TALK: start it");
+  if let Request::Chat { tools, .. } = &mut chat {
+    *tools = vec!["-shell".into()];
+  }
+  let Reply::ChatDone { thread: talk, .. } = p.chat(&chat, |_| None).await.unwrap() else {
+    panic!()
+  };
+  until("the Mac child's two steps", || {
+    of(&mac_sent, "CHILD").len() >= 2
+  })
+  .await;
+  let result = of(&mac_sent, "CHILD")[1]["messages"].to_string();
+  assert!(
+    result.contains("shell_run is off for this thread"),
+    "{result}"
+  );
+  assert!(!made.exists());
+  let index = Index::open(&d.join("mac/index.sqlite")).unwrap();
+  let a = index.records(Some("assignment")).unwrap();
+  assert_eq!(a[0].fields["ceilings"], true, "{:?}", a[0].fields);
+  // A message for it says so too.
+  let child = a[0].fields["thread"].as_str().unwrap();
+  p.request(&send_from(child, "CHILD: and?", &talk, false))
+    .await
+    .unwrap();
+  let index = Index::open(&d.join("phone/index.sqlite")).unwrap();
+  let a = index.records(Some("assignment")).unwrap();
+  let message = a.iter().find(|a| a.fields["continue"] == true).unwrap();
+  assert_eq!(message.fields["ceilings"], true, "{:?}", message.fields);
   p.request(&Request::Stop).await.unwrap();
   phone_node.wait().await.unwrap();
   mac_node.stop().await.unwrap();

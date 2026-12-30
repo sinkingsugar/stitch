@@ -369,7 +369,7 @@ const availability: NodeAvailability[] = [
   { node: "devbox-1", mode: "always", portable: false, power: "unknown", percent: null, local: false },
 ];
 const cpuNow = () => ({ nodes: [
-  { node: "desk", sample: { cores: 24, working: 2, busy: 38.2, daemon: 3.1, children: 26.4, top: [{ thread: threads[1]!.id, cpu: 21.5 }] } },
+  { node: "desk", sample: { disk: { available: 375_000_000_000, total: 1_000_000_000_000 }, cores: 24, working: 2, busy: 38.2, daemon: 3.1, children: 26.4, top: [{ thread: threads[1]!.id, cpu: 21.5 }] } },
   { node: "laptop", sample: null },
 ] });
 

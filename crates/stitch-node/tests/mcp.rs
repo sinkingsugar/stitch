@@ -273,6 +273,16 @@ async fn tests() {
   assert_eq!(log_of(&log).matches("started").count(), 1);
 
   // An enable list of patterns keeps the list small.
+  // Under what a parent was not allowed: listed and called no more, and a
+  // server off whole is not even said to be down.
+  let held = McpTools::new(&hub, &["*".into()], scratch.clone()).under(vec![
+    vec!["-*".into(), "+tiny__*".into()],
+    vec!["-tiny__e*".into()],
+  ]);
+  held.prepare().await;
+  assert!(held.has("tiny__fail") && !held.has("tiny__echo"));
+  assert!(!held.has("broken__unavailable"));
+  drop(held);
   let few = McpTools::new(
     &hub,
     &["tiny__e*".into(), "tiny__fail".into()],

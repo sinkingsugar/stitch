@@ -1,6 +1,6 @@
 //! A shell session on a PTY.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
@@ -678,7 +678,9 @@ struct State {
   log_parser: vte::Parser,
   screen: vt100::Parser,
   prompts: u64,
-  last_prompt: Option<Marker>,
+  /// The last prompts (`PROMPTS_KEPT`), the newest last: how a command
+  /// ended, whatever others ran since.
+  recent: VecDeque<Marker>,
   ended: bool,
   /// A line was entered at the prompt and its prompt has not come back:
   /// the shell is busy even when it holds the terminal itself (a builtin
@@ -704,6 +706,35 @@ struct State {
   /// Files long commands are sourced from, with the prompts seen before
   /// each was entered: removed once one more came.
   sourced: Vec<(PathBuf, u64)>,
+}
+
+/// Prompts remembered (`State::recent`).
+const PROMPTS_KEPT: usize = 64;
+
+impl State {
+  fn last_prompt(&self) -> Option<&Marker> {
+    self.recent.back()
+  }
+
+  /// The first prompt shown after the `before` first ones, while it is
+  /// remembered.
+  fn prompt_after(&self, before: u64) -> Option<&Marker> {
+    let forgotten = self.prompts - self.recent.len() as u64;
+    self.recent.get(before.checked_sub(forgotten)? as usize)
+  }
+}
+
+/// Whose state an `Outcome` tells.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+  /// A command's: its own end and output, whatever ran since.
+  Command,
+  /// What was sent to a program: how the terminal stands now, and what was
+  /// printed up to the last prompt.
+  Input,
+  /// The screen's: how the terminal stands now, and what was printed until
+  /// now.
+  Screen,
 }
 
 /// Where the shell runs: here, on a PTY of this node's, or elsewhere
@@ -930,7 +961,9 @@ fn program_name(pid: Pid) -> String {
   spawn::program_name(pid).unwrap_or_else(|| "a program".into())
 }
 
-/// Cuts `text` in the middle when longer than `max` characters.
+/// Cuts `text` in the middle when longer than `max` characters, saying how
+/// many whole lines are left out, or characters when none is (the cut
+/// inside one line, or from one into the next).
 fn clip(text: &str, max: usize) -> (String, bool) {
   let count = text.chars().count();
   if count <= max {
@@ -938,11 +971,13 @@ fn clip(text: &str, max: usize) -> (String, bool) {
   }
   let head: String = text.chars().take(max / 3).collect();
   let tail: String = text.chars().skip(count - (max - max / 3)).collect();
-  let omitted = text.lines().count() - head.lines().count() - tail.lines().count();
-  (
-    format!("{head}\n[… {omitted} lines omitted …]\n{tail}"),
-    true,
-  )
+  // A line cut in two is in both, so they may hold one more than `text`.
+  let shown = head.lines().count() + tail.lines().count();
+  let omitted = match text.lines().count().saturating_sub(shown) {
+    0 => format!("{} characters", count - max),
+    lines => format!("{lines} lines"),
+  };
+  (format!("{head}\n[… {omitted} omitted …]\n{tail}"), true)
 }
 
 impl Session {
@@ -1115,7 +1150,7 @@ impl Session {
       log_parser: vte::Parser::new(),
       screen: vt100::Parser::new(nonzero(rows), nonzero(cols), SCROLLBACK),
       prompts: 0,
-      last_prompt: None,
+      recent: VecDeque::new(),
       ended: false,
       pending: false,
       entered: None,
@@ -1202,7 +1237,10 @@ impl Session {
             let saw_prompt = !markers.is_empty();
             for m in markers {
               s.prompts += 1;
-              s.last_prompt = Some(m);
+              if s.recent.len() == PROMPTS_KEPT {
+                s.recent.pop_front();
+              }
+              s.recent.push_back(m);
               s.pending = false;
             }
             let prompts = s.prompts;
@@ -1397,7 +1435,7 @@ impl Session {
       let s = self.inner.state.lock().expect("state lock");
       (
         s.ended,
-        s.last_prompt.as_ref().map_or(0, |m| m.status),
+        s.last_prompt().map_or(0, |m| m.status),
         s.pending,
         (s.pending && self.is_remote()).then(|| Self::remote_program(&s)),
       )
@@ -1484,7 +1522,7 @@ impl Session {
     let mut rx = self.inner.changed.subscribe();
     let shown = || {
       let s = self.inner.state.lock().expect("state lock");
-      s.last_prompt.as_ref().is_none_or(|m| s.log.shown_after(m))
+      s.last_prompt().is_none_or(|m| s.log.shown_after(m))
     };
     let _ = tokio::time::timeout(limit, async {
       while !shown() {
@@ -1555,7 +1593,10 @@ impl Session {
   /// person's typing (`Error::Typed`).
   async fn exchange(&self, input: Input, wait: Wait, mind: bool) -> Result<Outcome> {
     let started = Instant::now();
-    let is_command = matches!(input, Input::Command(_));
+    let of = match input {
+      Input::Command(_) => Of::Command,
+      Input::Bytes(_) => Of::Input,
+    };
     let mut rx = self.inner.changed.subscribe();
     // Written whole by a task of its own, so a call cut short leaves no
     // input half sent (a paste left open swallows the next Ctrl+C). What
@@ -1704,31 +1745,33 @@ impl Session {
     // Ended: how, once its backend said (a moment after its output ended).
     self.wait_exited(Duration::from_secs(1)).await;
     let elapsed = started.elapsed();
-    Ok(self.outcome(from, prompts_before, is_command, oom_before, elapsed))
+    Ok(self.outcome(from, prompts_before, of, oom_before, elapsed))
   }
 
   fn outcome(
     &self,
     from: u64,
     prompts_before: u64,
-    is_command: bool,
+    of: Of,
     oom_before: Option<u64>,
     elapsed: Duration,
   ) -> Outcome {
     let status = self.status();
     let s = self.inner.state.lock().expect("state lock");
     let finished = s.prompts > prompts_before;
-    // The command's own end, when its prompt was the last: another one, typed
-    // since, may run already, which is not how this one stands.
-    let status = match (&s.last_prompt, status) {
-      (Some(m), Status::Running { .. })
-        if is_command && s.prompts == prompts_before + 1 && s.pending =>
-      {
-        Status::AtPrompt { exit: m.status }
-      }
-      (_, status) => status,
+    // A command's own end is the first prompt after it: others may have been
+    // typed, and have ended, since.
+    let own = (of == Of::Command)
+      .then(|| s.prompt_after(prompts_before))
+      .flatten();
+    let status = match (own, status) {
+      (_, Status::Closed) => Status::Closed,
+      (Some(m), _) => Status::AtPrompt { exit: m.status },
+      (None, status) => status,
     };
-    let raw = match (&s.last_prompt, finished) {
+    // A command that runs now is on the screen: its output counts there.
+    let on_screen = of == Of::Screen && matches!(status, Status::Running { .. });
+    let raw = match (own.or(s.last_prompt()), finished && !on_screen) {
       // Everything up to the line the prompt came on, and what that line
       // held before it (output without a final newline).
       (Some(m), true) => {
@@ -1917,7 +1960,7 @@ impl Session {
     let s = self.inner.state.lock().expect("state lock");
     let e = s.entered.as_ref()?;
     let finished = s.prompts > e.prompts;
-    let text = match (&s.last_prompt, finished) {
+    let text = match (s.last_prompt(), finished) {
       (Some(m), true) => {
         let mut text = s.log.text(e.from, Some(m.line));
         if !m.partial.is_empty() {
@@ -2098,7 +2141,14 @@ impl Session {
         let done = s.prompts > prompts || s.ended;
         let mut matched = None;
         if let Until::Line(re) = until {
-          let current = s.log.current_line();
+          // Once another command was entered, up to this one's prompt.
+          let own = s
+            .entered
+            .as_ref()
+            .is_some_and(|e| e.prompts > prompts)
+            .then(|| s.prompt_after(prompts))
+            .flatten();
+          let current = own.map_or_else(|| s.log.current_line(), |m| m.line);
           if current > scanned {
             matched = s
               .log
@@ -2110,7 +2160,7 @@ impl Session {
           }
           // The line being written, without passing it: it may grow.
           if matched.is_none() {
-            let partial = s.log.text(current, None);
+            let partial = own.map_or_else(|| s.log.text(current, None), |m| m.partial.clone());
             if re.is_match(&partial) {
               matched = Some(partial);
             }
@@ -2140,10 +2190,14 @@ impl Session {
     if done {
       self.wait_exited(Duration::from_secs(1)).await;
     }
+    let of = match until {
+      Until::Screen(_) => Of::Screen,
+      Until::Done | Until::Line(_) => Of::Command,
+    };
     Ok(Waited {
       matched,
       done,
-      outcome: self.outcome(from, prompts, true, oom_before, started.elapsed()),
+      outcome: self.outcome(from, prompts, of, oom_before, started.elapsed()),
     })
   }
 
@@ -2341,6 +2395,29 @@ mod tests {
     s.close().await;
   }
 
+  /// Output is cut wherever the limit falls, inside a line too, and what is
+  /// said to be left out is right.
+  #[test]
+  fn a_cut_says_what_it_leaves_out() {
+    let said = |text: &str| {
+      let (out, cut) = clip(text, 30);
+      assert!(cut, "{text:?}");
+      let (_, rest) = out.split_once("\n[… ").unwrap();
+      let (said, tail) = rest.split_once(" omitted …]\n").unwrap();
+      assert!(text.ends_with(tail));
+      said.to_owned()
+    };
+    // One line, longer than the limit; and among short ones.
+    assert_eq!(said(&"x".repeat(100)), "70 characters");
+    assert_eq!(said(&format!("a\n{}\nb", "è".repeat(100))), "74 characters");
+    // Cut from one line into the next: no whole line is missing.
+    let two = format!("{}\n{}", "x".repeat(50), "y".repeat(50));
+    assert_eq!(said(&two), "71 characters");
+    // Whole lines missing: head "a\n" ×5, tail "a\n" ×10.
+    assert_eq!(said(&"a\n".repeat(50)), "35 lines");
+    assert_eq!(clip("short", 30), ("short".into(), false));
+  }
+
   /// A command that ended says so, whatever was typed after it and runs by
   /// the time it is asked.
   #[tokio::test(flavor = "multi_thread")]
@@ -2357,12 +2434,122 @@ mod tests {
       .await
       .unwrap();
     assert!(matches!(next.status, Status::Running { .. }), "{next:?}");
-    let o = s.outcome(from, before, true, None, Duration::ZERO);
+    let o = s.outcome(from, before, Of::Command, None, Duration::ZERO);
     assert_eq!(o.status, Status::AtPrompt { exit: 3 });
     // What was typed to a program is told how the terminal stands now.
-    let o = s.outcome(from, before, false, None, Duration::ZERO);
+    let o = s.outcome(from, before, Of::Input, None, Duration::ZERO);
     assert!(matches!(o.status, Status::Running { .. }), "{o:?}");
+    // The next one over too: neither its exit nor its output is this one's.
+    s.send(b"\x03", Wait::prompt(Duration::from_secs(10)))
+      .await
+      .unwrap();
+    let done = Wait::prompt(Duration::from_secs(10));
+    s.run("echo third", done).await.unwrap();
+    let o = s.outcome(from, before, Of::Command, None, Duration::ZERO);
+    assert_eq!(o.status, Status::AtPrompt { exit: 3 });
+    assert_eq!(o.output, "second");
     s.close().await;
+  }
+
+  /// A wait on the screen that a later command's output fulfils says how
+  /// the terminal stands then, not how the command it began under ended.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_screen_wait_met_by_the_next_command_says_it_runs() {
+    let s = Session::spawn(Config::new(std::env::temp_dir()))
+      .await
+      .unwrap();
+    let go = tempfile::tempdir().unwrap();
+    let file = go.path().join("go");
+    let first = format!(
+      "until [ -e '{}' ]; do sleep 0.05; done; echo first; (exit 3)",
+      file.display()
+    );
+    let running = s
+      .run(&first, Wait::prompt(Duration::from_millis(100)))
+      .await
+      .unwrap();
+    assert!(matches!(running.status, Status::Running { .. }));
+    let until = Until::Screen(ScreenUntil {
+      shows: Some(regex::Regex::new("^READY-\\d$").unwrap()),
+      ..ScreenUntil::default()
+    });
+    // Polled first, so it begins under the first command.
+    let mut wait = Box::pin(s.wait_for(&until, Some(Duration::from_secs(30))));
+    assert!(still_pending(&mut wait).await);
+    std::fs::write(&file, "").unwrap();
+    s.wait_for(&Until::Done, Some(Duration::from_secs(20)))
+      .await
+      .unwrap();
+    let (waited, _) = tokio::join!(
+      wait,
+      s.run(
+        "echo READY-1; sleep 30",
+        Wait::prompt(Duration::from_millis(500))
+      )
+    );
+    let waited = waited.unwrap();
+    assert_eq!(waited.matched.as_deref(), Some("READY-1"));
+    assert!(!waited.done);
+    let o = waited.outcome;
+    assert!(matches!(o.status, Status::Running { .. }), "{o:?}");
+    assert!(o.output.contains("first"), "{o:?}");
+    assert!(o.output.ends_with("READY-1"), "{o:?}");
+    s.close().await;
+  }
+
+  /// A wait for a line of a command's output is not met by the next one's,
+  /// even when that ran before the wait looked again; what the command left
+  /// in the background still counts.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_line_wait_is_not_met_by_the_next_command() {
+    let s = Session::spawn(Config::new(std::env::temp_dir()))
+      .await
+      .unwrap();
+    let go = tempfile::tempdir().unwrap();
+    let file = go.path().join("go");
+    let done = || Wait::prompt(Duration::from_secs(20));
+    let first = format!(
+      "until [ -e '{}' ]; do sleep 0.05; done; echo first; (exit 3)",
+      file.display()
+    );
+    s.run(&first, Wait::prompt(Duration::from_millis(100)))
+      .await
+      .unwrap();
+    let ready = Until::Line(regex::Regex::new("^READY$").unwrap());
+    let mut wait = Box::pin(s.wait_for(&ready, Some(Duration::from_secs(30))));
+    assert!(still_pending(&mut wait).await);
+    std::fs::write(&file, "").unwrap();
+    s.wait_for(&Until::Done, Some(Duration::from_secs(20)))
+      .await
+      .unwrap();
+    s.run("echo READY", done()).await.unwrap();
+    let waited = wait.await.unwrap();
+    assert_eq!(waited.matched, None);
+    assert!(waited.done);
+    assert_eq!(waited.outcome.status, Status::AtPrompt { exit: 3 });
+    assert_eq!(waited.outcome.output, "first");
+
+    s.run("(sleep 0.3; echo; echo READY) & true", done())
+      .await
+      .unwrap();
+    // The command is over, so each wait looks once: until it is printed.
+    let mut waited = s.wait_for(&ready, None).await.unwrap();
+    for _ in 0..400 {
+      if waited.matched.is_some() {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      waited = s.wait_for(&ready, None).await.unwrap();
+    }
+    assert_eq!(waited.matched.as_deref(), Some("READY"));
+    s.close().await;
+  }
+
+  /// `f` polled once; whether it is still to end.
+  async fn still_pending<F: Future + Unpin>(f: &mut F) -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *f).poll(cx)))
+      .await
+      .is_pending()
   }
 
   /// A session that ends under a command says how (`Outcome::ended`):

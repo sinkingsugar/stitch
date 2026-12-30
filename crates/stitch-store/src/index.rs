@@ -1459,23 +1459,42 @@ impl Index {
   /// The latest thread compacted from `thread` (the newest `compacted`
   /// record continuing it), if any: one step of `compaction_newest`.
   pub fn compacted_into(&self, thread: &RecordId) -> Option<RecordId> {
-    self
-      .sources(kinds::THREAD, "continues", thread, None)
-      .unwrap_or_default()
-      .into_iter()
-      .filter(|t| t.fields.get("compacted").and_then(Json::as_bool) == Some(true))
-      .max_by_key(|t| t.created)
-      .map(|t| t.id)
-      .filter(|t| t != thread)
+    self.try_compacted_into(thread).ok().flatten()
+  }
+
+  fn try_compacted_into(&self, thread: &RecordId) -> Result<Option<RecordId>> {
+    Ok(
+      self
+        .sources(kinds::THREAD, "continues", thread, None)?
+        .into_iter()
+        .filter(|t| t.fields.get("compacted").and_then(Json::as_bool) == Some(true))
+        .max_by_key(|t| t.created)
+        .map(|t| t.id)
+        .filter(|t| t != thread),
+    )
   }
 
   /// What `thread` continues in now: its compactions followed to the
   /// newest (itself when it was never compacted).
   pub fn compaction_newest(&self, thread: &RecordId) -> RecordId {
+    self.follow_compactions(thread, false).expect("best effort")
+  }
+
+  /// Like `compaction_newest`, but never treat an index error as the end of the chain.
+  pub fn try_compaction_newest(&self, thread: &RecordId) -> Result<RecordId> {
+    self.follow_compactions(thread, true)
+  }
+
+  fn follow_compactions(&self, thread: &RecordId, strict: bool) -> Result<RecordId> {
     let mut id = thread.clone();
     let mut seen = vec![id.clone()];
     for _ in 0..64 {
-      match self.compacted_into(&id) {
+      let next = if strict {
+        self.try_compacted_into(&id)?
+      } else {
+        self.compacted_into(&id)
+      };
+      match next {
         Some(n) if !seen.contains(&n) => {
           seen.push(n.clone());
           id = n;
@@ -1483,7 +1502,7 @@ impl Index {
         _ => break,
       }
     }
-    id
+    Ok(id)
   }
 
   /// The compaction chain `thread` is in, oldest first: back to the

@@ -150,6 +150,8 @@ main.home { overflow: hidden; }
 .cpu-grid > div { min-width: 0; overflow-wrap: anywhere; }
 .cpu-head, .cpu-key { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 10px; }
 .cpu-head strong { margin-left: auto; }
+.disk-row { margin-top: 10px; }
+.disk-row .cpu-bar i { background: var(--mint); }
 .cpu-bar { display: flex; height: 7px; background: var(--edge); border-radius: 4px; overflow: hidden; margin: 6px 0; }
 .cpu-bar i, .cpu-key span::before { background: var(--mint); }
 .cpu-key span::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; }

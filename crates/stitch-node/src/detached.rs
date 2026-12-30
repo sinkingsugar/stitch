@@ -1359,6 +1359,9 @@ pub(crate) struct Spec {
   /// (design §2.14).
   pub tools: Vec<crate::toolset::Entry>,
   pub skills: Vec<crate::toolset::Entry>,
+  /// What it may not go past, whatever its entries say: what whoever
+  /// started it was not allowed.
+  pub ceilings: crate::toolset::Ceilings,
   /// Its report is kept for the user, waking nothing (`wake = false`).
   pub keep: bool,
   /// Memory remembers it; else it is out of memory from its start
@@ -2458,8 +2461,11 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
     &s.state().index,
     &s.state().node,
     &id,
-    &spec.tools,
-    &spec.skills,
+    &crate::toolset::Changes {
+      tools: spec.tools.clone(),
+      skills: spec.skills.clone(),
+      ceilings: spec.ceilings.clone(),
+    },
   )?;
   // Out of memory before its first step, unless asked: nothing of it is
   // observed, and nothing of it recalled anywhere (the fact syncs with the
@@ -4262,13 +4268,26 @@ pub(crate) fn try_turn_with(
             selection.user = user_turn.clone();
             let context = s.context(&place, start.as_deref(), &selection, Some(&thread));
             let read_only = s.read_only(&thread);
-            // A room's turn relayed here by the node that runs the room: a
-            // read-only participant asks the user (in the room) what the
-            // mode refuses, as one whose room runs here does (design §2.27).
-            let room_ask = room_turn
-              .as_ref()
-              .filter(|_| read_only)
-              .and_then(|p| crate::rooms::relayed_ask(&state.index.lock().expect("index lock"), p));
+            let untrusted = crate::profile::is_untrusted(
+              &state.index.lock().expect("index lock"),
+              &thread,
+              &selection.profiles,
+            );
+            // A read-only room participant asks the user (in the room) what the
+            // mode refuses in its room turns (relayed here) and in turns woken
+            // by a spawned thread's report whose reply goes to the room — never
+            // in untrusted, scheduled or event-started turns (design §2.27).
+            let room_ask = if read_only && !untrusted {
+              if let Some(p) = room_turn.as_ref() {
+                crate::rooms::relayed_ask(&state.index.lock().expect("index lock"), p)
+              } else if woken_by_reports && to_room.is_some() {
+                crate::rooms::participant_ask(&s, &thread)
+              } else {
+                None
+              }
+            } else {
+              None
+            };
             let tools = tools_for_room(
               &s,
               &root,
@@ -4604,7 +4623,7 @@ pub(crate) async fn suspend_unresumed(s: &Shared) {
       return;
     }
     for (_, steer) in ending.iter().filter(|(_, st)| !st.suspended()) {
-      steer.suspend();
+      steer.cut();
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
   }

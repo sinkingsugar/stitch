@@ -108,6 +108,9 @@ pub(crate) struct Editing {
   /// the place, and is told what was written (the files a later command
   /// may run).
   pub hazard: Option<Arc<crate::hazard::Guard>>,
+  /// Capability profiles and live thread taint: a tainted or untrusted turn
+  /// never raises a `RoomAsk`.
+  pub ceiling: crate::profile::Ceiling,
 }
 
 fn resolve(cwd: &Path, path: &str, aliases: &crate::place::Aliases) -> PathBuf {
@@ -190,6 +193,9 @@ impl Editing {
       let (Some(ask), Some(approver)) = (&self.room_ask, &self.approver) else {
         return Err(format!("this thread is read-only: {tool} is refused"));
       };
+      if self.ceiling.is_untrusted() {
+        return Err(format!("this thread is read-only: {tool} is refused"));
+      }
       // In a room, the user is there: asked, the answer covers this
       // write wherever it is (design §2.27).
       let shown = self
@@ -449,6 +455,7 @@ mod tests {
       }),
       sandbox: None,
       hazard: None,
+      ceiling: Default::default(),
     }
   }
 

@@ -3,9 +3,10 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+mod support;
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -229,7 +230,7 @@ struct World {
 
 impl World {
   fn stitch(&self, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_stitch"))
+    let out = support::stitch(env!("CARGO_BIN_EXE_stitch"))
       .arg("--data")
       .arg(&self.data)
       .args(args)
@@ -254,7 +255,7 @@ impl World {
 
 impl Drop for World {
   fn drop(&mut self) {
-    let _ = Command::new(env!("CARGO_BIN_EXE_stitch"))
+    let _ = support::stitch(env!("CARGO_BIN_EXE_stitch"))
       .arg("--data")
       .arg(&self.data)
       .args(["node", "stop"])

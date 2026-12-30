@@ -177,6 +177,8 @@ the self-update), `examples/`, `tools/`.
 
 Issues and pull requests are welcome: read [CONTRIBUTING.md](CONTRIBUTING.md)
 first. Contributions are accepted under a Contributor License Agreement.
+You can also [ask Stitch to propose a report or fork PR](docs/self-improve.md#7-contributing-to-the-public-core).
+Local issue reports stay private; publishing a draft requires your review.
 
 ```sh
 just quick          # while developing: fmt, clippy and tests of what changed

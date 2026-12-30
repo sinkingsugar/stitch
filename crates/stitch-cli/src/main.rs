@@ -871,7 +871,18 @@ enum IssueCommand {
     #[arg(long)]
     area: Option<String>,
   },
-  /// Change its state (open, fixing, fixed, dropped), note, fix or
+  /// A thread's public draft for user approval. Without --patch, a GitHub issue.
+  Propose {
+    issue: String,
+    #[arg(long)]
+    title: String,
+    #[arg(long)]
+    body: String,
+    /// A unified git diff against upstream main (contributor fixer only).
+    #[arg(long)]
+    patch: Option<PathBuf>,
+  },
+  /// Change its state (open, fixing, fixed, paused, submitted, dropped), note, fix or
   /// repository.
   Set {
     issue: String,
@@ -984,6 +995,9 @@ enum IssueCommand {
     /// its verdict they ask, never fail: design §2.28).
     #[arg(long, value_parser = ["ask", "auto"])]
     mode: Option<String>,
+    /// End with a proposed public issue, a fork PR, or the existing landing process.
+    #[arg(long, value_parser = ["report", "contribute", "maintainer"])]
+    delivery: Option<String>,
     /// `on`: a protected fix the landing guard clears lands unasked, with
     /// a notice and the command that reverts it (default off).
     #[arg(long, value_parser = ["on", "off"])]
@@ -1156,6 +1170,13 @@ enum ScheduleCommand {
     max_steps: Option<u64>,
     #[arg(long)]
     read_only: bool,
+    /// Changes to the tools of the threads it starts (`-*,+notify`), as
+    /// `chat --tools` takes them (here `--tools` is the profile's).
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    toolset: Vec<String>,
+    /// Changes to their skills.
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    skills: Vec<String>,
     /// Each firing's budget.
     #[arg(long)]
     budget_usd: Option<f64>,
@@ -4334,6 +4355,26 @@ fn run(cli: Cli) -> Result<()> {
         .ok()
         .map(|d| d.display().to_string());
       let input = match action {
+        IssueCommand::Propose {
+          issue,
+          title,
+          body,
+          patch,
+        } => {
+          use std::io::Read;
+          let mut diff = None;
+          if let Some(path) = patch {
+            let mut text = String::new();
+            std::fs::File::open(path)?
+              .take(32769)
+              .read_to_string(&mut text)?;
+            if text.len() > 32768 {
+              return Err("a patch of at most 32 KiB".into());
+            }
+            diff = Some(text);
+          }
+          serde_json::json!({"action": "propose", "issue": issue, "title": title, "body": body, "patch": diff})
+        }
         IssueCommand::Push {
           issue,
           branches,
@@ -4438,13 +4479,14 @@ fn run(cli: Cli) -> Result<()> {
           on,
           off,
           mode,
+          delivery,
           auto_land,
           places,
         } => serde_json::json!({
           "action": "settings", "node": node, "place": place, "budget_usd": budget,
           "daily_usd": daily, "every": every, "model": model,
           "on": if *on { Some(true) } else if *off { Some(false) } else { None },
-          "mode": mode, "auto_land": auto_land.as_deref().map(|a| a == "on"),
+          "mode": mode, "delivery": delivery, "auto_land": auto_land.as_deref().map(|a| a == "on"),
           "places": places,
         }),
       };
@@ -5098,6 +5140,8 @@ fn run(cli: Cli) -> Result<()> {
           model,
           max_steps,
           read_only,
+          toolset,
+          skills,
           budget_usd,
           budget_tokens,
           budget_minutes,
@@ -5124,6 +5168,7 @@ fn run(cli: Cli) -> Result<()> {
             "budget_usd": budget_usd, "budget_tokens": budget_tokens,
             "budget_minutes": budget_minutes, "daily_cap_usd": daily_cap_usd,
             "check": check, "check_file": check_file, "reports_to": reports_to,
+            "toolset": toolset, "skills": skills,
           });
           if *read_only {
             i["read_only"] = true.into();
@@ -7676,6 +7721,7 @@ fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+  stitch_node::antigravity::allow_users_sign_in();
   match run(Cli::parse()) {
     Ok(()) => ExitCode::SUCCESS,
     Err(e) => {

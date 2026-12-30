@@ -49,9 +49,21 @@ pub(crate) struct ProcessConfig {
   /// False when the thread's tool set disabled the `shell` group or the node's
   /// shell approval mode is `off`.
   pub enabled: bool,
+  /// Told before each program starts; its refusal stops it.
+  pub starts: Option<Starts>,
 }
 
+/// What a program about to start is told to: Otter's are the node's own
+/// children, not told apart by their process, so whoever they run for is
+/// kept first (`Shared::held_to`).
+#[derive(Clone)]
+pub(crate) struct Starts(pub Arc<dyn Fn() -> Result<(), String> + Send + Sync>);
+
 impl ProcessConfig {
+  fn starting(&self) -> Result<(), String> {
+    self.starts.as_ref().map_or(Ok(()), |f| (f.0)())
+  }
+
   /// The guest VM, when available and enabled for this thread.
   fn guest(&self) -> Option<&Arc<crate::guest::Guest>> {
     self
@@ -336,6 +348,7 @@ async fn authorize_and_prepare_process(
   {
     return Ok(ProcessDecision::Deny(reason));
   }
+  config.starting()?;
 
   // Merge place `[env]`, `STITCH_THREAD`, and fixer env scrubbing when needed.
   let merged_env = build_child_env(config, thread, &req.env, req.clear_env);
@@ -396,6 +409,7 @@ async fn authorize_and_prepare_shell(
   {
     return Ok(ShellDecision::Deny(reason));
   }
+  config.starting()?;
 
   let merged_env = build_child_env(config, thread, &req.env, false);
 
@@ -717,6 +731,7 @@ async fn run_in_guest(
   let thread_str = thread.map(|t| t.to_string()).unwrap_or_default();
   let read_only =
     config.rules.is_read_only() || req.sandbox.as_ref().is_some_and(|s| s.is_read_only());
+  config.starting()?;
   let target = guest.for_thread(&thread_str)?;
   if guest.per_thread() && read_only && target.mounted_writable() {
     target
@@ -975,6 +990,7 @@ mod tests {
       guest_switch: None,
       guest_work: None,
       enabled: true,
+      starts: None,
     };
     let env = build_child_env(
       &config,
@@ -1042,6 +1058,7 @@ mod tests {
       guest_switch: None,
       guest_work: None,
       enabled: true,
+      starts: None,
     };
 
     let thread: RecordId = "2026-12-08T120000Z-node-test".parse().unwrap();

@@ -129,7 +129,7 @@ pub(crate) fn definitions(peers: &[String], me: &str, model: &str) -> Vec<ToolDe
           "budget_usd": {"type": "number", "description": "Stop it after spending this much (it never gets more than this thread has left)."},
           "budget_minutes": {"type": "integer", "description": "Stop it after this long."},
           "max_steps": {"type": "integer", "description": "Model calls each of its turns may take before it stops and reports (default: the node's, 50 unless configured). Raise it for long work: builds, test runs, driving another agent."},
-          "toolset": {"type": "array", "items": {"type": "string"}, "description": "Changes to its tools, on top of its place's defaults: `+github` (an MCP server), `-web` (a built-in group: shell, web, viewer, weave, memory), `+github__get_*` (a pattern). It does not get this thread's changes otherwise."},
+          "toolset": {"type": "array", "items": {"type": "string"}, "description": "Changes to its tools, on top of its place's defaults, the last entry matching a tool deciding: `+github` (an MCP server), `-web` (a built-in group: shell, web, viewer, files, weave, memory), `+notify` (one built-in tool; `spawn` names all of weave, so `-spawn` turns the whole group off: to leave out spawning alone, list the tools wanted after `-weave` or `-*`), `+github__get_*` (a pattern). `[\"-*\", \"+notify\"]`: only notify. A name nothing has is an error. It does not get this thread's changes otherwise, but never has a tool or skill turned off for this thread, whatever is asked here."},
           "skills": {"type": "array", "items": {"type": "string"}, "description": "Changes to its skills: `-release`, `+mail`."},
           "wake": {"type": "boolean", "description": "Its report wakes this thread (default true; reports that come while it is idle wake it once, together). false: the report is kept for the user, shown when they open this thread, and never wakes it."},
           "recall": {"type": "boolean", "description": "Let it search memory (`recall`): the user's earlier conversations and what remembered threads left (default true). false for work that must not lean on the past (a fresh, independent look) or that only runs given steps."},
@@ -366,6 +366,12 @@ pub(crate) async fn tool(
       let r = async {
         let mut i: SpawnInput =
           serde_json::from_value(input).map_err(|e| Error::Config(e.to_string()))?;
+        // Its sets, checked before anything is asked, started or written.
+        let toolset = s.tool_entries(&i.toolset)?;
+        if let Some(g) = crate::toolset::enables_guarded(&toolset) {
+          return Err(crate::toolset::not_handed_on(g));
+        }
+        let skills = crate::toolset::parse_all(&i.skills)?;
         // How its model is chosen (design §2.7, "Spawn resolution"), kept
         // on the thread apart from the model. `default` and `quick` are
         // the user's own choices: never refused.
@@ -414,13 +420,6 @@ pub(crate) async fn tool(
             }
           }
         }
-        let toolset = crate::toolset::parse_all(&i.toolset)?;
-        if let Some(g) = crate::toolset::enables_guarded(&toolset) {
-          return Err(Error::Config(format!(
-            "`{g}` cannot be handed on: only the user turns it on for a thread (`stitch \
-             toolset`)"
-          )));
-        }
         let (remember, recall) = i.memory();
         let scopes = i
           .scopes
@@ -462,7 +461,7 @@ pub(crate) async fn tool(
           global: false,
           place: i.place.filter(|p| !p.trim().is_empty()),
           toolset,
-          skills: crate::toolset::parse_all(&i.skills)?,
+          skills,
           wake: i.wake != Some(false),
           remember,
           recall,
@@ -506,6 +505,11 @@ pub(crate) async fn tool(
         let mut kept = None;
         if inherited
           && spec.tools
+          && !crate::profile::is_untrusted(
+            &s.state().index.lock().expect("index lock"),
+            &thread,
+            &[],
+          )
           && let Some((ask, approver)) = &room
         {
           if ask.lifted() {
@@ -558,6 +562,7 @@ pub(crate) async fn tool(
           writable,
           Some(&chosen),
           ttl_secs,
+          Default::default(),
         ))
         .await?;
         let ttl_said = ttl_secs
@@ -878,10 +883,23 @@ pub(crate) async fn spawn_scoped(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
 ) -> Result<Spawned> {
-  spawn_with(s, parent, call, spec, scopes, false, false, None, None).await
+  spawn_with(
+    s,
+    parent,
+    call,
+    spec,
+    scopes,
+    false,
+    false,
+    None,
+    None,
+    Default::default(),
+  )
+  .await
 }
 
-/// `spawn_scoped`, with an optional idle TTL in seconds (`ttl_secs`).
+/// `spawn_scoped`, with an optional idle TTL in seconds (`ttl_secs`), and
+/// what whoever asked on the socket is held to (`under`).
 pub(crate) async fn spawn_scoped_ttl(
   s: &Arc<Shared>,
   parent: Option<&RecordId>,
@@ -889,8 +907,12 @@ pub(crate) async fn spawn_scoped_ttl(
   spec: Spawn,
   scopes: &[crate::api::ScopeTarget],
   ttl_secs: Option<u64>,
+  under: crate::toolset::Ceilings,
 ) -> Result<Spawned> {
-  spawn_with(s, parent, call, spec, scopes, false, false, None, ttl_secs).await
+  spawn_with(
+    s, parent, call, spec, scopes, false, false, None, ttl_secs, under,
+  )
+  .await
 }
 
 /// `spawn_scoped`, given the spawner's Linux sandbox (`guest`: written as
@@ -899,7 +921,8 @@ pub(crate) async fn spawn_scoped_ttl(
 /// the user let a read-only spawner's thread be writable (a room's
 /// question, design §2.27); otherwise it inherits the spawner's read-only.
 /// `chosen`: how an agent's spawn chose the model, kept on the thread;
-/// none for the user's own.
+/// none for the user's own. `under`: the ceilings of whoever asked for it,
+/// told from its process (`Shared::held_to`), whoever `parent` is said to be.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_with(
   s: &Arc<Shared>,
@@ -911,6 +934,7 @@ pub(crate) async fn spawn_with(
   writable: bool,
   chosen: Option<&Chosen>,
   ttl_secs: Option<u64>,
+  under: crate::toolset::Ceilings,
 ) -> Result<Spawned> {
   if spec.goal.trim().is_empty() {
     return Err(Error::Config("goal must say what to do".into()));
@@ -923,6 +947,11 @@ pub(crate) async fn spawn_with(
   let me = s.state().node.to_string();
   let node = spec.node.clone().unwrap_or_else(|| me.clone());
   known(s, &node)?;
+  // Never more than whoever starts it was allowed (design §2.14).
+  let ceilings = match parent {
+    Some(t) => s.ceilings_of(t)?.and(under),
+    None => under,
+  };
   // Another node is asked first whether it is reached at all: one that is
   // not is asked nothing more (each question would wait out its own
   // timeout), its assignment is queued all the same, and the result says
@@ -1101,6 +1130,7 @@ pub(crate) async fn spawn_with(
       no_tools: !spec.tools,
       tools: spec.toolset,
       skills: spec.skills,
+      ceilings,
       keep: !spec.wake,
       remember: spec.remember,
       recall: spec.recall,
@@ -1228,14 +1258,22 @@ pub(crate) async fn spawn_with(
     if let Some(c) = &continues {
       draft = c.write(draft)?;
     }
-    // Its sets are there before the assignment, wherever it starts.
+    // Its sets are written before the assignment, but a sync may bring them
+    // after it: it says there are ceilings, and is not taken without them
+    // (`claim`; an older build ignores this, as it does ceilings).
+    if !ceilings.is_empty() {
+      draft = draft.field("ceilings", true)?;
+    }
     crate::toolset::write_changes(
       &root,
       &s.state().index,
       &s.state().node,
       &id,
-      &spec.toolset,
-      &spec.skills,
+      &crate::toolset::Changes {
+        tools: spec.toolset.clone(),
+        skills: spec.skills.clone(),
+        ceilings,
+      },
     )?;
     publish(s, &root, draft)?;
     let step = waits_for_step.then(|| {
@@ -1299,6 +1337,9 @@ pub(crate) const MAX_SPAWN_DEPTH: usize = 6;
 /// part of it, 0.35.
 const SAME_GOAL: f64 = 0.8;
 
+/// How many times at most a goal is handed on, node to node (A, B, C).
+const MAX_GOAL_HOPS: usize = 2;
+
 /// A goal's words, lowercased, for `same_goal`.
 fn goal_words(goal: &str) -> std::collections::BTreeSet<String> {
   goal
@@ -1344,6 +1385,76 @@ fn lineage_goals(s: &Shared, thread: &RecordId) -> Vec<(RecordId, Option<String>
     out.push((t, goal));
   }
   out
+}
+
+/// A thread of a spawn's lineage, as `handed_on` judges it.
+struct Ancestor {
+  thread: RecordId,
+  goal: Option<String>,
+  /// Where it started and where it runs now.
+  nodes: [String; 2],
+  /// Its record is held here.
+  here: bool,
+}
+
+/// Whether `goal` may be handed to a thread on `target` by the first thread
+/// of `lineage`, which runs on `me` (wherever it started). A goal nobody in
+/// the lineage has may go anywhere. The same goal, or nearly, goes only to
+/// another node, never back to one of a thread above that had it (a chat's
+/// or a distinct goal's node is not one), and `MAX_GOAL_HOPS` times at most.
+fn handed_on(lineage: &[Ancestor], goal: &str, me: &str, target: &str) -> Result<()> {
+  let same: Vec<(usize, &Ancestor)> = lineage
+    .iter()
+    .enumerate()
+    .filter(|(_, a)| a.goal.as_deref().is_some_and(|g| same_goal(goal, g)))
+    .collect();
+  let (Some((n, first)), Some(caller)) = (same.first(), lineage.first()) else {
+    return Ok(());
+  };
+  let thread = &caller.thread;
+  let refused = |why: String| {
+    Err(Error::Config(format!(
+      "refused: {why} Do it yourself, here, with your own tools. Spawn only for a separate part \
+       of it (a goal of its own). If you cannot do it here, end your turn with `Blocked:` and \
+       say why."
+    )))
+  };
+  if target == me {
+    let whose = if *n == 0 {
+      format!("your own goal (you are thread {thread})")
+    } else {
+      format!(
+        "the goal of thread {}, which spawned you or your spawner",
+        first.thread
+      )
+    };
+    return refused(format!(
+      "this goal is {whose}, nearly word for word. It was handed to you to do; only another \
+       node may be handed it, for work this one cannot do."
+    ));
+  }
+  if let Some((_, a)) = same
+    .iter()
+    .find(|(n, a)| *n > 0 && a.nodes.iter().any(|node| node == target))
+  {
+    return refused(format!(
+      "this goal already ran on {target} (thread {}); handing it back would loop.",
+      a.thread
+    ));
+  }
+  if same.len() > MAX_GOAL_HOPS {
+    return refused(format!(
+      "this goal has been handed on {MAX_GOAL_HOPS} times already."
+    ));
+  }
+  if let Some(a) = lineage.iter().skip(1).find(|a| !a.here) {
+    return refused(format!(
+      "thread {}, above you, is not held here (not synced yet, or deleted), so where this goal \
+       has been is not known.",
+      a.thread
+    ));
+  }
+  Ok(())
 }
 
 /// How an agent's spawn chose its thread's model (design §2.7, "Spawn
@@ -1535,31 +1646,32 @@ async fn reserved_asked(
 }
 
 /// Refuses a spawn (with tools) that hands `thread`'s own goal, or the
-/// goal of a thread above it, straight back down, or that goes deeper than
-/// `MAX_SPAWN_DEPTH` (design §2.7, "Delegation does not recurse"). One
-/// exception: a thread on a node that runs no programs (a phone) hands its
-/// goal to another node, which is how work for a machine gets there.
+/// goal of a thread above it, straight back down or round in a loop
+/// (`handed_on`), or that goes deeper than `MAX_SPAWN_DEPTH` (design §2.7,
+/// "Delegation does not recurse").
 fn redelegation(s: &Shared, thread: &RecordId, goal: &str, node: &str) -> Result<()> {
-  let lineage = lineage_goals(s, thread);
   let me = s.state().node.to_string();
-  let handing_on = node != me && !stitch_shell::CAN_SPAWN;
-  if !handing_on
-    && let Some((t, _)) = lineage
-      .iter()
-      .find(|(_, g)| g.as_deref().is_some_and(|g| same_goal(goal, g)))
-  {
-    let whose = if t == thread {
-      format!("your own goal (you are thread {thread})")
-    } else {
-      format!("the goal of thread {t}, which spawned you or your spawner")
-    };
-    return Err(Error::Config(format!(
-      "refused: this goal is {whose}, nearly word for word. It was handed to you to do: do it \
-       yourself, here, with your own tools. Spawn only for a separate part of it (a goal of \
-       its own), or for work another node must do. If you cannot do it here, end your turn \
-       with `Blocked:` and say why."
-    )));
-  }
+  let lineage: Vec<Ancestor> = lineage_goals(s, thread)
+    .into_iter()
+    .map(|(t, goal)| {
+      let started = t.node().to_owned();
+      let current = runner(s, &t, &started);
+      let here = s
+        .state()
+        .index
+        .lock()
+        .expect("index lock")
+        .record(&t)
+        .is_ok_and(|r| r.is_some());
+      Ancestor {
+        nodes: [started, current],
+        thread: t,
+        goal,
+        here,
+      }
+    })
+    .collect();
+  handed_on(&lineage, goal, &me, node)?;
   // The thread itself and those above it: its depth is one less.
   if lineage.len() > MAX_SPAWN_DEPTH {
     return Err(Error::Config(format!(
@@ -2042,6 +2154,11 @@ pub(crate) async fn send_as(
   {
     return Ok((owner, Sent::Woven));
   }
+  // The cut may have closed the queue while we were sending. Do not
+  // turn a refused interjection into a new turn on the next start.
+  if interject && s.detached.is_stopping() {
+    return Err(Error::Config("the node is stopping".into()));
+  }
   if crate::detached::try_turn_with(
     s.clone(),
     thread.clone(),
@@ -2060,6 +2177,23 @@ pub(crate) async fn send_as(
     return Err(Error::Config("that thread was deleted".into()));
   }
   Ok((owner, Sent::Turn))
+}
+
+/// Whether a record here says what `thread` may not go past.
+fn has_ceilings(s: &Shared, thread: &RecordId) -> Result<bool> {
+  let index = s.state().index.lock().expect("index lock");
+  Ok(!crate::toolset::changes(&index, thread)?.ceilings.is_empty())
+}
+
+/// Fails while an assignment says its thread has ceilings and their record
+/// is not here: a sync brings each record on its own.
+fn ceilings_here(s: &Shared, record: &stitch_records::Record, thread: &RecordId) -> Result<()> {
+  if record.field_bool("ceilings") == Some(true) && !has_ceilings(s, thread)? {
+    return Err(Error::Config(format!(
+      "the tools {thread} may not have are not synced here yet"
+    )));
+  }
+  Ok(())
 }
 
 /// A message for a thread that runs on another node (`owner`): an
@@ -2093,6 +2227,10 @@ pub(crate) fn forward(
     .field("continue", true)?
     // Every node reads the thread as working from it on (`turn_open`).
     .reference("thread", Ref::to(thread.clone()))?;
+  // As a spawn's: a new chat's sets may arrive after its first message.
+  if has_ceilings(s, thread)? {
+    draft = draft.field("ceilings", true)?;
+  }
   if let Some(f) = from {
     draft = draft.reference("reports-to", Ref::to(f.clone()))?;
   }
@@ -3146,6 +3284,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     {
       return Ok(());
     }
+    ceilings_here(s, &record, &thread)?;
     let Some(_claim_guard) = crate::detached::begin_claim(s, &thread) else {
       return Ok(());
     };
@@ -3346,6 +3485,9 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
   {
     return failed(e, false);
   }
+  if let Err(e) = ceilings_here(s, &record, &thread) {
+    return failed(e, false);
+  }
   let at = match near.as_ref().map(|t| s.thread_place(t)).transpose() {
     Ok(at) => at,
     Err(e) => return failed(e, false),
@@ -3380,7 +3522,7 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     || to
       .as_ref()
       .is_some_and(|p| crate::selfimprove::in_fixer_mode(s, p));
-  let spec = crate::detached::Spec {
+  let mut spec = crate::detached::Spec {
     goal,
     // As named (`quick`, `default`), resolved here; else the model itself.
     model: record
@@ -3416,6 +3558,9 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
     attachments: Vec::new(),
     scope: crate::scopes::of_record(s, &record).await,
     profile: None,
+    // Written with its sets before the assignment (copied below, for a
+    // thread in another repository).
+    ceilings: Default::default(),
     ttl_secs: record
       .fields
       .get("ttl_secs")
@@ -3423,6 +3568,19 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
       .and_then(|n| u64::try_from(n).ok())
       .filter(|&n| n > 0),
   };
+  // Its sets are in the assignment's repository. A thread that starts in
+  // another gets them there too: a node may hold only that one.
+  let placed = match crate::detached::placed(s, &spec) {
+    Ok((at, _)) => at,
+    Err(e) => return failed(e, false),
+  };
+  if placed.repo() != root.repo() {
+    let sets = crate::toolset::changes(&state.index.lock().expect("index lock"), &thread);
+    match sets {
+      Ok(c) => (spec.tools, spec.skills, spec.ceilings) = (c.tools, c.skills, c.ceilings),
+      Err(e) => return failed(e, false),
+    }
+  }
   // A fixer of Stitch: admitted here, the node that runs it (its daily
   // cap, one at a time, the issue's attempts), or not started at all.
   let fix = crate::selfimprove::Ticket::read(&record);
@@ -6012,6 +6170,52 @@ mod tests {
     assert_eq!(wait_max(Some(1e300)), Some(WAIT_MAX));
     assert_eq!(wait_max(Some(-1.0)), None);
     assert_eq!(wait_max(Some(f64::INFINITY)), None);
+  }
+
+  #[test]
+  fn a_goal_is_handed_to_another_node_and_never_round() {
+    let goal = "run the sandbox tests on this Mac and report";
+    let near = "run the sandbox tests on this Mac and report back";
+    let at = |started: &str, current: &str, goal: Option<&str>| Ancestor {
+      thread: format!("2026-01-01T120000Z-{started}-abcd")
+        .parse()
+        .unwrap(),
+      goal: goal.map(str::to_owned),
+      nodes: [started.into(), current.into()],
+      here: true,
+    };
+    let why = |l: &[Ancestor], me, to| handed_on(l, near, me, to).unwrap_err().to_string();
+    // The caller by where it runs (`b`), not where it started (`a`).
+    let one = [at("a", "b", Some(goal))];
+    assert!(why(&one, "b", "b").contains("your own goal"));
+    assert!(handed_on(&one, near, "b", "a").is_ok());
+    assert!(handed_on(&one, near, "b", "c").is_ok());
+    // A chat's node, or a distinct goal's, is no return.
+    let below = [
+      at("b", "b", Some(goal)),
+      at("c", "c", Some("release the app")),
+      at("d", "d", None),
+    ];
+    assert!(handed_on(&below, near, "b", "c").is_ok());
+    assert!(handed_on(&below, near, "b", "d").is_ok());
+    // A matching ancestor's, where it started or runs now.
+    let two = [at("b", "b", Some(goal)), at("a", "x", Some(goal))];
+    assert!(why(&two, "b", "a").contains("already ran on a"));
+    assert!(why(&two, "b", "x").contains("already ran on x"));
+    assert!(handed_on(&two, near, "b", "c").is_ok());
+    // A, B, C, and no further.
+    let three = [
+      at("c", "c", Some(goal)),
+      at("b", "b", Some(goal)),
+      at("a", "a", Some(goal)),
+    ];
+    assert!(why(&three, "c", "a").contains("already ran on a"));
+    assert!(why(&three, "c", "d").contains("handed on 2 times"));
+    // An ancestor not held: no handing on, other goals as ever.
+    let mut cut = [at("b", "b", Some(goal)), at("a", "a", None)];
+    cut[1].here = false;
+    assert!(why(&cut, "b", "c").contains("is not held here"));
+    assert!(handed_on(&cut, "check the screws", "b", "c").is_ok());
   }
 
   #[test]

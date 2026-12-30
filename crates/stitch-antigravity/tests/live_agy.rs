@@ -16,8 +16,8 @@ fn user(t: &str) -> Message {
   Message::user(vec![Content::Text(t.into())])
 }
 
-/// A provider on the user's own sign-in (cargo points `STITCH_AGY_HOME`
-/// away from it), in `dir`.
+/// A provider on the user's own sign-in (named here: no test sees it
+/// otherwise), in `dir`.
 fn live(dir: &std::path::Path) -> Provider {
   let mut opts = Options::new(dir);
   opts.sign_in_home = std::env::var_os("HOME").unwrap().into();

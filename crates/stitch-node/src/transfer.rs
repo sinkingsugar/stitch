@@ -704,8 +704,18 @@ pub(crate) fn stage_local(
 
 /// Available free bytes for unprivileged users on the filesystem containing
 /// `path` (probing the nearest existing ancestor).
-#[allow(unsafe_code)]
 pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
+  disk_space(path).map(|d| d.available)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct DiskSpace {
+  pub available: u64,
+  pub total: u64,
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn disk_space(path: &Path) -> Option<DiskSpace> {
   let mut probe = path;
   while !probe.exists() {
     probe = probe.parent()?;
@@ -725,7 +735,10 @@ pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
     } else {
       stat.f_bsize as u64
     };
-    Some((stat.f_bavail as u64).saturating_mul(block))
+    Some(DiskSpace {
+      available: (stat.f_bavail as u64).saturating_mul(block),
+      total: (stat.f_blocks as u64).saturating_mul(block),
+    })
   }
   #[cfg(not(unix))]
   {

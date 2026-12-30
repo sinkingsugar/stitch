@@ -9,6 +9,9 @@ use stitch_providers::Provider;
 
 /// What `stitch auth logout antigravity` says: agy's sign-in is agy's.
 pub use stitch_antigravity::LOGOUT;
+/// Called by `stitch`'s `main`, and nothing else: no test node sees the
+/// user's sign-in.
+pub use stitch_antigravity::allow_users_sign_in;
 /// `stitch antigravity-hook`: agy's PreToolUse gate.
 pub use stitch_antigravity::hook::run as hook;
 pub use stitch_antigravity::{HOOK_SUBCOMMAND, KIND};
