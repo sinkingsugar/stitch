@@ -814,8 +814,13 @@ async fn stitch_commands_in_a_masked_session() {
     "yolo".to_owned(),
   ] {
     let out = run(&s, &stitch_in(&command)).await;
+    // Served is what is shown, not that the thread still runs: it has
+    // no model, so its turn may have ended before `cancel` comes, and
+    // the node's own answer to that is as good as a cancellation.
+    let served = out.ends_with("0")
+      || (command.starts_with("cancel ") && out.contains("is not running") && out.ends_with("\n1"));
     check(
-      !out.contains("does not serve") && out.ends_with("0"),
+      !out.contains("does not serve") && !out.contains("neither the user nor a thread") && served,
       &command,
       &out,
     );
