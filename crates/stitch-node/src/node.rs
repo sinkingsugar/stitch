@@ -3919,6 +3919,12 @@ async fn start_inner(
   // What a node of the user's fleet runs besides: none of it on an
   // embedded node, which has no peers, no apps and no user to tell.
   if personal {
+    #[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
+    tokio::spawn(crate::light::run(
+      shared.data.clone(),
+      shared.state().node.to_string(),
+      shutdown.subscribe(),
+    ));
     // Loose ends: the free gate hourly, a model only on what it lets
     // through (design §2.10).
     tokio::spawn(crate::loose::run(shared.clone(), shutdown.subscribe()));

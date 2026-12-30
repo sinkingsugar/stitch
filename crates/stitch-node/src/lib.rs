@@ -57,6 +57,8 @@ pub mod instructions;
 mod issues;
 mod jobs;
 pub mod keys;
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
+pub mod light;
 mod live;
 pub mod local;
 pub mod logstamp;
@@ -72,6 +74,7 @@ pub mod modelset;
 mod node;
 pub mod notices;
 pub mod otter;
+pub mod overview;
 mod peer;
 pub mod personal;
 pub mod phone;

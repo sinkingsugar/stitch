@@ -55,8 +55,32 @@ struct Cli {
   command: Option<Command>,
 }
 
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum LightCommand {
+  /// Create one private grant file. Never overwrites an existing registration.
+  Provision {
+    #[arg(long)]
+    gateway: String,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 24)]
+    hours: u32,
+    /// Also authorize bounded conversation text reads.
+    #[arg(long)]
+    threads: bool,
+  },
+  /// Disconnect and forget this node's light grant.
+  Revoke,
+}
 #[derive(Subcommand)]
 enum Command {
+  /// Manage this node's encrypted read-only light endpoint.
+  #[cfg(unix)]
+  Light {
+    #[command(subcommand)]
+    action: LightCommand,
+  },
   /// Name this node and create its home workspace.
   Setup {
     #[arg(long)]
@@ -3746,6 +3770,27 @@ fn run(cli: Cli) -> Result<()> {
           .map_err(|e| e.replace("guild", "user"))?,
       };
       runtime()?.block_on(stitch_discord::run(o))?;
+    }
+    #[cfg(unix)]
+    Command::Light { action } => {
+      let data = data_dir(&cli)?;
+      match action {
+        LightCommand::Provision {
+          gateway,
+          out,
+          hours,
+          threads,
+        } => {
+          stitch_node::light::provision(&data, gateway, out, *hours, *threads)?;
+          println!(
+            "Grant written. Transfer it privately, then delete the export. Run this build's node to serve it."
+          );
+        }
+        LightCommand::Revoke => {
+          stitch_node::light::revoke(&data)?;
+          println!("Light registration removed.");
+        }
+      }
     }
     Command::Node {
       action: None,

@@ -2,7 +2,7 @@
 import CryptoKit
 import Foundation
 
-struct Grant: Decodable { let key: Data; let node: String; let expires: Int }
+struct Grant: Decodable { let key: Data; let node: String; let expires: Int; let url: URL }
 struct Pull: Encodable { let id: String; let at: Int }
 struct Reply: Decodable {
   struct Card: Decodable { let lane, title, subtitle: String; let at: Int }
@@ -13,12 +13,15 @@ struct Reply: Decodable {
 func now() -> Int { Int(Date().timeIntervalSince1970) }
 enum Failure: Error { case invalid }
 func smoke() async throws {
-  guard CommandLine.arguments.count == 2 else { throw Failure.invalid }
+  let worker = CommandLine.arguments.count == 3 && CommandLine.arguments.last == "--worker"
+  guard worker || CommandLine.arguments.count == 2 else { throw Failure.invalid }
   let grant = try JSONDecoder().decode(Grant.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
   guard grant.expires > now(), grant.key.count == 32 else { throw Failure.invalid }
   let key = SymmetricKey(data: grant.key)
   let pull = Pull(id: UUID().uuidString, at: now())
-  var req = URLRequest(url: URL(string: "http://127.0.0.1:39761/v1/dashboard")!, timeoutInterval: 8)
+  let url = worker ? grant.url : URL(string: "http://127.0.0.1:39761/v1/dashboard")!
+  guard url.scheme == "http", url.host == "127.0.0.1" else { throw Failure.invalid }
+  var req = URLRequest(url: url, timeoutInterval: 8)
   req.httpMethod = "POST"
   req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
   req.httpBody = try AES.GCM.seal(JSONEncoder().encode(pull), using: key, authenticating: Data("stitch.light.v1.request".utf8)).combined

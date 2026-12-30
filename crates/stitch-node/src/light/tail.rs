@@ -62,7 +62,7 @@ pub(super) fn visible(index: &Index, id: &RecordId) -> Option<PathBuf> {
 
 fn message(event: Event) -> Option<Value> {
   let Event::Msg(m) = event else { return None };
-  if stitch_node::chat::unshown(&m) || m.id == "summary" {
+  if crate::chat::unshown(&m) || m.id == "summary" {
     return None;
   }
   let role = match (m.role, m.from.as_deref()) {

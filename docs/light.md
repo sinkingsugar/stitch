@@ -1,4 +1,48 @@
-# Read-only light dashboard trial (§2.38)
+# Read-only light dashboard (§2.38)
+
+## Node registration (W7)
+
+A desktop Unix node can serve **one** independent light grant. Off by default. Choose an always-on node whose local view you trust. No laptop, inbound port, sidecar or remote-web session is involved. Use a gateway implementing the protocol below and a new export path in a private, unsynced directory:
+
+```sh
+stitch light provision --gateway https://example.org --out "$NEW_GRANT_FILE" --hours 168 --threads
+# Later, on the same node:
+stitch light revoke
+```
+
+Run these locally as the user owning the node data. The configured node name goes into the grant. Omit `--threads` for dashboard only. Lifetime is 1–8760 hours (default 24). Provisioning does not start the node. The running node picks up changes within a few seconds; an offline node picks them up at startup. Transfer the mode-0600 JSON privately and delete the export. It grants both read and responder authority. Deleting the export **does not revoke**. Revoke before reprovisioning, even after expiry; rotation changes both route and key. Revocation cannot recall data already sent or cached.
+
+The local mode-0600 `light-v1` file in the data directory contains the two independent random secrets, settings and a bounded replay journal. Keep the directory private; exclude this file from backups and transfers. Never restore an old journal under the same key. Every authenticated pull consumes a UUID (16,384 total per grant, both scopes); the node syncs it to disk before reading. Revoke and issue a new grant if exhausted or damaged. Only dashboard samples and handles are volatile. A reconnect keeps them; a restart requires refreshing the dashboard for new handles. Keep both clocks accurate.
+
+### Gateway contract
+
+- Specify a canonical HTTPS origin, not a path, query, credentials or redirect. The node connects outbound over WSS `/_light/v1/connect`, `Authorization: Bearer <64 lowercase hex characters>` encoding 32 random registration bytes. The worker hashes the **decoded bytes** with SHA-256, uses the lowercase hex digest as the stable route and upgrades with 101. Do not log headers or bodies. This credential permits routing, not decryption.
+- Client URL: `https://example.org/_light/v1/{route}/v1/dashboard`. Accept only binary POST bodies, no caching, redirects or retries. Rate-limit and bound outstanding requests. Forward a binary WebSocket message: 16 opaque correlation bytes then the encrypted pull below (≤1024 bytes). Match replies by this prefix within the socket; return the remaining ciphertext (≤131072 bytes) with HTTP 200, or an empty error for ID alone, timeout or disconnect. Drop unmatched replies. No unsolicited application messages. Use standard WebSocket ping/pong. The node retries failed connections with jitter and exponential backoff up to about a minute. Timing, sizes, route and availability are visible to the gateway; the grant key is not.
+- Same JSON grant, AES-GCM, sample and handle semantics as the trials below. The node processes one request at a time per connection. Only the trial uses a local listener.
+
+### Disposable integration
+
+Start a compatible local worker on `127.0.0.1:8787` (for a Cloudflare Worker project, `wrangler dev --local --ip 127.0.0.1 --port 8787`). Only debug builds allow this HTTP/WS loopback exception. In a separate shell:
+
+```sh
+cargo build --locked -p stitch-cli
+D=$(mktemp -d)
+S=$PWD/target/debug/stitch
+"$S" --data "$D" setup --name sample --local
+"$S" --data "$D" light provision --gateway http://127.0.0.1:8787 --out "$D/grant.json" --threads --hours 1
+"$S" --data "$D" node &
+P=$!
+# Once connected, on macOS:
+swift tools/light-smoke.swift "$D/grant.json" --worker
+"$S" --data "$D" light revoke
+# Check that a new pull now fails. Stop only the disposable foreground process.
+kill -INT "$P"
+wait "$P"
+```
+
+Remove the disposable directory after testing. `cargo test --locked -p stitch-node --lib light::` includes a loopback WebSocket worker fixture with reconnect, service restart, replay and revocation tests; it needs no gateway account.
+
+## Disposable listener trial (W5)
 
 Unix only. No installation or pairing with a node. Use an existing trusted Stitch index and a private directory for a **new** grant file. The example uses SQLite's read-only WAL snapshot, not an immutable copy: leave the database and its WAL/shared memory together. It does not start a node, migrate the schema or write records.
 
@@ -30,4 +74,4 @@ Only the selected thread’s sealed linear history, newest 24 segments and 8 MiB
 
 ## Checks
 
-`cargo test --locked -p stitch-ffi --example light` checks request validation, grant creation, concurrent pulls, cache reuse, replay and tail restrictions on synthetic records. On macOS, with a dashboard-only (W5) test sidecar running, `swift tools/light-smoke.swift "$NEW_GRANT_FILE"` checks CryptoKit interoperability and replay rejection directly over loopback, not the tunnel or device. It prints no grant or dashboard fields.
+`cargo test --locked -p stitch-node --lib light::` checks request validation, grant creation, concurrent pulls, cache reuse, replay and tail restrictions on synthetic records. On macOS, with a dashboard-only (W5) test sidecar running, `swift tools/light-smoke.swift "$NEW_GRANT_FILE"` checks CryptoKit interoperability and replay rejection directly over loopback, not the tunnel or device. It prints no grant or dashboard fields.

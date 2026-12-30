@@ -71,35 +71,6 @@ impl DashboardSnapshot {
     let index = Index::snapshot(path).map_err(StitchError::of)?;
     let lock_us = elapsed(start);
     let start = Instant::now();
-    let mut cards = Vec::with_capacity(42);
-    let mut asked = std::collections::HashSet::new();
-    for (id, _) in index.first_open_questions(12).map_err(StitchError::of)? {
-      let Some(q) = index.record(&id).map_err(StitchError::of)? else {
-        continue;
-      };
-      let thread = index
-        .edges_from(&id)
-        .map_err(StitchError::of)?
-        .into_iter()
-        .find(|e| e.rel == "thread")
-        .map(|e| e.dst.id);
-      let title = thread.as_ref().and_then(|t| index.title(t).ok().flatten());
-      if let Some(t) = &thread {
-        asked.insert(t.clone());
-      }
-      cards.push(DashboardCard {
-        lane: "attention".into(),
-        title: title.unwrap_or_else(|| "Review request".into()),
-        subtitle: format!("Review · {}", q.node),
-        at: q.created.as_second(),
-        thread: thread.map(|t| t.to_string()),
-        question: Some(id.to_string()),
-        pinned: false,
-      });
-    }
-    let questions_us = elapsed(start);
-    let start = Instant::now();
-    let running: std::collections::HashSet<_> = running.into_iter().collect();
     // Only the local app opens record roots and shows place paths.
     let local = node.map(|name| {
       let home = roots(&index)
@@ -108,64 +79,38 @@ impl DashboardSnapshot {
         .map(|r| r.repo().clone());
       (name, home, place::Places::load(&index))
     });
-    let mut lanes = [Vec::new(), Vec::new(), Vec::new()];
-    // Already in pin/activity order. Recent ignores pins but keeps list
-    // order on ties at the client's one-second precision.
-    for (r, at, pinned) in index.listed_with_pins().map_err(StitchError::of)? {
-      if asked.contains(&r.id) {
-        continue;
-      }
-      let state = stitch_node::chat::detached_state(&index, &r).map_err(StitchError::of)?;
-      let lane = match state.as_deref() {
-        Some("blocked" | "waiting") => 0,
-        Some("working" | "running") => 1,
-        _ if running.contains(r.id.as_str()) => 1,
-        _ => 2,
-      };
-      let rows = &mut lanes[lane];
-      let at = at.as_second();
-      let pos = if lane == 2 {
-        rows.partition_point(|(_, time, _, _)| *time >= at)
-      } else {
-        rows.len()
-      };
-      if pos < 10 {
-        rows.insert(pos, (r, at, pinned, state));
-        rows.truncate(10);
-      }
-    }
-    for (lane, rows) in ["attention", "active", "recent"].into_iter().zip(lanes) {
-      for (r, at, pinned, state) in rows {
-        let subtitle = if let Some((name, home, places)) = &local {
-          let p = Place::of_thread(&r, home.as_ref(), places);
-          if p == Place::Global {
-            state.unwrap_or_else(|| "Global".into())
-          } else {
-            p.label(name, places)
-          }
+    let (rows, questions_us) = stitch_node::overview::cards(&index, running, |r, state| {
+      if let Some((name, home, places)) = &local {
+        let p = Place::of_thread(r, home.as_ref(), places);
+        if p == Place::Global {
+          state.unwrap_or_else(|| "Global".into())
         } else {
-          state.unwrap_or_else(|| "Thread".into())
-        };
-        cards.push(DashboardCard {
-          lane: lane.into(),
-          title: index
-            .lineage_title(&r.id)
-            .unwrap_or_else(|| "(untitled)".into()),
-          subtitle,
-          at,
-          thread: Some(r.id.to_string()),
-          question: None,
-          pinned,
-        });
+          p.label(name, places)
+        }
+      } else {
+        state.unwrap_or_else(|| "Thread".into())
       }
-    }
+    })
+    .map_err(StitchError::of)?;
+    let cards = rows
+      .into_iter()
+      .map(|r| DashboardCard {
+        lane: r.lane,
+        title: r.title,
+        subtitle: r.subtitle,
+        at: r.at,
+        thread: r.thread,
+        question: r.question,
+        pinned: r.pinned,
+      })
+      .collect();
     drop(index);
     Ok(DashboardSnapshot {
       cards,
       queue_us,
       lock_us,
       questions_us,
-      threads_us: elapsed(start),
+      threads_us: elapsed(start).saturating_sub(questions_us),
       cpu_us: cpu_us().saturating_sub(cpu),
     })
   }
