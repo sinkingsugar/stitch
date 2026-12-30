@@ -18,6 +18,8 @@ ts = ["dep:ts-rs"]
 ts-rs = { version = "12", optional = true }
 base64 = "0.23.1"
 blake3 = "1.8.7"
+data-encoding = "2.11.1"
+rand = "0.10.3"
 sha2 = "0.11.1"
 calamine = "0.39"
 csv = "1.4.0"
@@ -51,6 +53,9 @@ stitch-net = { version = "0.1.0", path = "../stitch-net" }
 stitch-providers = { version = "0.1.0", path = "../stitch-providers" }
 stitch-records = { version = "0.1.0", path = "../stitch-records" }
 stitch-shell = { version = "0.1.0", path = "../stitch-shell" }
+stitch-sig = { version = "0.1.0", path = "../stitch-sig" }
+stitch-space = { version = "0.1.0", path = "../stitch-space" }
+stitch-space-net = { version = "0.1.0", path = "../stitch-space-net" }
 stitch-ssh = { version = "0.1.0", path = "../stitch-ssh" }
 stitch-store = { version = "0.1.0", path = "../stitch-store" }
 tempfile = "3.27.0"

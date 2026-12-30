@@ -1094,6 +1094,12 @@ pub enum Request {
     bundle: Vec<u8>,
     preview: bool,
   },
+  /// The user's spaces (design §2.38). Every
+  /// operation is the user's alone: refused to a thread's commands.
+  /// `Reply::Lines`: one JSON line, by the operation (`spaces`).
+  Space {
+    op: SpaceOp,
+  },
   /// Syncs one repository with one peer now (a call answered: the thread
   /// that rang, from the node that rang, before anything else); one not
   /// held here is the whole sync with that peer. `Reply::Synced`.
@@ -1773,6 +1779,187 @@ pub struct VarInfo {
   pub value: String,
   pub updated: String,
   pub from: String,
+}
+
+/// What `Request::Space` asks. A space is named by its name here or the
+/// start of its ID; a record by the start of its ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceOp {
+  /// A space of one: nothing is shared. `as_name` is the user's name in
+  /// it, for good.
+  Create {
+    name: String,
+    as_name: String,
+  },
+  List,
+  Show {
+    space: String,
+  },
+  /// Freezes a contribution for review. Nothing is signed or published.
+  Draft {
+    space: String,
+    text: String,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    title: Option<String>,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    reply_to: Option<String>,
+    attempt: bool,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    commit: Option<String>,
+  },
+  Preview {
+    draft: String,
+  },
+  /// Publishes a draft as a preview showed it: `confirm` is that
+  /// preview's, which a person said yes to.
+  Publish {
+    draft: String,
+    confirm: String,
+  },
+  Discard {
+    draft: String,
+  },
+  Search {
+    space: String,
+    query: String,
+    limit: usize,
+  },
+  Read {
+    space: String,
+    record: String,
+  },
+  /// What hiding, erasing or restoring a record would do, to be said yes
+  /// to; `Apply` does it, as shown.
+  Act {
+    space: String,
+    act: SpaceAct,
+    record: String,
+  },
+  Apply {
+    space: String,
+    act: SpaceAct,
+    record: String,
+    confirm: String,
+  },
+  /// Opens a thread of the user's to a space: its members read what is
+  /// said in it, from now on or (`history`) from its start, and write in
+  /// it (`Say`). `answer`: what a teammate writes starts a turn of the
+  /// user's agent; else it waits there for the user's next message.
+  Open {
+    space: String,
+    thread: String,
+    history: bool,
+    answer: bool,
+  },
+  /// Whether teammates' messages start a turn in a thread that is open.
+  Answer {
+    thread: String,
+    on: bool,
+  },
+  /// Writes in a teammate's open conversation, as the user.
+  Say {
+    space: String,
+    thread: String,
+    text: String,
+  },
+  /// Nothing more of a thread is given. What was, stays.
+  Close {
+    thread: String,
+  },
+  /// The conversations open in a space.
+  Threads {
+    space: String,
+  },
+  /// One of them: its last messages, or from the `from`th on.
+  Thread {
+    space: String,
+    thread: String,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    from: Option<usize>,
+    limit: usize,
+  },
+  /// What its author hid, waiting for another member.
+  Hidden {
+    space: String,
+  },
+  /// A ticket for one newcomer, who is let in by `Admit` alone. A
+  /// `machine` keeps a copy of the space and decides nothing.
+  Invite {
+    space: String,
+    machine: bool,
+  },
+  /// Who holds a ticket and waits.
+  Requests {
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    space: Option<String>,
+  },
+  Admit {
+    request: String,
+    yes: bool,
+    can_act: bool,
+  },
+  /// Joins by a ticket: answered once the inviter's node has proven
+  /// itself. `Joined` waits for the end.
+  Join {
+    ticket: String,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    name: Option<String>,
+    as_name: String,
+  },
+  Joined {
+    join: String,
+  },
+  /// Syncs a space with the others now.
+  Sync {
+    space: String,
+  },
+  /// What changing who is in a space would do (`ChangePreview`), to be
+  /// said yes to; `Make` does it, as shown.
+  Change {
+    space: String,
+    change: SpaceChange,
+  },
+  Make {
+    space: String,
+    change: SpaceChange,
+    confirm: String,
+  },
+}
+
+/// A change of who is in a space, or of its admins. A member is named by
+/// their name or the start of their ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceChange {
+  /// An admin's: what they published stays, as far as it is known here.
+  Remove {
+    member: String,
+  },
+  AdminAdd {
+    member: String,
+  },
+  /// They stay a member.
+  AdminDrop {
+    member: String,
+  },
+  /// The user leaves: another member is told, then the space goes from
+  /// this node. Nobody reachable: it waits.
+  Leave,
+  /// It goes from this node now, and nobody is told.
+  Forget,
+}
+
+/// What is done to a record of a space (docs/spaces/envelope.md §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceAct {
+  Hide,
+  Erase,
+  Restore,
 }
 
 /// What `Request::Secret` asks.
@@ -2756,6 +2943,12 @@ mod wire_tests {
         preview: true,
       },
       Gmail { op: GmailOp::List },
+      Space {
+        op: SpaceOp::Publish {
+          draft: s("d"),
+          confirm: s("c"),
+        },
+      },
     ]
   }
 

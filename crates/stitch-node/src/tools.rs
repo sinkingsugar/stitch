@@ -809,8 +809,7 @@ impl NodeTools {
         })
       }
       "recall" => {
-        // Kept to a scope: its threads, and their exact matches, found
-        // here (memory off or on).
+        // Kept to a scope: its threads, efforts, or shared spaces (`space:...`).
         let scope: Vec<String> = input
           .get("scope")
           .and_then(Value::as_array)
@@ -821,37 +820,134 @@ impl NodeTools {
               .collect()
           })
           .unwrap_or_default();
-        if scope.is_empty() {
-          return Box::pin(self.memory.recall_tool(&self.state, thread, input, None));
+        let query = input
+          .get("query")
+          .and_then(Value::as_str)
+          .unwrap_or("")
+          .to_owned();
+        let shared = self.shared.upgrade();
+
+        // A thread open to a space never searches the user's personal memory;
+        // instead it recalls automatically from that space's shared memory.
+        if let Some(ref s) = shared
+          && let Some(space_id) = crate::spaces::open::of_turn(s, thread)
+        {
+          let s = s.clone();
+          return Box::pin(async move {
+            if query.trim().is_empty() {
+              return ToolOutcome::err("query must be text");
+            }
+            let name = crate::spaces::open::name_of(&s, space_id);
+            let space_name = name.clone().unwrap_or_else(|| scope.join(", "));
+            let hits = if scope.is_empty() {
+              if name.is_none() {
+                return ToolOutcome::err(
+                  "this conversation is open to a space, so the user's personal memory is not \
+                   searched from it; and that space is not on this node, so what it holds cannot \
+                   be searched here either. Go on without `recall`.",
+                );
+              }
+              crate::spaces::memory::recall_space(&s, space_id, &space_name, &query, None, 8).await
+            } else if scope.iter().all(|t| t.trim().starts_with("space:")) {
+              crate::spaces::memory::recall_by_scope(&s, &scope, &query).await
+            } else {
+              return ToolOutcome::err(
+                "this conversation is open to a space, so the user's personal memory is not \
+                 searched from it: omit `scope` to search this space, or name `space:<space>`",
+              );
+            };
+            match hits {
+              Ok(list) if list.is_empty() => ToolOutcome::ok(format!(
+                "Nothing relevant in shared space \"{space_name}\" yet."
+              )),
+              Ok(list) => {
+                let text = crate::spaces::memory::format_hits(
+                  &list,
+                  &format!("## From shared space \"{space_name}\""),
+                );
+                ToolOutcome::ok(s.vault.redact(&text))
+              }
+              Err(e) => ToolOutcome::err(e.to_string()),
+            }
+          });
         }
-        let (shared, query) = (
-          self.shared.upgrade(),
-          input
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        );
+
+        if scope.is_empty() {
+          let state = self.state.clone();
+          let memory = self.memory.clone();
+          let thread = thread.clone();
+          let input = input.clone();
+          return Box::pin(async move {
+            let mut out = memory.recall_tool(&state, &thread, &input, None).await;
+            if let Some(s) = shared
+              && !query.trim().is_empty()
+              && let Ok(space_hits) = crate::spaces::memory::recall_all(&s, &query, 6).await
+              && !space_hits.is_empty()
+            {
+              let block = s.vault.redact(&crate::spaces::memory::format_hits(
+                &space_hits,
+                "## From shared spaces",
+              ));
+              if !out.output.is_empty() && !out.output.ends_with('\n') {
+                out.output.push('\n');
+              }
+              if !out.output.is_empty() {
+                out.output.push('\n');
+              }
+              out.output.push_str(&block);
+            }
+            out
+          });
+        }
+
+        let (space_targets, local_targets): (Vec<String>, Vec<String>) = scope
+          .into_iter()
+          .partition(|t| t.trim().starts_with("space:"));
+
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
           };
-          let s2 = s.clone();
-          let found =
-            tokio::task::spawn_blocking(move || crate::scopes::scope_search(&s2, &scope, &query))
-              .await
-              .unwrap_or_else(|e| Err(crate::Error::Config(e.to_string())));
-          match found {
-            Ok(f) => {
-              let mut out = self
-                .memory
-                .recall_tool(&self.state, thread, input, Some(&f))
-                .await;
-              out.output = s.vault.redact(&out.output);
-              out
-            }
-            Err(e) => ToolOutcome::err(e.to_string()),
+          if query.trim().is_empty() {
+            return ToolOutcome::err("query must be text");
           }
+          let mut combined = String::new();
+          if !local_targets.is_empty() {
+            let s2 = s.clone();
+            let q2 = query.clone();
+            let found = tokio::task::spawn_blocking(move || {
+              crate::scopes::scope_search(&s2, &local_targets, &q2)
+            })
+            .await
+            .unwrap_or_else(|e| Err(crate::Error::Config(e.to_string())));
+            match found {
+              Ok(f) => {
+                let out = self
+                  .memory
+                  .recall_tool(&self.state, thread, input, Some(&f))
+                  .await;
+                combined.push_str(&s.vault.redact(&out.output));
+              }
+              Err(e) => return ToolOutcome::err(e.to_string()),
+            }
+          }
+          if !space_targets.is_empty() {
+            match crate::spaces::memory::recall_by_scope(&s, &space_targets, &query).await {
+              Ok(hits) if hits.is_empty() && combined.is_empty() => {
+                combined.push_str("Nothing relevant in the named space scope(s).");
+              }
+              Ok(hits) if !hits.is_empty() => {
+                if !combined.is_empty() {
+                  combined.push_str("\n\n");
+                }
+                let block = crate::spaces::memory::format_hits(&hits, "## From shared spaces");
+                combined.push_str(&s.vault.redact(&block));
+              }
+              Ok(_) => {}
+              Err(e) => return ToolOutcome::err(e.to_string()),
+            }
+          }
+          ToolOutcome::ok(combined)
         })
       }
       n if crate::personal::CALENDAR_TOOLS.contains(&n)

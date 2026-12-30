@@ -2,6 +2,7 @@
 // threads → efforts (a root and everything spawned under it) → places, with
 // the effort roll-up, the filters and the palette. Pure: no DOM, no canvas.
 // Ported from the Atlas prototype's common.js.
+import { preview } from "../spaces/logic";
 import type { ThreadItem } from "../model";
 
 export const DAY = 86_400_000;
@@ -142,7 +143,7 @@ export function buildModel(rows: ThreadItem[], now: number): Model {
     const s = ts(r.started) ?? ts(r.last_step) ?? now;
     const t = {
       id: r.id, title: r.title || r.id, goal: r.goal ?? "", node: r.node ?? "", placeKey: r.place || "global", parent: r.parent ?? null,
-      state: r.state, question: r.question ?? null, headline: r.digest?.headline ?? "", lastWords: r.last_words ?? "", unread: !!r.unread,
+      state: r.state, question: r.question ?? null, headline: r.digest?.headline ?? "", lastWords: preview(r.last_words) ?? "", unread: !!r.unread,
       s, e: Math.max(s, ts(r.last_step) ?? s), cost: Number(r.cost) || 0, calls: Number(r.model_calls) || 0,
       need: r.state === "blocked" || !!r.question, working: r.state === "working", w: 0,
       hay: [r.title, r.goal, r.digest?.headline, r.last_words].filter(Boolean).join(" \n ").toLowerCase(),

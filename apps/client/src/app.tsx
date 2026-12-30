@@ -10,6 +10,10 @@ import { render as md } from "./markdown";
 import * as S from "./store";
 import type { Entry, ThreadItem } from "./model";
 import { Sidebar } from "./sidebar/Sidebar";
+import { AskedEntry, SharedView, TeammateEntry } from "./spaces/Spaces";
+import { SpacesLink, SpacesView } from "./spaces/Manage";
+import { useSpacesWatch } from "./spaces/admin";
+import { asked, teammate } from "./spaces/logic";
 import { Home } from "./home/Overview";
 import { SpawnPanel } from "./panel/SpawnPanel";
 import { Files, Images, Lightbox, ToolEntry } from "./transcript/Rich";
@@ -49,6 +53,8 @@ const showNew = A.showNew;
 // Any navigation (home, a thread, back) leaves the new-thread form and a
 // pending new thread's view: a later "+" or home must not come back to it.
 effect(() => { void S.nav.value; showNew.value = false; S.creating.value = null; });
+// The share dialog is one thread's: it does not follow to another, nor wait for a return.
+effect(() => { void S.nav.value; if (A.dialog.peek()?.k === "share") A.dialog.value = null; });
 
 function PlacePicker() {
   useEffect(() => { void S.loadPlaces(); }, []);
@@ -190,6 +196,10 @@ function Earlier({ box }: { box: { current: HTMLDivElement | null } }) {
 function Item({ e }: { e: Entry }) {
   switch (e.kind) {
     case "user": {
+      const mate = teammate(e.from, e.text);
+      if (mate) return <TeammateEntry mate={mate} />;
+      const ask = asked(e.from, e.text);
+      if (ask) return <AskedEntry names={ask.names} space={ask.space} text={e.text} />;
       const line = e.pending ? O.said(e, !!S.room.value) : null;
       const cls = "msg user" + (e.pending && e.outgoing !== "running" ? " pending" : "") + (e.outgoing === "failed" ? " failed" : "") + (e.spoken ? " spoken" : "");
       return <div class={cls}><RoomTag e={e} />{e.spoken && <Said />}<ScopeChips scopes={e.scopes} /><RecalledChips items={e.recalled} />{e.text && <Md text={e.text} />}<Images images={e.images} /><Files files={e.files} />{line && <div class={"sending " + (e.outgoing ?? "")}>{line}</div>}</div>;
@@ -393,7 +403,10 @@ function ThreadView() {
         <Composer thread={null} placeholder="Message a new thread…" onSend={(x, im, sc) => void S.newThread(x, im, sc)} />
       </main>
     );
-  if (S.homeView.value || !S.selected.value) return Nav.homeMode.value === "map" ? null : <Home lead={<HomeSwitch />} />;
+  const at = Nav.route.value;
+  if (at.kind === "spaces") return <SpacesView />;
+  if (at.kind === "shared") return <SharedView key={at.space + at.record} space={at.space} record={at.record} />;
+  if (S.homeView.value || !S.selected.value) return Nav.homeMode.value === "map" ? null : <Home lead={<HomeSwitch />} spaces={<SpacesLink />} />;
   // Smart timestamp banners (design §2.3): first message, day change, or >= 1h gap.
   const stamps = timeBanners(items);
   if (!t) {
@@ -502,14 +515,23 @@ function useBackOnEsc() {
 
 export function App() {
   useBackOnEsc();
+  useSpacesWatch();
   const atMap = Nav.mapShown.value && !showNew.value;
-  const home = S.homeView.value || !S.selected.value;
+  // A shared conversation is a conversation on screen, not the home view.
+  const shared = (Nav.route.value.kind === "shared" || Nav.route.value.kind === "spaces") && !showNew.value;
+  const home = (S.homeView.value || !S.selected.value) && !shared;
   return (
     <>
       <Banner />
       {readOnly.value && <div class="ro-banner" role="status">Read-only session: you can read, not send or change anything.</div>}
       <div class={"layout " + (home ? "at-home" : "at-thread") + (atMap ? " at-map" : "") + (atMap && sideCollapsed.value ? " side-off" : "") + (readOnly.value ? " ro" : "")}>
-        <Sidebar onNew={() => { showNew.value = true; }} onNewRoom={() => openNewRoom()} />
+        <Sidebar onNew={() => {
+          // From a view that is no thread's (spaces, a shared conversation): home first,
+          // or it would stay over the thread once made.
+          const k = Nav.route.peek().kind;
+          if (k === "shared" || k === "spaces") S.goHome();
+          showNew.value = true;
+        }} onNewRoom={() => openNewRoom()} />
         <ThreadView />
         {(MapState.mounted.value || atMap) && <MapView on={atMap} />}
         {!S.homeView.value && !showNew.value && <SpawnPanel />}

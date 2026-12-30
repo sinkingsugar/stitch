@@ -32,12 +32,12 @@ export function Overview() {
 }
 
 /** The web client's home: its header (the title, `lead`: the Map | List switch) over the overview. */
-export function Home({ lead }: { lead?: preact.ComponentChildren } = {}) {
+export function Home({ lead, spaces }: { lead?: preact.ComponentChildren; /** The client's way to its spaces: the dashboard has none. */ spaces?: preact.ComponentChildren } = {}) {
   useClock();
   const ts = threads.value;
   return (
     <main class="home">
-      <header class={lead ? "withswitch" : undefined}><h1>Stitch</h1>{lead}<span class="meta">{ts.filter((t) => t.state === "working").length} working · {H.needsCount.value} need you</span></header>
+      <header class={lead ? "withswitch" : undefined}><h1>Stitch</h1>{lead}{spaces}<span class="meta">{ts.filter((t) => t.state === "working").length} working · {H.needsCount.value} need you</span></header>
       <div class="homebody"><Overview /></div>
     </main>
   );

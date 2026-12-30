@@ -31,3 +31,16 @@ export function render(text: string): string {
   cache.set(text, h);
   return h;
 }
+
+// Another person's words (a conversation shared in a space, design §2.38):
+// nothing that loads by itself (an image would tell its host who reads), nor
+// that restyles the page or looks like a part of it.
+const FOREIGN = {
+  USE_PROFILES: { html: true },
+  FORBID_TAGS: ["img", "picture", "source", "video", "audio", "track", "style", "link", "form", "input", "button", "select", "textarea", "dialog"],
+  FORBID_ATTR: ["style", "class", "id", "name", "src", "srcset", "poster", "background"],
+  ALLOW_DATA_ATTR: false,
+};
+export function renderForeign(text: string): string {
+  return DOMPurify.sanitize(marked.parse(text, { async: false }) as string, FOREIGN);
+}

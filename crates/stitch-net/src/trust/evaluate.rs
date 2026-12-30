@@ -35,8 +35,10 @@
 //! 6. Access: exactly one candidate, one of whose signers is in `A*`, not
 //!    covered, its bundle not dead. Two or more: a conflict, denied.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+
+pub use stitch_sig::Cache;
 
 use super::keys::{DualSignature, Hash, KeyBundle, KeyId, NodeId};
 use super::statement::{
@@ -178,120 +180,6 @@ impl Roster {
   /// The node with access whose current bundle is `key`.
   pub fn member_by_key(&self, key: &KeyId) -> Option<(&NodeId, &Member)> {
     self.access.iter().find(|(_, m)| &m.key == key)
-  }
-}
-
-/// Signature checks already made, by what was checked: `evaluate` runs
-/// again whenever a statement arrives, and an ML-DSA verification is the
-/// costly part. Only a memo: the roster is the same with or without it.
-/// Bounded: past its capacity, the oldest checks are forgotten.
-pub struct Cache {
-  seen: HashMap<[u8; 32], bool>,
-  order: VecDeque<[u8; 32]>,
-  capacity: usize,
-  /// A scratch cache's base: read through (only what it verified), never
-  /// written; what the scratch verified joins it only through `absorb`
-  /// (design §2.6, §4: an unauthenticated handshake's checks must not
-  /// evict a node's own).
-  base: Option<std::sync::Arc<std::sync::Mutex<Cache>>>,
-}
-
-impl Default for Cache {
-  fn default() -> Self {
-    Cache::with_capacity(Cache::CAPACITY)
-  }
-}
-
-impl Cache {
-  /// The default capacity: ~2.5 MB of memo.
-  pub const CAPACITY: usize = 1 << 16;
-
-  pub fn with_capacity(capacity: usize) -> Self {
-    Cache {
-      seen: HashMap::new(),
-      order: VecDeque::new(),
-      capacity,
-      base: None,
-    }
-  }
-
-  /// A scratch cache over `base`: it reads `base`'s successful checks but
-  /// writes only itself (at most `capacity`), so whatever it is made to
-  /// verify (junk, a stranger's handshake) never evicts `base`'s entries.
-  /// `absorb` hands its successes to `base` once they are known to be
-  /// worth keeping.
-  pub fn scratch(base: std::sync::Arc<std::sync::Mutex<Cache>>, capacity: usize) -> Self {
-    Cache {
-      base: Some(base),
-      ..Cache::with_capacity(capacity)
-    }
-  }
-
-  /// Takes `other`'s successful checks (a scratch cache's, after the
-  /// handshake it served succeeded). Failed checks are never taken.
-  pub fn absorb(&mut self, other: Cache) {
-    for key in other.order {
-      if other.seen.get(&key) == Some(&true) && !self.seen.contains_key(&key) {
-        self.insert(key, true);
-      }
-    }
-  }
-
-  /// The checks remembered, oldest first.
-  pub fn keys(&self) -> impl Iterator<Item = &[u8; 32]> {
-    self.order.iter()
-  }
-
-  fn insert(&mut self, key: [u8; 32], v: bool) {
-    if self.capacity == 0 {
-      return;
-    }
-    while self.seen.len() >= self.capacity {
-      let Some(old) = self.order.pop_front() else {
-        break;
-      };
-      self.seen.remove(&old);
-    }
-    self.seen.insert(key, v);
-    self.order.push_back(key);
-  }
-
-  /// Checks remembered.
-  pub fn len(&self) -> usize {
-    self.seen.len()
-  }
-
-  pub fn is_empty(&self) -> bool {
-    self.seen.is_empty()
-  }
-
-  pub(super) fn verify(
-    &mut self,
-    bundle: &KeyBundle,
-    domain: &str,
-    body: &[u8],
-    sig: &DualSignature,
-  ) -> bool {
-    let mut h = blake3::Hasher::new_derive_key("stitch trust verification cache 1");
-    h.update(domain.as_bytes());
-    h.update(&[0]);
-    h.update(&bundle.key_id().0);
-    h.update(blake3::hash(body).as_bytes());
-    h.update(&(sig.ed25519.len() as u64).to_le_bytes());
-    h.update(&sig.ed25519);
-    h.update(&sig.ml_dsa_65);
-    let key = *h.finalize().as_bytes();
-    if let Some(v) = self.seen.get(&key) {
-      return *v;
-    }
-    if let Some(base) = &self.base
-      && base.lock().expect("cache lock").seen.get(&key) == Some(&true)
-    {
-      return true;
-    }
-    let v = bundle.verify(domain, body, sig);
-    self.insert(key, v);
-    v
   }
 }
 

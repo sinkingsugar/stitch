@@ -1,5 +1,6 @@
 // The threads by the conversation they came from, with their spawn trees,
 // quiet ones folded into "Earlier".
+import { preview } from "../spaces/logic";
 import { signal } from "@preact/signals";
 import { Dotc, TLink } from "./Home";
 import { DAYS, recentThreads, threads } from "./source";
@@ -36,7 +37,7 @@ function Card({ s, main }: { s: Stack; main: string | undefined }) {
         {open && (
           <div class="more">
             <div class="meta">Goal</div><pre>{t.goal}</pre>
-            {t.last_words && <><div class="meta">Last words</div><pre>{t.last_words}</pre></>}
+            {t.last_words && <><div class="meta">Last words</div><pre>{preview(t.last_words)}</pre></>}
             <div class="meta">
               {t.id}{t.started_on && t.started_on !== t.node ? ` · started on ${t.started_on}` : ""} · started {ago(t.started)}
               {" "}<TLink id={t.id}>Open</TLink>

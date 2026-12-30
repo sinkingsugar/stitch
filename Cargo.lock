@@ -7849,6 +7849,8 @@ dependencies = [
  "stitch-proxy",
  "stitch-records",
  "stitch-shell",
+ "stitch-space",
+ "stitch-space-net",
  "stitch-store",
  "stitch-vault",
  "tempfile",
@@ -7965,6 +7967,7 @@ dependencies = [
  "serde",
  "sha2 0.11.1",
  "stitch-records",
+ "stitch-sig",
  "stitch-store",
  "tempfile",
  "thiserror 2.0.21",
@@ -7984,6 +7987,7 @@ dependencies = [
  "calamine",
  "chromiumoxide",
  "csv",
+ "data-encoding",
  "diffy",
  "encoding_rs",
  "flate2",
@@ -8016,6 +8020,7 @@ dependencies = [
  "pdf-extract",
  "postcard",
  "qrcode",
+ "rand 0.10.3",
  "reqwest",
  "ring",
  "rmcp",
@@ -8040,6 +8045,9 @@ dependencies = [
  "stitch-providers",
  "stitch-records",
  "stitch-shell",
+ "stitch-sig",
+ "stitch-space",
+ "stitch-space-net",
  "stitch-ssh",
  "stitch-store",
  "tar",
@@ -8142,6 +8150,61 @@ dependencies = [
  "tokio",
  "vt100",
  "vte",
+]
+
+[[package]]
+name = "stitch-sig"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "data-encoding",
+ "ed25519-dalek",
+ "ml-dsa",
+ "rand 0.10.3",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "stitch-space"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "data-encoding",
+ "postcard",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "stitch-sig",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "stitch-space-net"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "data-encoding",
+ "hkdf",
+ "hmac",
+ "iroh",
+ "ml-kem",
+ "noq-proto",
+ "postcard",
+ "rand 0.10.3",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "stitch-sig",
+ "stitch-space",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

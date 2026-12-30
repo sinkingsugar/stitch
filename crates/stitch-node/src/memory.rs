@@ -171,6 +171,10 @@ fn observable_message(m: &Msg) -> bool {
   {
     return false;
   }
+  // A teammate's words, not the user's: the space has its own memory.
+  if crate::spaces::say::teammate(m).is_some() {
+    return false;
+  }
   if m.role == Role::User {
     let text = message_text(&m.parts);
     let trimmed = text.trim_start();
@@ -857,7 +861,7 @@ impl Memory {
     Ok(false)
   }
 
-  async fn embed(&self, text: &str, query: bool) -> Option<Vec<f32>> {
+  pub(crate) async fn embed(&self, text: &str, query: bool) -> Option<Vec<f32>> {
     let enc = self.encoder.clone()?;
     let text = text.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1204,7 +1208,7 @@ impl Memory {
     let place = format!(
       "{}:{t}#m{}",
       root.repo(),
-      events.iter().filter(|e| matches!(e, Event::Msg(_))).count() + 1
+      crate::chat::numbered(&events) + 1
     );
     self.with_session(thread, |s| {
       s.note_place = (!shown.is_empty()).then(|| place.clone());
@@ -1964,7 +1968,7 @@ impl Memory {
         "type": "object", "additionalProperties": false,
         "properties": {
           "query": {"type": "string", "description": "What to remember, as a phrase or question."},
-          "scope": {"type": "array", "items": {"type": "string"}, "description": "Search only these threads or efforts: `effort:<id>` (a conversation and every thread spawned under it), `thread:<id>` or a thread's ID. Adds an exact keyword search of their messages and artefacts, which also covers threads memory does not ([memory: off])."}
+          "scope": {"type": "array", "items": {"type": "string"}, "description": "Search only these threads, efforts, or shared spaces: `effort:<id>`, `thread:<id>`, `space:<space>`, or `space:<space>/<conversation>`. Adds an exact keyword search covering threads memory does not ([memory: off])."}
         },
         "required": ["query"]
       }),
@@ -4474,6 +4478,27 @@ mod tests {
       "erased unobserved message must stay out of recall archive:\n{}",
       m3_after.output
     );
+  }
+
+  #[test]
+  fn a_teammates_words_are_not_observed_as_the_users() {
+    let m = Msg {
+      id: "m1".into(),
+      at: "2026-11-11T06:59:30Z".parse().unwrap(),
+      role: Role::User,
+      from: Some(format!("teammate:{}:bea", "07".repeat(32))),
+      model: None,
+      parts: vec![Part::Text {
+        text: "the wave owns the restart timer from now on".into(),
+      }],
+      native: None,
+    };
+    assert!(!observable_message(&m));
+    let user = Msg {
+      from: Some("user@home".into()),
+      ..m
+    };
+    assert!(observable_message(&user));
   }
 
   #[test]

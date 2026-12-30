@@ -603,6 +603,8 @@ pub(crate) struct Shared {
   /// The secrets' values this node holds and the variables (design
   /// §2.19): for redaction and for shells' environments.
   pub(crate) vault: Arc<crate::secrets::Vault>,
+  /// Spaces open here (design §2.38).
+  pub(crate) spaces: Arc<crate::spaces::Spaces>,
   /// Gmail OAuth token cache and account resolver (design §2.17).
   pub(crate) gmail: Arc<crate::gmail::GmailStore>,
   /// SSH: connections, remote sessions' far ends, this device's key
@@ -3805,6 +3807,7 @@ async fn start_inner(
     vault.reload(data, &config, Some(&index));
   }
   let shared = Arc::new(Shared {
+    spaces: Arc::default(),
     data: data.to_owned(),
     config,
     net,
@@ -3868,6 +3871,11 @@ async fn start_inner(
     live: Default::default(),
   });
   let _ = shared.detached.since.set(jiff::Timestamp::now());
+  // The spaces' own endpoint, when there are any: beside the node's start,
+  // which it does not hold up.
+  if personal {
+    crate::spaces::start(&shared);
+  }
   // Apps in a browser on this machine; a node that cannot have its port
   // runs on without. None on an embedded node.
   #[cfg(not(mobile))]
@@ -4012,6 +4020,8 @@ async fn start_inner(
       crate::detached::resume_all(&s).await;
       // The turns that waited behind a loop as the last run stopped.
       crate::detached::start_kept(&s).await;
+      // From here a teammate's message that waits may start one.
+      s.spaces.resumed();
       // Threads whose shells the last stop cut are told.
       tell_cut_shells(&s);
       // Questions an earlier run left open that no resumed thread takes up.
@@ -4233,6 +4243,7 @@ async fn start_inner(
       net.forget_connections();
       net.endpoint().close().await;
     }
+    crate::spaces::net::stop(&shared.spaces).await;
     shared.web.shutdown().await;
     shared.mcp.stop_all().await;
     // What runs in threads' shells is cut: each is told at the next start.
@@ -6012,10 +6023,18 @@ async fn chat_steered(
   // When the turn began, for what memory observes after it; and the
   // memories recalled for this message unasked.
   let since = jiff::Timestamp::now();
+  // Whether it is in the open, for the whole of it: decided before
+  // anything is recalled.
+  let turn = if resuming {
+    crate::spaces::open::resumed(s, &ctx, this)
+  } else {
+    crate::spaces::open::turn(s, this, None)
+  };
   let note = match thread.as_ref().or(new_id.as_ref()) {
-    Some(t) if !on_device && s.memory.available() && !resuming => {
+    // Nor in a thread open to a space: what it says goes to others.
+    Some(t) if !on_device && s.memory.available() && !resuming && !turn.is_open() => {
       let n = match &thread {
-        Some(t) => chat::thread_messages(&ctx, t).map_or(0, |m| m.len()),
+        Some(t) => chat::thread_events(&ctx, t).map_or(0, |e| chat::numbered(&e)),
         None => 0,
       };
       let place = format!("{}:{t}#m{}", root.repo(), n + 1);
@@ -6074,6 +6093,7 @@ async fn chat_steered(
       room_turn: None,
       window: crate::window::known(s, &full_model),
       ttl_secs,
+      open: turn.open(),
     };
     let mut on_event = |e: ChatEvent| {
       // Followed from other nodes too (a phone that has it run here).
@@ -6107,6 +6127,7 @@ async fn chat_steered(
           &tools,
           Some(steer.clone()),
           crate::window::known(s, &full_model),
+          turn.open(),
           &mut on_event,
         )
         .await
@@ -6154,7 +6175,12 @@ async fn chat_steered(
           let shown = note.as_ref().map(|n| n.shown.clone()).unwrap_or_default();
           let answered =
             o.end == chat::End::Answered && !matches!(o.stop, StopReason::Refusal { .. });
-          if answered && !steer.interrupted() && s.memory.may_follow_up(&o.thread) {
+          // Not in the open: an afterthought is recalled unasked too.
+          if answered
+            && !steer.interrupted()
+            && !turn.is_open()
+            && s.memory.may_follow_up(&o.thread)
+          {
             // What the exchange surfaced may be worth an afterthought.
             let fresh = s
               .memory
@@ -6281,6 +6307,7 @@ async fn chat_steered(
         tools.asks_more_steps = true;
         tools.model = full_model.clone();
         context = s.context(&place, start.as_deref(), &selection, Some(&new));
+        turn.moved_to(&new);
         thread = Some(new);
       }
       Err(e) => return Err(e),
@@ -6385,6 +6412,8 @@ async fn follow_up(
     room_turn: None,
     window: turn.window,
     ttl_secs: None,
+    // Only a turn that is not in the open has one.
+    open: None,
   };
   let mut on_event = |e: ChatEvent| {
     let _ = match e {
@@ -7881,6 +7910,15 @@ where
         Ok(Reply::Lines(vec![
           serde_json::to_string(&i).expect("an import serializes"),
         ]))
+      }
+      .await,
+      // Reading too: a thread that reads a peer's text must be sealed,
+      // which is not built (docs/spaces.md §4).
+      Request::Space { op } => async {
+        crate::peer::the_user_alone(s, peer).await.map_err(|e| {
+          Error::Config(format!("spaces are the user's alone in this version: {e}"))
+        })?;
+        Ok(Reply::Lines(vec![crate::spaces::request(s, op).await?]))
       }
       .await,
       Request::Quote { thread } => thread
