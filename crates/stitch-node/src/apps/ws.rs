@@ -720,6 +720,9 @@ async fn deltas(
   let snapshot = |s: &Arc<Shared>| {
     let (s, query) = (s.clone(), query.clone());
     async move {
+      s.remote_working
+        .refresh_if_stale(&s, std::time::Duration::from_millis(400))
+        .await;
       s.list_read(move |s| super::live::threads(&s, None, &query))
         .await
         .ok()
@@ -1256,21 +1259,63 @@ where
         if feed != thread {
           after = None;
         }
-        // Where its turns stand, at once and on each change.
+        let (feed_tx, mut status_feed_rx) = tokio::sync::watch::channel(feed.clone());
+        // Where its turns stand, at once and on each change (local or on a peer).
         let status = {
-          let (s, out, thread, feed) = (s.clone(), out.clone(), thread.clone(), feed.clone());
+          let (s, out, thread) = (s.clone(), out.clone(), thread.clone());
           async move {
-            let mut seen = s.live.status(&feed);
+            let status_of = |s: &Shared, feed: &str, local: crate::live::TurnStatus| {
+              if local.running || local.queued > 0 {
+                return local;
+              }
+              if let Some((_, e)) = crate::elsewhere::effective_remote_working(s, feed) {
+                return crate::live::TurnStatus {
+                  running: e.running || e.room || e.starting,
+                  queued: e.queued,
+                };
+              }
+              local
+            };
+            let cur_feed = status_feed_rx.borrow().clone();
+            let mut seen = status_of(&s, &cur_feed, s.live.status(&cur_feed));
             loop {
               let said = json!({"event": {"thread": thread, "turn": seen}});
               if out.send(text(&said)).is_err() {
                 return;
               }
               seen = loop {
-                let now = s
-                  .live
-                  .status_change(&feed, seen, std::time::Duration::from_secs(25))
-                  .await;
+                let remote_changed = s.remote_working.notified();
+                tokio::pin!(remote_changed);
+                remote_changed.as_mut().enable();
+                s.remote_working.evict_stale(&s);
+                let cur_feed = status_feed_rx.borrow_and_update().clone();
+                let local_seen = s.live.status(&cur_feed);
+                let now = status_of(&s, &cur_feed, local_seen);
+                if now != seen {
+                  break now;
+                }
+                let wait = if seen.running && !local_seen.running {
+                  std::time::Duration::from_secs(5)
+                } else {
+                  std::time::Duration::from_secs(25)
+                };
+                let now = tokio::select! {
+                  local_next = s.live.status_change(&cur_feed, local_seen, wait) => {
+                    s.remote_working.evict_stale(&s);
+                    status_of(&s, &cur_feed, local_next)
+                  }
+                  () = remote_changed => {
+                    s.remote_working.evict_stale(&s);
+                    status_of(&s, &cur_feed, s.live.status(&cur_feed))
+                  }
+                  res = status_feed_rx.changed() => {
+                    if res.is_err() {
+                      return;
+                    }
+                    let next_feed = status_feed_rx.borrow_and_update().clone();
+                    status_of(&s, &next_feed, s.live.status(&next_feed))
+                  }
+                };
                 if now != seen {
                   break now;
                 }
@@ -1282,6 +1327,306 @@ where
           }
         };
         let _status = AbortOnDrop(tokio::spawn(status));
+        // Follow a turn running on another node while `remote_working` says one is.
+        s.remote_working.poll_background(&s, false);
+        let remote = {
+          let (s, out, thread, mut feed, feed_tx) = (
+            s.clone(),
+            out.clone(),
+            thread.clone(),
+            feed.clone(),
+            feed_tx.clone(),
+          );
+          async move {
+            async fn sync_from_peer(s: &Arc<Shared>, peer: &str, thread_id: &str) {
+              let Ok(tid) = thread_id.parse::<stitch_records::RecordId>() else {
+                return;
+              };
+              let Ok((root, _)) = s.thread_place(&tid) else {
+                return;
+              };
+              let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::weave::reach(s, peer, root.repo()),
+              )
+              .await;
+              let state = s.state().clone();
+              let _ = tokio::task::spawn_blocking(move || {
+                let _ = state.index.lock().expect("index lock").refresh(&root);
+              })
+              .await;
+            }
+
+            async fn wait_local_running(s: &Shared, feed: &str) {
+              loop {
+                let st = s.live.status(feed);
+                if st.running {
+                  return;
+                }
+                s.live
+                  .status_change(feed, st, std::time::Duration::from_secs(60))
+                  .await;
+              }
+            }
+
+            let mut mirrored_open = false;
+            let mut last_peer: Option<String> = None;
+            let mut cursors: std::collections::HashMap<(String, String), u64> =
+              std::collections::HashMap::new();
+            // `(peer, feed, turn_start)` whose turn already ended: do not
+            // replay it while the cached working sample still reports the same
+            // turn, waiting until the sample clears or a newer turn starts.
+            let mut completed: Option<(String, String, Option<u64>)> = None;
+            loop {
+              let notified = s.remote_working.notified();
+              tokio::pin!(notified);
+              notified.as_mut().enable();
+              s.remote_working.evict_stale(&s);
+              let Some((peer, entry)) = crate::elsewhere::effective_remote_working(&s, &feed)
+              else {
+                completed = None;
+                if mirrored_open && !s.live.status(&feed).running {
+                  if let Some(p) = last_peer.take() {
+                    sync_from_peer(&s, &p, &feed).await;
+                  }
+                  if !s.live.status(&feed).running
+                    && out
+                      .send(text(
+                        &json!({"event": {"thread": thread, "event": LiveEvent::Ended, "remote": true}}),
+                      ))
+                      .is_err()
+                  {
+                    return;
+                  }
+                  mirrored_open = false;
+                }
+                tokio::select! {
+                  () = notified => {}
+                  () = tokio::time::sleep(std::time::Duration::from_secs(25)) => {
+                    if out.is_closed() {
+                      return;
+                    }
+                  }
+                }
+                continue;
+              };
+              if s.live.status(&feed).running {
+                mirrored_open = false;
+                last_peer = None;
+                tokio::select! {
+                  () = notified => {}
+                  () = tokio::time::sleep(std::time::Duration::from_secs(25)) => {
+                    if out.is_closed() {
+                      return;
+                    }
+                  }
+                }
+                continue;
+              }
+              // Host-only entry (e.g. a room host advertising a participant
+              // whose loop runs on a third node): wait for the executor sample
+              // instead of polling a host that has no feed for this thread.
+              if !entry.loop_here {
+                tokio::select! {
+                  () = notified => {}
+                  () = tokio::time::sleep(std::time::Duration::from_secs(25)) => {
+                    if out.is_closed() {
+                      return;
+                    }
+                  }
+                }
+                continue;
+              }
+              // Do not re-attach to the exact turn that just ended while the
+              // cached peer sample is still catching up.
+              if completed
+                .as_ref()
+                .is_some_and(|(p, f, ts)| p == &peer && f == &feed && *ts == entry.turn_start)
+              {
+                tokio::select! {
+                  () = notified => {}
+                  () = wait_local_running(&s, &feed) => {}
+                  () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                    if out.is_closed() {
+                      return;
+                    }
+                  }
+                }
+                continue;
+              }
+              let Ok(tid) = feed.parse::<stitch_records::RecordId>() else {
+                return;
+              };
+              let key = (peer.clone(), feed.clone());
+              let prev_cursor = cursors.get(&key).copied();
+              let mut remote_after = if let Some(prev) = prev_cursor {
+                Some(prev.max(entry.turn_start.unwrap_or(0)))
+              } else if let Some(start) = entry.turn_start {
+                Some(start)
+              } else {
+                let init = tokio::select! {
+                  biased;
+                  () = wait_local_running(&s, &feed) => {
+                    mirrored_open = false;
+                    last_peer = None;
+                    continue;
+                  }
+                  res = crate::elsewhere::follow_peer(&s, &peer, &tid, None) => res,
+                };
+                let Some(init) = init else {
+                  tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                  if out.is_closed() {
+                    return;
+                  }
+                  continue;
+                };
+                if !init.running {
+                  if mirrored_open && !s.live.status(&feed).running {
+                    sync_from_peer(&s, &peer, &feed).await;
+                    if !s.live.status(&feed).running
+                      && out
+                        .send(text(
+                          &json!({"event": {"thread": thread, "event": LiveEvent::Ended, "remote": true}}),
+                        ))
+                        .is_err()
+                    {
+                      return;
+                    }
+                    mirrored_open = false;
+                  }
+                  cursors.insert(key.clone(), init.next);
+                  completed = Some((peer.clone(), feed.clone(), entry.turn_start));
+                  last_peer = None;
+                  s.remote_working.poll_peer_now(&s, &peer);
+                  tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                  if out.is_closed() {
+                    return;
+                  }
+                  continue;
+                }
+                Some(init.next)
+              };
+              if let Some(next) = remote_after {
+                cursors.insert(key.clone(), next);
+              }
+              last_peer = Some(peer.clone());
+              let mut sent_ended = false;
+              loop {
+                if out.is_closed() {
+                  return;
+                }
+                if s.live.status(&feed).running {
+                  mirrored_open = false;
+                  last_peer = None;
+                  break;
+                }
+                let Ok(tid) = feed.parse::<stitch_records::RecordId>() else {
+                  return;
+                };
+                let followed = tokio::select! {
+                  biased;
+                  () = wait_local_running(&s, &feed) => {
+                    mirrored_open = false;
+                    last_peer = None;
+                    break;
+                  }
+                  res = crate::elsewhere::follow_peer(&s, &peer, &tid, remote_after) => res,
+                };
+                let Some(f) = followed else {
+                  // Transient error: keep cursor and do not send `gap`, which
+                  // would reload an unsynced transcript and erase streamed text.
+                  s.remote_working.poll_peer_now(&s, &peer);
+                  tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                  break;
+                };
+                if s.live.status(&feed).running {
+                  mirrored_open = false;
+                  last_peer = None;
+                  break;
+                }
+                remote_after = Some(f.next);
+                cursors.insert((peer.clone(), feed.clone()), f.next);
+                let mut moved = None;
+                let mut local_took_over = false;
+                for event in f.events {
+                  match &event {
+                    LiveEvent::Ended => {
+                      sync_from_peer(&s, &peer, &feed).await;
+                      if s.live.status(&feed).running {
+                        mirrored_open = false;
+                        last_peer = None;
+                        local_took_over = true;
+                        break;
+                      }
+                      sent_ended = true;
+                      mirrored_open = false;
+                    }
+                    LiveEvent::Compacted(c) => {
+                      if c.to == feed {
+                        continue;
+                      }
+                      sync_from_peer(&s, &peer, &feed).await;
+                      if s.live.status(&feed).running {
+                        mirrored_open = false;
+                        last_peer = None;
+                        local_took_over = true;
+                        break;
+                      }
+                      moved = Some(c.to.clone());
+                    }
+                    _ => {
+                      mirrored_open = true;
+                    }
+                  }
+                  if out
+                    .send(text(
+                      &json!({"event": {"thread": thread, "event": event, "remote": true}}),
+                    ))
+                    .is_err()
+                  {
+                    return;
+                  }
+                }
+                if local_took_over {
+                  break;
+                }
+                if let Some(to) = moved {
+                  feed = to.clone();
+                  let _ = feed_tx.send(to);
+                  remote_after = Some(0);
+                  cursors.insert((peer.clone(), feed.clone()), 0);
+                  completed = None;
+                  continue;
+                }
+                if f.gap
+                  && out
+                    .send(text(
+                      &json!({"event": {"thread": thread, "gap": true, "remote": true}}),
+                    ))
+                    .is_err()
+                {
+                  return;
+                }
+                if !f.running {
+                  if mirrored_open && !sent_ended && !s.live.status(&feed).running {
+                    sync_from_peer(&s, &peer, &feed).await;
+                    if !s.live.status(&feed).running {
+                      let _ = out.send(text(
+                        &json!({"event": {"thread": thread, "event": LiveEvent::Ended, "remote": true}}),
+                      ));
+                    }
+                    mirrored_open = false;
+                  }
+                  completed = Some((peer.clone(), feed.clone(), entry.turn_start));
+                  last_peer = None;
+                  s.remote_working.poll_peer_now(&s, &peer);
+                  break;
+                }
+              }
+            }
+          }
+        };
+        let _remote = AbortOnDrop(tokio::spawn(remote));
         loop {
           let f = crate::elsewhere::follow_here(&s, &feed, after, None).await;
           after = Some(f.next);
@@ -1303,7 +1648,8 @@ where
             }
           }
           if let Some(to) = moved {
-            feed = to;
+            feed = to.clone();
+            let _ = feed_tx.send(to);
             after = Some(0);
             continue;
           }
@@ -2017,6 +2363,292 @@ mod tests {
       "at most {} at once, saw {peak}",
       crate::node::LIST_READS
     );
+    node.stop().await.unwrap();
+  }
+
+  /// Remote non-detached rooms, room participants and 1:1 chats reported via
+  /// `PeerWorking` show as working in `state_of`, `rooms::info`, the
+  /// dashboard's `live::threads(all=1)` list (with remote `in_flight`), and
+  /// WebSocket `deltas` when they start and stop.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn remote_working_surfaces_rooms_and_non_detached_threads_in_dashboard_and_deltas() {
+    use crate::elsewhere::{WorkingCall, WorkingEntry};
+    use stitch_records::{Author, Draft, Ref};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let root = stitch_store::RecordRoot::init(
+      &dir.path().join("home"),
+      "home".parse().unwrap(),
+      stitch_store::Role::Home,
+    )
+    .unwrap();
+    stitch_store::Index::open(&data.join("index.sqlite"))
+      .unwrap()
+      .refresh(&root)
+      .unwrap();
+    let node = node(&data).await;
+    let s = node.shared().clone();
+    let me = s.state().node.clone();
+    let home = s.state().home().unwrap();
+
+    // Non-detached room, non-detached participant, 1:1 chat, and a detached thread that reported done.
+    let room = home
+      .publish(
+        &me,
+        Draft::new("thread", Author::user(me.clone()))
+          .unwrap()
+          .field("room", true)
+          .unwrap()
+          .body("# Review room\n"),
+      )
+      .unwrap()
+      .id;
+    let part = home
+      .publish(
+        &me,
+        Draft::new("thread", Author::user(me.clone()))
+          .unwrap()
+          .field("in_room", room.to_string())
+          .unwrap()
+          .reference("spawned-by", Ref::to(room.clone()))
+          .unwrap()
+          .body("# Opus · Review room\n"),
+      )
+      .unwrap()
+      .id;
+    let chat = home
+      .publish(
+        &me,
+        Draft::new("thread", Author::user(me.clone()))
+          .unwrap()
+          .body("# Direct chat\n"),
+      )
+      .unwrap()
+      .id;
+    let detached_done = home
+      .publish(
+        &me,
+        Draft::new("thread", Author::user(me.clone()))
+          .unwrap()
+          .field("detached", true)
+          .unwrap()
+          .field("goal", "Finished worker")
+          .unwrap()
+          .body("# Finished worker\n"),
+      )
+      .unwrap()
+      .id;
+    home
+      .publish(
+        &me,
+        Draft::new(stitch_records::kinds::REPORT, Author::node(me.clone()))
+          .unwrap()
+          .field("final", true)
+          .unwrap()
+          .field("outcome", "done")
+          .unwrap()
+          .reference("thread", Ref::to(detached_done.clone()))
+          .unwrap()
+          .body("# done\n"),
+      )
+      .unwrap();
+    s.state().index.lock().unwrap().refresh(&home).unwrap();
+
+    // Before remote_working is populated: non-detached threads are idle and absent from dashboard.
+    assert_eq!(crate::weave::state_of(&s, &room).1, "idle");
+    assert_eq!(crate::weave::state_of(&s, &part).1, "idle");
+    assert_eq!(crate::weave::state_of(&s, &chat).1, "idle");
+    assert_eq!(crate::rooms::info(&s, &room).unwrap()["running"], false);
+
+    let call = WorkingCall {
+      id: "call-1".into(),
+      name: "shell_run".into(),
+      headline: "$ cargo test".into(),
+      summary: "cargo test".into(),
+      since: Some("2026-12-30T15:00:00Z".into()),
+    };
+    let stale_call = WorkingCall {
+      id: "call-stale".into(),
+      name: "shell_run".into(),
+      headline: "$ echo stale".into(),
+      summary: "echo stale".into(),
+      since: None,
+    };
+    s.remote_working.test_set(
+      "peer-a",
+      vec![
+        WorkingEntry {
+          thread: room.to_string(),
+          running: true,
+          starting: false,
+          queued: 0,
+          room: true,
+          room_turn: false,
+          loop_here: true,
+          turn_start: Some(0),
+          in_flight: None,
+        },
+        WorkingEntry {
+          thread: part.to_string(),
+          running: true,
+          starting: false,
+          queued: 0,
+          room: false,
+          room_turn: true,
+          loop_here: true,
+          turn_start: Some(0),
+          in_flight: Some(call.clone()),
+        },
+        WorkingEntry {
+          thread: chat.to_string(),
+          running: true,
+          starting: false,
+          queued: 0,
+          room: false,
+          room_turn: false,
+          loop_here: true,
+          turn_start: Some(0),
+          in_flight: None,
+        },
+        // A stale non-room entry for an already-reported detached thread must
+        // not override its report, call, or effective working state.
+        WorkingEntry {
+          thread: detached_done.to_string(),
+          running: true,
+          starting: false,
+          queued: 0,
+          room: false,
+          room_turn: false,
+          loop_here: true,
+          turn_start: None,
+          in_flight: Some(stale_call),
+        },
+      ],
+    );
+
+    assert_eq!(crate::weave::state_of(&s, &room).1, "working");
+    assert_eq!(crate::weave::state_of(&s, &part).1, "working");
+    assert_eq!(crate::weave::state_of(&s, &chat).1, "working");
+    assert_eq!(crate::weave::state_of(&s, &detached_done).1, "idle");
+    assert!(crate::apps::live::running_call(&s, detached_done.as_str()).is_none());
+    assert_eq!(crate::rooms::info(&s, &room).unwrap()["running"], true);
+
+    // Dashboard query (`all=1`, without `every=1`) includes remote working room/participant/chat.
+    let dash = crate::apps::live::threads(&s, None, "all=1&limit=100").unwrap();
+    let rows = dash["threads"].as_array().unwrap();
+    let find =
+      |id: &stitch_records::RecordId| rows.iter().find(|r| r["id"] == id.as_str()).cloned();
+    assert_eq!(find(&room).expect("room in dashboard")["state"], "working");
+    let part_row = find(&part).expect("participant in dashboard");
+    assert_eq!(part_row["state"], "working");
+    assert_eq!(part_row["in_flight"]["headline"], "$ cargo test");
+    assert_eq!(find(&chat).expect("chat in dashboard")["state"], "working");
+    let done_row = find(&detached_done).expect("detached thread in dashboard");
+    assert_eq!(done_row["state"], "idle");
+    assert!(done_row["in_flight"].is_null());
+
+    // WebSocket deltas push rows when a flag changes (e.g. detached_done joins
+    // a room round with `room_turn: true`) and when remote_working clears them.
+    let (out, mut rx) = mpsc::unbounded_channel::<Message>();
+    let calls: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
+    let task = tokio::spawn(deltas(s.clone(), out.into(), Some(300), calls));
+    let first = next_list(&mut rx, Duration::from_secs(10))
+      .await
+      .expect("initial snapshot");
+    assert_eq!(
+      first["reset"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == room.as_str())
+        .unwrap()["state"],
+      "working"
+    );
+    // Flip detached_done from non-room to room_turn while ID stays in the set.
+    s.remote_working.test_set(
+      "peer-a",
+      vec![
+        WorkingEntry {
+          thread: room.to_string(),
+          running: true,
+          starting: false,
+          queued: 0,
+          room: true,
+          room_turn: false,
+          loop_here: true,
+          turn_start: Some(0),
+          in_flight: None,
+        },
+        WorkingEntry {
+          thread: part.to_string(),
+          running: true,
+          starting: false,
+          queued: 0,
+          room: false,
+          room_turn: true,
+          loop_here: true,
+          turn_start: Some(0),
+          in_flight: Some(call.clone()),
+        },
+        WorkingEntry {
+          thread: detached_done.to_string(),
+          running: true,
+          starting: false,
+          queued: 0,
+          room: false,
+          room_turn: true,
+          loop_here: true,
+          turn_start: None,
+          in_flight: None,
+        },
+      ],
+    );
+    s.apps.live.bump(&["threads"]);
+    let mut saw_detached_working = false;
+    for _ in 0..4 {
+      let Some(delta) = next_list(&mut rx, Duration::from_secs(5)).await else {
+        break;
+      };
+      if let Some(up) = delta["upsert"].as_array()
+        && up
+          .iter()
+          .any(|r| r["id"] == detached_done.as_str() && r["state"] == "working")
+      {
+        saw_detached_working = true;
+        break;
+      }
+    }
+    assert!(
+      saw_detached_working,
+      "flag flip to room_turn must dirty detached_done even while ID stays active"
+    );
+
+    s.remote_working.test_set("peer-a", Vec::new());
+    s.apps.live.bump(&["threads"]);
+    let mut saw_idle = false;
+    for _ in 0..4 {
+      let Some(delta) = next_list(&mut rx, Duration::from_secs(5)).await else {
+        break;
+      };
+      if let Some(up) = delta["upsert"].as_array()
+        && up
+          .iter()
+          .any(|r| r["id"] == room.as_str() && r["state"] == "idle")
+        && up
+          .iter()
+          .any(|r| r["id"] == part.as_str() && r["state"] == "idle")
+      {
+        saw_idle = true;
+        break;
+      }
+    }
+    assert!(
+      saw_idle,
+      "clearing remote_working must upsert room & part to idle"
+    );
+    task.abort();
     node.stop().await.unwrap();
   }
 }

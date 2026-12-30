@@ -7,8 +7,9 @@ export type { LiveEvent };
 export type ThreadItem = ThreadRow;
 
 /** What a followed thread streams: a turn's event, "some of it was not
- * kept: read the transcript again", or where its turns stand. */
-export type Followed = { event: LiveEvent } | { gap: true } | { turn: TurnStatus };
+ * kept: read the transcript again", or where its turns stand. `remote` is set
+ * on frames mirrored from another node's live feed. */
+export type Followed = { event: LiveEvent; remote?: boolean } | { gap: true; remote?: boolean } | { turn: TurnStatus };
 
 /** Where a followed thread's turns stand on the node (`Live::status`): a loop
  * running, and turns accepted whose loop has not begun. */

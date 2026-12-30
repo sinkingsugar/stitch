@@ -79,6 +79,10 @@ impl Live {
     self.generation.load(Ordering::SeqCst)
   }
 
+  pub(crate) fn has_listeners(&self) -> bool {
+    self.listeners.load(Ordering::SeqCst) > 0
+  }
+
   /// Each kind's generation, and the whole.
   pub(crate) fn said(&self) -> Value {
     let gens = self.gens.lock().expect("gens lock");
@@ -130,6 +134,7 @@ fn watch(s: &Arc<Shared>) {
     let mut idle = 0;
     loop {
       let Some(s) = weak.upgrade() else { return };
+      s.remote_working.poll_background(&s, false);
       let now = marks(&s).await;
       let live = &s.apps.live;
       let moved: Vec<&'static str> = {
@@ -230,8 +235,9 @@ async fn marks(s: &Arc<Shared>) -> [u64; 5] {
   // written till its calls return).
   let calls: Vec<Option<String>> = running
     .iter()
-    .map(|t| running_call(s, t).map(|c| c.id))
+    .map(|t| running_call_local(s, t).map(|c| c.id))
     .collect();
+  let remote = s.remote_working.mark_key();
   let mut starting: Vec<String> = s
     .detached
     .starting
@@ -243,7 +249,7 @@ async fn marks(s: &Arc<Shared>) -> [u64; 5] {
   starting.sort();
   let jobs: Vec<String> = s.shells.live().await.into_iter().map(|(k, _)| k).collect();
   [
-    hash_of((index_mark, running, calls, starting)),
+    hash_of((index_mark, running, calls, starting, remote)),
     hash_of(jobs),
     // A dismissal (a `set`) and a report moves what needs the user too.
     hash_of((attention, needs_mark)),
@@ -254,11 +260,26 @@ async fn marks(s: &Arc<Shared>) -> [u64; 5] {
 }
 
 /// The call a loop here runs now on `thread` (`chat::step_in_flight`).
-pub(crate) fn running_call(s: &Shared, thread: &str) -> Option<crate::chat::CallInFlight> {
+pub(crate) fn running_call_local(s: &Shared, thread: &str) -> Option<crate::chat::CallInFlight> {
   let id: RecordId = thread.parse().ok()?;
   crate::chat::step_in_flight(&s.state().index, &id, Some(std::process::id()))?
     .running()
     .cloned()
+}
+
+/// The call running now on `thread`, either in a local loop or on a peer
+/// (`Question::Working`).
+pub(crate) fn running_call(s: &Shared, thread: &str) -> Option<crate::elsewhere::WorkingCall> {
+  if let Some(c) = running_call_local(s, thread) {
+    return Some(crate::elsewhere::WorkingCall {
+      id: c.id.clone(),
+      name: c.name.clone(),
+      headline: c.headline(),
+      summary: c.summary.clone(),
+      since: c.since.map(|t| t.to_string()),
+    });
+  }
+  crate::elsewhere::effective_remote_working(s, thread).and_then(|(_, e)| e.in_flight)
 }
 
 /// A query's value for `key`.
@@ -410,8 +431,19 @@ pub(crate) fn threads(
       .keys()
       .filter_map(|k| k.parse().ok())
       .collect();
+    let remote_entries = s.remote_working.all_merged();
     {
       let index = s.state().index.lock().expect("index lock");
+      for (k, (_, entry)) in remote_entries {
+        if let Ok(id) = k.parse::<RecordId>()
+          && crate::elsewhere::is_effective_with_index(&index, &k, &entry)
+          && index.record(&id).ok().flatten().is_some()
+          && !index.is_deleted(&id).unwrap_or(false)
+          && index.compacted_into(&id).is_none()
+        {
+          extra.push(id);
+        }
+      }
       for item in index.attention().unwrap_or_default() {
         if let stitch_store::AttentionItem::Question { id, .. } = item
           && let Some(t) = index
@@ -527,7 +559,8 @@ pub(crate) fn threads(
         .steers
         .lock()
         .expect("steers lock")
-        .contains_key(id.as_str());
+        .contains_key(id.as_str())
+        || crate::elsewhere::effective_remote_working(s, id.as_str()).is_some();
       if !running && latest.is_some_and(|t| Some(t) < since) {
         continue;
       }
@@ -636,9 +669,9 @@ pub(crate) fn threads(
       // returns: what runs, its input whole, since when.
       "in_flight": (!forest).then(|| running_call(s, r.id.as_str())).flatten().map(|c| json!({
         "name": c.name,
-        "headline": c.headline(),
+        "headline": c.headline,
         "summary": c.summary,
-        "since": stamp(c.since),
+        "since": c.since,
       })),
     });
     // Its digest's headline and counts (absent when it has none).

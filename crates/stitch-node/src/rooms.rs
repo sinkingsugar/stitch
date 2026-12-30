@@ -670,6 +670,25 @@ impl Rooms {
       .contains_key(room.as_str())
   }
 
+  /// IDs of rooms whose round runs here now, plus every participant thread
+  /// currently speaking in one of those rounds (`Question::Working`).
+  pub(crate) fn active(&self) -> (Vec<String>, Vec<String>) {
+    let runs: Vec<(String, Arc<Run>)> = self
+      .runs
+      .lock()
+      .expect("rooms lock")
+      .iter()
+      .map(|(k, v)| (k.clone(), v.clone()))
+      .collect();
+    let mut rooms = Vec::with_capacity(runs.len());
+    let mut speaking = Vec::new();
+    for (id, run) in runs {
+      rooms.push(id);
+      speaking.extend(run.speaking.lock().expect("speaking lock").keys().cloned());
+    }
+    (rooms, speaking)
+  }
+
   /// Whether a round runs on `room` here, or is about to: a message from
   /// another node is taken and not written yet.
   pub(crate) fn busy(&self, room: &RecordId) -> bool {
@@ -4935,7 +4954,7 @@ pub(crate) fn clone_room_state(
 /// What a room is: its title, place, policy and participants.
 pub(crate) fn info(s: &Arc<Shared>, room: &RecordId) -> Result<Value> {
   // Read `runs` before taking `index`: `runs` and `index` are never held together.
-  let running = s.rooms.running(room);
+  let running = s.rooms.running(room) || s.remote_working.is_room_running(room.as_str());
   let index = s.state().index.lock().expect("index lock");
   if !is_room(&index, room) {
     return Err(Error::Config(format!("{room} is not a room")));

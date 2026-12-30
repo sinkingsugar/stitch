@@ -238,6 +238,20 @@ async fn serve(scripts: Scripts) -> (String, Seen) {
           }
           None => said,
         };
+        // `HOLD:<path>:<text>`: waits deterministically until `<path>` exists (up to 30s).
+        let said = match said.strip_prefix("HOLD:").and_then(|t| t.split_once(':')) {
+          Some((gate, t)) => {
+            let path = std::path::Path::new(gate);
+            for _ in 0..600 {
+              if path.exists() {
+                break;
+              }
+              tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            t.to_owned()
+          }
+          None => said,
+        };
         let (text, call) = match said.strip_prefix("SAY:").and_then(|t| t.split_once('|')) {
           Some((t, call)) => (Some(t), call),
           None => (None, said.as_str()),
@@ -5526,4 +5540,136 @@ async fn removed_participant(compact: bool) {
     of(&seen, "plain")
   );
   node.stop().await;
+}
+
+/// A room hosted on `mac` whose round starts on `mac` directly (e.g. from loose
+/// ends or another device, never typed from `phone`) still reads as working on
+/// `phone` (`RoomInfo.running`, `Threads { status: "working" }`, and the
+/// participant thread too), and returns to idle once the round ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hosted_room_running_on_mac_shows_working_on_phone() {
+  let gate_dir = tempfile::tempdir().unwrap();
+  let gate = gate_dir.path().join("release");
+  let opus_script = format!("HOLD:{}:Opus finished.", gate.display());
+  let mut h = Hosted::start(scripts(&[
+    ("opus", &[opus_script.as_str()]),
+    ("sonnet", &["[pass]"]),
+  ]))
+  .await;
+  // Sync so `mac` has the room and participant records before starting locally.
+  let mut p = h.phone().await;
+  p.request(&Request::Sync { peer: None }).await.unwrap();
+  let info = json_of(
+    &mut p,
+    &Request::RoomInfo {
+      thread: h.room.clone(),
+    },
+  )
+  .await;
+  let opus_thread = info["participants"][0]["thread"]
+    .as_str()
+    .unwrap()
+    .to_owned();
+
+  // Start the round directly on `mac`, bypassing `phone` completely.
+  let mac_dir = h.mac.clone();
+  let room_id = h.room.clone();
+  let round = tokio::spawn(async move {
+    let mut m = Client::connect(&mac_dir).await.unwrap();
+    say(&mut m, &room_id, "@opus check this").await;
+  });
+  h.asked("opus", 1).await;
+
+  // Poll `phone` while `mac` is held mid-round: both the room and Opus must read as working.
+  let mut saw_room_info = false;
+  let mut saw_working_rows = false;
+  for _ in 0..80 {
+    let rinfo = json_of(
+      &mut p,
+      &Request::RoomInfo {
+        thread: h.room.clone(),
+      },
+    )
+    .await;
+    if rinfo["running"] == true {
+      saw_room_info = true;
+    }
+    let list = json_of(
+      &mut p,
+      &Request::Threads {
+        status: Some("working".into()),
+        since: None,
+        limit: Some(50),
+        thread: None,
+        place: None,
+        forest: None,
+      },
+    )
+    .await;
+    let rows = list["threads"].as_array().unwrap();
+    let has_room = rows
+      .iter()
+      .any(|r| r["id"] == h.room && r["state"] == "working");
+    let has_opus = rows
+      .iter()
+      .any(|r| r["id"] == opus_thread && r["state"] == "working");
+    if has_room && has_opus {
+      saw_working_rows = true;
+    }
+    if saw_room_info && saw_working_rows {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+  }
+  assert!(
+    saw_room_info,
+    "phone should see RoomInfo.running == true while mac runs the round"
+  );
+  assert!(
+    saw_working_rows,
+    "phone should see both the room and its speaking participant as working"
+  );
+
+  // Release Opus so the round on mac finishes and syncs, then phone must flip back to idle.
+  std::fs::write(&gate, "go").unwrap();
+  round.await.unwrap();
+  p.request(&Request::Sync { peer: None }).await.unwrap();
+  let mut idle_again = false;
+  for _ in 0..40 {
+    let rinfo = json_of(
+      &mut p,
+      &Request::RoomInfo {
+        thread: h.room.clone(),
+      },
+    )
+    .await;
+    let list = json_of(
+      &mut p,
+      &Request::Threads {
+        status: Some("working".into()),
+        since: None,
+        limit: Some(50),
+        thread: None,
+        place: None,
+        forest: None,
+      },
+    )
+    .await;
+    let rows = list["threads"].as_array().unwrap();
+    if rinfo["running"] == false
+      && !rows
+        .iter()
+        .any(|r| r["id"] == h.room || r["id"] == opus_thread)
+    {
+      idle_again = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+  }
+  assert!(
+    idle_again,
+    "phone should see the room and participant return to idle once the round ends"
+  );
+  h.stop_phone().await;
+  h.stop_mac().await;
 }

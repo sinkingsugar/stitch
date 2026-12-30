@@ -116,6 +116,9 @@ struct Feed {
   held: Vec<String>,
   /// Those whose turn ended.
   done: VecDeque<String>,
+  /// Sequence number of the active turn's `Started` event (for remote
+  /// followers attaching mid-turn).
+  turn_start: Option<u64>,
   last: Option<Instant>,
 }
 
@@ -172,12 +175,20 @@ impl Live {
       }
       let f = feeds.entry(thread.to_owned()).or_default();
       match &e {
-        LiveEvent::Started => f.loops += 1,
+        LiveEvent::Started => {
+          if f.loops == 0 {
+            f.turn_start = Some(f.next());
+          }
+          f.loops += 1;
+        }
         LiveEvent::Ended => {
           f.loops = f.loops.saturating_sub(1);
           if f.loops == 0 {
             for a in std::mem::take(&mut f.serving) {
               f.finish(a);
+            }
+            if f.held.is_empty() {
+              f.turn_start = None;
             }
           }
         }
@@ -232,6 +243,30 @@ impl Live {
         running: f.loops > 0,
         queued: f.queued,
       })
+  }
+
+  /// Threads with a loop running or a turn queued here right now, with the
+  /// active turn's start sequence number when a loop runs.
+  pub(crate) fn active(&self) -> Vec<(String, TurnStatus, Option<u64>)> {
+    let feeds = self.feeds.lock().expect("live lock");
+    feeds
+      .iter()
+      .filter(|(_, f)| f.loops > 0 || f.queued > 0 || !f.held.is_empty())
+      .map(|(t, f)| {
+        let running = f.loops > 0 || !f.held.is_empty();
+        // Do not clamp to `f.first`: if the ring buffer evicted the start of a
+        // long turn, `Live::look` compares against `f.first` and reports `gap`.
+        let start = running.then_some(f.turn_start).flatten();
+        (
+          t.clone(),
+          TurnStatus {
+            running,
+            queued: f.queued,
+          },
+          start,
+        )
+      })
+      .collect()
   }
 
   /// Waits until `thread`'s status is other than `seen`, at most `wait`;
@@ -299,6 +334,9 @@ impl Live {
       let f = feeds.entry(thread.to_owned()).or_default();
       f.serving.retain(|a| a != assignment);
       f.held.retain(|a| a != assignment);
+      if f.loops == 0 && f.held.is_empty() {
+        f.turn_start = None;
+      }
       f.finish(assignment.to_owned());
     }
     self.changed.notify_waiters();

@@ -79,6 +79,18 @@ async fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
       let response = if let Some(r) = response.strip_prefix("SLOW ") {
         tokio::time::sleep(Duration::from_secs(4)).await;
         r.to_owned()
+      } else if let Some((gate, r)) = response
+        .strip_prefix("GATE:")
+        .and_then(|rest| rest.split_once(' '))
+      {
+        let path = std::path::Path::new(gate);
+        for _ in 0..1200 {
+          if path.exists() {
+            break;
+          }
+          tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        r.to_owned()
       } else if let Some(r) = response.strip_prefix("HELD ") {
         // Held until the test releases `HELD_RELEASED` (state, not a clock:
         // under load no fixed delay is long enough); 120 s is only a backstop.
@@ -1172,6 +1184,22 @@ async fn keyed(scripts: Vec<(&str, Vec<String>)>) -> (String, Arc<Mutex<Vec<Valu
         if response.starts_with("LONG ") {
           tokio::time::sleep(Duration::from_secs(120)).await;
         }
+        let response = match response
+          .strip_prefix("GATE:")
+          .and_then(|rest| rest.split_once(' '))
+        {
+          Some((gate, r)) => {
+            let path = std::path::Path::new(gate);
+            for _ in 0..1200 {
+              if path.exists() {
+                break;
+              }
+              tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            r.to_owned()
+          }
+          None => response,
+        };
         let response = match response.strip_prefix("SLOW ") {
           Some(r) => {
             tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -6715,4 +6743,227 @@ async fn model_stats_of_a_node_with_no_spawned_threads() {
     .await
     .unwrap_err();
   assert!(err.to_string().contains("days must be at least 1"), "{err}");
+}
+
+/// WebSocket `follow` on another node mirrors each remote turn once (`Started`,
+/// text, `Ended`, all marked `remote: true`) without replaying a finished turn
+/// while the peer's cached sample catches up, and streams a subsequent turn
+/// cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_ws_follow_streams_each_turn_once_without_replay() {
+  use futures_util::StreamExt;
+
+  let dir = tempfile::tempdir().unwrap();
+  let d = dir.path();
+  let gate1 = d.join("gate1");
+  let gate2 = d.join("gate2");
+  let web_port = free_port();
+  let (phone_node, mac_node, mut p, _phone_sent, _mac_sent) = keyed_pair_web(
+    d,
+    vec![("TALK", vec![answer("unused")])],
+    vec![(
+      "TALK",
+      vec![
+        answer("Initial setup on mac."),
+        format!("GATE:{} {}", gate1.display(), answer("Turn one reply.")),
+        format!("GATE:{} {}", gate2.display(), answer("Turn two reply.")),
+      ],
+    )],
+    false,
+    web_port,
+  )
+  .await;
+
+  let mut m = Client::connect(&d.join("mac")).await.unwrap();
+  let thread = chat_thread(&mut m, "TALK: seed").await;
+  m.request(&Request::Sync { peer: None }).await.unwrap();
+  p.request(&Request::Sync { peer: None }).await.unwrap();
+  let tid: stitch_records::RecordId = thread.parse().unwrap();
+  let phone_index = d.join("phone").join("index.sqlite");
+  until("the thread on the phone", || {
+    Index::open(&phone_index)
+      .unwrap()
+      .record(&tid)
+      .unwrap()
+      .is_some()
+  })
+  .await;
+
+  let Reply::App { url, .. } = p
+    .request(&Request::AppOpen {
+      what: "Stitch".into(),
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  let client_host = url
+    .unwrap()
+    .strip_prefix("http://")
+    .unwrap()
+    .split('.')
+    .next()
+    .unwrap()
+    .to_owned();
+  let token = std::fs::read_to_string(d.join("phone").join("apps.token")).unwrap();
+  let cookie = format!("stitch={}", token.trim());
+  let host = format!("{client_host}.localhost:{web_port}");
+  let mut ws = ws_open(web_port, &host, &cookie).await;
+  ws_send(
+    &mut ws,
+    json!({"id": 1, "request": {"Hello": {"version": stitch_node::VERSION}}}),
+  )
+  .await;
+  let _ = ws_next(&mut ws).await;
+  ws_send(&mut ws, json!({"watch": {"limit": 50}})).await;
+  ws_send(
+    &mut ws,
+    json!({"follow": {"thread": thread, "after": null}}),
+  )
+  .await;
+
+  async fn read_frame(ws: &mut Ws, wait: Duration) -> Option<Value> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+      let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+      if left.is_zero() {
+        return None;
+      }
+      match tokio::time::timeout(left, ws.next()).await.ok()? {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+          return serde_json::from_str(t.as_str()).ok();
+        }
+        Some(Ok(_)) => {}
+        _ => return None,
+      }
+    }
+  }
+
+  async fn run_and_observe(
+    mac_dir: std::path::PathBuf,
+    thread: String,
+    prompt: &str,
+    gate: &std::path::Path,
+    expected_text: &str,
+    ws: &mut Ws,
+  ) {
+    let prompt = prompt.to_owned();
+    let tid = thread.clone();
+    let turn = tokio::spawn(async move {
+      let mut m = Client::connect(&mac_dir).await.unwrap();
+      let _ = m
+        .chat(&global_chat(Some(tid), &prompt), |_| None)
+        .await
+        .unwrap();
+    });
+
+    let mut started = 0usize;
+    let mut ended = 0usize;
+    let mut saw_running_turn = false;
+    let mut texts: Vec<String> = Vec::new();
+    let mut released = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline {
+      let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+      let Some(frame) = read_frame(ws, left.min(Duration::from_secs(2))).await else {
+        continue;
+      };
+      let Some(ev) = frame.get("event") else {
+        continue;
+      };
+      if ev["thread"] != thread {
+        continue;
+      }
+      if ev.get("turn").is_some_and(|t| t["running"] == true) {
+        saw_running_turn = true;
+      }
+      if let Some(live) = ev.get("event") {
+        assert_eq!(
+          ev["remote"], true,
+          "mirrored remote frames must carry remote: true: {ev}"
+        );
+        if live == "Started" {
+          started += 1;
+          if !released {
+            std::fs::write(gate, "go").unwrap();
+            released = true;
+          }
+        } else if live == "Ended" {
+          ended += 1;
+          break;
+        } else if let Some(t) = live.get("Text").and_then(Value::as_str) {
+          texts.push(t.to_owned());
+        }
+      }
+    }
+    if !released {
+      std::fs::write(gate, "go").unwrap();
+    }
+    turn.await.unwrap();
+
+    // Drain briefly to prove the finished turn is NOT replayed while the peer
+    // snapshot catches up.
+    let quiet = tokio::time::Instant::now() + Duration::from_millis(800);
+    while tokio::time::Instant::now() < quiet {
+      let left = quiet.saturating_duration_since(tokio::time::Instant::now());
+      let Some(frame) = read_frame(ws, left).await else {
+        break;
+      };
+      let Some(ev) = frame.get("event") else {
+        continue;
+      };
+      if ev["thread"] != thread {
+        continue;
+      }
+      if let Some(live) = ev.get("event") {
+        if live == "Started" {
+          started += 1;
+        } else if live == "Ended" {
+          ended += 1;
+        } else if let Some(t) = live.get("Text").and_then(Value::as_str) {
+          texts.push(t.to_owned());
+        }
+      }
+    }
+
+    assert!(saw_running_turn, "must observe TurnStatus running=true");
+    assert_eq!(
+      started, 1,
+      "turn must emit Started exactly once (texts={texts:?})"
+    );
+    assert_eq!(
+      ended, 1,
+      "turn must emit Ended exactly once (texts={texts:?})"
+    );
+    let joined = texts.concat();
+    assert_eq!(
+      joined, expected_text,
+      "streamed text must match exactly once with no replay"
+    );
+  }
+
+  run_and_observe(
+    d.join("mac"),
+    thread.clone(),
+    "TALK: first",
+    &gate1,
+    "Turn one reply.",
+    &mut ws,
+  )
+  .await;
+  run_and_observe(
+    d.join("mac"),
+    thread.clone(),
+    "TALK: second",
+    &gate2,
+    "Turn two reply.",
+    &mut ws,
+  )
+  .await;
+
+  p.request(&Request::Stop).await.unwrap();
+  phone_node.wait().await.unwrap();
+  mac_node.stop().await.unwrap();
 }
