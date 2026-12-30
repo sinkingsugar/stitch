@@ -487,6 +487,12 @@ async fn a_thread_in_the_open_is_read_by_a_teammate_and_their_agent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn new_thread_recalls_teammates_open_chat_and_drops_hidden_messages() {
+  if stitch_node::sandbox::confined_here() {
+    eprintln!(
+      "new_thread_recalls_teammates_open_chat_and_drops_hidden_messages: acts as the user, which a sandboxed process is not: not run (run it unsandboxed)"
+    );
+    return;
+  }
   let (model_a, seen_a) = serve_model(vec![
     answer("We decided to let the wave own the restart timer."),
     call("recall", json!({"query": "restart timer wave"})),
