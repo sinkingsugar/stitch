@@ -142,5 +142,8 @@ export function preview(words: string | null | undefined) {
   return t ? `${t.who} (teammate): ${t.text}` : words;
 }
 
+/** The longest name of a space, or of oneself in one, in bytes. */
+export const MAX_NAME = 64;
+
 /** The most a message written in a space may be, in bytes (the node refuses more). */
 export const MAX_SAY = 60 << 10;

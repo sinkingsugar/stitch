@@ -9,6 +9,7 @@ import { short } from "../home/util";
 import { renderForeign } from "../markdown";
 import { byAuthor, reference, type OpenMessage, type OpenThread } from "./logic";
 import * as P from "./state";
+import * as A from "./admin";
 
 const iso = (at: number | null) => (at ? new Date(at * 1000).toISOString() : "");
 
@@ -75,29 +76,42 @@ function Space({ id, name }: { id: string; name: string }) {
   );
 }
 
-/** The sidebar's section: there when the node has spaces and may be asked. */
+/** The sidebar's section: always there for the user's own browser, spaces or none. */
 export function SpacesSection() {
-  const open = P.sectionOpen.value;
   const list = P.spaces.value;
-  const there = P.available.value && !!list?.length;
-  // A space made or joined in a terminal shows without a reload.
+  const open = P.sectionOpen.value ?? list?.length === 0;
+  // A space made or joined elsewhere shows without a reload.
   useEffect(() => {
     if (!P.available.value) return;
     void P.readSpaces();
     return P.every(30_000, P.readSpaces);
   }, [P.available.value]);
-  if (!there) return null;
+  if (!P.available.value) return null;
+  const waiting = A.requests.value;
+  const join = A.join.value;
   return (
     <div class="section spaces">
       <div class="sec">
         <button class="sectoggle" aria-expanded={open} title={open ? "Collapse" : "Expand"} onClick={() => P.setSectionOpen(!open)}>
           <span class="fold">{open ? "▾" : "▸"}</span>
           <span class="sname">Spaces</span>
+          {waiting.length > 0 && <span class="dot waiting" title="Someone waits to be let in" />}
         </button>
-        <span class="scount">{list!.length}</span>
+        <button class="spmanage" title="Create, join or manage spaces" onClick={() => S.openSpaces()}>Manage</button>
+        <span class="scount">{list?.length ?? ""}</span>
       </div>
+      {waiting.map((r) => (
+        <button key={r.request} class="sppending" onClick={() => S.openSpaces()}>{r.who.name} wants to join {r.space.name}: review</button>
+      ))}
+      {join && A.going(join.state) && <button class="sppending" onClick={() => S.openSpaces()}>Joining a space: see the comparison code</button>}
       {open && P.spacesError.value && <div class="sperr" role="alert">{P.spacesError.value}</div>}
-      {open && list!.map((s) => <Space key={s.id} id={s.id} name={s.name} />)}
+      {open && list && !list.length && (
+        <div class="spempty">
+          <div class="meta">Work in the open with your team.</div>
+          <button onClick={() => S.openSpaces()}>Create or join a space</button>
+        </div>
+      )}
+      {open && list?.map((s) => <Space key={s.id} id={s.id} name={s.name} />)}
     </div>
   );
 }

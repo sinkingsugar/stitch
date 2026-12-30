@@ -32,6 +32,11 @@ export function mockSpace(op: SpaceOp): string[] {
   const mineOpen = (thread: string) => Object.values(inSpace).flat().find((h) => h.thread.mine === thread && h.thread.sharing?.open);
   if (op === "list") return line(spaces);
   if (typeof op !== "object") throw new Error("not in the mock");
+  if ("requests" in op) return line([]);
+  if ("show" in op) {
+    const s = spaces.find((x) => x.id === op.show.space)!;
+    return line({ ...s, you, members: [you, ada], admins: [you.id], gone: [], leaving: false, notes: [] });
+  }
   if ("threads" in op) return line((inSpace[op.threads.space] ?? []).map(out));
   if ("thread" in op) {
     const h = inSpace[op.thread.space]?.find((x) => x.thread.record === op.thread.thread);

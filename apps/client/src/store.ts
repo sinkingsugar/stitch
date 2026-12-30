@@ -159,6 +159,11 @@ export function openShared(space: string, record: string) {
   goHome("none");
   Nav.sharing(space, record);
 }
+/** Opens the user's spaces (design §2.38). */
+export function openSpaces() {
+  goHome("none");
+  Nav.managingSpaces();
+}
 /** Closes the open thread (back to the home view). */
 export function goHome(how: "push" | "replace" | "none" = "push") {
   Nav.homing(how);
@@ -948,7 +953,7 @@ export function compactedSaid(c: Compaction): string {
 /** Shows what a route says (the browser's back and forward, a reload, a link). */
 export function applyRoute(r: Route) {
   // A shared conversation is no thread of this node's: none stays open behind it.
-  if (r.kind === "shared") goHome("none");
+  if (r.kind === "shared" || r.kind === "spaces") goHome("none");
   else if (r.kind === "thread") {
     if (selected.value !== r.id || homeView.value) void select(r.id, false, "none");
   } else if (!homeView.value || selected.value) goHome("none");

@@ -42,3 +42,30 @@ aside .row .sline { padding-left: 26px; }
   .shared > header .hctl .sref { width: 100%; }
   .shared > header .hctl .sref code { flex: 1; }
 }
+/* Making, joining and looking after spaces. */
+.spaces-view .transcript > * { flex: none; }
+.spcard { display: flex; flex-direction: column; gap: 10px; background: var(--panel); border: 1px solid var(--edge); border-radius: 14px; padding: 16px 18px; }
+.spcard h2 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.spcard p { margin: 0; overflow-wrap: anywhere; }
+.spcard label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.spcard textarea { width: 100%; resize: vertical; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.spcard input { width: 100%; }
+.spcard .btns { display: flex; flex-wrap: wrap; gap: 8px; }
+.sprequest { border-color: var(--apricot); }
+.spcode { font-family: var(--mono); font-size: 22px; font-weight: 700; text-align: center; padding: 14px; border: 2px dashed var(--apricot); border-radius: 10px; overflow-wrap: anywhere; user-select: all; }
+.spmembers { list-style: none; margin: 0; padding: 0; }
+.spmembers li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--edge); }
+.spmembers li:first-child { border-top: none; }
+.spwho { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; overflow-wrap: anywhere; }
+.spticket { display: flex; flex-direction: column; gap: 8px; }
+.spnotice { color: var(--apricot); font-size: 13px; }
+.spchange { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--edge); padding-top: 10px; }
+.spbadge { padding: 2px 8px; font-size: 12px; white-space: nowrap; background: var(--apricot); color: #2b1800; font-weight: 700; border-color: transparent; }
+.sec .spmanage { padding: 0 6px; font-size: 11px; line-height: 16px; background: none; }
+.sppending { display: block; width: 100%; text-align: left; margin: 2px 0; font-size: 12px; border-color: var(--apricot); color: var(--apricot); background: none; overflow-wrap: anywhere; }
+.spempty { display: flex; flex-direction: column; gap: 6px; padding: 4px 12px 8px 24px; align-items: flex-start; }
+.splink { flex: none; }
+/* A header's line wraps here: names are as long as their owners made them. */
+.shared > header .htitle .meta { white-space: normal; overflow-wrap: anywhere; }
+/* A badge more in the sidebar's top row: it wraps rather than spill over the page. */
+aside .side-top { flex-wrap: wrap; }

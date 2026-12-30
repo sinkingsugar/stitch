@@ -24,17 +24,17 @@ const MOST = 500;
 /** Only the local client may ask. */
 export const available = computed(() => where.value === "local");
 
-async function ask<T>(op: SpaceOp): Promise<T> {
-  const r = await call({ Space: { op } }, TIMEOUT);
+export async function ask<T>(op: SpaceOp, timeout = TIMEOUT): Promise<T> {
+  const r = await call({ Space: { op } }, timeout);
   if (typeof r !== "object" || !("Lines" in r) || !r.Lines.length) throw new Error("unexpected reply");
   return JSON.parse(r.Lines[0]!) as T;
 }
-const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
+export const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-const stored = <T>(key: string, or: T): T => {
+export const stored = <T>(key: string, or: T): T => {
   try { return (JSON.parse(localStorage.getItem(key) ?? "null") as T) ?? or; } catch { return or; }
 };
-const store = (key: string, v: unknown) => { try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* private mode */ } };
+export const store = (key: string, v: unknown) => { try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* private mode */ } };
 
 /** The spaces here; null: not read. */
 export const spaces = signal<SpaceLine[] | null>(null);
@@ -42,8 +42,8 @@ export const spacesError = signal<string | null>(null);
 /** Each space's conversations, by space ID. */
 export const lists = signal<Record<string, OpenThread[]>>({});
 export const listErrors = signal<Record<string, string>>({});
-/** The sidebar's section is open (closed by default, remembered). */
-export const sectionOpen = signal<boolean>(stored("stitch.spaces", false));
+/** The sidebar's section, open or not as the user left it; never touched: open while there is no space. */
+export const sectionOpen = signal<boolean | null>(stored<boolean | null>("stitch.spaces", null));
 export const setSectionOpen = (v: boolean) => { sectionOpen.value = v; store("stitch.spaces", v); };
 
 export async function readSpaces(): Promise<void> {

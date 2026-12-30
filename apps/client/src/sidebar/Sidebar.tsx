@@ -6,6 +6,7 @@ import * as H from "../home/state";
 import { dotOf, money, short, titleOf, useTick, now } from "../home/util";
 import { SearchBox } from "../actions/Search";
 import { SpacesSection } from "../spaces/Spaces";
+import { PendingBadge } from "../spaces/Manage";
 import { useEffect, useState } from "preact/hooks";
 import { group, openByDefault, type Section } from "./groups";
 import { asksTitle, rowCounts } from "../digest/logic";
@@ -234,10 +235,11 @@ export function Sidebar({ onNew, onNewRoom }: { onNew: () => void; onNewRoom?: (
       <Grip />
       <Card />
       <div class="side-top">
-        <button class={"apptitle" + (S.homeView.value && route.value.kind !== "shared" ? " sel" : "")} onClick={() => S.goHome()}>
+        <button class={"apptitle" + (S.homeView.value && route.value.kind !== "shared" && route.value.kind !== "spaces" ? " sel" : "")} onClick={() => S.goHome()}>
           Stitch
           {needs > 0 && <span class="badge" title="Waiting on you">{needs}</span>}
         </button>
+        <PendingBadge />
         {anyUnread && <button class="markall" title="Mark every conversation read" onClick={() => { if (confirm("Mark every conversation as read?")) void S.markAllRead(); }}>✓ all read</button>}
         {mapShown.value && <button class="collapse" title="Hide the sidebar (the map takes the width)" aria-label="Hide the sidebar" onClick={toggleSide}>«</button>}
         {onNewRoom && <button class="newroom" title="New room: models and threads talking together (design §2.27)" onClick={onNewRoom}>＋ Room</button>}

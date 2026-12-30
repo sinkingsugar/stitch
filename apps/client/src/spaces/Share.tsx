@@ -7,6 +7,7 @@ import { Modal } from "../actions/ThreadMenu";
 import type { ThreadItem } from "../model";
 import { reference, status, type Status } from "./logic";
 import * as P from "./state";
+import { openSpaces } from "../store";
 import { CopyRef } from "./Spaces";
 
 const idsOf = (t: ThreadItem) => [t.id, ...(t.earlier ?? [])];
@@ -98,7 +99,7 @@ export function ShareDialog({ t }: { t: ThreadItem }) {
           <AnswerNote />
         </>
       ) : !unread.length && (
-        <p class="meta">{P.spacesError.value ?? (spaces && !spaces.length ? "You are in no space yet: create or join one with `stitch space` in a terminal." : "Reading how it is shared…")}</p>
+        <p class="meta">{P.spacesError.value ?? (spaces && !spaces.length ? <>You are in no space yet. <button class="link" onClick={() => { close(); openSpaces(); }}>Create or join one</button></> : "Reading how it is shared…")}</p>
       ))}
       {unread.map((x) => <p key={x.id} class="sperr" role="alert">Could not read {x.name}, so what is shown of sharing may be out of date: {P.listErrors.value[x.id]} <button class="link" onClick={() => void P.readList(x.id)}>Retry</button></p>)}
       {error && <p class="sperr" role="alert">{error}</p>}

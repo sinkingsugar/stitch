@@ -2,6 +2,7 @@
 //   #/            home (the remembered Map | List)
 //   #/map         home, the map (Islands, 2D)
 //   #/map/3d      home, the map in 3D (Space)
+//   #/spaces      the user's spaces: create, join, invite, members (§2.38)
 //   #/s/<space>/<record>  a conversation shared in a space, read (§2.38)
 //   #/t/<id>      a conversation; `?from=map` when it was opened from the map
 // Pure: parsing, formatting, and what "back to the map" costs in history steps.
@@ -10,7 +11,8 @@ export type Route =
   | { kind: "home" }
   | { kind: "map"; view?: "3d" }
   | { kind: "thread"; id: string; from?: "map" }
-  | { kind: "shared"; space: string; record: string };
+  | { kind: "shared"; space: string; record: string }
+  | { kind: "spaces" };
 
 export function parseRoute(hash: string): Route {
   const h = hash.replace(/^#/, "");
@@ -18,6 +20,7 @@ export function parseRoute(hash: string): Route {
   const parts = path.split("/").filter(Boolean);
   if (parts[0] === "map" && parts.length === 1) return { kind: "map" };
   if (parts[0] === "map" && parts.length === 2 && parts[1] === "3d") return { kind: "map", view: "3d" };
+  if (parts[0] === "spaces" && parts.length === 1) return { kind: "spaces" };
   // Both are hashes, in hex: nothing else is one.
   if (parts[0] === "s" && parts.length === 3 && /^[0-9a-f]+$/.test(parts[1]!) && /^[0-9a-f]+$/.test(parts[2]!)) return { kind: "shared", space: parts[1]!, record: parts[2]! };
   if (parts[0] === "t" && parts.length === 2) {
@@ -31,6 +34,7 @@ export function parseRoute(hash: string): Route {
 export function formatRoute(r: Route): string {
   if (r.kind === "map") return r.view === "3d" ? "#/map/3d" : "#/map";
   if (r.kind === "thread") return "#/t/" + encodeURIComponent(r.id) + (r.from === "map" ? "?from=map" : "");
+  if (r.kind === "spaces") return "#/spaces";
   if (r.kind === "shared") return `#/s/${r.space}/${r.record}`;
   return "#/";
 }
