@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -49,8 +50,76 @@ const TRUSTED_FOR: Duration = Duration::from_secs(5);
 /// The trusted peers kept: when read, `peers.toml`'s time then, the peers.
 type Trusted = (Instant, Option<std::time::SystemTime>, Vec<Peer>);
 
-/// A repository's last refresh for sync: when it began, whether it sealed.
-type LastRefresh = Option<(Instant, bool)>;
+/// How long an unchanged root's refresh stays fresh when no in-process write
+/// (`RecordRoot::files_gen` / `journal_gen`) or index invalidation occurred
+/// since it completed. External changes made by another process are still
+/// picked up once this window elapses (or sooner if that process refreshes the
+/// shared index).
+const REFRESH_FRESH_FOR: Duration = Duration::from_secs(2);
+
+struct RefreshDone {
+  finished_at: Instant,
+  files_gen: u64,
+  sealed_journal_gen: Option<u64>,
+  index_inval_gen: u64,
+}
+
+impl RefreshDone {
+  fn satisfies(
+    &self,
+    asked_files_gen: u64,
+    asked_journal_gen: u64,
+    asked_inval_gen: u64,
+    seal: bool,
+  ) -> bool {
+    self.files_gen >= asked_files_gen
+      && self.index_inval_gen >= asked_inval_gen
+      && (!seal
+        || self
+          .sealed_journal_gen
+          .is_some_and(|g| g >= asked_journal_gen))
+      && self.finished_at.elapsed() < REFRESH_FRESH_FOR
+  }
+}
+
+#[derive(Default)]
+struct RefreshSlotInner {
+  running: bool,
+  /// Whether any waiting caller needs open turns sealed on the next pass.
+  pending_seal: bool,
+  last: Option<RefreshDone>,
+  /// Per-root incremental directory cache; taken by the active leader and
+  /// returned on completion so scanning runs unlocked.
+  cache: Option<stitch_store::ScanCache>,
+}
+
+#[derive(Default)]
+struct RefreshSlot {
+  inner: Mutex<RefreshSlotInner>,
+  cond: std::sync::Condvar,
+  async_notify: tokio::sync::Notify,
+}
+
+struct RunningGuard<'a> {
+  slot: &'a RefreshSlot,
+  cache: Option<stitch_store::ScanCache>,
+  finished: Option<RefreshDone>,
+}
+
+impl Drop for RunningGuard<'_> {
+  fn drop(&mut self) {
+    let mut inner = self.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cache) = self.cache.take() {
+      inner.cache = Some(cache);
+    }
+    if let Some(done) = self.finished.take() {
+      inner.last = Some(done);
+    }
+    inner.running = false;
+    self.slot.cond.notify_all();
+    self.slot.async_notify.notify_waiters();
+  }
+}
 
 /// Tests: a pause point (reached, then go).
 #[cfg(test)]
@@ -58,6 +127,10 @@ pub(crate) type Gate = (
   std::sync::Arc<tokio::sync::Barrier>,
   std::sync::Arc<tokio::sync::Barrier>,
 );
+
+/// Tests: hook invoked by `refresh_root` just before scanning.
+#[cfg(test)]
+type ScanHook = Arc<dyn Fn(&NodeState) + Send + Sync>;
 
 /// What happened on the node, for whoever runs it.
 pub enum Event {
@@ -311,12 +384,16 @@ pub struct NodeState {
   /// Where the record stores of projects live (`hold_projects`).
   projects_dir: Option<PathBuf>,
   pub index: Mutex<Index>,
-  /// Each repository's refresh for sync (`refresh_root`): one at a time,
-  /// and when the last began and whether it sealed.
-  refreshes: Mutex<BTreeMap<RepoId, Arc<Mutex<LastRefresh>>>>,
+  /// Per-index invalidation counter (`Index::reset` / `forget`), readable
+  /// without locking `self.index`.
+  index_invalidations: Arc<AtomicU64>,
+  /// Each repository's singleflight refresh slot (`refresh_root` /
+  /// `refresh_root_async`): one active scan at a time, shared by concurrent
+  /// sync/async waiters, with incremental directory caching and freshness.
+  refreshes: Mutex<BTreeMap<RepoId, Arc<RefreshSlot>>>,
   /// Tests: called by `refresh_root` just before it walks the root.
   #[cfg(test)]
-  pub(crate) scan_hook: Mutex<Option<fn(&NodeState)>>,
+  pub(crate) scan_hook: Mutex<Option<ScanHook>>,
   pub blobs: BlobStore,
   /// Optional transient blob store for direct node-to-node transfers
   /// (`<data>/transfers`, owner-only `0600`), isolated from durable blobs.
@@ -378,11 +455,13 @@ impl NodeState {
     peers_path: Option<PathBuf>,
     policy: Policy,
   ) -> Self {
+    let index_invalidations = index.invalidation_counter();
     NodeState {
       node,
       roots: RwLock::new(roots),
       projects_dir: None,
       index: Mutex::new(index),
+      index_invalidations,
       refreshes: Mutex::default(),
       #[cfg(test)]
       scan_hook: Mutex::new(None),
@@ -591,57 +670,181 @@ impl NodeState {
   /// Brings the index up to date with `root` for a sync, its open turns
   /// sealed first when `seal`; files that came from `origin`, when given.
   ///
-  /// The walk of the root's directories is done without the index's lock,
-  /// which is taken only to seal (the turns sealed are indexed before it is
-  /// let go, so a reader of a thread never sees neither its open segment
-  /// nor the sealed one) and to apply what the walk found. Sealing comes
-  /// before the walk, so the walk finds every step written before the call.
+  /// The walk of the root's directories is done without the index's lock
+  /// (using a per-root incremental `ScanCache`), which is taken only to seal
+  /// (the turns sealed are indexed before it is let go, so a reader of a thread
+  /// never sees neither its open segment nor the sealed one) and to apply what
+  /// changed. Sealing comes before the walk, so the walk finds every step
+  /// written before the call.
   ///
-  /// Refreshes of one repository run one at a time, and one asked while
-  /// another ran is not done again when one that began after it was asked
-  /// (and sealed, if this one seals) has finished meanwhile: what that one
-  /// found is all this one would. One with an `origin` always runs, for the
-  /// change feed to hear where the files came from.
+  /// Refreshes of one repository run singleflight (at most one active scan per
+  /// root). Callers arriving while a scan is running wait without starting
+  /// redundant scans; once the in-flight scan finishes, waiters whose
+  /// `RecordRoot` mutation counters (`files_gen`, `journal_gen`), index
+  /// invalidation generation, and `seal` requirement are already covered share
+  /// that scan immediately. If a write or `seal` requirement arrived after the
+  /// in-flight scan began, all waiting callers coalesce into a single follow-up
+  /// scan (merging `seal` across waiters). Unchanged roots stay fresh for
+  /// `REFRESH_FRESH_FOR` without re-walking disk; any in-process write or
+  /// index invalidation bypasses freshness immediately. One with an `origin`
+  /// always runs, for the change feed to hear where the files came from.
   pub fn refresh_root(
     &self,
     root: &RecordRoot,
     seal: bool,
     origin: Option<&str>,
   ) -> Result<stitch_store::RefreshReport> {
-    let asked = Instant::now();
-    let gate = self
+    let asked_files_gen = root.files_gen();
+    let asked_journal_gen = root.journal_gen();
+    let asked_inval_gen = self.index_invalidations.load(Ordering::Acquire);
+    let slot = self.refresh_slot(root.repo());
+    let (effective_seal, prev_sealed_journal_gen, cache) = {
+      let mut inner = slot.inner.lock().expect("refresh lock");
+      loop {
+        if origin.is_none()
+          && let Some(last) = &inner.last
+          && last.satisfies(asked_files_gen, asked_journal_gen, asked_inval_gen, seal)
+        {
+          return Ok(Default::default());
+        }
+        if !inner.running {
+          inner.running = true;
+          let effective_seal = seal || std::mem::take(&mut inner.pending_seal);
+          let prev_sealed = inner.last.as_ref().and_then(|l| l.sealed_journal_gen);
+          let cache = inner.cache.take().unwrap_or_default();
+          break (effective_seal, prev_sealed, cache);
+        }
+        if seal {
+          inner.pending_seal = true;
+        }
+        inner = slot.cond.wait(inner).expect("refresh cond");
+      }
+    };
+    self.run_refresh_leader(
+      &slot,
+      root,
+      effective_seal,
+      prev_sealed_journal_gen,
+      origin,
+      cache,
+    )
+  }
+
+  /// Async singleflight counterpart to [`NodeState::refresh_root`].
+  ///
+  /// Waiters park on `tokio::sync::Notify` without occupying Tokio blocking
+  /// threads; at most one blocking task runs per repository at a time, and
+  /// fresh roots return immediately without spawning a blocking task at all.
+  pub async fn refresh_root_async(
+    self: &Arc<Self>,
+    root: &RecordRoot,
+    seal: bool,
+    origin: Option<&str>,
+  ) -> Result<stitch_store::RefreshReport> {
+    let asked_files_gen = root.files_gen();
+    let asked_journal_gen = root.journal_gen();
+    let asked_inval_gen = self.index_invalidations.load(Ordering::Acquire);
+    let slot = self.refresh_slot(root.repo());
+    let (effective_seal, prev_sealed_journal_gen, cache) = loop {
+      let notified = {
+        let mut inner = slot.inner.lock().expect("refresh lock");
+        if origin.is_none()
+          && let Some(last) = &inner.last
+          && last.satisfies(asked_files_gen, asked_journal_gen, asked_inval_gen, seal)
+        {
+          return Ok(Default::default());
+        }
+        if !inner.running {
+          inner.running = true;
+          let effective_seal = seal || std::mem::take(&mut inner.pending_seal);
+          let prev_sealed = inner.last.as_ref().and_then(|l| l.sealed_journal_gen);
+          let cache = inner.cache.take().unwrap_or_default();
+          break (effective_seal, prev_sealed, cache);
+        }
+        if seal {
+          inner.pending_seal = true;
+        }
+        let notified = slot.async_notify.notified();
+        // Register in the waiter queue while still holding `inner` so a
+        // leader completing right after we unlock cannot lose the wakeup.
+        let mut notified = Box::pin(notified);
+        notified.as_mut().enable();
+        notified
+      };
+      notified.await;
+    };
+    let st = self.clone();
+    let r = root.clone();
+    let origin = origin.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+      st.run_refresh_leader(
+        &slot,
+        &r,
+        effective_seal,
+        prev_sealed_journal_gen,
+        origin.as_deref(),
+        cache,
+      )
+    })
+    .await
+    .map_err(Error::net)?
+  }
+
+  fn refresh_slot(&self, repo: &RepoId) -> Arc<RefreshSlot> {
+    self
       .refreshes
       .lock()
       .expect("refreshes lock")
-      .entry(root.repo().clone())
+      .entry(repo.clone())
       .or_default()
-      .clone();
-    let mut last = gate.lock().expect("refresh lock");
-    if origin.is_none()
-      && let Some((began, sealed)) = *last
-      && began > asked
-      && (sealed || !seal)
-    {
-      return Ok(Default::default());
-    }
-    let began = Instant::now();
-    if seal {
+      .clone()
+  }
+
+  fn run_refresh_leader(
+    &self,
+    slot: &RefreshSlot,
+    root: &RecordRoot,
+    effective_seal: bool,
+    prev_sealed_journal_gen: Option<u64>,
+    origin: Option<&str>,
+    mut cache: stitch_store::ScanCache,
+  ) -> Result<stitch_store::RefreshReport> {
+    let mut guard = RunningGuard {
+      slot,
+      cache: None,
+      finished: None,
+    };
+    let start_journal_gen = root.journal_gen();
+    let start_inval_gen = self.index_invalidations.load(Ordering::Acquire);
+    if effective_seal {
       self.index.lock().expect("index lock").seal_open(root)?;
     }
+    let start_files_gen = root.files_gen();
     #[cfg(test)]
     {
-      let hook = *self.scan_hook.lock().expect("hook lock");
+      let hook = self.scan_hook.lock().expect("hook lock").clone();
       if let Some(hook) = hook {
         hook(self);
       }
     }
-    let scanned = Index::scan(root)?;
+    let delta = cache.scan(root)?;
     let report = self
       .index
       .lock()
       .expect("index lock")
-      .refresh_scanned(root, &scanned, origin)?;
-    *last = Some((began, seal));
+      .refresh_cached(root, &mut cache, &delta, origin)?;
+    let sealed_journal_gen = if effective_seal {
+      Some(start_journal_gen)
+    } else {
+      prev_sealed_journal_gen
+    };
+    guard.cache = Some(cache);
+    guard.finished = Some(RefreshDone {
+      finished_at: Instant::now(),
+      files_gen: start_files_gen,
+      sealed_journal_gen,
+      index_inval_gen: start_inval_gen,
+    });
     Ok(report)
   }
 
@@ -668,11 +871,13 @@ impl NodeState {
     let Some(dir) = &self.projects_dir else {
       return Ok(0);
     };
-    let mut index = self.index.lock().expect("index lock");
     if let Some(home) = self.home() {
-      index.refresh(&home)?;
+      self.refresh_root(&home, false, None)?;
     }
-    let repos: Vec<RepoId> = index
+    let repos: Vec<RepoId> = self
+      .index
+      .lock()
+      .expect("index lock")
       .records(Some(kinds::PROJECT))?
       .into_iter()
       .filter_map(|r| r.fields.get("repo")?.as_str()?.parse().ok())
@@ -687,7 +892,7 @@ impl NodeState {
         Ok(r) => r,
         Err(_) => RecordRoot::init(&d, repo, Role::Project)?,
       };
-      index.refresh(&root)?;
+      self.refresh_root(&root, false, None)?;
       if self.add_root(root) {
         new += 1;
       }
@@ -800,13 +1005,14 @@ impl NodeState {
     let Some(home) = self.home() else {
       return Ok(out);
     };
-    let records = {
-      let mut index = self.index.lock().expect("index lock");
-      if refresh {
-        index.refresh(&home)?;
-      }
-      index.v1_peer_endpoints(home.repo())?
-    };
+    if refresh {
+      self.refresh_root(&home, false, None)?;
+    }
+    let records = self
+      .index
+      .lock()
+      .expect("index lock")
+      .v1_peer_endpoints(home.repo())?;
     for (name, id) in records {
       if name != self.node.as_str() && !out.iter().any(|p| p.id == id) {
         out.push(Peer {
@@ -1124,13 +1330,13 @@ mod refresh_tests {
     let (state, root) = state(dir.path());
     let state = Arc::new(state);
     publish(&root, "a");
-    *state.scan_hook.lock().unwrap() = Some(|s: &NodeState| {
+    *state.scan_hook.lock().unwrap() = Some(Arc::new(|s: &NodeState| {
       SCANS.fetch_add(1, Ordering::SeqCst);
       if s.index.try_lock().is_err() {
         LOCK_FREE.store(false, Ordering::SeqCst);
       }
       drop(HOLD.lock().unwrap());
-    });
+    }));
     let held = HOLD.lock().unwrap();
     let first = {
       let (st, r) = (state.clone(), root.clone());
@@ -1238,5 +1444,371 @@ mod refresh_tests {
     f.read_to_string(&mut text).unwrap();
     assert_eq!(text, "KEY-SECRET");
     drop(hashed);
+  }
+
+  /// Regression test for the refresh_root thundering herd: concurrent callers
+  /// arriving while a scan runs (with no new writes) and immediate back-to-back
+  /// callers must share the single scan instead of queueing redundant full
+  /// scans one after another.
+  #[test]
+  fn concurrent_unchanged_refreshes_share_single_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = RecordRoot::init(
+      &dir.path().join("home"),
+      "home".parse().unwrap(),
+      Role::Home,
+    )
+    .unwrap();
+    let node: NodeName = "alpha".parse().unwrap();
+    root
+      .publish(
+        &node,
+        Draft::new("note", Author::user(node.clone()))
+          .unwrap()
+          .body("initial"),
+      )
+      .unwrap();
+    let state = Arc::new(NodeState::new(
+      node.clone(),
+      BTreeMap::from([(root.repo().clone(), root.clone())]),
+      Index::open_in_memory().unwrap(),
+      BlobStore::open(&dir.path().join("blobs")).unwrap(),
+      Peers::default(),
+      None,
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    ));
+
+    let scans = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Mutex::new(()));
+    {
+      let scans = scans.clone();
+      let gate = gate.clone();
+      *state.scan_hook.lock().unwrap() = Some(Arc::new(move |_: &NodeState| {
+        scans.fetch_add(1, Ordering::SeqCst);
+        drop(gate.lock().unwrap());
+      }));
+    }
+
+    let held = gate.lock().unwrap();
+    let leader = {
+      let (st, r) = (state.clone(), root.clone());
+      std::thread::spawn(move || st.refresh_root(&r, true, None).unwrap())
+    };
+    while scans.load(Ordering::SeqCst) == 0 {
+      std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 10 concurrent callers arrive while the scan is in flight, with a mix of
+    // seal=false and seal=true and no writes in between.
+    let waiters: Vec<_> = (0..10)
+      .map(|i| {
+        let (st, r) = (state.clone(), root.clone());
+        let seal = i % 2 == 0;
+        std::thread::spawn(move || st.refresh_root(&r, seal, None).unwrap())
+      })
+      .collect();
+    std::thread::sleep(Duration::from_millis(50));
+    drop(held);
+
+    leader.join().unwrap();
+    for t in waiters {
+      t.join().unwrap();
+    }
+    // All 11 callers share the single scan.
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+    // Immediate consecutive calls (e.g. summary -> refreshed_items) with no
+    // writes also reuse the fresh scan.
+    state.refresh_root(&root, true, None).unwrap();
+    state.refresh_root(&root, false, None).unwrap();
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+    // A local write immediately invalidates freshness (zero staleness).
+    root
+      .publish(
+        &node,
+        Draft::new("note", Author::user(node.clone()))
+          .unwrap()
+          .body("second"),
+      )
+      .unwrap();
+    state.refresh_root(&root, false, None).unwrap();
+    assert_eq!(scans.load(Ordering::SeqCst), 2);
+    assert_eq!(
+      state
+        .index
+        .lock()
+        .unwrap()
+        .items(root.repo())
+        .unwrap()
+        .len(),
+      2
+    );
+  }
+
+  /// Mixed `seal=false` and `seal=true` waiters arriving after a write while an
+  /// unsealed scan is running coalesce into a single sealed follow-up scan
+  /// (never running one unsealed scan followed by a second sealed scan).
+  #[test]
+  fn mixed_seal_waiters_after_write_coalesce_into_one_followup_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = RecordRoot::init(
+      &dir.path().join("home"),
+      "home".parse().unwrap(),
+      Role::Home,
+    )
+    .unwrap();
+    let node: NodeName = "alpha".parse().unwrap();
+    root
+      .publish(
+        &node,
+        Draft::new("note", Author::user(node.clone()))
+          .unwrap()
+          .body("a"),
+      )
+      .unwrap();
+    let state = Arc::new(NodeState::new(
+      node.clone(),
+      BTreeMap::from([(root.repo().clone(), root.clone())]),
+      Index::open_in_memory().unwrap(),
+      BlobStore::open(&dir.path().join("blobs")).unwrap(),
+      Peers::default(),
+      None,
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    ));
+
+    let scans = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Mutex::new(()));
+    {
+      let scans = scans.clone();
+      let gate = gate.clone();
+      *state.scan_hook.lock().unwrap() = Some(Arc::new(move |_: &NodeState| {
+        scans.fetch_add(1, Ordering::SeqCst);
+        drop(gate.lock().unwrap());
+      }));
+    }
+
+    let held = gate.lock().unwrap();
+    let first = {
+      let (st, r) = (state.clone(), root.clone());
+      std::thread::spawn(move || st.refresh_root(&r, false, None).unwrap())
+    };
+    while scans.load(Ordering::SeqCst) == 0 {
+      std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // While the unsealed scan runs, publish a record and append an open turn.
+    root
+      .publish(
+        &node,
+        Draft::new("note", Author::user(node.clone()))
+          .unwrap()
+          .body("b"),
+      )
+      .unwrap();
+    let thread = stitch_records::RecordId::random(jiff::Timestamp::now(), &node);
+    root.append_step(&node, &thread, None, Vec::new()).unwrap();
+
+    // Queue both `seal=false` and `seal=true` waiters while the first scan is
+    // still held.
+    let waiters: Vec<_> = [false, false, true, true]
+      .into_iter()
+      .map(|seal| {
+        let (st, r) = (state.clone(), root.clone());
+        std::thread::spawn(move || st.refresh_root(&r, seal, None).unwrap())
+      })
+      .collect();
+    std::thread::sleep(Duration::from_millis(50));
+    drop(held);
+
+    first.join().unwrap();
+    for t in waiters {
+      t.join().unwrap();
+    }
+
+    // First scan + one merged sealed follow-up scan covering every waiter.
+    assert_eq!(scans.load(Ordering::SeqCst), 2);
+    assert!(root.open_segment(&thread).unwrap().is_none());
+    let index = state.index.lock().unwrap();
+    assert_eq!(index.thread_segments(&thread).unwrap().len(), 1);
+    assert_eq!(index.items(root.repo()).unwrap().len(), 3);
+  }
+
+  /// Async callers waiting on an in-flight `refresh_root_async` park on
+  /// `Notify` and do not occupy Tokio's blocking thread pool.
+  #[test]
+  fn async_refresh_root_does_not_starve_blocking_pool() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+      .worker_threads(2)
+      .max_blocking_threads(2)
+      .enable_all()
+      .build()
+      .unwrap();
+
+    rt.block_on(async {
+      let dir = tempfile::tempdir().unwrap();
+      let root = RecordRoot::init(
+        &dir.path().join("home"),
+        "home".parse().unwrap(),
+        Role::Home,
+      )
+      .unwrap();
+      let node: NodeName = "alpha".parse().unwrap();
+      root
+        .publish(
+          &node,
+          Draft::new("note", Author::user(node.clone()))
+            .unwrap()
+            .body("one"),
+        )
+        .unwrap();
+      let state = Arc::new(NodeState::new(
+        node,
+        BTreeMap::from([(root.repo().clone(), root.clone())]),
+        Index::open_in_memory().unwrap(),
+        BlobStore::open(&dir.path().join("blobs")).unwrap(),
+        Peers::default(),
+        None,
+        Policy {
+          blobs: BlobPolicy::Lazy,
+        },
+      ));
+
+      let scans = Arc::new(AtomicUsize::new(0));
+      let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+      let release_rx = Arc::new(Mutex::new(release_rx));
+      {
+        let scans = scans.clone();
+        let release_rx = release_rx.clone();
+        *state.scan_hook.lock().unwrap() = Some(Arc::new(move |_: &NodeState| {
+          scans.fetch_add(1, Ordering::SeqCst);
+          let _ = release_rx.lock().unwrap().recv();
+        }));
+      }
+
+      let tasks: Vec<_> = (0..12)
+        .map(|i| {
+          let (st, r) = (state.clone(), root.clone());
+          tokio::spawn(async move { st.refresh_root_async(&r, i % 2 == 0, None).await.unwrap() })
+        })
+        .collect();
+
+      while scans.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+      }
+      tokio::time::sleep(Duration::from_millis(40)).await;
+
+      // With `max_blocking_threads(2)` and 12 concurrent `refresh_root_async`
+      // tasks, only 1 blocking thread is held by the leader; the 2nd blocking
+      // thread remains free for unrelated blocking work.
+      let probe = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::task::spawn_blocking(|| 42usize),
+      )
+      .await
+      .expect("blocking pool was starved by refresh_root_async waiters")
+      .unwrap();
+      assert_eq!(probe, 42);
+
+      let _ = release_tx.send(());
+      for t in tasks {
+        t.await.unwrap();
+      }
+      assert_eq!(scans.load(Ordering::SeqCst), 1);
+    });
+  }
+
+  /// `Index::forget`, `Index::reset`, and `RecordRoot::append_step` each
+  /// invalidate freshness immediately so callers never see stale index state.
+  #[test]
+  fn invalidations_and_journal_writes_bypass_freshness_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = RecordRoot::init(
+      &dir.path().join("home"),
+      "home".parse().unwrap(),
+      Role::Home,
+    )
+    .unwrap();
+    let node: NodeName = "alpha".parse().unwrap();
+    let rec = root
+      .publish(
+        &node,
+        Draft::new("note", Author::user(node.clone()))
+          .unwrap()
+          .body("hello"),
+      )
+      .unwrap();
+    let state = Arc::new(NodeState::new(
+      node.clone(),
+      BTreeMap::from([(root.repo().clone(), root.clone())]),
+      Index::open_in_memory().unwrap(),
+      BlobStore::open(&dir.path().join("blobs")).unwrap(),
+      Peers::default(),
+      None,
+      Policy {
+        blobs: BlobPolicy::Lazy,
+      },
+    ));
+
+    let scans = Arc::new(AtomicUsize::new(0));
+    {
+      let scans = scans.clone();
+      *state.scan_hook.lock().unwrap() = Some(Arc::new(move |_: &NodeState| {
+        scans.fetch_add(1, Ordering::SeqCst);
+      }));
+    }
+
+    state.refresh_root(&root, true, None).unwrap();
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+    // An open journal append does NOT force an unsealed refresh, but DOES
+    // immediately force a sealed refresh.
+    let thread = stitch_records::RecordId::random(jiff::Timestamp::now(), &node);
+    root.append_step(&node, &thread, None, Vec::new()).unwrap();
+    state.refresh_root(&root, false, None).unwrap();
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    state.refresh_root(&root, true, None).unwrap();
+    assert_eq!(scans.load(Ordering::SeqCst), 2);
+    assert!(root.open_segment(&thread).unwrap().is_none());
+
+    // `Index::forget` immediately invalidates freshness.
+    let rec_path = stitch_store::ItemPath::Record(rec.id).to_string();
+    state
+      .index
+      .lock()
+      .unwrap()
+      .forget(root.repo(), &[rec_path])
+      .unwrap();
+    state.refresh_root(&root, false, None).unwrap();
+    assert_eq!(scans.load(Ordering::SeqCst), 3);
+    assert_eq!(
+      state
+        .index
+        .lock()
+        .unwrap()
+        .items(root.repo())
+        .unwrap()
+        .len(),
+      2
+    );
+
+    // `Index::reset` immediately invalidates freshness.
+    state.index.lock().unwrap().reset().unwrap();
+    state.refresh_root(&root, false, None).unwrap();
+    assert_eq!(scans.load(Ordering::SeqCst), 4);
+    assert_eq!(
+      state
+        .index
+        .lock()
+        .unwrap()
+        .items(root.repo())
+        .unwrap()
+        .len(),
+      2
+    );
   }
 }

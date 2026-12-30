@@ -3,11 +3,14 @@
 //! exclusively and never modified; a thread's segment is written in
 //! `journal/` while its turn runs (`crate::journal`), never synced.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use jiff::Timestamp;
 use stitch_records::{
@@ -154,10 +157,50 @@ pub enum Inserted {
   Purged,
 }
 
+/// Process-local mutation counters for one record root directory, shared across
+/// every `RecordRoot` handle opened on the same canonical path.
+#[derive(Debug)]
+struct RootActivity {
+  /// Bumped whenever a file in `records/` or `threads/` is added or removed
+  /// through `RecordRoot` or `purge` in this process.
+  files: AtomicU64,
+  /// Bumped whenever an open journal segment in `journal/` is written in this
+  /// process.
+  journal: AtomicU64,
+}
+
+fn activity_of(dir: &Path) -> Arc<RootActivity> {
+  static NEXT_BASE: AtomicU64 = AtomicU64::new(1);
+  static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<RootActivity>>>> = OnceLock::new();
+  let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+  let mut map = REGISTRY
+    .get_or_init(Default::default)
+    .lock()
+    .expect("root activity lock");
+  if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+    return existing;
+  }
+  // Prune dead weak entries occasionally so short-lived test roots do not
+  // accumulate in the table.
+  if map.len() > 256 {
+    map.retain(|_, w| w.strong_count() > 0);
+  }
+  // Unique monotonically increasing base so a dropped-and-reopened root never
+  // collides with a previous generation value.
+  let base = NEXT_BASE.fetch_add(1, Ordering::Relaxed) << 32;
+  let activity = Arc::new(RootActivity {
+    files: AtomicU64::new(base),
+    journal: AtomicU64::new(base),
+  });
+  map.insert(key, Arc::downgrade(&activity));
+  activity
+}
+
 #[derive(Clone, Debug)]
 pub struct RecordRoot {
   dir: PathBuf,
   config: RepoConfig,
+  activity: Arc<RootActivity>,
 }
 
 impl RecordRoot {
@@ -173,6 +216,7 @@ impl RecordRoot {
     let root = RecordRoot {
       dir: dir.to_owned(),
       config,
+      activity: activity_of(dir),
     };
     for sub in ["records", "threads", TMP_DIR] {
       let p = dir.join(sub);
@@ -208,7 +252,28 @@ impl RecordRoot {
     Ok(RecordRoot {
       dir: dir.to_owned(),
       config: RepoConfig::parse(&text, &path)?,
+      activity: activity_of(dir),
     })
+  }
+
+  /// Monotonic in-process counter bumped whenever a file in `records/` or
+  /// `threads/` is added or removed through this root.
+  pub fn files_gen(&self) -> u64 {
+    self.activity.files.load(Ordering::Acquire)
+  }
+
+  /// Monotonic in-process counter bumped whenever an open turn segment in
+  /// `journal/` is created or appended through this root.
+  pub fn journal_gen(&self) -> u64 {
+    self.activity.journal.load(Ordering::Acquire)
+  }
+
+  pub(crate) fn note_files_changed(&self) {
+    self.activity.files.fetch_add(1, Ordering::Release);
+  }
+
+  pub(crate) fn note_journal_changed(&self) {
+    self.activity.journal.fetch_add(1, Ordering::Release);
   }
 
   /// Whether its segments are one per turn (see `TURNS_MARKER`).
@@ -398,6 +463,7 @@ impl RecordRoot {
     fs::create_dir_all(&dir).at(&dir)?;
     let to = dir.join(item.to_string().replace('/', "_"));
     fs::rename(&from, &to).at(&from)?;
+    self.note_files_changed();
     Ok(to)
   }
 
@@ -435,6 +501,9 @@ impl RecordRoot {
           && let Ok(d) = fs::File::open(parent)
         {
           let _ = d.sync_all();
+        }
+        if rel != REPO_FILE {
+          self.note_files_changed();
         }
         Ok(true)
       }

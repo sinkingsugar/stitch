@@ -3,9 +3,11 @@
 //! their hashes (for sync), the records, the graph's edges, segments and
 //! usage, and answers the derived-status questions.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -266,8 +268,332 @@ const CACHE_KIB: u32 = 64 * 1024;
 #[cfg(any(target_os = "ios", target_os = "visionos"))]
 const CACHE_KIB: u32 = 16 * 1024;
 
+/// Unique ID assigned to each `Index` instance.
+static NEXT_INDEX_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Minimum age of a directory's timestamps relative to the start of a scan
+/// before its entry list is considered settled (guarding against same-tick /
+/// coarse-mtime filesystem races).
+const MTIME_SETTLE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirStamp {
+  modified: Option<SystemTime>,
+  #[cfg(unix)]
+  ctime_sec: i64,
+  #[cfg(unix)]
+  ctime_nsec: i64,
+  #[cfg(unix)]
+  dev: u64,
+  #[cfg(unix)]
+  ino: u64,
+}
+
+fn dir_stamp(path: &Path) -> std::io::Result<Option<DirStamp>> {
+  match std::fs::metadata(path) {
+    Ok(m) => {
+      #[cfg(unix)]
+      let stamp = {
+        use std::os::unix::fs::MetadataExt;
+        DirStamp {
+          modified: m.modified().ok(),
+          ctime_sec: m.ctime(),
+          ctime_nsec: m.ctime_nsec(),
+          dev: m.dev(),
+          ino: m.ino(),
+        }
+      };
+      #[cfg(not(unix))]
+      let stamp = DirStamp {
+        modified: m.modified().ok(),
+      };
+      Ok(Some(stamp))
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    Err(e) => Err(e),
+  }
+}
+
+fn is_settled(stamp: &DirStamp, scan_started: SystemTime) -> bool {
+  let Some(modified) = stamp.modified else {
+    return false;
+  };
+  let Ok(age) = scan_started.duration_since(modified) else {
+    return false;
+  };
+  if age < MTIME_SETTLE {
+    return false;
+  }
+  #[cfg(unix)]
+  {
+    if let Ok(since_epoch) = scan_started.duration_since(SystemTime::UNIX_EPOCH) {
+      let ctime = Duration::new(
+        stamp.ctime_sec.max(0) as u64,
+        stamp.ctime_nsec.clamp(0, 999_999_999) as u32,
+      );
+      if since_epoch.saturating_sub(ctime) < MTIME_SETTLE {
+        return false;
+      }
+    }
+  }
+  true
+}
+
+/// Sorted two-pointer diff: pushes elements only in `new` into `added`, and
+/// elements only in `old` into `removed`.
+fn diff_sorted(old: &[String], new: &[String], added: &mut Vec<String>, removed: &mut Vec<String>) {
+  let (mut i, mut j) = (0, 0);
+  while i < old.len() && j < new.len() {
+    match old[i].cmp(&new[j]) {
+      std::cmp::Ordering::Equal => {
+        i += 1;
+        j += 1;
+      }
+      std::cmp::Ordering::Less => {
+        removed.push(old[i].clone());
+        i += 1;
+      }
+      std::cmp::Ordering::Greater => {
+        added.push(new[j].clone());
+        j += 1;
+      }
+    }
+  }
+  removed.extend(old[i..].iter().cloned());
+  added.extend(new[j..].iter().cloned());
+}
+
+#[derive(Clone, Debug, Default)]
+struct SubdirCache {
+  stamp: Option<DirStamp>,
+  settled: bool,
+  files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TopCache {
+  stamp: Option<DirStamp>,
+  settled: bool,
+  subdirs: BTreeMap<String, SubdirCache>,
+}
+
+/// What changed on disk since a `ScanCache`'s previous scan.
+#[derive(Clone, Debug, Default)]
+pub struct ScanDelta {
+  full: bool,
+  added: Vec<String>,
+  removed: Vec<String>,
+  dirs_read: usize,
+}
+
+impl ScanDelta {
+  /// Number of directories on which `read_dir` was actually called.
+  pub fn dirs_read(&self) -> usize {
+    self.dirs_read
+  }
+
+  /// Whether any files were added or removed relative to the previous scan
+  /// (always false on the first full scan; check `is_full()`).
+  pub fn is_empty(&self) -> bool {
+    !self.full && self.added.is_empty() && self.removed.is_empty()
+  }
+
+  /// Whether this scan populated the cache for the first time.
+  pub fn is_full(&self) -> bool {
+    self.full
+  }
+}
+
+/// Directory-metadata cache for incremental root scanning (`ScanCache::scan`
+/// + `Index::refresh_cached`).
+///
+/// Files in a `RecordRoot` are immutable once created and live strictly two
+/// levels deep under `records/` and `threads/`. A directory whose metadata
+/// (`mtime`, `ctime`, `dev`, `ino`) has not changed and was already at least
+/// `MTIME_SETTLE` older than the previous scan cannot have gained or lost
+/// entries, so its `read_dir` is skipped.
+#[derive(Clone, Debug, Default)]
+pub struct ScanCache {
+  dir: PathBuf,
+  initialized: bool,
+  tops: [TopCache; 2],
+  /// `(index_id, repo_gen, data_version)` at which this cache was last
+  /// reconciled with an `Index`.
+  synced: Option<(u64, u64, i64)>,
+}
+
+impl ScanCache {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Walks `root`, skipping `read_dir` on settled unchanged directories, and
+  /// returns the incremental delta since the previous scan.
+  pub fn scan(&mut self, root: &RecordRoot) -> Result<ScanDelta> {
+    self.scan_at(root, SystemTime::now())
+  }
+
+  fn scan_at(&mut self, root: &RecordRoot, scan_started: SystemTime) -> Result<ScanDelta> {
+    if !self.initialized || self.dir != root.dir() {
+      self.dir = root.dir().to_owned();
+      self.tops = Default::default();
+      self.initialized = false;
+      self.synced = None;
+    }
+    let first = !self.initialized;
+    let mut delta = ScanDelta {
+      full: first,
+      added: Vec::new(),
+      removed: Vec::new(),
+      dirs_read: 0,
+    };
+    for (idx, top) in ["records", "threads"].iter().enumerate() {
+      let top_path = root.dir().join(top);
+      let cur_top = dir_stamp(&top_path).at(&top_path)?;
+      let top_cache = &mut self.tops[idx];
+      let Some(top_stamp) = cur_top else {
+        if !first {
+          for sub in top_cache.subdirs.values() {
+            delta.removed.extend(sub.files.iter().cloned());
+          }
+        }
+        top_cache.subdirs.clear();
+        top_cache.stamp = None;
+        top_cache.settled = false;
+        continue;
+      };
+      if !(top_cache.settled && top_cache.stamp == Some(top_stamp)) {
+        let entries = match std::fs::read_dir(&top_path) {
+          Ok(e) => {
+            delta.dirs_read += 1;
+            Some(e)
+          }
+          Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+          Err(e) => return Err(e).at(&top_path),
+        };
+        let mut present = BTreeSet::new();
+        if let Some(entries) = entries {
+          for sub in entries {
+            let sub = sub.at(&top_path)?;
+            if !sub.file_type().at(&sub.path())?.is_dir() {
+              continue;
+            }
+            let sub_name = sub.file_name();
+            let Some(sub_name) = sub_name.to_str() else {
+              continue;
+            };
+            present.insert(sub_name.to_owned());
+          }
+        }
+        let dropped: Vec<String> = top_cache
+          .subdirs
+          .keys()
+          .filter(|k| !present.contains(*k))
+          .cloned()
+          .collect();
+        for k in dropped {
+          if let Some(sub) = top_cache.subdirs.remove(&k)
+            && !first
+          {
+            delta.removed.extend(sub.files);
+          }
+        }
+        for sub_name in present {
+          top_cache.subdirs.entry(sub_name).or_default();
+        }
+        top_cache.stamp = Some(top_stamp);
+        top_cache.settled = is_settled(&top_stamp, scan_started);
+      }
+
+      let mut vanished = Vec::new();
+      for (sub_name, sub_cache) in &mut top_cache.subdirs {
+        let sub_path = top_path.join(sub_name);
+        let cur_sub = dir_stamp(&sub_path).at(&sub_path)?;
+        let Some(sub_stamp) = cur_sub else {
+          vanished.push(sub_name.clone());
+          continue;
+        };
+        if sub_cache.settled && sub_cache.stamp == Some(sub_stamp) {
+          continue;
+        }
+        let entries = match std::fs::read_dir(&sub_path) {
+          Ok(f) => {
+            delta.dirs_read += 1;
+            f
+          }
+          Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            vanished.push(sub_name.clone());
+            continue;
+          }
+          Err(e) => return Err(e).at(&sub_path),
+        };
+        let mut new_files = Vec::new();
+        for file in entries {
+          let file = file.at(&sub_path)?;
+          let name = file.file_name();
+          let Some(name) = name.to_str() else { continue };
+          new_files.push(format!("{top}/{sub_name}/{name}"));
+        }
+        new_files.sort_unstable();
+        if !first {
+          diff_sorted(
+            &sub_cache.files,
+            &new_files,
+            &mut delta.added,
+            &mut delta.removed,
+          );
+        }
+        sub_cache.files = new_files;
+        sub_cache.stamp = Some(sub_stamp);
+        sub_cache.settled = is_settled(&sub_stamp, scan_started);
+      }
+      if !vanished.is_empty() {
+        for v in vanished {
+          if let Some(sub) = top_cache.subdirs.remove(&v)
+            && !first
+          {
+            delta.removed.extend(sub.files);
+          }
+        }
+        top_cache.settled = false;
+      }
+    }
+    self.initialized = true;
+    Ok(delta)
+  }
+
+  /// Every cached root-relative path, sorted.
+  fn all_paths(&self) -> Vec<String> {
+    let total: usize = self
+      .tops
+      .iter()
+      .flat_map(|t| t.subdirs.values())
+      .map(|s| s.files.len())
+      .sum();
+    let mut out = Vec::with_capacity(total);
+    for top in &self.tops {
+      for sub in top.subdirs.values() {
+        out.extend(sub.files.iter().cloned());
+      }
+    }
+    out.sort_unstable();
+    out
+  }
+}
+
 pub struct Index {
   pub(crate) conn: Connection,
+  /// Unique ID of this `Index` instance (for `ScanCache` reconciliation).
+  id: u64,
+  /// Bumped on `reset` (all repos) and per repo on `forget` so `ScanCache`s
+  /// know when rows were dropped from SQLite while files remain on disk.
+  generation: u64,
+  repo_gens: HashMap<String, u64>,
+  /// Per-index atomic counter bumped on `reset` and `forget`, shareable with
+  /// callers that check freshness without locking the index.
+  invalidations: Arc<AtomicU64>,
+  /// Per-repo directory scan caches used by `Index::refresh` / `refresh_from`.
+  scan_caches: HashMap<String, ScanCache>,
   /// Who is told of what comes in (`changes`).
   feed: ChangeFeed,
   /// Each repository's whole fingerprint, kept once asked for and brought
@@ -390,6 +716,11 @@ impl Index {
       .and_then(|v| v.parse().ok());
     let mut index = Index {
       conn,
+      id: NEXT_INDEX_ID.fetch_add(1, Ordering::Relaxed),
+      generation: 0,
+      repo_gens: HashMap::new(),
+      invalidations: Arc::new(AtomicU64::new(0)),
+      scan_caches: HashMap::new(),
       feed: ChangeFeed::default(),
       fingerprints: HashMap::new(),
       polled: None,
@@ -444,7 +775,18 @@ impl Index {
     )?;
     tx.commit()?;
     self.fingerprints.clear();
+    self.generation = self.generation.wrapping_add(1);
+    self.repo_gens.clear();
+    self.scan_caches.clear();
+    self.invalidations.fetch_add(1, Ordering::Release);
     Ok(())
+  }
+
+  /// A shareable atomic counter bumped whenever this index drops rows while
+  /// files remain on disk (`reset`, `forget`), so external freshness caches
+  /// can detect invalidation without locking the index.
+  pub fn invalidation_counter(&self) -> Arc<AtomicU64> {
+    self.invalidations.clone()
   }
 
   /// The feed that tells of files coming in (`changes`).
@@ -507,8 +849,136 @@ impl Index {
   /// `refresh`, for files a sync with `origin` brought: the change it
   /// reports says where they came from.
   pub fn refresh_from(&mut self, root: &RecordRoot, origin: Option<&str>) -> Result<RefreshReport> {
-    let scanned = Index::scan(root)?;
-    self.refresh_scanned(root, &scanned, origin)
+    let repo = root.repo().to_string();
+    let mut cache = self.scan_caches.remove(&repo).unwrap_or_default();
+    let delta = cache.scan(root)?;
+    let report = self.refresh_cached(root, &mut cache, &delta, origin)?;
+    self.scan_caches.insert(repo, cache);
+    Ok(report)
+  }
+
+  /// Current invalidation generation for `repo` (changes on `reset` or
+  /// `forget` of `repo`).
+  fn repo_gen(&self, repo: &str) -> u64 {
+    self
+      .generation
+      .wrapping_mul(31)
+      .wrapping_add(self.repo_gens.get(repo).copied().unwrap_or(0))
+  }
+
+  /// Indexes specific root-relative `paths` already written to `root`, without
+  /// walking any directory. Paths already in `files`, paths that do not fit the
+  /// layout, or files gone from disk are skipped.
+  pub fn index_paths(
+    &mut self,
+    root: &RecordRoot,
+    paths: &[String],
+    origin: Option<&str>,
+  ) -> Result<RefreshReport> {
+    if paths.is_empty() {
+      return Ok(RefreshReport::default());
+    }
+    let repo = root.repo().to_string();
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut new = Vec::new();
+    {
+      let mut st = self
+        .conn
+        .prepare_cached("SELECT 1 FROM files WHERE repo = ?1 AND path = ?2")?;
+      for p in paths {
+        if !seen.insert(p.as_str()) {
+          continue;
+        }
+        let Some(item) = ItemPath::parse(p) else {
+          continue;
+        };
+        if !st.exists(params![repo, p])? {
+          new.push((p.clone(), item));
+        }
+      }
+    }
+    let dir = root.dir().display().to_string();
+    if new.is_empty() {
+      let stored: Option<String> = self
+        .conn
+        .prepare_cached("SELECT dir FROM roots WHERE repo = ?1")?
+        .query_row([&repo], |r| r.get(0))
+        .optional()?;
+      if stored.as_deref() == Some(dir.as_str()) {
+        return Ok(RefreshReport::default());
+      }
+    }
+    self.index_files(root, &dir, new.iter(), &[], origin)
+  }
+
+  /// Applies an incremental `ScanDelta` produced by `cache.scan(root)` without
+  /// re-reading all rows of `files` when `cache` is already reconciled with
+  /// this index and no external SQLite writer changed `data_version`.
+  pub fn refresh_cached(
+    &mut self,
+    root: &RecordRoot,
+    cache: &mut ScanCache,
+    delta: &ScanDelta,
+    origin: Option<&str>,
+  ) -> Result<RefreshReport> {
+    let repo = root.repo().to_string();
+    let cur_dv = self.data_version()?;
+    let cur_rgen = self.repo_gen(&repo);
+    let expected = Some((self.id, cur_rgen, cur_dv));
+    if !delta.full && cache.synced == expected {
+      if delta.added.is_empty() && delta.removed.is_empty() {
+        return Ok(RefreshReport::default());
+      }
+      let mut new = Vec::new();
+      let mut gone = Vec::new();
+      {
+        let mut st = self
+          .conn
+          .prepare_cached("SELECT 1 FROM files WHERE repo = ?1 AND path = ?2")?;
+        for p in &delta.added {
+          let Some(item) = ItemPath::parse(p) else {
+            continue;
+          };
+          if !st.exists(params![repo, p])? {
+            new.push((p.clone(), item));
+          }
+        }
+        for p in &delta.removed {
+          if !root.dir().join(p.as_str()).exists() && st.exists(params![repo, p])? {
+            gone.push(p.clone());
+          }
+        }
+      }
+      if new.is_empty() && gone.is_empty() {
+        return Ok(RefreshReport::default());
+      }
+      let dir = root.dir().display().to_string();
+      let report = match self.index_files(root, &dir, new.iter(), &gone, origin) {
+        Ok(r) => r,
+        Err(e) => {
+          cache.synced = None;
+          return Err(e);
+        }
+      };
+      cache.synced = Some((self.id, self.repo_gen(&repo), self.data_version()?));
+      return Ok(report);
+    }
+
+    // Full reconciliation (first scan, or after reset / forget / external
+    // SQLite write). Leave `self.fingerprints` intact so `poll_changes` still
+    // detects external SQLite writes on tracked repositories.
+    let scanned = Scanned {
+      paths: cache.all_paths(),
+    };
+    let report = match self.refresh_scanned(root, &scanned, origin) {
+      Ok(r) => r,
+      Err(e) => {
+        cache.synced = None;
+        return Err(e);
+      }
+    };
+    cache.synced = Some((self.id, self.repo_gen(&repo), self.data_version()?));
+    Ok(report)
   }
 
   /// What a root holds on disk, for `refresh_scanned`: the slow part of
@@ -1783,6 +2253,8 @@ impl Index {
     }
     tx.commit()?;
     self.fingerprints.remove(repo.as_str());
+    *self.repo_gens.entry(repo.to_string()).or_insert(0) += 1;
+    self.invalidations.fetch_add(1, Ordering::Release);
     Ok(())
   }
 
@@ -2664,5 +3136,127 @@ mod scanned {
     assert!(index.lineage_user_pinned(&eph));
     assert!(!index.lineage_user_pinned(&set_by_agent));
     assert!(!index.lineage_user_pinned(&perm));
+  }
+
+  #[test]
+  fn scan_cache_skips_settled_dirs_and_catches_changes_and_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+      RecordRoot::init(&dir.path().join("r"), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let a = publish(&root, "a");
+    let b = publish(&root, "b");
+
+    // First scan reads top dirs + records/<month>.
+    let mut cache = ScanCache::new();
+    let d1 = cache.scan(&root).unwrap();
+    assert!(d1.is_full());
+    assert!(d1.dirs_read() >= 2);
+    let r1 = index.refresh_cached(&root, &mut cache, &d1, None).unwrap();
+    assert_eq!(r1.records, 2);
+
+    // Immediately after creation (< MTIME_SETTLE): directory is not settled yet,
+    // so a same-tick write is always caught.
+    let c = publish(&root, "c");
+    let d2 = cache.scan(&root).unwrap();
+    assert!(!d2.is_full());
+    assert!(d2.dirs_read() >= 1);
+    let r2 = index.refresh_cached(&root, &mut cache, &d2, None).unwrap();
+    assert_eq!(r2.records, 1);
+    assert_eq!(index.items(root.repo()).unwrap().len(), 3);
+
+    // Once the scan runs past MTIME_SETTLE, dirs become settled; the next scan
+    // skips every `read_dir` (`dirs_read() == 0`) and finds an empty delta.
+    let future = SystemTime::now() + MTIME_SETTLE + Duration::from_secs(5);
+    let d3 = cache.scan_at(&root, future).unwrap();
+    assert!(d3.is_empty());
+    let d4 = cache
+      .scan_at(&root, future + Duration::from_secs(1))
+      .unwrap();
+    assert_eq!(d4.dirs_read(), 0);
+    assert!(d4.is_empty());
+    let r4 = index.refresh_cached(&root, &mut cache, &d4, None).unwrap();
+    assert_eq!((r4.records, r4.segments, r4.removed), (0, 0, 0));
+
+    // Wait briefly or write/remove so dir mtime/ctime changes -> cache misses
+    // immediately even if settled.
+    std::fs::remove_file(root.path_of(&a)).unwrap();
+    let d5 = cache.scan(&root).unwrap();
+    let r5 = index.refresh_cached(&root, &mut cache, &d5, None).unwrap();
+    assert_eq!(r5.removed, 1);
+    let mut want = vec![b.to_string(), c.to_string()];
+    want.sort();
+    assert_eq!(paths(&index, &root), want);
+
+    // `forget` and `reset` bump the index invalidation counter and force full
+    // reconciliation on the next `refresh_cached`.
+    let inval = index.invalidation_counter();
+    let g0 = inval.load(Ordering::Acquire);
+    index.forget(root.repo(), &[b.to_string()]).unwrap();
+    assert!(inval.load(Ordering::Acquire) > g0);
+    let d6 = cache.scan(&root).unwrap();
+    let r6 = index.refresh_cached(&root, &mut cache, &d6, None).unwrap();
+    assert_eq!(r6.records, 1);
+    assert_eq!(paths(&index, &root), want);
+
+    let g1 = inval.load(Ordering::Acquire);
+    index.reset().unwrap();
+    assert!(inval.load(Ordering::Acquire) > g1);
+    let d7 = cache.scan(&root).unwrap();
+    let r7 = index.refresh_cached(&root, &mut cache, &d7, None).unwrap();
+    assert_eq!(r7.records, 2);
+    assert_eq!(paths(&index, &root), want);
+  }
+
+  #[test]
+  fn index_paths_indexes_only_given_files_with_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+      RecordRoot::init(&dir.path().join("r"), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+      let events = events.clone();
+      index.changes().subscribe(move |c| {
+        events.lock().unwrap().push(c.clone());
+      });
+    }
+
+    // Empty slice is a no-op and emits nothing.
+    let r0 = index.index_paths(&root, &[], Some("peer-a")).unwrap();
+    assert_eq!((r0.records, r0.segments, r0.removed), (0, 0, 0));
+    assert!(events.lock().unwrap().is_empty());
+
+    let a = publish(&root, "a");
+    let _b = publish(&root, "b");
+    let a_path = a.to_string();
+
+    // Index only `a` (plus a duplicate and an invalid path); `b` stays unindexed.
+    let r1 = index
+      .index_paths(
+        &root,
+        &[a_path.clone(), a_path.clone(), "not/a/record.txt".into()],
+        Some("peer-a"),
+      )
+      .unwrap();
+    assert_eq!(r1.records, 1);
+    assert_eq!(paths(&index, &root), vec![a_path.clone()]);
+    {
+      let mut evs = events.lock().unwrap();
+      assert_eq!(evs.len(), 1);
+      assert_eq!(evs[0].origin.as_deref(), Some("peer-a"));
+      assert_eq!(evs[0].added, vec![a_path.clone()]);
+      evs.clear();
+    }
+
+    // Re-indexing the same path is a no-op.
+    let r2 = index.index_paths(&root, &[a_path], Some("peer-b")).unwrap();
+    assert_eq!(r2.records, 0);
+    assert!(events.lock().unwrap().is_empty());
+
+    // Subsequent `refresh` catches `b` cleanly.
+    let r3 = index.refresh(&root).unwrap();
+    assert_eq!(r3.records, 1);
+    assert_eq!(index.items(root.repo()).unwrap().len(), 2);
   }
 }

@@ -182,8 +182,10 @@ const API_SHAPE: &str = "c35152e4e6f721e5";
 // disk or a crash leaves (2026-12-26): segments are written as before, so
 // it stays again. `BlobStore::prune_stale_partials` (2026-12-26): removes
 // stale `tmp/partial-*` files without changing the store format, so
-// STORE_FORMAT stays.
-const STORE_SHAPE: &str = "7ab34aba72ef22a4";
+// STORE_FORMAT stays. In-memory mutation counters on `RecordRoot` /
+// `journal` (`files_gen`, `journal_gen`, 2026-12-30): on-disk layout is
+// unchanged, so STORE_FORMAT stays.
+const STORE_SHAPE: &str = "f93caa76c4ec6acb";
 
 #[cfg(test)]
 mod store_format {

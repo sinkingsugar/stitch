@@ -268,6 +268,7 @@ pub fn purge(
       continue;
     };
     if fs::remove_file(root.path_of(&item)).is_ok() {
+      root.note_files_changed();
       out.files += 1;
     }
   }
@@ -277,8 +278,8 @@ pub fn purge(
         root.dir().join("threads").join(t.as_str()),
         root.dir().join("journal").join(t.as_str()),
       ] {
-        if dir.exists() {
-          let _ = fs::remove_dir_all(&dir);
+        if dir.exists() && fs::remove_dir_all(&dir).is_ok() {
+          root.note_files_changed();
         }
       }
     }
