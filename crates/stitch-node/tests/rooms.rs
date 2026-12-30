@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request, RoomParticipantSpec};
 use stitch_node::client::Client;
-use stitch_node::config::{AppsSettings, Config, DigestSettings, ProviderConfig};
+use stitch_node::config::{AppsSettings, Config, DetachedSettings, DigestSettings, ProviderConfig};
 use stitch_node::keys::{self, Store};
 use stitch_store::{Index, RecordRoot, Role};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,7 +29,8 @@ use tokio::net::TcpListener;
 
 /// What the mock answers: by participant handle (from the room note in
 /// the last message), else `plain` (a 1:1 turn); `SLOW` holds the answer
-/// for a minute, `WAIT:<secs>:<text>` for that long.
+/// for a minute, `WAIT:<secs>:<text>` for that long, `HOLD:<path>:<text>`
+/// until the file `<path>` exists.
 type Scripts = Arc<Mutex<HashMap<String, VecDeque<String>>>>;
 /// Each request: the handle it was for (`plain` without a room note) and
 /// its body.
@@ -323,11 +324,19 @@ struct Node {
 
 impl Node {
   async fn start(base: &str) -> Node {
+    Node::start_with(base, |_| ()).await
+  }
+
+  /// With its configuration changed.
+  async fn start_with(base: &str, change: impl FnOnce(&mut Config)) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let d = std::fs::canonicalize(dir.path()).unwrap();
     let (data, home) = (d.join("data"), d.join("home"));
     std::fs::create_dir_all(&home).unwrap();
     setup(&data, &home, base);
+    let mut config = Config::load(&data).unwrap();
+    change(&mut config);
+    config.save(&data).unwrap();
     let handle = restart(&data).await;
     Node {
       _dir: dir,
@@ -342,7 +351,8 @@ impl Node {
   }
 
   async fn stop(mut self) {
-    self.handle.take().unwrap().stop().await.unwrap();
+    let stop = self.handle.take().unwrap().stop();
+    limited("the node's stop", stop).await.unwrap();
   }
 }
 
@@ -381,8 +391,16 @@ fn chat(thread: Option<&str>, text: &str, model: Option<&str>) -> Request {
   }
 }
 
+/// What the node does at once, whatever its rooms wait for: not done in a
+/// minute, it hangs, and the panic says on what.
+async fn limited<T>(what: &str, done: impl Future<Output = T>) -> T {
+  tokio::time::timeout(Duration::from_secs(60), done)
+    .await
+    .unwrap_or_else(|_| panic!("not done in 60 s: {what}"))
+}
+
 async fn json_of(c: &mut Client, r: &Request) -> Value {
-  match c.request(r).await.unwrap() {
+  match limited(&format!("{r:?}"), c.request(r)).await.unwrap() {
     Reply::Lines(l) => serde_json::from_str(&l[0]).unwrap(),
     other => panic!("{other:?}"),
   }
@@ -493,6 +511,18 @@ async fn say(c: &mut Client, room: &str, text: &str) -> (Vec<String>, String) {
     panic!("{done:?}")
   };
   (notes, stop)
+}
+
+/// `say`, over within a minute: else the panic says what the room waits
+/// for (its open questions) and how far it came.
+async fn say_in_time(node: &Node, c: &mut Client, room: &str, text: &str) {
+  let round = tokio::time::timeout(Duration::from_secs(60), say(c, room, text)).await;
+  if round.is_err() {
+    let open = open_questions(&node.home);
+    let (es, _) = entries(&mut node.client().await, room).await;
+    let texts: Vec<_> = es.iter().filter_map(|e| e["text"].as_str()).collect();
+    panic!("the round on {text:?} is not over in 60 s; open questions: {open:?}; room: {texts:?}");
+  }
 }
 
 async fn entries(c: &mut Client, thread: &str) -> (Vec<Value>, Value) {
@@ -1598,6 +1628,16 @@ fn questions(home: &Path) -> Vec<stitch_store::IndexedRecord> {
   index.records(Some("question")).unwrap()
 }
 
+/// What the questions nobody answered yet ask.
+fn open_questions(home: &Path) -> Vec<String> {
+  let root = RecordRoot::open(home).unwrap();
+  let mut index = Index::open_in_memory().unwrap();
+  index.refresh(&root).unwrap();
+  let open = index.open_questions().unwrap();
+  let asks = |(id, command): (_, Option<String>)| command.unwrap_or_else(|| format!("{id}"));
+  open.into_iter().map(asks).collect()
+}
+
 /// The question whose command names `what`, once it is asked.
 async fn question_on(home: &Path, what: &str) -> stitch_store::IndexedRecord {
   for _ in 0..400 {
@@ -1616,15 +1656,13 @@ async fn question_on(home: &Path, what: &str) -> stitch_store::IndexedRecord {
 /// Answers a question, once the node's index has it.
 async fn answer_q(c: &mut Client, q: &str, allow: bool, always: bool, reason: Option<&str>) {
   for _ in 0..200 {
-    match c
-      .request(&Request::Answer {
-        question: q.into(),
-        allow,
-        reason: reason.map(str::to_owned),
-        always,
-      })
-      .await
-    {
+    let answer = Request::Answer {
+      question: q.into(),
+      allow,
+      reason: reason.map(str::to_owned),
+      always,
+    };
+    match limited(&format!("{answer:?}"), c.request(&answer)).await {
       Ok(_) => return,
       Err(e) if e.to_string().contains("no thread") => {
         tokio::time::sleep(Duration::from_millis(50)).await
@@ -4537,6 +4575,9 @@ async fn room_and_participant_compaction_carry_user_switched_mode_both_direction
 /// A read-only room participant woken by a spawned thread's report asks the
 /// user in the room (allow / always / decline) for writes and commands instead
 /// of hard-refusing, matching room turns (issue 2026-12-28T195437Z-gamer-q6sm).
+/// The spawned thread is held until the round is over: its report, come while
+/// the participant still speaks, is woven into that turn, the question then
+/// asked in the round, which rightly waits for an answer (issue fagn).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_participant_woken_by_a_report_asks_instead_of_being_refused() {
   let spawn1 = format!(
@@ -4554,6 +4595,10 @@ async fn a_read_only_participant_woken_by_a_report_asks_instead_of_being_refused
   );
   let write_b = write("report-b.txt");
   let write_c = write("report-c.txt");
+  let gates = tempfile::tempdir().unwrap();
+  let (gate1, gate2) = (gates.path().join("child1"), gates.path().join("child2"));
+  let held1 = format!("HOLD:{}:Child 1 done.", gate1.display());
+  let held2 = format!("HOLD:{}:Child 2 done.", gate2.display());
   let s = scripts(&[
     (
       "opus",
@@ -4563,11 +4608,11 @@ async fn a_read_only_participant_woken_by_a_report_asks_instead_of_being_refused
     (
       "plain",
       &[
-        "Child 1 done.",
+        &held1,
         &write_a,
         &run_cmd,
         "Report 1 done.",
-        "Child 2 done.",
+        &held2,
         &write_b,
         &write_c,
         "Report 2 done.",
@@ -4575,7 +4620,13 @@ async fn a_read_only_participant_woken_by_a_report_asks_instead_of_being_refused
     ),
   ]);
   let (base, seen) = serve(s).await;
-  let node = Node::start(&base).await;
+  let node = Node::start_with(&base, |c| {
+    c.detached = Some(DetachedSettings {
+      gather_secs: Some(0),
+      ..Default::default()
+    });
+  })
+  .await;
   let mut c = node.client().await;
   let mut writer = model("claude-opus-5-5");
   writer.tools = true;
@@ -4600,8 +4651,9 @@ async fn a_read_only_participant_woken_by_a_report_asks_instead_of_being_refused
     .to_owned();
   assert_eq!(read_only_of(&mut c, &opus_t).await, true);
 
-  // Round 1 spawns child 1; child 1's report wakes opus.
-  say(&mut c, &r, "Kick off check 1").await;
+  // Round 1 spawns child 1; child 1's report, after it, wakes opus.
+  say_in_time(&node, &mut c, &r, "Kick off check 1").await;
+  std::fs::write(&gate1, "").unwrap();
 
   // Wait until either the report-woken write raises an approval question OR the
   // woken reply already finished (which happens if write_file was hard-refused).
@@ -4633,11 +4685,10 @@ async fn a_read_only_participant_woken_by_a_report_asks_instead_of_being_refused
   assert_eq!(qa.fields["user_only"], true);
 
   if !outside_any_sandbox() {
-    let _ = c
-      .request(&Request::Cancel {
-        thread: opus_t.clone(),
-      })
-      .await;
+    let cancel = Request::Cancel {
+      thread: opus_t.clone(),
+    };
+    let _ = limited(&format!("{cancel:?}"), c.request(&cancel)).await;
     node.stop().await;
     return;
   }
@@ -4674,7 +4725,8 @@ async fn a_read_only_participant_woken_by_a_report_asks_instead_of_being_refused
 
   // Round 2: report-woken write answered with "always" makes opus writable;
   // report-c.txt then succeeds without asking.
-  say(&mut c, &r, "Kick off check 2").await;
+  say_in_time(&node, &mut c, &r, "Kick off check 2").await;
+  std::fs::write(&gate2, "").unwrap();
   let qb = question_on(&node.home, "report-b.txt").await;
   answer_q(&mut c, qb.id.as_str(), true, true, None).await;
   let mut posted2 = false;
