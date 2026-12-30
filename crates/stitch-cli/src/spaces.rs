@@ -10,18 +10,21 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use clap::Subcommand;
 use serde::de::DeserializeOwned;
-use stitch_node::api::{Reply, Request, SpaceAct, SpaceOp};
+use stitch_node::api::{Reply, Request, SpaceAct, SpaceChange, SpaceOp};
 use stitch_node::client::Client;
 use stitch_node::spaces::{
-  ActPreview, Hit, Invited, JoinRequest, JoinState, Joining, MemberLine, OpenMessage, OpenRead,
-  OpenThread, Preview, Published, Record, SpaceInfo, SpaceLine, Synced,
+  ActPreview, ChangePreview, Changed, EXPERIMENTAL, Hit, Invited, JoinRequest, JoinState, Joining,
+  MemberLine, OpenMessage, OpenRead, OpenThread, Preview, Published, Record, SpaceInfo, SpaceLine,
+  Synced,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Subcommand)]
 pub(crate) enum SpaceCommand {
-  /// Start a space. Only you are in it; nothing is shared.
+  /// Start a space. Only you are in it; nothing is shared. Spaces are
+  /// experimental: for people you trust, and one may have to be made again
+  /// if their format changes.
   Create {
     /// What it is called here.
     name: String,
@@ -31,7 +34,7 @@ pub(crate) enum SpaceCommand {
   },
   /// The spaces here.
   Ls,
-  /// A space: you and its members.
+  /// A space: you, its members and its admins.
   Show { space: String },
   /// Freeze a post for review, and show what would be published. Nothing
   /// is published.
@@ -137,7 +140,9 @@ pub(crate) enum SpaceCommand {
   },
   /// Turn away someone who waits.
   Deny { request: String },
-  /// Join a space by its ticket. The inviter has to let you in.
+  /// Join a space by its ticket. The inviter has to let you in. Spaces are
+  /// experimental: for people you trust, and one may have to be made again
+  /// if their format changes.
   Join {
     ticket: String,
     /// Your name in it, for good: its members see it.
@@ -149,6 +154,29 @@ pub(crate) enum SpaceCommand {
   },
   /// Sync with the other members now (it goes on by itself too).
   Sync { space: String },
+  /// Remove a member, for good. An admin's; in a terminal only. What they
+  /// published stays, and they keep the copy they have. Also for a lost
+  /// device: they join again as someone new.
+  Remove {
+    space: String,
+    /// Their name, or the start of their ID.
+    member: String,
+  },
+  /// Make a member an admin, or no longer one. An admin's; in a terminal
+  /// only.
+  Admin {
+    #[command(subcommand)]
+    action: AdminCommand,
+  },
+  /// Leave a space: another member is told, then it goes from this node,
+  /// your key in it too. What you published stays with it. Alone in it,
+  /// it is deleted. In a terminal only.
+  Leave {
+    space: String,
+    /// Take it off this node now, telling nobody.
+    #[arg(long)]
+    forget: bool,
+  },
   /// Hide what you published. Another member can restore it, or accept
   /// that it is erased.
   Hide { space: String, record: String },
@@ -158,6 +186,14 @@ pub(crate) enum SpaceCommand {
   Erase { space: String, record: String },
   /// Show again what its author hid.
   Restore { space: String, record: String },
+}
+
+#[derive(Clone, Subcommand)]
+pub(crate) enum AdminCommand {
+  /// They can invite, remove members, change the admins, and erase.
+  Add { space: String, member: String },
+  /// They stay a member, and so do those they let in.
+  Drop { space: String, member: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -214,8 +250,26 @@ fn print_space(s: &SpaceInfo) {
   println!("you: {}", who(&s.you));
   println!(
     "members: {}",
-    s.members.iter().map(who).collect::<Vec<_>>().join(", ")
+    s.members
+      .iter()
+      .map(|m| {
+        let admin = if s.admins.contains(&m.id) {
+          ", admin"
+        } else {
+          ""
+        };
+        format!("{}{admin}", who(m))
+      })
+      .collect::<Vec<_>>()
+      .join("; ")
   );
+  for (removed, said) in [(false, "left"), (true, "removed")] {
+    let of = s.gone.iter().filter(|g| g.removed == removed);
+    let names: Vec<String> = of.map(|g| who(&g.member)).collect();
+    if !names.is_empty() {
+      println!("{said}: {}", names.join("; "));
+    }
+  }
   for n in &s.notes {
     println!("{n}");
   }
@@ -494,6 +548,101 @@ async fn act(c: &mut Client, space: &str, act: SpaceAct, record: &str) -> Result
   Ok(())
 }
 
+fn names(l: &[MemberLine]) -> String {
+  l.iter().map(who).collect::<Vec<_>>().join(", ")
+}
+
+fn print_change(p: &ChangePreview) {
+  let to = one(&p.destination);
+  let whom = who(&p.who);
+  match &p.change {
+    SpaceChange::Remove { .. } => println!("Remove {whom} from \"{to}\"."),
+    SpaceChange::AdminAdd { .. } => println!("Make {whom} an admin of \"{to}\"."),
+    SpaceChange::AdminDrop { .. } => println!("{whom} is no longer an admin of \"{to}\"."),
+    SpaceChange::Leave | SpaceChange::Forget => println!("Leave \"{to}\", as {whom}."),
+  }
+  if let SpaceChange::Remove { .. } = p.change {
+    println!("Of what they published, {} stay(s).", p.stays);
+    if p.cut > 0 {
+      println!(
+        "{} is cut off: their log parts there, or something before it is missing.",
+        p.cut
+      );
+    }
+  }
+  if !p.unasked.is_empty() {
+    println!(
+      "Could not be asked: {}. What only they have of {}'s is lost with this: do it when they are \
+       reachable, if it can wait.",
+      names(&p.unasked),
+      one(&p.who.name)
+    );
+  }
+  if !p.carried.is_empty() {
+    println!("Let in anew, so that they stay: {}.", names(&p.carried));
+  }
+  if !matches!(p.change, SpaceChange::Leave | SpaceChange::Forget) {
+    println!("Admins after it: {}.", names(&p.admins));
+  }
+  p.notice.iter().for_each(|n| println!("{}", one(n)));
+}
+
+async fn change(c: &mut Client, space: &str, change: SpaceChange) -> Result<()> {
+  if matches!(
+    change,
+    SpaceChange::Remove { .. } | SpaceChange::AdminDrop { .. }
+  ) {
+    println!("Asking the others what they have of theirs…");
+  }
+  let p: ChangePreview = ask(
+    c,
+    SpaceOp::Change {
+      space: space.to_owned(),
+      change: change.clone(),
+    },
+  )
+  .await?;
+  print_change(&p);
+  if !confirmed("Do it?")? {
+    println!("nothing done");
+    return Ok(());
+  }
+  let done: Changed = ask(
+    c,
+    SpaceOp::Make {
+      space: p.space.clone(),
+      change: change.clone(),
+      confirm: p.confirm,
+    },
+  )
+  .await?;
+  if !done.told.is_empty() {
+    println!("told: {}", names(&done.told));
+  }
+  for u in &done.untold {
+    println!("not told yet: {} ({})", who(&u.member), one(&u.why));
+  }
+  if done.gone {
+    println!("\"{}\" is off this node.", one(&p.destination));
+  } else if done.waits {
+    println!(
+      "Nobody could be told, so it is kept here for now, and nothing more is written in it. It is \
+       tried again while this node runs, and then goes by itself. To take it off now, telling \
+       nobody: stitch space leave \"{}\" --forget",
+      one(&p.destination)
+    );
+  } else {
+    println!("done");
+    if !done.untold.is_empty() && matches!(change, SpaceChange::Remove { .. }) {
+      println!(
+        "Until they hear of it, {} is still a member to them.",
+        one(&p.who.name)
+      );
+    }
+  }
+  Ok(())
+}
+
 pub(crate) async fn run(
   c: &mut Client,
   command: &SpaceCommand,
@@ -510,6 +659,7 @@ pub(crate) async fn run(
       )
       .await?;
       print_space(&s);
+      println!("{EXPERIMENTAL}");
       println!("A member's key is kept on this device only: lost, you join again as someone new.");
     }
     SpaceCommand::Ls => {
@@ -835,6 +985,7 @@ pub(crate) async fn run(
       match j.state {
         Joining::Joined(s) => {
           println!("You are in \"{}\" ({}).", one(&s.name), short(&s.id));
+          println!("{EXPERIMENTAL}");
           println!("Your key in it is on this device only: lost, you join again as someone new.");
         }
         Joining::Failed(e) => return Err(e.into()),
@@ -867,6 +1018,26 @@ pub(crate) async fn run(
           Some(e) => println!("{}: {}", who(&p.member), one(e)),
         }
       }
+    }
+    SpaceCommand::Remove { space, member } => {
+      let member = member.clone();
+      change(c, space, SpaceChange::Remove { member }).await?;
+    }
+    SpaceCommand::Admin { action } => match action.clone() {
+      AdminCommand::Add { space, member } => {
+        change(c, &space, SpaceChange::AdminAdd { member }).await?
+      }
+      AdminCommand::Drop { space, member } => {
+        change(c, &space, SpaceChange::AdminDrop { member }).await?
+      }
+    },
+    SpaceCommand::Leave { space, forget } => {
+      let what = if *forget {
+        SpaceChange::Forget
+      } else {
+        SpaceChange::Leave
+      };
+      change(c, space, what).await?;
     }
     SpaceCommand::Hide { space, record } => act(c, space, SpaceAct::Hide, record).await?,
     SpaceCommand::Erase { space, record } => act(c, space, SpaceAct::Erase, record).await?,

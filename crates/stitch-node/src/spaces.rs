@@ -40,6 +40,7 @@
 //! reads a peer's text must be sealed (spaces §4), which is not built.
 
 mod acts;
+mod change;
 pub(crate) mod memory;
 pub(crate) mod net;
 pub(crate) mod open;
@@ -76,6 +77,7 @@ const HISTORY: &str = "All members, current and future, can read it: the space k
                        history.";
 
 pub use acts::ActPreview;
+pub use change::{ChangePreview, Changed, Untold};
 pub use net::{Invited, JoinRequest, JoinState, Joining, Synced};
 /// The turns teammates' messages start in one thread in an hour, at most.
 pub const TURNS_PER_HOUR: usize = say::TURNS;
@@ -96,8 +98,25 @@ pub(crate) struct Spaces {
   held: Mutex<HashMap<[u8; 32], String>>,
   /// The turns the last stop left were started (`say`).
   resumed: std::sync::atomic::AtomicBool,
+  /// A thread was opened, or the node goes: the follower looks again
+  /// (`open::follow`), which otherwise waits here with none open.
+  opened: Arc<tokio::sync::Notify>,
+  /// The looks it took.
+  #[cfg(test)]
+  looks: std::sync::atomic::AtomicUsize,
+  /// Who could not be asked for a member's records, when their removal was
+  /// shown (`change`).
+  swept: Mutex<HashMap<(SpaceId, MemberId), Vec<MemberLine>>>,
+  /// The spaces being left now.
+  departing: Mutex<std::collections::HashSet<SpaceId>>,
   /// Held over a publication (and a draft's removal).
   publishing: Mutex<()>,
+}
+
+impl Drop for Spaces {
+  fn drop(&mut self) {
+    self.opened.notify_one();
+  }
 }
 
 impl Spaces {
@@ -150,8 +169,25 @@ pub struct SpaceInfo {
   pub name: String,
   pub you: MemberLine,
   pub members: Vec<MemberLine>,
+  /// The IDs of those who are admins.
+  pub admins: Vec<String>,
+  /// Who left, and who was removed.
+  pub gone: Vec<Gone>,
+  /// This node is leaving it, and waits for a member to be told.
+  pub leaving: bool,
   pub notes: Vec<String>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Gone {
+  pub member: MemberLine,
+  /// By an admin; else by their own word.
+  pub removed: bool,
+}
+
+/// Said where a space is made or joined.
+pub const EXPERIMENTAL: &str = "Spaces are experimental: for people you trust. If their format \
+                                changes, a space may have to be made again.";
 
 /// What would be published, exactly, or was.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -333,7 +369,12 @@ fn all(root: &Path) -> Result<Vec<(SpaceId, String)>> {
     else {
       continue;
     };
-    let local: Local = read_json(&e.path().join("local/space.json"))?;
+    let named = e.path().join("local/space.json");
+    // What is left of one taken off.
+    if !named.exists() {
+      continue;
+    }
+    let local: Local = read_json(&named)?;
     out.push((id, local.name));
   }
   out.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
@@ -499,11 +540,67 @@ fn show(s: &Shared, space: &str) -> Result<SpaceInfo> {
   if members.len() == 1 {
     notes.push("Only you. Nothing shared.".to_owned());
   }
-  if roster.forked() {
-    notes.push("The roster is forked.".to_owned());
+  let leaving = change::leaving(&root, id);
+  let admin = roster.admins.contains_key(&open.member);
+  let me = member_line(store, open.member).name;
+  if leaving {
+    notes.push(format!(
+      "You are leaving it: it goes from here once another member is told (`stitch space leave \
+       \"{}\"` tries now; with `--forget`, it goes now and nobody is told).",
+      open.name
+    ));
   }
   if roster.frozen() {
-    notes.push("The roster is frozen: no admin.".to_owned());
+    notes.push(
+      "Its admins removed each other, so nobody is one: nobody can change who is in it, and it \
+       syncs no more. What is here stays readable. Go on in a new space (`stitch space create`)."
+        .to_owned(),
+    );
+  } else {
+    let lapsed: Vec<String> = roster
+      .members
+      .values()
+      .filter(|m| m.status == Status::Member && !m.active)
+      .map(|m| m.name.clone())
+      .collect();
+    let settle = if admin {
+      format!("`stitch space admin add \"{}\" {me}` settles it", open.name)
+    } else {
+      "an admin settles it, with any change of the admins".to_owned()
+    };
+    if roster.forked() {
+      notes.push(format!(
+        "Admins changed it apart from each other, and only those both list are one now: {settle}."
+      ));
+    }
+    if !lapsed.is_empty() {
+      notes.push(format!(
+        "Cut off, since who let them in is no admin any more: {}. For now {settle}.",
+        lapsed.join(", ")
+      ));
+    }
+    let people =
+      |m: &&stitch_space::trust::Member| m.status == Status::Member && m.kind.is_person();
+    if roster.admins.len() == 1 && roster.members.values().filter(people).count() > 1 {
+      let only = roster
+        .admins
+        .keys()
+        .next()
+        .map(|m| member_line(store, *m).name);
+      notes.push(if admin {
+        format!(
+          "You are its only admin: if your key is lost, nobody can let people in or out. Make a \
+           second one: stitch space admin add \"{}\" <member>",
+          open.name
+        )
+      } else {
+        format!(
+          "{} is its only admin: if their key is lost, nobody can let people in or out. Ask them \
+           to make a second one.",
+          only.unwrap_or_default()
+        )
+      });
+    }
   }
   if !roster.newer.is_empty() {
     notes.push("A newer version of Stitch is in use here: some of it is not shown.".to_owned());
@@ -513,6 +610,17 @@ fn show(s: &Shared, space: &str) -> Result<SpaceInfo> {
     name: open.name,
     you: member_line(store, open.member),
     members,
+    admins: roster.admins.keys().map(short).collect(),
+    gone: roster
+      .members
+      .iter()
+      .filter(|(_, m)| m.status != Status::Member)
+      .map(|(id, m)| Gone {
+        member: member_line(store, *id),
+        removed: m.status == Status::Removed,
+      })
+      .collect(),
+    leaving,
     notes,
   })
 }
@@ -580,6 +688,7 @@ fn draft(
   let root = root(s);
   let (id, name) = resolve(&root, space)?;
   let open = Open::new(&root, id, name)?;
+  change::stays(&root, id)?;
   if text.trim().is_empty() {
     return refuse("nothing to publish: the text is empty");
   }
@@ -740,6 +849,7 @@ fn publish(s: &Shared, draft_id: &str, confirm: &str) -> Result<Published> {
   // it unpublished.
   let _one = s.spaces.publishing.lock().expect("publishing lock");
   let (open, path, mut draft) = load(&root, draft_id)?;
+  change::stays(&root, open.id)?;
   let done = |record: String, already| Published {
     record,
     space: open.id.to_string(),
@@ -918,6 +1028,14 @@ pub(crate) async fn request(s: &Arc<Shared>, op: SpaceOp) -> Result<String> {
     } => line(net::join(&s.spaces, &place, &ticket, name.as_deref(), &as_name).await?),
     SpaceOp::Joined { join } => line(net::joined(&s.spaces, &join).await?),
     SpaceOp::Sync { space } => line(net::sync(&s.spaces, &place, &space).await?),
+    SpaceOp::Change { space, change } => {
+      line(change::preview(&s.spaces, &place, &space, change).await?)
+    }
+    SpaceOp::Make {
+      space,
+      change,
+      confirm,
+    } => line(change::apply(&s.spaces, &place, &space, change, &confirm).await?),
     op => {
       let created = matches!(op, SpaceOp::Create { .. });
       let changes = matches!(
@@ -1038,6 +1156,8 @@ fn serve(s: &Arc<Shared>, op: SpaceOp) -> Result<String> {
     | SpaceOp::Admit { .. }
     | SpaceOp::Join { .. }
     | SpaceOp::Joined { .. }
-    | SpaceOp::Sync { .. } => unreachable!("answered by `request`"),
+    | SpaceOp::Sync { .. }
+    | SpaceOp::Change { .. }
+    | SpaceOp::Make { .. } => unreachable!("answered by `request`"),
   }
 }

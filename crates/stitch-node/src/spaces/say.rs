@@ -99,6 +99,7 @@ pub(super) fn say(s: &Arc<Shared>, space: &str, thread: &str, text: &str) -> Res
   let root = root(s);
   let (id, name) = resolve(&root, space)?;
   let open = Open::new(&root, id, name)?;
+  super::change::stays(&root, id)?;
   if text.trim().is_empty() {
     return refuse("nothing to say: the text is empty");
   }

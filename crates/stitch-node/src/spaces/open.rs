@@ -156,6 +156,21 @@ fn remember(spaces: &Spaces, dir: &Path, list: &[Shown]) {
   for t in list.iter().filter(|t| !t.closed) {
     open.insert(t.thread.clone(), at.clone());
   }
+  if !open.is_empty() {
+    spaces.opened.notify_one();
+  }
+}
+
+/// Closes every thread open to the space in `dir`: this node leaves it.
+pub(super) fn close_all(spaces: &Spaces, dir: &Path) -> Result<()> {
+  let _one = spaces.publishing.lock().expect("publishing lock");
+  let mut list = shown(dir);
+  if list.iter().any(|t| !t.closed) {
+    list.iter_mut().for_each(|t| t.closed = true);
+    write_json(&file(dir), &list)?;
+  }
+  remember(spaces, dir, &list);
+  Ok(())
 }
 
 /// What leaves: without secrets' values, nor where this user's home is.
@@ -205,6 +220,7 @@ pub(super) fn share(
   let root = root(s);
   let (id, name) = resolve(&root, space)?;
   let open = Open::new(&root, id, name)?;
+  super::change::stays(&root, id)?;
   let thread: RecordId = thread.parse()?;
   let chain = lineage(s, &thread);
   if s.thread_place(&thread).is_err() {
@@ -445,7 +461,9 @@ fn stamp(s: &Arc<Shared>, thread: &str) -> Option<Stamp> {
   Some((now.to_string(), segments, written))
 }
 
-/// Follows this node's open threads, for as long as it runs.
+/// Follows this node's open threads, for as long as it runs. With none
+/// open it waits to be told of one (`Spaces::opened`), and wakes for
+/// nothing else.
 pub(crate) async fn follow(s: Weak<Shared>) {
   let mut seen: HashMap<String, Stamp> = HashMap::new();
   let mut hearing = say::Hearing::default();
@@ -457,14 +475,24 @@ pub(crate) async fn follow(s: Weak<Shared>) {
     }
   }
   loop {
+    let Some(now) = s.upgrade() else { return };
+    #[cfg(test)]
+    now
+      .spaces
+      .looks
+      .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if now.spaces.open.lock().expect("open lock").is_empty() {
+      seen.clear();
+      hearing = say::Hearing::default();
+      let opened = now.spaces.opened.clone();
+      drop(now);
+      opened.notified().await;
+      continue;
+    }
+    drop(now);
     tokio::time::sleep(LOOK).await;
     let Some(s) = s.upgrade() else { return };
     let open = s.spaces.open.lock().expect("open lock").clone();
-    if open.is_empty() {
-      seen.clear();
-      hearing = say::Hearing::default();
-      continue;
-    }
     let before = std::mem::take(&mut seen);
     let s2 = s.clone();
     let looked = tokio::task::spawn_blocking(move || look(&s2, &open, before)).await;
@@ -777,6 +805,57 @@ mod tests {
       record: record(who, seq),
       after: after.iter().map(|(w, s)| record(*w, *s)).collect(),
     }
+  }
+
+  /// With no space here, nothing of spaces is scheduled: no endpoint, and
+  /// the follower looks once and then waits to be told of a thread. With
+  /// one open it looks; with none again, it waits again.
+  #[tokio::test]
+  async fn nothing_runs_with_no_space() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    crate::config::Config {
+      node: Some("quiet".into()),
+      discovery: Some("local".into()),
+      sync_interval_secs: Some(0),
+      apps: Some(crate::config::AppsSettings {
+        port: Some(0),
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let home = dir.path().join("home");
+    stitch_store::RecordRoot::init(&home, "home".parse().unwrap(), stitch_store::Role::Home)
+      .unwrap();
+    let node = crate::start(&data).await.unwrap();
+    let s = node.shared();
+    let looks = || s.spaces.looks.load(Ordering::SeqCst);
+    tokio::time::sleep(LOOK * 4).await;
+    assert_eq!(looks(), 1, "it looked for nothing");
+    assert!(!net::is_up(&s.spaces).await);
+    // One open (of a space that is not there: only the looking counts).
+    let at = s.data.join("spaces/none");
+    let one = Shown {
+      thread: "2026-10-31T080000Z-quiet-aaaa".into(),
+      record: [0; 32],
+      title: String::new(),
+      upto: None,
+      closed: false,
+      answer: false,
+      since: None,
+    };
+    remember(&s.spaces, &at, std::slice::from_ref(&one));
+    tokio::time::sleep(LOOK * 4).await;
+    assert!(looks() > 2);
+    remember(&s.spaces, &at, &[]);
+    tokio::time::sleep(LOOK * 2).await;
+    let before = looks();
+    tokio::time::sleep(LOOK * 4).await;
+    assert_eq!(looks(), before);
+    drop(node);
   }
 
   #[test]

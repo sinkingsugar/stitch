@@ -72,8 +72,9 @@ enum Command {
     #[arg(long)]
     local: bool,
   },
-  /// Spaces shared with other people: what you publish to one is reviewed
-  /// first.
+  /// Spaces shared with other people: threads you open to them, and what
+  /// you publish. Experimental: for people you trust, and a space may have
+  /// to be made again if the format changes.
   Space {
     #[command(subcommand)]
     action: spaces::SpaceCommand,

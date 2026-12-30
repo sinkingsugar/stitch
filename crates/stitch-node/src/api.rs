@@ -1893,6 +1893,41 @@ pub enum SpaceOp {
   Sync {
     space: String,
   },
+  /// What changing who is in a space would do (`ChangePreview`), to be
+  /// said yes to; `Make` does it, as shown.
+  Change {
+    space: String,
+    change: SpaceChange,
+  },
+  Make {
+    space: String,
+    change: SpaceChange,
+    confirm: String,
+  },
+}
+
+/// A change of who is in a space, or of its admins. A member is named by
+/// their name or the start of their ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceChange {
+  /// An admin's: what they published stays, as far as it is known here.
+  Remove {
+    member: String,
+  },
+  AdminAdd {
+    member: String,
+  },
+  /// They stay a member.
+  AdminDrop {
+    member: String,
+  },
+  /// The user leaves: another member is told, then the space goes from
+  /// this node. Nobody reachable: it waits.
+  Leave,
+  /// It goes from this node now, and nobody is told.
+  Forget,
 }
 
 /// What is done to a record of a space (docs/spaces/envelope.md §7).

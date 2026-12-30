@@ -161,6 +161,7 @@ pub(super) fn apply(
   confirm: &str,
 ) -> Result<Hit> {
   let open = opened(root, space)?;
+  super::change::stays(root, open.id)?;
   let log = open.log()?;
   let device = open.device()?;
   let entry = spaces.entry(root, open.id)?;

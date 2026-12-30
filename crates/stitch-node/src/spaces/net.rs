@@ -23,8 +23,8 @@ use stitch_space_net::{
 use tokio::sync::{Notify, oneshot, watch};
 
 use super::{
-  Local, MemberLine, SpaceLine, Spaces, all, check_name, failed, hex, io, kept, private_dir,
-  random, read_json, refuse, resolve, write_json,
+  Local, MemberLine, SpaceLine, Spaces, all, change, check_name, failed, hex, io, kept,
+  private_dir, random, read_json, refuse, resolve, write_json,
 };
 use crate::{Error, Result};
 
@@ -40,6 +40,8 @@ const PEOPLE: usize = 4;
 /// Dialed when the user asks for a sync.
 const ASKED: usize = 32;
 /// How long one call waits for a join to end before it says "waiting".
+/// One member asked for another's log tips.
+const SWEEP_TIME: Duration = Duration::from_secs(15);
 const JOIN_POLL: Duration = Duration::from_secs(25);
 
 fn net(e: stitch_space_net::Error) -> Error {
@@ -180,6 +182,8 @@ pub(crate) async fn up(spaces: &Arc<Spaces>, place: &Place) -> Result<Arc<Spaces
 /// At the node's start, and once a space is made: the endpoint, only where
 /// there is a space, and in each where it is dialed.
 pub(crate) async fn start(spaces: Arc<Spaces>, place: Place) {
+  let root = place.root.clone();
+  let _ = tokio::task::spawn_blocking(move || change::finish(&root)).await;
   match all(&place.root) {
     Ok(l) if l.is_empty() => return,
     Ok(_) => {}
@@ -203,13 +207,50 @@ pub(crate) async fn stop(spaces: &Spaces) {
   }
 }
 
+/// With no space here and none being joined, nothing of spaces runs: the
+/// endpoint is closed, and the rounds end with it.
+pub(super) async fn rest(spaces: &Spaces, place: &Place) {
+  let mut up = spaces.net.up.lock().await;
+  let joining = {
+    let joins = spaces.net.joins.lock().expect("joins lock");
+    joins
+      .values()
+      .any(|j| !matches!(*j.borrow(), Joining::Joined(_) | Joining::Failed(_)))
+  };
+  if joining || all(&place.root).map_or(true, |l| !l.is_empty()) {
+    return;
+  }
+  let Some(mut ep) = up.take() else { return };
+  // A call that still has it ends first.
+  for _ in 0..50 {
+    match Arc::try_unwrap(ep) {
+      Ok(ep) => {
+        let _ = tokio::time::timeout(Duration::from_secs(2), ep.shutdown()).await;
+        // Its rounds end now, not at their next look.
+        changed(spaces);
+        return;
+      }
+      Err(held) => ep = held,
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+}
+
+/// Whether the spaces' endpoint is up.
+#[cfg(test)]
+pub(super) async fn is_up(spaces: &Spaces) -> bool {
+  spaces.net.up.lock().await.is_some()
+}
+
 /// Something was published, or someone let in: the others are synced with
 /// soon.
 pub(crate) fn changed(spaces: &Spaces) {
   spaces.net.kick.notify_one();
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub(super) async fn blocking<T: Send + 'static>(
+  f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
   tokio::task::spawn_blocking(f)
     .await
     .map_err(|e| Error::Config(e.to_string()))?
@@ -306,8 +347,9 @@ pub(crate) async fn invite(
   space: &str,
   machine: bool,
 ) -> Result<Invited> {
-  let ep = up(spaces, place).await?;
   let (id, name) = resolve(&place.root, space)?;
+  change::stays(&place.root, id)?;
+  let ep = up(spaces, place).await?;
   let (s, root) = (spaces.clone(), place.root.clone());
   let inviter = blocking(move || {
     let entry = s.entry(&root, id)?;
@@ -453,14 +495,18 @@ pub(crate) async fn join(
         name: name.clone(),
       };
       let s2 = s.clone();
-      blocking(move || keep(&s2, &place.root, joined, name, &ticket.endpoints)).await?;
+      let root = place.root.clone();
+      blocking(move || keep(&s2, &root, joined, name, &ticket.endpoints)).await?;
       changed(&s);
       Ok::<_, Error>(line)
     };
-    tell.send_replace(match done.await {
+    let done = done.await;
+    drop(ep);
+    tell.send_replace(match done {
       Ok(line) => Joining::Joined(line),
       Err(e) => Joining::Failed(e.to_string()),
     });
+    rest(&s, &place).await;
   });
   let _ = told.wait_for(|j| !matches!(j, Joining::Dialing)).await;
   let state = told.borrow().clone();
@@ -586,15 +632,9 @@ async fn others(
   .await
 }
 
-/// Syncs `space`, both ways, with one device: how many records' contents
-/// came in, and whether that was all there is.
-async fn sync_with(
-  spaces: &Spaces,
-  ep: &SpacesEndpoint,
-  space: SpaceId,
-  endpoint: [u8; 32],
-) -> std::result::Result<(usize, bool), String> {
-  let hint = spaces
+/// Where a device is dialed.
+fn hint(spaces: &Spaces, endpoint: [u8; 32]) -> EndpointHint {
+  spaces
     .net
     .hints
     .lock()
@@ -604,7 +644,92 @@ async fn sync_with(
     .unwrap_or(EndpointHint {
       endpoint,
       addrs: vec![],
+    })
+}
+
+/// Every device of the others that can be dialed (`ASKED` at most).
+pub(super) async fn everyone(
+  spaces: &Arc<Spaces>,
+  ep: &SpacesEndpoint,
+  place: &Place,
+  space: SpaceId,
+) -> Result<Vec<(MemberLine, [u8; 32])>> {
+  others(spaces, ep, &place.root, space, ASKED).await
+}
+
+/// Asks every member that can be reached for the tips of `subject`'s logs
+/// and takes what is new of them (`subject` too, when `them`). Who could
+/// not be asked, of all who have the space's records.
+pub(super) async fn sweep(
+  spaces: &Arc<Spaces>,
+  place: &Place,
+  space: SpaceId,
+  subject: MemberId,
+  them: bool,
+) -> Result<Vec<MemberLine>> {
+  let ep = up(spaces, place).await?;
+  let to = everyone(spaces, &ep, place, space).await?;
+  let skip = super::short(&subject);
+  let asked = to
+    .into_iter()
+    .filter(|(who, _)| them || who.id != skip)
+    .map(|(who, to)| {
+      let (ep, hint) = (&ep, hint(spaces, to));
+      async move {
+        let done = async { ep.sweep_tips(space, hint.to_addr()?, subject).await };
+        let ok = matches!(tokio::time::timeout(SWEEP_TIME, done).await, Ok(Ok(_)));
+        ok.then_some(who.id)
+      }
     });
+  let asked: Vec<String> = futures_util::future::join_all(asked)
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+  let (s, root) = (spaces.clone(), place.root.clone());
+  blocking(move || {
+    let entry = s.entry(&root, space)?;
+    let e = entry.lock().expect("space lock");
+    let members = &e.store.roster().members;
+    Ok(
+      members
+        .iter()
+        .filter(|(id, m)| {
+          m.active && m.kind.syncs_content() && **id != e.member && (them || **id != subject)
+        })
+        .map(|(id, _)| line_of(&e.store, *id))
+        .filter(|l| !asked.contains(&l.id))
+        .collect(),
+    )
+  })
+  .await
+}
+
+/// Hands this node's departure to one device: whether it took it.
+pub(super) async fn tell(
+  spaces: &Spaces,
+  ep: &SpacesEndpoint,
+  space: SpaceId,
+  endpoint: [u8; 32],
+  statements: Vec<stitch_space::Signed>,
+) -> std::result::Result<bool, String> {
+  let hint = hint(spaces, endpoint);
+  let done = async { ep.tell(space, hint.to_addr()?, statements).await };
+  match tokio::time::timeout(PEER_TIME, done).await {
+    Ok(done) => done.map_err(|e| e.to_string()),
+    Err(_) => Err("no answer in time".into()),
+  }
+}
+
+/// Syncs `space`, both ways, with one device: how many records' contents
+/// came in, and whether that was all there is.
+pub(super) async fn sync_with(
+  spaces: &Spaces,
+  ep: &SpacesEndpoint,
+  space: SpaceId,
+  endpoint: [u8; 32],
+) -> std::result::Result<(usize, bool), String> {
+  let hint = hint(spaces, endpoint);
   let done = async { ep.sync_peer_kept(space, hint.to_addr()?).await };
   match tokio::time::timeout(PEER_TIME, done).await {
     Ok(Ok(r)) => Ok((r.payloads_in, r.complete)),
@@ -675,6 +800,17 @@ async fn rounds(spaces: Weak<Spaces>, ep: Weak<SpacesEndpoint>, place: Place) {
         return;
       };
       for (id, name) in all(&place.root).unwrap_or_default() {
+        if change::leaving(&place.root, id) {
+          let (s, ep, place) = (s.clone(), ep.clone(), place.clone());
+          tokio::spawn(async move {
+            match change::depart(&s, ep, &place, id).await {
+              Ok(left) if left.gone => eprintln!("space {name}: left"),
+              Ok(_) => {}
+              Err(e) => eprintln!("space {name}: not left yet: {e}"),
+            }
+          });
+          continue;
+        }
         match others(&s, &ep, &place.root, id, PEOPLE).await {
           Ok(to) => to
             .into_iter()
@@ -691,6 +827,11 @@ async fn rounds(spaces: Weak<Spaces>, ep: Weak<SpacesEndpoint>, place: Place) {
         .await
         .is_ok();
       if ep.strong_count() == 0 {
+        // The endpoint was closed, and another may be up since: its rounds
+        // are whom this was for.
+        if kicked {
+          s.net.kick.notify_one();
+        }
         return;
       }
       if kicked {

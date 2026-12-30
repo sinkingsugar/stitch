@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use stitch_node::api::{Reply, Request, SpaceOp};
+use stitch_node::api::{Reply, Request, SpaceChange, SpaceOp};
 use stitch_node::chat::ChatContext;
 use stitch_node::client::Client;
 use stitch_node::config::{AppsSettings, Config, ProviderConfig, ThreadSettings};
 use stitch_node::spaces::{
-  Invited, JoinRequest, JoinState, Joining, OpenMessage, OpenRead, OpenThread, Sharing,
+  ChangePreview, Changed, Invited, JoinRequest, JoinState, Joining, OpenMessage, OpenRead,
+  OpenThread, Sharing,
 };
 use stitch_space::store::Local;
 use stitch_space::{Caps, LogId, MemberId, Payload, Post, RecordHash, SecretBundle, Store, kind};
@@ -1110,4 +1111,61 @@ async fn a_teammate_writes_in_an_open_room() {
   assert!(told.contains("[bea, a teammate]: "), "{told}");
   tokio::time::sleep(A_WHILE).await;
   assert_eq!(seen_a.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_space_closes_the_threads_open_to_it() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let (model_a, _) = serve_model(vec![]).await;
+  let (model_b, seen_b) =
+    serve_model(vec![answer("Said to all."), answer("Said to nobody.")]).await;
+  let (one, two) = (World::new("bye1", model_a), World::new("bye2", model_b));
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+  two.stitch(&["chat", "--global", "Hello, team"]);
+  let thread = two.thread();
+  let _: OpenThread = ask(
+    &mut bea,
+    SpaceOp::Open {
+      space: SPACE.into(),
+      thread: thread.clone(),
+      history: true,
+      answer: true,
+    },
+  )
+  .await;
+  let record = open_with(&mut ada, 2).await.thread.record;
+  let p: ChangePreview = ask(
+    &mut bea,
+    SpaceOp::Change {
+      space: SPACE.into(),
+      change: SpaceChange::Leave,
+    },
+  )
+  .await;
+  let done: Changed = ask(
+    &mut bea,
+    SpaceOp::Make {
+      space: SPACE.into(),
+      change: SpaceChange::Leave,
+      confirm: p.confirm,
+    },
+  )
+  .await;
+  assert!(done.gone, "{done:?}");
+
+  // The thread is hers as before, and only hers; ada still reads what was
+  // given, and what she writes there starts nothing.
+  say(&mut ada, &record, "Still there?").await;
+  let said = two.stitch(&["chat", "-t", &thread, "On my own"]);
+  assert!(said.contains("Said to nobody"), "{said}");
+  tokio::time::sleep(A_WHILE).await;
+  let r = open_with(&mut ada, 3).await;
+  assert_eq!(r.messages.len(), 3, "{r:?}");
+  assert!(r.messages.iter().all(|m| !m.text.contains("nobody")));
+  assert_eq!(two.told(&thread, "Still there?"), 0);
+  assert_eq!(seen_b.lock().unwrap().len(), 2);
 }
