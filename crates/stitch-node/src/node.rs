@@ -7263,6 +7263,9 @@ where
   // Who connects, told from its process, once: what it is served follows
   // from that (`standing`).
   let who = crate::standing::who(s, peer).await;
+  // Never recover a running command from a PID or reconnect: losing this
+  // connection leaves its persisted lease protected.
+  let mut storage_session = crate::storage::Session::default();
   let standing = who.standing;
   // No address with the apps' token to a connection that is not the
   // user's own: whatever the reply, whatever asked for it.
@@ -8107,7 +8110,7 @@ where
       .await
       .map(Reply::Event),
       Request::Storage { input } => {
-        let output = crate::storage::run(s, &who.caller(), &input).await
+        let output = storage_session.run(s, &who.caller(), &input).await
           .map_err(|e| Error::Config(e.to_string()))?;
         Ok(Reply::Lines(vec![output.to_string()]))
       }

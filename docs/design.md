@@ -247,7 +247,7 @@ For Otter scripts, instances stay short-lived per step, and Otter never needs to
 
 ### 2.5 Storage: records in folders, not a database
 
-Separate from these records, [storage review](storage.md) is a local, opt-in dry run for explicitly declared project allocations. The node owns the ledger; the CLI uses `Request::Storage` rather than widening sandbox filesystem access. Idleness follows allocation use, not thread age. Leases protect active work. Only an explicit user ask can wake the owner through a directed event; a persisted deadline and nonce serialize reviews. Compactions continue ownership. No automatic reclamation.
+Separate from these records, [storage review](storage.md) is a local, opt-in dry run for explicitly declared project allocations. The node owns the ledger; the CLI uses `Request::Storage` rather than widening sandbox filesystem access. Idleness follows allocation use, not thread age. Leases protect active work. `storage run` opts a cooperative foreground command into a manager-created directory and a connection-bound lease. Normal executions are unchanged. Only a user ask or an explicit per-run free-space threshold can wake the owner through a directed event. Automatic attempts are limited to one per node per hour; a persisted deadline and nonce serialize reviews. Compactions continue ownership. No automatic reclamation.
 
 Folders of record files are the source of truth:
 - files that people, Claude, Codex and grep can read and fix;

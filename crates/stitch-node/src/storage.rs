@@ -1,4 +1,6 @@
 //! Local advisory ledger, not part of the synced store. See docs/storage.md.
+mod managed;
+pub(crate) use managed::Session;
 #[cfg(test)]
 mod tests;
 use crate::api::{EventAsk, EventState};
@@ -48,6 +50,8 @@ struct Allocation {
   decision: Decision,
   #[serde(default)]
   review: Option<Review>,
+  #[serde(default)]
+  managed: Option<managed::Directory>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Review {
@@ -262,10 +266,16 @@ fn schema() -> Value {
   json!({"anyOf":[{"const":{"action":"release"}},{"const":{"action":"archive"}},
  {"type":"object","required":["action","hours"],"additionalProperties":false,"properties":{"action":{"const":"retain"},"hours":{"type":"integer","minimum":1,"maximum":168}}}]})
 }
-async fn ask(s: &Arc<Shared>, id: &str, pressure: u64) -> Result<Value> {
+async fn ask(s: &Arc<Shared>, id: &str, pressure: u64, automatic: Option<u64>) -> Result<Value> {
   let (a, r) = transaction(&s.data, |db| {
+    if let Some(revision) = automatic {
+      managed::reserve(db, id, revision, now()?)?;
+    }
     let a = db.get_mut(id).ok_or("not registered")?;
     authorize(s, &Caller::User, &a.owner)?;
+    if let Some(dir) = &a.managed {
+      dir.open(&s.data)?;
+    }
     let r = a.begin(now()?, pressure)?;
     Ok((a.clone(), r))
   })?;
@@ -302,6 +312,9 @@ async fn ask(s: &Arc<Shared>, id: &str, pressure: u64) -> Result<Value> {
         return Err(format!("{}; preserving", e.state).into());
       }
       same_owner(s, &owner, &e.by.ok_or("unknown responder")?.parse()?)?;
+      if let Some(dir) = &a.managed {
+        dir.open(&s.data)?;
+      }
       a.finish(
         &r,
         &serde_json::from_str(&e.answer.ok_or("missing answer")?)?,
@@ -318,7 +331,12 @@ pub(crate) async fn run(s: &Arc<Shared>, caller: &Caller, input: &str) -> Result
   let action: Action = serde_json::from_str(input)?;
   match action {
     Action::Plan { pressure_bytes } => {
-      let db = read(&s.data)?;
+      let mut db = read(&s.data)?;
+      for a in db.values_mut() {
+        if a.managed.as_ref().is_some_and(|d| d.open(&s.data).is_err()) {
+          a.activity = Activity::Unknown;
+        }
+      }
       let index = s.state().index.lock().expect("index lock");
       Ok(plan(&db, now()?, pressure_bytes, |id| {
         Some(resolve(&index, &id.parse().ok()?).ok()?.to_string())
@@ -328,7 +346,7 @@ pub(crate) async fn run(s: &Arc<Shared>, caller: &Caller, input: &str) -> Result
       if !caller.is_user() {
         return Err("only the user can ask an owner".into());
       }
-      ask(s, &id, pressure_bytes).await
+      ask(s, &id, pressure_bytes, None).await
     }
     Action::Register { id, owner, bytes } => transaction(&s.data, |db| {
       if id.is_empty()
@@ -351,6 +369,7 @@ pub(crate) async fn run(s: &Arc<Shared>, caller: &Caller, input: &str) -> Result
         activity: Activity::Unknown,
         decision: Decision::Pending,
         review: None,
+        managed: None,
       };
       let out = json!(a);
       db.insert(id, a);
@@ -358,12 +377,18 @@ pub(crate) async fn run(s: &Arc<Shared>, caller: &Caller, input: &str) -> Result
     }),
     Action::Lease { id } => transaction(&s.data, |db| {
       let a = db.get_mut(&id).ok_or("not registered")?;
+      if a.managed.is_some() {
+        return Err("managed lease requires the original run session".into());
+      }
       authorize(s, caller, &a.owner)?;
       a.set_activity(Activity::Leased, None)?;
       Ok(json!({"id":id,"token":a.revision}))
     }),
     Action::Idle { id, token, bytes } => transaction(&s.data, |db| {
       let a = db.get_mut(&id).ok_or("not registered")?;
+      if a.managed.is_some() {
+        return Err("managed lease requires the original run session".into());
+      }
       authorize(s, caller, &a.owner)?;
       a.set_activity(Activity::Idle(now()?), token)?;
       if let Some(n) = bytes {

@@ -587,6 +587,7 @@ Opt-in storage accounting and dry-run decisions. Never moves or deletes data
 Usage: stitch storage [OPTIONS] <COMMAND>
 
 Commands:
+  run       Run a cooperative foreground command with a real, private STITCH_STORAGE_DIR
   register  Declare an opaque allocation, initially protected (unknown activity)
   lease     Acquire an exclusive, non-expiring lease. Prints the token needed by idle
   idle      Attest all use has stopped. Supply the lease token except after registration
@@ -599,6 +600,27 @@ Options:
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
+```
+
+#### `stitch storage run`
+
+```text
+Run a cooperative foreground command with a real, private STITCH_STORAGE_DIR
+
+Usage: stitch storage run [OPTIONS] --owner <OWNER> --foreground-only <ID> -- <COMMAND>...
+
+Arguments:
+  <ID>
+  <COMMAND>...
+
+Options:
+      --data <DATA>            The node's data directory [env: STITCH_DATA]
+      --owner <OWNER>
+      --foreground-only        Attest the command never detaches work or hands the directory to another service
+      --root <ROOT>            The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --ask-below <ASK_BELOW>  Opt in to one automatic owner review if free bytes after exit are below this
+      --node <NODE>            Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help                   Print help
 ```
 
 #### `stitch storage register`

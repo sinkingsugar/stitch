@@ -8,6 +8,7 @@ fn sample() -> Allocation {
     activity: Activity::Idle(100),
     decision: Decision::Pending,
     review: None,
+    managed: None,
   }
 }
 #[test]

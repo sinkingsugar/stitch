@@ -1,8 +1,26 @@
-# Storage review (dry run)
+# Managed storage (reclamation is a dry run)
 
-The local node owns an advisory ledger for cooperating projects. Use a matching CLI and already running node. The CLI sends `Request::Storage` and prints JSON. No build-system assumptions, paths, scanning, cleanup, automatic subscriptions, scheduled work or NAS traffic. No result authorizes deletion.
+Use a matching CLI and already running node. `Request::Storage` manages a local ledger. There are two separate modes: real foreground allocations and declared estimates. No cleanup, automatic subscriptions, scheduled work or NAS traffic. No result authorizes deletion.
 
-## Try it
+## Real foreground allocations
+
+From the user's terminal, name an existing owner thread and a new allocation ID. The command must be noninteractive and cooperative:
+
+```sh
+stitch storage run example --owner "$owner" --foreground-only -- \
+  sh -c 'printf "%s\\n" sample > "$STITCH_STORAGE_DIR/output"'
+stitch storage plan
+```
+
+The node makes a private random directory in its data directory, records its device and inode and leases it before launch. The same owner and ID reuse that directory, never a path supplied by the caller. Only the wrapped command receives `STITCH_STORAGE_DIR`. Point the program's outputs there explicitly; no other settings, environments or shell tools change. The local user runs the command directly, not via a privileged node subprocess. Sandboxed threads cannot start managed commands or manually clear their leases.
+
+`--foreground-only` attests that no work escapes or is handed off. Do not use for daemons, build servers, detached workers or arbitrary untrusted programs. The CLI waits for exit, checks a private process group and an inherited socket, then acknowledges on the original connection only. A descendant that both changes groups and closes inherited descriptors is not observable. Signals, surviving workers, launch errors, CLI or node crashes before acknowledgement and failed measurements leave indefinite holds. No PID reuse heuristics or automatic lease breaking. A lost connection after acknowledgement can lose the report, not undo completion. A failed initial registration can leave an unused empty directory.
+
+After exit the node reports allocated blocks (512-byte units) as bytes and filesystem free bytes on stderr. Measurements are snapshots, not guaranteed reclaimable bytes (shared extents, compression). The bounded, descriptor-relative walk rejects links, special files, device changes, over 96 levels or one million entries. Missing or replaced roots are protected. Never write into the directory outside its lease.
+
+Optional: after setting up the exact answering subscription below, add `--ask-below 10737418240` **before** `--`. Only this run opts in. If reported free bytes are below that threshold at completion, the node automatically requests review for this allocation only. At most one automatic attempt per node per hour (persisted before dispatch, including failed attempts); normal subscription limits also apply. No polling, retries or scans of unrelated allocations. Missing free-space data causes no wake. The command can wait up to the review deadline. Without the flag there is no automatic wake.
+
+## Declared estimates (no directories)
 
 Set `owner` to the full ID of a disposable test thread from `stitch threads --all`. Use a new opaque allocation ID (1–128 ASCII letters, digits, `-`, `_`) and a positive byte estimate. No unregister or reassignment yet.
 

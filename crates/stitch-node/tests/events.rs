@@ -1643,6 +1643,31 @@ async fn storage_owner_compacts_restarts_and_answers_once() {
   );
   assert!(err.unwrap_err().to_string().contains("review-pending"));
   assert!(lines(&mut c, plan()).await.contains("would-release"));
+  // Probe real free space, using a deliberately unreachable low-water mark
+  // rather than filling the disk. Only this test's exact subscription answers.
+  for id in ["auto1", "auto2"] {
+    let op = storage(json!({"action":"start","id":id,"owner":thread,"ask_below":u64::MAX}));
+    let start: Value = serde_json::from_str(&lines(&mut c, op).await).unwrap();
+    std::fs::write(
+      Path::new(start["path"].as_str().unwrap()).join("sample"),
+      b"payload",
+    )
+    .unwrap();
+    let done = storage(json!({"action":"complete"}));
+    assert!(other.request(&done).await.is_err());
+    let report: Value = serde_json::from_str(&lines(&mut c, done).await).unwrap();
+    assert!(report["available_bytes"].is_u64() && report["bytes"].as_u64().unwrap() > 0);
+    if id == "auto1" {
+      assert_eq!(report["review"]["decision"], "Release", "{report}");
+    } else {
+      assert!(
+        report["review"]["skipped"]
+          .as_str()
+          .unwrap()
+          .contains("rate limited")
+      );
+    }
+  }
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }
