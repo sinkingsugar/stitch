@@ -819,6 +819,7 @@ async fn a_room_participant_with_an_old_prompt_follows_changed_instructions() {
         node: None,
         tools: true,
         read_only: true,
+        reserved_ok: false,
       }],
       scopes: Vec::new(),
       mode: None,

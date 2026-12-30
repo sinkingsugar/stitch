@@ -222,7 +222,35 @@ export function cachedModels(node: string | null = null): ModelList | null {
 }
 export function clearModelsCache() {
   modelsCache.clear();
+  reservedCache.clear();
 }
+/** A model the user's settings reserve (the node's `modelset::Reserved`). */
+export interface ReservedModel {
+  model: string;
+  /** The same model on another provider, unreserved. */
+  instead: string | null;
+  note: string | null;
+}
+const reservedCache = new Map<string, { at: number; list: ReservedModel[] }>();
+/** The reserved models of `node`, for a picker to mark. None when they
+ * cannot be read (a remote browser may not): the node still refuses one
+ * the user has not confirmed. */
+export async function reservedModels(node: string | null = null): Promise<ReservedModel[]> {
+  const hit = reservedCache.get(nodeKey(node));
+  if (hit && Date.now() - hit.at < MODELS_TTL) return hit.list;
+  try {
+    const r = await S.rpc({ ModelSettings: { input: JSON.stringify({ action: "reserved", node }) } });
+    if (typeof r !== "object" || !("Lines" in r)) return [];
+    const list = r.Lines.map((l) => JSON.parse(l) as ReservedModel);
+    reservedCache.set(nodeKey(node), { at: Date.now(), list });
+    return list;
+  } catch {
+    return [];
+  }
+}
+/** A reserved model's title in a picker: where else it runs, the user's note. */
+export const reservedTitle = (r: ReservedModel) =>
+  ["Reserved in your model settings", r.instead && `the same model runs unreserved as ${r.instead}`, r.note].filter(Boolean).join(" · ");
 export async function models(node: string | null = null): Promise<ModelList> {
   const hit = cachedModels(node);
   if (hit) return hit;

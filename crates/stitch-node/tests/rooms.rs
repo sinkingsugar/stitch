@@ -341,6 +341,7 @@ fn model(m: &str) -> RoomParticipantSpec {
     node: None,
     tools: false,
     read_only: true,
+    reserved_ok: false,
   }
 }
 
@@ -388,6 +389,78 @@ async fn room(c: &mut Client, models: &[&str], mode: Option<&str>, hop_cap: Opti
     },
   )
   .await
+}
+
+/// A participant on a model the user reserved is refused, nothing made or
+/// changed, until they say yes to it; one that is not reserved, or a
+/// `default` that is, joins as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reserved_model_joins_a_room_only_once_confirmed() {
+  let (base, _) = serve(scripts(&[])).await;
+  let node = Node::start(&base).await;
+  let mut c = node.client().await;
+  let input = json!({"action": "set", "pattern": "anthropic/claude-fable-*", "reserved": true,
+    "note": "ask me"});
+  c.request(&Request::ModelSettings {
+    input: input.to_string(),
+  })
+  .await
+  .unwrap();
+  let create = |spec: RoomParticipantSpec| Request::RoomCreate {
+    title: Some("Review".into()),
+    place: None,
+    from_thread: None,
+    participants: vec![model("claude-opus-5-5"), spec],
+    scopes: Vec::new(),
+    mode: None,
+    hop_cap: None,
+    budget_usd: None,
+  };
+  let refused = |r: Result<Reply, stitch_node::Error>| match r {
+    Err(e) => e.to_string(),
+    Ok(Reply::Error(e)) => e,
+    Ok(other) => panic!("not refused: {other:?}"),
+  };
+  let fable = model("claude-fable-5-1");
+  let said = refused(c.request(&create(fable.clone())).await);
+  assert!(
+    said.contains(stitch_node::modelset::RESERVED_REFUSAL)
+      && said.contains("anthropic/claude-fable-5-1")
+      && said.contains("ask me"),
+    "{said}"
+  );
+  // Said yes to, it joins.
+  let yes = RoomParticipantSpec {
+    reserved_ok: true,
+    ..fable.clone()
+  };
+  let info = json_of(&mut c, &create(yes.clone())).await;
+  assert_eq!(
+    info["participants"][1]["model"],
+    "anthropic/claude-fable-5-1"
+  );
+  // The same for one added to a room, whose roster a refusal leaves.
+  let info = room(&mut c, &["claude-opus-5-5"], None, None).await;
+  let r = info["room"].as_str().unwrap().to_owned();
+  let add = |spec: RoomParticipantSpec| Request::RoomUpdate {
+    thread: r.clone(),
+    add: vec![spec],
+    remove: vec![],
+    mute: vec![],
+    unmute: vec![],
+    mode: None,
+    hop_cap: None,
+  };
+  let said = refused(c.request(&add(fable)).await);
+  assert!(
+    said.contains(stitch_node::modelset::RESERVED_REFUSAL),
+    "{said}"
+  );
+  let info = json_of(&mut c, &Request::RoomInfo { thread: r.clone() }).await;
+  assert_eq!(info["participants"].as_array().unwrap().len(), 1);
+  let info = json_of(&mut c, &add(yes)).await;
+  assert_eq!(info["participants"].as_array().unwrap().len(), 2);
+  node.stop().await;
 }
 
 /// A chat in a room, to its end: the notes it streamed, and its stop.

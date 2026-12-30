@@ -721,6 +721,9 @@ enum RoomCommand {
     /// Models added have no tools.
     #[arg(long)]
     no_tools: bool,
+    /// Add models your settings reserve (`stitch model ls`) all the same.
+    #[arg(long)]
+    reserved: bool,
   },
 }
 
@@ -740,6 +743,9 @@ struct RoomOpts {
   /// Models added have no tools.
   #[arg(long)]
   no_tools: bool,
+  /// Add models your settings reserve (`stitch model ls`) all the same.
+  #[arg(long)]
+  reserved: bool,
 }
 
 /// A participant as typed: `thread:<id>`, else a model.
@@ -747,6 +753,7 @@ fn room_participant(
   arg: &str,
   writable: bool,
   no_tools: bool,
+  reserved: bool,
 ) -> stitch_node::api::RoomParticipantSpec {
   let (thread, model) = match arg.strip_prefix("thread:") {
     Some(t) => (Some(t.to_owned()), None),
@@ -760,6 +767,7 @@ fn room_participant(
     node: None,
     tools: !no_tools,
     read_only: !writable,
+    reserved_ok: reserved,
   }
 }
 
@@ -4843,7 +4851,7 @@ fn run(cli: Cli) -> Result<()> {
           from_thread: None,
           participants: participants
             .iter()
-            .map(|p| room_participant(p, opts.writable, opts.no_tools))
+            .map(|p| room_participant(p, opts.writable, opts.no_tools, opts.reserved))
             .collect(),
           scopes: scopes
             .iter()
@@ -4863,7 +4871,7 @@ fn run(cli: Cli) -> Result<()> {
           from_thread: Some(thread.clone()),
           participants: models
             .iter()
-            .map(|p| room_participant(p, opts.writable, opts.no_tools))
+            .map(|p| room_participant(p, opts.writable, opts.no_tools, opts.reserved))
             .collect(),
           scopes: Vec::new(),
           mode: opts.mode.clone(),
@@ -4883,11 +4891,12 @@ fn run(cli: Cli) -> Result<()> {
           hop_cap,
           writable,
           no_tools,
+          reserved,
         } => Request::RoomUpdate {
           thread: room.clone(),
           add: add
             .iter()
-            .map(|p| room_participant(p, *writable, *no_tools))
+            .map(|p| room_participant(p, *writable, *no_tools, *reserved))
             .collect(),
           remove: remove.clone(),
           mute: mute.clone(),

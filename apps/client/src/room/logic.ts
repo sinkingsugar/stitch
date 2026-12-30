@@ -195,11 +195,11 @@ export interface ModelPick {
 
 export function modelSpec(p: ModelPick): RoomParticipantSpec {
   const access = p.access ?? "read-only";
-  return { model: p.model, thread: null, name: p.name ?? null, slug: null, node: p.node || null, tools: access !== "no-tools", read_only: access !== "writable" };
+  return { model: p.model, thread: null, name: p.name ?? null, slug: null, node: p.node || null, tools: access !== "no-tools", read_only: access !== "writable", reserved_ok: false };
 }
 
 /** An existing thread joining as it is. */
-export const threadSpec = (thread: string): RoomParticipantSpec => ({ model: null, thread, name: null, slug: null, node: null, tools: true, read_only: false });
+export const threadSpec = (thread: string): RoomParticipantSpec => ({ model: null, thread, name: null, slug: null, node: null, tools: true, read_only: false, reserved_ok: false });
 
 export interface NewRoom {
   title?: string | null;
@@ -246,6 +246,26 @@ export function roomUpdate(room: string, c: RoomChange): Request {
   return { RoomUpdate: { thread: room, add: c.add ?? [], remove: c.remove ?? [], mute: c.mute ?? [], unmute: c.unmute ?? [], mode: c.mode ?? null, hop_cap: c.hopCap ?? null } };
 }
 
+/** How the node's refusal of a reserved model the user has not confirmed
+ * starts (`modelset::RESERVED_REFUSAL`). */
+const RESERVED = "reserved model: ";
+
+/** What to ask the user when `error` is that refusal; null for another. */
+export function reservedAsk(error: unknown): string | null {
+  const text = error instanceof Error ? error.message : String(error);
+  const at = text.indexOf(RESERVED);
+  if (at < 0) return null;
+  return `${text.slice(at + RESERVED.length).replace(/ Only the user can say to use it\.$/, "")}\n\nAdd it to the room anyway?`;
+}
+
+/** The request again, with the user's yes to its reserved models. */
+export function withReserved(r: Request): Request {
+  const ok = (l: RoomParticipantSpec[]) => l.map((p) => ({ ...p, reserved_ok: true }));
+  if (typeof r === "object" && "RoomCreate" in r) return { RoomCreate: { ...r.RoomCreate, participants: ok(r.RoomCreate.participants) } };
+  if (typeof r === "object" && "RoomUpdate" in r) return { RoomUpdate: { ...r.RoomUpdate, add: ok(r.RoomUpdate.add) } };
+  return r;
+}
+
 /** The room as the node says it, from `Reply::Lines([json])`. */
 export function infoOf(r: unknown): RoomInfo {
   if (typeof r !== "object" || r === null || !("Lines" in r)) throw new Error("unexpected reply");
@@ -264,10 +284,11 @@ export function applyChange(info: RoomInfo, c: RoomChange): RoomInfo {
 }
 
 /** Second opinions for "Pull in model…": models of other providers than
- * the thread's first (the first of each), then other models; `n` of them. */
-export function secondOpinions(current: string | null, models: string[], n = 1): string[] {
+ * the thread's first (the first of each), then other models; `n` of them.
+ * Never a `reserved` one: that is the user's to pick. */
+export function secondOpinions(current: string | null, models: string[], n = 1, reserved: string[] = []): string[] {
   const own = providerOf(current);
-  const others = models.filter((m) => m !== current && !m.startsWith("mock/"));
+  const others = models.filter((m) => m !== current && !m.startsWith("mock/") && !reserved.includes(m));
   const firstOf = new Map<string, string>();
   for (const m of others) if (providerOf(m) !== own && !firstOf.has(providerOf(m))) firstOf.set(providerOf(m), m);
   const pick = [...firstOf.values(), ...others.filter((m) => ![...firstOf.values()].includes(m))];

@@ -6,7 +6,8 @@ import * as S from "../store";
 import * as A from "../actions/state";
 import type { RoomInfo } from "../payload";
 import type { StagedScope } from "../scopes";
-import { applyChange, infoOf, roomCreate, roomUpdate, type NewRoom, type RoomChange } from "./logic";
+import type { Request } from "../api/Request";
+import { applyChange, infoOf, reservedAsk, roomCreate, roomUpdate, withReserved, type NewRoom, type RoomChange } from "./logic";
 
 /** What the New Room dialog opens with. */
 export interface RoomSeed {
@@ -46,10 +47,24 @@ export function placeKey(place: string | null | undefined): string | null {
   return p?.key ?? null;
 }
 
-/** Creates the room and opens it. */
+/** Makes or changes a room; refused for a model the user reserved, it asks
+ * them, and sends it again with their yes. Null when they say no. */
+async function confirmed(r: Request): Promise<RoomInfo | null> {
+  try {
+    return infoOf(await S.rpc(r));
+  } catch (e) {
+    const ask = reservedAsk(e);
+    if (!ask) throw e;
+    return confirm(ask) ? infoOf(await S.rpc(withReserved(r))) : null;
+  }
+}
+
+/** Creates the room and opens it (the dialog stays when the user says no to
+ * a reserved model). */
 export const create = (r: NewRoom) =>
   A.run(r.from ? "pulling in (a room of threads)" : "making the room", async () => {
-    const info = infoOf(await S.rpc(roomCreate(r)));
+    const info = await confirmed(roomCreate(r));
+    if (!info) return undefined;
     newRoom.value = null;
     await S.refresh();
     await S.select(info.room);
@@ -61,7 +76,7 @@ export const create = (r: NewRoom) =>
 export async function update(room: string, c: RoomChange): Promise<RoomInfo | undefined> {
   const was = S.room.value;
   if (was && was.room === room) S.room.value = applyChange(was, c);
-  const info = await A.run("changing the room", async () => infoOf(await S.rpc(roomUpdate(room, c))));
+  const info = await A.run("changing the room", async () => (await confirmed(roomUpdate(room, c))) ?? undefined);
   if (S.selected.value !== room) return info;
   if (info) S.room.value = info;
   else if (was) S.room.value = was;

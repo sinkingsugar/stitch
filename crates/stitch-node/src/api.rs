@@ -1296,7 +1296,9 @@ pub struct EventState {
 /// existing thread (`thread`, joined as it is). A model's thread is
 /// read-only unless `read_only` is false, and has no tools when `tools` is
 /// false. `slug` is its `@handle` (from the model's family when `None`),
-/// `name` how it is shown.
+/// `name` how it is shown. A model the user's settings reserve is refused
+/// (`modelset::RESERVED_REFUSAL`) unless `reserved_ok`: the user, told so,
+/// said yes.
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoomParticipantSpec {
@@ -1319,6 +1321,8 @@ pub struct RoomParticipantSpec {
   pub tools: bool,
   #[serde(default = "on")]
   pub read_only: bool,
+  #[serde(default)]
+  pub reserved_ok: bool,
 }
 
 fn on() -> bool {
@@ -2887,6 +2891,7 @@ mod wire_tests {
           node: some("n"),
           tools: true,
           read_only: true,
+          reserved_ok: true,
         }],
         scopes: vec![ScopeTarget {
           kind: stitch_records::ScopeKind::Thread,
@@ -2907,6 +2912,7 @@ mod wire_tests {
           node: None,
           tools: false,
           read_only: false,
+          reserved_ok: false,
         }],
         remove: strs(),
         mute: strs(),
