@@ -49,10 +49,26 @@ impl Stitch {
     queued: Instant,
     running: Vec<String>,
   ) -> Result<DashboardSnapshot> {
+    DashboardSnapshot::read(
+      &self.data.join("index.sqlite"),
+      Some(self.name.as_str()),
+      queued,
+      running,
+    )
+  }
+}
+
+impl DashboardSnapshot {
+  /// Dashboard from an existing index alone, without in-process running hints.
+  pub fn from_index(path: &Path) -> Result<Self> {
+    Self::read(path, None, Instant::now(), Vec::new())
+  }
+
+  fn read(path: &Path, node: Option<&str>, queued: Instant, running: Vec<String>) -> Result<Self> {
     let queue_us = elapsed(queued);
     let cpu = cpu_us();
     let start = Instant::now();
-    let index = Index::snapshot(&self.data.join("index.sqlite")).map_err(StitchError::of)?;
+    let index = Index::snapshot(path).map_err(StitchError::of)?;
     let lock_us = elapsed(start);
     let start = Instant::now();
     let mut cards = Vec::with_capacity(42);
@@ -84,11 +100,14 @@ impl Stitch {
     let questions_us = elapsed(start);
     let start = Instant::now();
     let running: std::collections::HashSet<_> = running.into_iter().collect();
-    let home = roots(&index)
-      .into_iter()
-      .find(|r| r.config().role == Role::Home)
-      .map(|r| r.repo().clone());
-    let places = place::Places::load(&index);
+    // Only the local app opens record roots and shows place paths.
+    let local = node.map(|name| {
+      let home = roots(&index)
+        .into_iter()
+        .find(|r| r.config().role == Role::Home)
+        .map(|r| r.repo().clone());
+      (name, home, place::Places::load(&index))
+    });
     let mut lanes = [Vec::new(), Vec::new(), Vec::new()];
     // Already in pin/activity order. Recent ignores pins but keeps list
     // order on ties at the client's one-second precision.
@@ -117,17 +136,22 @@ impl Stitch {
     }
     for (lane, rows) in ["attention", "active", "recent"].into_iter().zip(lanes) {
       for (r, at, pinned, state) in rows {
-        let p = Place::of_thread(&r, home.as_ref(), &places);
+        let subtitle = if let Some((name, home, places)) = &local {
+          let p = Place::of_thread(&r, home.as_ref(), places);
+          if p == Place::Global {
+            state.unwrap_or_else(|| "Global".into())
+          } else {
+            p.label(name, places)
+          }
+        } else {
+          state.unwrap_or_else(|| "Thread".into())
+        };
         cards.push(DashboardCard {
           lane: lane.into(),
           title: index
             .lineage_title(&r.id)
             .unwrap_or_else(|| "(untitled)".into()),
-          subtitle: if p == Place::Global {
-            state.unwrap_or_else(|| "Global".into())
-          } else {
-            p.label(self.name.as_str(), &places)
-          },
+          subtitle,
           at,
           thread: Some(r.id.to_string()),
           question: None,
@@ -230,6 +254,26 @@ mod tests {
     }
     tx.commit().unwrap();
     (d, s)
+  }
+
+  #[test]
+  fn index_only_matches_local_ranking_without_running_hints() {
+    let (dir, s) = fixture(60);
+    let index = dir.path().join("index.sqlite");
+    let light = DashboardSnapshot::from_index(&index).unwrap();
+    let local = s.dashboard_now(Instant::now(), Vec::new()).unwrap();
+    let rank = |board: DashboardSnapshot| {
+      board
+        .cards
+        .into_iter()
+        .map(|c| (c.lane, c.thread, c.question, c.title, c.at))
+        .collect::<Vec<_>>()
+    };
+    assert!(!light.cards.is_empty());
+    assert_eq!(rank(light), rank(local));
+    let missing = dir.path().join("missing.sqlite");
+    assert!(DashboardSnapshot::from_index(&missing).is_err());
+    assert!(!missing.exists());
   }
 
   #[test]

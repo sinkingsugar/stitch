@@ -1825,6 +1825,16 @@ The time from the last look to the touch (some 0.7 s in the spike, nearly all th
 - Any of this when Xcode is not installed, or on other phones and versions.
 - Linux: it builds and its tests pass there, with no phone. A phone held sideways (touches are refused).
 
+### 2.38 Light clients (decision; read-only transport trial first)
+
+Every node remains a full node (§2.1). A light client is **not a peer**. It has no replica, sync keys, execution environment or general access to the local protocol. The first target is a watch, not a watch node (§2.12). Share a wire contract, not an SDK. Pair through an already trusted device. Give each client a revocable, expiring grant with separate read, decide-once and send scopes; sending text can cause execution. Never inherit remote web permissions, persistent approvals, user-only decisions or mode changes.
+
+Use short HTTPS exchanges with end-to-end authenticated encryption to a **named** node from a trusted directory. An opaque forwarder can observe timing and size, delay or drop traffic, but cannot grant authority. Nodes should connect outbound; no requirement to expose an inbound port. Start with one available node and a bounded dashboard. Distinguish when it answered, when content changed and what is known of each owner's freshness. Cached answers are not proof of sync. Prefer foreground pulls and optional wake hints over persistent sockets.
+
+Later, any authorized replica may answer reads or forward commands. Only the owner verifies the original client signature, grant, expiry, revocation and exact reviewed action, durably deduplicates the command ID and issues the receipt. Distinguish forwarded, accepted, finished and unknown. Resolve lost replies by ID; do not queue offline approvals or retry writes via a different transport as new commands. Test conflicts, restarts and partitioned revocation before enabling decisions. Text and voice follow separately.
+
+First prove an authenticated read on real hardware with the companion process terminated, then without the phone over Wi-Fi and cellular. Measure success rate and latency (target under three seconds); a simulator or a cached response does not count.
+
 ## 3. Effect on the Otter requirements
 
 The node is a Rust host. That is the case Otter's `embedding.md` already supports, so the requirements shrink. Otter's §7 orders the work that remains into tracks; the table maps each requirement to Stitch's need, and §5 says which milestone waits on which track.

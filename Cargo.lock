@@ -7872,9 +7872,15 @@ dependencies = [
 name = "stitch-ffi"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jiff",
  "libc",
+ "ring",
  "rusqlite",
+ "serde",
  "serde_json",
  "stitch-memory",
  "stitch-net",
@@ -7886,6 +7892,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uniffi",
+ "url",
+ "uuid",
  "walkdir",
 ]
 
