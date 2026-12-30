@@ -1800,9 +1800,26 @@ impl Stitch {
   }
 
   /// The places a new thread can go to: those of the threads, the most
-  /// recently active first, then every other project.
+  /// recently active first, then other projects and managed folders.
   pub async fn places(self: Arc<Self>) -> Result<Vec<PlaceInfo>> {
     self.blocking(|s| s.places_now()).await?
+  }
+
+  /// Create an offline folder or local Git project on this device.
+  pub async fn create_place(self: Arc<Self>, name: String, project: bool) -> Result<PlaceInfo> {
+    self
+      .blocking(move |s| {
+        let node = s.node.blocking_lock();
+        let node = node
+          .as_ref()
+          .ok_or_else(|| StitchError::of("the node is stopped"))?;
+        let place = node.create_place(&name, project).map_err(StitchError::of)?;
+        Ok(PlaceInfo {
+          key: place.key(),
+          label: name.trim().to_owned(),
+        })
+      })
+      .await?
   }
 
   /// A thread's transcript, as it reads now.
@@ -4477,6 +4494,7 @@ impl Stitch {
     Ok(
       used
         .chain(projects)
+        .chain(places.folders.managed(self.name.as_str()))
         .filter(|p| *p != Place::Global && seen.insert(p.key()))
         .map(|p| PlaceInfo {
           key: p.key(),

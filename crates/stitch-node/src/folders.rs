@@ -1070,7 +1070,9 @@ pub(crate) fn location(s: &Shared, key: &str) -> Option<PathBuf> {
   if let Some(d) = places.folders.dir(key, s.state().node.as_str()) {
     return Some(d);
   }
-  keeps_copies().then(|| copy_dir(&s.data, key))
+  let local =
+    crate::place::managed_folder(key).is_some_and(|(node, _)| node == s.state().node.as_str());
+  (keeps_copies() || local).then(|| copy_dir(&s.data, key))
 }
 
 /// The folders that are places: those with threads; and the working

@@ -2729,6 +2729,16 @@ impl Shared {
   /// Lists a project in the home workspace unless it is, and holds its
   /// record store.
   fn list_project(&self, repo: &RepoId, co: &place::Checkout, split: bool) -> Result<()> {
+    self.list_named_project(repo, co, split, &co.name())
+  }
+
+  pub(crate) fn list_named_project(
+    &self,
+    repo: &RepoId,
+    co: &place::Checkout,
+    split: bool,
+    name: &str,
+  ) -> Result<()> {
     let state = self.state();
     if state.root(repo).is_some() {
       return Ok(());
@@ -2741,10 +2751,10 @@ impl Shared {
         stitch_records::kinds::PROJECT,
         stitch_records::Author::node(state.node.clone()),
       )?
-      .body(format!("# {}\n", co.name()))
+      .body(format!("# {name}\n"))
       .field("repo", repo.as_str())?
       .field("root", co.root.as_str())?
-      .field("name", co.name())?;
+      .field("name", name)?;
       if let Some(r) = &co.remote {
         draft = draft.field("remote", r.as_str())?;
       }
@@ -2951,6 +2961,12 @@ impl Shared {
   pub(crate) fn place_dir_at(&self, place: &Place, at: Option<&Path>) -> Option<PathBuf> {
     match place {
       Place::Folder(key) => crate::folders::location(self, key).filter(|d| d.is_dir()),
+      // An app update can move the data container. Local projects have no
+      // origin whose next fetch would refresh the absolute checkout path.
+      Place::Project(repo) if crate::clones::keeps_clones() => {
+        let dir = crate::clones::dir(&self.data, repo);
+        dir.join(".git").is_dir().then_some(dir)
+      }
       _ => place.dir_at(
         self.state().node.as_str(),
         &mut self.checkouts.lock().expect("checkouts lock"),

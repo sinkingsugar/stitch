@@ -62,6 +62,7 @@ mod live;
 pub mod local;
 pub mod logstamp;
 mod loose;
+mod managed;
 pub mod mcp;
 pub mod memory;
 pub mod meta;
