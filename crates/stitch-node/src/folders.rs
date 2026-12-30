@@ -1057,13 +1057,20 @@ pub fn copy_dir(data: &Path, key: &str) -> PathBuf {
 /// Where a folder's files are on this node: the folder, or a phone's copy;
 /// `None` where it is not, or no longer a folder (folded into a project).
 pub(crate) fn location(s: &Shared, key: &str) -> Option<PathBuf> {
+  if let Some(origin) = workdir_of(key) {
+    return Some(s.data.join(crate::node::THREAD_FOLDERS).join(origin)).filter(|d| d.is_dir());
+  }
+  location_in(s, key, &s.places())
+}
+
+/// Like [`location`], reusing an already-loaded [`crate::place::Places`].
+pub(crate) fn location_in(s: &Shared, key: &str, places: &crate::place::Places) -> Option<PathBuf> {
   // A working folder is in the data directory, phones' too; only where
   // a turn on its thread made it (`turn`), so a node holds what it does
   // not use as records alone.
   if let Some(origin) = workdir_of(key) {
     return Some(s.data.join(crate::node::THREAD_FOLDERS).join(origin)).filter(|d| d.is_dir());
   }
-  let places = s.places();
   if places.folders.project(key).is_some() {
     return None;
   }

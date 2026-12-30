@@ -2713,17 +2713,20 @@ pub(crate) fn spawn_assignment(
   s: &Shared,
   thread: &RecordId,
 ) -> Result<Option<stitch_store::IndexedRecord>> {
+  let assignments = s
+    .state()
+    .index
+    .lock()
+    .expect("index lock")
+    .records_shared(kinds::ASSIGNMENT)?;
   Ok(
-    s.state()
-      .index
-      .lock()
-      .expect("index lock")
-      .records(Some(kinds::ASSIGNMENT))?
-      .into_iter()
+    assignments
+      .iter()
       .find(|a| {
         a.fields.get("thread").and_then(Value::as_str) == Some(thread.as_str())
           && a.fields.get("continue").and_then(Value::as_bool) != Some(true)
-      }),
+      })
+      .cloned(),
   )
 }
 
@@ -3214,24 +3217,20 @@ pub(crate) async fn claim_all(s: &Arc<Shared>) {
   let me = state.node.to_string();
   let mine: Vec<stitch_store::IndexedRecord> = {
     let index = state.index.lock().expect("index lock");
+    let deleted = index.deleted_threads_shared().unwrap_or_default();
     index
-      .records(Some(kinds::ASSIGNMENT))
+      .unclaimed_assignments(&me)
       .unwrap_or_default()
       .into_iter()
       .filter(|a| {
-        // A room's round names the node that runs it apart (`forward_round`).
-        ["node", "host"]
-          .iter()
-          .any(|k| a.fields.get(*k).and_then(Value::as_str) == Some(me.as_str()))
-      })
-      .filter(|a| {
-        // Taken: a thread started for it, or a claim on it.
-        index
-          .sources(kinds::THREAD, "assignment", &a.id, None)
-          .is_ok_and(|t| t.is_empty())
-          && index
-            .sources(kinds::CLAIM, "claims", &a.id, None)
-            .is_ok_and(|c| c.is_empty())
+        // An assignment whose thread was already deleted (e.g. an expired
+        // ephemeral thread whose assignment outlived the purge) can never be
+        // started or reported on.
+        a.fields
+          .get("thread")
+          .and_then(Value::as_str)
+          .and_then(|t| t.parse::<RecordId>().ok())
+          .is_none_or(|t| !deleted.contains(&t))
       })
       .collect()
   };
@@ -3273,6 +3272,14 @@ async fn claim(s: &Arc<Shared>, a: &stitch_store::IndexedRecord) -> Result<()> {
   else {
     return Err(Error::Config("an assignment without its thread".into()));
   };
+  if state
+    .index
+    .lock()
+    .expect("index lock")
+    .is_deleted(&thread)?
+  {
+    return Ok(());
+  }
   if record.field_bool("continue") == Some(true) {
     // A message for a thread here.
     if state
@@ -3618,11 +3625,57 @@ fn give_up_start(first: Timestamp, tries: u32, now: Timestamp) -> bool {
   tries >= START_GIVE_UP_TRIES && !failing.is_negative() && failing.unsigned_abs() >= START_GIVE_UP
 }
 
+/// Serialises and coalesces concurrent [`after_sync`] calls: at most one pass
+/// runs at a time, and callers that arrive while a pass is already running
+/// trigger at most one follow-up pass once it finishes. Re-entrant calls on
+/// the same task (e.g. `claim` -> `scopes::of_record` -> `sync_all` ->
+/// `after_sync`) record a follow-up request and return immediately instead of
+/// self-deadlocking on `gate`.
+#[derive(Default)]
+pub(crate) struct AfterSync {
+  gate: tokio::sync::Mutex<()>,
+  wanted: std::sync::atomic::AtomicU64,
+  done: std::sync::atomic::AtomicU64,
+}
+
+tokio::task_local! {
+  static IN_AFTER_SYNC: Arc<std::sync::atomic::AtomicBool>;
+}
+
 /// After records arrived by sync: memory folds them, approvals waiting
 /// here look again, detached threads cancelled elsewhere stop,
 /// assignments for this node are taken, and reports for threads here are
 /// delivered.
 pub(crate) async fn after_sync(s: &Arc<Shared>) {
+  use std::sync::atomic::{AtomicBool, Ordering};
+  let my = s.after_sync.wanted.fetch_add(1, Ordering::AcqRel) + 1;
+  if IN_AFTER_SYNC
+    .try_with(|reentered| {
+      reentered.store(true, Ordering::Release);
+    })
+    .is_ok()
+  {
+    return;
+  }
+  let _guard = s.after_sync.gate.lock().await;
+  if s.after_sync.done.load(Ordering::Acquire) >= my {
+    return;
+  }
+  let reentered = Arc::new(AtomicBool::new(false));
+  for _ in 0..3 {
+    reentered.store(false, Ordering::Release);
+    let target = s.after_sync.wanted.load(Ordering::Acquire);
+    IN_AFTER_SYNC
+      .scope(reentered.clone(), after_sync_once(s))
+      .await;
+    s.after_sync.done.store(target, Ordering::Release);
+    if !reentered.load(Ordering::Acquire) {
+      break;
+    }
+  }
+}
+
+async fn after_sync_once(s: &Arc<Shared>) {
   // Threads the user deleted elsewhere go first: nothing below sees them.
   crate::delete::honour(s).await;
   // Turns here on threads the user rewound elsewhere since they started.
@@ -4318,14 +4371,19 @@ pub(crate) fn first_lines(text: &str, n: usize) -> String {
 pub(crate) fn listed(s: &Arc<Shared>, me: Option<&RecordId>, all: bool) -> Vec<RecordId> {
   if all {
     let index = s.state().index.lock().expect("index lock");
-    let mut detached: Vec<stitch_store::IndexedRecord> = index
-      .records(Some(kinds::THREAD))
-      .unwrap_or_default()
-      .into_iter()
+    let threads = index.records_shared(kinds::THREAD).unwrap_or_default();
+    let mut rows: Vec<_> = threads
+      .iter()
       .filter(|t| t.fields.get("detached").and_then(Value::as_bool) == Some(true))
+      .map(|t| (t.created, t.id.clone()))
       .collect();
-    let mut rows: Vec<_> = detached.drain(..).map(|t| (t.created, t.id)).collect();
-    for a in index.records(Some(kinds::ASSIGNMENT)).unwrap_or_default() {
+    let mut seen: std::collections::HashSet<RecordId> =
+      rows.iter().map(|(_, id)| id.clone()).collect();
+    for a in index
+      .records_shared(kinds::ASSIGNMENT)
+      .unwrap_or_default()
+      .iter()
+    {
       if a.fields.get("continue").and_then(Value::as_bool) == Some(true) {
         continue;
       }
@@ -4334,17 +4392,18 @@ pub(crate) fn listed(s: &Arc<Shared>, me: Option<&RecordId>, all: bool) -> Vec<R
         .get("thread")
         .and_then(Value::as_str)
         .and_then(|id| id.parse::<RecordId>().ok())
-        && !rows.iter().any(|(_, t)| *t == id)
+        && seen.insert(id.clone())
       {
         rows.push((a.created, id));
       }
     }
     rows.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
     // A compaction chain is one row, its newest thread (design §2.15).
+    let compacted_away = index.compacted_away().unwrap_or_default();
     rows
       .into_iter()
       .map(|(_, id)| id)
-      .filter(|id| index.compacted_into(id).is_none())
+      .filter(|id| !compacted_away.contains(id))
       .collect()
   } else {
     me.map(|me| mine(s, me)).unwrap_or_default()
@@ -7534,6 +7593,85 @@ mod tests {
       "expected B's report: {}",
       waited2.text
     );
+    node.stop().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn claim_all_skips_assignment_for_deleted_thread() {
+    let (_dir, node, s, root) = test_wait_node().await;
+    let remote: NodeName = "gamer".parse().unwrap();
+    let local = s.state().node.clone();
+    let ghost_thread: RecordId = "2026-12-26T165331Z-mac-rvkq".parse().unwrap();
+
+    // Tombstone from an expired ephemeral thread whose assignment survived purge.
+    let _del = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::DELETION, Author::node(local.clone()))
+        .unwrap()
+        .field("reason", "expired")
+        .unwrap()
+        .reference("deletes", Ref::to(ghost_thread.clone()))
+        .unwrap(),
+    );
+    let assignment = publish_for_test(
+      &s,
+      &root,
+      Draft::new(kinds::ASSIGNMENT, Author::node(remote))
+        .unwrap()
+        .field("node", local.as_str())
+        .unwrap()
+        .field("thread", ghost_thread.as_str())
+        .unwrap()
+        .field("goal", "ephemeral task")
+        .unwrap(),
+    );
+
+    claim_all(&s).await;
+    // Also verify `claim()` itself returns Ok(()) cleanly if called directly.
+    let rec = s
+      .state()
+      .index
+      .lock()
+      .unwrap()
+      .record(&assignment)
+      .unwrap()
+      .unwrap();
+    claim(&s, &rec).await.unwrap();
+
+    assert!(
+      s.detached.start_failures.lock().unwrap().is_empty(),
+      "deleted-thread assignment must not record start failures or retry"
+    );
+    assert!(
+      s.detached.claimed.lock().unwrap().is_empty(),
+      "deleted-thread assignment must not be claimed"
+    );
+    node.stop().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn after_sync_reentrant_call_does_not_deadlock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, node, s, _root) = test_wait_node().await;
+    let reentered = Arc::new(AtomicBool::new(false));
+    let s2 = s.clone();
+    // Simulate a call to `after_sync` while already inside `after_sync_once`
+    // (e.g. `claim` -> `scopes::of_record` -> `sync_all` -> `after_sync`).
+    let _guard = s.after_sync.gate.lock().await;
+    tokio::time::timeout(
+      Duration::from_secs(2),
+      IN_AFTER_SYNC.scope(reentered.clone(), async move {
+        after_sync(&s2).await;
+      }),
+    )
+    .await
+    .expect("re-entrant after_sync must not deadlock on gate");
+    assert!(
+      reentered.load(Ordering::Acquire),
+      "re-entrant call must mark follow-up pass needed"
+    );
+    drop(_guard);
     node.stop().await.unwrap();
   }
 }

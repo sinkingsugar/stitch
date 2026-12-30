@@ -601,14 +601,28 @@ pub struct Index {
   fingerprints: HashMap<String, Fingerprint>,
   /// `PRAGMA data_version` at the last `poll_changes`.
   polled: Option<i64>,
-  /// What `records_shared` read, while the index has not changed.
-  kept: std::cell::RefCell<Kept>,
+  /// What `records_shared` and derived lookup tables read, while the index has
+  /// not changed.
+  pub(crate) kept: std::cell::RefCell<Kept>,
 }
 
 #[derive(Default)]
-struct Kept {
-  stamp: Option<(i64, u64)>,
-  kinds: HashMap<String, Arc<Vec<IndexedRecord>>>,
+pub(crate) struct Kept {
+  pub(crate) stamp: Option<(i64, u64)>,
+  pub(crate) kinds: HashMap<String, Arc<Vec<IndexedRecord>>>,
+  pub(crate) set_targets: HashMap<String, Arc<HashSet<RecordId>>>,
+  pub(crate) deleted: Option<Arc<BTreeSet<RecordId>>>,
+}
+
+impl Kept {
+  pub(crate) fn sync(&mut self, stamp: (i64, u64)) {
+    if self.stamp != Some(stamp) {
+      self.stamp = Some(stamp);
+      self.kinds.clear();
+      self.set_targets.clear();
+      self.deleted = None;
+    }
+  }
 }
 
 fn ms(t: Timestamp) -> i64 {
@@ -707,6 +721,7 @@ impl Index {
     // the OS, hundreds of MB a second on a large index. Pages are only
     // held once read, so a small index costs no more.
     conn.execute_batch(&format!("PRAGMA cache_size = -{CACHE_KIB};"))?;
+    conn.set_prepared_statement_cache_capacity(64);
     let version: Option<i64> = conn
       .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
         r.get::<_, String>(0)
@@ -1321,6 +1336,9 @@ impl Index {
     kept.stamp = None;
     kept.kinds.clear();
     kept.kinds.shrink_to_fit();
+    kept.set_targets.clear();
+    kept.set_targets.shrink_to_fit();
+    kept.deleted = None;
     drop(kept);
     let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
   }
@@ -1333,23 +1351,106 @@ impl Index {
   /// past its page cache, so `records` of such a kind reads megabytes each
   /// call however large the cache.
   pub fn records_shared(&self, kind: &str) -> Result<Arc<Vec<IndexedRecord>>> {
-    let stamp = self.stamp()?;
-    let mut kept = self.kept.borrow_mut();
-    if kept.stamp != Some(stamp) {
-      kept.stamp = Some(stamp);
-      kept.kinds.clear();
+    if !self.conn.is_autocommit() {
+      return Ok(Arc::new(self.records(Some(kind))?));
     }
-    if let Some(v) = kept.kinds.get(kind) {
-      return Ok(v.clone());
+    let stamp = self.stamp()?;
+    {
+      let mut kept = self.kept.borrow_mut();
+      kept.sync(stamp);
+      if let Some(v) = kept.kinds.get(kind) {
+        return Ok(v.clone());
+      }
     }
     let v = Arc::new(self.records(Some(kind))?);
+    let mut kept = self.kept.borrow_mut();
+    kept.sync(stamp);
     kept.kinds.insert(kind.to_owned(), v.clone());
     Ok(v)
   }
 
+  /// Target IDs that have at least one `set` record for `field`, cached until
+  /// the index changes: lets bulk list queries skip `current_value` for the
+  /// vast majority of threads that have never had that field set.
+  fn set_targets(&self, field: &str) -> Result<Arc<HashSet<RecordId>>> {
+    let autocommit = self.conn.is_autocommit();
+    let stamp = if autocommit {
+      let s = self.stamp()?;
+      let mut kept = self.kept.borrow_mut();
+      kept.sync(s);
+      if let Some(v) = kept.set_targets.get(field) {
+        return Ok(v.clone());
+      }
+      Some(s)
+    } else {
+      None
+    };
+    let mut st = self.conn.prepare_cached(
+      "SELECT DISTINCT e.dst
+       FROM records r JOIN edges e ON e.src = r.id
+       WHERE r.kind = ?1 AND e.rel = 'target'
+         AND json_extract(r.fields, '$.field') = ?2",
+    )?;
+    let rows = st.query_map(params![kinds::SET, field], |r| r.get::<_, String>(0))?;
+    let set: HashSet<RecordId> = rows
+      .collect::<rusqlite::Result<Vec<_>>>()?
+      .into_iter()
+      .filter_map(|s| s.parse().ok())
+      .collect();
+    let v = Arc::new(set);
+    if let Some(s) = stamp {
+      let mut kept = self.kept.borrow_mut();
+      kept.sync(s);
+      kept.set_targets.insert(field.to_owned(), v.clone());
+    }
+    Ok(v)
+  }
+
+  /// Unclaimed assignments targeting `node` (by `node` or `host`), oldest
+  /// first: excludes any assignment that already has a `thread` (`assignment`
+  /// edge) or `claim` (`claims` edge), and any non-continue, non-room-round
+  /// assignment with a `cancelled` or `failed` `report` (`assignment` edge).
+  pub fn unclaimed_assignments(&self, node: &str) -> Result<Vec<IndexedRecord>> {
+    let mut st = self.conn.prepare_cached(
+      "SELECT a.id, a.repo, a.path, a.kind, a.created, a.node, a.by_user, a.run, a.title, a.fields
+       FROM records a
+       WHERE a.kind = ?1
+         AND (json_extract(a.fields, '$.node') = ?2 OR json_extract(a.fields, '$.host') = ?2)
+         AND NOT EXISTS (
+           SELECT 1 FROM edges e JOIN records t ON t.id = e.src
+           WHERE e.dst = a.id AND e.rel = 'assignment' AND t.kind = ?3
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM edges e JOIN records c ON c.id = e.src
+           WHERE e.dst = a.id AND e.rel = 'claims' AND c.kind = ?4
+         )
+         AND (
+           json_type(a.fields, '$.continue') = 'true'
+           OR json_type(a.fields, '$.room_round') = 'true'
+           OR NOT EXISTS (
+             SELECT 1 FROM edges e JOIN records r ON r.id = e.src
+             WHERE e.dst = a.id AND e.rel = 'assignment' AND r.kind = ?5
+               AND json_extract(r.fields, '$.outcome') IN ('cancelled', 'failed')
+           )
+         )
+       ORDER BY a.created, a.id",
+    )?;
+    let rows = st.query_map(
+      params![
+        kinds::ASSIGNMENT,
+        node,
+        kinds::THREAD,
+        kinds::CLAIM,
+        kinds::REPORT
+      ],
+      row_record,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+  }
+
   /// What moves whenever the index changes: `PRAGMA data_version` (other
   /// connections' commits) and this connection's own changes.
-  fn stamp(&self) -> Result<(i64, u64)> {
+  pub(crate) fn stamp(&self) -> Result<(i64, u64)> {
     Ok((self.data_version()?, self.conn.total_changes()))
   }
 
@@ -1413,7 +1514,7 @@ impl Index {
   }
 
   fn query_edges<P: rusqlite::Params>(&self, sql: &str, p: P) -> Result<Vec<Edge>> {
-    let mut st = self.conn.prepare(sql)?;
+    let mut st = self.conn.prepare_cached(sql)?;
     let rows = st.query_map(p, |r| {
       let sub: String = r.get(3)?;
       let repo: Option<String> = r.get(4)?;
@@ -1478,6 +1579,9 @@ impl Index {
       .collect();
     let counts = |r: &IndexedRecord| !by_user || (r.by_user && r.run.is_none());
     let sets: Vec<&IndexedRecord> = all.iter().filter(|r| counts(r)).collect();
+    if sets.is_empty() {
+      return Ok(None);
+    }
     // What each `set` supersedes. A counted `set` also supersedes what the
     // ones it supersedes that do not count (an agent's, when only the
     // user's count) superseded in turn: the user replacing an agent's
@@ -1488,7 +1592,7 @@ impl Index {
     {
       let mut st = self
         .conn
-        .prepare("SELECT dst FROM edges WHERE src = ?1 AND rel = 'supersedes'")?;
+        .prepare_cached("SELECT dst FROM edges WHERE src = ?1 AND rel = 'supersedes'")?;
       for s in &all {
         let mut dsts = Vec::new();
         for d in st.query_map([s.id.as_str()], |r| r.get::<_, String>(0))? {
@@ -1884,8 +1988,47 @@ impl Index {
   /// newest first.
   pub fn threads(&self) -> Result<Vec<(IndexedRecord, Timestamp)>> {
     let out = self.threads_active()?;
+    let pinned_targets = self.set_targets("pinned")?;
     // Pinned first (a `set` of `pinned`), then the latest.
-    Ok(self.pinned_first(out, |r| self.pinned(&r.id)))
+    Ok(self.pinned_first(out, |r| {
+      pinned_targets.contains(&r.id) && self.pinned(&r.id)
+    }))
+  }
+
+  /// Latest segment timestamp per thread, in one pass.
+  pub fn last_segment_times(&self) -> Result<HashMap<RecordId, Timestamp>> {
+    let mut st = self
+      .conn
+      .prepare_cached("SELECT thread, MAX(created) FROM segments GROUP BY thread")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    let mut out = HashMap::new();
+    for row in rows {
+      let (thread, ts) = row?;
+      if let Ok(id) = thread.parse() {
+        out.insert(id, from_ms(ts));
+      }
+    }
+    Ok(out)
+  }
+
+  /// Threads that have been compacted into a newer thread, in one pass.
+  pub fn compacted_away(&self) -> Result<HashSet<RecordId>> {
+    let mut st = self.conn.prepare_cached(
+      "SELECT DISTINCT e.dst
+       FROM records r JOIN edges e ON e.src = r.id
+       WHERE r.kind = ?1
+         AND json_type(r.fields, '$.compacted') = 'true'
+         AND e.rel = 'continues'
+         AND e.dst != r.id",
+    )?;
+    let rows = st.query_map([kinds::THREAD], |r| r.get::<_, String>(0))?;
+    Ok(
+      rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|s| s.parse().ok())
+        .collect(),
+    )
   }
 
   /// Counts of immutable segments and rewind records by thread. A change
@@ -1907,13 +2050,11 @@ impl Index {
   /// Every thread with its last activity (its newest segment, else its
   /// creation), in no order.
   fn threads_active(&self) -> Result<Vec<(IndexedRecord, Timestamp)>> {
-    let mut out = Vec::new();
-    let mut last_at = self
-      .conn
-      .prepare_cached("SELECT MAX(created) FROM segments WHERE thread = ?1")?;
-    for r in self.records_shared(kinds::THREAD)?.iter() {
-      let last: Option<i64> = last_at.query_row([r.id.as_str()], |row| row.get(0))?;
-      let at = last.map(from_ms).unwrap_or(r.created);
+    let latest = self.last_segment_times()?;
+    let threads = self.records_shared(kinds::THREAD)?;
+    let mut out = Vec::with_capacity(threads.len());
+    for r in threads.iter() {
+      let at = latest.get(&r.id).copied().unwrap_or(r.created);
       out.push((r.clone(), at));
     }
     Ok(out)
@@ -1962,14 +2103,31 @@ impl Index {
       .into_iter()
       .filter(|(r, _)| !compacted_away.contains(&r.id))
       .collect();
+    let pinned_targets = self.set_targets("pinned")?;
     // A thread never compacted is its own chain: its own pin.
     Ok(self.pinned_first(shown, |r| {
+      if pinned_targets.is_empty() {
+        return false;
+      }
       if compactions.contains(&r.id) {
-        self.lineage_pinned(&r.id)
+        self.lineage_pinned_among(&r.id, &pinned_targets)
       } else {
-        self.pinned(&r.id)
+        pinned_targets.contains(&r.id) && self.pinned(&r.id)
       }
     }))
+  }
+
+  fn lineage_pinned_among(&self, thread: &RecordId, candidates: &HashSet<RecordId>) -> bool {
+    self
+      .compaction_lineage(thread)
+      .iter()
+      .filter(|t| candidates.contains(*t))
+      .filter_map(|t| self.current_value(t, "pinned").ok().flatten())
+      .max_by_key(|v| {
+        let at = self.record(&v.record).ok().flatten().map(|r| r.created);
+        (at, v.record.clone())
+      })
+      .is_some_and(|v| v.value.as_bool() == Some(true))
   }
 
   /// The thread a compaction continues: what `r` continues, when it is
@@ -3383,5 +3541,236 @@ mod scanned {
     index.shrink_memory();
     assert!(index.kept.borrow().kinds.is_empty());
     assert!(index.kept.borrow().stamp.is_none());
+  }
+
+  #[test]
+  fn unclaimed_assignments_and_cached_deleted_and_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let root =
+      RecordRoot::init(&dir.path().join("r"), "home".parse().unwrap(), Role::Home).unwrap();
+    let mut index = Index::open_in_memory().unwrap();
+    let gamer: NodeName = "gamer".parse().unwrap();
+    let mac: NodeName = "mac".parse().unwrap();
+
+    // Two threads: t1 (will be pinned, then deleted), t2 (will be compacted into t3).
+    let t1 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::THREAD, Author::user(mac.clone()))
+          .unwrap()
+          .body("# T1"),
+      )
+      .unwrap()
+      .id;
+    let t2 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::THREAD, Author::user(mac.clone()))
+          .unwrap()
+          .body("# T2"),
+      )
+      .unwrap()
+      .id;
+    let t3 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::THREAD, Author::user(mac.clone()))
+          .unwrap()
+          .body("# T3")
+          .field("compacted", true)
+          .unwrap()
+          .reference("continues", Ref::to(t2.clone()))
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    index.refresh(&root).unwrap();
+
+    // Compacted away detects t2 without touching t1 or t3.
+    let away = index.compacted_away().unwrap();
+    assert!(away.contains(&t2));
+    assert!(!away.contains(&t1));
+    assert!(!away.contains(&t3));
+
+    // Pin t2 (ancestor of t3): listed_threads must put t3 first; then explicit
+    // unpin (value = false) on t3 must override the inherited pin.
+    let _pin_t2 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::SET, Author::user(mac.clone()))
+          .unwrap()
+          .field("field", "pinned")
+          .unwrap()
+          .field("value", true)
+          .unwrap()
+          .reference("target", Ref::to(t2.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    index.refresh(&root).unwrap();
+    let listed = index.listed_threads().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].0.id, t3);
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _unpin_t3 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::SET, Author::user(mac.clone()))
+          .unwrap()
+          .field("field", "pinned")
+          .unwrap()
+          .field("value", false)
+          .unwrap()
+          .reference("target", Ref::to(t3.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    index.refresh(&root).unwrap();
+    assert!(!index.lineage_pinned(&t3));
+    // Pin t1 so t1 now sorts before unpinned t3.
+    let _pin_t1 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::SET, Author::user(mac.clone()))
+          .unwrap()
+          .field("field", "pinned")
+          .unwrap()
+          .field("value", true)
+          .unwrap()
+          .reference("target", Ref::to(t1.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    index.refresh(&root).unwrap();
+    let listed = index.listed_threads().unwrap();
+    assert_eq!(listed[0].0.id, t1);
+
+    // Rollback must not poison `Kept`: a deletion queried inside a rolled-back
+    // transaction must not persist after ROLLBACK.
+    index.conn.execute_batch("BEGIN").unwrap();
+    index
+      .conn
+      .execute(
+        "INSERT INTO records(id, repo, path, kind, created, node, by_user, run, title, fields)
+         VALUES ('2026-12-30T000099Z-mac-rb01', 'home', 'records/rb.md', 'deletion', 1, 'mac', 1, NULL, NULL, '{}')",
+        [],
+      )
+      .unwrap();
+    index
+      .conn
+      .execute(
+        "INSERT INTO edges(src, rel, dst, dst_sub, dst_repo, created, derived)
+         VALUES ('2026-12-30T000099Z-mac-rb01', 'deletes', ?1, '', NULL, 1, 0)",
+        [t3.as_str()],
+      )
+      .unwrap();
+    assert!(index.is_deleted(&t3).unwrap());
+    assert!(index.deleted_threads_shared().unwrap().contains(&t3));
+    index.conn.execute_batch("ROLLBACK").unwrap();
+    assert!(!index.is_deleted(&t3).unwrap());
+    assert!(!index.deleted_threads_shared().unwrap().contains(&t3));
+
+    // Deleted cache starts empty, then reflects an expiry deletion tombstone.
+    assert!(!index.is_deleted(&t1).unwrap());
+    let _del_t1 = root
+      .publish(
+        &mac,
+        Draft::new(kinds::DELETION, Author::node(mac.clone()))
+          .unwrap()
+          .field("reason", "expired")
+          .unwrap()
+          .reference("deletes", Ref::to(t1.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    index.refresh(&root).unwrap();
+    assert!(index.is_deleted(&t1).unwrap());
+    assert!(!index.is_deleted(&t3).unwrap());
+
+    // Unclaimed assignments: keep live pending + continue + room_round, exclude
+    // those with a thread, claim, or cancelled/failed report.
+    let pending = root
+      .publish(
+        &gamer,
+        Draft::new(kinds::ASSIGNMENT, Author::node(gamer.clone()))
+          .unwrap()
+          .field("node", "mac")
+          .unwrap()
+          .field("thread", "2026-12-30T000001Z-mac-aaaa")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    let claimed = root
+      .publish(
+        &gamer,
+        Draft::new(kinds::ASSIGNMENT, Author::node(gamer.clone()))
+          .unwrap()
+          .field("node", "mac")
+          .unwrap()
+          .field("thread", "2026-12-30T000002Z-mac-bbbb")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    let _claim = root
+      .publish(
+        &mac,
+        Draft::new(kinds::CLAIM, Author::node(mac.clone()))
+          .unwrap()
+          .reference("claims", Ref::to(claimed.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    let cancelled = root
+      .publish(
+        &gamer,
+        Draft::new(kinds::ASSIGNMENT, Author::node(gamer.clone()))
+          .unwrap()
+          .field("node", "mac")
+          .unwrap()
+          .field("thread", "2026-12-30T000003Z-mac-cccc")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    let _cancel_rep = root
+      .publish(
+        &gamer,
+        Draft::new(kinds::REPORT, Author::node(gamer.clone()))
+          .unwrap()
+          .field("outcome", "cancelled")
+          .unwrap()
+          .reference("assignment", Ref::to(cancelled.clone()))
+          .unwrap(),
+      )
+      .unwrap();
+    let other_node = root
+      .publish(
+        &gamer,
+        Draft::new(kinds::ASSIGNMENT, Author::node(gamer.clone()))
+          .unwrap()
+          .field("node", "beast")
+          .unwrap()
+          .field("thread", "2026-12-30T000004Z-beast-dddd")
+          .unwrap(),
+      )
+      .unwrap()
+      .id;
+    index.refresh(&root).unwrap();
+
+    let unclaimed: Vec<RecordId> = index
+      .unclaimed_assignments("mac")
+      .unwrap()
+      .into_iter()
+      .map(|r| r.id)
+      .collect();
+    assert_eq!(unclaimed, vec![pending]);
+    assert!(!unclaimed.contains(&other_node));
+
+    index.shrink_memory();
+    assert!(index.kept.borrow().set_targets.is_empty());
+    assert!(index.kept.borrow().deleted.is_none());
   }
 }

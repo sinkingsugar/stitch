@@ -356,16 +356,22 @@ fn is_conversation(r: &stitch_store::IndexedRecord) -> bool {
 /// The conversations that moved within the window, as facts.
 pub(crate) fn conversations(s: &Arc<Shared>) -> Vec<Convo> {
   let now = Timestamp::now();
-  let records: Vec<stitch_store::IndexedRecord> = {
+  let (records, in_rooms) = {
     let index = s.state().index.lock().expect("index lock");
-    index
-      .records(Some(kinds::THREAD))
+    let latest = index.last_segment_times().unwrap_or_default();
+    let records: Vec<(stitch_store::IndexedRecord, Timestamp)> = index
+      .records_shared(kinds::THREAD)
       .unwrap_or_default()
-      .into_iter()
-      .filter(is_conversation)
-      .collect()
+      .iter()
+      .filter(|r| is_conversation(r))
+      .filter_map(|r| {
+        let last = *latest.get(&r.id)?;
+        (now.duration_since(last) <= WINDOW).then(|| (r.clone(), last))
+      })
+      .collect();
+    let in_rooms = crate::rooms::rostered(&index);
+    (records, in_rooms)
   };
-  let in_rooms = crate::rooms::rostered(&s.state().index.lock().expect("index lock"));
   let running: std::collections::HashSet<String> = s
     .detached
     .steers
@@ -375,16 +381,10 @@ pub(crate) fn conversations(s: &Arc<Shared>) -> Vec<Convo> {
     .cloned()
     .collect();
   let mut out = Vec::new();
-  for r in records {
-    let (last, title, opened, judged, dismissed, runner, auto) = {
+  for (r, last) in records {
+    let (title, opened, judged, dismissed, runner, auto) = {
       let index = s.state().index.lock().expect("index lock");
       if crate::meta::thread_ttl(&index, &r.id).is_some() {
-        continue;
-      }
-      let Some(last) = index.last_segment_at(&r.id).ok().flatten() else {
-        continue;
-      };
-      if now.duration_since(last) > WINDOW {
         continue;
       }
       let value = |field: &str| {
@@ -414,7 +414,6 @@ pub(crate) fn conversations(s: &Arc<Shared>) -> Vec<Convo> {
         })
       });
       (
-        last,
         index.title(&r.id).ok().flatten().unwrap_or_default(),
         user_value(OPENED).as_ref().and_then(stamp_of),
         judged,
