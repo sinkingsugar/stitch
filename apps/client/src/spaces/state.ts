@@ -46,14 +46,43 @@ export const listErrors = signal<Record<string, string>>({});
 export const sectionOpen = signal<boolean | null>(stored<boolean | null>("stitch.spaces", null));
 export const setSectionOpen = (v: boolean) => { sectionOpen.value = v; store("stitch.spaces", v); };
 
-export async function readSpaces(): Promise<void> {
+let listingSpaces: Promise<void> | null = null;
+let listedAt = 0;
+/** The list of spaces, one read of it at a time (`fresh` as `readList`'s). */
+export async function readSpaces(fresh = false): Promise<void> {
   if (!available.peek()) return;
-  try {
-    spaces.value = await ask<SpaceLine[]>("list");
-    spacesError.value = null;
-  } catch (e) {
-    spacesError.value = why(e);
-  }
+  if (fresh) await listingSpaces;
+  listingSpaces ??= (async () => {
+    listedAt = Date.now();
+    try {
+      spaces.value = await ask<SpaceLine[]>("list");
+      spacesError.value = null;
+    } catch (e) {
+      spacesError.value = why(e);
+    } finally {
+      listingSpaces = null;
+    }
+  })();
+  return listingSpaces;
+}
+
+/** The one timer that looks for spaces made or joined elsewhere: `ms` after the
+ * last read, whoever asked for it, while the page is seen. */
+export function watchSpaces(ms = 30_000): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const tick = () => {
+    clearTimeout(timer);
+    const seen = typeof document === "undefined" || !document.hidden;
+    if (seen && Date.now() - listedAt >= ms) void readSpaces();
+    const left = listedAt + ms - Date.now();
+    timer = setTimeout(tick, left > 0 ? left : ms);
+  };
+  tick();
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", tick);
+  return () => {
+    clearTimeout(timer);
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", tick);
+  };
 }
 
 const listing = new Map<string, Promise<void>>();
@@ -80,9 +109,14 @@ export async function readList(space: string, fresh = false): Promise<void> {
   return p;
 }
 
-export async function readAll(fresh = false): Promise<void> {
-  await readSpaces();
+/** The conversations of every space already listed. */
+export async function readLists(fresh = false): Promise<void> {
   await Promise.all((spaces.peek() ?? []).map((s) => readList(s.id, fresh)));
+}
+
+export async function readAll(fresh = false): Promise<void> {
+  await readSpaces(fresh);
+  await readLists(fresh);
 }
 
 /** Calls `f` every `ms` while the page is seen, and when it is seen again. */
