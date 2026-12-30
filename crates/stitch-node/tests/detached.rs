@@ -1888,6 +1888,15 @@ async fn a_plain_chat_cut_in_a_command_keeps_the_step() {
   let mut c = Client::connect(&data).await.unwrap();
   tokio::time::sleep(Duration::from_secs(3)).await;
   assert_eq!(sent.lock().unwrap().len(), 1, "it waits for the user");
+  // The client's transcript says why the reply stops there (issue 2k78).
+  let entries = shown(&mut c, &thread).await;
+  let note = entries.last().unwrap();
+  assert_eq!(note["kind"], "note", "{entries:?}");
+  assert_eq!(note["suspended"], true, "{note}");
+  assert!(
+    note["text"].as_str().unwrap().contains("restarted"),
+    "{note}"
+  );
   c.chat(&typed(Some(&thread), "Go on"), |_| None)
     .await
     .unwrap();
@@ -1898,6 +1907,112 @@ async fn a_plain_chat_cut_in_a_command_keeps_the_step() {
     "{next}"
   );
   assert_eq!(lines_of(&runs).len(), 1, "not run again");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// A thread's transcript entries, as the user's client reads them.
+async fn shown(c: &mut Client, thread: &str) -> Vec<Value> {
+  let read = Request::Transcript {
+    thread: thread.into(),
+    after: None,
+    before: None,
+    tail: None,
+  };
+  let Reply::Lines(l) = c.request(&read).await.unwrap() else {
+    panic!()
+  };
+  let mut v: Value = serde_json::from_str(&l[0]).unwrap();
+  serde_json::from_value(v["entries"].take()).unwrap()
+}
+
+/// What a message typed in a client into a plain chat of this node begins
+/// (`Send { interject: true }` with no turn running) is not resumed by the
+/// next start either: cut by a stop, its transcript says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_a_send_began_on_a_plain_chat_has_the_note_after_a_stop() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, sent) = serve(vec![answer("Hello."), HANG.into(), answer("Unasked.")]).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup_allowing(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::ChatDone { thread, .. } = c.chat(&typed(None, "Hi"), |_| None).await.unwrap() else {
+    panic!()
+  };
+  c.request(&Request::Send {
+    thread: thread.clone(),
+    text: "TYPED-SENT".into(),
+    from: None,
+    keep: false,
+    interject: true,
+    scopes: Vec::new(),
+  })
+  .await
+  .unwrap();
+  until("its model call", || {
+    (sent.lock().unwrap().len() == 2).then_some(())
+  })
+  .await;
+  let restart_it = node.restart_when_idle_noticing(Duration::from_secs(3), Duration::from_secs(1));
+  restart_it("build new installed".into());
+  tokio::time::timeout(Duration::from_secs(20), node.wait_restart())
+    .await
+    .expect("it stopped, cutting the turn")
+    .unwrap()
+    .expect("a restart");
+
+  let node = restart(&data).await;
+  let mut c = Client::connect(&data).await.unwrap();
+  tokio::time::sleep(Duration::from_secs(3)).await;
+  assert_eq!(sent.lock().unwrap().len(), 2, "it does not go on by itself");
+  let entries = shown(&mut c, &thread).await;
+  let [.., message, note] = &entries[..] else {
+    panic!("{entries:?}")
+  };
+  assert_eq!(message["text"], "TYPED-SENT", "{entries:?}");
+  assert_eq!(note["suspended"], true, "{entries:?}");
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
+/// A stop of the user's own needs no note: they know why it ends there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_the_user_stopped_has_no_note_in_its_transcript() {
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (base, sent) = serve(vec![answer("Hello."), HANG.into()]).await;
+  let (data, home) = (d.join("data"), d.join("home"));
+  setup_allowing(&data, &home, &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let Reply::ChatDone { thread, .. } = c.chat(&typed(None, "Hi"), |_| None).await.unwrap() else {
+    panic!()
+  };
+  let message = typed(Some(&thread), "TYPED-STOPPED");
+  let chatting = tokio::spawn(async move { c.chat(&message, |_| None).await });
+  until("its model call", || {
+    (sent.lock().unwrap().len() == 2).then_some(())
+  })
+  .await;
+  let mut c = Client::connect(&data).await.unwrap();
+  c.request(&Request::Cancel {
+    thread: thread.clone(),
+  })
+  .await
+  .unwrap();
+  let Reply::ChatDone { stop, .. } = chatting.await.unwrap().unwrap() else {
+    panic!()
+  };
+  assert_eq!(stop, "interrupted");
+  let entries = shown(&mut c, &thread).await;
+  assert_eq!(
+    entries.last().unwrap()["text"],
+    "TYPED-STOPPED",
+    "{entries:?}"
+  );
+  assert!(entries.iter().all(|e| e["kind"] != "note"), "{entries:?}");
   c.request(&Request::Stop).await.unwrap();
   node.wait().await.unwrap();
 }

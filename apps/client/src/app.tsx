@@ -33,6 +33,7 @@ import { CallOverlay, openCall } from "./asr/CallOverlay";
 import { alwaysTitle, grantOf } from "./approval";
 import { Decline } from "./Decline";
 import * as O from "./transcript/outbox";
+import { offersContinue } from "./transcript/suspended";
 import { attention, questions } from "./home/state";
 import { loadRunners, runners, unreached } from "./runs/state";
 import * as Nav from "./nav";
@@ -340,6 +341,16 @@ function Working({ t }: { t: ThreadItem }) {
   );
 }
 
+/** Under the note of a cut turn: goes on with it, as a message typed. */
+function ContinueTurn({ thread }: { thread: string }) {
+  const [busy, setBusy] = useState(false);
+  const go = () => {
+    setBusy(true);
+    void S.send("Continue", [], false, [], thread).finally(() => setBusy(false));
+  };
+  return <div class="continue-turn"><button class="primary" disabled={busy} onClick={go}>Continue</button></div>;
+}
+
 function ThreadView() {
   const t = S.current.value;
   const box = useRef<HTMLDivElement>(null);
@@ -410,6 +421,11 @@ function ThreadView() {
   const blocks = replyBlocks(items, !!S.turn.value || !!S.turnStatus.value?.running || t.state === "working");
   // Action buttons (step 2): the latest set live, whatever runs.
   const sets = actionBlocks(items);
+  const goOn = offersContinue(items, {
+    running: !!S.turn.value || !!S.turnStatus.value?.running || !!S.turnStatus.value?.queued || t.state === "working",
+    canSend: !readOnly.value && !S.latest.value,
+    room: !!t.room || !!S.room.value,
+  });
   return (
     <main>
       <header>
@@ -438,6 +454,7 @@ function ThreadView() {
           const call = e.kind === "tool" && (!!e.replies?.length || (!!e.actions?.length && e.result?.ok !== false));
           return <Fragment key={keys[i]}>{stamp && <div class="tstamp" title={stamp.full}><span>{stamp.label}</span></div>}{!call && <Row e={e} />}{a && <Actions b={a} thread={t.id} />}{b && <Replies b={b} onPick={(text) => void S.send(text)} />}</Fragment>;
         })}
+        {goOn && <ContinueTurn key={t.id} thread={t.id} />}
         <Working t={t} />
       </div>
       <Approval t={t} />
