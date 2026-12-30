@@ -483,9 +483,16 @@ struct Discovered {
 
 /// First pass: walks `raw_path`, validates `MAX_FILES` and filenames, and
 /// gathers sizes/modes without copying any bytes.
-fn discover_local(raw_path: &str, cwd: Option<&Path>, cancel: &AtomicBool) -> Result<Discovered> {
+fn discover_local(
+  raw_path: &str,
+  cwd: Option<&Path>,
+  cancel: &AtomicBool,
+  kept: &crate::kept::Kept,
+) -> Result<Discovered> {
   check_cancelled(cancel)?;
   let path = resolve_local_path(raw_path, cwd)?;
+  // Nothing kept from who asks is read: not by its path nor through a link.
+  kept.check(&path).map_err(Error::Config)?;
   let meta = fs::metadata(&path)
     .map_err(|e| Error::Config(format!("cannot read source `{}`: {e}", path.display())))?;
   let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -536,6 +543,7 @@ fn discover_local(raw_path: &str, cwd: Option<&Path>, cancel: &AtomicBool) -> Re
     &mut total_bytes,
     &mut skipped_symlinks,
     &mut skipped_special,
+    kept,
   )?;
   files.sort_by(|a, b| a.rel.cmp(&b.rel));
   empty_dirs.sort();
@@ -561,6 +569,7 @@ fn walk_discover(
   total_bytes: &mut u64,
   skipped_symlinks: &mut usize,
   skipped_special: &mut usize,
+  kept: &crate::kept::Kept,
 ) -> Result<()> {
   check_cancelled(cancel)?;
   let mut items: Vec<_> = fs::read_dir(dir)
@@ -585,6 +594,11 @@ fn walk_discover(
       )));
     }
     let full = item.path();
+    // What is kept from who asks is left out, with what is under it.
+    if kept.refuses(&full).is_some() {
+      *skipped_special += 1;
+      continue;
+    }
     let meta = fs::symlink_metadata(&full).map_err(Error::io(full.display().to_string()))?;
     let ft = meta.file_type();
     if ft.is_symlink() {
@@ -607,6 +621,7 @@ fn walk_discover(
         total_bytes,
         skipped_symlinks,
         skipped_special,
+        kept,
       )?;
     } else if ft.is_file() {
       has_kept_child = true;
@@ -633,10 +648,38 @@ fn walk_discover(
   Ok(())
 }
 
+/// Refuses a destination that is kept from who asks: its root, or a file
+/// written under it.
+fn check_dest<'a>(
+  kept: &crate::kept::Kept,
+  root: &Path,
+  targets: impl Iterator<Item = &'a Path>,
+) -> Result<()> {
+  kept.check(root).map_err(Error::Config)?;
+  for t in targets {
+    kept.check(t).map_err(Error::Config)?;
+  }
+  Ok(())
+}
+
+/// A source file as it was hashed: its hash, its size, and which file the
+/// descriptor read was (`stitch_net::file_identity`).
+type Hashed = (BlobHash, u64, Option<(u64, u64)>);
+
 /// Computes the blake3 hash and byte size of `src_path` in place without
 /// copying any bytes to `<data>/transfers`, checking `cancel` between chunks.
-fn hash_file_in_place(src_path: &Path, cancel: &AtomicBool) -> Result<(BlobHash, u64)> {
-  let mut src = fs::File::open(src_path).map_err(Error::io(src_path.display().to_string()))?;
+fn hash_file_in_place(
+  src_path: &Path,
+  cancel: &AtomicBool,
+  kept: &crate::kept::Kept,
+) -> Result<Hashed> {
+  // Judged as it is opened: a link put there since the walk opens nothing.
+  let mut src = kept
+    .open(src_path)
+    .map_err(Error::io(src_path.display().to_string()))?;
+  // Which file this is, from the descriptor that is hashed: what is
+  // registered to be served is this file, whatever its path names later.
+  let identity = stitch_net::file_identity(&src);
   let mut hasher = blake3::Hasher::new();
   let mut buf = vec![0u8; COPY_CHUNK];
   let mut size = 0u64;
@@ -651,7 +694,7 @@ fn hash_file_in_place(src_path: &Path, cancel: &AtomicBool) -> Result<(BlobHash,
     hasher.update(&buf[..n]);
     size = size.saturating_add(n as u64);
   }
-  Ok((BlobHash(hasher.finalize()), size))
+  Ok((BlobHash(hasher.finalize()), size, identity))
 }
 
 /// Walks `raw_path` on this machine, hashes every source file in place (zero
@@ -662,17 +705,19 @@ pub(crate) fn stage_local(
   raw_path: &str,
   cwd: Option<&Path>,
   cancel: &AtomicBool,
+  kept: &crate::kept::Kept,
 ) -> Result<(TransferManifest, PathBuf)> {
-  let disc = discover_local(raw_path, cwd, cancel)?;
+  let disc = discover_local(raw_path, cwd, cancel, kept)?;
   let mut entries = Vec::with_capacity(disc.files.len());
   let mut staged_hashes = Vec::new();
-  let mut source_map: HashMap<[u8; 32], PathBuf> = HashMap::with_capacity(disc.files.len());
+  let mut source_map: HashMap<[u8; 32], stitch_net::TransferSource> =
+    HashMap::with_capacity(disc.files.len());
   let mut total_bytes = 0u64;
   for f in disc.files {
-    let (hash, size) = hash_file_in_place(&f.full, cancel)?;
+    let (hash, size, identity) = hash_file_in_place(&f.full, cancel, kept)?;
     let bytes = *hash.0.as_bytes();
     if let std::collections::hash_map::Entry::Vacant(slot) = source_map.entry(bytes) {
-      slot.insert(f.full);
+      slot.insert((f.full, identity));
       staged_hashes.push(bytes);
     }
     total_bytes = total_bytes.saturating_add(size);
@@ -685,7 +730,7 @@ pub(crate) fn stage_local(
       mode: f.mode,
     });
   }
-  let lease_id = sources.register(source_map);
+  let lease_id = sources.register_hashed(source_map);
   Ok((
     TransferManifest {
       is_dir: disc.is_dir,
@@ -791,14 +836,17 @@ fn dest_is_case_insensitive() -> bool {
 
 /// Returns true if `path` is a regular file whose size and blake3 hash match
 /// `entry`.
-fn file_matches_entry(path: &Path, entry: &TransferEntry) -> bool {
+///
+/// Read through `kept`: a destination kept from who asks is not hashed
+/// for them (the answer would say whether it holds bytes they name).
+fn file_matches_entry(path: &Path, entry: &TransferEntry, kept: &crate::kept::Kept) -> bool {
   let Ok(meta) = fs::symlink_metadata(path) else {
     return false;
   };
   if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != entry.size {
     return false;
   }
-  let Ok(file) = fs::File::open(path) else {
+  let Ok(file) = kept.open(path) else {
     return false;
   };
   let mut hasher = blake3::Hasher::new();
@@ -821,6 +869,7 @@ fn plan_dest<'a>(
   raw_dest: &str,
   cwd: Option<&Path>,
   overwrite: bool,
+  kept: &crate::kept::Kept,
 ) -> Result<DestPlan<'a>> {
   plan_dest_with_case(
     manifest,
@@ -828,6 +877,7 @@ fn plan_dest<'a>(
     cwd,
     overwrite,
     dest_is_case_insensitive(),
+    kept,
   )
 }
 
@@ -837,6 +887,7 @@ fn plan_dest_with_case<'a>(
   cwd: Option<&Path>,
   overwrite: bool,
   case_insensitive: bool,
+  kept: &crate::kept::Kept,
 ) -> Result<DestPlan<'a>> {
   if !valid_name(&manifest.name) {
     return Err(Error::Config(format!(
@@ -938,7 +989,9 @@ fn plan_dest_with_case<'a>(
     }
     for &idx in &existing_indices {
       let (target, entry) = &targets[idx];
-      if !file_matches_entry(target, entry) {
+      // Refused before it is compared: nothing kept is read to plan.
+      kept.check(target).map_err(Error::Config)?;
+      if !file_matches_entry(target, entry, kept) {
         return Err(Error::Config(format!(
           "destination `{}` already exists (pass `--force` / `overwrite: true` to replace)",
           target.display()
@@ -1231,7 +1284,13 @@ fn materialize_local(
     empty_dirs,
     already_present,
     ..
-  } = plan_dest(manifest, raw_dest, cwd, overwrite)?;
+  } = plan_dest(
+    manifest,
+    raw_dest,
+    cwd,
+    overwrite,
+    &crate::kept::Kept::default(),
+  )?;
   let needed: u64 = targets
     .iter()
     .filter(|(_, e)| !already_present.contains(&e.path))
@@ -1281,8 +1340,9 @@ fn copy_local_direct(
   cwd: Option<&Path>,
   overwrite: bool,
   cancel: &AtomicBool,
+  kept: &crate::kept::Kept,
 ) -> Result<(PathBuf, PathBuf, usize, u64, usize, usize)> {
-  let disc = discover_local(raw_src, cwd, cancel)?;
+  let disc = discover_local(raw_src, cwd, cancel, kept)?;
   let fake_manifest = TransferManifest {
     is_dir: disc.is_dir,
     name: disc.name.clone(),
@@ -1310,7 +1370,8 @@ fn copy_local_direct(
     empty_dirs,
     already_present,
     ..
-  } = plan_dest(&fake_manifest, raw_dest, cwd, overwrite)?;
+  } = plan_dest(&fake_manifest, raw_dest, cwd, overwrite, kept)?;
+  check_dest(kept, &root, targets.iter().map(|(t, _)| t.as_path()))?;
   let needed: u64 = targets
     .iter()
     .filter(|(_, e)| !already_present.contains(&e.path))
@@ -1333,7 +1394,9 @@ fn copy_local_direct(
     if let Err(e) = ensure_safe_parent(&root, target) {
       return Err(partial_error(e, written_count, targets.len(), &root));
     }
-    let src = match fs::File::open(&src_file.full) {
+    // Judged as it is opened: a link put there since the walk opens
+    // nothing kept.
+    let src = match kept.open(&src_file.full) {
       Ok(f) => f,
       Err(e) => {
         return Err(partial_error(
@@ -1475,6 +1538,7 @@ fn staged_file_is_complete(
   path: &Path,
   entry: &TransferEntry,
   cached: Option<&StagedFileMeta>,
+  kept: &crate::kept::Kept,
 ) -> bool {
   let Ok(meta) = fs::symlink_metadata(path) else {
     return false;
@@ -1491,7 +1555,7 @@ fn staged_file_is_complete(
   {
     return true;
   }
-  file_matches_entry(path, entry)
+  file_matches_entry(path, entry, kept)
 }
 
 async fn sleep_cancellable(dur: Duration, cancel: &AtomicBool) -> Result<()> {
@@ -1582,6 +1646,7 @@ async fn fetch_blob_with_retries(
 /// dir for directories, partial file beside target for single files), checks
 /// free disk space up front, retries transient failures while keeping completed
 /// files, and atomically commits to the final destination path.
+#[allow(clippy::too_many_arguments)]
 async fn receive_to_dest(
   s: &Arc<Shared>,
   source_peer: &str,
@@ -1590,16 +1655,21 @@ async fn receive_to_dest(
   cwd: Option<&Path>,
   overwrite: bool,
   cancel: &Arc<AtomicBool>,
+  kept: &crate::kept::Kept,
 ) -> Result<(PathBuf, usize, u64)> {
   check_cancelled(cancel)?;
+  let kept = kept.clone();
+  let kept2 = kept.clone();
+  let kept3 = kept.clone();
   // 1) Plan destination off the async runtime.
   let (root, already_present, resuming_partial_dest) = {
     let m = manifest.clone();
     let d = raw_dest.to_owned();
     let c = cwd.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
-      plan_dest(&m, &d, c.as_deref(), overwrite)
-        .map(|p| (p.root, p.already_present, p.resuming_partial_dest))
+      let p = plan_dest(&m, &d, c.as_deref(), overwrite, &kept)?;
+      check_dest(&kept, &p.root, p.files.iter().map(|(t, _)| t.as_path()))?;
+      Ok::<_, Error>((p.root, p.already_present, p.resuming_partial_dest))
     })
     .await
     .map_err(|e| Error::Config(e.to_string()))??
@@ -1630,7 +1700,7 @@ async fn receive_to_dest(
             continue;
           }
           let staged_file = rel_to_path(&st_path, &entry.path);
-          if staged_file_is_complete(&staged_file, entry, state_map.get(&entry.path)) {
+          if staged_file_is_complete(&staged_file, entry, state_map.get(&entry.path), &kept3) {
             staged_done.insert(entry.path.clone());
           } else {
             let part = part_path_in_staging(&st_path, &entry.path);
@@ -1847,7 +1917,12 @@ async fn receive_to_dest(
   let cancel2 = cancel.clone();
   let committed = tokio::task::spawn_blocking(move || -> Result<(PathBuf, usize, u64)> {
     check_cancelled(&cancel2)?;
-    let plan = plan_dest(&m, &d, c.as_deref(), overwrite)?;
+    let plan = plan_dest(&m, &d, c.as_deref(), overwrite, &kept2)?;
+    check_dest(
+      &kept2,
+      &plan.root,
+      plan.files.iter().map(|(t, _)| t.as_path()),
+    )?;
     let _ = resuming_partial_dest;
     if !m.is_dir {
       let (target, entry) = &plan.files[0];
@@ -2094,8 +2169,9 @@ pub(crate) async fn answer_stage(
   let (_guard, cancel) = CancelGuard::new();
   let s2 = s.clone();
   let raw = path.to_owned();
+  let kept = kept_from(s, caller);
   match tokio::task::spawn_blocking(move || {
-    stage_local(s2.state().transfer_sources(), &raw, None, &cancel)
+    stage_local(s2.state().transfer_sources(), &raw, None, &cancel, &kept)
   })
   .await
   {
@@ -2110,6 +2186,16 @@ pub(crate) async fn answer_stage(
     },
     Ok(Err(e)) => Reply::Error(e.to_string()),
     Err(e) => Reply::Error(e.to_string()),
+  }
+}
+
+/// What a transfer asked by a thread on another node neither reads nor
+/// writes here: this node's own secrets, whatever that thread's sandbox
+/// is there. The user's own `stitch cp` (no caller) is the user's.
+fn kept_from(s: &Shared, caller: Option<&TransferCaller>) -> crate::kept::Kept {
+  match caller {
+    Some(_) => crate::kept::Kept::secrets(&s.data),
+    None => crate::kept::Kept::default(),
   }
 }
 
@@ -2132,8 +2218,16 @@ pub(crate) async fn answer_receive(
   // and conflicts fail before any approval or blob fetch.
   let manifest_check = manifest.clone();
   let dest_check = dest.to_owned();
+  let kept = kept_from(s, caller);
+  let kept_check = kept.clone();
   let planned_root = match tokio::task::spawn_blocking(move || {
-    plan_dest(&manifest_check, &dest_check, None, overwrite).map(|p| p.root)
+    let p = plan_dest(&manifest_check, &dest_check, None, overwrite, &kept_check)?;
+    check_dest(
+      &kept_check,
+      &p.root,
+      p.files.iter().map(|(t, _)| t.as_path()),
+    )?;
+    Ok::<_, Error>(p.root)
   })
   .await
   {
@@ -2156,7 +2250,18 @@ pub(crate) async fn answer_receive(
   let (_cancel_guard, cancel) = CancelGuard::new();
   let skipped_symlinks = manifest.skipped_symlinks;
   let skipped_special = manifest.skipped_special;
-  match receive_to_dest(s, source_node, &manifest, dest, None, overwrite, &cancel).await {
+  match receive_to_dest(
+    s,
+    source_node,
+    &manifest,
+    dest,
+    None,
+    overwrite,
+    &cancel,
+    &kept,
+  )
+  .await
+  {
     Ok((written_path, files, bytes)) => {
       let info = TransferResult {
         from_node: source_node.to_owned(),
@@ -2246,8 +2351,10 @@ pub(crate) async fn run(
   cwd: Option<&Path>,
   overwrite: bool,
   caller: Option<TransferCaller>,
+  kept: &crate::kept::Kept,
 ) -> Result<TransferResult> {
   let me = s.state().node.to_string();
+  let kept = kept.clone();
   let src = parse_endpoint(from, &me)?;
   let dst = parse_endpoint(to, &me)?;
   match (src, dst) {
@@ -2256,7 +2363,14 @@ pub(crate) async fn run(
       let cwd = cwd.map(Path::to_path_buf);
       let (from_path, to_path, files, bytes, skipped_symlinks, skipped_special) =
         tokio::task::spawn_blocking(move || {
-          copy_local_direct(&src_path, &dst_path, cwd.as_deref(), overwrite, &cancel)
+          copy_local_direct(
+            &src_path,
+            &dst_path,
+            cwd.as_deref(),
+            overwrite,
+            &cancel,
+            &kept,
+          )
         })
         .await
         .map_err(|e| Error::Config(e.to_string()))??;
@@ -2287,6 +2401,7 @@ pub(crate) async fn run(
           &src_path,
           cwd.as_deref(),
           &cancel,
+          &kept,
         )
       })
       .await
@@ -2347,7 +2462,10 @@ pub(crate) async fn run(
       let (_cancel_guard, cancel) = CancelGuard::new();
       let skipped_symlinks = manifest.skipped_symlinks;
       let skipped_special = manifest.skipped_special;
-      let res = receive_to_dest(s, &node, &manifest, &dst_path, cwd, overwrite, &cancel).await;
+      let res = receive_to_dest(
+        s, &node, &manifest, &dst_path, cwd, overwrite, &cancel, &kept,
+      )
+      .await;
       cleanup_remote_lease(s, &node, lease_id, staged_hashes).await;
       let (written_path, files, bytes) = res?;
       Ok(TransferResult {
@@ -2504,6 +2622,7 @@ fn format_endpoint_for_approval(spec: &str, me: &str, cwd: Option<&Path>) -> Str
 /// Runs the `transfer` agent tool with approval and mode checks.
 /// `strict_yolo` is true only in `"allow"` mode (not `"auto"`): auto mode
 /// asks the user since there is no hazard guard for cross-node transfers.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn tool(
   s: &Arc<Shared>,
   thread: &RecordId,
@@ -2512,6 +2631,7 @@ pub(crate) async fn tool(
   fixer: bool,
   cwd: Option<&Path>,
   input: Value,
+  kept: &crate::kept::Kept,
 ) -> Result<String> {
   if fixer {
     return Err(Error::Config(
@@ -2557,7 +2677,16 @@ pub(crate) async fn tool(
     thread: thread.to_string(),
     repo: root.repo().to_string(),
   };
-  let res = run(s, &args.from, &args.to, cwd, args.overwrite, Some(caller)).await?;
+  let res = run(
+    s,
+    &args.from,
+    &args.to,
+    cwd,
+    args.overwrite,
+    Some(caller),
+    kept,
+  )
+  .await?;
   Ok(res.summary())
 }
 
@@ -2613,7 +2742,14 @@ mod tests {
     let cancel = AtomicBool::new(false);
 
     // Stage directory in place: registers lease with ZERO bytes copied to `blobs`.
-    let (manifest, _) = stage_local(&sources, src_dir.to_str().unwrap(), None, &cancel).unwrap();
+    let (manifest, _) = stage_local(
+      &sources,
+      src_dir.to_str().unwrap(),
+      None,
+      &cancel,
+      &Default::default(),
+    )
+    .unwrap();
     assert!(manifest.is_dir);
     assert_eq!(manifest.name, "src_assets");
     assert_eq!(manifest.entries.len(), 2);
@@ -2667,7 +2803,14 @@ mod tests {
       let exec_src = tmp.path().join("exec.sh");
       fs::write(&exec_src, "#!/bin/sh\n").unwrap();
       fs::set_permissions(&exec_src, fs::Permissions::from_mode(0o755)).unwrap();
-      let (m_exec, _) = stage_local(&sources, exec_src.to_str().unwrap(), None, &cancel).unwrap();
+      let (m_exec, _) = stage_local(
+        &sources,
+        exec_src.to_str().unwrap(),
+        None,
+        &cancel,
+        &Default::default(),
+      )
+      .unwrap();
       blobs.put_file(&exec_src).unwrap();
 
       let secret_dst = dst.join("sub/secret.key");
@@ -2783,7 +2926,14 @@ mod tests {
     fs::write(src_dir.join("b.bin"), b"beta-bytes").unwrap();
     fs::write(src_dir.join("c.bin"), b"gamma-bytes").unwrap();
     let cancel = AtomicBool::new(false);
-    let (manifest, _) = stage_local(&sources, src_dir.to_str().unwrap(), None, &cancel).unwrap();
+    let (manifest, _) = stage_local(
+      &sources,
+      src_dir.to_str().unwrap(),
+      None,
+      &cancel,
+      &Default::default(),
+    )
+    .unwrap();
     blobs.put_file(&src_dir.join("a.bin")).unwrap();
     blobs.put_file(&src_dir.join("b.bin")).unwrap();
     blobs.put_file(&src_dir.join("c.bin")).unwrap();
@@ -2797,7 +2947,14 @@ mod tests {
 
     // `plan_dest` with `overwrite = false` recognizes the matching subset and
     // resumes cleanly without requiring `--force`.
-    let plan = plan_dest(&manifest, parent.to_str().unwrap(), None, false).unwrap();
+    let plan = plan_dest(
+      &manifest,
+      parent.to_str().unwrap(),
+      None,
+      false,
+      &crate::kept::Kept::default(),
+    )
+    .unwrap();
     assert!(plan.resuming_partial_dest);
     assert!(plan.already_present.contains("a.bin"));
     assert!(!plan.already_present.contains("b.bin"));
@@ -2820,16 +2977,31 @@ mod tests {
     );
 
     // Once complete, rerunning with `overwrite = false` still refuses.
-    assert!(plan_dest(&manifest, parent.to_str().unwrap(), None, false).is_err());
+    assert!(
+      plan_dest(
+        &manifest,
+        parent.to_str().unwrap(),
+        None,
+        false,
+        &crate::kept::Kept::default()
+      )
+      .is_err()
+    );
 
     // A partial destination with a CONFLICTING existing file must still be refused.
     let conflict_parent = tmp.path().join("conflict_parent");
     let conflict_root = conflict_parent.join("pack");
     fs::create_dir_all(&conflict_root).unwrap();
     fs::write(conflict_root.join("a.bin"), b"different!!").unwrap();
-    let err = plan_dest(&manifest, conflict_parent.to_str().unwrap(), None, false)
-      .err()
-      .expect("conflicting file must fail");
+    let err = plan_dest(
+      &manifest,
+      conflict_parent.to_str().unwrap(),
+      None,
+      false,
+      &crate::kept::Kept::default(),
+    )
+    .err()
+    .expect("conflicting file must fail");
     assert!(err.to_string().contains("already exists"), "{err}");
   }
 
@@ -2871,7 +3043,14 @@ mod tests {
     let src_file = tmp.path().join("lease.bin");
     fs::write(&src_file, b"lease-data").unwrap();
     let cancel = AtomicBool::new(false);
-    let _ = stage_local(&sources, src_file.to_str().unwrap(), None, &cancel).unwrap();
+    let _ = stage_local(
+      &sources,
+      src_file.to_str().unwrap(),
+      None,
+      &cancel,
+      &Default::default(),
+    )
+    .unwrap();
     assert_eq!(sources.active_leases(), 1);
     sources.set_ttl(Duration::ZERO);
     assert_eq!(sources.sweep_expired(), 1);
@@ -2907,7 +3086,8 @@ mod tests {
         dst,
         None,
         true,
-        false
+        false,
+        &crate::kept::Kept::default()
       )
       .is_err()
     );
@@ -2917,12 +3097,21 @@ mod tests {
         dst,
         None,
         true,
-        false
+        false,
+        &crate::kept::Kept::default()
       )
       .is_err()
     );
     assert!(
-      plan_dest_with_case(&mk("ok", vec![entry("a/../b.txt")]), dst, None, true, false).is_err()
+      plan_dest_with_case(
+        &mk("ok", vec![entry("a/../b.txt")]),
+        dst,
+        None,
+        true,
+        false,
+        &crate::kept::Kept::default()
+      )
+      .is_err()
     );
     assert!(
       plan_dest_with_case(
@@ -2930,14 +3119,33 @@ mod tests {
         dst,
         None,
         true,
-        false
+        false,
+        &crate::kept::Kept::default()
       )
       .is_err()
     );
     assert!(
-      plan_dest_with_case(&mk("../evil", vec![entry("a.txt")]), dst, None, true, false).is_err()
+      plan_dest_with_case(
+        &mk("../evil", vec![entry("a.txt")]),
+        dst,
+        None,
+        true,
+        false,
+        &crate::kept::Kept::default()
+      )
+      .is_err()
     );
-    assert!(plan_dest_with_case(&mk("a/b", vec![entry("a.txt")]), dst, None, true, false).is_err());
+    assert!(
+      plan_dest_with_case(
+        &mk("a/b", vec![entry("a.txt")]),
+        dst,
+        None,
+        true,
+        false,
+        &crate::kept::Kept::default()
+      )
+      .is_err()
+    );
     // Case-collision allowed on case-sensitive fs, rejected on case-insensitive fs.
     assert!(
       plan_dest_with_case(
@@ -2945,7 +3153,8 @@ mod tests {
         dst,
         None,
         true,
-        false
+        false,
+        &crate::kept::Kept::default()
       )
       .is_ok()
     );
@@ -2955,9 +3164,104 @@ mod tests {
         dst,
         None,
         true,
-        true
+        true,
+        &crate::kept::Kept::default()
       )
       .is_err()
     );
+  }
+
+  /// What is kept from who asks is not transferred: not as the source,
+  /// by its path or a link, not from under a directory taken whole (left
+  /// out, the rest copied), and not written as a destination.
+  #[test]
+  fn what_is_kept_is_neither_sent_nor_overwritten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().canonicalize().unwrap();
+    let data = d.join("data");
+    fs::create_dir_all(data.join("identity")).unwrap();
+    fs::create_dir_all(d.join("out")).unwrap();
+    fs::write(data.join("node.key"), "KEY-SECRET").unwrap();
+    fs::write(data.join("identity/bundle.key"), "KEY-SECRET").unwrap();
+    fs::write(data.join("config.toml"), "plain").unwrap();
+    fs::write(d.join("mine"), "mine").unwrap();
+    std::os::unix::fs::symlink(data.join("node.key"), d.join("link")).unwrap();
+    let kept = crate::kept::Kept::paths([data.join("node.key"), data.join("identity")]);
+    let cancel = AtomicBool::new(false);
+    let sources = TransferSources::default();
+    let s = |p: &Path| p.to_str().unwrap().to_owned();
+    for src in [data.join("node.key"), d.join("link"), data.join("identity")] {
+      assert!(stage_local(&sources, &s(&src), None, &cancel, &kept).is_err());
+      let e =
+        copy_local_direct(&s(&src), &s(&d.join("out")), None, false, &cancel, &kept).unwrap_err();
+      assert!(e.to_string().contains("not read"), "{e}");
+    }
+    // The directory whole: the kept entries left out, and counted.
+    let (manifest, _) = stage_local(&sources, &s(&data), None, &cancel, &kept).unwrap();
+    let paths: Vec<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["config.toml"]);
+    assert_eq!(manifest.skipped_special, 2);
+    copy_local_direct(&s(&data), &s(&d.join("out")), None, false, &cancel, &kept).unwrap();
+    assert!(d.join("out/data/config.toml").is_file());
+    assert!(!d.join("out/data/node.key").exists() && !d.join("out/data/identity").exists());
+    // Without the list all of it goes: what the list is for.
+    let (all, _) = stage_local(&sources, &s(&data), None, &cancel, &Default::default()).unwrap();
+    assert_eq!(all.entries.len(), 3);
+    // Never a destination, the file itself or one under a kept directory.
+    for dest in [data.join("node.key"), data.join("identity")] {
+      let e =
+        copy_local_direct(&s(&d.join("mine")), &s(&dest), None, true, &cancel, &kept).unwrap_err();
+      assert!(e.to_string().contains("not read or written"), "{e}");
+    }
+    assert_eq!(
+      fs::read_to_string(data.join("node.key")).unwrap(),
+      "KEY-SECRET"
+    );
+    assert!(!data.join("identity/mine").exists());
+    // Nor compared: a destination that is kept is not hashed to say
+    // whether it already holds the bytes a manifest names.
+    let key = data.join("node.key");
+    let entry = TransferEntry {
+      path: "node.key".into(),
+      hash: *blake3::hash(b"KEY-SECRET").as_bytes(),
+      size: 10,
+      executable: false,
+      mode: None,
+    };
+    assert!(file_matches_entry(&key, &entry, &Default::default()));
+    assert!(!file_matches_entry(&key, &entry, &kept));
+    assert!(!file_matches_entry(&d.join("link"), &entry, &kept));
+    let manifest = TransferManifest {
+      is_dir: true,
+      name: "data".into(),
+      entries: vec![
+        entry,
+        TransferEntry {
+          path: "more".into(),
+          hash: [0; 32],
+          size: 0,
+          executable: false,
+          mode: None,
+        },
+      ],
+      empty_dirs: Vec::new(),
+      total_bytes: 10,
+      skipped_symlinks: 0,
+      skipped_special: 0,
+      staged_hashes: Vec::new(),
+      lease_id: None,
+    };
+    assert!(plan_dest(&manifest, &s(&d), None, false, &Default::default()).is_ok());
+    let e = plan_dest(&manifest, &s(&d), None, false, &kept)
+      .err()
+      .expect("refused")
+      .to_string();
+    assert!(e.contains("not read or written"), "{e}");
+    // A source is what was hashed: its identity is the open file's, to
+    // be registered with (not what its path names afterwards).
+    let (_, _, was) = hash_file_in_place(&d.join("mine"), &cancel, &kept).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(d.join("mine")).unwrap();
+    assert_eq!(was, Some((m.dev(), m.ino())));
   }
 }

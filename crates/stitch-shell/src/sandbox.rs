@@ -5,7 +5,8 @@
 //! What it starts outside it (a server it asks over a socket, an app
 //! `open` launches) is not confined: the node asks before those. A
 //! sandbox may also keep paths from being read at all
-//! (`Sandbox::unreadable`: a fixer's, the credentials).
+//! (`Sandbox::unreadable`: a fixer's, the credentials; `Sandbox::masked`:
+//! the node's own secrets).
 //!
 //! macOS: the shell is executed by `sandbox-exec` with a Seatbelt profile.
 //! Linux: by the shell helper (`helper`), which restricts itself with
@@ -36,6 +37,19 @@ pub struct Sandbox {
   /// (`readable_beside`): the directories holding one of them are not
   /// listed (`ls ~` fails), and what appears in them later is not read.
   pub unreadable: Vec<PathBuf>,
+  /// Files and directories it does not read either, nor anything under
+  /// them, there now or made later: the node's own secrets (design §2.3,
+  /// masking). macOS denies them as `unreadable`, and renaming a
+  /// directory above one. On Linux they are `unreadable`, no more, with
+  /// its price (so only a fixer's sandbox has them there).
+  pub masked: Vec<PathBuf>,
+  /// Masked by their names: in the directory, every entry whose name
+  /// starts and ends so (`(<data>, "oauth-", ".json")`), with what is
+  /// under it. For what is made while the shell runs under a name not
+  /// known before (a sign-in, a vault set aside). macOS only (a regex of
+  /// the profile); Linux reads nothing made later beside a hidden path
+  /// anyway.
+  pub masked_like: Vec<(PathBuf, String, String)>,
 }
 
 #[cfg(target_os = "macos")]
@@ -156,16 +170,67 @@ impl Sandbox {
        (deny signal)\n(allow signal (target same-sandbox))\n"
     );
     // Last: a later rule wins over `(allow default)`.
+    profile.push_str(&self.seatbelt_denies());
+    profile
+  }
+
+  /// The Seatbelt rules that keep `unreadable`, `masked` and
+  /// `masked_like` from being read or written, to end a profile with (a
+  /// later rule wins): for this crate's profile, and for any other a
+  /// host makes for the same sandbox (Otter's shells). Empty when nothing
+  /// is hidden.
+  ///
+  /// Seatbelt matches paths, so a hidden path under another name would
+  /// be read: no directory above one is renamed or removed
+  /// (`file-write-unlink`), even where the sandbox writes it (a place
+  /// that holds the data directory).
+  pub fn seatbelt_denies(&self) -> String {
     let mut denied = String::new();
-    for path in &self.unreadable {
+    let mut above: Vec<String> = Vec::new();
+    let mut hold = |path: &str| {
+      for dir in Path::new(path).ancestors().skip(1) {
+        // Not `/`.
+        if dir.parent().is_none() {
+          break;
+        }
+        let dir = dir.to_string_lossy().into_owned();
+        if !above.contains(&dir) {
+          above.push(dir);
+        }
+      }
+    };
+    for path in self.unreadable.iter().chain(&self.masked) {
       for path in spellings(path) {
         denied.push_str(&format!(" (subpath \"{}\")", quoted(&path)));
+        hold(&path);
       }
     }
-    if !denied.is_empty() {
-      profile.push_str(&format!("(deny file-read* file-write*{denied})\n"));
+    for (dir, start, end) in &self.masked_like {
+      for dir in spellings(dir) {
+        // A regex literal takes no `"`: any one character stands for it,
+        // which masks a little more, never less.
+        denied.push_str(&format!(
+          " (regex #\"^{}/{}[^/]*{}(/|$)\")",
+          escaped(&dir).replace('"', "."),
+          escaped(start).replace('"', "."),
+          escaped(end).replace('"', ".")
+        ));
+        // The directory itself too: its entries are named by it.
+        hold(&format!("{dir}/x"));
+      }
     }
-    profile
+    if denied.is_empty() {
+      return String::new();
+    }
+    let mut out = format!("(deny file-read* file-write*{denied})\n");
+    if !above.is_empty() {
+      let literals: String = above
+        .iter()
+        .map(|d| format!(" (literal \"{}\")", quoted(d)))
+        .collect();
+      out.push_str(&format!("(deny file-write-unlink{literals})\n"));
+    }
+    out
   }
 
   /// The program to spawn and its arguments (`argv[0]` first), for
@@ -203,7 +268,8 @@ impl Sandbox {
         w.push(dir);
         args.push(w);
       }
-      for path in &self.unreadable {
+      // Landlock knows one way to keep a path from being read.
+      for path in self.unreadable.iter().chain(&self.masked) {
         let mut r = OsString::from("--unreadable=");
         r.push(path);
         args.push(r);
@@ -286,14 +352,13 @@ exec REAL "$@"
 
 /// A path as written and as resolved (`/tmp` is `/private/tmp` on macOS,
 /// and Seatbelt matches the resolved one).
-#[cfg(target_os = "macos")]
 fn spellings(path: &Path) -> Vec<String> {
   let mut out = vec![path.to_string_lossy().trim_end_matches('/').to_owned()];
-  if let Ok(real) = std::fs::canonicalize(path) {
-    let real = real.to_string_lossy().trim_end_matches('/').to_owned();
-    if !out.contains(&real) {
-      out.push(real);
-    }
+  // One not there yet (a masked path made later) by where it will be.
+  let real = resolved(path);
+  let real = real.to_string_lossy().trim_end_matches('/').to_owned();
+  if !out.contains(&real) {
+    out.push(real);
   }
   out.retain(|p| !p.is_empty());
   out
@@ -301,7 +366,6 @@ fn spellings(path: &Path) -> Vec<String> {
 
 /// Literal in a Seatbelt regex (POSIX extended), whose `#"…"` takes
 /// backslashes as they are.
-#[cfg(target_os = "macos")]
 fn escaped(s: &str) -> String {
   let mut out = String::with_capacity(s.len());
   for c in s.chars() {
@@ -314,7 +378,6 @@ fn escaped(s: &str) -> String {
 }
 
 /// Inside a Seatbelt string.
-#[cfg(target_os = "macos")]
 fn quoted(s: &str) -> String {
   s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -537,23 +600,86 @@ mod tests {
     let s = Sandbox {
       writable: vec![PathBuf::from("/x/a \"b\"")],
       siblings: vec![PathBuf::from("/x/stitch.v2")],
-      unreadable: Vec::new(),
+      ..Sandbox::default()
     };
     let p = s.profile();
     assert!(p.contains(r#"(subpath "/x/a \"b\"")"#), "{p}");
     assert!(p.contains(r#"(regex #"^/x/stitch\.v2-[^/]+(/|$)")"#), "{p}");
     assert!(p.contains("(deny file-write*)") && p.contains("(target same-sandbox)"));
     assert!(!p.contains("file-read"), "{p}");
+    // What is hidden is denied last (a later rule wins).
     let s = Sandbox {
       unreadable: vec![PathBuf::from("/x/.ssh")],
       ..s
     };
     let p = s.profile();
     assert!(
-      p.trim_end()
-        .ends_with(r#"(deny file-read* file-write* (subpath "/x/.ssh"))"#),
+      p.ends_with(&s.seatbelt_denies()) && p.contains("file-read*"),
       "{p}"
     );
+  }
+}
+
+/// The Seatbelt rules for what is hidden are text: checked on every
+/// system (macOS runs them).
+#[cfg(test)]
+mod seatbelt_tests {
+  use super::*;
+
+  /// Unreadable and masked paths are denied, there or not yet, with the
+  /// names masked by how they start and end, and no directory above any
+  /// of them is renamed away (Seatbelt matches paths).
+  #[test]
+  fn what_is_hidden_is_denied_and_what_holds_it_is_not_renamed() {
+    let s = Sandbox {
+      writable: vec![PathBuf::from("/x")],
+      unreadable: vec![PathBuf::from("/x/.ssh")],
+      masked: vec![
+        PathBuf::from("/x/data/node.key"),
+        PathBuf::from("/x/data/spaces"),
+      ],
+      masked_like: vec![
+        (PathBuf::from("/x/data"), "oauth-".into(), ".json".into()),
+        (PathBuf::from("/x/data"), "vault.off-".into(), String::new()),
+      ],
+      ..Sandbox::default()
+    };
+    let p = s.seatbelt_denies();
+    assert_eq!(
+      p,
+      concat!(
+        r#"(deny file-read* file-write* (subpath "/x/.ssh") (subpath "/x/data/node.key") "#,
+        r#"(subpath "/x/data/spaces") (regex #"^/x/data/oauth-[^/]*\.json(/|$)") "#,
+        r#"(regex #"^/x/data/vault\.off-[^/]*(/|$)"))"#,
+        "\n",
+        r#"(deny file-write-unlink (literal "/x") (literal "/x/data"))"#,
+        "\n"
+      ),
+      "{p}"
+    );
+    // A fixer's credentials alone: what holds them is not renamed either.
+    let p = Sandbox {
+      unreadable: vec![PathBuf::from("/x/.ssh")],
+      ..Sandbox::default()
+    }
+    .seatbelt_denies();
+    assert!(
+      p.ends_with("(deny file-write-unlink (literal \"/x\"))\n"),
+      "{p}"
+    );
+    // A directory with a `"` in its name keeps its names masked (any
+    // character stands for the quote: a regex literal takes none).
+    let p = Sandbox {
+      masked_like: vec![(PathBuf::from("/x/a\"b"), "oauth-".into(), ".json".into())],
+      ..Sandbox::default()
+    }
+    .seatbelt_denies();
+    assert!(
+      p.contains(r#"(regex #"^/x/a.b/oauth-[^/]*\.json(/|$)")"#),
+      "{p}"
+    );
+    // Nothing hidden: no rule.
+    assert_eq!(Sandbox::default().seatbelt_denies(), "");
   }
 }
 

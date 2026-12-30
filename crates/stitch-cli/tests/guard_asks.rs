@@ -327,6 +327,23 @@ async fn question_with(w: &World, has: &str) -> (String, Value) {
   }
 }
 
+/// This test acts as the user on the node's socket, which a process in a
+/// sandbox is not (the node serves it what a sandboxed shell does, no
+/// more): not run there, said; CI runs it unsandboxed.
+fn in_a_sandbox(test: &str) -> bool {
+  if !stitch_node::sandbox::confined_here() {
+    return false;
+  }
+  assert!(
+    std::env::var_os("CI").is_none(),
+    "{test}: sandboxed under CI: it must run unsandboxed there"
+  );
+  eprintln!(
+    "{test}: acts as the user, which a sandboxed process is not: not run (run it unsandboxed)"
+  );
+  true
+}
+
 /// In auto mode, on a real node process: what the hazard guard stopped is
 /// the user's alone to answer (a thread's own process answering it is
 /// refused), and an agent's `stitch issue settings --auto-land on` asks
@@ -334,6 +351,9 @@ async fn question_with(w: &World, has: &str) -> (String, Value) {
 /// itself (design §2.28).
 #[tokio::test(flavor = "multi_thread")]
 async fn guard_questions_and_auto_land_are_the_users_alone() {
+  if in_a_sandbox("guard_questions_and_auto_land_are_the_users_alone") {
+    return;
+  }
   let model = Model::default();
   let base = model.serve().await;
   let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))

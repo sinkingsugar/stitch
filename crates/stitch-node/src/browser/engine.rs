@@ -194,6 +194,9 @@ pub(crate) struct CallCtx<'a> {
   pub place: Option<String>,
   /// The thread's working directory: uploads come from there.
   pub cwd: Option<PathBuf>,
+  /// What the thread's tools do not read (`Kept`): no upload is one, as
+  /// it is asked for and as its copy is made.
+  pub kept: crate::kept::Kept,
 }
 
 #[derive(Clone)]
@@ -2820,7 +2823,9 @@ impl Engine {
       .ok_or("uploads come from the thread's directory, and this call has none")?;
     let mut paths = Vec::new();
     for f in &files {
-      paths.push(upload_path(&cwd, f)?);
+      let p = upload_path(&cwd, f)?;
+      ctx.kept.check(&p)?;
+      paths.push(p);
     }
     self.ready(sess, link, ctx, tab, true).await?;
     let url = sess
@@ -2847,7 +2852,9 @@ impl Engine {
         },
       )
       .await?;
-    self.set_files(sess, link, tab, r, &paths).await?;
+    self
+      .set_files(sess, link, tab, r, &paths, &ctx.kept)
+      .await?;
     Ok(ToolOutcome::ok(format!(
       "set {} on {r}. A copy is kept while this page is open (until its tab closes or leaves it, {} hours at most), so the original may be deleted before the form is sent.",
       names.join(", "),
@@ -2865,10 +2872,11 @@ impl Engine {
     tab: i64,
     r: &str,
     paths: &[PathBuf],
+    not_read: &crate::kept::Kept,
   ) -> Result<(), String> {
     let (dir, staged) = {
       let mut kept = self.inner.staged.lock().expect("engine lock");
-      let (dir, files) = stage_files(&self.inner.uploads, &sess.id, paths)?;
+      let (dir, files) = stage_files(&self.inner.uploads, &sess.id, paths, not_read)?;
       kept.push(Staged {
         dir: dir.clone(),
         profile: sess.profile.clone(),
@@ -3364,6 +3372,7 @@ fn stage_files(
   root: &Path,
   session: &str,
   paths: &[PathBuf],
+  kept: &crate::kept::Kept,
 ) -> Result<(PathBuf, Vec<PathBuf>), String> {
   use std::sync::atomic::{AtomicU64, Ordering};
   static N: AtomicU64 = AtomicU64::new(0);
@@ -3385,7 +3394,7 @@ fn stage_files(
       private_dir(&dir)?;
       let name = p.file_name().ok_or("an upload path has no file name")?;
       let to = dir.join(name);
-      copy_private(p, &to)?;
+      copy_private(p, &to, kept)?;
       out.push(to);
     }
     Ok(out)
@@ -3421,9 +3430,13 @@ fn private_dir(dir: &Path) -> Result<(), String> {
 
 /// Copies `from` to a new file `to`, 0600 from its creation (never the
 /// source's mode, not even for a moment).
-fn copy_private(from: &Path, to: &Path) -> Result<(), String> {
+///
+/// Read through `kept`, judged as it is opened: the user approved the
+/// upload a while ago, and a link put there since is not followed to what
+/// the thread's tools do not read.
+fn copy_private(from: &Path, to: &Path, kept: &crate::kept::Kept) -> Result<(), String> {
   let err = |e: std::io::Error| format!("copying {} for upload: {e}", from.display());
-  let mut src = std::fs::File::open(from).map_err(err)?;
+  let mut src = kept.open(from).map_err(err)?;
   let mut o = std::fs::OpenOptions::new();
   o.write(true).create_new(true);
   #[cfg(unix)]
@@ -3636,6 +3649,30 @@ mod tests {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777
   }
 
+  /// An upload's copy is read through what is kept from the thread: a
+  /// link put in an approved file's place, between the approval and the
+  /// copy, is not followed to a key.
+  #[test]
+  fn an_uploads_copy_follows_no_link_to_what_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let (key, doc) = (d.join("node.key"), d.join("scan.pdf"));
+    std::fs::write(&key, "KEY-SECRET").unwrap();
+    std::fs::write(&doc, "scan").unwrap();
+    let kept = crate::kept::Kept::paths([key.clone()]);
+    let root = d.join("uploads");
+    let (_, staged) = stage_files(&root, "s1", std::slice::from_ref(&doc), &kept).unwrap();
+    assert_eq!(std::fs::read(&staged[0]).unwrap(), b"scan");
+    std::fs::remove_file(&doc).unwrap();
+    std::os::unix::fs::symlink(&key, &doc).unwrap();
+    assert!(stage_files(&root, "s1", std::slice::from_ref(&doc), &kept).is_err());
+    assert!(stage_files(&root, "s1", std::slice::from_ref(&key), &kept).is_err());
+    // Without the list it is copied: what the list is for.
+    let (_, leaked) =
+      stage_files(&root, "s1", std::slice::from_ref(&doc), &Default::default()).unwrap();
+    assert_eq!(std::fs::read(&leaked[0]).unwrap(), b"KEY-SECRET");
+  }
+
   #[test]
   fn staged_copies_outlive_the_original_and_are_private() {
     let dir = tempfile::tempdir().unwrap();
@@ -3650,7 +3687,13 @@ mod tests {
       std::fs::create_dir(&root).unwrap();
       std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let (call, staged) = stage_files(&root, "s1", std::slice::from_ref(&orig)).unwrap();
+    let (call, staged) = stage_files(
+      &root,
+      "s1",
+      std::slice::from_ref(&orig),
+      &Default::default(),
+    )
+    .unwrap();
     std::fs::remove_file(&orig).unwrap();
     assert_eq!(staged[0].file_name().unwrap(), "passport.jpg");
     assert_eq!(std::fs::read(&staged[0]).unwrap(), b"scan");
@@ -3668,9 +3711,17 @@ mod tests {
       }
     }
     // A failed copy leaves nothing.
-    let (call2, _) = stage_files(&root, "s1", &[]).unwrap();
+    let (call2, _) = stage_files(&root, "s1", &[], &Default::default()).unwrap();
     std::fs::remove_dir(&call2).unwrap();
-    assert!(stage_files(&root, "s1", &[dir.path().join("missing.pdf")]).is_err());
+    assert!(
+      stage_files(
+        &root,
+        "s1",
+        &[dir.path().join("missing.pdf")],
+        &Default::default()
+      )
+      .is_err()
+    );
     assert_eq!(std::fs::read_dir(root.join("s1")).unwrap().count(), 1);
   }
 
@@ -3761,6 +3812,7 @@ mod tests {
       scratch: &scratch,
       place: None,
       cwd: None,
+      kept: Default::default(),
     };
     let (sess, _) = b.engine.session(&b, &ctx, None).await.unwrap();
     for t in [7, 8, 9] {
@@ -3802,7 +3854,14 @@ mod tests {
     let orig = dir.join(format!("form{tab}.pdf"));
     std::fs::write(&orig, b"pdf").unwrap();
     b.engine
-      .set_files(sess, link, tab, "e1", std::slice::from_ref(&orig))
+      .set_files(
+        sess,
+        link,
+        tab,
+        "e1",
+        std::slice::from_ref(&orig),
+        &Default::default(),
+      )
       .await
       .unwrap();
     std::fs::remove_file(&orig).unwrap();
@@ -3979,6 +4038,7 @@ mod tests {
       scratch: &scratch,
       place: None,
       cwd: None,
+      kept: Default::default(),
     };
     let (sess, _) = b.engine.session(&b, &ctx, None).await.unwrap();
     sess.tabs.lock().unwrap().insert(7, Tab::default());
@@ -4049,6 +4109,7 @@ mod tests {
       scratch: &scratch,
       place: None,
       cwd: None,
+      kept: Default::default(),
     };
     let opens = || ops.lock().unwrap().iter().filter(|o| *o == "open").count();
     let link = connect("[]");
@@ -4128,6 +4189,7 @@ mod tests {
       scratch: &scratch,
       place: None,
       cwd: None,
+      kept: Default::default(),
     };
     let (sess, _) = b.engine.session(&b, &ctx, None).await.unwrap();
     sess.tabs.lock().unwrap().insert(7, Tab::default());
@@ -4177,6 +4239,7 @@ mod tests {
       scratch: &scratch,
       place: None,
       cwd: None,
+      kept: Default::default(),
     };
     let out = b
       .engine
@@ -4235,6 +4298,7 @@ mod tests {
       scratch: &scratch,
       place: None,
       cwd: None,
+      kept: Default::default(),
     };
     let at = json!({"x": 10, "y": 20});
     let input = json!({"tab": 7});

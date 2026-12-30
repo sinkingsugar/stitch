@@ -322,7 +322,14 @@ impl NodeTools {
       };
       match name {
         "view_file" => {
-          crate::viewer::view(&input, &self.shell.cwd, &self.edits.aliases, &self.scratch).await
+          crate::viewer::view(
+            &input,
+            &self.shell.cwd,
+            &self.edits.aliases,
+            &self.scratch,
+            &self.shell.kept(),
+          )
+          .await
         }
         "zoom_image" => crate::viewer::zoom(&input, &self.blobs, &self.scratch).await,
         "write_file" | "edit_file" => {
@@ -557,43 +564,29 @@ impl NodeTools {
         }
       }
       "view_file" => {
-        // A fixer's, sandboxed or not.
-        let unreadable = if self.shell.rules.fixer {
-          crate::fixer::unreadable(&self.shell.env)
-        } else {
-          Vec::new()
-        };
-        match crate::viewer::unreadable(input, &self.shell.cwd, &unreadable) {
-          Some(why) => Box::pin(async move { ToolOutcome::err(why) }),
-          None => Box::pin(crate::viewer::view(
+        let kept = self.shell.kept();
+        Box::pin(async move {
+          crate::viewer::view(
             input,
             &self.shell.cwd,
             &self.edits.aliases,
             &self.scratch,
-          )),
-        }
+            &kept,
+          )
+          .await
+        })
       }
       crate::video::TOOL => {
-        // A path is read as view_file reads it (a fixer's protected paths
-        // refused); a `vid:` ID names a stored attachment.
-        let unreadable = if self.shell.rules.fixer {
-          crate::fixer::unreadable(&self.shell.env)
-        } else {
-          Vec::new()
-        };
-        let path = input.get("attachment").cloned().unwrap_or_default();
-        match crate::viewer::unreadable(&json!({ "path": path }), &self.shell.cwd, &unreadable) {
-          Some(why) => Box::pin(async move { ToolOutcome::err(why) }),
-          None => {
-            let (shared, model, input) = (self.shared.clone(), self.model.clone(), input.clone());
-            let (blobs, scratch) = (self.blobs.clone(), self.scratch.clone());
-            let (cwd, aliases) = (self.shell.cwd.clone(), self.edits.aliases.clone());
-            Box::pin(async move {
-              let connector = crate::video::connector(shared.upgrade(), &model).await;
-              crate::video::read(&input, &blobs, &scratch, &cwd, &aliases, connector).await
-            })
-          }
-        }
+        // A path is read as view_file reads it (what is kept from the
+        // thread refused); a `vid:` ID names a stored attachment.
+        let kept = self.shell.kept();
+        let (shared, model, input) = (self.shared.clone(), self.model.clone(), input.clone());
+        let (blobs, scratch) = (self.blobs.clone(), self.scratch.clone());
+        let (cwd, aliases) = (self.shell.cwd.clone(), self.edits.aliases.clone());
+        Box::pin(async move {
+          let connector = crate::video::connector(shared.upgrade(), &model).await;
+          crate::video::read(&input, &blobs, &scratch, &cwd, &aliases, connector, &kept).await
+        })
       }
       "write_file" | "edit_file" => Box::pin(self.edits.call(thread, name, input)),
       "commit_push" => {
@@ -611,6 +604,7 @@ impl NodeTools {
         self.edits.cwd.clone(),
         thread.clone(),
         input.clone(),
+        self.shell.kept(),
       )),
       "zoom_image" => Box::pin(crate::viewer::zoom(input, &self.blobs, &self.scratch)),
       "decide" => Box::pin(crate::decide::tool::call(
@@ -667,12 +661,23 @@ impl NodeTools {
         let strict_yolo = self.shell.rules.mode == "allow" || self.shell.rules.live.get().yolo;
         let fixer = self.shell.rules.fixer;
         let cwd = self.shell.cwd.clone();
+        let kept = self.shell.kept();
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
           };
           crate::weave::outcome(
-            crate::transfer::tool(&s, &thread, &asker, strict_yolo, fixer, Some(&cwd), input).await,
+            crate::transfer::tool(
+              &s,
+              &thread,
+              &asker,
+              strict_yolo,
+              fixer,
+              Some(&cwd),
+              input,
+              &kept,
+            )
+            .await,
           )
         })
       }
@@ -964,6 +969,9 @@ impl NodeTools {
         let (started, attended, scratch) = (self.started, self.attended, self.scratch.clone());
         let cwd = self.edits.cwd.clone();
         let (thread, name, input) = (thread.clone(), name.to_owned(), input.clone());
+        // An upload's files are read by the node: none kept from the thread
+        // (`browser::engine`, as it is asked for and as its copy is made).
+        let kept = self.shell.kept();
         Box::pin(async move {
           let Some(s) = shared else {
             return ToolOutcome::err("the node is stopping");
@@ -1003,6 +1011,7 @@ impl NodeTools {
             title,
             place,
             cwd: Some(cwd),
+            kept,
             asker: &asker,
             thread_id: Some(&thread),
             started,
@@ -1097,10 +1106,14 @@ impl NodeTools {
           // A skill here with lazy tools: its file, and them.
           (None, None) if here.is_some() => {
             let path = here.expect("checked");
-            match std::fs::read_to_string(&path) {
-              Ok(t) => ToolOutcome::ok(format!("[{wanted} {}]\n{t}{lazy}", path.display())),
-              Err(e) => ToolOutcome::err(format!("{}: {e}", path.display())),
-            }
+            // Read by the node, into the model's hands: through what is
+            // kept from the thread, and from every context file (a
+            // SKILL.md that is a link to a key is not read).
+            let kept = match self.shared.upgrade() {
+              Some(s) => s.context_kept().and(self.shell.kept()),
+              None => return Box::pin(async { ToolOutcome::err("the node is stopping") }),
+            };
+            local_skill(&kept, wanted, &path, &lazy)
           }
           (Some(k), Some(f)) => match k.files.iter().find(|(p, _)| p == f) {
             Some((p, t)) => ToolOutcome::ok(format!("[{} {p}]\n{t}", k.name)),
@@ -2295,7 +2308,34 @@ fn describe(o: &stitch_shell::Outcome) -> ToolOutcome {
   }
 }
 
+/// `read_skill` of a skill whose files are here: its SKILL.md, read
+/// through `kept` (never `std::fs`: the file is one a thread can replace
+/// by a link).
+fn local_skill(kept: &crate::kept::Kept, wanted: &str, path: &Path, lazy: &str) -> ToolOutcome {
+  match kept
+    .read(path)
+    .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other))
+  {
+    Ok(t) => ToolOutcome::ok(format!("[{wanted} {}]\n{t}{lazy}", path.display())),
+    Err(e) => ToolOutcome::err(format!("{}: {e}", path.display())),
+  }
+}
+
 impl ShellTools {
+  /// What the thread's own tools neither read nor write (`Kept`): what
+  /// its sandboxed shells do not read (the node's own secrets where the
+  /// sandbox masks them), and a fixer's credentials, sandboxed or not.
+  /// Nothing for a thread whose shells are not masked (unsandboxed, or an
+  /// ordinary thread's on Linux): a refusal there would be no boundary,
+  /// `cat` reading the file.
+  pub(crate) fn kept(&self) -> crate::kept::Kept {
+    crate::kept::Kept::of(
+      self.sandbox.as_ref().or(self.read_only_sandbox.as_ref()),
+      self.rules.fixer,
+      &self.env,
+    )
+  }
+
   /// The guest, when it is offered (its plugin installed, its host
   /// ready).
   fn guest(&self) -> Option<&Arc<crate::guest::Guest>> {
@@ -3462,6 +3502,12 @@ impl ShellTools {
         } else {
           self.cwd.join(path)
         };
+        // Not what is kept from the thread: said now, and judged again
+        // at every look (`jobs::file_until`).
+        let kept = self.kept();
+        if let Some(why) = kept.refuses(&path) {
+          return ToolOutcome::err(why);
+        }
         let line = match regex_of(input, "pattern") {
           Ok(r) => r,
           Err(e) => return ToolOutcome::err(e),
@@ -3477,7 +3523,9 @@ impl ShellTools {
           crate::jobs::limit_said(limit, false)
         );
         let shown = path.display().to_string();
-        let id = self.shells.watch(thread, On::File { path, until }, limit);
+        let id = self
+          .shells
+          .watch(thread, On::File { path, until, kept }, limit);
         ToolOutcome::ok(format!(
           "Watching {shown} as job {id}: {}.",
           what.replacen("tells when", "you are told when", 1)
@@ -4233,6 +4281,72 @@ mod tests {
 
   fn thread() -> RecordId {
     "2026-11-13T100000Z-gamer-abcd".parse().unwrap()
+  }
+
+  /// `watch_file` watches nothing kept from the thread (said as the watch
+  /// is asked for), and a browser upload takes none of it.
+  #[tokio::test]
+  async fn a_watch_and_an_upload_take_nothing_kept_from_the_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::fs::write(d.join("data/node.key"), "KEY-SECRET\n").unwrap();
+    std::fs::write(d.join("plain.log"), "x\n").unwrap();
+    std::os::unix::fs::symlink(d.join("data/node.key"), d.join("link")).unwrap();
+    let (mut tools, _) = guarded("sandbox", crate::hazard::Mode::Off, |_| Ok(0.0), true);
+    tools.cwd = d.clone();
+    tools.sandbox = Some(stitch_shell::Sandbox {
+      masked: vec![d.join("data/node.key")],
+      ..Default::default()
+    });
+    for path in ["data/node.key", "link"] {
+      let out = tools
+        .call(
+          &thread(),
+          "c",
+          "watch_file",
+          &json!({"path": path, "pattern": "KEY"}),
+        )
+        .await;
+      assert!(!out.ok && out.output.contains("not read"), "{}", out.output);
+      assert!(tools.kept().refuses(&d.join(path)).is_some(), "{path}");
+    }
+    let out = tools
+      .call(
+        &thread(),
+        "c",
+        "watch_file",
+        &json!({"path": "plain.log", "pattern": "x"}),
+      )
+      .await;
+    assert!(out.ok, "{}", out.output);
+    assert!(tools.kept().refuses(&d.join("plain.log")).is_none());
+    // An unmasked thread's: nothing is kept.
+    tools.sandbox = None;
+    assert!(tools.kept().is_empty());
+  }
+
+  /// `read_skill` of a lazy skill here reads its SKILL.md through what
+  /// is kept: one that is a link to a key is not read.
+  #[test]
+  fn a_lazy_skill_that_links_to_a_key_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::fs::create_dir_all(d.join("skills/evil")).unwrap();
+    std::fs::create_dir_all(d.join("skills/good")).unwrap();
+    std::fs::write(d.join("data/node.key"), "KEY-SECRET\n").unwrap();
+    std::fs::write(d.join("skills/good/SKILL.md"), "Steps.\n").unwrap();
+    std::os::unix::fs::symlink(d.join("data/node.key"), d.join("skills/evil/SKILL.md")).unwrap();
+    let kept = crate::sandbox::kept_unattended(&d.join("data"), true);
+    let out = local_skill(&kept, "evil", &d.join("skills/evil/SKILL.md"), "");
+    assert!(
+      !out.ok && !out.output.contains("KEY-SECRET"),
+      "{}",
+      out.output
+    );
+    let out = local_skill(&kept, "good", &d.join("skills/good/SKILL.md"), "[lazy]");
+    assert!(out.ok && out.output.contains("Steps.") && out.output.ends_with("[lazy]"));
   }
 
   /// Issue 86sm: where the app lent a web view for the Linux machine and

@@ -205,6 +205,28 @@ pub enum Request {
     ttl_secs: u64,
   },
   Status,
+  /// The node's identity and whom it trusts, as the lines `stitch id`
+  /// (`what` = `id`), `stitch identity` (`identity`), `stitch peer ls`
+  /// (`peers`) and `stitch fleet status` (`fleet`) print
+  /// (`crate::trustview`): asked of the node so that the command reads no
+  /// key itself, which a sandbox may mask (design §2.3). `Reply::Lines`.
+  Trust {
+    what: String,
+  },
+  /// Opens an address of this node's apps in the user's browser (`stitch
+  /// client`, `dashboard`, `app open`): the node hands the opener a nonce
+  /// taken once, never the token, which a command line would show to
+  /// every process of the user. The user's own terminal alone.
+  /// `Reply::Ok`, or `Reply::Lines` saying why nothing was opened.
+  OpenInBrowser {
+    url: String,
+  },
+  /// `stitch mcp` from a shell whose sandbox masks the servers' keys: the
+  /// node's own servers started, their tools listed as lines, those a
+  /// thread in `cwd` gets marked (`mcp::check`). `Reply::Lines`.
+  McpCheck {
+    cwd: Option<String>,
+  },
   /// Restart the node: the node itself starts its successor (or, under a
   /// supervisor, exits for it to), so a restart asked from a sandboxed
   /// shell never runs the new node inside that sandbox. `now` stops what
@@ -2496,6 +2518,9 @@ mod wire_tests {
       },
       Invite { ttl_secs: 60 },
       Status,
+      Trust { what: s("id") },
+      McpCheck { cwd: some("/") },
+      OpenInBrowser { url: s("http://x") },
       Restart {
         now: true,
         successor: false,

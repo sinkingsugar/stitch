@@ -200,6 +200,7 @@ pub(crate) async fn read(
   base: &Path,
   aliases: &crate::place::Aliases,
   connector: Option<Connector>,
+  kept: &crate::kept::Kept,
 ) -> ToolOutcome {
   let req: Read = match serde_json::from_value(input.clone()) {
     Ok(r) => r,
@@ -219,10 +220,42 @@ pub(crate) async fn read(
     let p = aliases
       .map(wanted)
       .unwrap_or_else(|| crate::viewer::resolve(wanted, base));
+    // The path as it is read, an alias's included.
+    if let Some(why) = kept.refuses(&p) {
+      return ToolOutcome::err(why);
+    }
     let name = p
       .file_name()
       .map(|n| n.to_string_lossy().into_owned())
       .unwrap_or_else(|| wanted.to_owned());
+    // Read from a copy made through `kept` when anything is kept from the
+    // thread: the path is handed on (a decoder, a connector's upload) and
+    // opened later, and a link put there meanwhile would be followed.
+    let p = if kept.is_empty() {
+      p
+    } else {
+      let (from, kept, scratch) = (p.clone(), kept.clone(), scratch.to_owned());
+      let copied = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
+        let err = |e: std::io::Error| format!("{}: {e}", from.display());
+        let mut src = kept.open(&from).map_err(err)?;
+        std::fs::create_dir_all(&scratch).map_err(err)?;
+        let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+        let tmp = tempfile::Builder::new()
+          .prefix("video-")
+          .suffix(&format!(".{ext}"))
+          .tempfile_in(&scratch)
+          .map_err(err)?;
+        let (mut file, path) = tmp.keep().map_err(|e| err(e.error))?;
+        std::io::copy(&mut src, &mut file).map_err(err)?;
+        Ok(path)
+      })
+      .await;
+      match copied {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return ToolOutcome::err(e),
+        Err(e) => return ToolOutcome::err(e.to_string()),
+      }
+    };
     (p, format!("`{name}`"), false)
   };
   let mut failed = None;
@@ -915,6 +948,7 @@ mod tests {
       dir.path(),
       &Default::default(),
       None,
+      &Default::default(),
     )
     .await;
     assert!(out.ok, "{}", out.output);
@@ -965,6 +999,7 @@ mod tests {
       dir.path(),
       &Default::default(),
       None,
+      &Default::default(),
     )
     .await;
     assert!(out.ok, "{}", out.output);
@@ -988,6 +1023,7 @@ mod tests {
       dir.path(),
       &Default::default(),
       None,
+      &Default::default(),
     )
     .await;
     assert!(!out.ok);
@@ -999,8 +1035,39 @@ mod tests {
       dir.path(),
       &Default::default(),
       None,
+      &Default::default(),
     )
     .await;
     assert!(!out.ok);
+  }
+
+  /// A path kept from the thread is no video to read, an alias's too.
+  #[tokio::test]
+  async fn what_is_kept_from_the_thread_is_no_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::fs::write(d.join("data/node.key"), "KEY-SECRET").unwrap();
+    std::os::unix::fs::symlink(d.join("data/node.key"), d.join("clip.mp4")).unwrap();
+    let blobs = BlobStore::open(&d.join("blobs")).unwrap();
+    let kept = crate::kept::Kept::paths([d.join("data/node.key")]);
+    let aliases = crate::place::Aliases::new(vec!["~/elsewhere".into()], &d.join("data"));
+    for path in ["clip.mp4", "data/node.key", "~/elsewhere/node.key"] {
+      let out = read(
+        &json!({ "attachment": path }),
+        &blobs,
+        &d.join("scratch"),
+        &d,
+        &aliases,
+        None,
+        &kept,
+      )
+      .await;
+      assert!(
+        !out.ok && out.output.contains("not read"),
+        "{path}: {}",
+        out.output
+      );
+    }
   }
 }

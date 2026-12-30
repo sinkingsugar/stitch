@@ -233,9 +233,10 @@ async fn otter_checked(
   input: &Value,
   cwd: &Path,
   read_only: bool,
+  kept: &crate::kept::Kept,
 ) -> std::result::Result<(), String> {
   use crate::otter::language;
-  let req = language::Request::parse(input, cwd)?;
+  let req = language::Request::parse_kept(input, cwd, kept)?;
   let cwd = cwd.to_owned();
   let effects = tokio::task::spawn_blocking(move || language::effects(&req, &cwd))
     .await
@@ -279,7 +280,7 @@ pub(crate) async fn check(
       read_only_allows(tools, a)?;
     }
     if a.tool == "otter_run" {
-      otter_checked(&a.input, &tools.otter.cwd, read_only)
+      otter_checked(&a.input, &tools.otter.cwd, read_only, &tools.otter.kept())
         .await
         .map_err(|e| format!("{:?}: its code does not check: {e}", a.label))?;
     }

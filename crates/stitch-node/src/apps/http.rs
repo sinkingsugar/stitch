@@ -15,6 +15,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -46,7 +47,33 @@ pub(crate) struct Desktop {
   token: String,
   /// `[apps] remote_host`, normalized: the remote web client's name.
   remote_host: Option<String>,
+  /// Addresses given to a browser's opener (`opening`): each lets one
+  /// browser in, once, for a short while.
+  nonces: Arc<std::sync::Mutex<Vec<Nonce>>>,
 }
+
+/// A nonce of `Desktop::opening`: taken once, at the host and path it was
+/// made for.
+struct Nonce {
+  nonce: String,
+  host: String,
+  path: String,
+  made: std::time::Instant,
+}
+
+/// Who a request is, by what it presents (`Desktop::presented`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cred {
+  /// The user's browser: the token, or a session made from it.
+  User,
+  /// The node's own browser for a thread's web tools (`browse_web`,
+  /// `web_eval`): an app's pages only, never the launcher, the built-in
+  /// client or dashboard, nor the node's WebSocket.
+  Tools,
+}
+
+/// How long an address handed to a browser's opener lets it in.
+const NONCE_TTL: Duration = Duration::from_secs(30);
 
 impl Desktop {
   /// A link that lets the browser in: on `host` (an app's, or `""` for
@@ -54,6 +81,105 @@ impl Desktop {
   pub(crate) fn url(&self, host: &str, path: &str) -> String {
     let sep = if path.contains('?') { '&' } else { '?' };
     format!("{}{path}{sep}k={}", self.origin(host), self.token)
+  }
+
+  /// A key derived from the token for `what`: what is made with it is not
+  /// the token, nor leads back to it.
+  fn key(&self, what: &str) -> [u8; 32] {
+    blake3::derive_key(what, self.token.as_bytes())
+  }
+
+  /// A cookie's value for a browser let in as the user: `s<id>.<mac>`,
+  /// checked without being kept anywhere, and never the long-lived token
+  /// itself (a cookie is read by whatever reads the browser's files).
+  fn session(&self) -> String {
+    let mut id = [0u8; 16];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id);
+    let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let mac = blake3::keyed_hash(&self.key("stitch apps session v1"), id.as_bytes());
+    format!("s{id}.{}", mac.to_hex())
+  }
+
+  /// What the node's own browser presents for a thread's web tools: let
+  /// into an app's pages only (`Cred::Tools`).
+  fn tools(&self) -> String {
+    let mac = blake3::keyed_hash(&self.key("stitch apps tools v1"), b"tools");
+    format!("t{}", mac.to_hex())
+  }
+
+  /// Who presents `value` (a `k=` of the address, or the cookie).
+  pub(crate) fn presented(&self, value: &str) -> Option<Cred> {
+    if value.is_empty() {
+      return None;
+    }
+    if value == self.token {
+      return Some(Cred::User);
+    }
+    if value == self.tools() {
+      return Some(Cred::Tools);
+    }
+    let (id, mac) = value.strip_prefix('s')?.split_once('.')?;
+    let want = blake3::keyed_hash(&self.key("stitch apps session v1"), id.as_bytes());
+    (blake3::Hash::from_hex(mac).ok()? == want).then_some(Cred::User)
+  }
+
+  /// `url` (an address of this server's, with the token or without) as
+  /// it is handed to a browser's opener: on a command line, which every
+  /// process of the user reads (`ps`), so never with the token. It
+  /// carries a nonce instead (`?n=`), taken once, within `NONCE_TTL`, at
+  /// that host and path only, for a session cookie. None for an address
+  /// that is not this server's.
+  pub(crate) fn opening(&self, url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    let ours = u.scheme() == "http"
+      && u.port() == Some(self.port)
+      && (host == "localhost" || host.ends_with(".localhost"));
+    if !ours {
+      return None;
+    }
+    let mut bytes = [0u8; 20];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).ok()?;
+    let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let kept: Vec<(String, String)> = u
+      .query_pairs()
+      .filter(|(k, _)| k != "k" && k != "n")
+      .map(|(k, v)| (k.into_owned(), v.into_owned()))
+      .collect();
+    let mut u = u;
+    u.set_query(None);
+    {
+      let mut q = u.query_pairs_mut();
+      for (k, v) in &kept {
+        q.append_pair(k, v);
+      }
+      q.append_pair("n", &nonce);
+    }
+    let mut nonces = self.nonces.lock().expect("nonces lock");
+    let now = std::time::Instant::now();
+    nonces.retain(|n| now.duration_since(n.made) < NONCE_TTL);
+    nonces.push(Nonce {
+      nonce,
+      host,
+      path: u.path().to_owned(),
+      made: now,
+    });
+    Some(u.to_string())
+  }
+
+  /// Takes a nonce of `opening`: whether it was one, not taken yet, not
+  /// too old, and presented at the host and path it was made for.
+  fn redeem(&self, nonce: &str, host: &str, path: &str) -> bool {
+    let mut nonces = self.nonces.lock().expect("nonces lock");
+    let now = std::time::Instant::now();
+    nonces.retain(|n| now.duration_since(n.made) < NONCE_TTL);
+    match nonces.iter().position(|n| n.nonce == nonce) {
+      Some(i) => {
+        let n = nonces.remove(i);
+        n.host == host && n.path == path
+      }
+      None => false,
+    }
   }
 
   /// The node's token, to keep it out of what a remote browser gets.
@@ -75,20 +201,21 @@ impl Desktop {
     }
   }
 
-  /// An address of this server's with the token added, for the node's own
-  /// browser (`browse_web`, `web_eval`) to get in; another address as it
-  /// is.
+  /// An address of an app here with what lets the node's own browser in
+  /// for a thread's web tools (`browse_web`, `web_eval`): a credential
+  /// for apps' pages alone (`Cred::Tools`), never the token. Not the
+  /// launcher (`localhost` itself), whose page is the user's; another
+  /// address as it is. The built-in client and dashboard refuse the
+  /// credential where they are served (`serve`).
   pub(crate) fn admit(&self, url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
     let host = u.host_str()?.to_ascii_lowercase();
-    let ours = u.scheme() == "http"
-      && u.port() == Some(self.port)
-      && (host == "localhost" || host.ends_with(".localhost"));
+    let ours = u.scheme() == "http" && u.port() == Some(self.port) && host.ends_with(".localhost");
     if !ours || u.query_pairs().any(|(k, _)| k == "k") {
       return None;
     }
     let mut u = u;
-    u.query_pairs_mut().append_pair("k", &self.token);
+    u.query_pairs_mut().append_pair("k", &self.tools());
     Some(u.to_string())
   }
 }
@@ -141,6 +268,7 @@ pub(crate) async fn start(
     port,
     token: token(&s.data)?,
     remote_host,
+    nonces: Arc::default(),
   };
   let v4 = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
     .await
@@ -260,12 +388,24 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
     .map(|p| p.as_str().to_owned())
     .unwrap_or_else(|| "/".into());
   let method = req.method().as_str().to_owned();
-  // The token, once in the address: a cookie of this host from then on.
+  // What lets a browser in, once in the address: a cookie of this host
+  // from then on. Never the long-lived token as the cookie: a session
+  // made from it (the user's browser), or the tools' own credential.
   let (bare, given) = without_token(&path);
-  if let Some(k) = given {
-    if k != d.token {
+  if let Some((k, nonce)) = given {
+    let bare_path = bare.split('?').next().unwrap_or("/");
+    let cookie = if nonce {
+      d.redeem(&k, &name, bare_path).then(|| d.session())
+    } else {
+      match d.presented(&k) {
+        Some(Cred::User) => Some(d.session()),
+        Some(Cred::Tools) => Some(d.tools()),
+        None => None,
+      }
+    };
+    let Some(cookie) = cookie else {
       return to_http(denied());
-    }
+    };
     return to_http(Response {
       status: 303,
       headers: vec![
@@ -277,14 +417,10 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
           // so it is set partitioned under the embedder, for it alone.
           if header("sec-fetch-dest").as_deref() == Some("iframe") {
             format!(
-              "{COOKIE}={}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=31536000",
-              d.token
+              "{COOKIE}={cookie}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=31536000"
             )
           } else {
-            format!(
-              "{COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000",
-              d.token
-            )
+            format!("{COOKIE}={cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")
           },
         ),
         ("Cache-Control".into(), "no-store".into()),
@@ -292,17 +428,60 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
       body: Vec::new(),
     });
   }
-  let has_cookie = header("cookie").is_some_and(|c| {
+  let cred = header("cookie").and_then(|c| {
     c.split(';')
       .filter_map(|kv| kv.trim().split_once('='))
-      .any(|(k, v)| k == COOKIE && v == d.token)
+      .filter(|(k, _)| *k == COOKIE)
+      .find_map(|(_, v)| d.presented(v))
   });
+  let has_cookie = cred.is_some();
   // The shared files of every app carry nothing of the user's.
   let public = path.starts_with("/_lib/")
     || path.starts_with("/_stitch/stitch.css")
     || path.starts_with("/_stitch/bridge.js");
   if !has_cookie && !public {
     return to_http(denied());
+  }
+  // A thread's web tools see apps' pages: not the launcher, not the
+  // built-in client or dashboard (the user's threads, approvals and the
+  // node's WebSocket are behind those), nor anything of the client's own.
+  let bare_path = path.split('?').next().unwrap_or("/").to_owned();
+  if cred == Some(Cred::Tools)
+    && !public
+    && (launcher
+      || builtin_host(s, &name)
+      || bare_path == ws::PATH
+      || bare_path == remote::SESSION_PATH
+      || super::blob::is_blob_path(&bare_path)
+      || bare_path == OPEN_PATH)
+  {
+    return to_http(denied());
+  }
+  // The launcher's links: an app's address with a nonce made as the link
+  // is followed (the page itself carries nothing that lets a browser in).
+  if launcher && bare_path == OPEN_PATH {
+    let host = path
+      .split_once('?')
+      .map(|(_, q)| q)
+      .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("h=")))
+      .unwrap_or("");
+    let ok = !host.is_empty()
+      && host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    return to_http(
+      match ok.then(|| d.opening(&d.address(host, "/"))).flatten() {
+        Some(to) => Response {
+          status: 303,
+          headers: vec![
+            ("Location".into(), to),
+            ("Cache-Control".into(), "no-store".into()),
+          ],
+          body: Vec::new(),
+        },
+        None => denied(),
+      },
+    );
   }
   // The web client asks whether it is a remote browser's: here, never.
   if path.split('?').next() == Some(remote::SESSION_PATH) {
@@ -401,7 +580,7 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
     );
   }
   if launcher && !public {
-    return to_http(list(s, d));
+    return to_http(list(s));
   }
   let r = serve::serve(
     s,
@@ -416,6 +595,21 @@ async fn handle(s: &Arc<Shared>, d: &Desktop, mut req: hyper::Request<Incoming>)
   )
   .await;
   to_http(r)
+}
+
+/// The launcher's link to an app: `/_open?h=<host>`.
+const OPEN_PATH: &str = "/_open";
+
+/// Whether `name` (a Host without its port) is a built-in app's pin: the
+/// web client's, the dashboard's.
+fn builtin_host(s: &Arc<Shared>, name: &str) -> bool {
+  let Some(super::Host::Pinned(p)) = super::Host::parse(name) else {
+    return false;
+  };
+  super::pinned_all(&s.state().index.lock().expect("index lock"))
+    .unwrap_or_default()
+    .iter()
+    .any(|a| a.host == p && a.builtin.is_some())
 }
 
 /// The pin of the built-in web client: the app the remote host serves.
@@ -614,20 +808,25 @@ async fn remote_request(
   to_http(r)
 }
 
-/// The path without `k=`, and the token it had.
-fn without_token(path: &str) -> (String, Option<String>) {
+/// The path without `k=` or `n=`, and the token or the nonce (true) it
+/// had.
+fn without_token(path: &str) -> (String, Option<(String, bool)>) {
   let Some((p, q)) = path.split_once('?') else {
     return (path.to_owned(), None);
   };
   let mut token = None;
   let rest: Vec<&str> = q
     .split('&')
-    .filter(|kv| match kv.strip_prefix("k=") {
-      Some(t) => {
-        token = Some(t.to_owned());
+    .filter(|kv| {
+      if let Some(t) = kv.strip_prefix("k=") {
+        token = Some((t.to_owned(), false));
         false
+      } else if let Some(t) = kv.strip_prefix("n=") {
+        token.get_or_insert((t.to_owned(), true));
+        false
+      } else {
+        !kv.is_empty()
       }
-      None => !kv.is_empty(),
     })
     .collect();
   let bare = if rest.is_empty() {
@@ -649,7 +848,7 @@ fn denied() -> Response {
 }
 
 /// The pinned apps, as links (each with the token: they are other hosts).
-fn list(s: &Arc<Shared>, d: &Desktop) -> Response {
+fn list(s: &Arc<Shared>) -> Response {
   let pinned = super::pinned(&s.state().index.lock().expect("index lock")).unwrap_or_default();
   let mut body = String::new();
   if pinned.is_empty() {
@@ -663,7 +862,9 @@ fn list(s: &Arc<Shared>, d: &Desktop) -> Response {
         "<li style=\"margin:10px 0\"><a href=\"{}\" style=\"display:flex;align-items:center;\
          gap:12px;text-decoration:none;color:inherit\"><img src=\"data:image/svg+xml;base64,{}\" \
          width=40 height=40 alt=\"\"><span>{}</span></a></li>",
-        d.url(&p.host, "/"),
+        // Not the address that lets a browser in: a page keeps what it
+        // shows, and whoever reads the page reads it.
+        format_args!("{OPEN_PATH}?h={}", p.host),
         base64::Engine::encode(
           &base64::engine::general_purpose::STANDARD,
           serve::icon(&p.name)
@@ -687,14 +888,22 @@ mod tests {
   fn the_token_leaves_the_address() {
     assert_eq!(
       without_token("/x?k=abc&y=1"),
-      ("/x?y=1".into(), Some("abc".into()))
+      ("/x?y=1".into(), Some(("abc".into(), false)))
     );
-    assert_eq!(without_token("/?k=abc"), ("/".into(), Some("abc".into())));
+    assert_eq!(
+      without_token("/?k=abc"),
+      ("/".into(), Some(("abc".into(), false)))
+    );
+    assert_eq!(
+      without_token("/x?y=1&n=once"),
+      ("/x?y=1".into(), Some(("once".into(), true)))
+    );
     assert_eq!(without_token("/x?y=1"), ("/x?y=1".into(), None));
     let d = Desktop {
       port: 7177,
       token: "t".into(),
       remote_host: None,
+      nonces: Arc::default(),
     };
     assert_eq!(d.url("", "/"), "http://localhost:7177/?k=t");
     assert_eq!(
@@ -702,13 +911,76 @@ mod tests {
       "http://pab.localhost:7177/a?b=1&k=t"
     );
     assert_eq!(d.address("pab", "/"), "http://pab.localhost:7177/");
-    // The node's own browser gets in where this server is, nowhere else.
-    assert_eq!(
-      d.admit("http://pab.localhost:7177/x?y=1").as_deref(),
-      Some("http://pab.localhost:7177/x?y=1&k=t")
-    );
+    // The node's own browser gets into an app's pages here, with a
+    // credential of its own (never the token), and nowhere else: not the
+    // launcher, whose page is the user's.
+    let admitted = d.admit("http://pab.localhost:7177/x?y=1").unwrap();
+    let k = admitted
+      .strip_prefix("http://pab.localhost:7177/x?y=1&k=")
+      .unwrap();
+    assert_ne!(k, "t");
+    assert_eq!(d.presented(k), Some(Cred::Tools));
+    assert_eq!(d.admit("http://localhost:7177/"), None);
+    assert_eq!(d.admit("http://127.0.0.1:7177/"), None);
+    // The user's browser: the token, or a session made from it (which is
+    // not the token, and not another node's).
+    assert_eq!(d.presented("t"), Some(Cred::User));
+    let session = d.session();
+    assert!(!session.contains('t') || session != "t");
+    assert_eq!(d.presented(&session), Some(Cred::User));
+    assert_eq!(d.presented("s00.00"), None);
+    assert_eq!(d.presented(""), None);
+    let other = Desktop {
+      port: 7177,
+      token: "u".into(),
+      remote_host: None,
+      nonces: Arc::default(),
+    };
+    assert_eq!(other.presented(&session), None);
+    assert_eq!(other.presented(k), None);
     assert_eq!(d.admit("http://pab.localhost:7178/"), None);
     assert_eq!(d.admit("https://example.com/"), None);
     assert_eq!(d.admit("http://evil.com:7177/"), None);
+  }
+
+  /// What a browser's opener is handed (a command line, which every
+  /// process of the user reads) never carries the token: a nonce, taken
+  /// once.
+  #[test]
+  fn an_opener_is_handed_a_nonce_never_the_token() {
+    let d = Desktop {
+      port: 7177,
+      token: "long-lived-token".into(),
+      remote_host: None,
+      nonces: Arc::default(),
+    };
+    let handed = d
+      .opening("http://pab.localhost:7177/a?b=1&k=long-lived-token#/t/x")
+      .unwrap();
+    assert!(!handed.contains("long-lived-token"), "{handed}");
+    let (start, rest) = handed.split_once("&n=").expect("a nonce");
+    assert_eq!(start, "http://pab.localhost:7177/a?b=1");
+    let (nonce, fragment) = rest.split_once('#').unwrap();
+    assert_eq!(fragment, "/t/x");
+    // Once, at the host and path it was made for, and only what was
+    // made here.
+    assert!(d.redeem(nonce, "pab.localhost", "/a"));
+    assert!(!d.redeem(nonce, "pab.localhost", "/a"));
+    assert!(!d.redeem("long-lived-token", "pab.localhost", "/a"));
+    for (host, path) in [("other.localhost", "/a"), ("pab.localhost", "/b")] {
+      let handed = d.opening("http://pab.localhost:7177/a").unwrap();
+      let nonce = handed.split_once("n=").unwrap().1;
+      assert!(!d.redeem(nonce, host, path), "{host}{path}");
+      // Taken by the try: not good after it.
+      assert!(!d.redeem(nonce, "pab.localhost", "/a"));
+    }
+    // Not for an address that is not this server's.
+    assert_eq!(d.opening("https://example.com/?k=x"), None);
+    assert_eq!(d.opening("http://localhost:7178/"), None);
+    // Too old: not taken.
+    let old = d.opening("http://localhost:7177/").unwrap();
+    let nonce = old.split_once("n=").unwrap().1.to_owned();
+    d.nonces.lock().unwrap()[0].made -= NONCE_TTL + Duration::from_secs(1);
+    assert!(!d.redeem(&nonce, "localhost", "/"));
   }
 }

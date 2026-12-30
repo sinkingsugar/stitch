@@ -237,10 +237,16 @@ pub fn for_request(system: &str, node: &str, thread: &stitch_records::RecordId) 
 
 /// The prompt for a new root thread.
 /// `context` is the thread's instructions and skills (`crate::context`).
-pub fn root(home: Option<&RecordRoot>, node: &str, detached: bool, context: &str) -> String {
+pub fn root(
+  home: Option<&RecordRoot>,
+  node: &str,
+  detached: bool,
+  context: &str,
+  kept: &crate::kept::Kept,
+) -> String {
   let custom = home
     .map(|h| h.dir().join("agents").join("root.md"))
-    .and_then(|p| std::fs::read_to_string(p).ok())
+    .and_then(|p| crate::context::read_text(kept, &p))
     .filter(|t| !t.trim().is_empty());
   let shells = stitch_shell::CAN_SPAWN;
   let mut out =
@@ -352,13 +358,16 @@ mod tests {
     );
     assert!(with.contains("`date` gives it") && with.contains("mention the time only when"));
     assert!(!time_section(&at, false).contains("`date`"));
-    assert!(root(None, "gamer", false, "").contains("\n# The time\n\nThis thread started on "));
+    assert!(
+      root(None, "gamer", false, "", &Default::default())
+        .contains("\n# The time\n\nThis thread started on ")
+    );
   }
 
   #[test]
   fn the_prompt_says_changed_instructions_supersede_it() {
     let ctx = "# Instructions\n\nUse tabs.\n";
-    let with = root(None, "gamer", false, ctx);
+    let with = root(None, "gamer", false, ctx, &Default::default());
     let said = with
       .find("The instructions and skills below are those this thread started with.")
       .expect("the sentence");
@@ -366,7 +375,10 @@ mod tests {
     assert!(said < at && with.ends_with(ctx));
     assert!(with.contains("`[Stitch: the instructions and skills for this thread changed`"));
     assert!(with.contains("the same authority as these, and these no longer apply."));
-    assert!(!root(None, "gamer", false, "").contains("The instructions and skills below"));
+    assert!(
+      !root(None, "gamer", false, "", &Default::default())
+        .contains("The instructions and skills below")
+    );
   }
 
   #[test]

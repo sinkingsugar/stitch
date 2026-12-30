@@ -157,6 +157,11 @@ pub fn read_only_allows(r: &Request) -> bool {
     // to a remote browser.
     | Request::Client
     | Request::Dashboard
+    // The node's identity (made on first use) and its peers: the CLI's.
+    | Request::Trust { .. }
+    // Starts the node's MCP servers.
+    | Request::McpCheck { .. }
+    | Request::OpenInBrowser { .. }
     | Request::AppThreads { .. }
     | Request::WebSessions { .. }
     | Request::Chat { .. }
@@ -309,6 +314,12 @@ pub fn remote_allows(r: &Request) -> bool {
       | Request::GuestSet { .. }
       | Request::ModelSettings { .. }
       | Request::Issue { .. }
+      // The node's identity (made on first use) and its peers, and its
+      // MCP servers started: a terminal's, not a remote browser's.
+      | Request::Trust { .. }
+      | Request::McpCheck { .. }
+      // The node's own machine's browser.
+      | Request::OpenInBrowser { .. }
   ) && !matches!(r, Request::Mode { mode: Some(_), .. })
 }
 
@@ -1683,6 +1694,14 @@ mod tests {
       Request::Cancel { thread: "t".into() },
     ] {
       assert!(!read_only_allows(&r), "{r:?}");
+    }
+    // The node's identity and its MCP servers are no remote browser's,
+    // read-only or not.
+    for r in [
+      Request::Trust { what: "id".into() },
+      Request::McpCheck { cwd: None },
+    ] {
+      assert!(!remote_allows(&r) && !read_only_allows(&r), "{r:?}");
     }
     for r in [
       Request::Client,

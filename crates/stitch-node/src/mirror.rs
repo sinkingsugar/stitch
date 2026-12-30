@@ -880,7 +880,11 @@ pub(crate) fn push_bundle(
     .parent()
     .expect("a parent")
     .join(format!("incoming-{}.bundle", std::process::id()));
-  let bytes = std::fs::read(bundle).map_err(io)?;
+  // Read through what is kept from a fixer (its credentials, the node's
+  // own secrets), as it is opened: a path that is, or has become, a link
+  // to one is no bundle.
+  let kept = crate::sandbox::kept_unattended(data, true);
+  let bytes = kept.read(bundle).map_err(io)?;
   if !(bytes.starts_with(b"# v2 git bundle\n") || bytes.starts_with(b"# v3 git bundle\n")) {
     return Err(Error::Config(format!(
       "{} is no bundle (`git bundle create`)",

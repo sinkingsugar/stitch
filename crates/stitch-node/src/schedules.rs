@@ -1398,8 +1398,9 @@ pub(crate) async fn run_check(
   // untrusted/tainted contexts stay fail-closed.
   let process = (s.embedded.is_none() && payload.is_none() && app.is_none() && !untrusted)
     .then(|| check_process(s, sch, &place, &dir, thread, read_only, fixer));
+  let kept = crate::sandbox::kept_unattended(&s.data, fixer);
   let out = tokio::task::spawn_blocking(move || {
-    let mut req = crate::otter::language::Request::parse(&input, &dir)?;
+    let mut req = crate::otter::language::Request::parse_kept(&input, &dir, &kept)?;
     if rule.is_some() {
       req.shards = rule;
     }
@@ -2524,12 +2525,10 @@ fn show(s: &Arc<Shared>, id: &str) -> Result<String> {
 /// An inline check that does not parse or compile is refused when it is
 /// set, not found out at its first firing (where it was taken for a
 /// failing firing, and a self-wake paused itself with its deadline).
-pub(crate) fn compiles(s: &Shared, code: &str) -> Result<()> {
-  let dir = s.data.as_path();
-  let req =
-    crate::otter::language::Request::parse(&json!({ "code": code }), dir).map_err(Error::Config)?;
-  crate::otter::language::effects(&req, dir)
-    .map(|_| ())
+pub(crate) fn compiles(_: &Shared, code: &str) -> Result<()> {
+  // With no file to include or read (`compiles_alone`): nothing asks
+  // before this runs, and a file's text comes back in a diagnostic.
+  crate::otter::language::compiles_alone(code, false)
     .map_err(|e| Error::Config(format!("the check does not compile:\n{e}")))
 }
 

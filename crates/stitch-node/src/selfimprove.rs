@@ -2926,6 +2926,25 @@ fn triage_in(index: &stitch_store::Index, t: &RecordId) -> bool {
 
 /// `stitch issue`, as its caller may (`Request::Issue`; who the caller is
 /// comes from the connection, `peer`): its lines.
+/// The settings `stitch issue settings` changes (given none of them, it
+/// only shows them).
+pub(crate) const SETTINGS: &[&str] = &[
+  "node",
+  "place",
+  "budget_usd",
+  "daily_usd",
+  "every",
+  "model",
+  "on",
+  "mode",
+  "delivery",
+  "auto_land",
+  "places",
+];
+
+/// `caller` is the connection's (`standing::Who::caller`): the user only
+/// from a terminal of theirs in no sandbox, never a process whose
+/// ancestry merely reads so.
 pub(crate) async fn request(s: &Arc<Shared>, caller: &Caller, input: Value) -> Result<Vec<String>> {
   let str_of = |k: &str| input.get(k).and_then(Value::as_str).map(str::to_owned);
   let need = |k: &str| str_of(k).ok_or_else(|| Error::Config(format!("{k}?")));
@@ -3258,21 +3277,9 @@ pub(crate) async fn request(s: &Arc<Shared>, caller: &Caller, input: Value) -> R
       Ok(out)
     }
     "settings" => {
-      let changing = [
-        "node",
-        "place",
-        "budget_usd",
-        "daily_usd",
-        "every",
-        "model",
-        "on",
-        "mode",
-        "delivery",
-        "auto_land",
-        "places",
-      ]
-      .iter()
-      .any(|k| input.get(*k).is_some_and(|v| !v.is_null()));
+      let changing = SETTINGS
+        .iter()
+        .any(|k| input.get(*k).is_some_and(|v| !v.is_null()));
       if !changing {
         let mut l = settings(s).lines();
         for p in places(s) {

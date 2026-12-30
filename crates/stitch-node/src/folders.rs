@@ -512,8 +512,17 @@ pub struct Ignore {
 
 impl Ignore {
   pub fn of(dir: &Path) -> Ignore {
+    Ignore::of_kept(dir, &crate::kept::Kept::default())
+  }
+
+  /// `of`, nothing of `kept` read as the list of what to ignore.
+  pub(crate) fn of_kept(dir: &Path, kept: &crate::kept::Kept) -> Ignore {
     let mut patterns: Vec<String> = IGNORED.iter().map(|p| (*p).to_owned()).collect();
-    if let Ok(text) = std::fs::read_to_string(dir.join(".stitch").join("ignore")) {
+    if let Some(text) = kept
+      .read(&dir.join(".stitch").join("ignore"))
+      .ok()
+      .and_then(|b| String::from_utf8(b).ok())
+    {
       patterns.extend(
         text
           .lines()

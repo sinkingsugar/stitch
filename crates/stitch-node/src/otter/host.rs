@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
-use otter_core::fs_access::FsAccess;
 use otter_core::signature::Effects;
 use otter_core::{CancelToken, Catalog};
 use otter_lang::{CallOptions, FsFiles, MemoryFiles, Source, Tool, ToolError, ToolInput};
@@ -399,6 +398,8 @@ pub(crate) fn lazy_section<'a>(defs: impl IntoIterator<Item = &'a ToolDef>) -> O
 pub(crate) struct Extra {
   env: Vec<(&'static str, String)>,
   read: Vec<PathBuf>,
+  /// What the thread's tools neither read nor write (`Kept`).
+  kept: crate::kept::Kept,
 }
 
 /// The Otter tools of a loop: its skills' scripts, and the language's own
@@ -437,9 +438,19 @@ pub struct OtterTools {
   /// and `Shell.*` shards (`super::process`). When `None` (app threads,
   /// unconfigured loops), process execution is denied fail-closed.
   pub(crate) process: Option<super::process::ProcessConfig>,
+  /// What the thread's tools neither read nor write (`Kept`), as the
+  /// thread's other tools have it: set where the tools are made, with
+  /// the thread's sandbox, mode and environment.
+  pub(crate) kept: crate::kept::Kept,
 }
 
 impl OtterTools {
+  /// What the thread's tools neither read nor write (`Kept`): Otter's
+  /// files (`FS.*`, `@read`, `@include`) are kept from the same paths.
+  pub(crate) fn kept(&self) -> crate::kept::Kept {
+    self.kept.clone()
+  }
+
   /// The tools of `scripts`, compiled (or taken compiled) by `compiled`.
   #[cfg(test)]
   pub(crate) fn new(compiled: &Scripts, scripts: &[Script], settings: OtterSettings) -> OtterTools {
@@ -680,7 +691,7 @@ impl OtterTools {
     let req = match name {
       "otter_search" => return outcome(language::search(input)),
       "otter_describe" => return outcome(language::describe(input)),
-      _ => match language::Request::parse(input, &self.cwd) {
+      _ => match language::Request::parse_kept(input, &self.cwd, &self.kept()) {
         Ok(mut r) => {
           r.shards = self.shard_rule();
           Arc::new(r)
@@ -800,7 +811,10 @@ impl OtterTools {
       };
       // Edge talk's tools read its database, given by path in their
       // `env` and granted to them alone; they run without asking.
-      let mut extra = Extra::default();
+      let mut extra = Extra {
+        kept: self.kept(),
+        ..Extra::default()
+      };
       if l.edge_talk() {
         let Some(db) = &self.edge_talk else {
           return ToolOutcome::err("edge talk's database is not on this node");
@@ -896,7 +910,10 @@ impl OtterTools {
           .clone()
           .unwrap_or_else(|| DEFAULT_GMAIL_API_BASE.to_owned());
         let build_env = |tok: &str, acct: &crate::gmail::AccountSecret| {
-          let mut e = Extra::default();
+          let mut e = Extra {
+            kept: self.kept(),
+            ..Extra::default()
+          };
           e.env.push(("gmail-token", tok.to_owned()));
           e.env.push(("gmail-email", acct.email.clone()));
           e.env
@@ -1148,7 +1165,7 @@ pub(crate) async fn run(
     ))
   };
   let mut services = otter_core::service::Services::default();
-  let mut access = FsAccess::within(cwd).unwrap_or_else(|_| FsAccess::denied());
+  let mut access = super::language::access(cwd, &extra.kept);
   for path in &extra.read {
     access = match access.grant_read(path) {
       Ok(a) => a,
@@ -2499,11 +2516,15 @@ mod tests {
         writable: vec![cwd.clone()],
         siblings: Vec::new(),
         unreadable: Vec::new(),
+        masked: Vec::new(),
+        masked_like: Vec::new(),
       }),
       read_only_sandbox: Some(stitch_shell::Sandbox {
         writable: Vec::new(),
         siblings: Vec::new(),
         unreadable: Vec::new(),
+        masked: Vec::new(),
+        masked_like: Vec::new(),
       }),
       cwd: cwd.clone(),
       place_env: None,
@@ -2639,11 +2660,15 @@ fi
         writable: vec![cwd.clone()],
         siblings: Vec::new(),
         unreadable: Vec::new(),
+        masked: Vec::new(),
+        masked_like: Vec::new(),
       }),
       read_only_sandbox: Some(stitch_shell::Sandbox {
         writable: Vec::new(),
         siblings: Vec::new(),
         unreadable: Vec::new(),
+        masked: Vec::new(),
+        masked_like: Vec::new(),
       }),
       cwd: cwd.clone(),
       place_env: None,
