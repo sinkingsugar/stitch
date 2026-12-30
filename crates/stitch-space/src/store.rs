@@ -3283,6 +3283,7 @@ impl Store {
     kind: u16,
     payload: PayloadRef,
     target: Option<RecordHash>,
+    after: &[RecordHash],
   ) -> Result<Written> {
     if !self.roster.logs.contains_key(&key) {
       return refused("no delegation of that log is held");
@@ -3295,6 +3296,7 @@ impl Store {
     let roster = self.head_for(last)?;
     let mut header = writer.draft(roster, kind, payload);
     header.target = target;
+    header.after = after.to_vec();
     writer
       .commit(header)
       .map_err(|e| Error::Refused(format!("{e:?}")))
@@ -3312,7 +3314,7 @@ impl Store {
     if !payload.is(&reference) {
       return refused("a payload over the limit");
     }
-    self.drafted((member, log), kind, reference, None)
+    self.drafted((member, log), kind, reference, None, &[])
   }
 
   /// The act `write_act` would write now, not written.
@@ -3323,7 +3325,7 @@ impl Store {
     kind: u16,
     target: RecordHash,
   ) -> Result<Written> {
-    self.drafted((member, log), kind, PayloadRef::EMPTY, Some(target))
+    self.drafted((member, log), kind, PayloadRef::EMPTY, Some(target), &[])
   }
 
   /// A space's act naming `target` and carrying `payload` (a project, a
@@ -3345,7 +3347,7 @@ impl Store {
     if !KindClass::of(kind).acts() {
       return refused("not an act");
     }
-    self.drafted((member, log), kind, reference, Some(target))
+    self.drafted((member, log), kind, reference, Some(target), &[])
   }
 
   /// Writes exactly what was drafted, byte for byte: refused when the
@@ -3438,7 +3440,25 @@ impl Store {
     payload: &Payload,
     blobs: &[&[u8]],
   ) -> Result<RecordHash> {
-    let drafted = self.draft(member, log, kind, payload)?;
+    self.write_after(member, log, kind, payload, blobs, &[])
+  }
+
+  /// `write`, saying which entries of other logs the writer had seen
+  /// (`Header::after`): a claim, which orders what is shown.
+  pub fn write_after(
+    &mut self,
+    member: MemberId,
+    log: LogId,
+    kind: u16,
+    payload: &Payload,
+    blobs: &[&[u8]],
+    after: &[RecordHash],
+  ) -> Result<RecordHash> {
+    let reference = payload.reference();
+    if !payload.is(&reference) {
+      return refused("a payload over the limit");
+    }
+    let drafted = self.drafted((member, log), kind, reference, None, after)?;
     self.publish(&drafted, Some(payload), blobs)
   }
 
