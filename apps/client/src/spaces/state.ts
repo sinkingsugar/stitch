@@ -101,7 +101,7 @@ const setKept = (k: Kept[]) => { kept.value = k; store("stitch.shares", k); };
 
 /** Opens `thread` to `space`; what was said before stays out unless `history`. */
 export async function share(space: string, thread: string, history: boolean): Promise<void> {
-  const t = await ask<OpenThread>({ open: { space, thread, history } });
+  const t = await ask<OpenThread>({ open: { space, thread, history, answer: false } });
   setKept(keep(kept.value, { thread, space, record: t.record, on: true, messages: t.messages }));
   await readList(space);
 }

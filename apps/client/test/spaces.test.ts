@@ -127,7 +127,7 @@ test("sharing keeps history out unless asked, and a stop already done is a stop"
   held = [1];
   await P.readSpaces();
   await P.share("s1", "t1", false);
-  expect(asked.find((o) => o.open).open).toEqual({ space: "s1", thread: "t1", history: false });
+  expect(asked.find((o) => o.open).open).toEqual({ space: "s1", thread: "t1", history: false, answer: false });
   expect(sharing(["t1"], P.kept.value, P.lists.value).state).toBe("on");
   await P.stopSharing(["t1"]);
   expect(sharing(["t1"], P.kept.value, P.lists.value).state).toBe("off");

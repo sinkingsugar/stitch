@@ -171,6 +171,10 @@ fn observable_message(m: &Msg) -> bool {
   {
     return false;
   }
+  // A teammate's words, not the user's: the space has its own memory.
+  if crate::spaces::say::teammate(m).is_some() {
+    return false;
+  }
   if m.role == Role::User {
     let text = message_text(&m.parts);
     let trimmed = text.trim_start();
@@ -4474,6 +4478,27 @@ mod tests {
       "erased unobserved message must stay out of recall archive:\n{}",
       m3_after.output
     );
+  }
+
+  #[test]
+  fn a_teammates_words_are_not_observed_as_the_users() {
+    let m = Msg {
+      id: "m1".into(),
+      at: "2026-11-11T06:59:30Z".parse().unwrap(),
+      role: Role::User,
+      from: Some(format!("teammate:{}:bea", "07".repeat(32))),
+      model: None,
+      parts: vec![Part::Text {
+        text: "the wave owns the restart timer from now on".into(),
+      }],
+      native: None,
+    };
+    assert!(!observable_message(&m));
+    let user = Msg {
+      from: Some("user@home".into()),
+      ..m
+    };
+    assert!(observable_message(&user));
   }
 
   #[test]

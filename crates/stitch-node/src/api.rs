@@ -1822,11 +1822,25 @@ pub enum SpaceOp {
     confirm: String,
   },
   /// Opens a thread of the user's to a space: its members read what is
-  /// said in it, from now on or (`history`) from its start.
+  /// said in it, from now on or (`history`) from its start, and write in
+  /// it (`Say`). `answer`: what a teammate writes starts a turn of the
+  /// user's agent; else it waits there for the user's next message.
   Open {
     space: String,
     thread: String,
     history: bool,
+    answer: bool,
+  },
+  /// Whether teammates' messages start a turn in a thread that is open.
+  Answer {
+    thread: String,
+    on: bool,
+  },
+  /// Writes in a teammate's open conversation, as the user.
+  Say {
+    space: String,
+    thread: String,
+    text: String,
   },
   /// Nothing more of a thread is given. What was, stays.
   Close {

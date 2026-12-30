@@ -24,18 +24,23 @@ Decided with the user, after the first two-machine run showed a signed notice bo
 - **Members see each other's open threads** (`stitch space threads`, the sidebar), and read one as it goes (`stitch space thread <space> <id> --follow`).
 - **A thread references another member's open thread** (`space:<space>/<id>` in a message, the scope mechanism of design §2.27 reading from the space): the agent works with that context, with its normal tools.
 - **Shared memory:** each node keeps, per space and locally (never synced between users, never folded into personal memory, gone on leaving), a memory of the space's standing records, each item naming its contributor and conversation; what is withdrawn, erased or cut by a removal is dropped before the next query. `recall` in a private thread adds what the spaces hold, cited `[space:<space>/<id>]`; in an open thread it searches that space alone. Text search works with no model.
-- **Next:** writing into a teammate's open thread (the message under one's own name, their agent answering), which is a room of several people (design §2.27) over a space's records; then removal of a member and a second admin from the clients.
+- **Writing in a teammate's open thread** (`stitch space say <space> <id> <text>`, `SpaceOp::Say`): a message under one's own name. On the owner's node it goes into the thread itself, said to be that teammate's and never the owner's: not given to the space again, not observed by memory, no approval of anything.
+  - **Who may have the agent answer** is the owner's, per thread: by default a teammate's message is shown and waits for the owner's next one, which the agent answers with both in view; with `--answer` (`stitch space answer <thread> on|off` after) a message a person wrote starts a turn, 12 an hour per thread at most, what is over waiting (said in `stitch space threads`). A message with a model in `used` never starts one, so two agents cannot keep each other going. The turn is the node's, not one the owner typed; the thread keeps its tools and approval mode, and approvals go to the owner.
+  - **Once:** the thread holds each message with its record's ID, written before the list of what was delivered (`local/heard.json`); a crash in between finds it in the thread. What was written before the thread was opened again, or while it was closed, stays in the space.
+  - **The order** everyone reads: each message after those before it in its author's log and those its header's `after` names (what its writer had seen), else by the claimed time. So a wrong clock never puts an answer above its question.
+  - **Not covered:** a thread that runs on another of the owner's nodes than the one in the space takes teammates' messages once it is continued here; until then they wait, and that is said. The others are not told that a thread was closed.
+- **Next:** removal of a member and a second admin from the clients.
 
 **What this sets aside for a trusted team, deliberately:**
 - **Sealing (§4) is not applied.** A member's text is read as their commits already are. A teammate whose machine is compromised can so steer one's agent; that is the risk a team already takes with a shared repository. Sealing stays the design for members not trusted, with trust per member the intended switch (not built).
 - **The publication gate** asks for nothing on an open thread's own messages. It stays for what is pulled from private threads or memory.
-- **Trusted does not mean "may start my agent":** a member's message alone starts no turn on another member's node and spends none of their money (§2, rule 2 stands). Who may call one's agent in a shared thread, and on what budget, is the owner's setting, by default the owner alone.
+- **Trusted does not mean "may start my agent":** a member's message alone starts no turn on another member's node and spends none of their money (§2, rule 2 stands). Who may call one's agent in a shared thread is the owner's setting, by default the owner alone (`--answer`, above).
 
 **Record kinds added:** 3, a conversation; 4, a message in it. The kinds of [product.md](spaces/product.md) (`attempt`, `designate`, `project`) stay in the format; their product surface is dropped.
 
 **The test this version is held to:** two members and their agents discuss a problem in an open thread; the next day, in a new thread, each one's agent knows what was decided and why, and nobody wrote a card.
 
-**As built, 2026-12-29** (branch `spaces`, not on main): open, close, list, read and follow from the CLI and the web client; references; shared recall; sync pushed on a kept connection. Verified between two nodes on one machine with scripted models, and the earlier card flow between two machines on one network; not yet run by people across the internet, nor against hostile members (the limits and reviews of §3 and [review-net.md](spaces/review-net.md) apply).
+**As built, 2026-12-29** (branch `spaces`, not on main): open, close, list, read and follow from the CLI and the web client; writing in a teammate's thread and having one's agent answer, from the CLI; references; shared recall; sync pushed on a kept connection. Verified between two nodes on one machine with scripted models, and the earlier card flow between two machines on one network; not yet run by people across the internet, nor against hostile members (the limits and reviews of §3 and [review-net.md](spaces/review-net.md) apply).
 
 ## 1. What it is
 
@@ -46,7 +51,7 @@ First a space; then a room of several people and their agents (§7).
 ## 2. What holds, always
 
 1. **Nodes are federated, never shared.** Only records cross between users; effects stay local. Nobody's agent runs anything on another member's machine, keys, budget or approvals.
-2. **No record a peer wrote starts a paid model turn.** Triage is local and free by default; the metered decision model is off unless a member turns it on for a space, with its own cap.
+2. **No record a peer wrote starts a paid model turn** the user did not allow: the one that may is a teammate's message in a thread opened with `--answer` (§0). Triage is local and free by default; the metered decision model is off unless a member turns it on for a space, with its own cap.
 3. **A space's records affect nothing outside it, and the store enforces that.** A space has a store, a crate and types of its own, with no conversion to the node's records. There is no kind of record for what is a member's alone (approvals, grants, thread mode, deletions, budget, trusted devices). Memory is a fold per space: no gist and no unasked recall across the boundary, and `memory` records never sync between users.
 4. **Private content leaves only through the publication gate.** A person confirms the exact bytes, the destination and that future members will read it, every time, with yolo too. The leak scan finds identifiers, not meaning: the person's reading is the gate.
 5. **Spaces have an address and protocols of their own.** A device's personal endpoint is never published. A second endpoint, made at its first space, serves the space protocols and nothing else.

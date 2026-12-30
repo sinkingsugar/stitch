@@ -7,6 +7,8 @@
 //! a message another thread or the node wrote. Secrets' values and the home
 //! directory's path are taken out on the way; nothing is asked.
 //!
+//! What the others write in one comes into it (`say`).
+//!
 //! What is open is this node's own to know (`local/open.json`): the thread,
 //! its record, and the time of the last message given. So a restart goes on
 //! where it stopped, and a thread compacted goes on in its successor.
@@ -24,7 +26,7 @@ use stitch_space::{Payload, Post, RecordHash, Store, kind};
 
 use super::{
   MIN_PREFIX, MemberLine, Open, Spaces, all, failed, member_line, net, post_of, private_dir,
-  random, read_json, record_of, refuse, resolve, root, standing, write_json,
+  random, read_json, record_of, refuse, resolve, root, say, standing, write_json,
 };
 use crate::Result;
 use crate::node::Shared;
@@ -34,24 +36,31 @@ use crate::node::Shared;
 const LOOK: Duration = Duration::from_millis(700);
 /// The longest text of one message: under a payload's bound, whatever
 /// else it holds.
-const MAX_TEXT: usize = 60 << 10;
+pub(super) const MAX_TEXT: usize = 60 << 10;
 /// Conversations listed, and messages read of one, at most.
 const MAX_THREADS: usize = 500;
-const MAX_MESSAGES: usize = 20_000;
+pub(super) const MAX_MESSAGES: usize = 20_000;
 
 /// A thread of this node's, open to a space.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Shown {
+pub(super) struct Shown {
   /// The thread as it was opened (its successors are found from it).
-  thread: String,
+  pub(super) thread: String,
   /// Its record in the space.
-  record: [u8; 32],
+  pub(super) record: [u8; 32],
   title: String,
   /// The last message given, by its time.
   upto: Option<Timestamp>,
   /// Closed: nothing more is given. What was, stays.
   #[serde(default)]
-  closed: bool,
+  pub(super) closed: bool,
+  /// What a teammate writes in it starts a turn of the user's agent.
+  #[serde(default)]
+  pub(super) answer: bool,
+  /// When it was opened again, in seconds: what teammates wrote before
+  /// starts nothing.
+  #[serde(default)]
+  pub(super) since: Option<i64>,
 }
 
 /// A conversation in the open, as listed.
@@ -65,6 +74,22 @@ pub struct OpenThread {
   pub messages: usize,
   /// When its last message was written, as its author claims.
   pub last: Option<i64>,
+  /// How the user's own stands, whoever changed it (this client, another,
+  /// a terminal); none for the others' conversations.
+  #[serde(default)]
+  pub sharing: Option<Sharing>,
+}
+
+/// How a conversation of the user's own is shared now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sharing {
+  /// What is said in it is given as it goes; false: it was closed.
+  pub open: bool,
+  /// What teammates write in it starts a turn of the user's agent (while
+  /// it is open).
+  pub answers: bool,
+  /// Why something teammates wrote waits, when it does.
+  pub held: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,7 +114,7 @@ fn file(dir: &Path) -> std::path::PathBuf {
   dir.join("local/open.json")
 }
 
-fn shown(dir: &Path) -> Vec<Shown> {
+pub(super) fn shown(dir: &Path) -> Vec<Shown> {
   read_json(&file(dir)).unwrap_or_default()
 }
 
@@ -134,7 +159,7 @@ fn remember(spaces: &Spaces, dir: &Path, list: &[Shown]) {
 }
 
 /// What leaves: without secrets' values, nor where this user's home is.
-fn clean(s: &Shared, text: &str) -> String {
+pub(super) fn clean(s: &Shared, text: &str) -> String {
   let mut out = s.vault.redact(text);
   if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok())
     && home.len() > 1
@@ -152,22 +177,30 @@ fn clean(s: &Shared, text: &str) -> String {
   out
 }
 
-fn append(store: &mut Store, open: &Open, k: u16, post: &Post) -> Result<RecordHash> {
+pub(super) fn append(
+  store: &mut Store,
+  open: &Open,
+  k: u16,
+  post: &Post,
+  after: &[RecordHash],
+) -> Result<RecordHash> {
   let payload = Payload {
     salt: random(),
     bytes: post.encode(),
   };
   store
-    .write(open.member, open.log()?, k, &payload, &[])
+    .write_after(open.member, open.log()?, k, &payload, &[], after)
     .map_err(failed)
 }
 
 /// Opens `thread` to `space`: its messages from now on, or all of them.
+/// `answer`: what teammates write in it starts a turn.
 pub(super) fn share(
   s: &Arc<Shared>,
   space: &str,
   thread: &str,
   history: bool,
+  answer: bool,
 ) -> Result<OpenThread> {
   let root = root(s);
   let (id, name) = resolve(&root, space)?;
@@ -200,12 +233,18 @@ pub(super) fn share(
     }
     match known {
       // Opened before: the same conversation goes on.
-      Some(i) => RecordHash(list[i].record),
+      Some(i) => {
+        let r = RecordHash(list[i].record);
+        // What teammates wrote before stays in the space.
+        let there = store.replies(&r, MAX_MESSAGES).map_err(failed)?;
+        say::passed(&open.dir, &r, &there)?;
+        r
+      }
       None => {
         let mut post = Post::text("");
         post.title = Some(title.clone());
         post.claimed_at = Some(super::now());
-        let r = append(store, &open, kind::THREAD, &post)?;
+        let r = append(store, &open, kind::THREAD, &post, &[])?;
         store
           .seal(open.member, open.log()?, &open.device()?)
           .map_err(failed)?;
@@ -217,6 +256,8 @@ pub(super) fn share(
   match known {
     Some(i) => {
       list[i].closed = false;
+      list[i].answer = answer;
+      list[i].since = Some(super::now());
       // What was said while it was closed stays out.
       if !history {
         list[i].upto = now;
@@ -228,17 +269,39 @@ pub(super) fn share(
       title,
       upto: if history { None } else { now },
       closed: false,
+      answer,
+      since: None,
     }),
   }
   private_dir(&open.dir.join("local"))?;
   write_json(&file(&open.dir), &list)?;
   remember(&s.spaces, &open.dir, &list);
   let entry = entry.lock().expect("space lock");
-  line(&entry.store, &mine(&open.dir), record)
+  line(&entry.store, &mine(&s.spaces, &open.dir), record)
 }
 
-/// Closes a thread: nothing more of it is given.
+/// Closes a thread: nothing more of it is given, or heard.
 pub(super) fn close(s: &Arc<Shared>, thread: &str) -> Result<()> {
+  change(s, thread, |t| t.closed = true).map(drop)
+}
+
+/// Whether what teammates write in a thread that is open starts a turn,
+/// from the next message on.
+pub(super) fn answers(s: &Arc<Shared>, thread: &str, on: bool) -> Result<OpenThread> {
+  let (id, record) = change(s, thread, |t| t.answer = on)?;
+  let root = root(s);
+  let mine = mine(&s.spaces, &root.join(id.to_string()));
+  let entry = s.spaces.entry(&root, id)?;
+  let entry = entry.lock().expect("space lock");
+  line(&entry.store, &mine, record)
+}
+
+/// Changes how a thread that is open is shared: its space, its record.
+fn change(
+  s: &Arc<Shared>,
+  thread: &str,
+  f: impl FnOnce(&mut Shown),
+) -> Result<(stitch_space::SpaceId, RecordHash)> {
   let thread: RecordId = thread.parse()?;
   let chain = lineage(s, &thread);
   let _one = s.spaces.publishing.lock().expect("publishing lock");
@@ -250,10 +313,11 @@ pub(super) fn close(s: &Arc<Shared>, thread: &str) -> Result<()> {
       .iter_mut()
       .find(|t| !t.closed && chain.iter().any(|c| c.as_str() == t.thread))
     {
-      t.closed = true;
+      f(t);
+      let record = RecordHash(t.record);
       write_json(&file(&dir), &list)?;
       remember(&s.spaces, &dir, &list);
-      return Ok(());
+      return Ok((id, record));
     }
   }
   refuse("that thread is not open to a space")
@@ -264,11 +328,22 @@ fn title(s: &Arc<Shared>, thread: &RecordId) -> String {
   clean(s, crate::scopes::clip(&t, 200).trim())
 }
 
-/// This node's own conversations in a space: their records, and threads.
-fn mine(dir: &Path) -> HashMap<[u8; 32], String> {
+/// This node's own conversations in a space, by their records: the thread
+/// each is, and how it is shared.
+type Mine = HashMap<[u8; 32], (String, Sharing)>;
+
+pub(super) fn mine(spaces: &Spaces, dir: &Path) -> Mine {
+  let held = spaces.held.lock().expect("held lock");
   shown(dir)
     .into_iter()
-    .map(|t| (t.record, t.thread))
+    .map(|t| {
+      let sharing = Sharing {
+        open: !t.closed,
+        answers: t.answer,
+        held: held.get(&t.record).filter(|_| !t.closed).cloned(),
+      };
+      (t.record, (t.thread, sharing))
+    })
     .collect()
 }
 
@@ -321,7 +396,7 @@ fn give(s: &Arc<Shared>, root: &Path, id: stitch_space::SpaceId, name: String) -
       post.title = Some(title.clone());
       post.replies_to = Some(RecordHash(t.record));
       post.claimed_at = Some(super::now());
-      append(store, &open, kind::THREAD, &post)?;
+      append(store, &open, kind::THREAD, &post, &[])?;
       t.title = title;
     }
     for m in &new {
@@ -329,7 +404,10 @@ fn give(s: &Arc<Shared>, root: &Path, id: stitch_space::SpaceId, name: String) -
       post.replies_to = Some(RecordHash(t.record));
       post.claimed_at = Some(m.at.as_second());
       post.used = m.model.clone().into_iter().collect();
-      append(store, &open, kind::MESSAGE, &post)?;
+      // The teammates' messages it came after in the thread, so that it is
+      // read after them whatever their clocks say.
+      let newest = m.after.len().saturating_sub(say::MAX_AFTER);
+      append(store, &open, kind::MESSAGE, &post, &m.after[newest..])?;
       t.upto = Some(m.at);
     }
     store
@@ -370,6 +448,7 @@ fn stamp(s: &Arc<Shared>, thread: &str) -> Option<Stamp> {
 /// Follows this node's open threads, for as long as it runs.
 pub(crate) async fn follow(s: Weak<Shared>) {
   let mut seen: HashMap<String, Stamp> = HashMap::new();
+  let mut hearing = say::Hearing::default();
   if let Some(s) = s.upgrade() {
     let root = root(&s);
     for (id, _) in all(&root).unwrap_or_default() {
@@ -383,13 +462,16 @@ pub(crate) async fn follow(s: Weak<Shared>) {
     let open = s.spaces.open.lock().expect("open lock").clone();
     if open.is_empty() {
       seen.clear();
+      hearing = say::Hearing::default();
       continue;
     }
     let before = std::mem::take(&mut seen);
-    let looked = tokio::task::spawn_blocking(move || look(&s, &open, before)).await;
+    let s2 = s.clone();
+    let looked = tokio::task::spawn_blocking(move || look(&s2, &open, before)).await;
     if let Ok(now) = looked {
       seen = now;
     }
+    hearing = say::hear(&s, hearing).await;
   }
 }
 
@@ -430,10 +512,71 @@ fn look(
   seen
 }
 
-/// A conversation's messages, in the order they were written: by the time
-/// their authors claim, then by their place in the author's log.
-fn messages(store: &Store, record: &RecordHash) -> Result<Vec<OpenMessage>> {
-  let mut out = Vec::new();
+/// Where a message stands among a conversation's.
+struct Place {
+  at: Option<i64>,
+  log: ([u8; 16], [u8; 16]),
+  seq: u64,
+  record: RecordHash,
+  after: Vec<RecordHash>,
+}
+
+/// The order messages are read in: each after those before it in its
+/// author's log and after those its author says they had seen
+/// (`Header::after`); else by the time their authors claim. The same for
+/// everyone who holds the same messages, and an answer is never above what
+/// it answers because of a wrong clock.
+fn order(places: &[Place]) -> Vec<usize> {
+  let at: HashMap<RecordHash, usize> = places
+    .iter()
+    .enumerate()
+    .map(|(i, p)| (p.record, i))
+    .collect();
+  let mut next: Vec<Vec<usize>> = vec![Vec::new(); places.len()];
+  let mut before = vec![0usize; places.len()];
+  let mut by_log: Vec<usize> = (0..places.len()).collect();
+  by_log.sort_by_key(|&i| (places[i].log, places[i].seq, places[i].record));
+  let chained = by_log
+    .windows(2)
+    .filter(|w| places[w[0]].log == places[w[1]].log)
+    .map(|w| (w[0], w[1]));
+  let said = places.iter().enumerate().flat_map(|(i, p)| {
+    p.after
+      .iter()
+      .filter_map(|a| at.get(a))
+      .map(move |&a| (a, i))
+  });
+  for (a, b) in chained.chain(said) {
+    next[a].push(b);
+    before[b] += 1;
+  }
+  let key = |i: usize| std::cmp::Reverse((places[i].at, places[i].seq, places[i].record, i));
+  let mut ready: std::collections::BinaryHeap<_> = (0..places.len())
+    .filter(|&i| before[i] == 0)
+    .map(key)
+    .collect();
+  let mut out = Vec::with_capacity(places.len());
+  let mut done = vec![false; places.len()];
+  while let Some(std::cmp::Reverse((.., i))) = ready.pop() {
+    out.push(i);
+    done[i] = true;
+    for &n in &next[i] {
+      before[n] -= 1;
+      if before[n] == 0 {
+        ready.push(key(n));
+      }
+    }
+  }
+  // A forked log can make them go round: what is left, by its time.
+  let mut left: Vec<usize> = (0..places.len()).filter(|&i| !done[i]).collect();
+  left.sort_by_key(|&i| (places[i].at, places[i].seq, places[i].record));
+  out.extend(left);
+  out
+}
+
+/// A conversation's messages, in `order`.
+pub(super) fn messages(store: &Store, record: &RecordHash) -> Result<Vec<OpenMessage>> {
+  let (mut places, mut out) = (Vec::new(), Vec::new());
   for r in store.replies(record, MAX_MESSAGES).map_err(failed)? {
     let (header, marks) = standing(store, &r)?;
     if header.kind != kind::MESSAGE || marks.content != Content::Shown {
@@ -442,20 +585,23 @@ fn messages(store: &Store, record: &RecordHash) -> Result<Vec<OpenMessage>> {
     let Some(post) = post_of(store, &r)?.1 else {
       continue;
     };
-    out.push((
-      post.claimed_at,
-      header.seq,
-      OpenMessage {
-        record: r.to_string(),
-        by: member_line(store, header.member),
-        model: post.used.into_iter().next(),
-        at: post.claimed_at,
-        text: post.text,
-      },
-    ));
+    places.push(Place {
+      at: post.claimed_at,
+      log: (header.member.0, header.log.0),
+      seq: header.seq,
+      record: r,
+      after: header.after,
+    });
+    out.push(Some(OpenMessage {
+      record: r.to_string(),
+      by: member_line(store, header.member),
+      model: post.used.into_iter().next(),
+      at: post.claimed_at,
+      text: post.text,
+    }));
   }
-  out.sort_by_key(|(at, seq, _)| (*at, *seq));
-  Ok(out.into_iter().map(|(_, _, m)| m).collect())
+  let order = order(&places);
+  Ok(order.into_iter().filter_map(|i| out[i].take()).collect())
 }
 
 /// Its title now: the newest its author gave it.
@@ -479,16 +625,17 @@ fn title_now(store: &Store, record: &RecordHash) -> Result<String> {
   )
 }
 
-fn line(store: &Store, mine: &HashMap<[u8; 32], String>, record: RecordHash) -> Result<OpenThread> {
+fn line(store: &Store, mine: &Mine, record: RecordHash) -> Result<OpenThread> {
   let (header, _) = standing(store, &record)?;
   let messages = messages(store, &record)?;
   Ok(OpenThread {
     record: record.to_string(),
     title: title_now(store, &record)?,
     by: member_line(store, header.member),
-    mine: mine.get(&record.0).cloned(),
+    mine: mine.get(&record.0).map(|(t, _)| t.clone()),
     messages: messages.len(),
     last: messages.last().and_then(|m| m.at),
+    sharing: mine.get(&record.0).map(|(_, s)| s.clone()),
   })
 }
 
@@ -496,7 +643,7 @@ fn line(store: &Store, mine: &HashMap<[u8; 32], String>, record: RecordHash) -> 
 pub(crate) fn threads(spaces: &Spaces, root: &Path, space: &str) -> Result<Vec<OpenThread>> {
   let (id, name) = resolve(root, space)?;
   let open = Open::new(root, id, name)?;
-  let mine = mine(&open.dir);
+  let mine = mine(spaces, &open.dir);
   let entry = spaces.entry(root, id)?;
   let entry = entry.lock().expect("space lock");
   let store = &entry.store;
@@ -526,7 +673,7 @@ pub(crate) fn read(
 ) -> Result<OpenRead> {
   let (id, name) = resolve(root, space)?;
   let open = Open::new(root, id, name)?;
-  let mine = mine(&open.dir);
+  let mine = mine(spaces, &open.dir);
   let entry = spaces.entry(root, id)?;
   let entry = entry.lock().expect("space lock");
   let store = &entry.store;
@@ -615,4 +762,42 @@ pub(crate) fn for_agent(
     ));
   }
   Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn place(who: u8, seq: u64, at: i64, after: &[(u8, u64)]) -> Place {
+    let record = |who: u8, seq: u64| RecordHash([who * 16 + seq as u8; 32]);
+    Place {
+      at: Some(at),
+      log: ([who; 16], [who; 16]),
+      seq,
+      record: record(who, seq),
+      after: after.iter().map(|(w, s)| record(*w, *s)).collect(),
+    }
+  }
+
+  #[test]
+  fn an_answer_is_read_after_what_it_answers_whatever_the_clocks_say() {
+    // Ada asks at 10; bea, whose clock is a minute ahead, says something;
+    // ada's agent answers it at 12, and ada goes on at 13.
+    let ps = [
+      place(1, 3, 12, &[(2, 1)]),
+      place(2, 1, 71, &[(1, 2)]),
+      place(1, 4, 13, &[]),
+      place(1, 2, 10, &[]),
+    ];
+    assert_eq!(order(&ps), [3, 1, 0, 2]);
+    // Within one second, with nothing said of what was seen: a log's order.
+    let ps = [place(1, 5, 10, &[]), place(1, 4, 10, &[])];
+    assert_eq!(order(&ps), [1, 0]);
+    // What names something not here is not held back by it.
+    let ps = [place(2, 1, 5, &[(1, 9)]), place(1, 1, 4, &[])];
+    assert_eq!(order(&ps), [1, 0]);
+    // Two that name each other are both shown.
+    let ps = [place(1, 1, 5, &[(2, 1)]), place(2, 1, 4, &[(1, 1)])];
+    assert_eq!(order(&ps), [1, 0]);
+  }
 }

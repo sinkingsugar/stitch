@@ -4290,9 +4290,11 @@ fn run(cli: Cli) -> Result<()> {
       })?;
     }
     Command::Space { action } => {
-      // A draft's `@file` is read here, where the path was typed.
+      // An `@file` is read here, where the path was typed.
       let text = match action {
         spaces::SpaceCommand::Draft { text, .. } => Some(text_arg(text)?),
+        spaces::SpaceCommand::Say { text, .. } if text == "-" => Some(read_stdin()?),
+        spaces::SpaceCommand::Say { text, .. } => Some(text_arg(text)?),
         _ => None,
       };
       runtime()?.block_on(async {

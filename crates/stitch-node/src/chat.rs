@@ -1522,6 +1522,8 @@ pub fn unfinished(ctx: &ChatContext<'_>, thread: &RecordId) -> Result<Option<Unf
           Some("refusal") => None,
           _ => continue,
         },
+        // It waits for the user: the turn before it is as it was.
+        Event::Msg(m) if crate::spaces::say::teammate(m).is_some() => continue,
         Event::Msg(m) => match m.role {
           Role::Assistant => None,
           Role::User | Role::System => Some(CUT_OFF),
@@ -1893,16 +1895,24 @@ pub(crate) struct Said {
   /// The model that said it; none: the user typed it.
   pub model: Option<String>,
   pub text: String,
+  /// The teammates' messages (their records in the space) that came into
+  /// the thread between this and what was said before it.
+  pub after: Vec<stitch_space::RecordHash>,
 }
 
 /// What the user typed and what the agent said in a thread, in order, and
 /// nothing else: not what tools printed, what was recalled, a briefing, nor
-/// what another thread or the node wrote. An attachment is said, not given.
+/// what another thread, a teammate or the node wrote. An attachment is said, not given.
 pub(crate) fn said(ctx: &ChatContext<'_>, thread: &RecordId) -> Result<Vec<Said>> {
   let (segments, _) = chain(ctx, thread)?;
   let mut out = Vec::new();
+  let mut after = Vec::new();
   for m in segments.into_iter().flat_map(|s| s.events) {
     let Event::Msg(m) = m else { continue };
+    if let Some((record, _)) = crate::spaces::say::teammate(&m) {
+      after.push(record);
+      continue;
+    }
     let agent = m.role == Role::Assistant;
     if unshown(&m) || !(agent || by_user(&m)) || crate::share::is_shared(m.from.as_deref()) {
       continue;
@@ -1933,9 +1943,36 @@ pub(crate) fn said(ctx: &ChatContext<'_>, thread: &RecordId) -> Result<Vec<Said>
       at: m.at,
       model: agent.then(|| m.model.unwrap_or_else(|| "an agent".into())),
       text,
+      after: std::mem::take(&mut after),
     });
   }
   Ok(out)
+}
+
+/// The teammates' messages in a thread (their records in the space), and
+/// whether nothing came after the last of them: no reply, no message of
+/// the user's or the node's, no turn that failed.
+pub(crate) fn teammates_in(
+  ctx: &ChatContext<'_>,
+  thread: &RecordId,
+) -> Result<(std::collections::HashSet<stitch_space::RecordHash>, bool)> {
+  let (segments, _) = chain(ctx, thread)?;
+  let mut records = std::collections::HashSet::new();
+  let mut last = false;
+  for e in segments.iter().flat_map(|s| &s.events) {
+    match e {
+      Event::Msg(m) => match crate::spaces::say::teammate(m) {
+        Some((record, _)) => {
+          records.insert(record);
+          last = true;
+        }
+        None => last = false,
+      },
+      e if is_failed(e) => last = false,
+      _ => {}
+    }
+  }
+  Ok((records, last))
 }
 
 /// A line of a thread: its segments in order, each cut where a rewind
@@ -5658,7 +5695,10 @@ fn push_shown(e: Event, out: &mut Vec<Shown>) {
       let who = match m.role {
         Role::User if m.from.as_deref() == Some("tool") => "output".to_owned(),
         Role::User if m.from.as_deref() == Some("memory") => "memory".to_owned(),
-        Role::User => "you".to_owned(),
+        Role::User => match crate::spaces::say::teammate(&m) {
+          Some((_, name)) => format!("{name} (teammate)"),
+          None => "you".to_owned(),
+        },
         // A room's reply: who said it, then on what.
         Role::Assistant => match (
           m.from.as_deref().and_then(crate::rooms::speaker_of),

@@ -13,8 +13,8 @@ use serde::de::DeserializeOwned;
 use stitch_node::api::{Reply, Request, SpaceAct, SpaceOp};
 use stitch_node::client::Client;
 use stitch_node::spaces::{
-  ActPreview, Hit, Invited, JoinRequest, JoinState, Joining, MemberLine, OpenRead, OpenThread,
-  Preview, Published, Record, SpaceInfo, SpaceLine, Synced,
+  ActPreview, Hit, Invited, JoinRequest, JoinState, Joining, MemberLine, OpenMessage, OpenRead,
+  OpenThread, Preview, Published, Record, SpaceInfo, SpaceLine, Synced,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -77,9 +77,29 @@ pub(crate) enum SpaceCommand {
     /// What was said before too, from its start.
     #[arg(long)]
     history: bool,
+    /// What teammates write in it starts a turn of your agent, at your
+    /// cost. Without it their messages wait there for your next one.
+    #[arg(long)]
+    answer: bool,
   },
-  /// Stop giving a thread's messages. What was given stays.
+  /// Stop giving a thread's messages, and taking teammates'. What was
+  /// given stays.
   Close { thread: String },
+  /// Whether your agent answers what teammates write in a thread you
+  /// opened, from their next message on.
+  Answer {
+    thread: String,
+    #[arg(value_enum)]
+    on: OnOff,
+  },
+  /// Write in a teammate's conversation, under your name.
+  Say {
+    space: String,
+    /// Its ID (`stitch space threads`).
+    id: String,
+    /// The text, `@file`, or `-` for what is piped in.
+    text: String,
+  },
   /// The conversations open in a space: who works on what.
   Threads { space: String },
   /// Read one of them. Your agent reads it too: name it
@@ -138,6 +158,12 @@ pub(crate) enum SpaceCommand {
   Erase { space: String, record: String },
   /// Show again what its author hid.
   Restore { space: String, record: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum OnOff {
+  On,
+  Off,
 }
 
 /// `text` with what a terminal would act on, or not show, written out.
@@ -324,6 +350,19 @@ fn print_thread(space: &str, t: &OpenThread) {
     when(t.last)
   );
   println!("  │ space:{}/{}", one(space), short(&t.record));
+  if let Some(s) = &t.sharing {
+    println!(
+      "  │ {}",
+      match (s.open, s.answers) {
+        (false, _) => "closed: nothing more is given or taken",
+        (true, true) => "open; your agent answers what teammates write",
+        (true, false) => "open; what teammates write waits for your next message",
+      }
+    );
+    if let Some(why) = &s.held {
+      println!("  │ teammates' messages wait: {}", one(why));
+    }
+  }
 }
 
 /// Shows a conversation; with `follow`, what is said after too.
@@ -335,6 +374,9 @@ async fn read_open(
   limit: usize,
 ) -> Result<()> {
   let mut from = None;
+  // One written earlier can come late, and moves the numbers: each look
+  // reads the last ones again, and shows what was not shown.
+  let mut seen = std::collections::HashSet::new();
   loop {
     let r: OpenRead = ask(
       c,
@@ -349,7 +391,7 @@ async fn read_open(
     if from.is_none() {
       print_thread(space, &r.thread);
     }
-    for m in &r.messages {
+    for m in r.messages.iter().filter(|m| seen.insert(m.record.clone())) {
       let model = m
         .model
         .as_deref()
@@ -361,7 +403,7 @@ async fn read_open(
     if !follow {
       return Ok(());
     }
-    from = Some(r.from + r.messages.len());
+    from = Some((r.from + r.messages.len()).saturating_sub(50).max(r.from));
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
   }
 }
@@ -626,6 +668,7 @@ pub(crate) async fn run(
       space,
       thread,
       history,
+      answer,
     } => {
       let t: OpenThread = ask(
         c,
@@ -633,6 +676,7 @@ pub(crate) async fn run(
           space: space.clone(),
           thread: thread.clone(),
           history: *history,
+          answer: *answer,
         },
       )
       .await?;
@@ -646,7 +690,62 @@ pub(crate) async fn run(
           "from now on"
         }
       );
+      if *answer {
+        println!(
+          "What teammates write in it starts a turn of your agent, at your cost, {} an hour at \
+           most.",
+          stitch_node::spaces::TURNS_PER_HOUR
+        );
+      } else {
+        println!(
+          "What teammates write in it waits there for your next message (to have your agent \
+           answer: stitch space answer {thread} on)."
+        );
+      }
       println!("Your memory is not searched from it. To stop: stitch space close {thread}");
+    }
+    SpaceCommand::Answer { thread, on } => {
+      let t: OpenThread = ask(
+        c,
+        SpaceOp::Answer {
+          thread: thread.clone(),
+          on: *on == OnOff::On,
+        },
+      )
+      .await?;
+      if *on == OnOff::On {
+        println!(
+          "\"{}\": from their next message on, your agent answers teammates, at your cost, {} \
+           an hour at most",
+          one(&t.title),
+          stitch_node::spaces::TURNS_PER_HOUR
+        );
+      } else {
+        println!(
+          "\"{}\": what teammates write waits for your next message",
+          one(&t.title)
+        );
+      }
+    }
+    SpaceCommand::Say {
+      space,
+      id,
+      text: given,
+    } => {
+      let m: OpenMessage = ask(
+        c,
+        SpaceOp::Say {
+          space: space.clone(),
+          thread: id.clone(),
+          text: text.unwrap_or_else(|| given.clone()),
+        },
+      )
+      .await?;
+      println!("{}  said, as {}", short(&m.record), who(&m.by));
+      println!(
+        "To read on: stitch space thread \"{}\" {id} --follow",
+        one(space)
+      );
     }
     SpaceCommand::Close { thread } => {
       let () = ask(
@@ -656,7 +755,7 @@ pub(crate) async fn run(
         },
       )
       .await?;
-      println!("closed: nothing more of it is given");
+      println!("closed: nothing more of it is given, and what teammates write stays in the space");
     }
     SpaceCommand::Threads { space } => {
       let list: Vec<OpenThread> = ask(

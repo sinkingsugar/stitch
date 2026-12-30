@@ -6,7 +6,7 @@
 export type SpaceLine = { id: string; name: string };
 export type MemberLine = { id: string; name: string; machine: boolean };
 /** A conversation shared in a space. `mine`: the thread it is here, when it is
- * the user's own (said of closed ones too: the node does not tell). */
+ * the user's own (closed ones too: `sharing` tells). */
 export type OpenThread = {
   record: string;
   title: string;
@@ -14,6 +14,15 @@ export type OpenThread = {
   mine: string | null;
   messages: number;
   last: number | null;
+  /** How the user's own stands now, whoever changed it (another client, a
+   * terminal); null or absent for the others', and from an older node. */
+  sharing?: {
+    open: boolean;
+    /** What teammates write in it starts a turn of the user's agent. */
+    answers: boolean;
+    /** Why something teammates wrote waits, when it does. */
+    held: string | null;
+  } | null;
 };
 export type OpenMessage = { record: string; by: MemberLine; model: string | null; at: number | null; text: string };
 export type OpenRead = { thread: OpenThread; from: number; messages: OpenMessage[] };

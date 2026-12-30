@@ -11,6 +11,8 @@
 //!     device.key   this device's, in this space
 //!     log          the log this device publishes
 //!     hints.json   where the invitation said the inviter is
+//!     open.json    this user's threads open to it (`open`)
+//!     heard.json   what teammates wrote in them, delivered (`say`)
 //!     drafts/      what was frozen for review
 //! <data>/spaces-index/<space>/   the store's index: derived, and believed
 //! <data>/identity/spaces-store.secret   what its remembered checks are keyed with
@@ -41,6 +43,7 @@ mod acts;
 pub(crate) mod memory;
 pub(crate) mod net;
 pub(crate) mod open;
+pub(crate) mod say;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -74,7 +77,10 @@ const HISTORY: &str = "All members, current and future, can read it: the space k
 
 pub use acts::ActPreview;
 pub use net::{Invited, JoinRequest, JoinState, Joining, Synced};
-pub use open::{OpenMessage, OpenRead, OpenThread};
+/// The turns teammates' messages start in one thread in an hour, at most.
+pub const TURNS_PER_HOUR: usize = say::TURNS;
+
+pub use open::{OpenMessage, OpenRead, OpenThread, Sharing};
 
 /// The spaces this node keeps open: one store per space, opened once, and
 /// used by one caller at a time, the network's among them (the manager is
@@ -86,6 +92,10 @@ pub(crate) struct Spaces {
   /// This node's threads open to a space, and that space's directory.
   open: Mutex<HashMap<String, PathBuf>>,
   net: net::Net,
+  /// Why teammates' messages wait, by the conversation (`say`).
+  held: Mutex<HashMap<[u8; 32], String>>,
+  /// The turns the last stop left were started (`say`).
+  resumed: std::sync::atomic::AtomicBool,
   /// Held over a publication (and a draft's removal).
   publishing: Mutex<()>,
 }
@@ -912,7 +922,10 @@ pub(crate) async fn request(s: &Arc<Shared>, op: SpaceOp) -> Result<String> {
       let created = matches!(op, SpaceOp::Create { .. });
       let changes = matches!(
         op,
-        SpaceOp::Publish { .. } | SpaceOp::Apply { .. } | SpaceOp::Open { .. }
+        SpaceOp::Publish { .. }
+          | SpaceOp::Apply { .. }
+          | SpaceOp::Open { .. }
+          | SpaceOp::Say { .. }
       );
       let s2 = s.clone();
       let out = tokio::task::spawn_blocking(move || serve(&s2, op))
@@ -996,7 +1009,14 @@ fn serve(s: &Arc<Shared>, op: SpaceOp) -> Result<String> {
       space,
       thread,
       history,
-    } => line(open::share(s, &space, &thread, history)?),
+      answer,
+    } => line(open::share(s, &space, &thread, history, answer)?),
+    SpaceOp::Answer { thread, on } => line(open::answers(s, &thread, on)?),
+    SpaceOp::Say {
+      space,
+      thread,
+      text,
+    } => line(say::say(s, &space, &thread, &text)?),
     SpaceOp::Close { thread } => line(open::close(s, &thread)?),
     SpaceOp::Threads { space } => line(open::threads(&s.spaces, &root(s), &space)?),
     SpaceOp::Thread {

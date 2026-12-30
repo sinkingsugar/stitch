@@ -1150,7 +1150,7 @@ async fn catch_up(s: &Arc<Shared>, room: &RecordId) {
 /// Writes a message no round answers, as the room's only writer: `false`,
 /// not written, while a round runs. One typed meanwhile waits for it, and
 /// has its round after.
-async fn write_unanswered(s: &Arc<Shared>, room: &RecordId, said: Said) -> Result<bool> {
+pub(crate) async fn write_unanswered(s: &Arc<Shared>, room: &RecordId, said: Said) -> Result<bool> {
   let run = Arc::new(Run::new(chat::Steer::open(), None));
   {
     let _gate = s.expiry_gate.lock().expect("expiry_gate lock");
@@ -1846,7 +1846,10 @@ pub(crate) fn delta(
     }
     let label = match (m.role, &speaker) {
       (Role::User, _) if seed => "Stitch".to_owned(),
-      (Role::User, _) => "User".to_owned(),
+      (Role::User, _) => match crate::spaces::say::teammate(m) {
+        Some((_, name)) => format!("{name}, a teammate"),
+        None => "User".to_owned(),
+      },
       (_, Some((slug, _))) => {
         let name = members
           .iter()

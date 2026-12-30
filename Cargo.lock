@@ -7835,6 +7835,7 @@ dependencies = [
  "stitch-records",
  "stitch-shell",
  "stitch-space",
+ "stitch-space-net",
  "stitch-store",
  "stitch-vault",
  "tempfile",

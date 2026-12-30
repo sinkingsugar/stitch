@@ -3849,6 +3849,8 @@ async fn start_inner(
       crate::detached::resume_all(&s).await;
       // The turns that waited behind a loop as the last run stopped.
       crate::detached::start_kept(&s).await;
+      // From here a teammate's message that waits may start one.
+      s.spaces.resumed();
       // Threads whose shells the last stop cut are told.
       tell_cut_shells(&s);
       // Questions an earlier run left open that no resumed thread takes up.

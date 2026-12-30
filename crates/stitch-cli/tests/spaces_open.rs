@@ -1,6 +1,7 @@
 //! Working in the open (docs/spaces.md): one member's thread is read by
 //! another as it goes, and by the other's agent, with what tools printed
-//! left out.
+//! left out; and what the other writes in it comes into the thread itself,
+//! under their name, answered by its owner's agent only when they let it.
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
@@ -12,9 +13,16 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use stitch_node::api::{Reply, Request, SpaceOp};
+use stitch_node::chat::ChatContext;
 use stitch_node::client::Client;
 use stitch_node::config::{AppsSettings, Config, ProviderConfig, ThreadSettings};
-use stitch_node::spaces::{Invited, JoinRequest, JoinState, Joining, OpenRead, OpenThread};
+use stitch_node::spaces::{
+  Invited, JoinRequest, JoinState, Joining, OpenMessage, OpenRead, OpenThread, Sharing,
+};
+use stitch_space::store::Local;
+use stitch_space::{Caps, LogId, MemberId, Payload, Post, RecordHash, SecretBundle, Store, kind};
+use stitch_space_net::SpaceInvite;
+use stitch_store::{BlobStore, Index, RecordRoot};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -194,6 +202,48 @@ impl World {
     )
   }
 
+  async fn stop(&self) {
+    let _ = self.stitch(&["node", "stop"]);
+    let start = Instant::now();
+    while Client::connect(&self.data).await.is_ok() {
+      assert!(start.elapsed() < Duration::from_secs(30), "not stopped");
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+  }
+
+  async fn start(&self) -> Client {
+    let _ = self.stitch(&["jobs"]);
+    Client::connect(&self.data).await.unwrap()
+  }
+
+  /// The one space's directory.
+  fn space(&self) -> PathBuf {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.data.join("spaces"))
+      .unwrap()
+      .map(|e| e.unwrap().path())
+      .collect();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    dirs.remove(0)
+  }
+
+  /// How often the thread's transcript has `text`.
+  fn told(&self, thread: &str, text: &str) -> usize {
+    self.stitch(&["thread", thread]).matches(text).count()
+  }
+
+  /// Waits until the thread's transcript has `text`.
+  async fn hears(&self, thread: &str, text: &str) {
+    let start = Instant::now();
+    while self.told(thread, text) == 0 {
+      assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "not heard: {text}\n{}",
+        self.stitch(&["thread", thread])
+      );
+      tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+  }
+
   /// The one thread there is here.
   fn thread(&self) -> String {
     let home = self.data.join("home");
@@ -341,6 +391,7 @@ async fn a_thread_in_the_open_is_read_by_a_teammate_and_their_agent() {
       space: SPACE.into(),
       thread: thread.clone(),
       history: false,
+      answer: false,
     },
   )
   .await;
@@ -433,6 +484,7 @@ async fn new_thread_recalls_teammates_open_chat_and_drops_hidden_messages() {
       space: SPACE.into(),
       thread: thread.clone(),
       history: true,
+      answer: false,
     },
   )
   .await;
@@ -540,4 +592,522 @@ async fn serve_model_later() -> (
     serve(listener, responses, log).await;
   });
   (base, seen, tx)
+}
+
+/// Long enough for what is not to happen to have happened: several looks at
+/// the open threads, and a sync.
+const A_WHILE: Duration = Duration::from_secs(4);
+
+async fn say(c: &mut Client, thread: &str, text: &str) -> OpenMessage {
+  ask(
+    c,
+    SpaceOp::Say {
+      space: SPACE.into(),
+      thread: thread.into(),
+      text: text.into(),
+    },
+  )
+  .await
+}
+
+async fn refused(c: &mut Client, op: SpaceOp) -> String {
+  match c.request(&Request::Space { op }).await {
+    Ok(Reply::Error(e)) => e,
+    Err(e) => e.to_string(),
+    other => panic!("not refused: {other:?}"),
+  }
+}
+
+async fn open(c: &mut Client, thread: &str, answer: bool) -> OpenThread {
+  ask(
+    c,
+    SpaceOp::Open {
+      space: SPACE.into(),
+      thread: thread.into(),
+      history: false,
+      answer,
+    },
+  )
+  .await
+}
+
+async fn sharing(c: &mut Client) -> Option<Sharing> {
+  let l: Vec<OpenThread> = ask(
+    c,
+    SpaceOp::Threads {
+      space: SPACE.into(),
+    },
+  )
+  .await;
+  assert_eq!(l.len(), 1, "{l:?}");
+  l[0].sharing.clone()
+}
+
+/// Who said what, as a member reads it: the name, whether an agent did,
+/// the text.
+fn read_as(r: &OpenRead) -> Vec<(&str, bool, &str)> {
+  r.messages
+    .iter()
+    .map(|m| (m.by.name.as_str(), m.model.is_some(), m.text.as_str()))
+    .collect()
+}
+
+/// On one machine with no discovery, a node started again is found by its
+/// new address: ada's, given to bea's node, which starts again with it.
+async fn reunite(ada: &mut Client, two: &World) -> Client {
+  let t: Invited = ask(
+    ada,
+    SpaceOp::Invite {
+      space: SPACE.into(),
+      machine: false,
+    },
+  )
+  .await;
+  let ticket: SpaceInvite = t.ticket.parse().unwrap();
+  two.stop().await;
+  std::fs::write(
+    two.space().join("local/hints.json"),
+    serde_json::to_vec(&ticket.endpoints).unwrap(),
+  )
+  .unwrap();
+  two.start().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_teammate_writes_in_an_open_thread_and_starts_nothing() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let (model_a, seen_a) = serve_model(vec![
+    answer("The timer is owned by the enemy."),
+    answer("Bea is right: pool them."),
+    answer("Closed now."),
+  ])
+  .await;
+  let (model_b, seen_b) = serve_model(vec![]).await;
+  let (one, two) = (World::new("say1", model_a), World::new("say2", model_b));
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+  let calls = || seen_a.lock().unwrap().len();
+
+  one.stitch(&["chat", "--global", "Why does the restart crash?"]);
+  let thread = one.thread();
+  let opened = open(&mut ada, &thread, false).await;
+  let on = Sharing {
+    open: true,
+    answers: false,
+    held: None,
+  };
+  assert_eq!(opened.sharing, Some(on.clone()));
+  let r = open_with(&mut bea, 0).await;
+  assert_eq!(r.thread.sharing, None, "another's is not the reader's");
+
+  // Bea, by the command: her home is not named.
+  let home = two.dir.join("home");
+  let said = two.stitch(&[
+    "space",
+    "say",
+    SPACE,
+    &opened.record[..12],
+    &format!("Pool the enemies, see {}/pool.rs", home.display()),
+  ]);
+  assert!(said.contains("said, as bea"), "{said}");
+  one.hears(&thread, "Pool the enemies, see ~/pool.rs").await;
+  let shown = one.stitch(&["thread", &thread]);
+  assert!(shown.contains("bea (teammate)"), "{shown}");
+  // Nobody's agent ran for it.
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(calls(), 1);
+  assert_eq!(sharing(&mut ada).await, Some(on));
+
+  // Ada's next message is answered with hers in view, said to be hers.
+  let said = one.stitch(&["chat", "-t", &thread, "What do you think?"]);
+  assert!(said.contains("pool them"), "{said}");
+  assert_eq!(calls(), 2);
+  let told = seen_a.lock().unwrap()[1]["messages"].to_string();
+  assert!(told.contains("Pool the enemies"), "{told}");
+  assert!(told.contains("bea, a teammate, wrote this"), "{told}");
+  assert!(told.contains("bea is not your user"), "{told}");
+
+  // Both read the same, hers once and under her name alone.
+  let r = open_with(&mut bea, 3).await;
+  let want = vec![
+    ("bea", false, "Pool the enemies, see ~/pool.rs"),
+    ("ada", false, "What do you think?"),
+    ("ada", true, "Bea is right: pool them."),
+  ];
+  assert_eq!(read_as(&r), want);
+  assert_eq!(read_as(&open_with(&mut ada, 3).await), want);
+  // Ada's says it came after hers, whatever their clocks say.
+  let hers: RecordHash = parse(&r.messages[0].record);
+  let mine: RecordHash = parse(&r.messages[1].record);
+  one.stop().await;
+  {
+    let store = Store::open(&one.space().join("store"), Caps::default()).unwrap();
+    assert_eq!(store.record(&mine).unwrap().unwrap().0.after, vec![hers]);
+  }
+  let mut ada = one.start().await;
+  let mut bea = reunite(&mut ada, &two).await;
+
+  // Refused: her own thread, what is no conversation, nothing said.
+  let own = |thread: &str, text: &str| SpaceOp::Say {
+    space: SPACE.into(),
+    thread: thread.into(),
+    text: text.into(),
+  };
+  let e = refused(&mut ada, own(&opened.record, "to myself")).await;
+  assert!(e.contains("write in the thread itself"), "{e}");
+  let e = refused(&mut bea, own(&r.messages[1].record, "to a message")).await;
+  assert!(e.contains("not a conversation"), "{e}");
+  let e = refused(&mut bea, own(&opened.record, "  ")).await;
+  assert!(e.contains("empty"), "{e}");
+
+  // Closed: what she writes stays in the space.
+  let closed = one.stitch(&["space", "close", &thread]);
+  assert!(closed.contains("closed"), "{closed}");
+  let s = sharing(&mut ada).await.unwrap();
+  assert!(!s.open, "{s:?}");
+  say(&mut bea, &opened.record, "Said to a closed door").await;
+  let r = open_with(&mut ada, 4).await;
+  assert_eq!(r.messages[3].text, "Said to a closed door");
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(one.told(&thread, "closed door"), 0);
+  let said = one.stitch(&["chat", "-t", &thread, "Alone again"]);
+  assert!(said.contains("Closed now"), "{said}");
+  let told = seen_a.lock().unwrap()[2]["messages"].to_string();
+  assert!(!told.contains("closed door"), "{told}");
+
+  // Opened again, with answers: what was written meanwhile is no turn.
+  let o = open(&mut ada, &thread, true).await;
+  assert_eq!(o.record, opened.record);
+  assert!(o.sharing.is_some_and(|s| s.open && s.answers));
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(one.told(&thread, "closed door"), 0);
+  assert_eq!(calls(), 3);
+  assert!(seen_b.lock().unwrap().is_empty());
+}
+
+fn parse(record: &str) -> RecordHash {
+  RecordHash(std::array::from_fn(|i| {
+    u8::from_str_radix(&record[2 * i..2 * i + 2], 16).unwrap()
+  }))
+}
+
+/// Writes in a conversation as `world`'s agent, its node stopped: no
+/// operation does, and another build's might.
+fn say_as_agent(world: &World, thread: &str, text: &str) {
+  let local = world.space().join("local");
+  let key = |f: &str| SecretBundle::load_or_create(&local.join(f)).unwrap();
+  let log = LogId(serde_json::from_slice(&std::fs::read(local.join("log")).unwrap()).unwrap());
+  let mut store = Store::open_with(
+    &world.space().join("store"),
+    Caps::default(),
+    Local::default(),
+  )
+  .unwrap();
+  let me = MemberId::derive(&store.space(), key("member.key").public());
+  let mut post = Post::text(text);
+  post.replies_to = Some(parse(thread));
+  post.used = vec!["some-model".into()];
+  post.claimed_at = Some(jiff::Timestamp::now().as_second());
+  let payload = Payload {
+    salt: [9; 32],
+    bytes: post.encode(),
+  };
+  store.write(me, log, kind::MESSAGE, &payload, &[]).unwrap();
+  store.seal(me, log, &key("device.key")).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_teammates_message_is_answered_once_where_the_owner_lets_it() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let (model_a, seen_a) = serve_model(vec![
+    answer("Ready."),
+    answer("The wave owns it, Bea."),
+    answer("Never asked for."),
+    answer("Never asked for."),
+  ])
+  .await;
+  let (model_b, seen_b) = serve_model(vec![]).await;
+  let (one, two) = (World::new("ans1", model_a), World::new("ans2", model_b));
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+  let calls = || seen_a.lock().unwrap().len();
+
+  one.stitch(&["chat", "--global", "Let us look at the restart."]);
+  let thread = one.thread();
+  let said = one.stitch(&["space", "open", SPACE, &thread, "--answer"]);
+  assert!(said.contains("12 an hour at most"), "{said}");
+  let record = open_with(&mut bea, 0).await.thread.record;
+
+  // Bea asks; ada, who types nothing, has her agent answer.
+  say(&mut bea, &record, "Who owns the timer?").await;
+  let r = open_with(&mut bea, 2).await;
+  let want = vec![
+    ("bea", false, "Who owns the timer?"),
+    ("ada", true, "The wave owns it, Bea."),
+  ];
+  assert_eq!(read_as(&r), want);
+  let told = seen_a.lock().unwrap()[1]["messages"].to_string();
+  assert!(told.contains("bea, a teammate, wrote this"), "{told}");
+  assert!(
+    told.contains("Your user lets you answer teammates here"),
+    "{told}"
+  );
+  // One question, one turn; and nothing of the node's own goes out.
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(calls(), 2);
+  assert_eq!(read_as(&open_with(&mut bea, 2).await), want);
+
+  // Once, across a restart; and across one that lost the list of what was
+  // delivered after it was written into the thread.
+  one.stop().await;
+  let _ = one.start().await;
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(one.told(&thread, "Who owns the timer?"), 1);
+  assert_eq!(calls(), 2);
+  one.stop().await;
+  std::fs::remove_file(one.space().join("local/heard.json")).unwrap();
+  let mut ada = one.start().await;
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(one.told(&thread, "Who owns the timer?"), 1);
+  assert_eq!(calls(), 2);
+
+  // Said by an agent: shown as its, and starts nothing.
+  two.stop().await;
+  say_as_agent(&two, &record, "I think so too");
+  let _ = two.start().await;
+  let mut bea = reunite(&mut ada, &two).await;
+  one.hears(&thread, "I think so too").await;
+  let shown = one.stitch(&["thread", &thread]);
+  assert!(shown.contains("bea's agent (some-model)"), "{shown}");
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(calls(), 2);
+
+  // Turned off, a person's starts nothing either.
+  let said = one.stitch(&["space", "answer", &thread, "off"]);
+  assert!(said.contains("waits for your next message"), "{said}");
+  say(&mut bea, &record, "Are you there?").await;
+  one.hears(&thread, "Are you there?").await;
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(calls(), 2);
+  assert!(!sharing(&mut ada).await.unwrap().answers);
+
+  // The most turns an hour, used up: it is delivered, and it is said why
+  // nobody answers.
+  one.stop().await;
+  let heard = one.space().join("local/heard.json");
+  let mut list: Value = serde_json::from_slice(&std::fs::read(&heard).unwrap()).unwrap();
+  let now = jiff::Timestamp::now().as_second();
+  list[&record]["turns"] = json!(vec![now; 12]);
+  std::fs::write(&heard, list.to_string()).unwrap();
+  let mut ada = one.start().await;
+  let mut bea = reunite(&mut ada, &two).await;
+  one.stitch(&["space", "answer", &thread, "on"]);
+  say(&mut bea, &record, "Hello again?").await;
+  one.hears(&thread, "Hello again?").await;
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(calls(), 2);
+  let said = one.stitch(&["space", "threads", SPACE]);
+  assert!(said.contains("answered them 12 times"), "{said}");
+
+  // What bea wrote is hers alone in the space, and each once.
+  let r = open_with(&mut ada, 5).await;
+  let by_ada: Vec<_> = read_as(&r).into_iter().filter(|m| m.0 == "ada").collect();
+  assert_eq!(by_ada, [("ada", true, "The wave owns it, Bea.")]);
+  assert_eq!(r.messages.len(), 5, "{r:?}");
+  assert!(seen_b.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_whose_turn_a_crash_took_is_answered_after_it() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let (model_a, seen_a) = serve_model(vec![answer("Ready."), answer("Here, late.")]).await;
+  let (model_b, _) = serve_model(vec![]).await;
+  let (one, two) = (World::new("late1", model_a), World::new("late2", model_b));
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+  one.stitch(&["chat", "--global", "Let us look at the restart."]);
+  let thread = one.thread();
+  let record = open(&mut ada, &thread, false).await.record;
+  open_with(&mut bea, 0).await;
+  say(&mut bea, &record, "Anyone?").await;
+  one.hears(&thread, "Anyone?").await;
+
+  // As a node killed after it wrote the message into the thread, before it
+  // listed it and started its turn: the list is gone, the thread answers.
+  one.stop().await;
+  assert!(!cut_off(&one, &thread), "nothing to resume");
+  std::fs::remove_file(one.space().join("local/heard.json")).unwrap();
+  let path = one.space().join("local/open.json");
+  let mut list: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+  list[0]["answer"] = json!(true);
+  std::fs::write(&path, list.to_string()).unwrap();
+  let mut ada = one.start().await;
+  let r = open_with(&mut ada, 2).await;
+  assert_eq!(
+    read_as(&r),
+    [("bea", false, "Anyone?"), ("ada", true, "Here, late.")]
+  );
+  assert_eq!(one.told(&thread, "Anyone?"), 1);
+  assert_eq!(seen_a.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_kept_by_an_earlier_build_still_opens() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let (model, _) = serve_model(vec![answer("Ready.")]).await;
+  let one = World::new("old", model);
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let _: Value = ask(
+    &mut ada,
+    SpaceOp::Create {
+      name: SPACE.into(),
+      as_name: "ada".into(),
+    },
+  )
+  .await;
+  one.stitch(&["chat", "--global", "Hello"]);
+  open(&mut ada, &one.thread(), false).await;
+  let store = one.space().join("store");
+  let secret = one.data.join("identity/spaces-store.secret");
+  let index = one
+    .data
+    .join("spaces-index")
+    .join(one.space().file_name().unwrap());
+  assert!(index.join("index.sqlite").is_file());
+  assert!(!store.join("index.sqlite").exists());
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&secret).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+  }
+
+  // As it was: the index in the store's directory, no secret.
+  one.stop().await;
+  std::fs::remove_file(&secret).unwrap();
+  std::fs::remove_dir_all(one.data.join("spaces-index")).unwrap();
+  drop(Store::open(&store, Caps::default()).unwrap());
+  assert!(store.join("index.sqlite").is_file());
+  let mut ada = one.start().await;
+  assert_eq!(sharing(&mut ada).await.map(|s| s.open), Some(true));
+  assert!(secret.is_file() && index.join("index.sqlite").is_file());
+  assert!(!store.join("index.sqlite").exists());
+}
+
+/// Whether a thread reads as one whose last turn never ended.
+fn cut_off(world: &World, thread: &str) -> bool {
+  let home = RecordRoot::open(&world.data.join("home")).unwrap();
+  let index = Mutex::new(Index::open(&world.data.join("index.sqlite")).unwrap());
+  index.lock().unwrap().refresh(&home).unwrap();
+  let blobs = BlobStore::open(&world.data.join("blobs")).unwrap();
+  let ctx = ChatContext {
+    node: &"say".parse().unwrap(),
+    root: &home,
+    index: &index,
+    blobs: &blobs,
+  };
+  stitch_node::chat::unfinished(&ctx, &thread.parse().unwrap())
+    .unwrap()
+    .is_some()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_comes_while_the_agent_answers_is_answered_after() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let (model_a, seen_a) = serve_model(vec![
+    answer("Ready."),
+    shell("sleep 6"),
+    answer("To the first."),
+    answer("To the second and the third."),
+  ])
+  .await;
+  let (model_b, _) = serve_model(vec![]).await;
+  let (one, two) = (World::new("busy1", model_a), World::new("busy2", model_b));
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+  one.stitch(&["chat", "--global", "Let us look at the restart."]);
+  let thread = one.thread();
+  let record = open(&mut ada, &thread, true).await.record;
+  open_with(&mut bea, 0).await;
+
+  say(&mut bea, &record, "The first").await;
+  let start = Instant::now();
+  while seen_a.lock().unwrap().len() < 2 {
+    assert!(start.elapsed() < Duration::from_secs(20));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  say(&mut bea, &record, "The second").await;
+  say(&mut bea, &record, "The third").await;
+  let r = open_with(&mut bea, 5).await;
+  let texts: Vec<&str> = r.messages.iter().map(|m| m.text.as_str()).collect();
+  assert_eq!(
+    texts,
+    [
+      "The first",
+      "The second",
+      "The third",
+      "To the first.",
+      "To the second and the third."
+    ]
+  );
+  tokio::time::sleep(A_WHILE).await;
+  let seen = seen_a.lock().unwrap();
+  assert_eq!(seen.len(), 4);
+  assert!(!seen[2]["messages"].to_string().contains("The second"));
+  assert!(seen[3]["messages"].to_string().contains("The third"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_teammate_writes_in_an_open_room() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let (model_a, seen_a) =
+    serve_model(vec![answer("The room is ready."), answer("Hello, Bea.")]).await;
+  let (model_b, _) = serve_model(vec![]).await;
+  let (one, two) = (World::new("room1", model_a), World::new("room2", model_b));
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+  let made = one.stitch(&[
+    "room",
+    "new",
+    "anthropic/claude-opus-5-5",
+    "--title",
+    "Bugs",
+    "--no-tools",
+  ]);
+  let room = made
+    .split(|c: char| c.is_whitespace() || c == ':')
+    .find(|w| w.contains("Z-room1-"))
+    .unwrap_or_else(|| panic!("{made}"))
+    .to_owned();
+  let said = one.stitch(&["chat", "-t", &room, "Ready?"]);
+  assert!(said.contains("The room is ready"), "{said}");
+  let record = open(&mut ada, &room, true).await.record;
+  open_with(&mut bea, 0).await;
+  say(&mut bea, &record, "Hello, room").await;
+  let r = open_with(&mut bea, 2).await;
+  assert_eq!(
+    read_as(&r),
+    [("bea", false, "Hello, room"), ("ada", true, "Hello, Bea.")]
+  );
+  let told = seen_a.lock().unwrap()[1]["messages"].to_string();
+  assert!(told.contains("[bea, a teammate]: "), "{told}");
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(seen_a.lock().unwrap().len(), 2);
 }

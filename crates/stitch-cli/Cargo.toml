@@ -49,6 +49,7 @@ unicode-width = "0.2.2"
 
 [dev-dependencies]
 stitch-space = { version = "0.1.0", path = "../stitch-space" }
+stitch-space-net = { version = "0.1.0", path = "../stitch-space-net" }
 # The vault migration gates run an in-process vault service (tests/vault_migration.rs).
 tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "net", "io-util", "process"] }
 alacritty_terminal = "0.26.0"
