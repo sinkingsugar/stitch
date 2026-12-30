@@ -86,17 +86,24 @@ export async function admit(request: string, yes: boolean): Promise<void> {
   }
 }
 
-/** For the whole client, whatever is on screen: who waits, and a join going on. */
+/** Looks for who waits to be let in: nobody can without a space. */
+export function watchRequests(any: boolean): (() => void) | undefined {
+  if (!any) { requests.value = []; return; }
+  void readRequests();
+  return P.every(3000, readRequests);
+}
+
+/** For the whole client, whatever is on screen: the spaces there are, who
+ * waits, and a join going on. */
 export function useSpacesWatch() {
   const any = !!P.spaces.value?.length;
   const on = P.available.value;
   useEffect(() => {
     if (!on) return;
     void follow();
-    if (!any) { requests.value = []; return; }
-    void readRequests();
-    return P.every(3000, readRequests);
-  }, [on, any]);
+    return P.watchSpaces();
+  }, [on]);
+  useEffect(() => (on ? watchRequests(any) : undefined), [on, any]);
 }
 
 // ---- inviting and making ---------------------------------------------------

@@ -15,10 +15,12 @@ const statusOf = (t: ThreadItem): Status => status(idsOf(t), P.lists.value);
 const spaceName = (id: string) => P.spaces.value?.find((s) => s.id === id)?.name ?? "a space";
 
 export function ShareChip({ t }: { t: ThreadItem }) {
+  // The spaces themselves are watched for the whole client (`useSpacesWatch`).
+  const ids = P.spaces.value?.map((x) => x.id).join() ?? "";
   useEffect(() => {
-    void P.readAll();
-    return P.every(30_000, P.readAll);
-  }, [t.id]);
+    void P.readLists();
+    return P.every(30_000, P.readLists);
+  }, [t.id, ids]);
   const s = statusOf(t);
   if (s.state === "none") return null;
   const said = s.state === "off" ? "Sharing stopped" : `Shared · ${spaceName(s.space)}${s.held ? " · messages waiting" : s.unshared ? " · a turn not shared" : s.answers ? " · answers" : ""}`;

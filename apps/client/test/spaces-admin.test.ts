@@ -115,3 +115,48 @@ test("the node's words lose their terminal commands, not their sense", () => {
   ];
   for (const [node, web] of cases) expect(A.webText(node!)).toBe(web!);
 });
+
+const times = (what: string) => asked.filter((o) => (typeof o === "string" ? o : Object.keys(o)[0]) === what).length;
+
+test("with no space the list is read once a period however many ask, and nobody is looked for", async () => {
+  answers.list = () => [];
+  await P.readSpaces(true);
+  asked = [];
+  const stop = [P.watchSpaces(200), P.watchSpaces(200)];
+  const none = A.watchRequests(false);
+  // What a thread's share chip reads: no list of spaces of its own.
+  await P.readLists();
+  await Bun.sleep(100);
+  expect(times("list")).toBe(0); // just read: not again yet
+  await Bun.sleep(400);
+  expect(times("list")).toBeGreaterThanOrEqual(1);
+  expect(times("list")).toBeLessThanOrEqual(2);
+  expect(asked.every((o) => o === "list")).toBe(true);
+  stop.forEach((f) => f());
+  expect(none).toBeUndefined();
+});
+
+test("after a change the list is read anew, past one already on its way", async () => {
+  let held: { id: string; name: string }[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let n = 0;
+  answers.list = async () => { const now = held; if (++n === 1) await gate; return now; };
+  const before = P.readSpaces();
+  const also = P.readSpaces();
+  held = [{ id: "s2", name: "new" }]; // created, joined or left meanwhile
+  const after = P.readAll(true);
+  release();
+  await Promise.all([before, also, after]);
+  expect(times("list")).toBe(2);
+  expect(P.spaces.value).toEqual(held);
+});
+
+test("with a space, who waits is looked for", async () => {
+  answers.requests = () => [bea];
+  const stop = A.watchRequests(true)!;
+  await Bun.sleep(10);
+  expect(times("requests")).toBe(1);
+  expect(A.requests.value).toEqual([bea]);
+  stop();
+});

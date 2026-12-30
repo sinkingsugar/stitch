@@ -80,12 +80,6 @@ function Space({ id, name }: { id: string; name: string }) {
 export function SpacesSection() {
   const list = P.spaces.value;
   const open = P.sectionOpen.value ?? list?.length === 0;
-  // A space made or joined elsewhere shows without a reload.
-  useEffect(() => {
-    if (!P.available.value) return;
-    void P.readSpaces();
-    return P.every(30_000, P.readSpaces);
-  }, [P.available.value]);
   if (!P.available.value) return null;
   const waiting = A.requests.value;
   const join = A.join.value;
