@@ -91,8 +91,17 @@ pub use open::{OpenMessage, OpenRead, OpenThread, Sharing};
 pub(crate) struct Spaces {
   manager: Arc<SpaceManager>,
   opening: Mutex<()>,
+  /// The node, for what is said on a thread (`open::tell`).
+  node: std::sync::OnceLock<std::sync::Weak<Shared>>,
   /// This node's threads open to a space, and that space's directory.
   open: Mutex<HashMap<String, PathBuf>>,
+  /// The turns that run here, by their thread, and the space each is in the
+  /// open to (`open::turn`).
+  turns: Mutex<HashMap<String, Option<SpaceId>>>,
+  /// The same of the turns that go on in a compacted thread, until they do.
+  carried: Mutex<HashMap<String, Option<SpaceId>>>,
+  /// The follower runs (`open::start`).
+  following: std::sync::atomic::AtomicBool,
   net: net::Net,
   /// Why teammates' messages wait, by the conversation (`say`).
   held: Mutex<HashMap<[u8; 32], String>>,
@@ -994,6 +1003,20 @@ fn discard(s: &Shared, draft_id: &str) -> Result<String> {
 
 fn line<T: Serialize>(v: T) -> Result<String> {
   serde_json::to_string(&v).map_err(|e| Error::Config(e.to_string()))
+}
+
+/// At the node's start: the spaces' endpoint and the follower of the
+/// threads open to them. On a phone nothing, not even a look, with no
+/// space; what makes one, or opens a thread, starts them.
+pub(crate) fn start(s: &Arc<Shared>) {
+  let _ = s.spaces.node.set(Arc::downgrade(s));
+  let place = place(s);
+  let any = || std::fs::read_dir(&place.root).is_ok_and(|mut d| d.next().is_some());
+  if cfg!(mobile) && !any() {
+    return;
+  }
+  tokio::spawn(net::start(s.spaces.clone(), place));
+  open::start(s);
 }
 
 /// Where the spaces and their endpoint's key are on this node.

@@ -3,9 +3,16 @@
 //!
 //! What a member writes (`say`) is a `MESSAGE` like any other. On the node
 //! of the thread's owner it goes into the thread itself, under its writer's
-//! name (`Msg::from` is `teammate:<record>:<name>`): never the user's words,
-//! so never given to the space as theirs (`chat::said`), nor observed by
-//! memory, nor read as their approval of anything.
+//! name: never the user's words, so never given to the space as theirs
+//! (`chat::said`), nor observed by memory, nor read as their approval of
+//! anything.
+//!
+//! **An event of its own** (`{"t": "teammate", …}`), which an older build
+//! keeps and passes over: as a message it would show there as the user's,
+//! and leave the thread looking cut off before its answer. Every reader of
+//! a thread takes it in as a message (`take_in`, in `chat::line_to`) whose
+//! `Msg::from` is `teammate:<record>:<name>`, and whose ID is its record's,
+//! not a number: the numbers count what every build sees.
 //!
 //! **Once.** The thread says which records it holds, and what was heard is
 //! also listed in `local/heard.json`. In this order: the message is written
@@ -23,7 +30,8 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use stitch_records::{Msg, Part, RecordId, Role};
+use serde_json::{Value, json};
+use stitch_records::{Event, Msg, Part, RecordId, Role};
 use stitch_space::view::Content;
 use stitch_space::{Post, RecordHash, kind};
 
@@ -56,6 +64,51 @@ pub(crate) fn teammate(m: &Msg) -> Option<(RecordHash, &str)> {
   let (record, name) = m.from.as_deref()?.strip_prefix(FROM)?.split_once(':')?;
   let bytes = data_encoding::HEXLOWER.decode(record.as_bytes()).ok()?;
   Some((RecordHash(bytes.try_into().ok()?), name))
+}
+
+/// A teammate's message as a thread keeps it.
+const EVENT: &str = "teammate";
+
+/// `m` as the owner's thread keeps it, written `at`.
+fn event(m: &OpenMessage, space: &str, at: Timestamp) -> Event {
+  Event::Other(json!({
+    "t": EVENT,
+    "at": at.to_string(),
+    "record": m.record,
+    "name": plain(&m.by.name),
+    "text": told(m, space),
+  }))
+}
+
+/// The message a teammate's event holds; none for any other event.
+fn as_msg(e: &Event) -> Option<Msg> {
+  let Event::Other(v) = e else { return None };
+  let field = |k: &str| v.get(k).and_then(Value::as_str);
+  if field("t") != Some(EVENT) {
+    return None;
+  }
+  let record = field("record")?;
+  let m = Msg {
+    id: format!("t{}", record.get(..12)?),
+    at: field("at")?.parse().ok()?,
+    role: Role::User,
+    from: Some(label(record, field("name")?)),
+    model: None,
+    parts: vec![Part::Text {
+      text: field("text")?.to_owned(),
+    }],
+    native: None,
+  };
+  teammate(&m).is_some().then_some(m)
+}
+
+/// Makes the teammates' events among a thread's the messages they are.
+pub(crate) fn take_in(events: &mut [Event]) {
+  for e in events {
+    if let Some(m) = as_msg(e) {
+      *e = Event::Msg(m);
+    }
+  }
 }
 
 /// A name as it goes into a line: the other side chose it.
@@ -299,6 +352,16 @@ fn due_in(
   out: &mut Vec<Due>,
 ) -> Result<()> {
   let entry = s.spaces.entry(root, open.id)?;
+  // Removed from it, as this node hears now: the threads are the user's
+  // alone again, on all their nodes.
+  let removed = {
+    let entry = entry.lock().expect("space lock");
+    let me = entry.store.roster().members.get(&open.member);
+    me.is_some_and(|m| m.status == stitch_space::Status::Removed)
+  };
+  if removed {
+    return super::open::closed_by_removal(s, open);
+  }
   for t in shown(&open.dir).into_iter().filter(|t| !t.closed) {
     there.insert(t.record);
     if hearing.0.get(&t.record).is_none_or(|k| k.since != t.since) {
@@ -494,8 +557,7 @@ async fn write(s: &Arc<Shared>, d: &Due, known: &mut Known) -> Result<bool> {
   if room {
     for m in &new {
       let said = crate::rooms::Said {
-        text: told(m, &d.space),
-        from: Some(label(&m.record, &m.by.name)),
+        teammate: Some(event(m, &d.space, Timestamp::now())),
         ..Default::default()
       };
       if !crate::rooms::write_unanswered(s, &thread, said).await? {
@@ -503,24 +565,11 @@ async fn write(s: &Arc<Shared>, d: &Due, known: &mut Known) -> Result<bool> {
       }
     }
   } else if !new.is_empty() {
-    let build = |n: usize| {
-      new
-        .iter()
-        .enumerate()
-        .map(|(i, m)| Msg {
-          id: format!("m{}", n + 1 + i),
-          at: Timestamp::now(),
-          role: Role::User,
-          from: Some(label(&m.record, &m.by.name)),
-          model: None,
-          parts: vec![Part::Text {
-            text: told(m, &d.space),
-          }],
-          native: None,
-        })
-        .collect()
-    };
-    crate::chat::append_messages_and(&ctx, &thread, build, Vec::new())?;
+    let events = new
+      .iter()
+      .map(|m| event(m, &d.space, Timestamp::now()))
+      .collect();
+    crate::chat::append_events(&ctx, &thread, events)?;
   }
   // Written there first, then listed.
   let mut owed: Vec<String> = Vec::new();
@@ -674,6 +723,86 @@ mod tests {
       parts: vec![],
       native: None,
     }
+  }
+
+  /// What an older build makes of a thread a teammate wrote in: it reads
+  /// the segment as it always did, and passes over what it does not know.
+  #[test]
+  fn an_older_build_sees_no_message_of_a_teammates() {
+    use stitch_records::Segment;
+    let message = |id: &str, role: Role, text: &str| {
+      Event::Msg(Msg {
+        id: id.into(),
+        at: Timestamp::now(),
+        role,
+        from: (role == Role::User).then(|| "user@home".into()),
+        model: (role == Role::Assistant).then(|| "m".into()),
+        parts: vec![Part::Text { text: text.into() }],
+        native: None,
+      })
+    };
+    let theirs = OpenMessage {
+      record: "07".repeat(32),
+      by: super::super::MemberLine {
+        id: String::new(),
+        name: "bea".into(),
+        machine: false,
+      },
+      model: None,
+      at: None,
+      text: "Pool them".into(),
+    };
+    let mut s = Segment::new(
+      "2026-10-31T080001Z-home-aaaa".parse().unwrap(),
+      "2026-10-31T080000Z-home-aaaa".parse().unwrap(),
+      Timestamp::now(),
+      "home".parse().unwrap(),
+      None,
+    );
+    s.events = vec![
+      message("m1", Role::User, "Why?"),
+      message("m2", Role::Assistant, "Because."),
+      event(&theirs, "Night race", Timestamp::now()),
+    ];
+    let read = || Segment::parse(&s.to_text()).unwrap().events;
+
+    // The last message is the agent's: the turn ended (`unfinished`). None
+    // is by the user but theirs, and the next number is the same to both.
+    let old = read();
+    let msgs: Vec<&Msg> = old
+      .iter()
+      .filter_map(|e| match e {
+        Event::Msg(m) => Some(m),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs.last().unwrap().role, Role::Assistant);
+    assert!(matches!(old[2], Event::Other(_)));
+
+    // Here it is a message of the thread's, under its writer's name.
+    let mut new = read();
+    take_in(&mut new);
+    let Event::Msg(m) = &new[2] else { panic!() };
+    assert_eq!(teammate(m).unwrap().1, "bea");
+    assert!(!crate::chat::by_user(m));
+    assert_eq!(m.id, "t070707070707");
+    assert_eq!(crate::chat::numbered(&new), 2);
+    assert_eq!(crate::rewind::highest_msg(&new), 2);
+    // The model reads the same bytes each time, after what came before it.
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = stitch_store::BlobStore::open(dir.path()).unwrap();
+    let told = |e: &[Event]| format!("{:?}", crate::chat::messages_from(e, &blobs).unwrap().0);
+    let mut again = read();
+    take_in(&mut again);
+    assert_eq!(told(&new), told(&again));
+    assert!(told(&new).contains("bea, a teammate, wrote this"));
+    // Not one that names no record.
+    let mut bad = vec![Event::Other(
+      json!({"t": EVENT, "at": Timestamp::now().to_string(), "record": "xyz", "name": "b", "text": "x"}),
+    )];
+    take_in(&mut bad);
+    assert!(matches!(bad[0], Event::Other(_)));
   }
 
   #[test]

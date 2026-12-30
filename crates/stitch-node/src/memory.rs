@@ -1208,7 +1208,7 @@ impl Memory {
     let place = format!(
       "{}:{t}#m{}",
       root.repo(),
-      events.iter().filter(|e| matches!(e, Event::Msg(_))).count() + 1
+      crate::chat::numbered(&events) + 1
     );
     self.with_session(thread, |s| {
       s.note_place = (!shown.is_empty()).then(|| place.clone());

@@ -139,7 +139,16 @@ struct World {
 }
 
 impl World {
+  /// Another node of `of`'s user.
+  fn paired(name: &str, model: String, of: &World) -> World {
+    World::made(name, model, Some(of))
+  }
+
   fn new(name: &str, model: String) -> World {
+    World::made(name, model, None)
+  }
+
+  fn made(name: &str, model: String, of: Option<&World>) -> World {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
       .join(format!("stitch-spaces-open-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -148,8 +157,21 @@ impl World {
       data: dir.join("data"),
       dir,
     };
-    let setup = w.stitch(&["setup", "--name", name, "--local"]);
+    let mut setup = vec!["setup", "--name", name, "--local"];
+    if of.is_some() {
+      setup.push("--no-home");
+    }
+    let setup = w.stitch(&setup);
     assert!(setup.contains(&format!("node {name}")), "{setup}");
+    if let Some(of) = of {
+      let invited = of.stitch(&["invite"]);
+      let ticket = invited
+        .split_whitespace()
+        .find(|t| t.starts_with("STITCH"))
+        .unwrap_or_else(|| panic!("{invited}"));
+      let joined = w.stitch(&["join", ticket]);
+      assert!(w.data.join("home").exists(), "{joined}");
+    }
     let mut config = Config::load(&w.data).unwrap();
     config.apps = Some(AppsSettings {
       port: Some(0),
@@ -704,6 +726,7 @@ async fn a_teammate_writes_in_an_open_thread_and_starts_nothing() {
     open: true,
     answers: false,
     held: None,
+    unshared: None,
   };
   assert_eq!(opened.sharing, Some(on.clone()));
   let r = open_with(&mut bea, 0).await;
@@ -1173,4 +1196,255 @@ async fn leaving_a_space_closes_the_threads_open_to_it() {
   assert!(r.messages.iter().all(|m| !m.text.contains("nobody")));
   assert_eq!(two.told(&thread, "Still there?"), 0);
   assert_eq!(seen_b.lock().unwrap().len(), 2);
+}
+
+/// What the user said on another day, in a thread of its own.
+const FACT: &str = "The locker combination is zirconium 4711";
+
+/// The conversation of a space as its owner's terminal lists it.
+async fn listed(world: &World, text: &str) {
+  let start = Instant::now();
+  loop {
+    let l = world.stitch(&["space", "threads", SPACE]);
+    if l.contains(text) {
+      return;
+    }
+    assert!(
+      start.elapsed() < Duration::from_secs(30),
+      "not said: {text}\n{l}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+  }
+}
+
+/// A turn of `world`'s as an older build writes it: nothing says that it was
+/// in the open. Its node is stopped.
+fn turn_of_an_older_build(world: &World, thread: &str, question: &str, reply: &str) {
+  use stitch_records::{Event, Msg, Part, Role};
+  let config = Config::load(&world.data).unwrap();
+  let node = config.node.unwrap().parse().unwrap();
+  let home = RecordRoot::open(&world.data.join("home")).unwrap();
+  let mut index = Index::open(&world.data.join("index.sqlite")).unwrap();
+  index.refresh(&home).unwrap();
+  let thread = thread.parse().unwrap();
+  let segments = index.thread_segments(&thread).unwrap();
+  let n: usize = segments
+    .iter()
+    .map(|(id, _, _)| {
+      let item = stitch_store::ItemPath::Segment {
+        thread: thread.clone(),
+        segment: id.clone(),
+      };
+      let text = String::from_utf8(home.read(&item).unwrap()).unwrap();
+      let s = stitch_records::Segment::parse(&text).unwrap();
+      let msgs = s.events.iter().filter(|e| matches!(e, Event::Msg(_)));
+      msgs.count()
+    })
+    .sum();
+  let msg = |n: usize, role, from: Option<&str>, text: &str| {
+    Event::Msg(Msg {
+      id: format!("m{n}"),
+      at: jiff::Timestamp::now(),
+      role,
+      from: from.map(str::to_owned),
+      model: from.is_none().then(|| "claude-opus-5-5".into()),
+      parts: vec![Part::Text { text: text.into() }],
+      native: None,
+    })
+  };
+  let prev = segments.last().map(|(id, _, _)| id.clone());
+  let events = vec![
+    msg(n + 1, Role::User, Some("user@old"), question),
+    msg(n + 2, Role::Assistant, None, reply),
+  ];
+  home.append_step(&node, &thread, prev, events).unwrap();
+  home.seal(&thread).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_thread_goes_on_on_another_node_of_its_users_without_their_memory() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let (model_a, _) = serve_model(vec![answer("Ready."), answer("Here again.")]).await;
+  let (model_c, seen_c) = serve_model(vec![
+    answer("Noted."),
+    call("recall", json!({"query": "locker combination"})),
+    answer("It is the one you said."),
+    call("recall", json!({"query": "locker combination"})),
+    answer("I have no memory of it here."),
+    answer("Going on."),
+  ])
+  .await;
+  let (model_b, _) = serve_model(vec![]).await;
+  let (desk, two) = (World::new("desk", model_a), World::new("mate", model_b));
+  let mut ada = Client::connect(&desk.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+  desk.stitch(&["chat", "--global", "Let us look at the lockers."]);
+  let thread = desk.thread();
+  open(&mut ada, &thread, false).await;
+
+  // Ada's laptop, in no space: what she said there is hers, and recalled in
+  // a thread of her own.
+  let laptop = World::paired("laptop", model_c, &desk);
+  laptop.stitch(&["chat", "--global", FACT]);
+  let said = laptop.stitch(&["chat", "--global", "What is the locker combination?"]);
+  assert!(said.contains("the one you said"), "{said}");
+  let last = || seen_c.lock().unwrap().last().unwrap().to_string();
+  assert!(last().contains("4711"), "recall finds it: {}", last());
+
+  // The open thread goes on there: nothing of it is drawn on, and what is
+  // said is shared by the node that opened it.
+  laptop.stitch(&["sync"]);
+  let said = laptop.stitch(&["chat", "-t", &thread, "What is the locker combination?"]);
+  assert!(said.contains("no memory of it here"), "{said}");
+  assert!(last().contains("not on this node"), "{}", last());
+  for body in &seen_c.lock().unwrap()[3..] {
+    assert!(!body.to_string().contains("4711"), "{body}");
+  }
+  laptop.stitch(&["sync"]);
+  let r = open_with(&mut bea, 2).await;
+  let want = vec![
+    ("ada", false, "What is the locker combination?"),
+    ("ada", true, "I have no memory of it here."),
+  ];
+  assert_eq!(read_as(&r), want);
+
+  // A turn there by an older build, which knows nothing of it: not shared,
+  // and she is told once.
+  laptop.stop().await;
+  turn_of_an_older_build(&laptop, &thread, "And now?", "It is zirconium 4711.");
+  let _ = laptop.start().await;
+  laptop.stitch(&["sync"]);
+  listed(&desk, "a turn on laptop was not shared").await;
+  let told = desk.stitch(&["space", "threads", SPACE]);
+  assert!(told.contains("its Stitch is older"), "{told}");
+  tokio::time::sleep(A_WHILE).await;
+  assert_eq!(read_as(&open_with(&mut bea, 2).await), want);
+  let log = std::fs::read_to_string(desk.data.join("node.log")).unwrap_or_default();
+  assert_eq!(log.matches("was not shared").count(), 1, "{log}");
+
+  // The next one is, from either node, and nothing waits any more.
+  let said = laptop.stitch(&["chat", "-t", &thread, "Go on."]);
+  assert!(said.contains("Going on"), "{said}");
+  laptop.stitch(&["sync"]);
+  open_with(&mut bea, 4).await;
+  assert_eq!(sharing(&mut ada).await.unwrap().unshared, None);
+  let said = desk.stitch(&["chat", "-t", &thread, "And here?"]);
+  assert!(said.contains("Here again"), "{said}");
+  let r = open_with(&mut bea, 6).await;
+  assert!(r.messages.iter().all(|m| !m.text.contains("4711")), "{r:?}");
+
+  // Closed from the laptop: the node that gives it hears.
+  let closed = laptop.stitch(&["space", "close", &thread]);
+  assert!(closed.contains("closed"), "{closed}");
+  laptop.stitch(&["sync"]);
+  let start = Instant::now();
+  while sharing(&mut ada).await.unwrap().open {
+    assert!(start.elapsed() < Duration::from_secs(20), "not closed");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_begun_before_the_opening_is_not_shared() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let (model_a, seen_a) = serve_model(vec![
+    answer("Ready."),
+    shell("sleep 5"),
+    answer("Out of what I recalled."),
+    answer("In the open."),
+  ])
+  .await;
+  let (model_b, _) = serve_model(vec![]).await;
+  let (one, two) = (World::new("mid1", model_a), World::new("mid2", model_b));
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+  one.stitch(&["chat", "--global", "Let us look at the restart."]);
+  let thread = one.thread();
+  std::thread::scope(|scope| {
+    let turn = scope.spawn(|| one.stitch(&["chat", "-t", &thread, "What do you know?"]));
+    tokio::task::block_in_place(|| {
+      tokio::runtime::Handle::current().block_on(async {
+        let start = Instant::now();
+        while seen_a.lock().unwrap().len() < 2 {
+          assert!(start.elapsed() < Duration::from_secs(20));
+          tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        open(&mut ada, &thread, false).await;
+      });
+      let said = turn.join().unwrap();
+      assert!(said.contains("what I recalled"), "{said}");
+    });
+  });
+  listed(&one, "a turn here was not shared: it began before").await;
+  tokio::time::sleep(A_WHILE).await;
+  assert!(open_with(&mut bea, 0).await.messages.is_empty());
+
+  let said = one.stitch(&["chat", "-t", &thread, "And now?"]);
+  assert!(said.contains("In the open"), "{said}");
+  assert_eq!(
+    read_as(&open_with(&mut bea, 2).await),
+    [("ada", false, "And now?"), ("ada", true, "In the open.")]
+  );
+  assert_eq!(sharing(&mut ada).await.unwrap().unshared, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_participant_of_an_open_room_recalls_none_of_its_users_memory() {
+  if stitch_node::sandbox::confined_here() {
+    return;
+  }
+  let recall = || call("recall", json!({"query": "locker combination"}));
+  let (model_a, seen_a) = serve_model(vec![
+    answer("Noted."),
+    recall(),
+    answer("It is the one you said."),
+    answer("The room is ready."),
+    recall(),
+    answer("Nobody here knows it."),
+  ])
+  .await;
+  let (model_b, _) = serve_model(vec![]).await;
+  let (one, two) = (World::new("rec1", model_a), World::new("rec2", model_b));
+  let mut ada = Client::connect(&one.data).await.unwrap();
+  let mut bea = Client::connect(&two.data).await.unwrap();
+  together(&mut ada, &mut bea).await;
+  one.stitch(&["chat", "--global", FACT]);
+  one.stitch(&["chat", "--global", "What is the locker combination?"]);
+  let seen = |n: usize| seen_a.lock().unwrap()[n].to_string();
+  assert!(seen(2).contains("4711"), "recall finds it: {}", seen(2));
+  let made = one.stitch(&[
+    "room",
+    "new",
+    "anthropic/claude-opus-5-5",
+    "--title",
+    "Bugs",
+  ]);
+  let room = made
+    .split(|c: char| c.is_whitespace() || c == ':')
+    .find(|w| w.contains("Z-rec1-"))
+    .unwrap_or_else(|| panic!("{made}"))
+    .to_owned();
+  let said = one.stitch(&["chat", "-t", &room, "Ready?"]);
+  assert!(said.contains("The room is ready"), "{said}");
+  open(&mut ada, &room, false).await;
+  let said = one.stitch(&["chat", "-t", &room, "What is the locker combination?"]);
+  assert!(said.contains("Nobody here knows"), "{said}");
+  assert_eq!(seen_a.lock().unwrap().len(), 6);
+  assert!(seen(5).contains("tool_result"), "{}", seen(5));
+  for n in 3..6 {
+    assert!(!seen(n).contains("4711"), "{}", seen(n));
+  }
+  assert_eq!(
+    read_as(&open_with(&mut bea, 2).await),
+    [
+      ("ada", false, "What is the locker combination?"),
+      ("ada", true, "Nobody here knows it.")
+    ]
+  );
 }

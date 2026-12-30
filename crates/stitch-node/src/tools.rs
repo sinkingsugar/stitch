@@ -825,14 +825,23 @@ impl NodeTools {
         // A thread open to a space never searches the user's personal memory;
         // instead it recalls automatically from that space's shared memory.
         if let Some(ref s) = shared
-          && let Some((space_id, space_name)) = crate::spaces::open::open_space(s, thread)
+          && let Some(space_id) = crate::spaces::open::of_turn(s, thread)
         {
           let s = s.clone();
           return Box::pin(async move {
             if query.trim().is_empty() {
               return ToolOutcome::err("query must be text");
             }
+            let name = crate::spaces::open::name_of(&s, space_id);
+            let space_name = name.clone().unwrap_or_else(|| scope.join(", "));
             let hits = if scope.is_empty() {
+              if name.is_none() {
+                return ToolOutcome::err(
+                  "this conversation is open to a space, so the user's personal memory is not \
+                   searched from it; and that space is not on this node, so what it holds cannot \
+                   be searched here either. Go on without `recall`.",
+                );
+              }
               crate::spaces::memory::recall_space(&s, space_id, &space_name, &query, None, 8).await
             } else if scope.iter().all(|t| t.trim().starts_with("space:")) {
               crate::spaces::memory::recall_by_scope(&s, &scope, &query).await

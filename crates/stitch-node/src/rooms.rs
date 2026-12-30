@@ -906,6 +906,9 @@ pub(crate) struct Said {
   pub by_owner: Option<String>,
   /// How the room stood when its round was decided to run here (`host`).
   pub stand: Option<Stand>,
+  /// A teammate's message, from the space the room is open to: the event
+  /// it is kept as (`spaces::say`), and nothing else of the above.
+  pub teammate: Option<Event>,
 }
 
 fn ctx_of<'a>(s: &'a Shared, root: &'a stitch_store::RecordRoot) -> ChatContext<'a> {
@@ -922,26 +925,27 @@ fn ctx_of<'a>(s: &'a Shared, root: &'a stitch_store::RecordRoot) -> ChatContext<
 /// with the event that says so (`ROUND_EVENT`), then its claim.
 async fn write_said(s: &Arc<Shared>, room: &RecordId, said: Vec<Said>) -> Result<()> {
   let node = s.state().node.clone();
+  let open = crate::spaces::open::now(s, room);
   let drafts = said
     .iter()
+    .filter(|m| m.teammate.is_none())
     .map(|m| MsgDraft {
       role: Role::User,
       from: m.from.clone().unwrap_or_else(|| format!("user@{node}")),
       model: None,
       parts: user_parts(m),
+      open: open.clone(),
     })
     .collect();
+  let mut events: Vec<Event> = said.iter().filter_map(|m| m.teammate.clone()).collect();
   let rounds: Vec<RecordId> = said.into_iter().filter_map(|m| m.round).collect();
-  let events = rounds
-    .iter()
-    .map(|a| {
-      Event::Other(json!({
-        "t": ROUND_EVENT,
-        "at": jiff::Timestamp::now().to_string(),
-        "assignment": a.to_string(),
-      }))
-    })
-    .collect();
+  events.extend(rounds.iter().map(|a| {
+    Event::Other(json!({
+      "t": ROUND_EVENT,
+      "at": jiff::Timestamp::now().to_string(),
+      "assignment": a.to_string(),
+    }))
+  }));
   write_and(s, room, drafts, events).await?;
   let (root, _) = s.thread_place(room)?;
   for a in rounds {
@@ -972,15 +976,7 @@ async fn write_and(
     msgs
       .into_iter()
       .enumerate()
-      .map(|(i, d)| Msg {
-        id: format!("m{}", n + 1 + i),
-        at: jiff::Timestamp::now(),
-        role: d.role,
-        from: Some(d.from),
-        model: d.model,
-        parts: d.parts,
-        native: None,
-      })
+      .map(|(i, d)| d.at(n + 1 + i))
       .collect()
   };
   let ids = chat::append_messages_and(&ctx, room, build, then)?;
@@ -993,6 +989,50 @@ struct MsgDraft {
   from: String,
   model: Option<String>,
   parts: Vec<Part>,
+  /// The space it was written in the open to (`spaces::open::mark`): a
+  /// participant's reply as its own turn was, whichever node ran it.
+  open: Option<String>,
+}
+
+impl MsgDraft {
+  /// The message, as the room's `n`th.
+  fn at(self, n: usize) -> (Msg, Option<String>) {
+    let m = Msg {
+      id: format!("m{n}"),
+      at: jiff::Timestamp::now(),
+      role: self.role,
+      from: Some(self.from),
+      model: self.model,
+      parts: self.parts,
+      native: None,
+    };
+    (m, self.open)
+  }
+}
+
+/// The space a participant's turn on the relay of `room` up to `upto` was in
+/// the open to: only when all it wrote in that turn says so, so that a turn
+/// that could recall, or an older build's, leaves its reply out of it.
+fn turn_open(s: &Arc<Shared>, thread: &RecordId, room: &RecordId, upto: &str) -> Option<String> {
+  let mut open = None;
+  let mut begun = false;
+  for t in crate::fork::lineage(s, thread) {
+    let Ok((root, _)) = s.thread_place(&t) else {
+      continue;
+    };
+    let events = chat::thread_events(&ctx_of(s, &root), &t).ok()?;
+    let marked = crate::spaces::open::marked(&events);
+    for e in &events {
+      let Event::Msg(m) = e else { continue };
+      if relay_at(std::slice::from_ref(m), room, upto).is_some() {
+        begun = true;
+        open = Some(marked.get(&m.id)?.clone());
+      } else if begun && marked.get(&m.id) != open.as_ref() {
+        return None;
+      }
+    }
+  }
+  open
 }
 
 fn user_parts(said: &Said) -> Vec<Part> {
@@ -2124,6 +2164,7 @@ async fn speak_inner(
     from: speaker_from(&member.slug, &outcome.thread),
     model: Some(model.clone()),
     parts,
+    open: turn_open(s, &member.thread, room, &d.upto),
   };
   match &owed {
     // Written with what settles it, unless `settle` wrote it already.
@@ -2242,8 +2283,14 @@ pub(crate) fn room_of(s: &Shared, thread: &RecordId) -> Option<(RecordId, String
 /// others are relayed it at their next turn; its author is not (it is its
 /// own, by thread). In a sequential room with `hop_cap > 0`, `@mentions` of
 /// other participants start (or queue onto a running round) a bounded handoff
-/// round. A pass or nothing said writes nothing.
-pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg]) {
+/// round. A pass or nothing said writes nothing. `open`: the space that turn
+/// was in the open to.
+pub(crate) async fn post_reply(
+  s: &Arc<Shared>,
+  thread: &RecordId,
+  turn: &[Msg],
+  open: Option<String>,
+) {
   let Some((room, slug)) = room_of(s, thread) else {
     return;
   };
@@ -2264,6 +2311,7 @@ pub(crate) async fn post_reply(s: &Arc<Shared>, thread: &RecordId, turn: &[Msg])
       from: speaker_from(&slug, thread),
       model: Some(model),
       parts,
+      open,
     }],
   )
   .await;
@@ -2555,22 +2603,7 @@ async fn pay(
     let paid = vec![o.paid(how)];
     match reply {
       Some(d) => {
-        chat::append_messages_and(
-          &ctx,
-          room,
-          |n| {
-            vec![Msg {
-              id: format!("m{}", n + 1),
-              at: jiff::Timestamp::now(),
-              role: d.role,
-              from: Some(d.from),
-              model: d.model,
-              parts: d.parts,
-              native: None,
-            }]
-          },
-          paid,
-        )?;
+        chat::append_messages_and(&ctx, room, |n| vec![d.at(n + 1)], paid)?;
       }
       None => chat::append_events(&ctx, room, paid)?,
     }
@@ -2675,6 +2708,7 @@ pub(crate) async fn settle(s: &Arc<Shared>, room: &RecordId, fetch: bool) {
           from: speaker_from(&o.slug, &thread),
           model: Some(model),
           parts,
+          open: turn_open(s, &o.thread, room, &o.upto),
         };
         let paid = pay(s, room, &o, Some(draft), "replied").await;
         if matches!(paid, Ok(true)) {
@@ -3087,6 +3121,7 @@ async fn turn_here(
     limits.usd = Some(left.max(0.0));
   }
   let mut fetched = false;
+  let turn = crate::spaces::open::turn(s, &thread, Some(room));
   loop {
     let input = ChatInput {
       thread: Some(thread.clone()),
@@ -3110,6 +3145,7 @@ async fn turn_here(
       room_turn: Some(part.clone()),
       window: crate::window::known(s, &format!("{provider_name}/{model}")),
       ttl_secs: None,
+      open: turn.open(),
     };
     let key = thread.to_string();
     let ctx = ctx_of(s, &root);
@@ -4023,6 +4059,7 @@ pub(crate) fn take_round(
       round: Some(a.clone()),
       by_owner: (record.field_bool("by_owner") == Some(true)).then_some(typed_on),
       stand: None,
+      teammate: None,
     };
     // Followed through the room's feed: what is told to a chat alone goes
     // nowhere, but `chat` waits, as for one, for a round that takes it.
@@ -4682,6 +4719,7 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
         from: SEED_FROM.into(),
         model: None,
         parts: vec![Part::Text { text }, sc.part()],
+        open: None,
       }],
     )
     .await?;

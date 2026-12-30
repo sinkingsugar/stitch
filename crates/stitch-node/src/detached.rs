@@ -405,6 +405,19 @@ const ENDED_NOTE: &str = "[Stitch: no turn ran for this: the thread was cancelle
 /// (`chat::write_unrun`): never dropped unseen (design §2.7, "Reports
 /// are never dropped unseen").
 fn keep_unrun(s: &Arc<Shared>, thread: &RecordId, from: &str, text: &str, note: &str) {
+  let open = crate::spaces::open::now(s, thread);
+  keep_unrun_as(s, thread, from, text, note, open);
+}
+
+/// `keep_unrun`, in the open to the space `open`.
+fn keep_unrun_as(
+  s: &Arc<Shared>,
+  thread: &RecordId,
+  from: &str,
+  text: &str,
+  note: &str,
+  open: Option<String>,
+) {
   let written = s.thread_place(thread).and_then(|(root, _)| {
     let state = s.state();
     let ctx = ChatContext {
@@ -413,7 +426,7 @@ fn keep_unrun(s: &Arc<Shared>, thread: &RecordId, from: &str, text: &str, note: 
       index: &state.index,
       blobs: &state.blobs,
     };
-    chat::write_unrun(&ctx, thread, from, text, note)
+    chat::write_unrun(&ctx, thread, from, text, note, open.as_deref())
   });
   if let Err(e) = written {
     eprintln!("thread {thread}: what came for it not kept: {e}");
@@ -434,6 +447,8 @@ struct KeptIfCancelled {
   text: String,
   head: Option<RecordId>,
   reports: Vec<RecordId>,
+  /// `ChatInput::open` of its turn.
+  open: Option<String>,
   armed: bool,
 }
 
@@ -471,13 +486,14 @@ impl Drop for KeptIfCancelled {
         "thread {}: cancelled before its first step: the user's message kept",
         self.thread
       );
-      keep_unrun(
+      keep_unrun_as(
         &self.s,
         &self.thread,
         &self.from,
         &self.text,
         "[Stitch: this turn was cancelled before it answered: no reply. The message is kept \
          here.]",
+        self.open.take(),
       );
     }
   }
@@ -2633,7 +2649,16 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
         let from_str = from
           .clone()
           .unwrap_or_else(|| format!("user@{}", state.node));
-        let e = chat::failed_before_call(&ctx, &id, &from_str, &spec.goal, &spec.attachments, e);
+        let open = crate::spaces::open::now(&s2, &id);
+        let e = chat::failed_before_call(
+          &ctx,
+          &id,
+          &from_str,
+          &spec.goal,
+          &spec.attachments,
+          open.as_deref(),
+          e,
+        );
         finish(&s2, &root, &id, Err(e), since).await;
         return;
       }
@@ -2673,6 +2698,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       &full_model,
       false,
     );
+    let turn = crate::spaces::open::turn(&s2, &id, None);
     let input = ChatInput {
       id: (!pre_published).then(|| id.clone()),
       thread: pre_published.then(|| id.clone()),
@@ -2696,6 +2722,7 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       room_turn: None,
       window,
       ttl_secs: spec.ttl_secs,
+      open: turn.open(),
     };
     let mut thread: Option<RecordId> = pre_published.then(|| id.clone());
     let result = {
@@ -2889,6 +2916,7 @@ async fn goes_on_compacted(
   match compact_midway(s, thread, full_model, left).await {
     Compacted::Into(new, left) => {
       eprintln!("thread {thread}: too long for {full_model} midway: goes on in {new}");
+      crate::spaces::open::carry(s, thread, &new);
       turn_with(
         s.clone(),
         new,
@@ -4253,6 +4281,13 @@ pub(crate) fn try_turn_with(
         let n = chat::thread_messages(&ctx, &thread).map_or(0, |m| m.len());
         (thread.clone(), n)
       });
+      // Whether it is in the open, for the whole of it (a compaction midway
+      // too).
+      let relayed = room_turn.as_ref().and_then(|p| match p {
+        stitch_records::Part::RoomTurn { room, .. } => Some(room),
+        _ => None,
+      });
+      let turn = crate::spaces::open::turn(&s, &thread, relayed);
       let (result, steering) = match resolved {
         Ok((provider, provider_name, model)) => {
           let full_model = format!("{provider_name}/{model}");
@@ -4339,6 +4374,7 @@ pub(crate) fn try_turn_with(
               room_turn: room_turn.clone(),
               window: crate::window::known(&s, &full_model),
               ttl_secs: None,
+              open: turn.open(),
             };
             let key = thread.to_string();
             let head = chat::line_head(&ctx, &thread).ok().flatten();
@@ -4353,6 +4389,7 @@ pub(crate) fn try_turn_with(
               text: sent.0.clone(),
               head: head.clone(),
               reports: reports_of(&s, &thread),
+              open: turn.open(),
               armed: true,
             });
             let mut on_event = |e| s.live.event(&key, &e);
@@ -4406,6 +4443,7 @@ pub(crate) fn try_turn_with(
                 earlier_askers.extend(steering.steer.askers());
                 drop(steering);
                 registered.moved_to(&new);
+                turn.moved_to(&new);
                 _newer.push(s.detached.locks.of(&new).lock_owned().await);
                 // Steps of it written (its message with the first): the
                 // new thread has them in its summary and last messages,
@@ -4440,7 +4478,16 @@ pub(crate) fn try_turn_with(
         // assignment done (`Served`), reads it there.
         Err(e) => {
           eprintln!("thread {thread}: its turn failed before its model call: {e}");
-          let e = chat::failed_before_call(&ctx, &thread, &from, &message, &attachments, e);
+          let open = turn.open();
+          let e = chat::failed_before_call(
+            &ctx,
+            &thread,
+            &from,
+            &message,
+            &attachments,
+            open.as_deref(),
+            e,
+          );
           (Err(e), None)
         }
       };
@@ -4460,7 +4507,13 @@ pub(crate) fn try_turn_with(
             })
             .map_or(0, |i| i + 1)
         };
-        Box::pin(crate::rooms::post_reply(&s, &o.thread, &msgs[start..])).await;
+        Box::pin(crate::rooms::post_reply(
+          &s,
+          &o.thread,
+          &msgs[start..],
+          turn.open(),
+        ))
+        .await;
       }
       // Those whose messages it took hear its reply, but whoever its own
       // report goes to.
@@ -4731,7 +4784,8 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
               .map(|p| format!("thread {}", p.id))
           })
           .unwrap_or_else(|| format!("user@{}", state.node));
-        let e = chat::failed_before_call(&ctx, &t.id, &from, goal, &[], e);
+        let open = crate::spaces::open::now(&s, &t.id);
+        let e = chat::failed_before_call(&ctx, &t.id, &from, goal, &[], open.as_deref(), e);
         let to = reopened.as_ref().and_then(|r| r.to.clone());
         let keep = reopened.as_ref().is_some_and(|r| r.keep);
         finish_to(
@@ -4812,6 +4866,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
           }
         }
       };
+      let mut turn = None;
       let result = match resolved {
         Err(e) => Err(e),
         Ok((provider, provider_name, model)) => {
@@ -4861,6 +4916,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
               .and_then(Value::as_str)
               .unwrap_or("")
               .to_owned();
+            let turn = crate::spaces::open::turn(&s, &t.id, None);
             let input = ChatInput {
               id: None,
               thread: Some(t.id.clone()),
@@ -4885,6 +4941,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
               room_turn: None,
               window,
               ttl_secs: None,
+              open: turn.open(),
             };
             let key = t.id.to_string();
             let mut on_event = |e| s.live.event(&key, &e);
@@ -4895,6 +4952,11 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
           }
           let key = t.id.to_string();
           let mut quiet = |e: ChatEvent| s.live.event(&key, &e);
+          // As it was in the open when it began; until it is over, in a
+          // compacted thread too.
+          let open = turn
+            .insert(crate::spaces::open::resumed(&s, &ctx, &t.id))
+            .open();
           let resumed = chat::resume(
             &ctx,
             &t.id,
@@ -4904,6 +4966,7 @@ pub(crate) async fn resume_all(s: &Arc<Shared>) {
             &*tools,
             Some(steer),
             window,
+            open,
             &mut quiet,
           );
           match resumed.await {

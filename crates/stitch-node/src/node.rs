@@ -3833,11 +3833,7 @@ async fn start_inner(
   // The spaces' own endpoint, when there are any: beside the node's start,
   // which it does not hold up.
   if personal {
-    tokio::spawn(crate::spaces::net::start(
-      shared.spaces.clone(),
-      crate::spaces::place(&shared),
-    ));
-    tokio::spawn(crate::spaces::open::follow(Arc::downgrade(&shared)));
+    crate::spaces::start(&shared);
   }
   // Apps in a browser on this machine; a node that cannot have its port
   // runs on without. None on an embedded node.
@@ -5958,13 +5954,18 @@ async fn chat_steered(
   // When the turn began, for what memory observes after it; and the
   // memories recalled for this message unasked.
   let since = jiff::Timestamp::now();
+  // Whether it is in the open, for the whole of it: decided before
+  // anything is recalled.
+  let turn = if resuming {
+    crate::spaces::open::resumed(s, &ctx, this)
+  } else {
+    crate::spaces::open::turn(s, this, None)
+  };
   let note = match thread.as_ref().or(new_id.as_ref()) {
     // Nor in a thread open to a space: what it says goes to others.
-    Some(t)
-      if !on_device && s.memory.available() && !resuming && !crate::spaces::open::is_open(s, t) =>
-    {
+    Some(t) if !on_device && s.memory.available() && !resuming && !turn.is_open() => {
       let n = match &thread {
-        Some(t) => chat::thread_messages(&ctx, t).map_or(0, |m| m.len()),
+        Some(t) => chat::thread_events(&ctx, t).map_or(0, |e| chat::numbered(&e)),
         None => 0,
       };
       let place = format!("{}:{t}#m{}", root.repo(), n + 1);
@@ -6023,6 +6024,7 @@ async fn chat_steered(
       room_turn: None,
       window: crate::window::known(s, &full_model),
       ttl_secs,
+      open: turn.open(),
     };
     let mut on_event = |e: ChatEvent| {
       // Followed from other nodes too (a phone that has it run here).
@@ -6056,6 +6058,7 @@ async fn chat_steered(
           &tools,
           Some(steer.clone()),
           crate::window::known(s, &full_model),
+          turn.open(),
           &mut on_event,
         )
         .await
@@ -6103,7 +6106,12 @@ async fn chat_steered(
           let shown = note.as_ref().map(|n| n.shown.clone()).unwrap_or_default();
           let answered =
             o.end == chat::End::Answered && !matches!(o.stop, StopReason::Refusal { .. });
-          if answered && !steer.interrupted() && s.memory.may_follow_up(&o.thread) {
+          // Not in the open: an afterthought is recalled unasked too.
+          if answered
+            && !steer.interrupted()
+            && !turn.is_open()
+            && s.memory.may_follow_up(&o.thread)
+          {
             // What the exchange surfaced may be worth an afterthought.
             let fresh = s
               .memory
@@ -6230,6 +6238,7 @@ async fn chat_steered(
         tools.asks_more_steps = true;
         tools.model = full_model.clone();
         context = s.context(&place, start.as_deref(), &selection, Some(&new));
+        turn.moved_to(&new);
         thread = Some(new);
       }
       Err(e) => return Err(e),
@@ -6334,6 +6343,8 @@ async fn follow_up(
     room_turn: None,
     window: turn.window,
     ttl_secs: None,
+    // Only a turn that is not in the open has one.
+    open: None,
   };
   let mut on_event = |e: ChatEvent| {
     let _ = match e {

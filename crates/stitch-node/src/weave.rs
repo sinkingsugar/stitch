@@ -6323,6 +6323,7 @@ mod tests {
       "user",
       "look",
       &[attachment],
+      None,
       Error::Config("offline".into()),
     );
     let segment = chat::line_to(&ctx, &parent, None)
@@ -6886,7 +6887,7 @@ mod tests {
         index: &state.index,
         blobs: &state.blobs,
       };
-      chat::write_unrun(&ctx, &parent, "stitch", &msg_text, "").unwrap();
+      chat::write_unrun(&ctx, &parent, "stitch", &msg_text, "", None).unwrap();
     }
     let parent2 = publish_for_test(
       &s,
@@ -6967,7 +6968,7 @@ mod tests {
         index: &state.index,
         blobs: &state.blobs,
       };
-      chat::write_unrun(&ctx, &parent, "stitch", &msg_p2, "").unwrap();
+      chat::write_unrun(&ctx, &parent, "stitch", &msg_p2, "", None).unwrap();
     }
     s.detached.delivered.lock().unwrap().clear();
     let implicit_p2 =

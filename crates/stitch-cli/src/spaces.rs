@@ -416,6 +416,9 @@ fn print_thread(space: &str, t: &OpenThread) {
     if let Some(why) = &s.held {
       println!("  │ teammates' messages wait: {}", one(why));
     }
+    if let Some(why) = &s.unshared {
+      println!("  │ {}", one(why));
+    }
   }
 }
 

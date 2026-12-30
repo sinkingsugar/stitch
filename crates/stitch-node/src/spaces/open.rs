@@ -9,9 +9,22 @@
 //!
 //! What the others write in one comes into it (`say`).
 //!
-//! What is open is this node's own to know (`local/open.json`): the thread,
-//! its record, and the time of the last message given. So a restart goes on
-//! where it stopped, and a thread compacted goes on in its successor.
+//! What is given is this node's own to know (`local/open.json`): the thread,
+//! its record, and the last message given. So a restart goes on where it
+//! stopped, and a thread compacted goes on in its successor.
+//!
+//! **That a thread is open, all of the user's nodes know**: a `set` of
+//! `open_space` on it (the space's ID, empty once closed) syncs with it. So
+//! wherever it is continued, a space there or not, it draws on none of the
+//! user's personal memory.
+//!
+//! **Only what was written in the open is given.** Whether a turn is in the
+//! open is decided once, as it begins and before anything is recalled
+//! (`turn`), and each step it writes says so of its messages (`mark`). A
+//! turn begun before the thread was opened, one of a node that had not heard,
+//! one of an older build: none says it, none is given, and the owner is told
+//! (`Sharing::unshared`). What was said before the opening is the exception,
+//! when the user asked for it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -20,9 +33,12 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use stitch_records::RecordId;
+use serde_json::{Value, json};
+use stitch_records::{Event, RecordId};
 use stitch_space::view::Content;
-use stitch_space::{Payload, Post, RecordHash, Store, kind};
+use stitch_space::{Payload, Post, RecordHash, SpaceId, Store, kind};
+
+use crate::chat::Said;
 
 use super::{
   MIN_PREFIX, MemberLine, Open, Spaces, all, failed, member_line, net, post_of, private_dir,
@@ -49,8 +65,20 @@ pub(super) struct Shown {
   /// Its record in the space.
   pub(super) record: [u8; 32],
   title: String,
-  /// The last message given, by its time.
+  /// The last message given (or held back), by its time.
   upto: Option<Timestamp>,
+  /// The same message by its place, a thread of the chain and its ID there:
+  /// what is new comes after it, whatever the clocks of the nodes that
+  /// wrote it say.
+  #[serde(default)]
+  last: Option<(String, String)>,
+  /// The last message said when it was opened with its history: what is up
+  /// to it is given though nothing says it was in the open.
+  #[serde(default)]
+  before: Option<(String, String)>,
+  /// Why something said in it was not given, until the next that is.
+  #[serde(default)]
+  unshared: Option<String>,
   /// Closed: nothing more is given. What was, stays.
   #[serde(default)]
   pub(super) closed: bool,
@@ -90,6 +118,10 @@ pub struct Sharing {
   pub answers: bool,
   /// Why something teammates wrote waits, when it does.
   pub held: Option<String>,
+  /// What the user or their agent said in it that was held back, and why:
+  /// until something more of it is given.
+  #[serde(default)]
+  pub unshared: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,34 +151,236 @@ pub(super) fn shown(dir: &Path) -> Vec<Shown> {
 }
 
 /// The thread's whole chain of compactions, oldest first.
-fn lineage(s: &Arc<Shared>, thread: &RecordId) -> Vec<RecordId> {
+fn lineage(s: &Shared, thread: &RecordId) -> Vec<RecordId> {
   let index = s.state().index.lock().expect("index lock");
   index.compaction_lineage(thread)
 }
 
-/// Whether `thread` is open to a space now: private memory stays out of
-/// it, since what it says goes to others.
-pub(crate) fn is_open(s: &Arc<Shared>, thread: &RecordId) -> bool {
-  open_space(s, thread).is_some()
+/// The field of the `set` that says which space a thread is open to.
+const FIELD: &str = "open_space";
+
+fn space_id(hex: &str) -> Option<SpaceId> {
+  let bytes = data_encoding::HEXLOWER.decode(hex.as_bytes()).ok()?;
+  Some(SpaceId(bytes.try_into().ok()?))
 }
 
-/// Which space `thread` is currently open to, if any.
-pub(crate) fn open_space(
-  s: &Arc<Shared>,
-  thread: &RecordId,
-) -> Option<(stitch_space::SpaceId, String)> {
-  let open = s.spaces.open.lock().expect("open lock").clone();
-  if open.is_empty() {
-    return None;
-  }
-  let dir = lineage(s, thread)
+/// What the user's nodes were last told of a conversation (its chain): the
+/// space it is open to, or none once closed; and the node that said it.
+/// `None`: never opened, as far as this node has heard.
+fn told(s: &Shared, chain: &[RecordId]) -> Option<(Option<SpaceId>, String)> {
+  let index = s.state().index.lock().expect("index lock");
+  let set = chain
     .iter()
-    .find_map(|t| open.get(t.as_str()).cloned())?;
-  let id_hex = dir.file_name()?.to_str()?;
-  let bytes = data_encoding::HEXLOWER.decode(id_hex.as_bytes()).ok()?;
-  let id = stitch_space::SpaceId(bytes.try_into().ok()?);
-  let local: super::Local = read_json(&dir.join("local/space.json")).ok()?;
-  Some((id, local.name))
+    .filter_map(|t| index.current_user_value(t, FIELD).ok().flatten())
+    .max_by(|a, b| a.record.cmp(&b.record))?;
+  Some((
+    set.value.as_str().and_then(space_id),
+    set.record.node().to_owned(),
+  ))
+}
+
+/// Tells the user's nodes which space a conversation is open to, or that it
+/// is closed.
+fn tell(s: &Shared, chain: &[RecordId], space: Option<SpaceId>) -> Result<()> {
+  // On its first thread, which every later one names; a deleted one takes
+  // nothing.
+  let Some(thread) = chain.iter().find(|t| s.thread_place(t).is_ok()) else {
+    return refuse("that thread is not here");
+  };
+  let value = space.map(|id| id.to_string()).unwrap_or_default();
+  let author = stitch_records::Author::user(s.state().node.clone());
+  crate::meta::set(s, thread, FIELD, value.into(), author)?;
+  s.apps.live.bump(&["threads"]);
+  let node = s.spaces.node.get().and_then(Weak::upgrade);
+  if let (Some(s), Ok(rt)) = (node, tokio::runtime::Handle::try_current()) {
+    rt.spawn(async move { crate::node::sync_all(&s, None).await });
+  }
+  Ok(())
+}
+
+/// Tells that what `list` has closed is, where this node said that it was
+/// open to the space in `dir`.
+fn tell_closed(spaces: &Spaces, dir: &Path, list: &[Shown]) {
+  let Some(s) = spaces.node.get().and_then(Weak::upgrade) else {
+    return;
+  };
+  let space = dir.file_name().and_then(|n| space_id(n.to_str()?));
+  for t in list.iter().filter(|t| t.closed) {
+    let Ok(thread) = t.thread.parse() else {
+      continue;
+    };
+    let chain = lineage(&s, &thread);
+    if told(&s, &chain).is_some_and(|(to, by)| to == space && by == s.state().node.as_str())
+      && let Err(e) = tell(&s, &chain, None)
+    {
+      eprintln!("thread {thread}: not told that it is closed: {e}");
+    }
+  }
+}
+
+/// The space the conversation of `thread` itself is open to: by this node's
+/// own list, or as another of the user's opened it.
+fn open_itself(s: &Shared, thread: &RecordId) -> Option<SpaceId> {
+  let chain = lineage(s, thread);
+  opened_here(s, &chain)
+    .and_then(|dir| space_id(dir.file_name()?.to_str()?))
+    .or_else(|| told(s, &chain)?.0)
+}
+
+/// Which space `thread` is open to now, if any: private memory stays out of
+/// it, since what it says goes to others. A room's participant is as its
+/// room, where its replies go.
+pub(crate) fn open_space(s: &Shared, thread: &RecordId) -> Option<SpaceId> {
+  open_itself(s, thread).or_else(|| {
+    let (room, _) = crate::rooms::room_of(s, thread)?;
+    open_itself(s, &room)
+  })
+}
+
+/// `open_space` as `ChatInput::open` takes it.
+pub(crate) fn now(s: &Shared, thread: &RecordId) -> Option<String> {
+  open_space(s, thread).map(|id| id.to_string())
+}
+
+/// What a space is called here; none when this node does not hold it.
+pub(crate) fn name_of(s: &Shared, space: SpaceId) -> Option<String> {
+  let (_, name) = all(&root(s))
+    .ok()?
+    .into_iter()
+    .find(|(id, _)| *id == space)?;
+  Some(name)
+}
+
+/// A turn that runs here, and whether it is in the open: decided as it
+/// begins, and kept until it is dropped, whatever is opened or closed
+/// meanwhile, for what it may recall and for what its messages say.
+pub(crate) struct Turn {
+  spaces: Arc<Spaces>,
+  thread: std::sync::Mutex<String>,
+  space: Option<SpaceId>,
+}
+
+impl Turn {
+  fn new(s: &Shared, thread: &RecordId, space: Option<SpaceId>) -> Turn {
+    let spaces = s.spaces.clone();
+    let mut turns = spaces.turns.lock().expect("turns lock");
+    turns.insert(thread.to_string(), space);
+    drop(turns);
+    Turn {
+      spaces,
+      thread: std::sync::Mutex::new(thread.to_string()),
+      space,
+    }
+  }
+
+  pub(crate) fn is_open(&self) -> bool {
+    self.space.is_some()
+  }
+
+  /// `ChatInput::open`.
+  pub(crate) fn open(&self) -> Option<String> {
+    self.space.map(|id| id.to_string())
+  }
+
+  /// It goes on in `new`, into which its thread was compacted.
+  pub(crate) fn moved_to(&self, new: &RecordId) {
+    let mut thread = self.thread.lock().expect("turn lock");
+    let mut turns = self.spaces.turns.lock().expect("turns lock");
+    turns.remove(thread.as_str());
+    turns.insert(new.to_string(), self.space);
+    *thread = new.to_string();
+  }
+}
+
+impl Drop for Turn {
+  fn drop(&mut self) {
+    let thread = self.thread.lock().expect("turn lock");
+    let mut turns = self.spaces.turns.lock().expect("turns lock");
+    turns.remove(thread.as_str());
+  }
+}
+
+/// A turn of `thread` begins, under its lock and before it recalls
+/// anything; `room`: the one whose messages it is relayed, and whose space
+/// its reply goes to.
+pub(crate) fn turn(s: &Shared, thread: &RecordId, room: Option<&RecordId>) -> Turn {
+  let carried = {
+    let mut carried = s.spaces.carried.lock().expect("carried lock");
+    carried.remove(thread.as_str())
+  };
+  let space = carried.unwrap_or_else(|| {
+    room
+      .and_then(|r| open_itself(s, r))
+      .or_else(|| open_space(s, thread))
+  });
+  Turn::new(s, thread, space)
+}
+
+/// The turn a stopped loop left in `thread` goes on, as it was: what it
+/// recalled before the thread was opened stays its own.
+pub(crate) fn resumed(s: &Shared, ctx: &crate::chat::ChatContext<'_>, thread: &RecordId) -> Turn {
+  let open = crate::chat::open_turn(ctx, thread).unwrap_or_else(|e| {
+    eprintln!("thread {thread}: its turn is taken as not in the open: {e}");
+    None
+  });
+  Turn::new(s, thread, open.as_deref().and_then(space_id))
+}
+
+/// The turn running on `thread` goes on in `new`, as another.
+pub(crate) fn carry(s: &Shared, thread: &RecordId, new: &RecordId) {
+  let turns = s.spaces.turns.lock().expect("turns lock");
+  if let Some(space) = turns.get(thread.as_str()).copied() {
+    let mut carried = s.spaces.carried.lock().expect("carried lock");
+    carried.insert(new.to_string(), space);
+  }
+}
+
+/// The space the turn running on `thread` is in the open to.
+pub(crate) fn of_turn(s: &Shared, thread: &RecordId) -> Option<SpaceId> {
+  let turn = {
+    let turns = s.spaces.turns.lock().expect("turns lock");
+    turns.get(thread.as_str()).copied()
+  };
+  turn.unwrap_or_else(|| open_space(s, thread))
+}
+
+/// The event that says which messages of its segment were written in the
+/// open, and to which space. An older build keeps it and passes it over.
+const MARK: &str = "in-the-open";
+
+/// Says of the messages of a step that they are written in the open to
+/// `space`. First in the step: whoever reads one of them has read it.
+pub(crate) fn mark(events: &mut Vec<Event>, space: Option<&str>) {
+  let Some(space) = space else { return };
+  let ids: Vec<&str> = events
+    .iter()
+    .filter_map(|e| match e {
+      Event::Msg(m) => Some(m.id.as_str()),
+      _ => None,
+    })
+    .collect();
+  if !ids.is_empty() {
+    let mark = json!({"t": MARK, "space": space, "ids": ids});
+    events.insert(0, Event::Other(mark));
+  }
+}
+
+/// The messages `events` say were written in the open, by ID, each with the
+/// space.
+pub(crate) fn marked(events: &[Event]) -> HashMap<String, String> {
+  let mut out = HashMap::new();
+  for e in events {
+    let Event::Other(v) = e else { continue };
+    if v.get("t").and_then(Value::as_str) != Some(MARK) {
+      continue;
+    }
+    let ids = v.get("ids").and_then(Value::as_array);
+    if let (Some(space), Some(ids)) = (v.get("space").and_then(Value::as_str), ids) {
+      let ids = ids.iter().filter_map(Value::as_str);
+      out.extend(ids.map(|id| (id.to_owned(), space.to_owned())));
+    }
+  }
+  out
 }
 
 fn remember(spaces: &Spaces, dir: &Path, list: &[Shown]) {
@@ -170,6 +404,25 @@ pub(super) fn close_all(spaces: &Spaces, dir: &Path) -> Result<()> {
     write_json(&file(dir), &list)?;
   }
   remember(spaces, dir, &list);
+  tell_closed(spaces, dir, &list);
+  Ok(())
+}
+
+/// Closes every thread open to a space this user was removed from, and says
+/// so in each.
+pub(super) fn closed_by_removal(s: &Arc<Shared>, open: &Open) -> Result<()> {
+  let were: Vec<Shown> = shown(&open.dir).into_iter().filter(|t| !t.closed).collect();
+  close_all(&s.spaces, &open.dir)?;
+  for t in were {
+    let now = crate::fork::current(s, &t.thread.parse()?);
+    let note = format!(
+      "[You were removed from the space \"{}\": this thread is no longer shared.]",
+      open.name
+    );
+    eprintln!("thread {now}: {note}");
+    s.live
+      .push(now.as_str(), crate::live::LiveEvent::Note(note));
+  }
   Ok(())
 }
 
@@ -226,10 +479,17 @@ pub(super) fn share(
   if s.thread_place(&thread).is_err() {
     return refuse(format!("no thread {thread} here"));
   }
-  if is_open(s, &thread) {
+  let _one = s.spaces.publishing.lock().expect("publishing lock");
+  if opened_here(s, &chain).is_some() {
     return refuse("that thread is open to a space already");
   }
-  let _one = s.spaces.publishing.lock().expect("publishing lock");
+  if let Some((Some(_), node)) = told(s, &chain)
+    && node != s.state().node.as_str()
+  {
+    return refuse(format!(
+      "that thread is open to a space already, from your node {node}: close it first"
+    ));
+  }
   let mut list = shown(&open.dir);
   let entry = s.spaces.entry(&root, id)?;
   let title = title(s, &thread);
@@ -269,14 +529,22 @@ pub(super) fn share(
     }
   };
   let now = Some(Timestamp::now());
+  let said = said_since(s, &chain, None)?.pop();
+  let end = said.map(|(t, m)| (t.to_string(), m.id));
+  // From here a turn of it is in the open, on whichever node.
+  tell(s, &chain, Some(id))?;
   match known {
     Some(i) => {
       list[i].closed = false;
       list[i].answer = answer;
       list[i].since = Some(super::now());
+      list[i].unshared = None;
       // What was said while it was closed stays out.
-      if !history {
+      if history {
+        list[i].before = end;
+      } else {
         list[i].upto = now;
+        list[i].last = end;
       }
     }
     None => list.push(Shown {
@@ -284,6 +552,9 @@ pub(super) fn share(
       record: record.0,
       title,
       upto: if history { None } else { now },
+      last: end.clone().filter(|_| !history),
+      before: end.filter(|_| history),
+      unshared: None,
       closed: false,
       answer,
       since: None,
@@ -292,13 +563,31 @@ pub(super) fn share(
   private_dir(&open.dir.join("local"))?;
   write_json(&file(&open.dir), &list)?;
   remember(&s.spaces, &open.dir, &list);
+  start(s);
   let entry = entry.lock().expect("space lock");
   line(&entry.store, &mine(&s.spaces, &open.dir), record)
 }
 
-/// Closes a thread: nothing more of it is given, or heard.
+/// Closes a thread: nothing more of it is given, or heard. One that another
+/// of the user's nodes gives is said closed, and that node closes it as it
+/// hears.
 pub(super) fn close(s: &Arc<Shared>, thread: &str) -> Result<()> {
+  let id: RecordId = thread.parse()?;
+  let chain = lineage(s, &id);
+  let open = matches!(told(s, &chain), Some((Some(_), _)));
+  if open {
+    tell(s, &chain, None)?;
+  }
+  if open && opened_here(s, &chain).is_none() {
+    return Ok(());
+  }
   change(s, thread, |t| t.closed = true).map(drop)
+}
+
+/// The directory of the space this node gives a conversation to.
+fn opened_here(s: &Shared, chain: &[RecordId]) -> Option<std::path::PathBuf> {
+  let open = s.spaces.open.lock().expect("open lock");
+  chain.iter().find_map(|t| open.get(t.as_str()).cloned())
 }
 
 /// Whether what teammates write in a thread that is open starts a turn,
@@ -336,6 +625,11 @@ fn change(
       return Ok((id, record));
     }
   }
+  if let Some((Some(_), node)) = told(s, &chain) {
+    return refuse(format!(
+      "that thread is open to a space from your node {node}: change how it is shared there"
+    ));
+  }
   refuse("that thread is not open to a space")
 }
 
@@ -357,56 +651,120 @@ pub(super) fn mine(spaces: &Spaces, dir: &Path) -> Mine {
         open: !t.closed,
         answers: t.answer,
         held: held.get(&t.record).filter(|_| !t.closed).cloned(),
+        unshared: t.unshared.filter(|_| !t.closed),
       };
       (t.record, (t.thread, sharing))
     })
     .collect()
 }
 
+/// What was said in a conversation, in order, each with its thread: from
+/// the thread of `last` on, or the whole chain.
+fn said_since(s: &Shared, chain: &[RecordId], last: Option<&str>) -> Result<Vec<(RecordId, Said)>> {
+  let from = last
+    .and_then(|l| chain.iter().position(|t| t.as_str() == l))
+    .unwrap_or(0);
+  let state = s.state();
+  let mut out = Vec::new();
+  for thread in &chain[from..] {
+    let Ok((records, _)) = s.thread_place(thread) else {
+      continue;
+    };
+    let ctx = crate::chat::ChatContext {
+      node: &state.node,
+      root: &records,
+      index: &state.index,
+      blobs: &state.blobs,
+    };
+    let said = crate::chat::said(&ctx, thread)?;
+    out.extend(said.into_iter().map(|m| (thread.clone(), m)));
+  }
+  Ok(out)
+}
+
+/// What of a conversation comes after the last message given or held back,
+/// and whether each may be given to `space`: written in the open to it, or
+/// said before it was opened, with the history asked for.
+fn news(
+  t: &Shown,
+  space: &str,
+  chain: &[RecordId],
+  said: Vec<(RecordId, Said)>,
+) -> Vec<(RecordId, Said, bool)> {
+  let at = |p: &Option<(String, String)>| {
+    let (thread, id) = p.as_ref()?;
+    said
+      .iter()
+      .position(|(t, m)| t.as_str() == thread && m.id == *id)
+  };
+  let last = at(&t.last);
+  // Its place in the chain: the thread it ends in may be behind `said`.
+  let before = at(&t.before);
+  let reaches = t
+    .before
+    .as_ref()
+    .and_then(|(b, _)| chain.iter().position(|c| c.as_str() == b));
+  let mut out = Vec::new();
+  for (i, (thread, m)) in said.into_iter().enumerate() {
+    let new = match last {
+      Some(l) => i > l,
+      // Off the line since, or from before places were kept.
+      None => t.upto.is_none_or(|u| m.at > u),
+    };
+    if !new {
+      continue;
+    }
+    let here = chain.iter().position(|c| *c == thread);
+    let earlier = before.is_some_and(|b| i <= b) || (here.is_some() && here < reaches);
+    let open = m.open.as_deref() == Some(space) || earlier;
+    out.push((thread, m, open));
+  }
+  out
+}
+
+/// Why `m` was held back.
+fn why_held(s: &Shared, m: &Said) -> String {
+  let me = s.state().node.as_str();
+  let what = match &m.speaker {
+    Some(slug) => format!("a reply of {slug}'s"),
+    None if m.node == me => "a turn here".to_owned(),
+    None => format!("a turn on {}", m.node),
+  };
+  let why = if m.speaker.is_none() && m.node == me {
+    "it began before the thread was opened"
+  } else {
+    "it began before that node knew that the thread is open, or its Stitch is older"
+  };
+  format!("{what} was not shared: {why}, so it may have drawn on your private memory")
+}
+
 /// Gives what is new of every open thread of a space.
-fn give(s: &Arc<Shared>, root: &Path, id: stitch_space::SpaceId, name: String) -> Result<bool> {
+fn give(s: &Arc<Shared>, root: &Path, id: SpaceId, name: String) -> Result<bool> {
   let open = Open::new(root, id, name)?;
+  let space = id.to_string();
   let _one = s.spaces.publishing.lock().expect("publishing lock");
   let mut list = shown(&open.dir);
-  let mut gave = false;
+  let (mut gave, mut moved) = (false, false);
+  let mut notes = Vec::new();
   for t in list.iter_mut().filter(|t| !t.closed) {
     let first: RecordId = t.thread.parse()?;
     let chain = lineage(s, &first);
     let now = chain.last().unwrap_or(&first).clone();
-    // With its history, from the first of the chain; else its newest.
-    let from: &[RecordId] = if t.upto.is_none() {
-      &chain
-    } else {
-      std::slice::from_ref(&now)
+    // What it has given, or the time alone: from its newest thread.
+    let from = match &t.last {
+      Some((thread, _)) => Some(thread.as_str()),
+      None => t.upto.map(|_| now.as_str()),
     };
-    let mut new = Vec::new();
-    for thread in from {
-      let Ok((records, _)) = s.thread_place(thread) else {
-        continue;
-      };
-      let state = s.state();
-      let ctx = crate::chat::ChatContext {
-        node: &state.node,
-        root: &records,
-        index: &state.index,
-        blobs: &state.blobs,
-      };
-      new.extend(
-        crate::chat::said(&ctx, thread)?
-          .into_iter()
-          .filter(|m| t.upto.is_none_or(|u| m.at > u)),
-      );
-    }
-    // A compacted thread keeps its last messages in both.
-    new.sort_by_key(|m| m.at);
-    new.dedup_by(|a, b| a.at == b.at && a.text == b.text);
+    let new = news(t, &space, &chain, said_since(s, &chain, from)?);
     let title = title(s, &now);
     if new.is_empty() && title == t.title {
       continue;
     }
+    moved = true;
     let entry = s.spaces.entry(root, id)?;
     let mut entry = entry.lock().expect("space lock");
     let store = &mut entry.store;
+    let mut wrote = false;
     if title != t.title {
       let mut post = Post::text("");
       post.title = Some(title.clone());
@@ -414,25 +772,51 @@ fn give(s: &Arc<Shared>, root: &Path, id: stitch_space::SpaceId, name: String) -
       post.claimed_at = Some(super::now());
       append(store, &open, kind::THREAD, &post, &[])?;
       t.title = title;
+      wrote = true;
     }
-    for m in &new {
-      let mut post = Post::text(&clean(s, &m.text));
-      post.replies_to = Some(RecordHash(t.record));
-      post.claimed_at = Some(m.at.as_second());
-      post.used = m.model.clone().into_iter().collect();
+    // Held back once, given since: said until then.
+    if new.iter().any(|(_, _, open)| *open) {
+      t.unshared = None;
+    }
+    let mut after = Vec::new();
+    for (thread, m, open_to_it) in new {
       // The teammates' messages it came after in the thread, so that it is
       // read after them whatever their clocks say.
-      let newest = m.after.len().saturating_sub(say::MAX_AFTER);
-      append(store, &open, kind::MESSAGE, &post, &m.after[newest..])?;
+      after.extend(m.after.iter().copied());
+      if open_to_it {
+        let mut post = Post::text(&clean(s, &m.text));
+        post.replies_to = Some(RecordHash(t.record));
+        post.claimed_at = Some(m.at.as_second());
+        post.used = m.model.clone().into_iter().collect();
+        let newest = after.len().saturating_sub(say::MAX_AFTER);
+        append(store, &open, kind::MESSAGE, &post, &after[newest..])?;
+        after.clear();
+        wrote = true;
+      } else {
+        let why = why_held(s, &m);
+        if t.unshared.as_ref() != Some(&why) {
+          notes.push((now.clone(), why.clone()));
+        }
+        t.unshared = Some(why);
+      }
       t.upto = Some(m.at);
+      t.last = Some((thread.to_string(), m.id));
     }
-    store
-      .seal(open.member, open.log()?, &open.device()?)
-      .map_err(failed)?;
-    gave = true;
+    if wrote {
+      store
+        .seal(open.member, open.log()?, &open.device()?)
+        .map_err(failed)?;
+      gave = true;
+    }
   }
-  if gave {
+  if moved {
     write_json(&file(&open.dir), &list)?;
+  }
+  // Once: the list says it is past them.
+  for (thread, why) in notes {
+    eprintln!("thread {thread}: {why}");
+    let note = crate::live::LiveEvent::Note(format!("[{}: {why}]", open.name));
+    s.live.push(thread.as_str(), note);
   }
   Ok(gave)
 }
@@ -461,10 +845,18 @@ fn stamp(s: &Arc<Shared>, thread: &str) -> Option<Stamp> {
   Some((now.to_string(), segments, written))
 }
 
+/// Starts the follower, once.
+pub(super) fn start(s: &Arc<Shared>) {
+  use std::sync::atomic::Ordering;
+  if !s.spaces.following.swap(true, Ordering::SeqCst) {
+    tokio::spawn(follow(Arc::downgrade(s)));
+  }
+}
+
 /// Follows this node's open threads, for as long as it runs. With none
 /// open it waits to be told of one (`Spaces::opened`), and wakes for
 /// nothing else.
-pub(crate) async fn follow(s: Weak<Shared>) {
+async fn follow(s: Weak<Shared>) {
   let mut seen: HashMap<String, Stamp> = HashMap::new();
   let mut hearing = say::Hearing::default();
   if let Some(s) = s.upgrade() {
@@ -503,6 +895,38 @@ pub(crate) async fn follow(s: Weak<Shared>) {
   }
 }
 
+/// Whether a thread this node gives is still open as the user's nodes were
+/// told: closed here when another closed it, told open when nothing was
+/// said (it was opened by a build that did not).
+fn agree(s: &Arc<Shared>, thread: &str) -> Result<bool> {
+  let chain = lineage(s, &thread.parse()?);
+  if matches!(told(s, &chain), Some((Some(_), _))) {
+    return Ok(true);
+  }
+  let _one = s.spaces.publishing.lock().expect("publishing lock");
+  let Some(dir) = opened_here(s, &chain) else {
+    return Ok(false);
+  };
+  match told(s, &chain) {
+    Some((Some(_), _)) => Ok(true),
+    Some((None, _)) => {
+      let mut list = shown(&dir);
+      for t in list.iter_mut().filter(|t| t.thread == thread) {
+        t.closed = true;
+      }
+      write_json(&file(&dir), &list)?;
+      remember(&s.spaces, &dir, &list);
+      Ok(false)
+    }
+    None => {
+      let space = dir.file_name().and_then(|n| space_id(n.to_str()?));
+      // Not where the thread was deleted: nothing more is said in it.
+      let _ = tell(s, &chain, space);
+      Ok(true)
+    }
+  }
+}
+
 fn look(
   s: &Arc<Shared>,
   open: &HashMap<String, std::path::PathBuf>,
@@ -510,6 +934,12 @@ fn look(
 ) -> HashMap<String, Stamp> {
   let mut dirs: BTreeMap<&Path, Vec<(String, Stamp)>> = BTreeMap::new();
   for (thread, dir) in open {
+    match agree(s, thread) {
+      Ok(true) => {}
+      // Closed from another of the user's nodes.
+      Ok(false) => continue,
+      Err(e) => eprintln!("thread {thread}: {e}"),
+    }
     if let Some(now) = stamp(s, thread)
       && seen.get(thread) != Some(&now)
     {
@@ -843,6 +1273,9 @@ mod tests {
       record: [0; 32],
       title: String::new(),
       upto: None,
+      last: None,
+      before: None,
+      unshared: None,
       closed: false,
       answer: false,
       since: None,
@@ -856,6 +1289,126 @@ mod tests {
     tokio::time::sleep(LOOK * 4).await;
     assert_eq!(looks(), before);
     drop(node);
+  }
+
+  #[test]
+  fn only_what_was_written_in_the_open_is_given() {
+    let (a, b): (RecordId, RecordId) = (
+      "2026-10-31T080000Z-home-aaaa".parse().unwrap(),
+      "2026-10-31T090000Z-home-bbbb".parse().unwrap(),
+    );
+    let chain = [a.clone(), b.clone()];
+    let at = |n: i64| Timestamp::from_second(n).unwrap();
+    let said = |thread: &RecordId, id: &str, secs: i64, open: Option<&str>| {
+      let m = Said {
+        id: id.into(),
+        node: "home".into(),
+        speaker: None,
+        open: open.map(str::to_owned),
+        at: at(secs),
+        model: None,
+        text: id.into(),
+        after: vec![],
+      };
+      (thread.clone(), m)
+    };
+    let shown = |upto: Option<i64>, last: Option<(&RecordId, &str)>, before| Shown {
+      thread: a.to_string(),
+      record: [0; 32],
+      title: String::new(),
+      upto: upto.map(at),
+      last: last.map(|(t, id)| (t.to_string(), id.to_owned())),
+      before,
+      unshared: None,
+      closed: false,
+      answer: false,
+      since: None,
+    };
+    let given = |t: &Shown, said| -> Vec<(String, bool)> {
+      news(t, "s", &chain, said)
+        .into_iter()
+        .map(|(_, m, open)| (m.id, open))
+        .collect()
+    };
+    let all = || {
+      vec![
+        said(&a, "m1", 10, None),
+        said(&a, "m2", 20, Some("s")),
+        // Written by a node whose clock is behind.
+        said(&b, "m1", 5, Some("s")),
+        said(&b, "m2", 30, Some("another")),
+        said(&b, "m3", 40, None),
+      ]
+    };
+    let list = |l: &[(&str, bool)]| -> Vec<(String, bool)> {
+      l.iter().map(|(i, o)| ((*i).to_owned(), *o)).collect()
+    };
+    // After the last given, by its place and not its time; another space's
+    // mark, or none, is not this one's.
+    let t = shown(Some(20), Some((&a, "m2")), None);
+    assert_eq!(
+      given(&t, all()),
+      list(&[("m1", true), ("m2", false), ("m3", false)])
+    );
+    // Past them all: nothing is new, however often it is looked at.
+    let t = shown(Some(40), Some((&b, "m3")), None);
+    assert!(given(&t, all()).is_empty());
+    // With its history, up to where it stood when it was opened.
+    let upto = |t: &RecordId, id: &str| Some((t.to_string(), id.to_owned()));
+    let t = shown(None, None, upto(&b, "m2"));
+    assert_eq!(
+      given(&t, all()),
+      list(&[
+        ("m1", true),
+        ("m2", true),
+        ("m1", true),
+        ("m2", true),
+        ("m3", false)
+      ])
+    );
+    // That place not on the line any more: what comes before its thread is
+    // the history, nothing in it is.
+    let t = shown(None, None, upto(&b, "m9"));
+    assert_eq!(
+      given(&t, all()),
+      list(&[
+        ("m1", true),
+        ("m2", true),
+        ("m1", true),
+        ("m2", false),
+        ("m3", false)
+      ])
+    );
+  }
+
+  #[test]
+  fn a_step_says_which_of_its_messages_are_in_the_open() {
+    let msg = |id: &str| {
+      Event::Msg(stitch_records::Msg {
+        id: id.into(),
+        at: Timestamp::now(),
+        role: stitch_records::Role::User,
+        from: None,
+        model: None,
+        parts: vec![],
+        native: None,
+      })
+    };
+    let mut events = vec![msg("m3"), msg("m4")];
+    mark(&mut events, None);
+    assert!(marked(&events).is_empty());
+    mark(&mut events, Some("s"));
+    // First, so that no reader has one of them without it.
+    assert_eq!(
+      events[0],
+      Event::Other(json!({"t": "in-the-open", "space": "s", "ids": ["m3", "m4"]}))
+    );
+    let open = marked(&events);
+    assert_eq!(open["m3"], "s");
+    assert_eq!(open.len(), 2);
+    let mut none = vec![Event::Other(json!({"t": "x"}))];
+    mark(&mut none, Some("s"));
+    assert_eq!(none.len(), 1);
   }
 
   #[test]
