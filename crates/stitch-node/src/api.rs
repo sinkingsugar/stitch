@@ -1043,6 +1043,10 @@ pub enum Request {
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     hop_cap: Option<u32>,
   },
+  /// Node-local advisory ledger. JSON operation; one JSON line in reply.
+  Storage {
+    input: String,
+  },
   /// An event from an outside program (docs/events.md §1): `topic` a
   /// slash path (`ci/escalate/retry`), `payload` JSON text (at
   /// most 64 KB). It wakes the threads and schedules subscribed to it.
@@ -2920,6 +2924,7 @@ mod wire_tests {
         mode: some("sequential"),
         hop_cap: Some(0),
       },
+      Storage { input: s("{}") },
       Event {
         topic: s("a/b"),
         payload: s("{}"),

@@ -19,6 +19,7 @@ Commands:
   answer        Answer an approval a thread is waiting on (see `stitch attention`)
   cancel        Stop a running detached thread
   schedule      Schedules: Stitch waking on its own at times, continuing a detached thread at each firing (design §2.3)
+  storage       Opt-in storage accounting and dry-run decisions. Never moves or deletes data
   event         Events from outside programs (docs/events.md): publish one, list them, subscribe a thread or a schedule to a topic pattern
   rename        Name a thread (its title, on every node)
   pin           Pin a thread: first in lists, on every node (`--off` unpins)
@@ -576,6 +577,126 @@ Options:
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
+```
+
+### `stitch storage`
+
+```text
+Opt-in storage accounting and dry-run decisions. Never moves or deletes data
+
+Usage: stitch storage [OPTIONS] <COMMAND>
+
+Commands:
+  register  Declare an opaque allocation, initially protected (unknown activity)
+  lease     Acquire an exclusive, non-expiring lease. Prints the token needed by idle
+  idle      Attest all use has stopped. Supply the lease token except after registration
+  plan      Rank declared allocations; never publishes events. Simulate a byte shortfall
+  ask       User only: ask one subscribed owner (can wake it and spend its budget)
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch storage register`
+
+```text
+Declare an opaque allocation, initially protected (unknown activity)
+
+Usage: stitch storage register [OPTIONS] --owner <OWNER> --bytes <BYTES> <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --data <DATA>    The node's data directory [env: STITCH_DATA]
+      --owner <OWNER>
+      --bytes <BYTES>
+      --root <ROOT>    The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>    Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help           Print help
+```
+
+#### `stitch storage lease`
+
+```text
+Acquire an exclusive, non-expiring lease. Prints the token needed by idle
+
+Usage: stitch storage lease [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --data <DATA>  The node's data directory [env: STITCH_DATA]
+      --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help         Print help
+```
+
+#### `stitch storage idle`
+
+```text
+Attest all use has stopped. Supply the lease token except after registration
+
+Usage: stitch storage idle [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --data <DATA>    The node's data directory [env: STITCH_DATA]
+      --token <TOKEN>
+      --bytes <BYTES>
+      --root <ROOT>    The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>    Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help           Print help
+```
+
+#### `stitch storage plan`
+
+```text
+Rank declared allocations; never publishes events. Simulate a byte shortfall
+
+Usage: stitch storage plan [OPTIONS]
+
+Options:
+      --data <DATA>
+          The node's data directory [env: STITCH_DATA]
+      --pressure-bytes <PRESSURE_BYTES>
+          [default: 0]
+      --root <ROOT>
+          The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>
+          Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help
+          Print help
+```
+
+#### `stitch storage ask`
+
+```text
+User only: ask one subscribed owner (can wake it and spend its budget)
+
+Usage: stitch storage ask [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --data <DATA>
+          The node's data directory [env: STITCH_DATA]
+      --pressure-bytes <PRESSURE_BYTES>
+          [default: 0]
+      --root <ROOT>
+          The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>
+          Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help
+          Print help
 ```
 
 ### `stitch event`

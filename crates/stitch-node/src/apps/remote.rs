@@ -247,6 +247,7 @@ pub fn read_only_allows(r: &Request) -> bool {
     | Request::RoomCreate { .. }
     | Request::RoomUpdate { .. }
     | Request::Event { .. }
+    | Request::Storage { .. }
     | Request::Events { .. }
     | Request::Share { .. }
     | Request::Import { .. }

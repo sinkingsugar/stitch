@@ -435,6 +435,18 @@ pub(crate) fn publish(
   payload: &str,
   ask: Option<EventAsk>,
 ) -> Result<EventState> {
+  publish_to(s, topic_said, payload, ask, None)
+}
+
+/// Restrict the actual dispatch set, not a preflight snapshot. A directed
+/// consultation cannot wake wildcard subscribers or other schedules.
+pub(crate) fn publish_to(
+  s: &Arc<Shared>,
+  topic_said: &str,
+  payload: &str,
+  ask: Option<EventAsk>,
+  owner: Option<&RecordId>,
+) -> Result<EventState> {
   let topic = topic(topic_said)?;
   if payload.len() > PAYLOAD_MAX {
     return Err(Error::Config(format!(
@@ -461,7 +473,17 @@ pub(crate) fn publish(
       DEADLINE_MAX / 60_000
     )));
   }
-  let subs = subscribed(s, &topic);
+  let mut subs = subscribed(s, &topic);
+  if let Some(owner) = owner {
+    subs.retain(|x| x.on.as_deref() == Some(&topic) && x.subscription() && x.answers);
+    let [sub] = subs.as_slice() else {
+      return Err(Error::Config(format!(
+        "need one exact answering subscription to {topic}"
+      )));
+    };
+    crate::storage::same_owner(s, owner, sub.thread.as_ref().expect("subscription"))
+      .map_err(|e| Error::Config(e.to_string()))?;
+  }
   let bytes = payload.len().max(4);
   // Refused before parsing or keeping anything.
   {

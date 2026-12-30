@@ -1,10 +1,10 @@
-# Storage review (CLI dry run)
+# Storage review (dry run)
 
-This is an advisory ledger for cooperating projects, not a filesystem scanner. A project declares an opaque, node-local ID (ASCII letters, digits, `-`, `_`, up to 128 characters), a positive size estimate in bytes and a full listed thread ID. No paths, build-system assumptions, process inspection, cleanup, scheduled work, NAS traffic or automatic subscriptions. Only the ledger and normal Stitch event/thread metadata change. Nothing here authorizes deletion.
+The local node owns an advisory ledger for cooperating projects. Use a matching CLI and already running node. The CLI sends `Request::Storage` and prints JSON. No build-system assumptions, paths, scanning, cleanup, automatic subscriptions, scheduled work or NAS traffic. No result authorizes deletion.
 
 ## Try it
 
-Use a matching CLI and node. Set `owner` to the full ID of a disposable test thread from `stitch threads --all`. Use a new allocation ID for each example; there is no unregister or reassignment yet.
+Set `owner` to the full ID of a disposable test thread from `stitch threads --all`. Use a new opaque allocation ID (1–128 ASCII letters, digits, `-`, `_`) and a positive byte estimate. No unregister or reassignment yet.
 
 ```sh
 stitch storage register demo-cache --owner "$owner" --bytes 1048576
@@ -25,16 +25,18 @@ stitch storage plan --pressure-bytes 500000
 # When finished: stitch event unsubscribe <subscription-id>
 ```
 
-This uses ordinary [events](events.md), including capability profiles and possible persistent taint on untrusted delivery. Prefer a disposable owner. The topic and payload (ID, estimate, idle timestamp and simulated pressure) are visible locally; don't put secrets in IDs. The CLI checks the running node's subscription snapshot before sending: exactly one matching, active, exact-topic answering subscription for that owner, no wildcard overlaps. This is a preflight, **not atomic routing**: don't change subscriptions during a review. A concurrent change can wake another subscriber; multiple matches or a wrong responder invalidate the reply. No background retries. Only `ask` publishes, for one eligible ID, with a 90-second deadline. Timeout, invalid response, missing owner or lack of a matching node preserves data.
+The topic uses the **original** owner ID. The node selects exactly one active, exact-topic answering subscription, checks its thread against the owner through compactions and dispatches to that subscription alone. Wildcards are not targeted. This is a restriction on storage dispatch, not a private namespace: ordinary event publishers can still use the same topic. Standard [event](events.md) filters, limits and capability profiles apply, including possible persistent taint on untrusted delivery. IDs, sizes, timestamps and pressure are local metadata; don't put secrets in IDs.
 
-Answer with `event_reply` on the delivered ask ID:
+Answer with `event_reply` on the delivered ask ID. The event schema accepts:
 
-- `{"action":"release"}` → `would-release`, for this idle generation only.
+- `{"action":"release"}` → `would-release` for this idle generation only.
 - `{"action":"retain","hours":24}` → protected for 1–168 whole hours; expiry means ask again, never release.
-- `{"action":"archive"}` → preserve indefinitely. No verification mechanism exists yet. Even a racing new lease keeps this hold; a stale release or retain cannot apply.
+- `{"action":"archive"}` → preserve indefinitely. No verification mechanism exists. A valid archive hold survives a racing lease without changing its token.
 
 ## Contract and limits
 
-- Before any use, acquire the single lease and keep its generation token. After **all** use stops, explicitly attest idle. A new registration can also go straight to idle without a token if already unused. Crashed users leave leases protected indefinitely. Tokens prevent stale transitions, not hostile local access. Uninstrumented use is invisible; this is not safe for actual reclamation.
-- Normal review starts after 24 hours idle, oldest first. A supplied positive shortfall simulates immediate pressure: rank by bytes contributing toward it (capped at the shortfall), then idle age. Protected entries come last. Pressure never overrides lease, retention, archive, missing listed owner (including compaction), unknown activity or future idle timestamp. Thread lifetime and message timestamps are not activity signals.
-- Local `storage-v1.json` in the CLI data directory, serialized with a separate file lock and atomic replacement. No sync or store migration. A corrupt ledger fails closed; an interrupted write may leave `storage-v1.next` blocking subsequent writes. The lock is not held over an event wait. A reply is recorded only by the waiting CLI, not recoverable if interrupted. Decisions are advisory snapshots, not reservations. Future work would require directed atomic delivery, durable coordination, verified allocation identity and archive verification before any destructive operation could be considered.
+- Plan reads a snapshot without creating or writing ledger files. Local user requests can manage allocations. Identified writable, unrestricted thread callers can register, lease and idle their own allocations only, subject to normal shell approval. Only user standing can ask. Fixers, embedded nodes and remote web requests are not served. No new sandbox file access. Tokens guard against stale transitions, not hostile local access.
+- Acquire a lease before any use. A crash leaves it protected indefinitely. Explicitly attest idle only after **all** use stops. A new registration may go straight to idle without a token if already unused. Uninstrumented use is invisible.
+- Normal review starts after 24 hours idle, oldest first. Positive simulated pressure ranks immediately by contribution capped at the shortfall, then idle age. Protected entries come last. Pressure never overrides lease, retention, archive, missing or unresolvable owner, unknown activity or future idle timestamp. Thread lifetime and message timestamps are not activity signals.
+- The node serializes local `storage-v1.json` writes with a file lock, unique temporary file, file sync and atomic replacement. Stale `.next` files are ignored. Directory sync failure after commit is logged; durability across power loss is then uncertain. No sync between machines. A corrupt ledger fails closed.
+- The node persists one review per allocation before publication (nonce, revision and 90-second deadline), releases the lock, waits and checks the responder and owner again through compactions. Reuse invalidates release and retain. Expired and superseded responses never apply. No background retries. A node crash or disk error can lose a reply; after expiry a new explicit review is required. Publication and lease changes are not a single transaction: a racing lease may make a wake unnecessary but prevents release. There is no verified allocation identity, liveness probe, lease breaker or archive receipt.

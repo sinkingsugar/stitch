@@ -1554,6 +1554,99 @@ async fn schedule_listings_name_the_compacted_threads_successor() {
   node.wait().await.unwrap();
 }
 
+#[tokio::test]
+async fn storage_owner_compacts_restarts_and_answers_once() {
+  let tmp = tempfile::tempdir().unwrap();
+  let d = tmp.path().canonicalize().unwrap();
+  let (base, _) = serve(Box::new(|body| {
+    let text = last_text(body);
+    if let Some(id) = ask_id(&text) {
+      return (
+        350,
+        tool_use(
+          "r1",
+          "event_reply",
+          json!({"id":id,"answer":{"action":"release"}}),
+        ),
+      );
+    }
+    (0, answer("OK"))
+  }))
+  .await;
+  let data = d.join("data");
+  setup(&data, &d.join("home"), &base);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let storage = |input: Value| Request::Storage {
+    input: input.to_string(),
+  };
+  let plan = || storage(json!({"action":"plan","pressure_bytes":10}));
+  lines(&mut c, plan()).await;
+  assert!(!data.join("storage-v1.lock").exists());
+  let Reply::ChatDone { thread, .. } = c.chat(&chat("owner"), |_| None).await.unwrap() else {
+    panic!()
+  };
+  lines(
+    &mut c,
+    storage(json!({"action":"register","owner":thread,"id":"demo","bytes":10})),
+  )
+  .await;
+  lines(&mut c, storage(json!({"action":"lease","id":"demo"}))).await;
+  let sub = |topic: String| Request::Events {
+    input:
+      json!({"action":"subscribe","thread":thread,"topic":topic,"answers":true,"debounce_secs":0.0})
+        .to_string(),
+    cwd: None,
+  };
+  lines(&mut c, sub(format!("storage/review/{thread}"))).await;
+  lines(&mut c, sub("storage/**".into())).await;
+  c.chat(&chat_in(&thread, "another turn"), |_| None)
+    .await
+    .unwrap();
+  let Reply::Forked(new) = c
+    .request(&Request::Fork {
+      thread: thread.clone(),
+      upto: None,
+      last: Some(2),
+      no_attachments: false,
+      no_tools: false,
+      summarize: true,
+      as_chat: false,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+  drop(c);
+  let node = stitch_node::start(&data).await.unwrap();
+  let mut c = Client::connect(&data).await.unwrap();
+  let report = lines(&mut c, plan()).await;
+  assert!(
+    report.contains(&new) && report.contains("leased"),
+    "{report}"
+  );
+  lines(
+    &mut c,
+    storage(json!({"action":"idle","token":2,"id":"demo"})),
+  )
+  .await;
+  let ask = storage(json!({"action":"ask","id":"demo","pressure_bytes":10}));
+  let mut other = Client::connect(&data).await.unwrap();
+  let (a, b) = tokio::join!(c.request(&ask), other.request(&ask));
+  let (ok, err) = if a.is_ok() { (a, b) } else { (b, a) };
+  assert!(
+    matches!(ok,Ok(Reply::Lines(ref l)) if l[0].contains("Release")),
+    "{ok:?} {err:?}"
+  );
+  assert!(err.unwrap_err().to_string().contains("review-pending"));
+  assert!(lines(&mut c, plan()).await.contains("would-release"));
+  c.request(&Request::Stop).await.unwrap();
+  node.wait().await.unwrap();
+}
+
 /// Quotas: open asks per topic, a subscription's queue behind its slow
 /// filter, the events/1 frame size and connections, each refused as
 /// `overloaded` (or an error) before anything is kept; unsubscribing drops

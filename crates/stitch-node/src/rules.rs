@@ -1393,6 +1393,7 @@ fn fixer_guarded_command(words: &[String], named: bool) -> bool {
       },
       "node" => matches!(sub(1), "service" | "restart" | "stop"),
       // Listing schedules and models reads.
+      "storage" => sub(1) != "plan",
       "schedule" => !matches!(sub(1), "list" | "show" | "next" | ""),
       // A subscription spends while nobody watches (docs/events.md);
       // lifting a thread's taint is the user's alone.
@@ -2612,6 +2613,7 @@ fn beyond(words: &[String], rules: &Rules) -> bool {
         "jobs" => what == "stop",
         // A schedule made from the CLI is the user's, asking nothing: an
         // agent's goes through the `schedule` tool, which asks.
+        "storage" => what != "plan",
         "schedule" => !matches!(what, "list" | "show" | "next" | ""),
         // So is a subscription (it wakes a thread or fires a schedule
         // while nobody watches): from a thread's shell it asks, as

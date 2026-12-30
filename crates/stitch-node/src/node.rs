@@ -8106,6 +8106,11 @@ where
       )
       .await
       .map(Reply::Event),
+      Request::Storage { input } => {
+        let output = crate::storage::run(s, &who.caller(), &input).await
+          .map_err(|e| Error::Config(e.to_string()))?;
+        Ok(Reply::Lines(vec![output.to_string()]))
+      }
       Request::Events { input, cwd: _ } => {
         let input: crate::events::SubscribeInput =
           serde_json::from_str(&input).map_err(|e| Error::Config(e.to_string()))?;

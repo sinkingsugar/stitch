@@ -269,6 +269,34 @@ mod tests {
     (dir, node, s, thread)
   }
 
+  #[tokio::test]
+  async fn storage_caller_is_bound_to_its_own_thread_and_cannot_wake_it() {
+    let (_dir, node, s, thread) = node().await;
+    let who = Who {
+      standing: Standing::Confined,
+      thread: Some(thread.clone()),
+    };
+    let register = json!({"action":"register","id":"demo","owner":thread,"bytes":8}).to_string();
+    let caller = who.caller();
+    crate::storage::run(&s, &caller, &register).await.unwrap();
+    let lease = json!({"action":"lease","id":"demo"}).to_string();
+    assert!(
+      crate::storage::run(&s, &Caller::Node, &lease)
+        .await
+        .is_err()
+    );
+    crate::storage::run(&s, &caller, &lease).await.unwrap();
+    let ask = json!({"action":"ask","id":"demo","pressure_bytes":1}).to_string();
+    assert!(
+      crate::storage::run(&s, &caller, &ask)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("only the user")
+    );
+    node.stop().await.unwrap();
+  }
+
   /// The node hands none of its secrets to a connection that is not the
   /// user's: no secret's value, no kept file as an attachment; a process
   /// in a sandbox is not told the address that lets a browser in. And
