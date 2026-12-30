@@ -3697,6 +3697,8 @@ async fn after_sync_once(s: &Arc<Shared>) {
   deliver(s);
   // Replies rooms here are owed by participants elsewhere, come now.
   crate::rooms::after_sync(s);
+  // Refresh peer working snapshots once new records arrive (e.g. a turn's end).
+  s.remote_working.after_sync(s);
   // Schedules made or changed elsewhere, pinned here.
   s.schedules.changed();
   // A phone's clones of projects, fetched (in the background).
@@ -4321,15 +4323,38 @@ pub(crate) fn state_of(s: &Arc<Shared>, thread: &RecordId) -> (String, &'static 
     .flatten()
     .as_deref()
   {
-    None => ("idle (not a detached thread)".into(), "idle"),
+    None => {
+      drop(index);
+      if let Some((peer, entry)) = s.remote_working.get(thread.as_str()) {
+        let said = if entry.starting {
+          format!("working: starting on {peer}")
+        } else if entry.queued > 0 && !entry.running && !entry.room {
+          "working: a turn is starting".into()
+        } else {
+          "working".into()
+        };
+        return (said, "working");
+      }
+      ("idle (not a detached thread)".into(), "idle")
+    }
     Some("running") => ("working".into(), "working"),
     Some("waiting") => ("waiting on the user".into(), "blocked"),
     Some("compacted") => ("compacted into a newer thread".into(), "ended"),
     Some("cancelled") => ("ended: cancelled".into(), "ended"),
-    Some(outcome) => (
-      format!("idle: reported {outcome} (send continues it)"),
-      "idle",
-    ),
+    Some(outcome) => {
+      drop(index);
+      // An existing detached thread pulled into a room writes no CLAIM/REPORT
+      // for its room turns; peer liveness still shows it while it speaks.
+      if let Some((_, entry)) = s.remote_working.get(thread.as_str())
+        && entry.room_turn
+      {
+        return ("working".into(), "working");
+      }
+      (
+        format!("idle: reported {outcome} (send continues it)"),
+        "idle",
+      )
+    }
   }
 }
 

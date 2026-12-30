@@ -9,11 +9,13 @@
 //! round run by another node (design §2.27) is followed the same way, its
 //! messages passed on in a form of their own (`weave::forward_round`).
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use stitch_records::RecordId;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::api::Reply;
 use crate::chat::{self, ChatContext};
@@ -246,6 +248,802 @@ pub(crate) fn answer_in_flight(s: &Shared, thread: &str) -> Reply {
       .ok()
       .and_then(|t| in_flight_here(s, &t)),
   )
+}
+
+/// How often peers are asked what is active there while live views watch.
+const PEER_POLL_EVERY: Duration = Duration::from_secs(3);
+/// A peer sample older than this is treated as gone so an offline or crashed
+/// node never leaves a permanent ghost.
+const PEER_STALE: Duration = Duration::from_secs(20);
+/// Longest wait for one peer's `Question::Working` answer.
+const PEER_ASK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Backoff for a peer whose build predates `Question::Working`.
+const PEER_UNKNOWN_BACKOFF: Duration = Duration::from_secs(300);
+/// Initial backoff after an unreachable peer, doubling up to `PEER_MISS_MAX`.
+const PEER_MISS_BASE: Duration = Duration::from_secs(5);
+const PEER_MISS_MAX: Duration = Duration::from_secs(30);
+/// Short cache for this node's own `Question::Working` answer so concurrent
+/// peer polls share one snapshot without re-reading SQLite.
+const LOCAL_SNAPSHOT_TTL: Duration = Duration::from_millis(500);
+/// Upper bounds for tool call strings sent over `Question::Working`.
+const CALL_HEADLINE_MAX: usize = 160;
+const CALL_SUMMARY_MAX: usize = 240;
+
+fn default_true() -> bool {
+  true
+}
+
+fn is_true(v: &bool) -> bool {
+  *v
+}
+
+fn is_zero(v: &usize) -> bool {
+  *v == 0
+}
+
+fn clip_wire(text: &str, max_chars: usize) -> String {
+  match text.char_indices().nth(max_chars) {
+    Some((i, _)) => format!("{}…", &text[..i]),
+    None => text.to_owned(),
+  }
+}
+
+/// Running tool call on a peer (`Question::Working`), matching
+/// `apps::live::running_call`'s fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WorkingCall {
+  pub id: String,
+  pub name: String,
+  pub headline: String,
+  pub summary: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub since: Option<String>,
+}
+
+/// One thread, room or queued turn currently active in memory on a peer
+/// (`Question::Working`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WorkingEntry {
+  pub thread: String,
+  #[serde(default = "default_true", skip_serializing_if = "is_true")]
+  pub running: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub starting: bool,
+  #[serde(default, skip_serializing_if = "is_zero")]
+  pub queued: usize,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub room: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub room_turn: bool,
+  /// True when this peer itself executes the thread's loop (or hosts the room's
+  /// feed), as opposed to merely tracking a participant speaking on a third node.
+  #[serde(default = "default_true", skip_serializing_if = "is_true")]
+  pub loop_here: bool,
+  /// Sequence number of the active turn's `Started` event in this peer's `Live`
+  /// feed, so a remote follower attaching mid-turn can replay from its start.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub turn_start: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub in_flight: Option<WorkingCall>,
+}
+
+/// Compact per-thread remote liveness signature used by `apps::live::marks` and
+/// `apps::feed` so flag or tool-call changes dirty rows even while membership
+/// stays the same.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WorkingSig {
+  pub running: bool,
+  pub starting: bool,
+  pub queued: usize,
+  pub room: bool,
+  pub room_turn: bool,
+  pub in_flight_id: Option<String>,
+}
+
+/// A peer's `Question::Working`, answered from this node's in-memory active
+/// loops, rooms and queued turns. Never fans out.
+pub(crate) async fn answer_working(s: &Arc<Shared>) -> Reply {
+  fn entry_for(map: &mut BTreeMap<String, WorkingEntry>, id: String) -> &mut WorkingEntry {
+    map.entry(id.clone()).or_insert_with(|| WorkingEntry {
+      thread: id,
+      running: false,
+      starting: false,
+      queued: 0,
+      room: false,
+      room_turn: false,
+      loop_here: false,
+      turn_start: None,
+      in_flight: None,
+    })
+  }
+  let mut by_id: BTreeMap<String, WorkingEntry> = BTreeMap::new();
+  for id in s
+    .detached
+    .steers
+    .lock()
+    .expect("steers lock")
+    .keys()
+    .cloned()
+    .collect::<Vec<_>>()
+  {
+    let e = entry_for(&mut by_id, id);
+    e.running = true;
+    e.loop_here = true;
+  }
+  for id in s
+    .detached
+    .starting
+    .lock()
+    .expect("starting lock")
+    .keys()
+    .cloned()
+    .collect::<Vec<_>>()
+  {
+    let e = entry_for(&mut by_id, id);
+    e.starting = true;
+    e.loop_here = true;
+  }
+  let (rooms, speaking) = s.rooms.active();
+  for id in rooms {
+    let e = entry_for(&mut by_id, id);
+    e.room = true;
+    e.running = true;
+    e.loop_here = true;
+  }
+  for id in speaking {
+    let e = entry_for(&mut by_id, id);
+    e.room_turn = true;
+    e.running = true;
+  }
+  for (id, st, turn_start) in s.live.active() {
+    let e = entry_for(&mut by_id, id);
+    if st.running {
+      e.running = true;
+    }
+    if st.queued > e.queued {
+      e.queued = st.queued;
+    }
+    e.loop_here = true;
+    if e.turn_start.is_none() {
+      e.turn_start = turn_start;
+    }
+  }
+  // Cache key covers the exact in-memory active state (so a turn starting or
+  // ending is reflected immediately while concurrent pollers share SQLite
+  // tool-call lookups for up to `LOCAL_SNAPSHOT_TTL`).
+  let state_key: Vec<WorkingEntry> = by_id.values().cloned().collect();
+  {
+    let cache = s
+      .remote_working
+      .local_snapshot
+      .lock()
+      .expect("local_snapshot lock");
+    if let Some((at, prev_key, json)) = cache.as_ref()
+      && at.elapsed() < LOCAL_SNAPSHOT_TTL
+      && *prev_key == state_key
+    {
+      return Reply::Lines(vec![json.clone()]);
+    }
+  }
+  let call_ids: Vec<String> = by_id
+    .iter()
+    .filter(|(_, e)| e.loop_here)
+    .map(|(id, _)| id.clone())
+    .collect();
+  if !call_ids.is_empty() {
+    let s_bg = s.clone();
+    let calls: Vec<(String, WorkingCall)> = tokio::task::spawn_blocking(move || {
+      call_ids
+        .into_iter()
+        .filter_map(|id| {
+          let c = crate::apps::live::running_call_local(&s_bg, &id)?;
+          Some((
+            id,
+            WorkingCall {
+              id: c.id.clone(),
+              name: c.name.clone(),
+              headline: clip_wire(&c.headline(), CALL_HEADLINE_MAX),
+              summary: clip_wire(&c.summary, CALL_SUMMARY_MAX),
+              since: c.since.map(|t| t.to_string()),
+            },
+          ))
+        })
+        .collect()
+    })
+    .await
+    .unwrap_or_default();
+    for (id, call) in calls {
+      if let Some(e) = by_id.get_mut(&id) {
+        e.in_flight = Some(call);
+      }
+    }
+  }
+  let list: Vec<WorkingEntry> = by_id.into_values().collect();
+  let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+  *s.remote_working
+    .local_snapshot
+    .lock()
+    .expect("local_snapshot lock") = Some((Instant::now(), state_key, json.clone()));
+  Reply::Lines(vec![json])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PollMode {
+  /// Respect both backoff (`skip_until`) and the 3 s freshness window.
+  IfStale,
+  /// Respect backoff (`skip_until`), bypass the 3 s freshness window.
+  ForceReachable,
+  /// Bypass unreachable backoff and freshness; still respect `unknown` backoff.
+  #[cfg(not(mobile))]
+  ForceAll,
+}
+
+#[derive(Default)]
+struct PeerState {
+  sampled: Option<(Instant, Vec<WorkingEntry>)>,
+  /// True when the last notification saw non-empty entries for this peer, so
+  /// crossing `PEER_STALE` triggers a single idle notification.
+  had_active: bool,
+  skip_until: Option<Instant>,
+  unknown: bool,
+  misses: u32,
+  /// Active single-flight poll for this peer (at most one RPC at a time).
+  in_flight: Option<Arc<watch::Sender<bool>>>,
+  /// Strongest forced refresh mode requested while `in_flight` was running.
+  again: Option<PollMode>,
+}
+
+impl PeerState {
+  fn fresh_entries(&self, now: Instant) -> Option<&[WorkingEntry]> {
+    let (at, entries) = self.sampled.as_ref()?;
+    (now.saturating_duration_since(*at) < PEER_STALE).then_some(entries.as_slice())
+  }
+
+  fn needs_poll(&self, now: Instant, mode: PollMode) -> bool {
+    if let Some(until) = self.skip_until
+      && now < until
+    {
+      #[cfg(not(mobile))]
+      if matches!(mode, PollMode::ForceAll) && !self.unknown {
+        return true;
+      }
+      return false;
+    }
+    match mode {
+      PollMode::IfStale => self
+        .sampled
+        .as_ref()
+        .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= PEER_POLL_EVERY),
+      PollMode::ForceReachable => true,
+      #[cfg(not(mobile))]
+      PollMode::ForceAll => true,
+    }
+  }
+}
+
+/// Merges entries for one thread across multiple fresh peers (e.g. a room host
+/// advertising `room_turn` and a third node executing the participant's loop)
+/// and deterministically selects the executor peer.
+fn merge_peer_entries(mut matches: Vec<(&str, &WorkingEntry)>) -> Option<(String, WorkingEntry)> {
+  if matches.is_empty() {
+    return None;
+  }
+  matches.sort_by_key(|(peer, _)| *peer);
+  let (chosen_peer, chosen_entry) = matches
+    .iter()
+    .copied()
+    .find(|(_, e)| e.loop_here && e.in_flight.is_some())
+    .or_else(|| matches.iter().copied().find(|(_, e)| e.loop_here))
+    .or_else(|| matches.iter().copied().find(|(_, e)| e.room))
+    .unwrap_or(matches[0]);
+  let mut merged = WorkingEntry {
+    thread: chosen_entry.thread.clone(),
+    running: false,
+    starting: false,
+    queued: 0,
+    room: false,
+    room_turn: false,
+    loop_here: false,
+    turn_start: chosen_entry
+      .loop_here
+      .then_some(chosen_entry.turn_start)
+      .flatten(),
+    in_flight: chosen_entry.in_flight.clone(),
+  };
+  for (_, e) in &matches {
+    merged.running |= e.running;
+    merged.starting |= e.starting;
+    merged.queued = merged.queued.max(e.queued);
+    merged.room |= e.room;
+    merged.room_turn |= e.room_turn;
+    merged.loop_here |= e.loop_here;
+    if merged.in_flight.is_none() && e.in_flight.is_some() {
+      merged.in_flight = e.in_flight.clone();
+    }
+  }
+  Some((chosen_peer.to_owned(), merged))
+}
+
+/// Whether `entry` from a peer still makes `thread` effectively working here:
+/// rooms and room turns always apply; an ordinary non-room entry must not
+/// override a detached thread that has already closed or reported.
+pub(crate) fn is_effective_with_index(
+  index: &stitch_store::Index,
+  thread: &str,
+  entry: &WorkingEntry,
+) -> bool {
+  if entry.room || entry.room_turn {
+    return true;
+  }
+  let Ok(id) = thread.parse::<RecordId>() else {
+    return true;
+  };
+  let Some(rec) = index.record(&id).ok().flatten() else {
+    return true;
+  };
+  matches!(
+    crate::chat::detached_state(index, &rec)
+      .ok()
+      .flatten()
+      .as_deref(),
+    None | Some("running")
+  )
+}
+
+/// Centralized remote-working lookup that filters out stale non-room entries
+/// for already-reported/ended detached threads.
+pub(crate) fn effective_remote_working(s: &Shared, thread: &str) -> Option<(String, WorkingEntry)> {
+  let (peer, entry) = s.remote_working.get(thread)?;
+  if entry.room || entry.room_turn {
+    return Some((peer, entry));
+  }
+  let index = s.state().index.lock().expect("index lock");
+  is_effective_with_index(&index, thread, &entry).then_some((peer, entry))
+}
+
+/// Cached in-memory active turns and rooms on peer nodes (`Question::Working`),
+/// so remote rooms, room participants and 1:1 chats read as working in lists,
+/// headers, dashboards and room info without writing permanent sync records.
+#[derive(Default)]
+pub(crate) struct PeerWorking {
+  by_peer: Mutex<HashMap<String, PeerState>>,
+  local_snapshot: Mutex<Option<(Instant, Vec<WorkingEntry>, String)>>,
+  changed: Notify,
+}
+
+impl PeerWorking {
+  /// The deterministically chosen executor peer and merged entry for `thread`
+  /// across all fresh peer samples.
+  pub(crate) fn get(&self, thread: &str) -> Option<(String, WorkingEntry)> {
+    let now = Instant::now();
+    let by_peer = self.by_peer.lock().expect("remote_working lock");
+    let matches: Vec<(&str, &WorkingEntry)> = by_peer
+      .iter()
+      .filter_map(|(peer, st)| {
+        let entries = st.fresh_entries(now)?;
+        let e = entries.iter().find(|e| e.thread == thread)?;
+        Some((peer.as_str(), e))
+      })
+      .collect();
+    merge_peer_entries(matches)
+  }
+
+  #[cfg(test)]
+  pub(crate) fn is_running(&self, thread: &str) -> bool {
+    let now = Instant::now();
+    let by_peer = self.by_peer.lock().expect("remote_working lock");
+    by_peer.values().any(|st| {
+      st.fresh_entries(now)
+        .is_some_and(|entries| entries.iter().any(|e| e.thread == thread))
+    })
+  }
+
+  pub(crate) fn is_room_running(&self, room: &str) -> bool {
+    let now = Instant::now();
+    let by_peer = self.by_peer.lock().expect("remote_working lock");
+    by_peer.values().any(|st| {
+      st.fresh_entries(now).is_some_and(|entries| {
+        entries
+          .iter()
+          .any(|e| e.thread == room && (e.room || e.running))
+      })
+    })
+  }
+
+  #[cfg(test)]
+  pub(crate) fn in_flight(&self, thread: &str) -> Option<WorkingCall> {
+    self.get(thread).and_then(|(_, e)| e.in_flight)
+  }
+
+  /// Merged entries across all fresh peers, keyed by thread ID.
+  pub(crate) fn all_merged(&self) -> BTreeMap<String, (String, WorkingEntry)> {
+    let now = Instant::now();
+    let by_peer = self.by_peer.lock().expect("remote_working lock");
+    let mut grouped: BTreeMap<&str, Vec<(&str, &WorkingEntry)>> = BTreeMap::new();
+    for (peer, st) in by_peer.iter() {
+      if let Some(entries) = st.fresh_entries(now) {
+        for e in entries {
+          grouped
+            .entry(e.thread.as_str())
+            .or_default()
+            .push((peer.as_str(), e));
+        }
+      }
+    }
+    grouped
+      .into_iter()
+      .filter_map(|(id, matches)| merge_peer_entries(matches).map(|v| (id.to_owned(), v)))
+      .collect()
+  }
+
+  #[cfg(test)]
+  pub(crate) fn active_ids(&self) -> Vec<String> {
+    self.all_merged().into_keys().collect()
+  }
+
+  /// Per-thread effective liveness signatures for `apps::feed` and `apps::live::marks`.
+  pub(crate) fn signatures(&self) -> BTreeMap<String, WorkingSig> {
+    self
+      .all_merged()
+      .into_iter()
+      .map(|(id, (_, e))| {
+        (
+          id,
+          WorkingSig {
+            running: e.running,
+            starting: e.starting,
+            queued: e.queued,
+            room: e.room,
+            room_turn: e.room_turn,
+            in_flight_id: e.in_flight.map(|c| c.id),
+          },
+        )
+      })
+      .collect()
+  }
+
+  /// Hashable summary of remote active threads, flags and tool call IDs for
+  /// `apps::live::marks`.
+  pub(crate) fn mark_key(&self) -> Vec<(String, WorkingSig)> {
+    self.signatures().into_iter().collect()
+  }
+
+  pub(crate) fn has_any(&self) -> bool {
+    let now = Instant::now();
+    let by_peer = self.by_peer.lock().expect("remote_working lock");
+    by_peer
+      .values()
+      .any(|st| st.fresh_entries(now).is_some_and(|e| !e.is_empty()))
+  }
+
+  #[cfg(not(mobile))]
+  pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+    self.changed.notified()
+  }
+
+  /// Drops any peer snapshots that aged past `PEER_STALE` and notifies
+  /// listeners once so dashboards and open sockets flip back to idle.
+  pub(crate) fn evict_stale(&self, s: &Shared) {
+    let now = Instant::now();
+    let evicted = {
+      let mut by_peer = self.by_peer.lock().expect("remote_working lock");
+      let mut any = false;
+      for st in by_peer.values_mut() {
+        if st.had_active && st.fresh_entries(now).is_none() {
+          st.sampled = None;
+          st.had_active = false;
+          any = true;
+        }
+      }
+      any
+    };
+    if evicted {
+      self.changed.notify_waiters();
+      s.apps.live.bump(&["threads"]);
+    }
+  }
+
+  /// Clears unreachable backoff for one peer that just synced successfully.
+  pub(crate) fn peer_reached(&self, peer: &str) {
+    let mut by_peer = self.by_peer.lock().expect("remote_working lock");
+    if let Some(st) = by_peer.get_mut(peer)
+      && !st.unknown
+    {
+      st.skip_until = None;
+      st.misses = 0;
+    }
+  }
+
+  fn record_ok(&self, s: &Shared, peer: &str, entries: Vec<WorkingEntry>) {
+    let now = Instant::now();
+    let moved = {
+      let mut by_peer = self.by_peer.lock().expect("remote_working lock");
+      let st = by_peer.entry(peer.to_owned()).or_default();
+      let prev = st.fresh_entries(now).unwrap_or(&[]);
+      let moved = prev != entries.as_slice() || (st.had_active && entries.is_empty());
+      st.had_active = !entries.is_empty();
+      st.sampled = Some((now, entries));
+      st.skip_until = None;
+      st.unknown = false;
+      st.misses = 0;
+      moved
+    };
+    if moved {
+      self.changed.notify_waiters();
+      s.apps.live.bump(&["threads"]);
+    }
+  }
+
+  fn record_unknown(&self, s: &Shared, peer: &str) {
+    let now = Instant::now();
+    let moved = {
+      let mut by_peer = self.by_peer.lock().expect("remote_working lock");
+      let st = by_peer.entry(peer.to_owned()).or_default();
+      let moved = st.had_active || st.fresh_entries(now).is_some_and(|e| !e.is_empty());
+      st.sampled = None;
+      st.had_active = false;
+      st.unknown = true;
+      st.skip_until = Some(now + PEER_UNKNOWN_BACKOFF);
+      moved
+    };
+    if moved {
+      self.changed.notify_waiters();
+      s.apps.live.bump(&["threads"]);
+    }
+  }
+
+  fn record_miss(&self, s: &Shared, peer: &str) {
+    let now = Instant::now();
+    let expired = {
+      let mut by_peer = self.by_peer.lock().expect("remote_working lock");
+      let st = by_peer.entry(peer.to_owned()).or_default();
+      st.misses = st.misses.saturating_add(1);
+      let shift = st.misses.saturating_sub(1).min(4);
+      let backoff = (PEER_MISS_BASE * (1u32 << shift)).min(PEER_MISS_MAX);
+      st.skip_until = Some(now + backoff);
+      // Drop expired sample so listeners notice if it aged out.
+      if st.had_active && st.fresh_entries(now).is_none() {
+        st.sampled = None;
+        st.had_active = false;
+        true
+      } else {
+        false
+      }
+    };
+    if expired {
+      self.changed.notify_waiters();
+      s.apps.live.bump(&["threads"]);
+    }
+  }
+
+  /// Ensures at most one poll runs at a time for `peer`. Returns a receiver
+  /// that flips to `true` when the active poll completes (or `None` if `peer`
+  /// is already fresh or backed off).
+  fn ensure_peer_poll(
+    &self,
+    s: &Arc<Shared>,
+    peer: &str,
+    mode: PollMode,
+  ) -> Option<watch::Receiver<bool>> {
+    if s.net().is_none() || peer == s.state().node.as_str() {
+      return None;
+    }
+    let now = Instant::now();
+    let (tx, spawn) = {
+      let mut by_peer = self.by_peer.lock().expect("remote_working lock");
+      let st = by_peer.entry(peer.to_owned()).or_default();
+      if let Some(tx) = &st.in_flight {
+        if mode != PollMode::IfStale {
+          st.again = Some(st.again.map_or(mode, |prev| prev.max(mode)));
+        }
+        (tx.clone(), false)
+      } else if !st.needs_poll(now, mode) {
+        return None;
+      } else {
+        let (tx, _) = watch::channel(false);
+        let tx = Arc::new(tx);
+        st.in_flight = Some(tx.clone());
+        st.again = None;
+        (tx, true)
+      }
+    };
+    let rx = tx.subscribe();
+    if spawn {
+      let s = s.clone();
+      let peer = peer.to_owned();
+      tokio::spawn(async move {
+        struct Guard {
+          s: Arc<Shared>,
+          peer: String,
+          tx: Arc<watch::Sender<bool>>,
+        }
+        impl Drop for Guard {
+          fn drop(&mut self) {
+            let mut by_peer = self
+              .s
+              .remote_working
+              .by_peer
+              .lock()
+              .expect("remote_working lock");
+            if let Some(st) = by_peer.get_mut(&self.peer)
+              && st
+                .in_flight
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+            {
+              st.in_flight = None;
+              st.again = None;
+            }
+            let _ = self.tx.send(true);
+          }
+        }
+        let guard = Guard {
+          s: s.clone(),
+          peer: peer.clone(),
+          tx: tx.clone(),
+        };
+        loop {
+          poll_one_peer(&s, &peer).await;
+          let repeat = {
+            let mut by_peer = s
+              .remote_working
+              .by_peer
+              .lock()
+              .expect("remote_working lock");
+            let st = by_peer.entry(peer.clone()).or_default();
+            if let Some(next_mode) = st.again.take()
+              && st.needs_poll(Instant::now(), next_mode)
+            {
+              true
+            } else {
+              // Atomically clear `in_flight` under the same lock so no
+              // concurrent `again` request can be lost before `Guard::drop`.
+              if st
+                .in_flight
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &tx))
+              {
+                st.in_flight = None;
+              }
+              let _ = tx.send(true);
+              false
+            }
+          };
+          if !repeat {
+            break;
+          }
+        }
+        drop(guard);
+      });
+    }
+    Some(rx)
+  }
+
+  /// Starts a non-blocking sweep of due peers (and evicts any expired samples).
+  /// With `force = true`, bypasses the 3 s freshness window for reachable peers
+  /// without disturbing unreachable or `unknown` backoff.
+  pub(crate) fn poll_background(&self, s: &Arc<Shared>, force: bool) {
+    self.evict_stale(s);
+    if s.net().is_none() {
+      return;
+    }
+    let s = s.clone();
+    let mode = if force {
+      PollMode::ForceReachable
+    } else {
+      PollMode::IfStale
+    };
+    tokio::spawn(async move {
+      let peers = crate::node::known_peers(&s).await;
+      for p in peers {
+        let _ = s.remote_working.ensure_peer_poll(&s, &p.name, mode);
+      }
+    });
+  }
+
+  /// Refreshes remote working state if stale, waiting up to `wait` so fast
+  /// peers are included immediately without cancelling polls or stalling on
+  /// offline ones.
+  pub(crate) async fn refresh_if_stale(&self, s: &Arc<Shared>, wait: Duration) {
+    self.evict_stale(s);
+    if s.net().is_none() {
+      return;
+    }
+    let peers = crate::node::known_peers(s).await;
+    let waiters: Vec<watch::Receiver<bool>> = peers
+      .into_iter()
+      .filter_map(|p| self.ensure_peer_poll(s, &p.name, PollMode::IfStale))
+      .collect();
+    if waiters.is_empty() {
+      return;
+    }
+    let all = futures_util::future::join_all(waiters.into_iter().map(|mut rx| async move {
+      let _ = rx.wait_for(|&done| done).await;
+    }));
+    let _ = tokio::time::timeout(wait, all).await;
+  }
+
+  /// Refreshes one peer if its sample is stale, waiting up to `wait` without
+  /// cancelling the underlying poll.
+  pub(crate) async fn refresh_peer_if_stale(&self, s: &Arc<Shared>, peer: &str, wait: Duration) {
+    self.evict_stale(s);
+    if let Some(mut rx) = self.ensure_peer_poll(s, peer, PollMode::IfStale) {
+      let _ = tokio::time::timeout(wait, rx.wait_for(|&done| done)).await;
+    }
+  }
+
+  /// Polls a single peer right now in the background (e.g. once a remote
+  /// follow sees a turn end), coalescing with any in-flight poll for that peer.
+  #[cfg(not(mobile))]
+  pub(crate) fn poll_peer_now(&self, s: &Arc<Shared>, peer: &str) {
+    let _ = self.ensure_peer_poll(s, peer, PollMode::ForceAll);
+  }
+
+  /// After a sync brings new records from peers, re-poll reachable peers if
+  /// any client is listening or remote active turns were cached. Unreachable
+  /// backoff is cleared only per synced peer (`peer_reached`).
+  pub(crate) fn after_sync(&self, s: &Arc<Shared>) {
+    self.evict_stale(s);
+    if s.apps.live.has_listeners() || self.has_any() {
+      self.poll_background(s, true);
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn test_set(&self, peer: &str, entries: Vec<WorkingEntry>) {
+    let had_active = !entries.is_empty();
+    let mut by_peer = self.by_peer.lock().expect("remote_working lock");
+    by_peer.insert(
+      peer.to_owned(),
+      PeerState {
+        sampled: Some((Instant::now(), entries)),
+        had_active,
+        skip_until: None,
+        unknown: false,
+        misses: 0,
+        in_flight: None,
+        again: None,
+      },
+    );
+    self.changed.notify_waiters();
+  }
+}
+
+fn parse_working_reply(reply: Reply) -> Option<Vec<WorkingEntry>> {
+  let Reply::Lines(lines) = reply else {
+    return None;
+  };
+  let line = lines.first()?;
+  serde_json::from_str::<Vec<WorkingEntry>>(line).ok()
+}
+
+async fn poll_one_peer(s: &Arc<Shared>, peer: &str) {
+  match tokio::time::timeout(PEER_ASK_TIMEOUT, ask(s, peer, &Question::Working)).await {
+    Ok(Ok(reply)) => match parse_working_reply(reply) {
+      Some(entries) => s.remote_working.record_ok(s, peer, entries),
+      None => s.remote_working.record_miss(s, peer),
+    },
+    Ok(Err(Unasked::Unknown)) => s.remote_working.record_unknown(s, peer),
+    _ => s.remote_working.record_miss(s, peer),
+  }
+}
+
+/// Follows a thread's live feed on peer `node` (`Question::Follow`), used by
+/// the web client's WebSocket while a remote turn runs.
+#[cfg(not(mobile))]
+pub(crate) async fn follow_peer(
+  s: &Arc<Shared>,
+  node: &str,
+  thread: &RecordId,
+  after: Option<u64>,
+) -> Option<Followed> {
+  tokio::time::timeout(
+    CONNECT + HOLD + CONNECT,
+    follow(s, node, thread, after, None),
+  )
+  .await
+  .ok()?
+  .ok()
 }
 
 /// An action button another node offered (design §2.30): pressed there,
@@ -1717,5 +2515,207 @@ mod tests {
       .map(|e| Unasked::Failed(format!("{UNREADABLE}: {e}")))
       .unwrap();
     assert_eq!(runs(Err(garbled)), Runs::OtherBuild);
+  }
+
+  #[test]
+  fn peer_working_tracks_entries_in_flight_and_expires_stale() {
+    let pw = PeerWorking::default();
+    let call = WorkingCall {
+      id: "c1".into(),
+      name: "shell_run".into(),
+      headline: "$ cargo test".into(),
+      summary: "cargo test".into(),
+      since: Some("2026-12-30T15:00:00Z".into()),
+    };
+    let room = WorkingEntry {
+      thread: "2026-12-30T150000Z-a-room".into(),
+      running: true,
+      starting: false,
+      queued: 0,
+      room: true,
+      room_turn: false,
+      loop_here: true,
+      turn_start: Some(2),
+      in_flight: None,
+    };
+    let part = WorkingEntry {
+      thread: "2026-12-30T150001Z-a-part".into(),
+      running: true,
+      starting: false,
+      queued: 1,
+      room: false,
+      room_turn: true,
+      loop_here: true,
+      turn_start: Some(5),
+      in_flight: Some(call.clone()),
+    };
+    // JSON round-trip used over Question::Working.
+    let json = serde_json::to_string(&vec![room.clone(), part.clone()]).unwrap();
+    let decoded: Vec<WorkingEntry> = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, vec![room.clone(), part.clone()]);
+
+    pw.test_set("peer-a", decoded);
+    assert!(pw.is_running(&room.thread));
+    assert!(pw.is_room_running(&room.thread));
+    assert!(pw.is_running(&part.thread));
+    assert_eq!(pw.in_flight(&part.thread), Some(call));
+    assert_eq!(
+      pw.active_ids(),
+      vec![room.thread.clone(), part.thread.clone()]
+    );
+    assert_eq!(
+      pw.mark_key(),
+      vec![
+        (
+          room.thread.clone(),
+          WorkingSig {
+            running: true,
+            starting: false,
+            queued: 0,
+            room: true,
+            room_turn: false,
+            in_flight_id: None,
+          }
+        ),
+        (
+          part.thread.clone(),
+          WorkingSig {
+            running: true,
+            starting: false,
+            queued: 1,
+            room: false,
+            room_turn: true,
+            in_flight_id: Some("c1".into()),
+          }
+        ),
+      ]
+    );
+
+    // Expired samples drop out so an offline/crashed peer leaves no ghost.
+    {
+      let mut by_peer = pw.by_peer.lock().unwrap();
+      let st = by_peer.get_mut("peer-a").unwrap();
+      let old = Instant::now() - PEER_STALE - Duration::from_secs(1);
+      st.sampled = Some((old, vec![room.clone(), part.clone()]));
+    }
+    assert!(!pw.is_running(&room.thread));
+    assert!(!pw.is_room_running(&room.thread));
+    assert!(pw.active_ids().is_empty());
+    assert!(pw.in_flight(&part.thread).is_none());
+  }
+
+  #[test]
+  fn peer_working_merges_multi_peer_entries_and_selects_executor() {
+    let call = WorkingCall {
+      id: "exec-call".into(),
+      name: "shell_run".into(),
+      headline: "$ cargo check".into(),
+      summary: "cargo check".into(),
+      since: None,
+    };
+    let tid = "2026-12-30T150002Z-a-part".to_owned();
+    let host_entry = WorkingEntry {
+      thread: tid.clone(),
+      running: true,
+      starting: false,
+      queued: 0,
+      room: false,
+      room_turn: true,
+      loop_here: false,
+      turn_start: None,
+      in_flight: None,
+    };
+    let exec_entry = WorkingEntry {
+      thread: tid.clone(),
+      running: true,
+      starting: false,
+      queued: 0,
+      room: false,
+      room_turn: false,
+      loop_here: true,
+      turn_start: Some(9),
+      in_flight: Some(call.clone()),
+    };
+
+    // Regardless of alphabetical ordering between host and executor, the
+    // executor (`loop_here: true`) wins for peer selection, `turn_start` and
+    // `in_flight`, while `room_turn` is preserved from the host.
+    for (host, exec) in [("peer-a", "peer-z"), ("peer-z", "peer-a")] {
+      let pw = PeerWorking::default();
+      pw.test_set(host, vec![host_entry.clone()]);
+      pw.test_set(exec, vec![exec_entry.clone()]);
+      let (chosen, merged) = pw.get(&tid).expect("merged entry");
+      assert_eq!(chosen, exec);
+      assert!(merged.room_turn);
+      assert!(merged.loop_here);
+      assert_eq!(merged.turn_start, Some(9));
+      assert_eq!(merged.in_flight, Some(call.clone()));
+    }
+  }
+
+  #[test]
+  fn peer_working_backoff_unknown_expiry_and_malformed_reply() {
+    // Empty or malformed JSON must be treated as a miss, not an idle snapshot.
+    assert!(parse_working_reply(Reply::Lines(vec![])).is_none());
+    assert!(parse_working_reply(Reply::Lines(vec!["not-json".into()])).is_none());
+    assert!(parse_working_reply(Reply::Error("boom".into())).is_none());
+    assert_eq!(
+      parse_working_reply(Reply::Lines(vec!["[]".into()])),
+      Some(Vec::new())
+    );
+
+    let now = Instant::now();
+    // Unknown-question backoff blocks until it expires, then retries so an
+    // upgraded peer is discovered.
+    let unknown_active = PeerState {
+      unknown: true,
+      skip_until: Some(now + Duration::from_secs(60)),
+      ..PeerState::default()
+    };
+    assert!(!unknown_active.needs_poll(now, PollMode::IfStale));
+    assert!(!unknown_active.needs_poll(now, PollMode::ForceReachable));
+    #[cfg(not(mobile))]
+    assert!(!unknown_active.needs_poll(now, PollMode::ForceAll));
+    let unknown_expired = PeerState {
+      unknown: true,
+      skip_until: Some(now - Duration::from_secs(1)),
+      ..PeerState::default()
+    };
+    assert!(unknown_expired.needs_poll(now, PollMode::IfStale));
+
+    // Unreachable backoff is respected by IfStale and ForceReachable (so
+    // after_sync does not redial sleeping peers), cleared only per peer via
+    // `peer_reached`.
+    let pw = PeerWorking::default();
+    {
+      let mut by_peer = pw.by_peer.lock().unwrap();
+      by_peer.insert(
+        "peer-a".into(),
+        PeerState {
+          skip_until: Some(now + Duration::from_secs(20)),
+          misses: 2,
+          ..PeerState::default()
+        },
+      );
+      by_peer.insert(
+        "peer-b".into(),
+        PeerState {
+          skip_until: Some(now + Duration::from_secs(20)),
+          misses: 3,
+          ..PeerState::default()
+        },
+      );
+    }
+    {
+      let by_peer = pw.by_peer.lock().unwrap();
+      assert!(!by_peer["peer-a"].needs_poll(now, PollMode::ForceReachable));
+      assert!(!by_peer["peer-b"].needs_poll(now, PollMode::ForceReachable));
+    }
+    pw.peer_reached("peer-a");
+    {
+      let by_peer = pw.by_peer.lock().unwrap();
+      assert!(by_peer["peer-a"].needs_poll(now, PollMode::ForceReachable));
+      assert!(!by_peer["peer-b"].needs_poll(now, PollMode::ForceReachable));
+    }
   }
 }

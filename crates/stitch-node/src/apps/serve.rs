@@ -404,6 +404,9 @@ async fn live(s: &Arc<Shared>, o: &Opened, kind: &str, query: &str, req: &Reques
   let _listening = super::live::Live::listen(s);
   match kind {
     "threads" => {
+      s.remote_working
+        .refresh_if_stale(s, std::time::Duration::from_millis(400))
+        .await;
       let s2 = s.clone();
       let thread = o.m.thread.clone();
       let query = query.to_owned();

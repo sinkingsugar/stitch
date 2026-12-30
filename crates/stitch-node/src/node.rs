@@ -631,6 +631,10 @@ pub(crate) struct Shared {
   /// What the loops running here stream, for other nodes to follow
   /// (design §2.6, §2.7 "Continue on another node").
   pub(crate) live: crate::live::Live,
+  /// Threads and rooms currently active on peer nodes, polled on demand and
+  /// while live listeners watch (`Question::Working`), so remote rooms,
+  /// participants and 1:1 chats show as working across nodes.
+  pub(crate) remote_working: crate::elsewhere::PeerWorking,
 }
 
 /// How many list reads (`Threads`, `Live`, `Transcript`: each walks the
@@ -3923,6 +3927,7 @@ async fn start_inner(
     ssh: Default::default(),
     after_sync: Default::default(),
     live: Default::default(),
+    remote_working: Default::default(),
   });
   let _ = shared.detached.since.set(jiff::Timestamp::now());
   // The spaces' own endpoint, when there are any: beside the node's start,
@@ -4464,6 +4469,9 @@ async fn sync_all_with_fresh(
   }
   let fresh = fresh_repos(peers.len(), &reports);
   for (peer, report) in peers.iter().zip(&reports) {
+    if report.is_ok() {
+      s.remote_working.peer_reached(&peer.name);
+    }
     tally.add(peer, report, &mut lines);
   }
   tally.log(s, "sync", started.elapsed());
@@ -4851,6 +4859,9 @@ async fn push_to(
     let mut tally = Tally::default();
     tally.add(&peer, &reports[0], &mut Vec::new());
     tally.log_if(&s, "push", started.elapsed(), true);
+    if reports[0].is_ok() {
+      s.remote_working.peer_reached(&peer.name);
+    }
     if tally.received() > 0 {
       crate::weave::after_sync(&s).await;
     }
@@ -6839,6 +6850,11 @@ pub(crate) enum Question {
   },
   /// Cached power source and charge for a paired dashboard.
   Power,
+  /// Threads, rooms and queued turns currently active in memory on this node
+  /// (with any in-flight tool call), for other nodes' lists and dashboards:
+  /// `Reply::Lines` with `Vec<elsewhere::WorkingEntry>` as JSON. Never fans
+  /// out.
+  Working,
 }
 
 /// Answers `peer`'s question with a `Reply`, postcard-encoded.
@@ -6853,6 +6869,7 @@ async fn answer(s: &Arc<Shared>, peer: &str, question: &[u8]) -> Vec<u8> {
     Ok(Question::Runs) => crate::elsewhere::answer_runs(s).await,
     Ok(Question::Cpu) => crate::cpu::answer(s).await,
     Ok(Question::Power) => crate::availability::answer(s),
+    Ok(Question::Working) => crate::elsewhere::answer_working(s).await,
     Ok(Question::InFlight(thread)) => crate::elsewhere::answer_in_flight(s, &thread),
     Ok(Question::Press { thread, set, item }) => {
       crate::elsewhere::answer_press(s, &thread, &set, item).await
@@ -7718,6 +7735,9 @@ where
         q.extend(status.map(|v| format!("status={v}")));
         q.extend(since.map(|v| format!("since={}", v.replace('+', "%2B"))));
         q.extend(limit.map(|v| format!("limit={v}")));
+        s.remote_working
+          .refresh_if_stale(s, std::time::Duration::from_millis(400))
+          .await;
         s.list_read(move |s| crate::apps::live::threads(&s, None, &q.join("&")))
           .await?
           .map(|v| Reply::Lines(vec![v.to_string()]))
@@ -7752,6 +7772,15 @@ where
         tail,
       } => {
         let t: RecordId = thread.parse()?;
+        let current = crate::fork::current(s, &t);
+        if before.is_none()
+          && crate::rooms::is_room(&s.state().index.lock().expect("index lock"), &current)
+          && let Some(host) = crate::rooms::host_elsewhere(s, &current)
+        {
+          s.remote_working
+            .refresh_peer_if_stale(s, &host, std::time::Duration::from_millis(400))
+            .await;
+        }
         let window = crate::apps::threads::Window { after, before, tail };
         s.list_read(move |s| crate::apps::threads::transcript(&s, &t, window))
           .await
@@ -8162,11 +8191,18 @@ where
       }
       .await
       .map(|v| Reply::Lines(vec![v.to_string()])),
-      Request::RoomInfo { thread } => thread
-        .parse::<RecordId>()
-        .map_err(Error::from)
-        .and_then(|t| crate::rooms::info(s, &crate::fork::current(s, &t)))
-        .map(|v| Reply::Lines(vec![v.to_string()])),
+      Request::RoomInfo { thread } => async {
+        let t: RecordId = thread.parse()?;
+        let current = crate::fork::current(s, &t);
+        if let Some(host) = crate::rooms::host_elsewhere(s, &current) {
+          s.remote_working
+            .refresh_peer_if_stale(s, &host, std::time::Duration::from_millis(400))
+            .await;
+        }
+        let v = crate::rooms::info(s, &current)?;
+        Ok::<_, Error>(Reply::Lines(vec![v.to_string()]))
+      }
+      .await,
       Request::RoomUpdate {
         thread,
         add,

@@ -239,9 +239,9 @@ export function init(a: Api) {
   // things go quiet (500 ms, at most 2 s), itself one in flight and one queued.
   effect(() => { void current.value; void atEnd.value; void focused.value; void entries.value; void homeView.value; considerRead(); });
   a.onThreadsChanged(debounced(() => { void refresh(); void refreshLive(); changeTick.value++; }));
-  // A thread another node runs streams nothing here: what it wrote arrives by
-  // sync, so the open transcript is read again when its row moves. Not under a
-  // turn streaming from there (a message typed here): its end reads it.
+  // A thread another node runs may arrive by sync alone when its feed is not
+  // mirrored here (e.g. an older peer): re-read the open transcript when its
+  // row moves, unless a turn is actively streaming into it.
   let seen: { id: string; at: string } | null = null;
   effect(() => {
     const t = current.value;
@@ -521,6 +521,8 @@ export async function select(id: string, asWas = false, how: "push" | "replace" 
   selected.value = id;
   lastOpen.value = id;
   turn.value = null;
+  remoteTurn = false;
+  awaitRemoteStart.delete(id);
   turnStatus.value = null;
   cutOff = null;
   speaking.value = null;
@@ -540,9 +542,17 @@ export async function select(id: string, asWas = false, how: "push" | "replace" 
     latest.value = now;
   }
   unfollow = api.follow(id, (f) => {
+    // Turn status always applies, even while a passed-on Chat streams here.
+    if ("turn" in f) { if (selected.value === id) stands(id, f.turn); return; }
+    // A chat this tab passed to another node streams on its own request:
+    // ignore mirrored follow events/gaps until that stream finishes.
+    if (passing.has(id)) return;
+    if (f.remote && awaitRemoteStart.has(id)) {
+      if ("event" in f && f.event === "Started") awaitRemoteStart.delete(id);
+      else return;
+    }
     if ("gap" in f) reloadSoon();
-    else if ("turn" in f) { if (selected.value === id) stands(id, f.turn); }
-    else apply(id, f.event);
+    else apply(id, f.event, !!f.remote);
   });
   return opened;
 }
@@ -632,17 +642,28 @@ export async function reveal(match: (e: Entry) => boolean, route = nav.peek()): 
   return nav.peek() === route && entries.peek().some(match);
 }
 
+/** True while the currently displayed turn is mirrored from another node's
+ * feed (not yet in the local transcript until it ends and syncs). */
+let remoteTurn = false;
+/** Threads whose passed-on Chat request just finished: ignore trailing
+ * mirrored remote frames from that same turn until a new `Started` or idle
+ * `TurnStatus` arrives. */
+const awaitRemoteStart = new Set<string>();
+
 /** Where the open thread's turns stand, as the node says. Said after a lost
  * connection, none running: the turn shown here is over. */
 function stands(id: string, status: TurnStatus) {
   turnStatus.value = status;
+  if (!status.running && !status.queued) awaitRemoteStart.delete(id);
   if (cutOff !== id) return;
   cutOff = null;
   if (turn.value && !status.running && !status.queued) apply(id, "Ended");
 }
 
-export function apply(id: string, e: LiveEvent) {
+export function apply(id: string, e: LiveEvent, remote = false) {
   if (id !== selected.value) return;
+  if (remote && e !== "Ended") remoteTurn = true;
+  const elsewhere = passing.has(id) || remote || remoteTurn;
   if (typeof e === "object" && "Compacted" in e) {
     // The conversation goes on in a new thread: the divider now, then the
     // new thread opened (its transcript has all of it, the divider too).
@@ -662,6 +683,7 @@ export function apply(id: string, e: LiveEvent) {
     return;
   } else if (e === "Ended") {
     turn.value = null;
+    remoteTurn = false;
     speaking.value = null;
     entries.value = O.ended(list);
     void refresh();
@@ -686,8 +708,8 @@ export function apply(id: string, e: LiveEvent) {
     // What the tool showed (images, a diff, an app) is in the node's
     // transcript now: read it, rather than wait for the turn's end.
     entries.value = list;
-    // (A turn another node runs is in it only once it ended.)
-    if (!passing.has(id)) reloadSoon();
+    // (A turn another node runs is in it only once it ended and synced.)
+    if (!elsewhere) reloadSoon();
     return;
   } else if ("Note" in e) {
     // A message woven into the turn comes back as its note: ours, read now.
@@ -698,7 +720,7 @@ export function apply(id: string, e: LiveEvent) {
     if (ours) { entries.value = woven; return; }
     // A teammate's message, or the node asking for an answer to it: a note does not
     // say who sent it, the transcript does (a turn another node runs is not in it yet).
-    if (fromTranscript(e.Note) && !passing.has(id)) { reloadSoon(); return; }
+    if (fromTranscript(e.Note) && !elsewhere) { reloadSoon(); return; }
     // Another client's of files alone: the transcript shows them.
     if (!e.Note.trim()) return;
     // A room's round (design §2.27): a speaker's `[Name · model]` opens its
@@ -818,7 +840,8 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
       // A thread another node runs (its owner's by default, or the one the user
       // chose with `RunOn`) is typed as a `Chat`, the web client's: the node
       // passes it to that node, woven into a turn there or a turn of its own,
-      // and the turn streams back on this request (nothing here follows it).
+      // and the turn streams back on this request (mirrored remote follow
+      // events are suppressed while this tab's stream runs).
       // "Run here" (`RunOn` none) makes the thread this node's again.
       const here = attention.value?.node;
       if (here && t.node !== here) {
@@ -847,7 +870,10 @@ export const send = (text: string, files: Staged[] = [], checked = false, scopes
         } finally {
           const showed = first();
           chats.splice(chats.indexOf(chat), 1);
-          if (!chats.length) passing.delete(t.id);
+          if (!chats.length) {
+            passing.delete(t.id);
+            awaitRemoteStart.add(t.id);
+          }
           if (showed) apply(t.id, "Ended");
         }
         return;

@@ -17,7 +17,7 @@
 // not serve: there the feed is only fed.
 #![cfg_attr(mobile, allow(dead_code))]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -73,6 +73,10 @@ struct State {
   cursor: Option<[i64; 4]>,
   /// The threads a loop runs or starts here.
   running: BTreeSet<String>,
+  /// Per-thread remote liveness signatures, so flag transitions (e.g.
+  /// `room_turn`, `starting`, `queued`) dirty rows even when membership stays
+  /// the same.
+  remote_sigs: BTreeMap<String, crate::elsewhere::WorkingSig>,
   /// Their calls, as last pushed.
   calls: HashMap<String, Value>,
   loose_at: Option<Instant>,
@@ -123,9 +127,9 @@ fn call_value(s: &Shared, thread: &str) -> Value {
   super::live::running_call(s, thread).map_or(Value::Null, |c| {
     json!({
       "name": c.name,
-      "headline": c.headline(),
+      "headline": c.headline,
       "summary": c.summary,
-      "since": c.since.map(|t| t.to_string()),
+      "since": c.since,
     })
   })
 }
@@ -168,6 +172,12 @@ fn pass(s: &Arc<Shared>, moved: &[&'static str]) {
       .keys()
       .cloned(),
   );
+  let remote_sigs = s.remote_working.signatures();
+  for id in remote_sigs.keys() {
+    if crate::elsewhere::effective_remote_working(s, id).is_some() {
+      running.insert(id.clone());
+    }
+  }
   let calls: HashMap<String, Value> = running
     .iter()
     .map(|t| (t.clone(), call_value(s, t)))
@@ -181,6 +191,22 @@ fn pass(s: &Arc<Shared>, moved: &[&'static str]) {
     // Loops that started or ended: their rows (working, idle).
     for t in st.running.symmetric_difference(&running) {
       if let Ok(id) = t.parse() {
+        dirty.insert(id);
+      }
+    }
+    // Remote liveness flag changes (e.g. room_turn / starting / queued) while
+    // membership stays the same.
+    for (t, sig) in &remote_sigs {
+      if st.remote_sigs.get(t) != Some(sig)
+        && let Ok(id) = t.parse()
+      {
+        dirty.insert(id);
+      }
+    }
+    for t in st.remote_sigs.keys() {
+      if !remote_sigs.contains_key(t)
+        && let Ok(id) = t.parse()
+      {
         dirty.insert(id);
       }
     }
@@ -202,6 +228,7 @@ fn pass(s: &Arc<Shared>, moved: &[&'static str]) {
       }
     }
     st.running = running;
+    st.remote_sigs = remote_sigs;
     st.calls = calls;
     if let (Some(before), Some(now)) = (st.cursor, cursor)
       && before != now

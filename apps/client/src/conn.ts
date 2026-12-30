@@ -103,7 +103,7 @@ type In = {
   id?: number;
   reply?: Reply;
   error?: string;
-  event?: { thread: string; event?: LiveEvent; gap?: true; turn?: TurnStatus };
+  event?: { thread: string; event?: LiveEvent; gap?: true; turn?: TurnStatus; remote?: boolean };
   changed?: boolean;
   list?: ListPush;
   live?: { what: string; value: unknown };
@@ -213,7 +213,12 @@ export class WsConn implements Api {
         const f = msg.error !== undefined ? { error: msg.error } : msg.reply !== undefined ? { reply: msg.reply } : null;
         if (f) this.pending.get(msg.id)?.(f);
       } else if (msg.event) {
-        const e: Followed = msg.event.gap ? { gap: true } : msg.event.turn ? { turn: msg.event.turn } : { event: msg.event.event! };
+        const remote = msg.event.remote ? true : undefined;
+        const e: Followed = msg.event.gap
+          ? { gap: true, ...(remote ? { remote } : {}) }
+          : msg.event.turn
+            ? { turn: msg.event.turn }
+            : { event: msg.event.event!, ...(remote ? { remote } : {}) };
         this.followers.get(msg.event.thread)?.forEach((f) => f(e));
       } else if (msg.list) this.listFns.forEach((f) => f(msg.list!));
       else if (msg.live) this.liveFns.forEach((f) => f(msg.live!.what, msg.live!.value));
