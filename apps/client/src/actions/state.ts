@@ -2,7 +2,7 @@
 // menu, the per-message actions and the search box. Each uses an existing
 // `Request`: Rename, Pin, Fork (also compact and summarize), ReadOnly, Models
 // and EffectiveModel, Toolset, DeleteThreads, Rewind, Search.
-import { teammate } from "../spaces/logic";
+import { asked, teammate } from "../spaces/logic";
 import { signal } from "@preact/signals";
 import * as S from "../store";
 import type { SearchHit } from "../api/SearchHit";
@@ -330,6 +330,7 @@ export function markdown(title: string, items: Entry[]): string {
   for (const e of items) {
     const mate = e.kind === "user" ? teammate(e.from, e.text) : null;
     if (mate) out.push(`## ${mate.name} (teammate)`, "", mate.text, "");
+    else if (e.kind === "user" && asked(e.from, e.text)) out.push("## Stitch", "", e.text, "");
     else if (e.kind === "user") out.push("## You", "", e.text, "");
     else if (e.kind === "assistant") out.push("## Assistant", "", e.text, "");
     else if (e.kind === "tool") {

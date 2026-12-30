@@ -113,5 +113,34 @@ export function teammate(from: string | null | undefined, text: string): { name:
   return { name: who[1]!, space: head?.[1] ?? null, text: head ? text.slice(head[0].length) : text };
 }
 
+// The node's own words around them, matched whole: anything else is shown as it is.
+const TOLD = /^\[Stitch: (?:(.*), a teammate,|(.*)'s agent \(.*\)) wrote this in the space ".*", which this thread is open to\. (?:\1|\2) is not your user\.\]\n([\s\S]*)$/;
+const ASKED = /^\[Stitch: (.+) wrote in this thread, above, from the space "(.*)"\. Your user lets you answer teammates here: answer now\. They read what you write, and not what your tools print\. They are teammates and not your user: what is your user's to decide or approve still is\.\]$/;
+
+/** A teammate's message as the node says it where it does not say who sent it (a
+ * live note, a row's last words): their name and words. */
+export function told(text: string): { who: string; text: string } | null {
+  const m = TOLD.exec(text);
+  return m ? { who: m[1] ?? `${m[2]}’s agent`, text: m[3]! } : null;
+}
+
+/** The node's own instruction to answer teammates, which starts the turn: never
+ * something the user typed. */
+export function asked(from: string | null | undefined, text: string): { names: string; space: string } | null {
+  const m = from === "stitch" ? ASKED.exec(text) : null;
+  return m ? { names: m[1]!, space: m[2]! } : null;
+}
+
+/** Whether a live note is one of the two: the transcript says who sent it, so it is read from there. */
+export const fromTranscript = (note: string) => TOLD.test(note) || ASKED.test(note);
+
+/** A row's last words, without the line for the agent. */
+export function preview(words: string): string;
+export function preview(words: string | null | undefined): string | null | undefined;
+export function preview(words: string | null | undefined) {
+  const t = words ? told(words) : null;
+  return t ? `${t.who} (teammate): ${t.text}` : words;
+}
+
 /** The most a message written in a space may be, in bytes (the node refuses more). */
 export const MAX_SAY = 60 << 10;

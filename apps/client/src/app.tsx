@@ -10,8 +10,8 @@ import { render as md } from "./markdown";
 import * as S from "./store";
 import type { Entry, ThreadItem } from "./model";
 import { Sidebar } from "./sidebar/Sidebar";
-import { SharedView, TeammateEntry } from "./spaces/Spaces";
-import { teammate } from "./spaces/logic";
+import { AskedEntry, SharedView, TeammateEntry } from "./spaces/Spaces";
+import { asked, teammate } from "./spaces/logic";
 import { Home } from "./home/Overview";
 import { SpawnPanel } from "./panel/SpawnPanel";
 import { Files, Images, Lightbox, ToolEntry } from "./transcript/Rich";
@@ -194,6 +194,8 @@ function Item({ e }: { e: Entry }) {
     case "user": {
       const mate = teammate(e.from, e.text);
       if (mate) return <TeammateEntry mate={mate} />;
+      const ask = asked(e.from, e.text);
+      if (ask) return <AskedEntry names={ask.names} space={ask.space} text={e.text} />;
       const line = e.pending ? O.said(e, !!S.room.value) : null;
       const cls = "msg user" + (e.pending && e.outgoing !== "running" ? " pending" : "") + (e.outgoing === "failed" ? " failed" : "") + (e.spoken ? " spoken" : "");
       return <div class={cls}><RoomTag e={e} />{e.spoken && <Said />}<ScopeChips scopes={e.scopes} /><RecalledChips items={e.recalled} />{e.text && <Md text={e.text} />}<Images images={e.images} /><Files files={e.files} />{line && <div class={"sending " + (e.outgoing ?? "")}>{line}</div>}</div>;
