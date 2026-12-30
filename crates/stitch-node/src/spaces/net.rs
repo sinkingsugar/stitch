@@ -42,7 +42,8 @@ const ASKED: usize = 32;
 /// How long one call waits for a join to end before it says "waiting".
 /// One member asked for another's log tips.
 const SWEEP_TIME: Duration = Duration::from_secs(15);
-const JOIN_POLL: Duration = Duration::from_secs(25);
+/// Under what the web client waits for an answer (20 seconds): it asks again.
+const JOIN_POLL: Duration = Duration::from_secs(12);
 
 fn net(e: stitch_space_net::Error) -> Error {
   Error::Config(format!("space: {e}"))
