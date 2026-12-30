@@ -23,8 +23,8 @@ use stitch_space_net::{
 use tokio::sync::{Notify, oneshot, watch};
 
 use super::{
-  Local, MemberLine, SpaceLine, Spaces, all, check_name, failed, hex, io, private_dir, random,
-  read_json, refuse, resolve, write_json,
+  Local, MemberLine, SpaceLine, Spaces, all, check_name, failed, hex, io, kept, private_dir,
+  random, read_json, refuse, resolve, write_json,
 };
 use crate::{Error, Result};
 
@@ -516,8 +516,13 @@ fn keep(
     write_json(&local.join("log"), &joined.log.0)?;
     write_json(&local.join("hints.json"), &hints)?;
     write_json(&local.join("space.json"), &Local { name })?;
-    let mut store =
-      Store::join(&tmp.join("store"), joined.space, Caps::default()).map_err(failed)?;
+    let mut store = Store::join_with(
+      &tmp.join("store"),
+      joined.space,
+      Caps::default(),
+      kept(root, joined.space)?,
+    )
+    .map_err(failed)?;
     store
       .ingest_statements(&joined.statements)
       .map_err(failed)?;

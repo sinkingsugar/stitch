@@ -12,7 +12,13 @@
 //!     log          the log this device publishes
 //!     hints.json   where the invitation said the inviter is
 //!     drafts/      what was frozen for review
+//! <data>/spaces-index/<space>/   the store's index: derived, and believed
+//! <data>/identity/spaces-store.secret   what its remembered checks are keyed with
 //! ```
+//!
+//! The last two are outside the store's directory, where no sandboxed
+//! shell writes (`stitch_space::store::Local`): so nothing in that
+//! directory is believed without its signature.
 //!
 //! **The publication gate** (docs/spaces/product.md §4). A draft freezes
 //! the payload's exact bytes; a preview shows them and names a token over
@@ -41,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use stitch_space::store::Reading;
+use stitch_space::store::{Local as Kept, Reading};
 use stitch_space::view::{Content, Marks};
 use stitch_space::{
   Caps, Header, LogId, MemberId, Payload, Post, RecordHash, SecretBundle, Signer, SpaceId, Status,
@@ -96,7 +102,13 @@ impl Spaces {
       return Ok(e);
     }
     let open = Open::new(root, space, String::new())?;
-    let store = Store::open(&open.dir.join("store"), Caps::default()).map_err(failed)?;
+    let dir = open.dir.join("store");
+    let store = Store::open_with(&dir, Caps::default(), kept(root, space)?).map_err(failed)?;
+    // Its index is kept elsewhere: one an earlier build made here is not
+    // read any more.
+    for f in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+      let _ = std::fs::remove_file(dir.join(f));
+    }
     Ok(self.manager.register(SpaceEntry {
       store,
       member: open.member,
@@ -211,6 +223,38 @@ fn failed(e: stitch_space::store::Error) -> Error {
 
 fn refuse<T>(why: impl Into<String>) -> Result<T> {
   Err(Error::Config(why.into()))
+}
+
+/// What is this node's alone about a space's store, where nothing but the
+/// node writes: the secret its remembered signature checks are keyed with
+/// (one for all, made once), and its index's directory.
+fn kept(root: &Path, space: SpaceId) -> Result<Kept> {
+  static ONE: Mutex<()> = Mutex::new(());
+  let _one = ONE.lock().expect("secret lock");
+  let path = root.with_file_name("identity").join("spaces-store.secret");
+  let read = || {
+    std::fs::read(&path)
+      .ok()
+      .and_then(|b| <[u8; 32]>::try_from(b).ok())
+  };
+  let secret = match read() {
+    Some(s) => s,
+    None => {
+      // None yet, or cut short: checks keyed with another are made again.
+      let made: [u8; 32] = random();
+      let tmp = path.with_extension("tmp");
+      let _ = std::fs::remove_file(&tmp);
+      stitch_sig::create_private(&tmp, &made).map_err(|e| Error::Config(e.to_string()))?;
+      std::fs::rename(&tmp, &path).map_err(io(&path))?;
+      made
+    }
+  };
+  let index = root.with_file_name("spaces-index").join(space.to_string());
+  private_dir(&index)?;
+  Ok(Kept {
+    secret: Some(secret),
+    index: Some(index),
+  })
 }
 
 fn root(s: &Shared) -> PathBuf {
@@ -406,7 +450,14 @@ fn create(s: &Shared, name: &str, as_name: &str) -> Result<SpaceInfo> {
     write_json(&local.join("log"), &log.0)?;
     write_json(&local.join("space.json"), &Local { name: name.into() })?;
     let genesis = found(&key, as_name, random(), now());
-    let mut store = Store::create(&tmp.join("store"), &genesis, Caps::default()).map_err(failed)?;
+    let id = SpaceId::of_genesis(genesis.hash());
+    let mut store = Store::create_with(
+      &tmp.join("store"),
+      &genesis,
+      Caps::default(),
+      kept(&root, id)?,
+    )
+    .map_err(failed)?;
     let id = store.space();
     let signer = Signer::new(id, &key, now());
     let delegation = signer.sign(&signer.delegation(log, device.public()));
