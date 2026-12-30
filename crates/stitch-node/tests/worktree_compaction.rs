@@ -275,13 +275,15 @@ async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
   panic!("timed out waiting for {what}");
 }
 
-async fn decline_question(c: &mut Client, store: &Path, needle: &str) {
-  let q = until(&format!("question containing {needle}"), || {
+async fn decline_question(c: &mut Client, store: &Path, path: &Path) {
+  // The display title can truncate even the filename under a long temporary root.
+  let command = format!("write_file {}", path.display());
+  let q = until(&format!("approval for {command}"), || {
     records_in(store, kinds::QUESTION).into_iter().find(|r| {
       let root = RecordRoot::open(store).unwrap();
       root
         .read_record(&r.id)
-        .map(|rec| rec.body.contains(needle))
+        .map(|rec| rec.field_str("command") == Some(command.as_str()))
         .unwrap_or(false)
     })
   })
@@ -468,7 +470,7 @@ async fn compacted_spawned_thread_keeps_worktree_and_verbatim_goal() {
   .await
   .unwrap();
 
-  decline_question(&mut c, &proj_store, "probe-b.txt").await;
+  decline_question(&mut c, &proj_store, &wt_b.join("probe-b.txt")).await;
 
   until("second child report", || {
     let reps = records_in(&proj_store, kinds::REPORT);
@@ -854,7 +856,7 @@ async fn worktree_affinity_across_plain_resume_fork_wakeup_and_restart() {
   })
   .await
   .unwrap();
-  decline_question(&mut c, &proj_store, "wake-b.txt").await;
+  decline_question(&mut c, &proj_store, &wt_b.join("wake-b.txt")).await;
   until("wake verify report", || {
     let reps = records_in(&proj_store, kinds::REPORT);
     (reps.len() >= 2).then_some(reps)
@@ -897,7 +899,7 @@ async fn worktree_affinity_across_plain_resume_fork_wakeup_and_restart() {
   node.wait().await.unwrap();
   let node = restart(&data).await;
   let mut c = Client::connect(&data).await.unwrap();
-  decline_question(&mut c, &proj_store, "resume-b.txt").await;
+  decline_question(&mut c, &proj_store, &wt_b.join("resume-b.txt")).await;
   until("resumed thread report", || {
     records_in(&proj_store, kinds::REPORT)
       .into_iter()
