@@ -207,7 +207,8 @@ impl Stitch {
   /// Transcribes a finished 16 kHz mono `f32` audio buffer with full context (`beam = 4`).
   ///
   /// Pass `lang: None` (or `"auto"`) to detect the spoken language automatically via `tinylid`
-  /// across installed packs. Designed for recorded clips and companion voice notes.
+  /// across all 75 TinyASR languages and download the detected pack on demand (falling back to
+  /// installed packs if offline). Designed for recorded clips and companion voice notes.
   pub async fn asr_transcribe_pcm(
     self: Arc<Self>,
     pcm_16k: Vec<f32>,
@@ -215,12 +216,27 @@ impl Stitch {
     context_title: Option<String>,
     context_description: Option<String>,
   ) -> Result<AsrTranscriptFfi> {
+    let this = Arc::clone(&self);
+    let (resolved, detected_prob, pcm_16k) = self
+      .rt
+      .spawn(async move {
+        let (resolved, prob) = this
+          .asr
+          .prepare_for_pcm(&pcm_16k, lang.as_deref())
+          .await
+          .map_err(StitchError::of)?;
+        Ok::<_, StitchError>((resolved, prob, pcm_16k))
+      })
+      .await
+      .map_err(StitchError::of)??;
+
     self
       .blocking(move |s| {
         s.asr
-          .transcribe_pcm(
+          .transcribe_resolved(
             &pcm_16k,
-            lang.as_deref(),
+            resolved,
+            detected_prob,
             context_title.as_deref(),
             context_description.as_deref(),
           )

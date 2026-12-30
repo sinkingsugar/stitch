@@ -7,9 +7,10 @@
 pub mod catalog;
 pub mod download;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -18,7 +19,7 @@ use thiserror::Error;
 
 pub use catalog::{
   DEFAULT_MODEL_BASE_URL, LID_FILE, ModelPack, PACKS, PARA_FILE, ResolvedLang, VAD_FILE,
-  is_allowed_model_file, pack_by_file, resolve_language,
+  all_detectable_languages, is_allowed_model_file, pack_by_file, resolve_language,
 };
 pub use download::ProgressFn;
 
@@ -274,6 +275,18 @@ impl AsrStore {
     download::ensure_compressed(&self.dir, &self.base_url, file).await
   }
 
+  /// Ensures a specific language pack (and Silero VAD) is downloaded on disk and loaded into RAM.
+  pub async fn ensure_pack(&self, pack_file: &str) -> Result<Arc<tinyasr::Models>, Error> {
+    if let Ok(models) = self.load_pack(pack_file) {
+      return Ok(models);
+    }
+    let stage = pack_by_file(pack_file).map_or(pack_file, |p| p.name);
+    download::ensure_uncompressed(&self.dir, &self.base_url, VAD_FILE, "voice detector", None)
+      .await?;
+    download::ensure_uncompressed(&self.dir, &self.base_url, pack_file, stage, None).await?;
+    self.load_pack(pack_file)
+  }
+
   /// Removes a language pack from disk and evicts it from memory.
   pub fn remove_pack(&self, file: &str) -> Result<bool, Error> {
     let bare = file.strip_suffix(".gz").unwrap_or(file);
@@ -414,10 +427,143 @@ impl AsrStore {
     )
   }
 
-  /// Transcribes a finished 16 kHz mono `f32` audio buffer with full context (`beam = 4`).
+  /// Resolves the language for `pcm_16k` and downloads any missing pack on demand.
+  ///
+  /// When `lang` is `None` or `"auto"`, runs `tinylid` across all 75 detectable TinyASR
+  /// languages and downloads the detected pack on demand; if downloading fails (e.g. offline),
+  /// falls back gracefully to installed packs.
+  pub async fn prepare_for_pcm(
+    &self,
+    pcm_16k: &[f32],
+    lang: Option<&str>,
+  ) -> Result<(ResolvedLang, Option<f32>), Error> {
+    match lang.map(str::trim).filter(|s| !s.is_empty()) {
+      Some(l) if !l.eq_ignore_ascii_case("auto") => {
+        let r = resolve_language(l).ok_or_else(|| Error::UnsupportedLanguage(l.to_owned()))?;
+        let _ = self.ensure_pack(r.pack.file).await?;
+        Ok((r, None))
+      }
+      _ => {
+        if !is_file_nonempty(&self.dir.join(VAD_FILE)) {
+          let _ = download::ensure_uncompressed(
+            &self.dir,
+            &self.base_url,
+            VAD_FILE,
+            "voice detector",
+            None,
+          )
+          .await;
+        }
+        if !is_file_nonempty(&self.dir.join(LID_FILE)) {
+          let _ = download::ensure_uncompressed(
+            &self.dir,
+            &self.base_url,
+            LID_FILE,
+            "language detector",
+            None,
+          )
+          .await;
+        }
+        if let Ok(lid) = self.load_lid() {
+          let all = all_detectable_languages();
+          if let Some((code, p)) = lid.detect(pcm_16k, &all)
+            && p >= 0.4
+            && let Some(r) = resolve_language(&code)
+          {
+            if self.ensure_pack(r.pack.file).await.is_ok() {
+              return Ok((r, Some(p)));
+            }
+            // Offline or download failed: retry LID restricted to already-installed packs.
+            let installed = self.installed_languages();
+            if !installed.is_empty()
+              && let Some((ic, ip)) = lid.detect(pcm_16k, &installed)
+              && ip >= 0.4
+              && let Some(ir) = resolve_language(&ic)
+              && is_file_nonempty(&self.dir.join(ir.pack.file))
+            {
+              return Ok((ir, Some(ip)));
+            }
+          }
+        }
+        // Ambiguous speech or no LID: use English (downloading default pack if nothing is installed).
+        if !PACKS
+          .iter()
+          .any(|p| is_file_nonempty(&self.dir.join(p.file)))
+        {
+          let _ = self.ensure_pack(PACKS[0].file).await?;
+        }
+        let installed = self.installed_languages();
+        let fallback = resolve_language("en")
+          .filter(|r| is_file_nonempty(&self.dir.join(r.pack.file)))
+          .or_else(|| installed.first().and_then(|c| resolve_language(c)))
+          .ok_or_else(|| Error::NotInstalled("no language pack installed".to_owned()))?;
+        Ok((fallback, None))
+      }
+    }
+  }
+
+  /// Transcribes `pcm_16k` using a language already resolved and installed on disk (`beam = 4`).
+  pub fn transcribe_resolved(
+    &self,
+    pcm_16k: &[f32],
+    resolved: ResolvedLang,
+    detected_prob: Option<f32>,
+    context_title: Option<&str>,
+    context_description: Option<&str>,
+  ) -> Result<TranscriptResult, Error> {
+    let models = self.load_pack(resolved.pack.file)?;
+    let mut tx = tinyasr::Transcription::new(&models, resolved.code, tinyasr::DEFAULT_BEAM)
+      .map_err(Error::Model)?;
+    let sources = build_context_sources(context_title, context_description);
+    if !sources.is_empty() {
+      tx.set_context(&sources, tinyasr::DEFAULT_CONTEXT_SCORE);
+    }
+
+    // Feed in 5-second chunks to keep peak audio RAM minimal.
+    for chunk in pcm_16k.chunks(80_000) {
+      tx.push(chunk);
+    }
+    tx.finish();
+
+    let mut all_words: Vec<tinyasr::Word> = Vec::new();
+    for piece in tx {
+      all_words.extend(piece);
+    }
+    let text = format_words(&all_words);
+    let words = all_words.iter().map(WordTiming::from).collect();
+    Ok(TranscriptResult {
+      text,
+      language: resolved.code.to_owned(),
+      language_prob: detected_prob,
+      words,
+    })
+  }
+
+  /// Transcribes a finished 16 kHz mono `f32` audio buffer with full context (`beam = 4`),
+  /// downloading the detected language pack on demand when `lang` is `None` or `"auto"`.
+  pub async fn transcribe_pcm_async(
+    &self,
+    pcm_16k: &[f32],
+    lang: Option<&str>,
+    context_title: Option<&str>,
+    context_description: Option<&str>,
+  ) -> Result<TranscriptResult, Error> {
+    let (resolved, detected_prob) = self.prepare_for_pcm(pcm_16k, lang).await?;
+    self.transcribe_resolved(
+      pcm_16k,
+      resolved,
+      detected_prob,
+      context_title,
+      context_description,
+    )
+  }
+
+  /// Transcribes a finished 16 kHz mono `f32` audio buffer with full context (`beam = 4`)
+  /// using already-installed packs on disk (offline-only).
   ///
   /// When `lang` is `None` or `"auto"`, runs `tinylid` over all installed language packs
-  /// (falling back to `"en"` or the first installed language when ambiguous).
+  /// (falling back to `"en"` or the first installed language when ambiguous). Use
+  /// [`Self::transcribe_pcm_async`] to download detected packs on demand.
   pub fn transcribe_pcm(
     &self,
     pcm_16k: &[f32],
@@ -459,32 +605,13 @@ impl AsrStore {
       }
     };
 
-    let models = self.load_pack(resolved.pack.file)?;
-    let mut tx = tinyasr::Transcription::new(&models, resolved.code, tinyasr::DEFAULT_BEAM)
-      .map_err(Error::Model)?;
-    let sources = build_context_sources(context_title, context_description);
-    if !sources.is_empty() {
-      tx.set_context(&sources, tinyasr::DEFAULT_CONTEXT_SCORE);
-    }
-
-    // Feed in 5-second chunks to keep peak audio RAM minimal.
-    for chunk in pcm_16k.chunks(80_000) {
-      tx.push(chunk);
-    }
-    tx.finish();
-
-    let mut all_words: Vec<tinyasr::Word> = Vec::new();
-    for piece in tx {
-      all_words.extend(piece);
-    }
-    let text = format_words(&all_words);
-    let words = all_words.iter().map(WordTiming::from).collect();
-    Ok(TranscriptResult {
-      text,
-      language: resolved.code.to_owned(),
-      language_prob: detected_prob,
-      words,
-    })
+    self.transcribe_resolved(
+      pcm_16k,
+      resolved,
+      detected_prob,
+      context_title,
+      context_description,
+    )
   }
 }
 
@@ -669,6 +796,32 @@ struct PendingSwitch {
   out: Vec<AsrEvent>,
 }
 
+struct PendingDownload {
+  target: ResolvedLang,
+  prob: f32,
+  rx: mpsc::Receiver<Result<Arc<tinyasr::Models>, Error>>,
+}
+
+fn spawn_pack_download(
+  store: Arc<AsrStore>,
+  pack_file: &'static str,
+) -> mpsc::Receiver<Result<Arc<tinyasr::Models>, Error>> {
+  let (tx, rx) = mpsc::sync_channel(1);
+  let _ = thread::Builder::new()
+    .name("stitch-asr-dl".to_owned())
+    .spawn(move || {
+      let res = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+      {
+        Ok(rt) => rt.block_on(store.ensure_pack(pack_file)),
+        Err(e) => Err(Error::Download(format!("asr download runtime: {e}"))),
+      };
+      let _ = tx.send(res);
+    });
+  rx
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_session_loop(
   store: Arc<AsrStore>,
@@ -687,6 +840,9 @@ fn run_session_loop(
   let mut cur_models = initial_models;
   let mut cur_lang = initial_lang;
   let mut pending_switch: Option<PendingSwitch> = None;
+  let mut pending_download: Option<PendingDownload> = None;
+  let mut failed_packs: HashSet<&'static str> = HashSet::new();
+  let all_candidates = all_detectable_languages();
   let mut first_ready = Some(ready_tx);
 
   'outer: loop {
@@ -741,7 +897,51 @@ fn run_session_loop(
             audio_history.extend_from_slice(&pcm[..take]);
           }
 
-          // Check spoken language identification at scheduled speech durations.
+          // Poll any in-flight background pack download without blocking `push()`.
+          if let Some(dl) = pending_download.take() {
+            match dl.rx.try_recv() {
+              Ok(Ok(next_models)) => {
+                cur_lang = dl.target;
+                cur_models = next_models;
+                pending_switch = Some(PendingSwitch {
+                  replay: audio_history.clone(),
+                  prob: dl.prob,
+                  reply,
+                  out,
+                });
+                continue 'outer;
+              }
+              Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                failed_packs.insert(dl.target.pack.file);
+                // Offline or download failed: fall back to installed packs if LID matches one.
+                if let Some(ref lid_model) = lid {
+                  let installed = store.installed_languages();
+                  if !installed.is_empty()
+                    && let Some((detected, prob)) = lid_model.detect(&audio_history, &installed)
+                    && prob >= 0.60
+                    && let Some(resolved) = resolve_language(&detected)
+                    && (resolved.code != cur_lang.code || resolved.pack.file != cur_lang.pack.file)
+                    && let Ok(next_models) = store.load_pack(resolved.pack.file)
+                  {
+                    cur_lang = resolved;
+                    cur_models = next_models;
+                    pending_switch = Some(PendingSwitch {
+                      replay: audio_history.clone(),
+                      prob,
+                      reply,
+                      out,
+                    });
+                    continue 'outer;
+                  }
+                }
+              }
+              Err(TryRecvError::Empty) => {
+                pending_download = Some(dl);
+              }
+            }
+          }
+
+          // Check spoken language identification across all 75 languages at scheduled speech durations.
           if let Some(ref lid_model) = lid
             && lid_step < LID_SCHEDULE.len()
           {
@@ -749,23 +949,35 @@ fn run_session_loop(
             let (needed_secs, min_prob) = LID_SCHEDULE[lid_step];
             if speech_secs >= needed_secs {
               lid_step += 1;
-              let candidates = store.installed_languages();
-              if !candidates.is_empty()
-                && let Some((detected, prob)) = lid_model.detect(&audio_history, &candidates)
+              if let Some((detected, prob)) = lid_model.detect(&audio_history, &all_candidates)
                 && prob >= min_prob
                 && let Some(resolved) = resolve_language(&detected)
                 && (resolved.code != cur_lang.code || resolved.pack.file != cur_lang.pack.file)
-                && let Ok(next_models) = store.load_pack(resolved.pack.file)
               {
-                cur_lang = resolved;
-                cur_models = next_models;
-                pending_switch = Some(PendingSwitch {
-                  replay: audio_history.clone(),
-                  prob,
-                  reply,
-                  out,
-                });
-                continue 'outer;
+                if let Ok(next_models) = store.load_pack(resolved.pack.file) {
+                  pending_download = None;
+                  cur_lang = resolved;
+                  cur_models = next_models;
+                  pending_switch = Some(PendingSwitch {
+                    replay: audio_history.clone(),
+                    prob,
+                    reply,
+                    out,
+                  });
+                  continue 'outer;
+                } else if !failed_packs.contains(resolved.pack.file) {
+                  let already_fetching = pending_download
+                    .as_ref()
+                    .is_some_and(|d| d.target.pack.file == resolved.pack.file);
+                  if !already_fetching {
+                    let rx = spawn_pack_download(Arc::clone(&store), resolved.pack.file);
+                    pending_download = Some(PendingDownload {
+                      target: resolved,
+                      prob,
+                      rx,
+                    });
+                  }
+                }
               }
             }
           }
@@ -781,6 +993,42 @@ fn run_session_loop(
           let _ = reply.send(out);
         }
         SessionCmd::Finish { reply } => {
+          // If a background pack download finished right as the utterance ended,
+          // switch and replay the full audio before flushing so this utterance benefits too.
+          if let Some(dl) = pending_download.take()
+            && let Ok(Ok(next_models)) = dl.rx.try_recv()
+          {
+            let mut out = Vec::new();
+            if let Ok(mut next_session) =
+              make_tinyasr_session(&next_models, dl.target.code, &config)
+            {
+              out.push(AsrEvent::Language {
+                code: dl.target.code.to_owned(),
+                prob: dl.prob,
+              });
+              committed.clear();
+              open.clear();
+              tail.clear();
+              let raw = next_session.push(&audio_history);
+              out.extend(apply_events(
+                raw,
+                &mut committed,
+                &mut open,
+                &mut tail,
+                true,
+              ));
+              let fin = next_session.finish();
+              out.extend(apply_events(
+                fin,
+                &mut committed,
+                &mut open,
+                &mut tail,
+                false,
+              ));
+              let _ = reply.send(out);
+              return;
+            }
+          }
           let raw = session.finish();
           let out = apply_events(raw, &mut committed, &mut open, &mut tail, false);
           let _ = reply.send(out);
@@ -1083,6 +1331,21 @@ mod tests {
     assert!(packs.iter().all(|p| !p.installed));
   }
 
+  #[tokio::test]
+  async fn ensure_pack_rejects_unallowlisted_and_fails_cleanly_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = AsrStore::new(dir.path().to_path_buf()).with_base_url("http://127.0.0.1:1");
+    assert!(matches!(
+      store.ensure_pack("../evil.tzf").await,
+      Err(Error::Download(_)) | Err(Error::InvalidModel(_))
+    ));
+    assert!(matches!(
+      store.ensure_pack("en-es-it-pt.tzf").await,
+      Err(Error::Download(_))
+    ));
+    assert!(!store.is_installed("it-IT"));
+  }
+
   /// End-to-end smoke test against real Hugging Face models (`--ignored`):
   /// set `STITCH_ASR_TEST_WAV` to a 16 kHz PCM16 WAV file (else synthesizes silence).
   #[tokio::test]
@@ -1129,5 +1392,83 @@ mod tests {
     if std::env::var("STITCH_ASR_TEST_WAV").is_ok() {
       assert!(!res.text.is_empty(), "expected non-empty transcript");
     }
+  }
+
+  /// End-to-end smoke test verifying `"auto"` detects a non-installed language (e.g. Italian)
+  /// and downloads its pack on demand for both `transcribe_pcm_async` and live `AsrSession`.
+  #[tokio::test]
+  #[ignore]
+  async fn live_auto_detect_downloads_pack_on_demand() {
+    let wav_path =
+      std::env::var("STITCH_ASR_AUTO_WAV").expect("set STITCH_ASR_AUTO_WAV to a non-English WAV");
+    let expected_lang = std::env::var("STITCH_ASR_AUTO_LANG").unwrap_or_else(|_| "it".to_owned());
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(AsrStore::new(dir.path().to_path_buf()));
+
+    // Start with ONLY default "auto" setup (VAD + tinylid + en-ru-uk).
+    store.prepare("auto", None).await.unwrap();
+    assert!(!store.is_installed(&expected_lang));
+
+    let bytes = fs::read(&wav_path).unwrap();
+    let (samples, sr) = decode_wav_pcm16(&bytes).unwrap();
+    let pcm = resample_linear(&samples, sr, SAMPLE_RATE);
+
+    // 1. Offline/voice-note async path must auto-detect and download the pack on demand.
+    let res = store
+      .transcribe_pcm_async(&pcm, Some("auto"), Some("Stitch"), None)
+      .await
+      .unwrap();
+    println!(
+      "auto transcribe_pcm_async({}, p={:?}): {:?}",
+      res.language, res.language_prob, res.text
+    );
+    assert_eq!(res.language, expected_lang);
+    assert!(store.is_installed(&expected_lang));
+    assert!(!res.text.is_empty());
+
+    // 2. Remove the pack and verify live streaming AsrSession also downloads it in background.
+    let pack = resolve_language(&expected_lang).unwrap().pack.file;
+    assert!(store.remove_pack(pack).unwrap());
+    assert!(!store.is_installed(&expected_lang));
+
+    let session = store
+      .start_session(SessionConfig {
+        lang: "auto".to_owned(),
+        fallback_lang: "en".to_owned(),
+        context_title: Some("Stitch".to_owned()),
+        ..Default::default()
+      })
+      .unwrap();
+    let mut events = Vec::new();
+    for chunk in pcm.chunks(2048) {
+      events.extend(session.push(chunk.to_vec()));
+      // Give the background download thread realistic wall-clock time as live audio arrives.
+      tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    // Feed brief trailing silence so background download from Hugging Face can complete and replay.
+    let silence = vec![0.0f32; 2048];
+    for _ in 0..180 {
+      let evs = session.push(silence.clone());
+      let switched = evs
+        .iter()
+        .any(|e| matches!(e, AsrEvent::Language { code, .. } if code == &expected_lang));
+      events.extend(evs);
+      if switched {
+        break;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    events.extend(session.finish());
+    println!("live auto stream events: {}", events.len());
+    for e in &events {
+      println!("  {e:?}");
+    }
+    assert!(
+      events
+        .iter()
+        .any(|e| matches!(e, AsrEvent::Language { code, .. } if code == &expected_lang)),
+      "expected AsrEvent::Language({expected_lang}) during live auto session"
+    );
+    assert!(store.is_installed(&expected_lang));
   }
 }

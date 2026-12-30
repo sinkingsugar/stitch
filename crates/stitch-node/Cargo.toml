@@ -91,11 +91,13 @@ rustix = { version = "1.1.5", features = ["fs"] }
 # The Linux guest plugin's SDK, from its npm tarball (`guest::plugin`).
 tar = { version = "0.4", default-features = false }
 
-# keyring 4 selects the old Secret Service store (zbus 5) even in the
-# cross-platform lockfile. Use the same native stores directly.
+# On-device TinyASR model cache for the local web client (`apps::asr`):
+# desktop/server hosts only (Apple mobile apps link `stitch-asr` via `stitch-ffi`).
 [target.'cfg(not(any(target_os = "ios", target_os = "visionos", target_os = "android")))'.dependencies]
 stitch-asr = { version = "0.1.0", path = "../stitch-asr" }
 
+# keyring 4 selects the old Secret Service store (zbus 5) even in the
+# cross-platform lockfile. Use the same native stores directly.
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 

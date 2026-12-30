@@ -364,6 +364,32 @@ fn eq_code(a: &str, b: &str) -> bool {
   })
 }
 
+/// Canonical primary language codes across all 38 packs for `tinylid` auto-detection.
+///
+/// Omits identical-sounding script/spelling variants and regional Arabic sub-dialects so
+/// `tinylid` selects the canonical code cleanly (matching its own recommendation).
+pub fn all_detectable_languages() -> Vec<&'static str> {
+  let mut out = Vec::new();
+  for pack in PACKS {
+    for &code in pack.langs {
+      if code.starts_with("ar-")
+        || code.ends_with("-Deva")
+        || code.starts_with("ja-")
+        || matches!(
+          code,
+          "zh-Hant" | "no-Nynorsk" | "sr_latn" | "uz-Latin-Russian" | "uz-Cyrl"
+        )
+      {
+        continue;
+      }
+      if !out.contains(&code) {
+        out.push(code);
+      }
+    }
+  }
+  out
+}
+
 /// Returns the remote `.gz` download URL for an allowlisted model filename.
 pub fn remote_gz_url(base_url: &str, file: &str) -> Option<String> {
   if !is_allowed_model_file(file) {
@@ -406,5 +432,37 @@ mod tests {
     assert!(is_allowed_model_file("tinylid.bin"));
     assert!(!is_allowed_model_file("../etc/passwd"));
     assert!(!is_allowed_model_file("unknown.tzf"));
+  }
+
+  #[test]
+  fn detectable_languages_cover_catalog_without_duplicate_spellings() {
+    let langs = all_detectable_languages();
+    for expected in [
+      "en",
+      "it",
+      "ja",
+      "fr",
+      "de",
+      "es",
+      "pt",
+      "ru",
+      "zh-Hans",
+      "ko",
+      "ar",
+      "hi",
+      "ku-Kurmanji",
+      "ku-Sorani",
+    ] {
+      assert!(langs.contains(&expected), "missing {expected}");
+    }
+    assert!(!langs.contains(&"ja-Hira"));
+    assert!(!langs.contains(&"ar-EG"));
+    assert!(!langs.contains(&"zh-Hant"));
+    for code in &langs {
+      assert!(
+        resolve_language(code).is_some(),
+        "detectable code {code} failed to resolve"
+      );
+    }
   }
 }
