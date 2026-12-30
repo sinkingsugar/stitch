@@ -1,5 +1,6 @@
 // Threads in the open (design §2.38), what the client keeps of them and how it
-// reads them: `Request::Space`'s `list`, `threads`, `thread`, `open`, `close`.
+// reads them: `Request::Space`'s `list`, `threads`, `thread`, `open`, `answer`,
+// `say`, `close`.
 // The node refuses all of it to a remote browser, so only the local client
 // asks. Nothing is pushed for a space: what is on screen is looked at again.
 import { computed, signal } from "@preact/signals";
@@ -8,8 +9,8 @@ import type { Reply } from "../api/Reply";
 import type { Request } from "../api/Request";
 import { where } from "../remote";
 import {
-  behind, keep, lookFrom, merge, prepend,
-  type Kept, type OpenRead, type OpenThread, type SpaceLine, type Window,
+  MAX_SAY, behind, lookFrom, merge, prepend,
+  type OpenMessage, type OpenRead, type OpenThread, type SpaceLine, type Window,
 } from "./logic";
 
 /** How a request reaches the node (`Api.call`); set by the store. */
@@ -56,8 +57,10 @@ export async function readSpaces(): Promise<void> {
 }
 
 const listing = new Map<string, Promise<void>>();
-/** A space's conversations, one read of it at a time. */
-export function readList(space: string): Promise<void> {
+/** A space's conversations, one read of it at a time. `fresh`: something was
+ * just changed, so a read already on its way will not do. */
+export async function readList(space: string, fresh = false): Promise<void> {
+  if (fresh) await listing.get(space);
   let p = listing.get(space);
   if (!p) {
     p = (async () => {
@@ -77,9 +80,9 @@ export function readList(space: string): Promise<void> {
   return p;
 }
 
-export async function readAll(): Promise<void> {
+export async function readAll(fresh = false): Promise<void> {
   await readSpaces();
-  await Promise.all((spaces.peek() ?? []).map((s) => readList(s.id)));
+  await Promise.all((spaces.peek() ?? []).map((s) => readList(s.id, fresh)));
 }
 
 /** Calls `f` every `ms` while the page is seen, and when it is seen again. */
@@ -96,14 +99,23 @@ export function every(ms: number, f: () => unknown): () => void {
 
 // ---- sharing the user's own ------------------------------------------------
 
-export const kept = signal<Kept[]>(stored("stitch.shares", []));
-const setKept = (k: Kept[]) => { kept.value = k; store("stitch.shares", k); };
+/** The node's answer about one conversation, shown before the next read. */
+function put(space: string, t: OpenThread) {
+  const list = lists.peek()[space] ?? [];
+  lists.value = { ...lists.value, [space]: [t, ...list.filter((x) => x.record !== t.record)] };
+}
 
-/** Opens `thread` to `space`; what was said before stays out unless `history`. */
-export async function share(space: string, thread: string, history: boolean): Promise<void> {
-  const t = await ask<OpenThread>({ open: { space, thread, history, answer: false } });
-  setKept(keep(kept.value, { thread, space, record: t.record, on: true, messages: t.messages }));
-  await readList(space);
+/** Opens `thread` to `space`; what was said before stays out unless `history`,
+ * and teammates' messages start no turn unless `answer`. */
+export async function share(space: string, thread: string, history: boolean, answer: boolean): Promise<void> {
+  put(space, await ask<OpenThread>({ open: { space, thread, history, answer } }));
+  await readList(space, true);
+}
+
+/** Whether teammates' messages start a turn in an open thread. */
+export async function setAnswers(space: string, thread: string, on: boolean): Promise<void> {
+  put(space, await ask<OpenThread>({ answer: { thread, on } }));
+  await readList(space, true);
 }
 
 /** Stops sharing a thread (`ids`: it and its compaction chain's), wherever it is open. */
@@ -114,17 +126,48 @@ export async function stopSharing(ids: string[]): Promise<void> {
     // Stopped already, elsewhere: as good.
     if (!why(e).includes("is not open to a space")) throw e;
   }
-  await Promise.all((spaces.peek() ?? []).map((s) => readList(s.id)));
-  let next = kept.value;
-  const off = (space: string, record: string) => {
-    const messages = lists.peek()[space]?.find((t) => t.record === record)?.messages ?? 0;
-    next = keep(next, { thread: ids[0]!, space, record, on: false, messages });
-  };
-  for (const k of kept.value) if (ids.includes(k.thread)) off(k.space, k.record);
-  for (const [space, list] of Object.entries(lists.peek())) {
-    for (const t of list) if (t.mine && ids.includes(t.mine)) off(space, t.record);
+  lists.value = Object.fromEntries(Object.entries(lists.peek()).map(([space, list]) => [space, list.map((t) =>
+    t.mine && ids.includes(t.mine) && t.sharing ? { ...t, sharing: { ...t.sharing, open: false, held: null } } : t)]));
+  await readAll(true);
+}
+
+// ---- writing in a teammate's -----------------------------------------------
+
+export type Saying = { text: string; sending: boolean; error: string | null };
+const EMPTY: Saying = { text: "", sending: false, error: null };
+/** What is being written in each conversation: kept while another is on
+ * screen, and never carried to it. */
+export const sayings = signal<Record<string, Saying>>({});
+const sayKey = (space: string, record: string) => `${space}/${record}`;
+export const saying = (space: string, record: string): Saying => sayings.value[sayKey(space, record)] ?? EMPTY;
+function setSaying(key: string, s: Saying | null) {
+  const { [key]: _, ...rest } = sayings.peek();
+  sayings.value = s ? { ...rest, [key]: s } : rest;
+}
+export function setDraft(space: string, record: string, text: string) {
+  setSaying(sayKey(space, record), text ? { text, sending: false, error: null } : null);
+}
+export const tooLong = (text: string) => new TextEncoder().encode(text).length > MAX_SAY;
+
+/** Posts the draft of one conversation, once: a failure keeps it, and nothing
+ * is sent again by itself (the node would post it twice). */
+export async function say(space: string, record: string): Promise<boolean> {
+  const key = sayKey(space, record);
+  const now = sayings.peek()[key];
+  if (!now || now.sending || !now.text.trim() || tooLong(now.text)) return false;
+  setSaying(key, { text: now.text, sending: true, error: null });
+  try {
+    await ask<OpenMessage>({ say: { space, thread: record, text: now.text } });
+  } catch (e) {
+    const said = why(e);
+    const unsure = said.startsWith("no answer from the node") || said === "connection closed";
+    setSaying(key, { text: now.text, sending: false, error: unsure ? `It may or may not have been posted (${said}). Look at the conversation before sending it again.` : said });
+    return false;
   }
-  setKept(next);
+  setSaying(key, null);
+  const r = reading.peek();
+  if (r?.space === space && r.record === record) void current?.look();
+  return true;
 }
 
 // ---- reading one -----------------------------------------------------------

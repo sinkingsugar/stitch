@@ -60,7 +60,7 @@ export function HeaderExtras({ t }: { t: ThreadItem }) {
             <div class="scrim" onClick={() => (A.menuOpen.value = false)} />
             <div class="mlist">
               {item("Rename…", () => (A.dialog.value = { k: "rename" }))}
-              {!t.room && Spaces.available.value && item("Share with a space…", () => (A.dialog.value = { k: "share" }))}
+              {!t.room && Spaces.available.value && item("Share with a space…", () => (A.dialog.value = { k: "share", thread: t.id }))}
               {item(t.pinned ? "Unpin" : "Pin", () => void A.pin(t.id, !t.pinned))}
               {t.expires_at
                 ? item("Keep permanently", () => void A.setExpiry(t.id, null))
@@ -255,7 +255,7 @@ export function ActionDialogs() {
       {d && t && d.k === "delete" && <Delete t={t} />}
       {d && t && d.k === "rewind" && <Rewind t={t} d={d} />}
       {d && t && d.k === "tools" && <Tools t={t} />}
-      {d && t && d.k === "share" && <ShareDialog key={t.id} t={t} />}
+      {d && t && d.k === "share" && d.thread === t.id && <ShareDialog key={t.id} t={t} />}
       {d && d.k === "node" && <NodeSettings />}
       {b && <div class="toast">{b}…</div>}
     </>

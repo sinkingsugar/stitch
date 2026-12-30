@@ -2,6 +2,7 @@
 // menu, the per-message actions and the search box. Each uses an existing
 // `Request`: Rename, Pin, Fork (also compact and summarize), ReadOnly, Models
 // and EffectiveModel, Toolset, DeleteThreads, Rewind, Search.
+import { teammate } from "../spaces/logic";
 import { signal } from "@preact/signals";
 import * as S from "../store";
 import type { SearchHit } from "../api/SearchHit";
@@ -19,7 +20,7 @@ export type Dialog =
   | { k: "rewind"; id: string; text: string }
   | { k: "tools" }
   | { k: "node" }
-  | { k: "share" };
+  | { k: "share"; thread: string };
 
 /** Text for the composer to take in place of what it holds (edit & resend). */
 export const edit = signal<{ text: string; files: import("../transcript/blob").Staged[]; scopes?: StagedScope[] } | null>(null);
@@ -327,7 +328,9 @@ export async function copy(text: string) {
 export function markdown(title: string, items: Entry[]): string {
   const out = [`# ${title}`, ""];
   for (const e of items) {
-    if (e.kind === "user") out.push("## You", "", e.text, "");
+    const mate = e.kind === "user" ? teammate(e.from, e.text) : null;
+    if (mate) out.push(`## ${mate.name} (teammate)`, "", mate.text, "");
+    else if (e.kind === "user") out.push("## You", "", e.text, "");
     else if (e.kind === "assistant") out.push("## Assistant", "", e.text, "");
     else if (e.kind === "tool") {
       out.push(`- \`${e.call.replace(/`/g, "'")}\`${e.result && !e.result.ok ? " (failed)" : ""}`);

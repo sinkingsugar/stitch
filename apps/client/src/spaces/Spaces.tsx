@@ -102,8 +102,9 @@ export function SpacesSection() {
   );
 }
 
-function Message({ m }: { m: OpenMessage }) {
-  const html = useMemo(() => renderForeign(m.text), [m.text]);
+/** Another person's words: nothing in them loads by itself or restyles the page. */
+function Words({ text }: { text: string }) {
+  const html = useMemo(() => renderForeign(text), [text]);
   // A link leaves in a tab of its own, never moving this page.
   const follow = (e: MouseEvent) => {
     const a = (e.target as HTMLElement).closest("a");
@@ -112,6 +113,20 @@ function Message({ m }: { m: OpenMessage }) {
     const href = a.getAttribute("href") ?? "";
     if (/^(https?|mailto):/i.test(href)) window.open(href, "_blank", "noopener,noreferrer");
   };
+  return <div class="md" onClick={follow} onAuxClick={follow} dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+/** In the user's own thread: what a teammate wrote there, never as the user's. */
+export function TeammateEntry({ mate }: { mate: { name: string; space: string | null; text: string } }) {
+  return (
+    <div class="msg teammate">
+      <div class="swho"><b>{mate.name}</b><span class="meta">teammate{mate.space ? ` · written in ${mate.space}` : ""}</span></div>
+      <Words text={mate.text} />
+    </div>
+  );
+}
+
+function Message({ m }: { m: OpenMessage }) {
   return (
     <div class={"smsg " + (m.model ? "agent" : "person")}>
       <div class="swho">
@@ -119,7 +134,42 @@ function Message({ m }: { m: OpenMessage }) {
         {m.model && <span class="meta">{m.model}</span>}
         {m.at && <span class="meta" title={new Date(m.at * 1000).toLocaleString()}>{short(iso(m.at))}</span>}
       </div>
-      <div class="md" onClick={follow} onAuxClick={follow} dangerouslySetInnerHTML={{ __html: html }} />
+      <Words text={m.text} />
+    </div>
+  );
+}
+
+/** Writing in a teammate's conversation, under one's own name. */
+function SayBox({ space, record, name, author, onSend }: { space: string; record: string; name: string; author: string; onSend: () => void }) {
+  const s = P.saying(space, record);
+  const long = P.tooLong(s.text);
+  const send = () => {
+    if (long) return;
+    onSend();
+    void P.say(space, record);
+  };
+  return (
+    <div class="composer ssay">
+      {s.error && <div class="sperr" role="alert">{s.error}</div>}
+      {long && <div class="sperr" role="alert">Too long: 60 KB at most.</div>}
+      <div class="sayrow">
+        <textarea
+          rows={2}
+          aria-label={`Write in ${author}’s conversation`}
+          placeholder={`Write to ${author}…`}
+          value={s.text}
+          readOnly={s.sending}
+          onInput={(e) => P.setDraft(space, record, e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+              e.preventDefault();
+              send();
+            }
+          }}
+        />
+        <button class="primary" disabled={s.sending || long || !s.text.trim()} onClick={send}>{s.sending ? "Sending…" : "Send"}</button>
+      </div>
+      <div class="meta">Posted under your name for every member of {name}, and kept there. Whether {author}’s agent answers is {author}’s setting. Text only.</div>
     </div>
   );
 }
@@ -155,7 +205,7 @@ export function SharedView({ space, record }: { space: string; record: string })
       <header>
         <div class="htitle">
           <h1>{t?.title ?? "Shared conversation"}</h1>
-          {t && <div class="meta">{t.mine ? "Yours" : `By ${t.by.name}`} · shared in {name ?? "a space"} · read-only here</div>}
+          {t && <div class="meta">{t.mine ? "Yours" : `By ${t.by.name}`} · shared in {name ?? "a space"} </div>}
         </div>
         <div class="hctl">
           {name && <CopyRef text={reference(name, record)} />}
@@ -174,6 +224,7 @@ export function SharedView({ space, record }: { space: string; record: string })
           {w ? "Not up to date: " : "Could not read it: "}{mine.error} <button class="link" onClick={() => void reader.current?.look()}>Retry</button>
         </div>
       )}
+      {P.available.value && t && !t.mine && <SayBox space={space} record={record} name={name ?? "the space"} author={t.by.name} onSend={() => (stick.current = true)} />}
     </main>
   );
 }

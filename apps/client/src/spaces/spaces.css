@@ -18,14 +18,24 @@ aside .row .sline { padding-left: 26px; }
 .shared > .err { cursor: default; }
 .sharechip { font-size: 11px; padding: 1px 8px; border-radius: 10px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .sharechip.on { color: var(--mint); border-color: var(--mint); }
-.sharechip.unknown { color: var(--apricot); border-color: var(--apricot); }
+.sharechip.held { color: var(--apricot); border-color: var(--apricot); }
 .sharechip.off { color: var(--ink2); }
 .card p { margin: 0; }
 .sstate.on { color: var(--mint); }
-.sstate.unknown { color: var(--apricot); }
+.sstate.held { color: var(--apricot); }
 .sfield { display: flex; align-items: center; gap: 10px; }
 .sfield select { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: var(--panel2); border: 1px solid var(--edge); border-radius: 8px; padding: 6px 8px; }
 .scheck { display: flex; align-items: center; gap: 8px; }
+/* Writing in a teammate's conversation. */
+.composer.ssay { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.composer.ssay > * { width: 100%; max-width: 820px; margin: 0 auto; }
+.ssay .sayrow { display: flex; gap: 8px; align-items: flex-end; }
+.ssay textarea { flex: 1; min-width: 0; resize: vertical; }
+.ssay .sperr { padding: 0; }
+/* A teammate's words in one's own thread: not one's own bubble. */
+.msg.teammate { border: 1px solid var(--edge); border-left: 3px solid var(--apricot); overflow-wrap: anywhere; }
+.msg.teammate .swho { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.msg.teammate .md > :last-child { margin-bottom: 0; }
 @media (max-width: 720px) {
   .shared > header .hctl .sref { width: 100%; }
   .shared > header .hctl .sref code { flex: 1; }

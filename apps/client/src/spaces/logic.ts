@@ -81,37 +81,37 @@ export const behind = (w: Window, read: OpenRead) => w.from + w.messages.length 
 
 // ---- the user's own threads ------------------------------------------------
 
-/** What this browser did: the node has no request that says whether a thread is open. */
-export type Kept = { thread: string; space: string; record: string; on: boolean; messages: number };
-
-export type Sharing =
-  /** Never shared, as far as anything says. */
+/** How a thread of the user's is shared, as the node says (`OpenThread.sharing`). */
+export type Status =
+  /** Nothing read says it was ever shared. */
   | { state: "none" }
-  /** Shared from this browser and not stopped here (a terminal may have). */
-  | { state: "on"; space: string; record: string }
-  /** Stopped from this browser, and nothing was added since. */
-  | { state: "off"; space: string; record: string }
-  /** A shared copy exists; whether it still goes on is not known. */
-  | { state: "unknown"; space: string; record: string };
+  | { state: "on"; space: string; record: string; answers: boolean; held: string | null }
+  | { state: "off"; space: string; record: string };
 
 /** `ids`: the thread's and its compaction chain's. `lists`: each space's conversations, by space ID. */
-export function sharing(ids: string[], kept: Kept[], lists: Record<string, OpenThread[]>): Sharing {
-  const ours = kept.filter((k) => ids.includes(k.thread));
-  const on = ours.find((k) => k.on);
-  if (on) return { state: "on", space: on.space, record: on.record };
+export function status(ids: string[], lists: Record<string, OpenThread[]>): Status {
+  let off: Status = { state: "none" };
   for (const [space, list] of Object.entries(lists)) {
     for (const t of list) {
-      if (!t.mine || !ids.includes(t.mine)) continue;
-      const off = ours.find((k) => k.space === space && k.record === t.record);
-      // Grown since it was stopped here: opened again elsewhere.
-      if (!off || t.messages > off.messages) return { state: "unknown", space, record: t.record };
+      if (!t.mine || !ids.includes(t.mine) || !t.sharing) continue;
+      if (t.sharing.open) return { state: "on", space, record: t.record, answers: t.sharing.answers, held: t.sharing.held };
+      off = { state: "off", space, record: t.record };
     }
   }
-  const off = ours[ours.length - 1];
-  return off ? { state: "off", space: off.space, record: off.record } : { state: "none" };
+  return off;
 }
 
-/** `Kept`, with this entry in place of an earlier one for the same record. */
-export function keep(kept: Kept[], k: Kept): Kept[] {
-  return [...kept.filter((x) => !(x.space === k.space && x.record === k.record)), k].slice(-200);
+// ---- teammates' words in one's own thread ----------------------------------
+
+/** A message a teammate (or their agent) wrote into the user's open thread: the
+ * node marks who (`from`: `teammate:<record>:<name>`) and puts a line for the
+ * agent above their words, which is not shown here. */
+export function teammate(from: string | null | undefined, text: string): { name: string; space: string | null; text: string } | null {
+  const who = /^teammate:[0-9a-f]+:(.*)$/.exec(from ?? "");
+  if (!who) return null;
+  const head = /^\[Stitch: [^\n]*? wrote this in the space "([^\n]*)", which this thread is open to\. [^\n]*\]\n/.exec(text);
+  return { name: who[1]!, space: head?.[1] ?? null, text: head ? text.slice(head[0].length) : text };
 }
+
+/** The most a message written in a space may be, in bytes (the node refuses more). */
+export const MAX_SAY = 60 << 10;

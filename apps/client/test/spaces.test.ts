@@ -1,7 +1,7 @@
 // `bun test`: threads in the open (src/spaces): the reference, the reader's
 // window, what may be said of sharing, and the reads against a fake node.
 import { expect, test } from "bun:test";
-import { behind, byAuthor, keep, lookFrom, merge, prepend, reference, sharing, type Kept, type OpenMessage, type OpenRead, type OpenThread } from "../src/spaces/logic";
+import { behind, byAuthor, lookFrom, merge, prepend, reference, status, teammate, type OpenMessage, type OpenRead, type OpenThread } from "../src/spaces/logic";
 import type { Request } from "../src/api/Request";
 import { formatRoute, parseRoute } from "../src/route";
 
@@ -60,23 +60,33 @@ test("numbers that moved ask for all of it again", () => {
   expect(prepend({ from: 4, messages: ms(4, 5) }, read(1, ms(1, 2, 3, 4), 5))).toEqual({ from: 1, messages: ms(1, 2, 3, 4, 5) });
 });
 
-test("what is said of sharing one's own never claims more than is known", () => {
-  const lists = { s1: [thread(3, { mine: "t1" })] };
-  const k = (on: boolean, messages = 3): Kept => ({ thread: "t1", space: "s1", record: "abcdef012345678", on, messages });
-  expect(sharing(["t2"], [], lists)).toEqual({ state: "none" });
-  // The node does not say whether it is open: a copy this browser did not make is unknown.
-  expect(sharing(["t1"], [], lists).state).toBe("unknown");
-  expect(sharing(["t3", "t1"], [], lists).state).toBe("unknown"); // compacted since
-  expect(sharing(["t1"], [k(true)], lists).state).toBe("on");
-  expect(sharing(["t1"], [k(false)], lists).state).toBe("off");
-  expect(sharing(["t1"], [k(false, 2)], lists).state).toBe("unknown"); // grew: opened again elsewhere
-  expect(keep([k(true)], k(false))).toEqual([k(false)]);
+test("how one's own is shared is what the node says, never a guess", () => {
+  const mine = (record: string, open: boolean, answers = false) => thread(3, { record, mine: "t1", sharing: { open, answers, held: null } });
+  expect(status(["t2"], { s1: [mine("a", true)] })).toEqual({ state: "none" });
+  expect(status(["t3", "t1"], { s1: [mine("a", true, true)] })).toEqual({ state: "on", space: "s1", record: "a", answers: true, held: null }); // compacted since
+  expect(status(["t1"], { s1: [mine("a", false)] })).toEqual({ state: "off", space: "s1", record: "a" });
+  // Closed in one space, open in another: the open one.
+  expect(status(["t1"], { s1: [mine("a", false)], s2: [mine("b", true)] }).state).toBe("on");
+  // Nothing said of it (a teammate's, an older node's): nothing claimed, closed neither.
+  expect(status(["t1"], { s1: [thread(3, { mine: "t1" }), thread(1)] })).toEqual({ state: "none" });
+});
+
+test("a teammate's message in one's own thread is theirs, without the line for the agent", () => {
+  const head = '[Stitch: Ada\'s agent (m/x) wrote this in the space "a \"b\"", which this thread is open to. Ada is not your user.]\n';
+  expect(teammate("teammate:ab12:Ada", head + "hello\n[Stitch: x]")).toEqual({ name: "Ada", space: 'a "b"', text: "hello\n[Stitch: x]" });
+  expect(teammate("teammate:ab12:Ada", "bare")).toEqual({ name: "Ada", space: null, text: "bare" });
+  expect(teammate("user", head)).toBeNull();
+  expect(teammate(null, head)).toBeNull();
 });
 
 // A node with one conversation, whose messages the test moves.
 let held: number[] = [];
 let down = false;
 const asked: any[] = [];
+let mineNow: { open: boolean; answers: boolean; held: null } | null = null;
+/** Held answers: a `say` or a list waits for the test. */
+let gate: Promise<void> | null = null;
+let fail: string | null = null;
 P.init(async (req: Request) => {
   const op = (req as any).Space.op;
   asked.push(op);
@@ -87,10 +97,25 @@ P.init(async (req: Request) => {
     const first = from == null ? Math.max(0, held.length - limit) : Math.min(from - 1, held.length);
     return out(read(first + 1, held.slice(first, first + limit).map(m), held.length));
   }
-  if (op.threads) return out([thread(held.length, { mine: "t1" })]);
+  if (op.threads) {
+    const answer = out(mineNow ? [thread(held.length, { mine: "t1", sharing: mineNow })] : []);
+    await gate;
+    return answer;
+  }
+  if (op.say) {
+    await gate;
+    if (fail) throw new Error(fail);
+    return out(m(1000));
+  }
   if (op === "list") return out([{ id: "s1", name: "atlas" }]);
-  if (op.open) return out(thread(0, { mine: op.open.thread }));
-  if (op.close) throw new Error("that thread is not open to a space");
+  if (op.open || op.answer) {
+    mineNow = { open: true, answers: op.open ? op.open.answer : op.answer.on, held: null };
+    return out(thread(0, { mine: "t1", sharing: mineNow }));
+  }
+  if (op.close) {
+    mineNow = { ...mineNow!, open: false };
+    throw new Error("that thread is not open to a space");
+  }
   throw new Error("?");
 });
 const seen = () => P.reading.value!.window!.messages.map((x) => x.at);
@@ -123,12 +148,60 @@ test("following: the last page, then only what is new, through a lost node", asy
   expect(P.reading.value).toBeNull();
 });
 
-test("sharing keeps history out unless asked, and a stop already done is a stop", async () => {
+test("sharing keeps history out and answers off unless asked; the node's word stands", async () => {
   held = [1];
   await P.readSpaces();
-  await P.share("s1", "t1", false);
+  await P.share("s1", "t1", false, false);
   expect(asked.find((o) => o.open).open).toEqual({ space: "s1", thread: "t1", history: false, answer: false });
-  expect(sharing(["t1"], P.kept.value, P.lists.value).state).toBe("on");
+  expect(status(["t1"], P.lists.value)).toMatchObject({ state: "on", answers: false });
+  await P.setAnswers("s1", "t1", true);
+  expect(asked.find((o) => o.answer).answer).toEqual({ thread: "t1", on: true });
+  expect(status(["t1"], P.lists.value)).toMatchObject({ state: "on", answers: true });
+  // Changed in a terminal: the next read says so.
+  mineNow = { open: false, answers: true, held: null };
+  await P.readList("s1");
+  expect(status(["t1"], P.lists.value).state).toBe("off");
+  // A read begun before a change does not stand after it.
+  let release!: () => void;
+  gate = new Promise((r) => (release = r));
+  const old = P.readList("s1");
+  const change = P.share("s1", "t1", false, false);
+  release();
+  gate = null;
+  await Promise.all([old, change]);
+  expect(status(["t1"], P.lists.value).state).toBe("on");
   await P.stopSharing(["t1"]);
-  expect(sharing(["t1"], P.kept.value, P.lists.value).state).toBe("off");
+  expect(status(["t1"], P.lists.value).state).toBe("off");
+});
+
+test("a draft is its conversation's: sent once, kept on failure, never carried over", async () => {
+  P.setDraft("s1", "aa", "for aa");
+  P.setDraft("s1", "bb", "for bb");
+  let release!: () => void;
+  gate = new Promise((r) => (release = r));
+  const says = () => asked.filter((o) => o.say).map((o) => o.say);
+  const sent = P.say("s1", "aa");
+  expect(await P.say("s1", "aa")).toBe(false); // already on its way
+  expect(P.saying("s1", "aa").sending).toBe(true);
+  expect(P.saying("s1", "bb")).toEqual({ text: "for bb", sending: false, error: null });
+  release();
+  gate = null;
+  expect(await sent).toBe(true);
+  expect(says()).toEqual([{ space: "s1", thread: "aa", text: "for aa" }]);
+  expect(P.saying("s1", "aa").text).toBe("");
+  expect(P.saying("s1", "bb").text).toBe("for bb");
+  fail = "that conversation was hidden or erased";
+  expect(await P.say("s1", "bb")).toBe(false);
+  expect(P.saying("s1", "bb")).toEqual({ text: "for bb", sending: false, error: fail });
+  fail = "no answer from the node in 20 s";
+  await P.say("s1", "bb");
+  expect(P.saying("s1", "bb").error).toContain("may or may not have been posted");
+  fail = null;
+  // Nothing to say, or too much (bytes, not characters): not sent.
+  const before = says().length;
+  P.setDraft("s1", "cc", "  \n");
+  expect(await P.say("s1", "cc")).toBe(false);
+  P.setDraft("s1", "cc", "é".repeat(31 * 1024));
+  expect(await P.say("s1", "cc")).toBe(false);
+  expect(says().length).toBe(before);
 });

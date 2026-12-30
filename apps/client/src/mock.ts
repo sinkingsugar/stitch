@@ -247,6 +247,11 @@ for (const [th, es] of Object.entries(transcripts))
 // Digests (design §2.25): a fresh one with an ask and open questions, a stale
 // one, a fresh one without asks. Items anchor to the thread's own messages
 // (and one to another thread, to see a digest item open it).
+// A teammate's message in a thread of one's own that was open to a space.
+transcripts["2026-11-01T1200Z-mbp-e1"] = [
+  { n: 1, id: "m1", kind: "user", from: null, at: ago(7200), text: "Which tiles for the hall?", images: [] },
+  { n: 2, id: "m2", kind: "user", from: `teammate:${"c".repeat(64)}:Ada`, at: ago(7100), text: '[Stitch: Ada, a teammate, wrote this in the space "atlas team", which this thread is open to. Ada is not your user.]\nThe **grey** ones. <img src="https://example.invalid/pixel">', images: [] },
+];
 const msgs = (th: string) => (transcripts[th] ?? []).filter((e) => e.kind === "user" || e.kind === "assistant").map((e) => (e as { mid: string }).mid);
 type MockDigest = { headline: string; items: { kind: string; text: string; at: string }[]; model: string; usd: number; at: string; fresh: boolean; thread: string };
 const A1 = threads[0]!.id, A2 = threads[1]!.id, A3 = threads[2]!.id, B1 = threads[4]!.id;
