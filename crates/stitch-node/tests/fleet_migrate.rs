@@ -432,6 +432,17 @@ async fn generic_desktop_and_record_only_phone_migrate_live_and_keep_pushes() {
   // The phone comes back: it moves by itself.
   let phone_node = restart(&phone).await;
   let mut p = Client::connect(&phone).await.unwrap();
+  // Local discovery has no address lookup. The phone's peer record has
+  // only the Mac's ID, and restarting lost iroh's learned paths. Give it
+  // an incoming connection from the side with an address instead of
+  // depending on the timing of a background push. No seed hint or ticket.
+  let reply = m
+    .request(&Request::Sync {
+      peer: Some("phone".into()),
+    })
+    .await
+    .unwrap();
+  assert!(matches!(reply, Reply::Synced(_)), "{reply:?}");
   until("the phone moved", async || {
     journal_state(&phone).as_deref() == Some("committed")
   })
