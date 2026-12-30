@@ -13,7 +13,9 @@ use ring::{
   rand::{SecureRandom, SystemRandom},
 };
 use serde::Deserialize;
+use serde_json::Value;
 use serde_json::json;
+use std::io::Read;
 use std::{
   collections::HashSet,
   convert::Infallible,
@@ -22,6 +24,8 @@ use std::{
   time::{Duration, Instant},
 };
 use stitch_ffi::DashboardSnapshot;
+use stitch_records::{Event, Part, RecordId, Role, Segment};
+use stitch_store::Index;
 use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
 use uuid::Uuid;
 
@@ -73,12 +77,25 @@ fn open<'a>(key: &LessSafeKey, aad: &[u8], data: &'a mut [u8]) -> Option<&'a [u8
   )
 }
 
+#[path = "light/tail.rs"]
+mod tail;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pull {
   id: String,
   at: i64,
+  #[serde(default, deserialize_with = "handle")]
+  thread: Option<String>,
 }
+fn handle<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+  String::deserialize(d).map(Some)
+}
+#[derive(Default)]
+struct Threads {
+  offers: Mutex<tail::Offers>,
+  cache: Mutex<Option<(Instant, Value)>>,
+}
+
 struct Trial {
   index: PathBuf,
   node: String,
@@ -86,19 +103,22 @@ struct Trial {
   expires: i64,
   seen: Mutex<HashSet<Uuid>>,
   reader: Arc<Semaphore>,
+  tail_reader: Arc<Semaphore>,
+  threads: Option<Threads>,
 }
 impl Trial {
-  fn authenticate(&self, data: &mut [u8], time: i64) -> Option<String> {
-    let Pull { id, at } = serde_json::from_slice(open(&self.key, REQUEST, data)?).ok()?;
+  fn authenticate(&self, data: &mut [u8], time: i64) -> Option<Pull> {
+    let pull: Pull = serde_json::from_slice(open(&self.key, REQUEST, data)?).ok()?;
+    let Pull { ref id, at, .. } = pull;
     if time >= self.expires || at.abs_diff(time) > 90 || id.len() != 36 {
       return None;
     }
-    let uuid = Uuid::parse_str(&id).ok()?;
+    let uuid = Uuid::parse_str(id).ok()?;
     // Never evict an ID under this key, even if the wall clock jumps.
     let mut seen = self.seen.lock().ok()?;
-    (seen.len() < 16384 && seen.insert(uuid)).then_some(id)
+    (seen.len() < 16384 && seen.insert(uuid)).then_some(pull)
   }
-  async fn answer(&self, req: Request<Incoming>) -> Option<Vec<u8>> {
+  async fn answer(self: Arc<Self>, req: Request<Incoming>) -> Option<Vec<u8>> {
     if req.method() != Method::POST || req.uri() != PATH {
       return None;
     }
@@ -108,35 +128,86 @@ impl Trial {
       .ok()?
       .to_bytes()
       .to_vec();
-    let id = self.authenticate(&mut data, now())?;
-    let index = self.index.clone();
+    self.respond(&mut data).await
+  }
+  async fn respond(self: &Arc<Self>, data: &mut [u8]) -> Option<Vec<u8>> {
+    let Pull { id, thread, .. } = self.authenticate(data, now())?;
+    let reader = if thread.is_some() {
+      self.threads.as_ref()?;
+      &self.tail_reader
+    } else {
+      &self.reader
+    };
     // A disconnect or HTTP timeout must not free a still-busy worker slot.
-    let permit = self.reader.clone().try_acquire_owned().ok()?;
-    let snapshot = tokio::task::spawn_blocking(move || {
+    let permit = reader.clone().acquire_owned().await.ok()?;
+    let trial = self.clone();
+    let mut reply = tokio::task::spawn_blocking(move || {
       let _permit = permit;
-      DashboardSnapshot::from_index(&index)
+      if now() >= trial.expires {
+        return None;
+      }
+      if let Some(token) = thread {
+        let id = trial
+          .threads
+          .as_ref()?
+          .offers
+          .lock()
+          .ok()?
+          .resolve(&token)?;
+        let messages = tail::read(&trial.index, &id)?;
+        Some(json!({"thread":token,"messages":messages}))
+      } else {
+        trial.dashboard()
+      }
     })
     .await
-    .ok()?
-    .ok()?;
-    let cards: Vec<_> = snapshot
-      .cards
-      .into_iter()
-      .map(|card| {
-        json!({
-          "lane": card.lane,
-          "title": short(&card.title),
-          "subtitle": short(&card.subtitle),
-          "at": card.at
-        })
-      })
-      .collect();
+    .ok()??;
     let at = now();
     if at >= self.expires {
       return None;
     }
-    let reply = json!({"id":id,"at":at,"node":self.node,"cards":cards});
+    reply["id"] = json!(id);
+    reply["at"] = json!(at);
+    reply["node"] = json!(self.node);
     seal(&self.key, RESPONSE, serde_json::to_vec(&reply).ok()?)
+  }
+  fn dashboard(&self) -> Option<Value> {
+    if let Some(t) = &self.threads
+      && let Some((start, v)) = &*t.cache.lock().ok()?
+      && start.elapsed() < Duration::from_secs(5)
+    {
+      return Some(v.clone());
+    }
+    let sampled = now();
+    let snapshot = DashboardSnapshot::from_index(&self.index).ok()?;
+    let index = self
+      .threads
+      .as_ref()
+      .map(|_| Index::snapshot(&self.index))
+      .transpose()
+      .ok()?;
+    let mut cards = Vec::new();
+    for card in snapshot.cards {
+      let mut row = json!({"lane":card.lane,"title":short(&card.title),"subtitle":short(&card.subtitle),"at":card.at});
+      if let (Some(t), Some(ix)) = (&self.threads, &index) {
+        row["pinned"] = json!(card.pinned);
+        if let Some(id) = card.thread.and_then(|s| s.parse().ok())
+          && tail::visible(ix, &id).is_some()
+        {
+          if card.question.is_some() {
+            row["pinned"] = json!(ix.lineage_pinned(&id));
+          }
+          row["thread"] = json!(t.offers.lock().ok()?.offer(id)?);
+        }
+      }
+      cards.push(row);
+    }
+    let mut reply = json!({"cards":cards});
+    if let Some(t) = &self.threads {
+      reply["sampledAt"] = json!(sampled);
+      *t.cache.lock().ok()? = Some((Instant::now(), reply.clone()));
+    }
+    Some(reply)
   }
 }
 fn short(text: &str) -> String {
@@ -199,8 +270,10 @@ fn write_grant(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), &'static str> {
   let args: Vec<_> = std::env::args_os().collect();
-  let [_, index, node, origin, file] = args.as_slice() else {
-    return Err("usage: light INDEX_PATH NODE_LABEL HTTPS_ORIGIN NEW_GRANT_FILE");
+  let threads = args.len() == 6 && args[5] == "--threads";
+  let port = if threads { 39762 } else { 39761 };
+  let [_, index, node, origin, file] = &args[..args.len() - usize::from(threads)] else {
+    return Err("usage: light INDEX_PATH NODE_LABEL HTTPS_ORIGIN NEW_GRANT_FILE [--threads]");
   };
   let url = origin
     .to_str()
@@ -215,7 +288,7 @@ async fn main() -> Result<(), &'static str> {
   if !index.is_file() || stitch_store::Index::snapshot(&index).is_err() {
     return Err("expected existing readable index");
   }
-  let listener = TcpListener::bind("127.0.0.1:39761")
+  let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
     .await
     .map_err(|_| "cannot bind trial port")?;
   let start = Instant::now();
@@ -223,7 +296,10 @@ async fn main() -> Result<(), &'static str> {
   let bytes = random::<32>().ok_or("random source failed")?;
   let key =
     LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &bytes).map_err(|_| "key setup failed")?);
-  let grant = json!({"url":url,"key":STANDARD.encode(bytes),"expires":expires,"node":node});
+  let mut grant = json!({"url":url,"key":STANDARD.encode(bytes),"expires":expires,"node":node});
+  if threads {
+    grant["threads"] = json!(true);
+  }
   write_grant(file.as_ref(), grant.to_string().as_bytes())
     .map_err(|_| "cannot create private grant file")?;
   let trial = Arc::new(Trial {
@@ -233,8 +309,10 @@ async fn main() -> Result<(), &'static str> {
     expires,
     seen: Mutex::default(),
     reader: Arc::new(Semaphore::new(1)),
+    tail_reader: Arc::new(Semaphore::new(1)),
+    threads: threads.then(Threads::default),
   });
-  eprintln!("Light dashboard listening on 127.0.0.1:39761 for four hours");
+  eprintln!("Light dashboard listening on 127.0.0.1:{port} for four hours");
   match timeout(LIFE.saturating_sub(start.elapsed()), serve(listener, trial)).await {
     Ok(_) => Err("listener stopped"),
     Err(_) => Ok(()),
@@ -254,6 +332,8 @@ mod tests {
       expires: 200,
       seen: Mutex::default(),
       reader: Arc::new(Semaphore::new(1)),
+      tail_reader: Arc::new(Semaphore::new(1)),
+      threads: None,
     };
     let id = "ABCDEF00-0000-4000-8000-000000000001";
     let pull = |id: &str, at: i64, aad: &[u8]| {
@@ -279,13 +359,150 @@ mod tests {
     assert!(t.authenticate(&mut tampered, 100).is_none());
     assert!(t.authenticate(&mut pull(id, 200, REQUEST), 200).is_none());
     assert_eq!(
-      t.authenticate(&mut pull(id, 10, REQUEST), 100).as_deref(),
+      t.authenticate(&mut pull(id, 10, REQUEST), 100)
+        .map(|p| p.id)
+        .as_deref(),
       Some(id)
     );
     assert!(
       t.authenticate(&mut pull(&id.to_lowercase(), 100, REQUEST), 100)
         .is_none()
     );
+  }
+
+  #[tokio::test]
+  async fn only_recent_grant_offers_read_visible_sealed_text() {
+    use stitch_records::{Msg, ToolResult};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.sqlite");
+    drop(Index::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let at = jiff::Timestamp::now();
+    let node = "sample".parse().unwrap();
+    let thread = RecordId::random(at, &node);
+    let id = RecordId::random(at, &node);
+    let mut s = Segment::new(id.clone(), thread.clone(), at, node, None);
+    for i in 0..15 {
+      let (role, from, text) = match i {
+        11 => (Role::Assistant, None, "🦀".repeat(1300)),
+        12 => (Role::System, None, "secret".into()),
+        13 => (Role::User, Some("tool".into()), "secret".into()),
+        14 => (Role::User, Some("stitch".into()), "secret".into()),
+        _ => (
+          Role::User,
+          Some("user@sample".into()),
+          format!("message {i}"),
+        ),
+      };
+      s.events.push(Event::Msg(Msg {
+        id: format!("m{i}"),
+        at,
+        role,
+        from,
+        model: None,
+        parts: vec![
+          Part::Text { text },
+          Part::Context {
+            context: "secret".into(),
+          },
+        ],
+        native: Some(json!({"reasoning":"secret"})),
+      }));
+    }
+    s.events.push(Event::ToolResult(ToolResult {
+      id: "c".into(),
+      at,
+      ok: true,
+      output: json!("secret"),
+    }));
+    let folder = dir.path().join("threads").join(thread.as_str());
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join(format!("{id}.jsonl"));
+    std::fs::write(&file, s.to_text()).unwrap();
+    db.execute(
+      "INSERT INTO roots(repo,dir) VALUES('sample',?1)",
+      [dir.path().to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+      "INSERT INTO records VALUES(?1,'sample','','thread',0,'sample',1,NULL,'title','{}')",
+      [thread.as_str()],
+    )
+    .unwrap();
+    db.execute(
+      "INSERT INTO segments VALUES(?1,'sample','',?2,NULL,0,'sample',NULL)",
+      [id.as_str(), thread.as_str()],
+    )
+    .unwrap();
+    let trial = |threads: bool| {
+      Arc::new(Trial {
+        key: LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &random::<32>().unwrap()).unwrap()),
+        index: path.clone(),
+        node: "sample".into(),
+        expires: now() + 120,
+        seen: Mutex::default(),
+        reader: Arc::new(Semaphore::new(1)),
+        tail_reader: Arc::new(Semaphore::new(1)),
+        threads: threads.then(Threads::default),
+      })
+    };
+    let t = trial(true);
+    let board = t.dashboard().unwrap();
+    let token = board["cards"][0]["thread"].as_str().unwrap();
+    assert_ne!(token, thread.as_str());
+    assert_eq!(board["cards"][0]["pinned"], false);
+    assert!(board["sampledAt"].is_i64());
+    let pull = |t: &Trial, n: u32, handle: Option<&str>| {
+      let mut v = json!({"id":format!("abcdef00-0000-4000-8000-{n:012}"),"at":now()});
+      if let Some(h) = handle {
+        v["thread"] = json!(h);
+      }
+      seal(&t.key, REQUEST, v.to_string().into_bytes()).unwrap()
+    };
+    for other in [trial(false), trial(true)] {
+      let other_board = other.dashboard().unwrap();
+      assert_ne!(other_board["cards"][0]["thread"], token);
+      if other.threads.is_none() {
+        assert!(other_board["cards"][0].get("thread").is_none());
+      }
+      assert!(
+        other
+          .respond(&mut pull(&other, 1, Some(token)))
+          .await
+          .is_none()
+      );
+    }
+    assert!(
+      t.respond(&mut pull(&t, 1, Some(thread.as_str())))
+        .await
+        .is_none()
+    );
+    let mut a = pull(&t, 2, None);
+    let mut b = pull(&t, 3, Some(token));
+    let mut replay = b.clone();
+    let (a, b) = tokio::join!(t.respond(&mut a), t.respond(&mut b));
+    let decode = |mut data: Vec<u8>| {
+      serde_json::from_slice::<Value>(open(&t.key, RESPONSE, &mut data).unwrap()).unwrap()
+    };
+    assert_eq!(decode(a.unwrap())["cards"], board["cards"]);
+    let reply = decode(b.unwrap());
+    assert_eq!(reply["thread"], token);
+    assert!(!reply.to_string().contains("secret"));
+    let messages = reply["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 10);
+    assert_eq!(messages[0], json!({"role":"user","text":"message 2"}));
+    assert_eq!(
+      messages[9],
+      json!({"role":"assistant","text":"🦀".repeat(1200)})
+    );
+    assert!(t.respond(&mut replay).await.is_none());
+    assert!(t.respond(&mut pull(&t, 3, None)).await.is_none());
+    s.header.thread = id;
+    std::fs::write(&file, s.to_text()).unwrap();
+    assert!(t.respond(&mut pull(&t, 4, Some(token))).await.is_none());
+    db.execute("DELETE FROM records", []).unwrap();
+    assert_eq!(t.dashboard().unwrap(), board);
+    assert!(t.respond(&mut pull(&t, 5, Some(token))).await.is_none());
   }
 
   #[test]
