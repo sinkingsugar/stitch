@@ -93,6 +93,9 @@ tar = { version = "0.4", default-features = false }
 
 # keyring 4 selects the old Secret Service store (zbus 5) even in the
 # cross-platform lockfile. Use the same native stores directly.
+[target.'cfg(not(any(target_os = "ios", target_os = "visionos", target_os = "android")))'.dependencies]
+stitch-asr = { version = "0.1.0", path = "../stitch-asr" }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 

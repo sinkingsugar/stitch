@@ -29,6 +29,7 @@ import { RecalledChips } from "./transcript/RecalledChips";
 import { chipsOf } from "./scopes";
 import { ScreenModal } from "./screen/ScreenModal";
 import { desktopHandoffOf, openScreen } from "./screen/state";
+import { CallOverlay, openCall } from "./asr/CallOverlay";
 import { alwaysTitle, grantOf } from "./approval";
 import { Decline } from "./Decline";
 import * as O from "./transcript/outbox";
@@ -417,6 +418,7 @@ function ThreadView() {
         <div class="hctl">
           <span class="meta">{t.place} · {t.node} · {t.state}{t.cost != null ? ` · $${t.cost.toFixed(2)}` : ""}{contextSaid(t) && <> · <span class={overWindow(t) ? "over" : undefined} title="Its conversation's size now (an estimate) / its model's context window">{contextSaid(t)}</span></>}</span>
           <RunsOn t={t} />
+          <button title="Start on-device voice call (TinyASR)" onClick={() => openCall()}>Call</button>
           <button title={`Open live remote screen on ${t.node}`} onClick={() => openScreen({ node: t.node, thread: t.id })}>Screen</button>
           {(t.state === "working" || S.turn.value || S.turnStatus.value?.running || S.room.value?.running) && <button class="danger" title={S.room.value ? "Stop the room's round: every participant speaking now" : undefined} onClick={() => void S.cancel()}>{S.room.value ? "Stop round" : "Cancel"}</button>}
           <HeaderExtras t={t} />
@@ -500,6 +502,7 @@ export function App() {
       <ActionDialogs />
       <NewRoomDialog />
       <ScreenModal />
+      <CallOverlay />
     </>
   );
 }

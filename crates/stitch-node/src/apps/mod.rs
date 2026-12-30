@@ -38,6 +38,8 @@ use crate::tools::ToolOutcome;
 use crate::{Error, Result};
 
 #[cfg(not(mobile))]
+pub(crate) mod asr;
+#[cfg(not(mobile))]
 pub(crate) mod blob;
 
 /// A file name for a header or a record: no path, no control characters

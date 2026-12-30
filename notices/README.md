@@ -56,8 +56,19 @@ version).
   and **iphone-control** (github.com/Derrors/iphone-control), both MIT: which
   parts, and the license, are in
   [its NOTICE.md](../crates/stitch-phone/NOTICE.md).
+- `crates/stitch-asr/vendor/tinyasr` vendors **tinyasr**
+  (github.com/dkaraush/tinyasr, commit `c2e03f26442ab2e4b9e14c3919a85eede2f86d84`),
+  Apache-2.0 (license text in `crates/stitch-asr/vendor/tinyasr/LICENSE`), also
+  compiled to `apps/client/src/asr/tinyasr.wasm` for on-device browser speech
+  recognition.
 
 ### Downloaded at run time
+
+- **TinyASR quantized models** (`TelegramMessenger/TinyASR` on Hugging Face),
+  downloaded on demand by the node, Apple app, or web client when voice calls or
+  dictation are used, not shipped with Stitch: Apache-2.0 (trained primarily on
+  YODAS v3, CC BY 3.0), with Silero VAD (`silero_vad.onnx`) under the MIT
+  license.
 
 - **EmbeddingGemma 2** (`ggml-org/embeddinggemma-2-GGUF` on Hugging Face,
   the GGUF of `google/embeddinggemma-2`), the embedding model of memory,

@@ -7809,6 +7809,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "stitch-asr"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "futures-util",
+ "reqwest",
+ "rustls",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tinyasr",
+ "tokio",
+]
+
+[[package]]
 name = "stitch-cli"
 version = "0.1.0"
 dependencies = [
@@ -7874,6 +7889,7 @@ version = "0.1.0"
 dependencies = [
  "jiff",
  "serde_json",
+ "stitch-asr",
  "stitch-memory",
  "stitch-net",
  "stitch-node",
@@ -8014,6 +8030,7 @@ dependencies = [
  "sha2 0.11.1",
  "similar",
  "stitch-antigravity",
+ "stitch-asr",
  "stitch-client",
  "stitch-llama",
  "stitch-local",
@@ -8547,6 +8564,10 @@ dependencies = [
  "num-conv",
  "time-core",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"
