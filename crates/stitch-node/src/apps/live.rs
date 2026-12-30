@@ -354,6 +354,8 @@ pub(crate) fn threads(
     crate::weave::listed(s, thread, all)
   };
   let mut placed: std::collections::HashMap<RecordId, Place> = std::collections::HashMap::new();
+  let all_places = s.places();
+  let mut place_records = Arc::new(Vec::new());
   if every {
     // The user's own client: every conversation and thread, the latest
     // activity first (deleted ones left out), a compaction chain as one
@@ -362,8 +364,9 @@ pub(crate) fn threads(
     // once), for the client's sections below.
     let state = s.state();
     let home = state.home().map(|h| h.repo().clone());
-    let known = s.places();
     let index = state.index.lock().expect("index lock");
+    let deleted = index.deleted_threads_shared().unwrap_or_default();
+    place_records = index.records_shared(kinds::PLACE).unwrap_or_default();
     ids.clear();
     // `ids`: these rows alone (the deltas the WebSocket pushes, `feed`),
     // without reading every thread: those deleted, compacted into another
@@ -382,13 +385,16 @@ pub(crate) fn threads(
       None => index.listed_threads().unwrap_or_default(),
     };
     for (r, _) in listed {
-      if index.is_deleted(&r.id).unwrap_or(false) {
+      if deleted.contains(&r.id) {
         continue;
       }
       // As `Node::thread_place`: a thread whose repository is not held
       // here has no place to name (a row says `?`).
       if state.root(&r.repo).is_some() {
-        placed.insert(r.id.clone(), Place::of_thread(&r, home.as_ref(), &known));
+        placed.insert(
+          r.id.clone(),
+          Place::of_thread(&r, home.as_ref(), &all_places),
+        );
       }
       ids.push(r.id);
     }
@@ -432,12 +438,11 @@ pub(crate) fn threads(
   let mut places: Vec<Value> = Vec::new();
   if every {
     let here = s.state().node.to_string();
-    let known = s.places();
     let mut counts: Vec<(String, Option<Place>, usize)> = Vec::new();
     let mut keep = Vec::with_capacity(ids.len());
     for id in &ids {
       let place = placed.get(id);
-      let label = place.map_or_else(|| "?".to_owned(), |p| p.label(&here, &known));
+      let label = place.map_or_else(|| "?".to_owned(), |p| p.label(&here, &all_places));
       match counts.iter_mut().find(|c| c.0 == label) {
         Some(c) => c.2 += 1,
         None => counts.push((label.clone(), place.cloned(), 1)),
@@ -446,11 +451,13 @@ pub(crate) fn threads(
         keep.push(id.clone());
       }
     }
+    let kept = s.context_kept();
+    let recorded_mem_off = crate::placeset::recorded_memory_off(&place_records);
     places = counts
       .into_iter()
       .map(|(place, p, count)| {
         // `memory: false` only when the place's settings say so (§2.9).
-        if p.is_some_and(|p| s.place_memory_off(&p)) {
+        if p.is_some_and(|p| s.place_memory_off_in(&p, &all_places, &recorded_mem_off, &kept)) {
           json!({"place": place, "count": count, "memory": false})
         } else {
           json!({"place": place, "count": count})
@@ -483,7 +490,6 @@ pub(crate) fn threads(
     .into_iter()
     .map(|d| (d.thread.clone(), d))
     .collect();
-  let all_places = s.places();
   if forest {
     // Their transcripts, read at once on a few threads, not one by one.
     let wanted = if status.is_some() || since.is_some() {

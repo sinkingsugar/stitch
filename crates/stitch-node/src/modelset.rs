@@ -191,6 +191,64 @@ pub fn other_routes(
   out
 }
 
+/// How the refusal of a reserved model the user has not confirmed starts:
+/// a client that finds it in an error asks the user, and sends the request
+/// again with their yes (`RoomParticipantSpec::reserved_ok`).
+pub const RESERVED_REFUSAL: &str = "reserved model: ";
+
+/// A reserved model, for a picker to mark (`request`'s `reserved`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Reserved {
+  pub model: String,
+  /// The same model on another provider, unreserved.
+  pub instead: Option<String>,
+  pub note: Option<String>,
+}
+
+impl Reserved {
+  /// What the user is told of it.
+  fn said(&self) -> String {
+    let mut out = format!("{} is reserved in your model settings", self.model);
+    if let Some(m) = &self.instead {
+      out.push_str(&format!("; the same model runs unreserved as {m}"));
+    }
+    if let Some(n) = &self.note {
+      out.push_str(&format!(" (your note: {n})"));
+    }
+    out
+  }
+}
+
+/// `model` as the settings reserve it (`None`: they do not), with the
+/// unreserved route to it among `models`.
+pub fn reservation(
+  settings: &BTreeMap<String, ModelSettings>,
+  models: &[String],
+  model: &str,
+) -> Option<Reserved> {
+  let set = configured(settings, model).filter(|s| s.reserved == Some(true))?;
+  let leaf = |m: &str| m.rsplit('/').next().unwrap_or(m).to_lowercase();
+  let routes = other_routes(settings, models, model);
+  let instead = models
+    .iter()
+    .find(|m| leaf(m) == leaf(model) && routes.iter().any(|p| p == provider_of(m)))
+    .cloned();
+  Some(Reserved {
+    model: model.to_owned(),
+    instead,
+    note: set.note,
+  })
+}
+
+/// The refusal of models the user has not confirmed, all in one.
+pub fn reserved_refusal(reserved: &[Reserved]) -> String {
+  let said: Vec<String> = reserved.iter().map(Reserved::said).collect();
+  format!(
+    "{RESERVED_REFUSAL}{}. Only the user can say to use it.",
+    said.join("; ")
+  )
+}
+
 /// Models a provider lists beyond which `render` shows only those in use.
 const LONG_CATALOG: usize = 100;
 
@@ -1214,6 +1272,19 @@ pub(crate) async fn request(s: &Arc<Shared>, input: Input) -> Result<Vec<String>
       out.extend(chats_lines(&chats, days));
       Ok(out)
     }
+    // The reserved ones among a node's models, a JSON `Reserved` a line,
+    // for a picker to mark.
+    "reserved" => {
+      let (models, _, _) = crate::node::models_of(s, input.node.as_deref()).await?;
+      let settings = settings(s);
+      Ok(
+        models
+          .iter()
+          .filter_map(|m| reservation(&settings, &models, m))
+          .map(|r| serde_json::to_string(&r).unwrap_or_default())
+          .collect(),
+      )
+    }
     // The models a new thread of `role` draws from here (one: no drawing).
     "pool" => {
       let role = input.role.as_deref().unwrap_or("default");
@@ -1820,6 +1891,16 @@ mod tests {
     // With no other route, the name alone asks, as before.
     assert!(other_routes(&settings, &models, "gemini/gemini-4-argon").is_empty());
     assert!(asks_for("try argon", "gemini/gemini-4-argon", &[], &plans));
+    // What the user is told, before they confirm it (a room's participant).
+    let r = reservation(&settings, &models, api).unwrap();
+    assert_eq!(r.instead.as_deref(), Some("antigravity/gemini-4-neon"));
+    let said = reserved_refusal(&[r]);
+    assert!(said.starts_with(RESERVED_REFUSAL), "{said}");
+    assert!(said.contains("antigravity/gemini-4-neon"), "{said}");
+    assert_eq!(
+      reservation(&settings, &models, "antigravity/gemini-4-neon"),
+      None
+    );
     // A reserved other route is no alternative.
     settings.insert(
       "antigravity/*".to_owned(),

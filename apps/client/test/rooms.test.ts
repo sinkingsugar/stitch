@@ -211,8 +211,8 @@ describe("the requests", () => {
       RoomCreate: {
         title: null, place: null, from_thread: "t1",
         participants: [
-          { model: "google/gemini-3-pro", thread: null, name: null, slug: null, node: null, tools: true, read_only: true },
-          { model: "openai/gpt-6-astra", thread: null, name: null, slug: null, node: "mbp", tools: false, read_only: true },
+          { model: "google/gemini-3-pro", thread: null, name: null, slug: null, node: null, tools: true, read_only: true, reserved_ok: false },
+          { model: "openai/gpt-6-astra", thread: null, name: null, slug: null, node: "mbp", tools: false, read_only: true, reserved_ok: false },
         ],
         scopes: [], mode: null, hop_cap: null, budget_usd: null,
       },
@@ -226,8 +226,8 @@ describe("the requests", () => {
       RoomCreate: {
         title: "Council", place: "project:stitch", from_thread: null,
         participants: [
-          { model: null, thread: "t9", name: null, slug: null, node: null, tools: true, read_only: false },
-          { model: "a/b", thread: null, name: null, slug: null, node: null, tools: true, read_only: false },
+          { model: null, thread: "t9", name: null, slug: null, node: null, tools: true, read_only: false, reserved_ok: false },
+          { model: "a/b", thread: null, name: null, slug: null, node: null, tools: true, read_only: false, reserved_ok: false },
         ],
         scopes: [{ kind: "effort", id: "e1" }], mode: "parallel", hop_cap: 0, budget_usd: 2.5,
       },
@@ -237,7 +237,7 @@ describe("the requests", () => {
   test("RoomUpdate: every list present, only what changes set; shown at once", () => {
     expect(L.roomUpdate("room-1", { mute: ["gpt"] })).toEqual({ RoomUpdate: { thread: "room-1", add: [], remove: [], mute: ["gpt"], unmute: [], mode: null, hop_cap: null } });
     expect(L.roomUpdate("room-1", { mode: "parallel", hopCap: 3, add: [L.threadSpec("t7")], remove: ["gpt-2"] })).toEqual({
-      RoomUpdate: { thread: "room-1", add: [{ model: null, thread: "t7", name: null, slug: null, node: null, tools: true, read_only: false }], remove: ["gpt-2"], mute: [], unmute: [], mode: "parallel", hop_cap: 3 },
+      RoomUpdate: { thread: "room-1", add: [{ model: null, thread: "t7", name: null, slug: null, node: null, tools: true, read_only: false, reserved_ok: false }], remove: ["gpt-2"], mute: [], unmute: [], mode: "parallel", hop_cap: 3 },
     });
     const next = L.applyChange(info, { mute: ["opus"], unmute: ["gpt"], remove: ["gpt-2"], mode: "parallel", hopCap: 0 });
     expect(next.participants.map((p) => [p.slug, p.muted])).toEqual([["opus", true], ["gemini", false], ["gpt", false]]);
@@ -251,6 +251,18 @@ describe("the requests", () => {
     expect(L.secondOpinions("anthropic/claude-opus-5-5", models, 3)).toEqual(["openai/gpt-6-astra", "google/gemini-3-pro", "anthropic/claude-sonnet-5-5"]);
     expect(L.secondOpinions("openai/gpt-6-astra", models, 2)).toEqual(["anthropic/claude-opus-5-5", "google/gemini-3-pro"]);
     expect(L.secondOpinions(null, ["anthropic/a"], 2)).toEqual(["anthropic/a"]);
+    // A reserved one is never offered by itself.
+    expect(L.secondOpinions("anthropic/claude-opus-5-5", models, 1, ["openai/gpt-6-astra"])).toEqual(["google/gemini-3-pro"]);
+  });
+
+  test("a reserved model's refusal is a question, and the yes goes with the request", () => {
+    const ask = L.reservedAsk(new Error("reserved model: gemini/x is reserved in your model settings; the same model runs unreserved as antigravity/x. Only the user can say to use it."));
+    expect(ask).toBe("gemini/x is reserved in your model settings; the same model runs unreserved as antigravity/x.\n\nAdd it to the room anyway?");
+    expect(L.reservedAsk(new Error("no such room"))).toBeNull();
+    const made = L.withReserved(L.roomCreate({ models: [{ model: "gemini/x" }] })) as Extract<Request, { RoomCreate: unknown }>;
+    expect(made.RoomCreate.participants.map((p) => [p.model, p.reserved_ok])).toEqual([["gemini/x", true]]);
+    const added = L.withReserved(L.roomUpdate("r", { add: [L.modelSpec({ model: "gemini/x" })] })) as Extract<Request, { RoomUpdate: unknown }>;
+    expect(added.RoomUpdate.add[0]!.reserved_ok).toBe(true);
   });
 
   test("a reply that is no room's is refused", () => {

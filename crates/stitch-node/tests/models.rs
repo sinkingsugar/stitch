@@ -453,6 +453,7 @@ async fn effective_model_resolves_on_the_target_peer_not_local_config() {
         node: Some("nas".into()),
         tools: true,
         read_only: true,
+        reserved_ok: false,
       }],
       scopes: Vec::new(),
       mode: None,

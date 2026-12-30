@@ -4388,6 +4388,59 @@ fn with_folder(draft: Draft, folder: Option<&Value>) -> Result<Draft> {
   Ok(draft.field("folder", toml::Value::Table(t))?)
 }
 
+/// The model a participant is asked on and the node named to run it
+/// (`node`, else `model@node`).
+fn asked_model(spec: &RoomParticipantSpec) -> (&str, Option<String>) {
+  let asked = spec.model.as_deref().unwrap_or("default");
+  let (asked, at) = match asked.rsplit_once('@') {
+    Some((m, n)) if !n.is_empty() && !n.contains('/') => (m, Some(n.to_owned())),
+    _ => (asked, None),
+  };
+  (asked, spec.node.clone().filter(|n| !n.is_empty()).or(at))
+}
+
+/// Refuses participants on models the user's settings reserve (design
+/// §2.7) that they have not confirmed, before anything is written: a
+/// picker lists such a model beside the one meant (an API key's route
+/// beside a plan's), and a room then runs on it turn after turn. The
+/// aliases are the user's own choice, and a thread joins as it is.
+async fn confirmed(
+  s: &Arc<Shared>,
+  place: &crate::place::Place,
+  specs: &[RoomParticipantSpec],
+) -> Result<()> {
+  let settings = crate::modelset::settings(s);
+  let mut found: Vec<crate::modelset::Reserved> = Vec::new();
+  for spec in specs {
+    if spec.reserved_ok || spec.thread.as_deref().is_some_and(|t| !t.is_empty()) {
+      continue;
+    }
+    let (asked, node) = asked_model(spec);
+    if crate::modelset::ALIASES.contains(&asked) {
+      continue;
+    }
+    let here = node.as_deref().is_none_or(|n| n == s.state().node.as_str());
+    let full = if here {
+      crate::modelset::named(s, Some(place), Some(asked)).await
+    } else {
+      asked.to_owned()
+    };
+    if !crate::modelset::reserved(&settings, &full) || found.iter().any(|r| r.model == full) {
+      continue;
+    }
+    // A node that cannot list its models: no other route is told.
+    let models = crate::node::models_of(s, node.as_deref())
+      .await
+      .map(|(m, _, _)| m)
+      .unwrap_or_default();
+    found.extend(crate::modelset::reservation(&settings, &models, &full));
+  }
+  if found.is_empty() {
+    return Ok(());
+  }
+  Err(Error::Config(crate::modelset::reserved_refusal(&found)))
+}
+
 /// A participant as asked: a model (`provider/model`, `default`, `quick`,
 /// with `@node` to run it there) or an existing thread.
 #[allow(clippy::too_many_arguments)]
@@ -4445,12 +4498,7 @@ async fn add_member(
       muted: false,
     });
   }
-  let asked = spec.model.as_deref().unwrap_or("default");
-  let (asked, at) = match asked.rsplit_once('@') {
-    Some((m, n)) if !n.is_empty() && !n.contains('/') => (m, Some(n.to_owned())),
-    _ => (asked, None),
-  };
-  let node = spec.node.clone().filter(|n| !n.is_empty()).or(at);
+  let (asked, node) = asked_model(spec);
   let remote = node.as_deref().filter(|n| *n != s.state().node.as_str());
   // A remote participant with an alias (`default`, `quick`) keeps the alias so
   // it resolves on that node (not against this node's `config.toml`); ask that
@@ -4608,6 +4656,7 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
   }
   let scope = crate::scopes::scoped(s, &targets).await?;
   let (root, place, folder) = place_for(s, from.as_ref(), c.place.as_deref())?;
+  confirmed(s, &place, &c.participants).await?;
   let given = c.title.clone().filter(|t| !t.trim().is_empty());
   let title = given.clone().unwrap_or_else(|| match &from_title {
     Some(t) => format!("{t} · room"),
@@ -4643,6 +4692,7 @@ pub(crate) async fn create(s: &Arc<Shared>, c: Create) -> Result<Value> {
         node: None,
         tools: true,
         read_only: true,
+        reserved_ok: false,
       };
       let mut m = add_member(
         s,
@@ -4975,6 +5025,7 @@ pub(crate) async fn update(s: &Arc<Shared>, room: &RecordId, u: Update) -> Resul
       )));
     }
     let (root, place) = s.thread_place(room)?;
+    confirmed(s, &place, &u.add).await?;
     let folder = s
       .state()
       .index

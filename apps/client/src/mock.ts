@@ -12,6 +12,8 @@ import { addressed } from "./room/logic";
 import { mockSpace } from "./spaces/mock";
 import type { ScopeTarget } from "./api/ScopeTarget";
 
+/** The mock's one reserved model. */
+const mockReserved = "openai/gpt-6-astra";
 const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
 const t = (o: Partial<ThreadItem> & { id: string; title: string }): ThreadItem => ({
   goal: o.title, node: "gamer", started_on: "gamer", place: "stitch", parent: null, parent_title: null, detached: false,
@@ -394,11 +396,13 @@ export class MockConn implements Api {
       if (!info) throw new Error(`${req.RoomInfo.thread} is not a room`);
       return { Lines: [JSON.stringify(info)] };
     } else if (typeof req === "object" && "RoomCreate" in req) {
+      this.refuseReserved(req.RoomCreate.participants);
       return { Lines: [JSON.stringify(this.roomCreate(req.RoomCreate))] };
     } else if (typeof req === "object" && "RoomUpdate" in req) {
       const u = req.RoomUpdate;
       const r = rooms[u.thread];
       if (!r) throw new Error(`${u.thread} is not a room`);
+      this.refuseReserved(u.add);
       r.participants = r.participants
         .filter((p) => !u.remove.includes(p.slug))
         .map((p) => ({ ...p, muted: u.mute.includes(p.slug) ? true : u.unmute.includes(p.slug) ? false : p.muted }));
@@ -501,6 +505,8 @@ export class MockConn implements Api {
         return { Models: { models: ["openai/gpt-6-astra", "anthropic/claude-opus-5-5"], problems: [], default: "openai/gpt-6-astra" } };
       }
       return { Models: { models: ["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5", "openai/gpt-6-astra", "google/gemini-3-pro", "mock/mock"], problems: ["grok: no key"], default: "anthropic/claude-opus-5-5" } };
+    } else if (typeof req === "object" && "ModelSettings" in req && JSON.parse(req.ModelSettings.input).action === "reserved") {
+      return { Lines: [JSON.stringify({ model: mockReserved, instead: null, note: "ask me first" })] };
     } else if (typeof req === "object" && "ModelSettings" in req && (() => { try { return ["pool", "reroll"].includes(JSON.parse(req.ModelSettings.input).action); } catch { return false; } })()) {
       if (JSON.parse(req.ModelSettings.input).action === "reroll") mockPoolAt = (mockPoolAt + 1) % mockPool.length;
       return { Lines: JSON.parse(req.ModelSettings.input).action === "pool" ? [...mockPool] : [mockPool[mockPoolAt]!] };
@@ -589,6 +595,12 @@ export class MockConn implements Api {
   }
   // ---- rooms (design §2.27), as `rooms.rs` answers and streams them.
   private stopped = new Set<string>();
+  /** As the node refuses a reserved model the user has not confirmed. */
+  private refuseReserved(specs: RoomParticipantSpec[]) {
+    if (specs.some((p) => p.model === mockReserved && !p.reserved_ok)) {
+      throw new Error(`reserved model: ${mockReserved} is reserved in your model settings (your note: ask me first). Only the user can say to use it.`);
+    }
+  }
   private participant(room: string, spec: RoomParticipantSpec, taken: RoomParticipant[]): RoomParticipant {
     if (spec.thread) {
       const row = threads.find((x) => x.id === spec.thread);

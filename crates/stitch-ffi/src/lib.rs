@@ -152,7 +152,9 @@ pub struct RoomInfo {
 
 /// A participant to add to a room: a model (`provider/model`, `default`,
 /// `quick`), read-only unless `read_only` is false and without tools when
-/// `tools` is false; or an existing thread, joined as it is.
+/// `tools` is false; or an existing thread, joined as it is. A model the
+/// user reserved is refused unless `reserved_ok`: they
+/// were asked and said yes.
 #[derive(uniffi::Record, Clone, Debug, PartialEq)]
 pub struct ParticipantSpec {
   #[uniffi(default = None)]
@@ -169,6 +171,20 @@ pub struct ParticipantSpec {
   pub tools: bool,
   #[uniffi(default = true)]
   pub read_only: bool,
+  #[uniffi(default = false)]
+  pub reserved_ok: bool,
+}
+
+/// A model the user's settings reserve (design §2.7), for a picker to mark
+/// and to ask about before it joins a room.
+#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+pub struct ReservedModel {
+  /// `provider/model`.
+  pub model: String,
+  /// The same model on another provider, unreserved.
+  pub instead: Option<String>,
+  /// The user's note on it.
+  pub note: Option<String>,
 }
 
 impl ParticipantSpec {
@@ -181,6 +197,7 @@ impl ParticipantSpec {
       node: self.node,
       tools: self.tools,
       read_only: self.read_only,
+      reserved_ok: self.reserved_ok,
     }
   }
 }
@@ -2955,6 +2972,27 @@ impl Stitch {
       }),
       other => Err(StitchError::of(format!("unexpected reply: {other:?}"))),
     }
+  }
+
+  /// The models of `node` (none: this one) the user reserved, for a picker
+  /// to mark.
+  #[uniffi::method(default(node = None))]
+  pub async fn reserved_models(&self, node: Option<String>) -> Result<Vec<ReservedModel>> {
+    let lines = self.model_role("reserved", None, node).await?;
+    Ok(
+      lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| {
+          let text = |k: &str| v[k].as_str().map(str::to_owned);
+          Some(ReservedModel {
+            model: text("model")?,
+            instead: text("instead"),
+            note: text("note"),
+          })
+        })
+        .collect(),
+    )
   }
 
   /// The model used when a chat names none (`provider/model`); it takes

@@ -20,6 +20,7 @@ export function ModelChip({ thread }: { thread: string | null }) {
   const remote = targetNode && here && targetNode !== here ? targetNode : null;
   const [eff, setEff] = useState("");
   const [m, setM] = useState<A.ModelList | null>(() => A.cachedModels(targetNode));
+  const [reserved, setReserved] = useState<A.ReservedModel[]>([]);
   const [open, setOpen] = useState(false);
   const [provider, setProvider] = useState<string | null>(null);
   const [err, setErr] = useState("");
@@ -60,6 +61,13 @@ export function ModelChip({ thread }: { thread: string | null }) {
   useEffect(() => { stillHere.current = rerollable; nowPlace.current = `${remote ?? ""}\n${place ?? ""}`; }, [rerollable, place, remote]);
   useEffect(() => {
     if (!open) return;
+    let live = true;
+    setReserved([]);
+    void A.reservedModels(targetNode).then((x) => { if (live) setReserved(x); });
+    return () => { live = false; };
+  }, [open, targetNode]);
+  useEffect(() => {
+    if (!open) return;
     const hit = A.cachedModels(targetNode);
     if (hit) { setM(hit); setErr(""); return; }
     let live = true;
@@ -82,8 +90,8 @@ export function ModelChip({ thread }: { thread: string | null }) {
     lastGroup.current = null;
     trigger.current?.focus();
   };
-  const row = (v: string | null, label: string, note = "") => (
-    <button key={v ?? "auto"} class={"mi" + (pick === v ? " on" : "")} aria-pressed={pick === v} onClick={() => { A.pickModel(key, v); close(); }}>
+  const row = (v: string | null, label: string, note = "", title?: string) => (
+    <button key={v ?? "auto"} title={title} class={"mi" + (pick === v ? " on" : "")} aria-pressed={pick === v} onClick={() => { A.pickModel(key, v); close(); }}>
       <span aria-hidden="true">{pick === v ? "● " : "○ "}</span>{label}{note && <span class="meta">{note}</span>}
     </button>
   );
@@ -124,7 +132,10 @@ export function ModelChip({ thread }: { thread: string | null }) {
             </> : <>
               <button class="mi modelback" onClick={() => setProvider(null)} aria-label="Back to providers">‹ {provider}</button>
               <hr />
-              {groups.get(provider)?.map((x) => row(x, modelName(x), x === m?.default ? "default" : ""))}
+              {groups.get(provider)?.map((x) => {
+                const held = reserved.find((r) => r.model === x);
+                return row(x, modelName(x), [x === m?.default && "default", held && "reserved"].filter(Boolean).join(" · "), held && A.reservedTitle(held));
+              })}
             </>}
           </div>
         </>

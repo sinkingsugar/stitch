@@ -626,6 +626,8 @@ pub(crate) struct Shared {
   /// SSH: connections, remote sessions' far ends, this device's key
   /// (design §2.20).
   pub(crate) ssh: crate::ssh::Ssh,
+  /// Serialises and coalesces concurrent `weave::after_sync` passes.
+  pub(crate) after_sync: crate::weave::AfterSync,
   /// What the loops running here stream, for other nodes to follow
   /// (design §2.6, §2.7 "Continue on another node").
   pub(crate) live: crate::live::Live,
@@ -1824,6 +1826,22 @@ impl Shared {
     self.place_files(place).settings.memory == Some(false)
   }
 
+  /// Read-only `place_memory_off` reusing already-loaded `places`, pre-indexed
+  /// `place` records, and `kept`, so bulk lists never re-lock the index per place.
+  pub(crate) fn place_memory_off_in(
+    &self,
+    place: &Place,
+    places: &place::Places,
+    recorded: &HashMap<String, bool>,
+    kept: &crate::kept::Kept,
+  ) -> bool {
+    if *place == Place::Global {
+      return false;
+    }
+    let dir = self.place_dir_in(place, places, None);
+    crate::placeset::memory_off_in(recorded, &place.key(), dir.as_deref(), kept)
+  }
+
   /// A place whose settings say `memory = false` keeps its threads out of
   /// memory (design §2.9): one whose memory was never switched is taken
   /// out before its turn, so `/memory on` still brings one back for good.
@@ -2985,10 +3003,29 @@ impl Shared {
         let dir = crate::clones::dir(&self.data, repo);
         dir.join(".git").is_dir().then_some(dir)
       }
+      _ => self.place_dir_in(place, &self.places(), at),
+    }
+  }
+
+  /// Like `place_dir_at`, reusing an already-loaded `place::Places`.
+  pub(crate) fn place_dir_in(
+    &self,
+    place: &Place,
+    places: &place::Places,
+    at: Option<&Path>,
+  ) -> Option<PathBuf> {
+    match place {
+      Place::Folder(key) => crate::folders::location_in(self, key, places).filter(|d| d.is_dir()),
+      // An app update can move the data container. Local projects have no
+      // origin whose next fetch would refresh the absolute checkout path.
+      Place::Project(repo) if crate::clones::keeps_clones() => {
+        let dir = crate::clones::dir(&self.data, repo);
+        dir.join(".git").is_dir().then_some(dir)
+      }
       _ => place.dir_at(
         self.state().node.as_str(),
         &mut self.checkouts.lock().expect("checkouts lock"),
-        &self.places(),
+        places,
         at,
       ),
     }
@@ -3884,6 +3921,7 @@ async fn start_inner(
     vault,
     gmail: Arc::new(crate::gmail::GmailStore::default()),
     ssh: Default::default(),
+    after_sync: Default::default(),
     live: Default::default(),
   });
   let _ = shared.detached.since.set(jiff::Timestamp::now());

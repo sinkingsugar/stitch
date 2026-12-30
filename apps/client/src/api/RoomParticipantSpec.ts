@@ -6,6 +6,8 @@
  * existing thread (`thread`, joined as it is). A model's thread is
  * read-only unless `read_only` is false, and has no tools when `tools` is
  * false. `slug` is its `@handle` (from the model's family when `None`),
- * `name` how it is shown.
+ * `name` how it is shown. A model the user's settings reserve is refused
+ * (`modelset::RESERVED_REFUSAL`) unless `reserved_ok`: the user, told so,
+ * said yes.
  */
-export type RoomParticipantSpec = { model?: string | null, thread?: string | null, name?: string | null, slug?: string | null, node?: string | null, tools: boolean, read_only: boolean, };
+export type RoomParticipantSpec = { model?: string | null, thread?: string | null, name?: string | null, slug?: string | null, node?: string | null, tools: boolean, read_only: boolean, reserved_ok: boolean, };
