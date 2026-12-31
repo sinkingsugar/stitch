@@ -1539,9 +1539,12 @@ pub(crate) fn dismiss(s: &Shared, thread: &RecordId) -> Result<()> {
 
 /// A spawned thread that failed and that nothing took up since: its
 /// parent has not moved since it did, the user has not opened it.
-fn failed_threads(s: &Arc<Shared>, now: Timestamp) -> Vec<Value> {
+fn failed_threads(
+  s: &Arc<Shared>,
+  now: Timestamp,
+  mut visit: impl FnMut(&RecordId, crate::weave::Row, Timestamp),
+) {
   let ids = crate::weave::listed(s, None, true);
-  let mut out = Vec::new();
   for id in ids.iter().take(300) {
     // Cheap first: an old thread is no loose end (a row reads transcripts).
     let latest = {
@@ -1584,6 +1587,12 @@ fn failed_threads(s: &Arc<Shared>, now: Timestamp) -> Vec<Value> {
     if parent_moved || opened.is_some_and(|o| o >= at) || dismissed.is_some_and(|d| d >= at) {
       continue;
     }
+    visit(id, r, at);
+  }
+}
+
+fn failed_items(s: &Arc<Shared>, now: Timestamp, out: &mut Vec<Value>) {
+  failed_threads(s, now, |id, r, at| {
     let title = r
       .title
       .clone()
@@ -1603,8 +1612,30 @@ fn failed_threads(s: &Arc<Shared>, now: Timestamp) -> Vec<Value> {
       "place": r.place,
       "parent": r.parent.as_ref().map(|p| p.to_string()),
     }));
+  });
+}
+
+impl Convo {
+  fn shown(&self, since: Option<Timestamp>) -> bool {
+    !self.working
+      && !self.dismissed_now()
+      && (self.unread(since) || self.current().is_some_and(|j| j.verdict.open()))
   }
-  out
+}
+
+impl crate::NodeHandle {
+  /// Run on the blocking pool after releasing the handle lock. Read the
+  /// dashboard's cached judgements and row cache; never schedule a pass.
+  pub fn loose_count_fn(&self) -> impl FnOnce() -> u64 + Send + 'static {
+    let s = self.shared().clone();
+    move || {
+      let since = since(&s);
+      let now = Timestamp::now();
+      let mut count = conversations(&s).iter().filter(|c| c.shown(since)).count() as u64;
+      failed_threads(&s, now, |_, _, _| count += 1);
+      count
+    }
+  }
 }
 
 /// `stitch.live.loose_ends()`: the loose ends, the latest first.
@@ -1626,11 +1657,7 @@ pub(crate) fn live(s: &Arc<Shared>) -> Value {
     if current.is_none() && judge.judges(c, now) {
       unjudged += 1;
     }
-    let shown = match current {
-      Some(j) => j.verdict.open() || unread,
-      None => unread,
-    };
-    if !shown {
+    if !c.shown(since) {
       continue;
     }
     let place = s
@@ -1651,7 +1678,7 @@ pub(crate) fn live(s: &Arc<Shared>) -> Value {
       "auto": auto_shown(c, now),
     }));
   }
-  items.extend(failed_threads(s, now));
+  failed_items(s, now, &mut items);
   items.sort_by(|a, b| b["since"].as_str().cmp(&a["since"].as_str()));
   let last_pass: Value = s
     .state()

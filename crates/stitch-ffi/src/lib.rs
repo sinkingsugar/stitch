@@ -24,6 +24,12 @@ use tokio::sync::mpsc;
 uniffi::setup_scaffolding!();
 mod asr;
 mod dashboard;
+
+#[derive(uniffi::Record)]
+pub struct AttentionCounts {
+  pub loose_ends: Option<u64>,
+  pub approvals: u64,
+}
 pub use dashboard::{DashboardCard, DashboardSnapshot};
 mod mobile;
 pub use asr::{AsrEventFfi, AsrPackInfo, AsrProgress, AsrSessionFfi, AsrTranscriptFfi};
@@ -3884,6 +3890,41 @@ impl Stitch {
       .blocking(move |s| s.answered_now(questions))
       .await
       .unwrap_or_default()
+  }
+
+  /// Local widget counts. No sync, node start or loose-ends judgement.
+  pub async fn attention_counts(self: Arc<Self>) -> Result<AttentionCounts> {
+    let loose = self
+      .node
+      .lock()
+      .await
+      .as_ref()
+      .map(NodeHandle::loose_count_fn);
+    self
+      .blocking(move |s| {
+        let loose_ends = loose.map(|count| count());
+        let index = Index::snapshot(&s.data.join("index.sqlite")).map_err(StitchError::of)?;
+        let mut approvals = 0;
+        for (id, _) in index.open_questions().map_err(StitchError::of)? {
+          if index
+            .record(&id)
+            .map_err(StitchError::of)?
+            .is_some_and(|r| {
+              r.fields
+                .get("approval")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            })
+          {
+            approvals += 1;
+          }
+        }
+        Ok(AttentionCounts {
+          loose_ends,
+          approvals,
+        })
+      })
+      .await?
   }
 
   /// The questions waiting on the user, from any node: approvals first,

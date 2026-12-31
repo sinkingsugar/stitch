@@ -177,7 +177,7 @@ mod tests {
       }
       let q = record(
         "question",
-        json!({"command":"example"}),
+        json!({"command":"example", "approval":i!=0}),
         Some(("thread", &t)),
       );
       if i >= 16 {
@@ -199,6 +199,19 @@ mod tests {
     }
     tx.commit().unwrap();
     (d, s)
+  }
+
+  #[test]
+  fn attention_counts_exclude_answers_and_plain_questions_without_a_card_limit() {
+    let (_dir, s) = fixture(60);
+    let counts = s.rt.block_on(s.clone().attention_counts()).unwrap();
+    assert_eq!(counts.approvals, 15);
+    assert_eq!(counts.loose_ends, Some(0)); // all fixture activity is old
+    let handle = s.node.blocking_lock().take();
+    let offline = s.rt.block_on(s.clone().attention_counts()).unwrap();
+    assert_eq!(offline.loose_ends, None);
+    assert_eq!(offline.approvals, 15);
+    *s.node.blocking_lock() = handle;
   }
 
   #[test]
