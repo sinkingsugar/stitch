@@ -152,7 +152,8 @@ fn measure(dir: &File, depth: u8, left: &mut usize, seen: &mut HashSet<u64>) -> 
     }
     *left = left.checked_sub(1).ok_or("allocation entry limit")?;
     let st = at::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if u64::try_from(st.st_dev).ok() != Some(m.dev()) {
+    // dev_t is signed on Darwin and already u64 on Linux.
+    if i128::from(st.st_dev) != i128::from(m.dev()) {
       return Err("foreign filesystem".into());
     }
     let size = match at::FileType::from_raw_mode(st.st_mode) {
