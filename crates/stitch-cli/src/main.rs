@@ -71,13 +71,16 @@ enum LightCommand {
     /// Also authorize bounded conversation text reads.
     #[arg(long)]
     threads: bool,
+    /// Allow starting new Global threads on this node (can spend money).
+    #[arg(long)]
+    start: bool,
   },
   /// Disconnect and forget this node's light grant.
   Revoke,
 }
 #[derive(Subcommand)]
 enum Command {
-  /// Manage this node's encrypted read-only light endpoint.
+  /// Manage this node's encrypted light endpoint (read-only by default).
   #[cfg(unix)]
   Light {
     #[command(subcommand)]
@@ -3876,8 +3879,9 @@ fn run(cli: Cli) -> Result<()> {
           out,
           hours,
           threads,
+          start,
         } => {
-          stitch_node::light::provision(&data, gateway, out, *hours, *threads)?;
+          stitch_node::light::provision_scoped(&data, gateway, out, *hours, *threads, *start)?;
           println!(
             "Grant written. Transfer it privately, then delete the export. Run this build's node to serve it."
           );

@@ -1,4 +1,161 @@
 use super::*;
+
+fn uuid() -> String {
+  Uuid::from_bytes(random().unwrap()).to_string()
+}
+
+async fn request(active: &Active, mut body: Value) -> Option<Value> {
+  let key = &active.trial.key;
+  let id = uuid();
+  body["id"] = json!(id);
+  body["at"] = json!(now());
+  let mut encrypted = seal(key, REQUEST, serde_json::to_vec(&body).unwrap())?;
+  let mut reply = active.trial.respond(&mut encrypted).await?;
+  let result: Value = serde_json::from_slice(open(key, RESPONSE, &mut reply)?).unwrap();
+  assert_eq!(result["id"], id);
+  assert_eq!(result["node"], "sample");
+  assert_eq!(
+    &result["command"],
+    body.get("status").unwrap_or(&body["start"]["command"])
+  );
+  Some(result["state"].clone())
+}
+
+#[tokio::test]
+async fn only_a_new_start_grant_can_dispatch_once() {
+  use crate::config::{AppsSettings, Config, ProviderConfig};
+  use stitch_store::{RecordRoot, Role};
+  let registration = fixture();
+  let path = registration.path();
+  let gateway = "https://example.org";
+  provision(path, gateway, &path.join("read"), 1, true).unwrap();
+  assert!(provision_scoped(path, gateway, &path.join("write"), 1, true, true).is_err());
+  let command = uuid();
+  let prompt = "synthetic bounded request";
+  let start = json!({"start":{"command":command,"text":prompt,"expires":now()+50}});
+  let status = json!({"status":command});
+  let read = Active::load(path, "sample").unwrap();
+  assert!(request(&read, start.clone()).await.is_none());
+  assert!(request(&read, status.clone()).await.is_none());
+  drop(read);
+  revoke(path).unwrap();
+  provision_scoped(path, gateway, &path.join("write"), 1, false, true).unwrap();
+  let grant: Value = serde_json::from_slice(&fs::read(path.join("write")).unwrap()).unwrap();
+  assert_eq!(grant["start"], true);
+  assert!(grant.get("threads").is_none());
+
+  // Separate registration directory so the test drives the connection itself.
+  let data = fixture();
+  let home = tempfile::tempdir().unwrap();
+  let root = RecordRoot::init(home.path(), "home".parse().unwrap(), Role::Home).unwrap();
+  let mut db = Index::open(&data.path().join("index.sqlite")).unwrap();
+  db.refresh(&root).unwrap();
+  let mut config = Config {
+    node: Some("sample".into()),
+    discovery: Some("local".into()),
+    sync_interval_secs: Some(0),
+    apps: Some(AppsSettings {
+      port: Some(0),
+      ..Default::default()
+    }),
+    ..Default::default()
+  };
+  config.providers.insert(
+    "anthropic".into(),
+    ProviderConfig {
+      kind: "anthropic".into(),
+      base_url: Some("http://127.0.0.1:0".into()),
+      ..Default::default()
+    },
+  );
+  config.save(data.path()).unwrap();
+  crate::keys::set(
+    data.path(),
+    "anthropic",
+    "sk-test",
+    crate::keys::Store::File,
+  )
+  .unwrap();
+  let node = crate::start(data.path()).await.unwrap();
+  let load = || Active::load_for(path, "sample", Arc::downgrade(node.shared())).unwrap();
+  let a = load();
+  assert_eq!(request(&a, status.clone()).await, Some(json!("unknown")));
+  for bad in [
+    json!({"status":"bad"}),
+    json!({"start":null}),
+    json!({"thread":"abc","status":command}),
+    json!({"start":start["start"],"status":command}),
+    json!({"start":start["start"],"node":"other"}),
+    json!({"start":{"command":command,"text":"run","expires":now()+30,"tools":true}}),
+  ] {
+    assert!(request(&a, bad).await.is_none());
+  }
+  let mut rejected = vec![];
+  for (text, expires) in [
+    (" ".into(), now() + 20),
+    ("é".repeat(301), now() + 30),
+    ("expired".into(), now() - 1),
+    ("long".into(), now() + 500),
+  ] {
+    let bad = uuid();
+    assert_eq!(
+      request(
+        &a,
+        json!({"start":{"command":bad,"text":text,"expires":expires}})
+      )
+      .await,
+      Some(json!("rejected"))
+    );
+    rejected.push(bad);
+  }
+  let (first, second) = tokio::join!(request(&a, start.clone()), request(&a, start.clone()));
+  for state in [first, second] {
+    assert!(matches!(
+      state.unwrap().as_str(),
+      Some("accepted" | "pending")
+    ));
+  }
+  assert_eq!(request(&a, status.clone()).await, Some(json!("accepted")));
+  let lost = uuid();
+  let journal = a.trial.journal.as_ref().unwrap();
+  journal.record(Uuid::from_bytes(random().unwrap())).unwrap();
+  journal.append(1, lost.parse().unwrap()).unwrap(); // crash after claim
+  drop(a);
+  let a = load();
+  assert_eq!(request(&a, status).await, Some(json!("accepted")));
+  assert_eq!(request(&a, start.clone()).await, Some(json!("accepted")));
+  assert_eq!(
+    request(
+      &a,
+      json!({"start":{"command":lost,"text":prompt,"expires":now()+30}})
+    )
+    .await,
+    Some(json!("unknown"))
+  );
+  for bad in rejected {
+    assert_eq!(
+      request(&a, json!({"status":bad})).await,
+      Some(json!("rejected"))
+    );
+  }
+  assert!(
+    !fs::read(path.join(FILE))
+      .unwrap()
+      .windows(prompt.len())
+      .any(|p| p == prompt.as_bytes())
+  );
+  let threads = db.records(Some("thread")).unwrap();
+  assert_eq!(threads.len(), 1);
+  let t = &threads[0];
+  assert_eq!(t.node, "sample");
+  assert_eq!(t.fields["approval"], "read-only");
+  assert_eq!(t.fields["tools"], false);
+  assert_eq!(
+    node.shared().thread_place(&t.id).unwrap().1,
+    crate::place::Place::Global
+  );
+  node.stop().await.unwrap();
+}
 use std::os::unix::fs::PermissionsExt;
 use tokio_tungstenite::{
   accept_hdr_async,
@@ -121,7 +278,7 @@ async fn restart_reconnect_and_revoke() {
     .unwrap();
     for restart in [false, true] {
       let (stop, rx) = watch::channel(false);
-      let task = tokio::spawn(run(data.into(), "sample".into(), rx));
+      let task = tokio::spawn(run(data.into(), "sample".into(), Weak::new(), rx));
       let mut ws = accept(&listener, &grant).await;
       ws.send(Message::Ping(vec![7].into())).await.unwrap();
       assert_eq!(

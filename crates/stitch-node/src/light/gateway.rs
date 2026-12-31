@@ -1,8 +1,13 @@
 //! One local registration. The first line holds config, followed by at most
-//! LIMIT binary UUIDs. Never replace or truncate a live grant's replay log.
+//! LIMIT requests. Start grants also log claims and outcomes, never text.
+//! Never replace or truncate a live grant's replay log.
+mod commands;
 use super::*;
+use crate::node::Shared;
+use commands::Commands;
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
+use std::sync::Weak;
 use std::{
   fs::{self, File, OpenOptions},
   io::{self, Write},
@@ -29,6 +34,8 @@ struct Registration {
   key: [u8; 32],
   expires: i64,
   threads: bool,
+  #[serde(default)]
+  start: bool,
 }
 fn origin(input: &str) -> Option<Url> {
   let url = Url::parse(input).ok()?;
@@ -51,6 +58,17 @@ pub fn provision(
   hours: u32,
   threads: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+  provision_scoped(data, gateway, output, hours, threads, false)
+}
+
+pub fn provision_scoped(
+  data: &Path,
+  gateway: &str,
+  output: &Path,
+  hours: u32,
+  threads: bool,
+  start: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
   let node = crate::config::Config::load(data)?.node_name()?.to_string();
   let fail = |msg: &str| -> Box<dyn std::error::Error> { msg.into() };
   let origin = origin(gateway)
@@ -68,6 +86,7 @@ pub fn provision(
     key: rng()?,
     expires: now() + i64::from(hours) * 3600,
     threads,
+    start,
   };
   let route = hex(&Sha256::digest(reg.secret));
   let url = format!("{}/_light/v1/{route}{PATH}", reg.origin);
@@ -75,6 +94,9 @@ pub fn provision(
     json!({"url":url,"key":STANDARD.encode(reg.key),"expires":reg.expires,"node":reg.node});
   if threads {
     grant["threads"] = json!(true);
+  }
+  if start {
+    grant["start"] = json!(true);
   }
   let path = data.join(FILE);
   if path.try_exists()? {
@@ -107,6 +129,7 @@ pub(super) struct Journal {
   file: Mutex<Option<File>>,
   path: PathBuf,
   identity: (u64, u64),
+  commands: Option<Commands>,
 }
 impl Journal {
   fn current(&self) -> bool {
@@ -114,9 +137,18 @@ impl Journal {
       .is_ok_and(|m| m.mode() & 0o077 == 0 && m.nlink() == 1 && (m.dev(), m.ino()) == self.identity)
   }
   pub(super) fn record(&self, id: Uuid) -> Option<()> {
+    self.append(0, id)
+  }
+  fn append(&self, tag: u8, id: Uuid) -> Option<()> {
     let mut guard = self.file.lock().ok()?;
+    if !self.current() {
+      return None;
+    }
     // A short write or failed sync disables further answers under this handle.
     let mut file = guard.take()?;
+    if self.commands.is_some() {
+      file.write_all(&[tag]).ok()?;
+    }
     file.write_all(id.as_bytes()).ok()?;
     file.sync_data().ok()?;
     *guard = Some(file);
@@ -128,7 +160,11 @@ struct Active {
   trial: Arc<Trial>,
 }
 impl Active {
+  #[cfg(test)]
   fn load(data: &Path, node: &str) -> Option<Self> {
+    Self::load_for(data, node, Weak::new())
+  }
+  fn load_for(data: &Path, node: &str, owner: Weak<Shared>) -> Option<Self> {
     let path = data.join(FILE);
     let mut file = OpenOptions::new()
       .read(true)
@@ -139,7 +175,7 @@ impl Active {
     let m = file.metadata().ok()?;
     if !m.is_file()
       || m.uid() != fs::metadata(data).ok()?.uid()
-      || m.len() > (4096 + LIMIT * 16) as u64
+      || m.len() > (4096 + LIMIT * 3 * 17) as u64
     {
       return None;
     }
@@ -149,24 +185,25 @@ impl Active {
     let (header, log) = bytes.split_at(bytes.iter().position(|b| *b == b'\n')? + 1);
     let reg: Registration = serde_json::from_slice(header).ok()?;
     origin(&reg.origin)?;
-    if reg.node != node
-      || reg.expires <= now()
-      || !log.len().is_multiple_of(16)
-      || log.len() >= LIMIT * 16
-    {
+    if reg.node != node || reg.expires <= now() {
       return None;
     }
-    let seen = log
-      .as_chunks::<16>()
-      .0
-      .iter()
-      .copied()
-      .map(Uuid::from_bytes)
-      .collect::<HashSet<_>>();
-    if seen.len() != log.len() / 16 {
+    let mut seen = HashSet::new();
+    let commands = if reg.start {
+      Some(Commands::restore(log, owner, &mut seen)?)
+    } else {
+      for bytes in log.chunks(16) {
+        if !seen.insert(Uuid::from_slice(bytes).ok()?) {
+          return None;
+        }
+      }
+      None
+    };
+    if seen.len() >= LIMIT {
       return None;
     }
     let journal = Journal {
+      commands,
       file: Mutex::new(Some(file)),
       path,
       identity: (m.dev(), m.ino()),
@@ -293,10 +330,15 @@ impl Active {
   }
 }
 
-pub(crate) async fn run(data: PathBuf, node: String, mut shutdown: watch::Receiver<bool>) {
+pub(crate) async fn run(
+  data: PathBuf,
+  node: String,
+  owner: Weak<Shared>,
+  mut shutdown: watch::Receiver<bool>,
+) {
   let service = async {
     loop {
-      if let Some(active) = Active::load(&data, &node) {
+      if let Some(active) = Active::load_for(&data, &node, owner.clone()) {
         // Dropping maintain closes the socket even during connect, backoff or a slow read.
         tokio::select! {
           _ = active.maintain() => {},

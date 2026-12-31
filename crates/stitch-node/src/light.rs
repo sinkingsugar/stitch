@@ -1,4 +1,4 @@
-//! Encrypted light reads, shared by the registered node and disposable trial.
+//! Encrypted light reads and (only on explicitly scoped registrations) local starts.
 //! See docs/light.md.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Full, Limited};
@@ -26,7 +26,7 @@ use std::{
 };
 mod gateway;
 pub(crate) use gateway::run;
-pub use gateway::{provision, revoke};
+pub use gateway::{provision, provision_scoped, revoke};
 use stitch_records::{Event, Part, RecordId, Role, Segment};
 use stitch_store::Index;
 use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
@@ -89,9 +89,22 @@ struct Pull {
   at: i64,
   #[serde(default, deserialize_with = "handle")]
   thread: Option<String>,
+  #[serde(default, deserialize_with = "handle")]
+  start: Option<Start>,
+  #[serde(default, deserialize_with = "handle")]
+  status: Option<String>,
 }
-fn handle<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-  String::deserialize(d).map(Some)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+  command: String,
+  text: String,
+  expires: i64,
+}
+fn handle<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+  d: D,
+) -> Result<Option<T>, D::Error> {
+  T::deserialize(d).map(Some)
 }
 #[derive(Default)]
 struct Threads {
@@ -135,13 +148,39 @@ impl Trial {
     self.respond(&mut data).await
   }
   async fn respond(self: &Arc<Self>, data: &mut [u8]) -> Option<Vec<u8>> {
-    let Pull { id, thread, .. } = self.authenticate(data, now())?;
+    if data.len() > 1024 {
+      return None;
+    }
+    let Pull {
+      id,
+      thread,
+      start,
+      status,
+      at,
+    } = self.authenticate(data, now())?;
     if self.journal.is_some() {
       let trial = self.clone();
       let uuid = Uuid::parse_str(&id).ok()?;
       tokio::task::spawn_blocking(move || trial.journal.as_ref()?.record(uuid))
         .await
         .ok()??;
+    }
+    if start.is_some() || status.is_some() {
+      if thread.is_some() {
+        return None;
+      }
+      let (command, state) = self.command(at, start, status).await?;
+      if now() >= self.expires {
+        return None;
+      }
+      return seal(
+        &self.key,
+        RESPONSE,
+        serde_json::to_vec(
+          &json!({"id":id,"at":now(),"node":self.node,"command":command,"state":state}),
+        )
+        .ok()?,
+      );
     }
     let reader = if thread.is_some() {
       self.threads.as_ref()?;

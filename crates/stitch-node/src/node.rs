@@ -4153,6 +4153,7 @@ async fn start_inner(
     tokio::spawn(crate::light::run(
       shared.data.clone(),
       shared.state().node.to_string(),
+      Arc::downgrade(&shared),
       shutdown.subscribe(),
     ));
     // Loose ends: the free gate hourly, a model only on what it lets

@@ -1,4 +1,4 @@
-# Read-only light dashboard (§2.39)
+# Light dashboard and optional local starts (§2.39)
 
 ## Node registration (W7)
 
@@ -12,7 +12,22 @@ stitch light revoke
 
 Run these locally as the user owning the node data. The configured node name goes into the grant. Omit `--threads` for dashboard only. Lifetime is 1–8760 hours (default 24). Provisioning does not start the node. The running node picks up changes within a few seconds; an offline node picks them up at startup. Transfer the mode-0600 JSON privately and delete the export. It grants both read and responder authority. Deleting the export **does not revoke**. Revoke before reprovisioning, even after expiry; rotation changes both route and key. Revocation cannot recall data already sent or cached.
 
-The local mode-0600 `light-v1` file in the data directory contains the two independent random secrets, settings and a bounded replay journal. Keep the directory private; exclude this file from backups and transfers. Never restore an old journal under the same key. Every authenticated pull consumes a UUID (16,384 total per grant, both scopes); the node syncs it to disk before reading. Revoke and issue a new grant if exhausted or damaged. Only dashboard samples and handles are volatile. A reconnect keeps them; a restart requires refreshing the dashboard for new handles. Keep both clocks accurate.
+The local mode-0600 `light-v1` file in the data directory contains the two independent random secrets, settings and a bounded replay journal. Keep the directory private; exclude this file from backups and transfers. Never restore an old journal under the same key. Every authenticated pull consumes a UUID (16,384 total per grant, across all operations); the node syncs it to disk before reading. Revoke and issue a new grant if exhausted or damaged. Only dashboard samples and handles are volatile. A reconnect keeps them; a restart requires refreshing the dashboard for new handles. Keep both clocks accurate.
+
+### Optional starts (W7 only)
+
+Add `--start` when provisioning a **new** grant to include `"start":true`. This authorizes spending on the attached node. It neither implies nor requires `--threads`. Existing and disposable grants cannot acquire this right. Anyone with the key can use all granted operations and impersonate the responder.
+
+The only write is a new detached Global thread on the registered node, with its default model, read-only and no tools, memory or recall. One model step, USD 1 budget (not a hard price cap on a single call). No routing, remote configuration, continuation, approval, or offline queue. The request text becomes ordinary thread content, including normal storage, model submission and sync; the gateway and replay journal do not need or log prompts.
+
+Same endpoint, encryption, response checks and **1024-byte encrypted request limit** as reads. Check the final size after JSON escaping and sealing. Exactly one of these additional request fields:
+
+- `"start":{"command":"12345678-1234-4234-8234-123456789abc","text":"Explain the result","expires":1800000060}`. Nonblank, at most 600 UTF-8 bytes. Expiry in Unix seconds must be after `at`, at most `at + 60`, and still future at admission.
+- `"status":"12345678-1234-4234-8234-123456789abc"` looks up the command, even after its expiry, while the grant is valid.
+
+Use a fresh request `id` per attempt, but **one stable nonzero hyphenated UUID per command**. Never reuse that command for different text, extend its expiry or retry across grants. A repeat only returns the original state. On timeout, query status. Replies contain `id`, `at`, `node`, `command` and `state`: `accepted` means a thread was created, **not** that it succeeded; `rejected` means declined before dispatch; `pending` means admission is in progress; `unknown` means absent or uncertain and is not permission to resubmit as new. Invalid envelopes or missing authority can yield no reply.
+
+The owner syncs a claim before dispatch, then the outcome before acknowledging. Under start grants each journal entry is a one-byte tag (0 request, 1 claim, 2 accepted, 3 rejected) and 16 UUID bytes. Old read-only journals remain untagged. After restart an unresolved claim stays unknown forever under that grant, even if the crash preceded creation. Revocation does not cancel admitted work.
 
 ### Gateway contract
 
