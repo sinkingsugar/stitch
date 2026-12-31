@@ -3,7 +3,11 @@
 use super::*;
 use std::time::Instant;
 
-pub(in crate::storage::managed) struct Consent {
+pub(in crate::storage::managed) enum Consent {
+  Single(Box<Single>),
+  Tree(Box<tree_discard::Preview>),
+}
+pub(in crate::storage::managed) struct Single {
   id: String,
   snapshot: Allocation,
   challenge: String,
@@ -72,6 +76,14 @@ pub(in crate::storage::managed) fn preview(s: &Shared, id: String) -> Result<(Co
   let _busy = Busy::claim(s, &id)?;
   let data = s.data.canonicalize()?;
   let snapshot = read(&data)?.remove(&id).ok_or("unknown allocation")?;
+  if snapshot
+    .managed
+    .as_ref()
+    .is_some_and(|d| d.rebuild.is_some())
+  {
+    let (p, v) = tree_discard::preview(s, id, snapshot)?;
+    return Ok((Consent::Tree(Box::new(p)), v));
+  }
   eligible(s, &snapshot)?;
   let d = snapshot.managed.as_ref().expect("checked");
   let payload = d.open(&data)?;
@@ -85,25 +97,25 @@ pub(in crate::storage::managed) fn preview(s: &Shared, id: String) -> Result<(Co
   );
   let info = json!({"id":id,"revision":snapshot.revision,"file":name,"bytes":file.metadata()?.len(),"digest":d.receipt.as_ref().expect("checked").digest,"challenge":challenge});
   Ok((
-    Consent {
+    Consent::Single(Box::new(Single {
       id,
       snapshot,
       challenge,
       since: Instant::now(),
       payload,
       file,
-    },
+    })),
     info,
   ))
 }
 #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-fn rename(parent: &File, from: &str, to: &str) -> Result<()> {
+pub(super) fn rename(parent: &File, from: &str, to: &str) -> Result<()> {
   at::renameat_with(parent, from, parent, to, at::RenameFlags::NOREPLACE)?;
   parent.sync_all()?;
   Ok(())
 }
 #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-fn rename(_: &File, _: &str, _: &str) -> Result<()> {
+pub(super) fn rename(_: &File, _: &str, _: &str) -> Result<()> {
   Err("no exclusive rename".into())
 }
 
@@ -112,6 +124,10 @@ pub(in crate::storage::managed) fn confirm(
   c: Consent,
   answer: String,
 ) -> Result<Value> {
+  let c = match c {
+    Consent::Single(c) => *c,
+    Consent::Tree(p) => return tree_discard::confirm(s, *p, answer),
+  };
   if answer != c.challenge || c.since.elapsed() > Duration::from_secs(120) {
     return Err("incorrect or expired confirmation".into());
   }
@@ -146,7 +162,7 @@ pub(in crate::storage::managed) fn confirm(
   }
   verify(&data, &c.snapshot, &pinned)?;
   let (name, file) = single(&pinned)?;
-  if !same(&file, &c.file)? || c.since.elapsed() > Duration::from_secs(120) {
+  if !same(&file, &c.file)? {
     return Err("file changed or confirmation expired".into());
   }
   at::unlinkat(&pinned, name.as_str(), AtFlags::empty())?;

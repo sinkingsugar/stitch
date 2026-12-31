@@ -164,7 +164,7 @@ impl Allocation {
       if d.reclaimed {
         return "reclaimed";
       }
-      if d.operation.is_some() {
+      if d.operation.is_some() || d.deletion.is_some() {
         return "operation-held";
       }
       if d.measured.is_none() && matches!(self.activity, Activity::Idle(_)) {

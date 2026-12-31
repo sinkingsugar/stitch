@@ -43,12 +43,18 @@ pub(super) struct Directory {
   receipt: Option<archive::Receipt>,
   #[serde(default)]
   pub(super) reclaimed: bool,
+  #[serde(default)]
+  rebuild: Option<String>,
+  #[serde(default)]
+  pub(super) deletion: Option<archive::Deletion>,
+  #[serde(default)]
+  archive_required: bool,
 }
 fn directory_flags() -> OFlags {
   OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY
 }
 impl Directory {
-  fn create(data: &Path) -> Result<Self> {
+  fn create(data: &Path, rebuild: Option<String>) -> Result<Self> {
     let name = format!("allocation-{:032x}", rand::random::<u128>());
     let path = data.join(&name);
     fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -65,6 +71,9 @@ impl Directory {
       operation: None,
       receipt: None,
       reclaimed: false,
+      rebuild,
+      deletion: None,
+      archive_required: false,
       name,
       dev: m.dev(),
       ino: m.ino(),
@@ -197,6 +206,9 @@ enum Command {
     id: String,
     owner: String,
     ask_below: Option<u64>,
+    #[serde(default)]
+    disposable: bool,
+    rebuild: Option<String>,
   },
   Complete,
   Recover {
@@ -259,6 +271,9 @@ impl Session {
             return Err("attest idle at the held revision".into());
           }
           d.container(&s.data)?;
+          if d.deletion.is_some() {
+            return archive::tree_discard::recover(&s.data, a);
+          }
           if let Some(op) = &d.operation {
             if op.starts_with("reclaim-") {
               return archive::recover(&s.data, d);
@@ -284,7 +299,16 @@ impl Session {
         id,
         owner,
         ask_below,
+        disposable,
+        rebuild,
       } => {
+        if disposable != rebuild.is_some()
+          || rebuild.as_ref().is_some_and(|text| {
+            text.trim().is_empty() || text.len() > 1024 || text.chars().any(char::is_control)
+          })
+        {
+          return Err("--disposable requires nonempty --rebuild text (up to 1024 bytes)".into());
+        }
         if self.0.is_some()
           || id.is_empty()
           || id.len() > 128
@@ -305,8 +329,11 @@ impl Session {
               activity: Activity::Unknown,
               decision: Decision::Pending,
               review: None,
-              managed: Some(Directory::create(&s.data)?),
+              managed: Some(Directory::create(&s.data, rebuild)?),
             }),
+            std::collections::btree_map::Entry::Occupied(_) if disposable => {
+              return Err("disposability is creation-only".into());
+            }
             std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
           };
           same_owner(s, &owner.parse()?, &a.owner.parse()?)?;
@@ -314,7 +341,7 @@ impl Session {
             .managed
             .as_mut()
             .ok_or("cannot adopt a declared allocation")?;
-          if d.reclaimed || d.operation.is_some() {
+          if d.reclaimed || d.operation.is_some() || d.deletion.is_some() {
             return Err("interrupted operation; recovery required".into());
           }
           d.receipt = None;

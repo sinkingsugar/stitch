@@ -150,6 +150,44 @@ fn run_holds_survivors_and_accounts_only_owned_storage() {
   assert!(recover(0).is_err());
   recover(interrupted["one"]["revision"].as_u64().unwrap()).unwrap();
   execute("one", "true").unwrap();
+  // Creation-only disposable policy: include hardlinks, an outward symlink,
+  // and a writer holding a descriptor over quarantine.
+  rt.block_on(async {
+    use serde_json::json;
+    use std::io::Write;
+    let mut c = Client::connect(&data).await.unwrap();
+    let request=|v:Value|Request::Storage{input:v.to_string()};
+    let create=|id:&str|request(json!({"action":"start","id":id,"owner":owner,"disposable":true,"rebuild":"build from source"}));
+    assert!(c.request(&create("one")).await.is_err());
+    let Reply::Lines(lines)=c.request(&create("scratch")).await.unwrap() else{panic!()};
+    let result:Value=serde_json::from_str(&lines[0]).unwrap();
+    let path=std::path::Path::new(result["path"].as_str().unwrap());
+    let outside=base.join("outside");std::fs::write(&outside,b"keep").unwrap();
+    std::fs::create_dir(path.join("nested")).unwrap();
+    std::fs::hard_link(&outside,path.join("nested/hard")).unwrap();
+    std::os::unix::fs::symlink(&outside,path.join("soft")).unwrap();
+    let mut writer=std::fs::File::create(path.join("active")).unwrap();
+    writer.write_all(b"v1").unwrap();
+    let preview=request(json!({"action":"reclaim","id":"scratch"}));
+    assert!(c.request(&preview).await.is_err());
+    c.request(&request(json!({"action":"complete"}))).await.unwrap();
+    let Reply::Lines(lines)=c.request(&preview).await.unwrap() else{panic!()};
+    let p:Value=serde_json::from_str(&lines[0]).unwrap();assert_eq!(p["entries"],4);
+    let confirm=request(json!({"action":"confirm","answer":p["challenge"]}));
+    let (answer,_)=tokio::join!(c.request(&confirm),async {tokio::time::sleep(std::time::Duration::from_millis(300)).await;writer.write_all(b"v2").unwrap();drop(writer);});
+    assert!(answer.is_err());
+    assert!(c.request(&preview).await.is_err());
+    c.request(&request(json!({"action":"recover","id":"scratch","revision":2,"attest_idle":true}))).await.unwrap();
+    assert_eq!(std::fs::read(path.join("active")).unwrap(),b"v1v2");
+    let reuse=request(json!({"action":"start","id":"scratch","owner":owner}));
+    c.request(&reuse).await.unwrap();c.request(&request(json!({"action":"complete"}))).await.unwrap();
+    let Reply::Lines(lines)=c.request(&preview).await.unwrap() else{panic!()};
+    let p:Value=serde_json::from_str(&lines[0]).unwrap();
+    c.request(&request(json!({"action":"confirm","answer":p["challenge"]}))).await.unwrap();
+    assert_eq!(std::fs::read(outside).unwrap(),b"keep");
+    assert_eq!(std::fs::read_dir(path).unwrap().count(),0);
+    c.request(&reuse).await.unwrap();c.request(&request(json!({"action":"complete"}))).await.unwrap();
+  });
   let folder = data.join(interrupted["one"]["managed"]["name"].as_str().unwrap());
   archive().unwrap();
   rt.block_on(async {

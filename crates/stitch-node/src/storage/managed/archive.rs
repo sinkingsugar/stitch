@@ -2,7 +2,9 @@
 use super::*;
 use std::ffi::CStr;
 mod reclaim;
+pub(super) mod tree_discard;
 pub(super) use reclaim::{Consent, confirm, preview, recover};
+pub(in crate::storage) use tree_discard::Deletion;
 fn same(a: &File, b: &File) -> Result<bool> {
   let x = a.metadata()?;
   let y = b.metadata()?;
@@ -218,7 +220,7 @@ pub(super) async fn transfer(
       return Err("need idle allocation without pending review".into());
     }
     let d = a.managed.as_mut().ok_or("not a managed allocation")?;
-    if d.operation.is_some() {
+    if d.operation.is_some() || d.deletion.is_some() {
       return Err("operation already held".into());
     }
     d.container(&data)?;
@@ -248,6 +250,10 @@ pub(super) async fn transfer(
       d.operation = None;
       if !restore && let Ok(r) = &result {
         d.receipt = Some(r.clone());
+        if a.decision == Decision::ArchiveRequested {
+          d.archive_required = true;
+          a.decision = Decision::Pending;
+        }
       }
       Ok(result.map(|r| json!({"id":id,"verified_copy":r})))
     })?

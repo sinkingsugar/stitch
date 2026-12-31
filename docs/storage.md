@@ -1,4 +1,4 @@
-# Managed storage (review is advisory; interactive reclaim deletes a file)
+# Managed storage (review is advisory; interactive reclaim deletes data)
 
 Use a matching CLI and already running node. `Request::Storage` manages a local ledger. There are two separate modes: real foreground allocations and declared estimates. No automatic cleanup, automatic subscriptions, scheduled work or network client. Only an explicit user command copies files to an already mounted root. No result authorizes deletion.
 
@@ -67,7 +67,28 @@ An interrupted operation leaves a persisted exclusive hold. Inspect `plan` and i
 
 ## Interactive reclaim (destructive)
 
-`stitch storage reclaim ID` is deliberately limited to **one disposable regular file** at the top level of a managed allocation, with one link, an idle measured revision and a current archive. No caller path, multi-file tree, pending review, active retain, archive hold or unknown activity is eligible. `plan`, automatic pressure and event replies never authorize this operation. Plan requires the local user and omits markers, nonces and paths.
+`stitch storage reclaim ID` never accepts a caller path. A pending review, active retain, unresolved archive hold or unknown activity blocks it. A successful explicit verified archive resolves an archive request; that allocation subsequently requires verified archive coverage for tree reclaim. `plan`, automatic pressure and event replies never authorize deletion. Plan requires the local user and omits markers, nonces and paths.
+
+### Disposable output trees
+
+Only when creating a **new ID**, mark all its future contents reproducible:
+
+```sh
+stitch storage run generated --owner "$owner" --foreground-only \
+  --disposable --rebuild 'Regenerate from the project sources' -- \
+  sh -c 'mkdir "$STITCH_STORAGE_DIR/outputs"; echo example > "$STITCH_STORAGE_DIR/outputs/example"'
+stitch storage reclaim generated
+```
+
+This policy cannot be retrofitted. Omit both flags on reuse. Rebuild text is displayed but never executed. Unless an archive is required, **no backup is made or needed**. Preview shows a manifest digest, count, sample of up to 32 names, size estimate, revision and fresh challenge. Inspect the tree yourself before confirming the entire manifest. Keep every writer stopped. The answer expires after 120 seconds; hashing and deletion after acceptance do not consume that deadline.
+
+The node quarantines the directory by exclusive rename, waits a second and rechecks the manifest. `QuarantineV1` is reversible with attested `recover`. `DeletingV1` is the durable point of no return: the node removes only validated entries, children first, relative to pinned directories. Symlinks and hardlinks lose only their names inside the tree. After an interruption **nothing resumes automatically**. Use `reclaim` again for fresh confirmation of remaining entries; additions and changed entries are refused. `recover` can finalize an already empty payload returned to its original name. The empty payload is reusable under the same ID. The original receipt, if present, remains available until reuse.
+
+Supported on macOS with device checks and Linux with `openat2` (`NO_XDEV`, including bind mounts). Unsupported kernels fail closed. Use trusted, private, quiescent local filesystems. Limits: UTF-8 paths up to 1024 bytes, depth 64, 50,000 entries. The bounded manifest is temporarily persisted in the ledger. The settle window detects changes, not dormant open descriptors. This is not a defense against hostile processes racing the same user.
+
+### Ordinary allocations
+
+Without that creation-time policy, reclamation remains limited to **one archived regular file** at the top level with one link, an idle measured revision and a current verified archive.
 
 Ensure all writers and users have stopped, including detached descendants. Only use this with trusted local programs, a private, quiescent allocation and a trusted mounted backup. The CLI shows the file, size, revision and hash. Typing the exact one-shot challenge at the terminal within two minutes designates that file disposable. The challenge is bound to the local user connection and pinned snapshot. Local programs with the user's own standing are trusted, not defended against as hostile peers.
 

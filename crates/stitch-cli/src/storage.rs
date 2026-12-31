@@ -5,7 +5,7 @@ mod tests;
 #[derive(clap::Subcommand, serde::Serialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub(super) enum Action {
-  /// Interactive local user only: discard a single idle archived file after fresh verification.
+  /// Interactive local user only: reclaim disposable trees or one verified archived file.
   Reclaim { id: String },
   /// User only: verify a new copy below an existing absolute mounted root.
   Archive {
@@ -38,6 +38,12 @@ pub(super) enum Action {
     /// Opt in to one automatic owner review if free bytes after exit are below this.
     #[arg(long)]
     ask_below: Option<u64>,
+    /// Creation only: allow interactive reclamation of reproducible output trees.
+    #[arg(long, requires = "rebuild")]
+    disposable: bool,
+    /// Human-readable rebuild instructions. Never executed.
+    #[arg(long, requires = "disposable")]
+    rebuild: Option<String>,
     #[arg(last=true, required=true, num_args=1..)]
     command: Vec<String>,
   },
@@ -153,7 +159,7 @@ pub(super) fn run(cli: &Cli, action: &Action) -> Result<()> {
     };
     let preview = rpc(serde_json::json!({"action":"reclaim","id":id}))?;
     eprintln!(
-      "{preview}\nPermanently delete this disposable local file. Confirm all users have stopped by typing the challenge exactly:"
+      "{preview}\nPermanently delete the listed local contents. Rebuild text is data, never a command to run. Confirm all users have stopped by typing the challenge exactly:"
     );
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
@@ -168,6 +174,8 @@ pub(super) fn run(cli: &Cli, action: &Action) -> Result<()> {
     owner,
     foreground_only: true,
     ask_below,
+    disposable,
+    rebuild,
     command,
   } = action
   {
@@ -185,8 +193,9 @@ pub(super) fn run(cli: &Cli, action: &Action) -> Result<()> {
         lines.first().ok_or("empty storage reply")?,
       )?)
     };
-    let start =
-      rpc(serde_json::json!({"action":"start","id":id,"owner":owner,"ask_below":ask_below}))?;
+    let start = rpc(
+      serde_json::json!({"action":"start","id":id,"owner":owner,"ask_below":ask_below,"disposable":disposable,"rebuild":rebuild}),
+    )?;
     let path = start["path"].as_str().ok_or("missing managed directory")?;
     let status = rt.block_on(foreground(command, path))?;
     let report = rpc(serde_json::json!({"action":"complete"}))?;
