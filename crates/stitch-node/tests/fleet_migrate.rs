@@ -442,7 +442,14 @@ async fn generic_desktop_and_record_only_phone_migrate_live_and_keep_pushes() {
     })
     .await
     .unwrap();
-  assert!(matches!(reply, Reply::Synced(_)), "{reply:?}");
+  // Synced also wraps failures. Only a reached peer has a tally, even
+  // when a background push already got everything there.
+  assert!(
+    matches!(&reply, Reply::Synced(lines) if lines.iter().any(|line| {
+      line.starts_with("phone: ") && line.contains(" the same, ") && line.contains(" synced in ")
+    })),
+    "sync to the restarted phone did not reach it: {reply:?}"
+  );
   until("the phone moved", async || {
     journal_state(&phone).as_deref() == Some("committed")
   })

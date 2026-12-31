@@ -1343,6 +1343,17 @@ pub(crate) async fn bind_with(
     builder = builder
       .bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
       .map_err(Error::net)?;
+    // A ticket can contain just the IPv6 address. Don't let iroh pick a
+    // different port for it on every restart. Keep IPv6 optional on hosts
+    // without it or where only the IPv4 port is free.
+    if port != 0 {
+      builder = builder
+        .bind_addr_with_opts(
+          std::net::SocketAddr::from(([0; 8], port)),
+          iroh::endpoint::BindOpts::default().set_is_required(false),
+        )
+        .map_err(Error::net)?;
+    }
   }
   builder.bind().await.map_err(Error::net)
 }

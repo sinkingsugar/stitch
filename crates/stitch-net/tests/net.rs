@@ -9,6 +9,45 @@ use stitch_net::{BlobPolicy, Discovery, Net, NodeState, Peer, PeerSync, Peers, P
 use stitch_records::{Attachment, Author, BlobHash, Draft, NodeName, Ref};
 use stitch_store::{BlobStore, Index, RecordRoot, Role, TaskStatus};
 
+#[path = "../../stitch-node/tests/support/ports.rs"]
+mod ports;
+
+#[tokio::test]
+async fn configured_port_survives_restart_on_both_families() {
+  let key = SecretKey::generate();
+  let port = ports::free_port();
+  let ipv6 = std::net::UdpSocket::bind(("::", port)).is_ok();
+  for _ in 0..2 {
+    let ep = bind(key.clone(), Discovery::Local, Some(port))
+      .await
+      .unwrap();
+    let sockets = ep.bound_sockets();
+    assert!(sockets.iter().any(|a| a.is_ipv4()), "{sockets:?}");
+    assert!(!ipv6 || sockets.iter().any(|a| a.is_ipv6()), "{sockets:?}");
+    assert!(
+      sockets.iter().all(|a| a.port() == port),
+      "{port}: {sockets:?}"
+    );
+    ep.close().await;
+  }
+}
+
+#[tokio::test]
+async fn configured_port_with_ipv6_taken_still_serves_ipv4() {
+  let port = ports::free_port();
+  let Ok(_held) = std::net::UdpSocket::bind(("::1", port)) else {
+    return;
+  };
+  let ep = bind(SecretKey::generate(), Discovery::Local, Some(port))
+    .await
+    .unwrap();
+  assert_eq!(
+    ep.bound_sockets(),
+    [std::net::SocketAddr::from(([0; 4], port))]
+  );
+  ep.close().await;
+}
+
 struct TestNode {
   net: Net,
   key: SecretKey,
