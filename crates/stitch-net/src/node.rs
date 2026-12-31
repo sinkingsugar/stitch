@@ -84,7 +84,10 @@ impl RefreshDone {
 
 #[derive(Default)]
 struct RefreshSlotInner {
+  /// Only an executing thread can lead: sync callers may occupy the entire pool.
   running: bool,
+  /// One async submission awaiting a blocking thread, not a leader yet.
+  queued: bool,
   /// Whether any waiting caller needs open turns sealed on the next pass.
   pending_seal: bool,
   last: Option<RefreshDone>,
@@ -98,6 +101,48 @@ struct RefreshSlot {
   inner: Mutex<RefreshSlotInner>,
   cond: std::sync::Condvar,
   async_notify: tokio::sync::Notify,
+}
+
+struct QueuedGuard {
+  slot: Arc<RefreshSlot>,
+  active: bool,
+}
+
+impl Drop for QueuedGuard {
+  fn drop(&mut self) {
+    if self.active {
+      let mut inner = self.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+      inner.queued = false;
+      if !inner.running {
+        self.slot.async_notify.notify_waiters();
+      }
+    }
+  }
+}
+
+impl RefreshSlot {
+  fn claim(
+    &self,
+    mut inner: std::sync::MutexGuard<'_, RefreshSlotInner>,
+    seal: bool,
+  ) -> (RunningGuard<'_>, bool, Option<u64>, stitch_store::ScanCache) {
+    inner.running = true;
+    let guard = RunningGuard {
+      slot: self,
+      cache: None,
+      finished: None,
+    };
+    let pending = std::mem::take(&mut inner.pending_seal);
+    let prev_sealed = inner.last.as_ref().and_then(|l| l.sealed_journal_gen);
+    let cache = inner.cache.take();
+    drop(inner);
+    (
+      guard,
+      seal || pending,
+      prev_sealed,
+      cache.unwrap_or_default(),
+    )
+  }
 }
 
 struct RunningGuard<'a> {
@@ -698,7 +743,7 @@ impl NodeState {
     let asked_journal_gen = root.journal_gen();
     let asked_inval_gen = self.index_invalidations.load(Ordering::Acquire);
     let slot = self.refresh_slot(root.repo());
-    let (effective_seal, prev_sealed_journal_gen, cache) = {
+    let (guard, effective_seal, prev_sealed_journal_gen, cache) = {
       let mut inner = slot.inner.lock().expect("refresh lock");
       loop {
         if origin.is_none()
@@ -708,11 +753,8 @@ impl NodeState {
           return Ok(Default::default());
         }
         if !inner.running {
-          inner.running = true;
-          let effective_seal = seal || std::mem::take(&mut inner.pending_seal);
-          let prev_sealed = inner.last.as_ref().and_then(|l| l.sealed_journal_gen);
-          let cache = inner.cache.take().unwrap_or_default();
-          break (effective_seal, prev_sealed, cache);
+          // Never wait for queued work: we may be occupying its worker.
+          break slot.claim(inner, seal);
         }
         if seal {
           inner.pending_seal = true;
@@ -721,7 +763,7 @@ impl NodeState {
       }
     };
     self.run_refresh_leader(
-      &slot,
+      guard,
       root,
       effective_seal,
       prev_sealed_journal_gen,
@@ -733,8 +775,9 @@ impl NodeState {
   /// Async singleflight counterpart to [`NodeState::refresh_root`].
   ///
   /// Waiters park on `tokio::sync::Notify` without occupying Tokio blocking
-  /// threads; at most one blocking task runs per repository at a time, and
-  /// fresh roots return immediately without spawning a blocking task at all.
+  /// threads. Only one async submission per repository can be queued; it
+  /// competes for leadership only once a blocking thread starts executing it.
+  /// Fresh roots without an origin return without submitting work.
   pub async fn refresh_root_async(
     self: &Arc<Self>,
     root: &RecordRoot,
@@ -745,49 +788,74 @@ impl NodeState {
     let asked_journal_gen = root.journal_gen();
     let asked_inval_gen = self.index_invalidations.load(Ordering::Acquire);
     let slot = self.refresh_slot(root.repo());
-    let (effective_seal, prev_sealed_journal_gen, cache) = loop {
-      let notified = {
+    let can_share = origin.is_none();
+    let fresh = move |inner: &RefreshSlotInner| {
+      can_share
+        && inner.last.as_ref().is_some_and(|last| {
+          last.satisfies(asked_files_gen, asked_journal_gen, asked_inval_gen, seal)
+        })
+    };
+    loop {
+      let mut notified = std::pin::pin!(slot.async_notify.notified());
+      let queued = {
         let mut inner = slot.inner.lock().expect("refresh lock");
-        if origin.is_none()
-          && let Some(last) = &inner.last
-          && last.satisfies(asked_files_gen, asked_journal_gen, asked_inval_gen, seal)
-        {
+        if fresh(&inner) {
           return Ok(Default::default());
         }
-        if !inner.running {
-          inner.running = true;
-          let effective_seal = seal || std::mem::take(&mut inner.pending_seal);
-          let prev_sealed = inner.last.as_ref().and_then(|l| l.sealed_journal_gen);
-          let cache = inner.cache.take().unwrap_or_default();
-          break (effective_seal, prev_sealed, cache);
+        inner.pending_seal |= seal;
+        if !inner.running && !inner.queued {
+          inner.queued = true;
+          Some(QueuedGuard {
+            slot: slot.clone(),
+            active: true,
+          })
+        } else {
+          // Register under the lock so completion cannot race the wait.
+          notified.as_mut().enable();
+          None
         }
-        if seal {
-          inner.pending_seal = true;
-        }
-        let notified = slot.async_notify.notified();
-        // Register in the waiter queue while still holding `inner` so a
-        // leader completing right after we unlock cannot lose the wakeup.
-        let mut notified = Box::pin(notified);
-        notified.as_mut().enable();
-        notified
       };
-      notified.await;
-    };
-    let st = self.clone();
-    let r = root.clone();
-    let origin = origin.map(str::to_owned);
-    tokio::task::spawn_blocking(move || {
-      st.run_refresh_leader(
-        &slot,
-        &r,
-        effective_seal,
-        prev_sealed_journal_gen,
-        origin.as_deref(),
-        cache,
-      )
-    })
-    .await
-    .map_err(Error::net)?
+      let Some(queued) = queued else {
+        notified.await;
+        continue;
+      };
+      let st = self.clone();
+      let r = root.clone();
+      let origin = origin.map(str::to_owned);
+      let report = tokio::task::spawn_blocking(move || {
+        let mut queued = queued;
+        let slot = &queued.slot;
+        let mut inner = slot.inner.lock().expect("refresh lock");
+        inner.queued = false;
+        queued.active = false;
+        // A sync caller may have led (or still be leading) while we queued.
+        if fresh(&inner) {
+          if !inner.running {
+            slot.async_notify.notify_waiters();
+          }
+          return Ok(Some(Default::default()));
+        }
+        if inner.running {
+          inner.pending_seal |= seal;
+          return Ok(None);
+        }
+        let (guard, effective_seal, prev_sealed, cache) = slot.claim(inner, seal);
+        st.run_refresh_leader(
+          guard,
+          &r,
+          effective_seal,
+          prev_sealed,
+          origin.as_deref(),
+          cache,
+        )
+        .map(Some)
+      })
+      .await
+      .map_err(Error::net)??;
+      if let Some(report) = report {
+        return Ok(report);
+      }
+    }
   }
 
   fn refresh_slot(&self, repo: &RepoId) -> Arc<RefreshSlot> {
@@ -802,18 +870,13 @@ impl NodeState {
 
   fn run_refresh_leader(
     &self,
-    slot: &RefreshSlot,
+    mut guard: RunningGuard<'_>,
     root: &RecordRoot,
     effective_seal: bool,
     prev_sealed_journal_gen: Option<u64>,
     origin: Option<&str>,
     mut cache: stitch_store::ScanCache,
   ) -> Result<stitch_store::RefreshReport> {
-    let mut guard = RunningGuard {
-      slot,
-      cache: None,
-      finished: None,
-    };
     let start_journal_gen = root.journal_gen();
     let start_inval_gen = self.index_invalidations.load(Ordering::Acquire);
     if effective_seal {
