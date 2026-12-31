@@ -587,17 +587,18 @@ Managed storage: run, review, archive, restore and interactive reclamation
 Usage: stitch storage [OPTIONS] <COMMAND>
 
 Commands:
-  reclaim   Interactive local user only: discard a single idle archived file after fresh verification
-  archive   User only: verify a new copy below an existing absolute mounted root
-  restore   User only: verify and restore the current receipt into a new absolute directory
-  recover   User only: recover a disconnected lease or interrupted operation after checking all users
-  run       Run a cooperative foreground command with a real, private STITCH_STORAGE_DIR
-  register  Declare an opaque allocation, initially protected (unknown activity)
-  lease     Acquire an exclusive, non-expiring lease. Prints the token needed by idle
-  idle      Attest all use has stopped. Supply the lease token except after registration
-  plan      Rank declared allocations; never publishes events. Simulate a byte shortfall
-  ask       User only: ask one subscribed owner (can wake it and spend its budget)
-  help      Print this message or the help of the given subcommand(s)
+  reclaim             Interactive local user only: reclaim disposable trees or one verified archived file
+  clear-archive-hold  User only: waive this revision's archive hold for an unsupported linked tree. Does not delete
+  archive             User only: verify a new copy below an existing absolute mounted root
+  restore             User only: verify and restore the current receipt into a new absolute directory
+  recover             User only: recover a disconnected lease or interrupted operation after checking all users
+  run                 Run a cooperative foreground command with a real, private STITCH_STORAGE_DIR
+  register            Declare an opaque allocation, initially protected (unknown activity)
+  lease               Acquire an exclusive, non-expiring lease. Prints the token needed by idle
+  idle                Attest all use has stopped. Supply the lease token except after registration
+  plan                Rank declared allocations; never publishes events. Simulate a byte shortfall
+  ask                 User only: ask one subscribed owner (can wake it and spend its budget)
+  help                Print this message or the help of the given subcommand(s)
 
 Options:
       --data <DATA>  The node's data directory [env: STITCH_DATA]
@@ -609,7 +610,7 @@ Options:
 #### `stitch storage reclaim`
 
 ```text
-Interactive local user only: discard a single idle archived file after fresh verification
+Interactive local user only: reclaim disposable trees or one verified archived file
 
 Usage: stitch storage reclaim [OPTIONS] <ID>
 
@@ -621,6 +622,25 @@ Options:
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
+```
+
+#### `stitch storage clear-archive-hold`
+
+```text
+User only: waive this revision's archive hold for an unsupported linked tree. Does not delete
+
+Usage: stitch storage clear-archive-hold [OPTIONS] --revision <REVISION> --accept-no-archive <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --data <DATA>          The node's data directory [env: STITCH_DATA]
+      --revision <REVISION>
+      --accept-no-archive
+      --root <ROOT>          The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --node <NODE>          Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help                 Print help
 ```
 
 #### `stitch storage archive`
@@ -695,6 +715,8 @@ Options:
       --root <ROOT>            The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --ask-below <ASK_BELOW>  Opt in to one automatic owner review if free bytes after exit are below this
       --node <NODE>            Overrides the node name from config.toml [env: STITCH_NODE]
+      --disposable             Creation only: allow interactive reclamation of reproducible output trees
+      --rebuild <REBUILD>      Human-readable rebuild instructions. Never executed
   -h, --help                   Print help
 ```
 

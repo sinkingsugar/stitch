@@ -210,7 +210,7 @@ pub(crate) fn untokened(reply: Reply, token: &str) -> Reply {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
   use serde_json::json;
   use stitch_records::{Author, Draft, kinds};
@@ -227,7 +227,7 @@ mod tests {
   }
 
   /// A node with a thread.
-  async fn node() -> (
+  pub(crate) async fn node() -> (
     tempfile::TempDir,
     crate::node::NodeHandle,
     Arc<Shared>,

@@ -29,9 +29,9 @@ impl Drop for Busy {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Directory {
   name: String,
-  dev: u64,
   ino: u64,
   last_auto: Option<u64>,
   pub(super) measured: Option<u64>,
@@ -48,7 +48,7 @@ pub(super) struct Directory {
   #[serde(default)]
   pub(super) deletion: Option<archive::Deletion>,
   #[serde(default)]
-  archive_required: bool,
+  archive_required: Option<u64>,
 }
 fn directory_flags() -> OFlags {
   OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY
@@ -73,9 +73,8 @@ impl Directory {
       reclaimed: false,
       rebuild,
       deletion: None,
-      archive_required: false,
+      archive_required: None,
       name,
-      dev: m.dev(),
       ino: m.ino(),
       last_auto: None,
       measured: None,
@@ -101,7 +100,10 @@ impl Directory {
       OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
       Mode::empty(),
     )?);
-    if !stamp.metadata()?.is_file() {
+    if !stamp.metadata()?.is_file()
+      || stamp.metadata()?.dev() != dir.metadata()?.dev()
+      || dir.metadata()?.dev() != data.metadata()?.dev()
+    {
       return Err("not an identity file".into());
     }
     stamp.take(33).read_to_string(&mut marker)?;
@@ -112,6 +114,7 @@ impl Directory {
   }
   pub(super) fn open(&self, data: &Path) -> Result<File> {
     let dir = self.container(data)?;
+    let device = dir.metadata()?.dev();
     let dir = File::from(at::openat(
       &dir,
       "payload",
@@ -119,7 +122,7 @@ impl Directory {
       Mode::empty(),
     )?);
     let m = dir.metadata()?;
-    if (m.dev(), m.ino()) != (self.dev, self.ino) {
+    if (m.dev(), m.ino()) != (device, self.ino) {
       return Err("allocation identity changed".into());
     }
     Ok(dir)
@@ -196,6 +199,12 @@ pub(crate) struct Session(Option<Run>, Option<archive::Consent>);
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
+  #[serde(rename = "clear_archive_hold")]
+  ClearArchiveHold {
+    id: String,
+    revision: u64,
+    accept_no_archive: bool,
+  },
   Reclaim {
     id: String,
   },
@@ -239,6 +248,17 @@ impl Session {
       return Err("managed execution requires the local user".into());
     }
     match op {
+      Command::ClearArchiveHold {
+        id,
+        revision,
+        accept_no_archive,
+      } => {
+        if !accept_no_archive {
+          return Err("explicit waiver required".into());
+        }
+        let s = s.clone();
+        tokio::task::spawn_blocking(move || archive::tree_discard::waive(&s, &id, revision)).await?
+      }
       Command::Reclaim { id } => {
         self.1 = None;
         let s = s.clone();
@@ -285,6 +305,7 @@ impl Session {
           d.operation = None;
           d.measured = None;
           d.receipt = None;
+          d.archive_required = None;
           a.bump()?;
           a.activity = Activity::Idle(now()?);
           a.bytes = 0;
@@ -345,6 +366,7 @@ impl Session {
             return Err("interrupted operation; recovery required".into());
           }
           d.receipt = None;
+          d.archive_required = None;
           d.measured = None;
           let dir = d.clone();
           dir.open(&s.data)?;

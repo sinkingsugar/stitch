@@ -54,6 +54,7 @@ struct Allocation {
   managed: Option<managed::Directory>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct Review {
   nonce: String,
   deadline: u64,
@@ -73,6 +74,12 @@ enum Decision {
   ArchiveRequested,
 }
 type Ledger = BTreeMap<String, Allocation>;
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+  version: u32,
+  allocations: Ledger,
+}
 fn now() -> Result<u64> {
   Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
@@ -80,7 +87,13 @@ fn now() -> Result<u64> {
 // Atomic rename means a reader needs no writable lock, even on first run.
 fn read(dir: &Path) -> Result<Ledger> {
   match fs::read(dir.join("storage-v1.json")) {
-    Ok(data) => Ok(serde_json::from_slice(&data)?),
+    Ok(data) => {
+      let envelope: Envelope = serde_json::from_slice(&data)?;
+      if envelope.version != 2 {
+        return Err("unsupported storage ledger version".into());
+      }
+      Ok(envelope.allocations)
+    }
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ledger::new()),
     Err(e) => Err(e.into()),
   }
@@ -104,7 +117,15 @@ fn transaction<T>(dir: &Path, f: impl FnOnce(&mut Ledger) -> Result<T>) -> Resul
   lock.lock()?;
   let mut entries = read(dir)?;
   let result = f(&mut entries)?;
-  replace(dir, |file| Ok(serde_json::to_writer(file, &entries)?))?;
+  replace(dir, |file| {
+    Ok(serde_json::to_writer(
+      file,
+      &Envelope {
+        version: 2,
+        allocations: entries,
+      },
+    )?)
+  })?;
   Ok(result)
 }
 

@@ -12,6 +12,7 @@ fn same(a: &File, b: &File) -> Result<bool> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
   path: PathBuf,
   revision: u64,
@@ -251,7 +252,7 @@ pub(super) async fn transfer(
       if !restore && let Ok(r) = &result {
         d.receipt = Some(r.clone());
         if a.decision == Decision::ArchiveRequested {
-          d.archive_required = true;
+          d.archive_required = Some(a.revision);
           a.decision = Decision::Pending;
         }
       }

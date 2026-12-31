@@ -199,7 +199,7 @@ pub(in crate::storage::managed) fn recover(data: &Path, d: &mut Directory) -> Re
     Ok(fd) => {
       let dir = File::from(fd);
       let m = dir.metadata()?;
-      if (m.dev(), m.ino()) != (d.dev, d.ino) {
+      if (m.dev(), m.ino()) != (parent.metadata()?.dev(), d.ino) {
         return Err("wrong tombstone".into());
       }
       if digest(&dir, None)? == d.receipt.as_ref().ok_or("missing receipt")?.digest {

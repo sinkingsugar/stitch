@@ -70,7 +70,8 @@ fn run_holds_survivors_and_accounts_only_owned_storage() {
     serde_json::from_slice::<serde_json::Value>(
       &std::fs::read(data.join("storage-v1.json")).unwrap(),
     )
-    .unwrap()
+    .unwrap()["allocations"]
+      .clone()
   };
   execute("one", r#"echo data > "$STITCH_STORAGE_DIR/file""#).unwrap();
   let report = ledger();
@@ -132,7 +133,7 @@ fn run_holds_survivors_and_accounts_only_owned_storage() {
   interrupted["one"]["managed"]["operation"] = Value::from("archive-aborted");
   std::fs::write(
     data.join("storage-v1.json"),
-    serde_json::to_vec(&interrupted).unwrap(),
+    serde_json::to_vec(&serde_json::json!({"version":2,"allocations":interrupted})).unwrap(),
   )
   .unwrap();
   let node = rt.block_on(stitch_node::start(&data)).unwrap();

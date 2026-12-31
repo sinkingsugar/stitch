@@ -7,6 +7,15 @@ mod tests;
 pub(super) enum Action {
   /// Interactive local user only: reclaim disposable trees or one verified archived file.
   Reclaim { id: String },
+  /// User only: waive this revision's archive hold for an unsupported linked tree. Does not delete.
+  #[serde(rename = "clear_archive_hold")]
+  ClearArchiveHold {
+    id: String,
+    #[arg(long)]
+    revision: u64,
+    #[arg(long, required = true)]
+    accept_no_archive: bool,
+  },
   /// User only: verify a new copy below an existing absolute mounted root.
   Archive {
     id: String,
