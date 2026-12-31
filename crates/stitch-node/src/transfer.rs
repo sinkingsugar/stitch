@@ -248,6 +248,43 @@ pub(crate) async fn sweep_stale(s: &Arc<Shared>) {
   let _ = tokio::task::spawn_blocking(move || s2.transfer_partials.sweep(&s2.transfer_blobs)).await;
 }
 
+/// How long a transfer the user allowed may be tried again unasked.
+const ALLOWED_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// Transfers the user allowed on this node for threads of other nodes. One
+/// that fails (a dropped connection, a node restarting) is called again by
+/// its thread: the very same one (thread, path and, for a write, the
+/// content) is not asked again within `ALLOWED_TTL`; a write is forgotten
+/// once it is done. Not kept over a restart.
+#[derive(Default)]
+pub(crate) struct TransferAllowed {
+  given: Mutex<HashMap<String, Instant>>,
+}
+
+impl TransferAllowed {
+  fn has(&self, key: &str) -> bool {
+    let mut given = self.given.lock().expect("transfer_allowed lock");
+    given.retain(|_, at| at.elapsed() < ALLOWED_TTL);
+    given.contains_key(key)
+  }
+
+  fn add(&self, key: String) {
+    self
+      .given
+      .lock()
+      .expect("transfer_allowed lock")
+      .insert(key, Instant::now());
+  }
+
+  fn done(&self, key: &str) {
+    self
+      .given
+      .lock()
+      .expect("transfer_allowed lock")
+      .remove(key);
+  }
+}
+
 /// Identifies the agent thread that requested a transfer, so the target node
 /// enforces its own approval policy (user CLI `stitch cp` carries `None`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1654,6 +1691,7 @@ async fn receive_to_dest(
   raw_dest: &str,
   cwd: Option<&Path>,
   overwrite: bool,
+  allowed: Option<&Path>,
   cancel: &Arc<AtomicBool>,
   kept: &crate::kept::Kept,
 ) -> Result<(PathBuf, usize, u64)> {
@@ -1674,6 +1712,16 @@ async fn receive_to_dest(
     .await
     .map_err(|e| Error::Config(e.to_string()))??
   };
+  // What was judged or approved is what is written.
+  if let Some(allowed) = allowed
+    && allowed != root
+  {
+    return Err(Error::Config(format!(
+      "the destination changed since this was allowed (`{}`, now `{}`): nothing written",
+      allowed.display(),
+      root.display()
+    )));
+  }
 
   let staging_path = staging_path_for(&root, manifest.is_dir);
   let dest_lock = s.transfer_partials.lock_for(&staging_path);
@@ -2103,29 +2151,187 @@ async fn resolve_peer_addr<'a>(
   Ok((net, addr))
 }
 
-/// Enforces this target node's own approval policy for an agent-initiated
-/// remote transfer (`caller: Some(..)`). User-initiated CLI transfers
-/// (`caller: None`) run directly. Mirrors `remote.rs:529`: only explicit yolo
-/// (`"allow"`, never `"auto"`) runs unasked on the target node.
+/// What an "always" answer allows in the thread's place, as
+/// `[shell.places]` keeps it: sending from or to another node where the
+/// thread runs, and, on the node asked, each side of a transfer. One that
+/// replaces files is granted apart.
+/// Never a shell's prefix (`Shared::live_for` leaves them out).
+const GRANT_ASK: &str = "transfer:call";
+const GRANT_ASK_FORCE: &str = "transfer:call-overwrite";
+const GRANT_READ: &str = "transfer:read";
+const GRANT_WRITE: &str = "transfer:write";
+const GRANT_WRITE_FORCE: &str = "transfer:write-overwrite";
+
+/// Whether a place's grant is a transfer's, not a command's prefix.
+pub(crate) fn is_grant(grant: &str) -> bool {
+  grant.starts_with("transfer:")
+}
+
+/// Whether `grant` was given in a place: replacing files covers not
+/// replacing any.
+fn granted_in(s: &Shared, place: &str, grant: &str) -> bool {
+  let given = s.granted(place);
+  let has = |g: &str| given.iter().any(|x| x == g);
+  has(grant)
+    || (grant == GRANT_ASK && has(GRANT_ASK_FORCE))
+    || (grant == GRANT_WRITE && has(GRANT_WRITE_FORCE))
+}
+
+/// Existing files a transfer replaces.
+#[derive(Clone, Debug, Default)]
+struct Replaced {
+  files: usize,
+  bytes: u64,
+  /// The first few, as the guard reads them.
+  some: Vec<String>,
+}
+
+impl Replaced {
+  /// Every file at or under `path` (as many as a transfer may carry):
+  /// what one may replace there, before what it carries is known.
+  fn under(path: &Path) -> Replaced {
+    let mut files = Vec::new();
+    let mut dirs = vec![path.to_owned()];
+    while let Some(p) = dirs.pop() {
+      if files.len() >= MAX_FILES {
+        break;
+      }
+      match fs::symlink_metadata(&p) {
+        Ok(m) if m.is_dir() => {
+          dirs.extend(
+            fs::read_dir(&p)
+              .into_iter()
+              .flatten()
+              .flatten()
+              .map(|e| e.path()),
+          );
+        }
+        Ok(_) => files.push(p),
+        Err(_) => {}
+      }
+    }
+    files.sort();
+    Replaced::of(files.iter().map(PathBuf::as_path))
+  }
+
+  fn of<'a>(targets: impl Iterator<Item = &'a Path>) -> Replaced {
+    let mut r = Replaced::default();
+    for t in targets {
+      let Ok(meta) = fs::symlink_metadata(t) else {
+        continue;
+      };
+      r.files += 1;
+      r.bytes += meta.len();
+      if r.some.len() < 10 {
+        r.some.push(t.display().to_string());
+      }
+    }
+    r
+  }
+}
+
+/// A side of a transfer this node is asked for.
+struct Side {
+  /// As the question says it.
+  command: String,
+  grant: &'static str,
+  /// The very same transfer, for `TransferAllowed`.
+  key: String,
+  /// What the hazard guard judges in auto mode; none: it replaces nothing
+  /// here (a read, or new files), so there is nothing to judge.
+  judged: Option<Value>,
+}
+
+/// The thread's place, for its approval mode and grants. A thread started
+/// a moment ago may not be here yet: its node is asked for it once.
+async fn place_of(
+  s: &Arc<Shared>,
+  asker_peer: &str,
+  thread: &RecordId,
+) -> Option<crate::place::Place> {
+  if let Ok((_, place)) = s.thread_place(thread) {
+    return Some(place);
+  }
+  let synced = crate::node::sync_all(s, Some(asker_peer));
+  let _ = tokio::time::timeout(Duration::from_secs(10), synced).await;
+  s.thread_place(thread).ok().map(|(_, place)| place)
+}
+
+/// Refuses a thread that is read-only now (the user may have switched it
+/// while a question waited).
+fn read_only_now(s: &Shared, thread: &RecordId) -> std::result::Result<(), String> {
+  let index = s.state().index.lock().expect("index lock");
+  if crate::meta::read_only(&index, thread) {
+    return Err("read-only thread cannot transfer files".into());
+  }
+  Ok(())
+}
+
+/// Enforces this node's own approval policy for a side of a transfer an
+/// agent on another node asked for (`caller: Some(..)`; the user's own
+/// `stitch cp` runs directly), by the mode where its thread works: yolo
+/// runs it; auto runs it unless it replaces files here and the hazard
+/// guard flags that; the others ask, "always" granting it in that place.
 async fn authorize_remote(
   s: &Arc<Shared>,
   asker_peer: &str,
   caller: Option<&TransferCaller>,
-  command: String,
+  side: &Side,
 ) -> std::result::Result<(), String> {
   let Some(c) = caller else {
     return Ok(());
   };
+  let node = s.state().node.to_string();
   let thread: RecordId = c.thread.parse().map_err(|e| format!("{e}"))?;
   let repo: RepoId = c.repo.parse().map_err(|e| format!("{e}"))?;
   let root = s
     .state()
     .root(&repo)
-    .ok_or_else(|| format!("repository {} is not held on {}", c.repo, s.state().node))?;
-  // Yolo only: auto mode has no hazard guard for a peer's request here.
-  if s.approval_of_thread(&thread) == "allow" {
+    .ok_or_else(|| format!("repository {} is not held on {node}", c.repo))?;
+  let place = place_of(s, asker_peer, &thread).await;
+  read_only_now(s, &thread)?;
+  let mode = match &place {
+    Some(p) => s.approval_in(p),
+    // Its place may be stricter than the node: auto asks then.
+    None => match s.approval() {
+      mode if mode == crate::rules::AUTO => "ask".into(),
+      mode => mode,
+    },
+  };
+  if mode == "allow" {
     return Ok(());
   }
+  if s.transfer_allowed.has(&side.key) {
+    return Ok(());
+  }
+  let key = place.map(|p| p.key());
+  let mut verdict = None;
+  if mode == crate::rules::AUTO {
+    let Some(input) = &side.judged else {
+      return Ok(());
+    };
+    let guard = crate::hazard::Guard::for_thread(s, &thread, crate::hazard::Role::User);
+    verdict = guard
+      .check(crate::hazard::Action::Tool {
+        name: "transfer".into(),
+        input: input.clone(),
+      })
+      .await;
+    match &verdict {
+      Some(v) if v.fails() => {
+        return Err(format!("on {node}: {}", crate::hazard::unavailable(v)));
+      }
+      Some(v) if v.asks() => {}
+      _ => return Ok(()),
+    }
+  } else if key.as_ref().is_some_and(|k| granted_in(s, k, side.grant)) {
+    return Ok(());
+  }
+  let guarded = verdict.is_some();
+  let stopped = verdict
+    .as_ref()
+    .map(crate::hazard::declined)
+    .unwrap_or_default();
   let approver = crate::detached::headless_for(
     s.clone(),
     root,
@@ -2134,15 +2340,41 @@ async fn authorize_remote(
       withdrawn: "withdrawn: the caller is gone",
     }),
   );
-  let req = ApprovalRequest::new(thread, "transfer".into(), command);
-  let decision = approver(req).await;
+  // Yolo turned on, or this granted by another question's "always",
+  // answers it; what the guard stopped is the user's alone.
+  let allowed_now = (!guarded).then(|| -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let (weak, thread, key, grant) = (Arc::downgrade(s), thread.clone(), key.clone(), side.grant);
+    Arc::new(move || {
+      weak.upgrade().is_some_and(|s| {
+        s.approval_of_thread(&thread) == "allow"
+          || key.as_ref().is_some_and(|k| granted_in(&s, k, grant))
+      })
+    })
+  });
+  let decision = approver(ApprovalRequest {
+    grant: match (&key, guarded) {
+      (Some(_), false) => vec![side.grant.into()],
+      _ => Vec::new(),
+    },
+    allowed_now,
+    user_only: guarded,
+    verdict: verdict.clone(),
+    ..ApprovalRequest::new(
+      thread.clone(),
+      SESSION.into(),
+      crate::hazard::question(&side.command, verdict.as_ref()),
+    )
+  })
+  .await;
   if !decision.allow {
     let why = decision
       .reason
       .map(|r| format!(" ({r})"))
       .unwrap_or_default();
-    return Err(format!("transfer declined on {}{why}", s.state().node));
+    return Err(format!("transfer declined on {node}{why}{stopped}"));
   }
+  read_only_now(s, &thread)?;
+  s.transfer_allowed.add(side.key.clone());
   Ok(())
 }
 
@@ -2163,7 +2395,13 @@ pub(crate) async fn answer_stage(
     sh_quote(&resolved.display().to_string()),
     s.state().node
   );
-  if let Err(e) = authorize_remote(s, asker_peer, caller, cmd).await {
+  let side = Side {
+    key: allowed_key(caller, &cmd),
+    command: cmd,
+    grant: GRANT_READ,
+    judged: None,
+  };
+  if let Err(e) = authorize_remote(s, asker_peer, caller, &side).await {
     return Reply::Error(e);
   }
   let (_guard, cancel) = CancelGuard::new();
@@ -2187,6 +2425,24 @@ pub(crate) async fn answer_stage(
     Ok(Err(e)) => Reply::Error(e.to_string()),
     Err(e) => Reply::Error(e.to_string()),
   }
+}
+
+/// What names a transfer in `TransferAllowed`: who asked it, and what.
+fn allowed_key(caller: Option<&TransferCaller>, what: &str) -> String {
+  format!("{} {what}", caller.map_or("", |c| c.thread.as_str()))
+}
+
+/// What a manifest would write, by content (its lease is each try's own).
+fn content_of(manifest: &TransferManifest) -> String {
+  let what = json!([
+    manifest.is_dir,
+    manifest.name,
+    manifest.entries,
+    manifest.empty_dirs
+  ]);
+  blake3::hash(what.to_string().as_bytes())
+    .to_hex()
+    .to_string()
 }
 
 /// What a transfer asked by a thread on another node neither reads nor
@@ -2220,18 +2476,24 @@ pub(crate) async fn answer_receive(
   let dest_check = dest.to_owned();
   let kept = kept_from(s, caller);
   let kept_check = kept.clone();
-  let planned_root = match tokio::task::spawn_blocking(move || {
+  let (planned_root, replaced) = match tokio::task::spawn_blocking(move || {
     let p = plan_dest(&manifest_check, &dest_check, None, overwrite, &kept_check)?;
     check_dest(
       &kept_check,
       &p.root,
       p.files.iter().map(|(t, _)| t.as_path()),
     )?;
-    Ok::<_, Error>(p.root)
+    // Without `overwrite` what is there already is the same (a resume).
+    let replaced = if overwrite {
+      Replaced::of(p.files.iter().map(|(t, _)| t.as_path()))
+    } else {
+      Replaced::default()
+    };
+    Ok::<_, Error>((p.root, replaced))
   })
   .await
   {
-    Ok(Ok(root)) => root,
+    Ok(Ok(planned)) => planned,
     Ok(Err(e)) => return Reply::Error(e.to_string()),
     Err(e) => return Reply::Error(e.to_string()),
   };
@@ -2244,7 +2506,28 @@ pub(crate) async fn answer_receive(
     manifest.entries.len(),
     format_bytes(manifest.total_bytes),
   );
-  if let Err(e) = authorize_remote(s, asker_peer, caller, cmd).await {
+  let side = Side {
+    key: allowed_key(caller, &format!("{cmd} {}", content_of(&manifest))),
+    command: cmd,
+    grant: if overwrite {
+      GRANT_WRITE_FORCE
+    } else {
+      GRANT_WRITE
+    },
+    judged: (replaced.files > 0).then(|| {
+      json!({
+        "write_to": planned_root.display().to_string(),
+        "on_node": s.state().node.to_string(),
+        "from_node": source_node,
+        "files": manifest.entries.len(),
+        "size": format_bytes(manifest.total_bytes),
+        "replaces_existing_files": replaced.files,
+        "replaced_size": format_bytes(replaced.bytes),
+        "some_replaced": replaced.some,
+      })
+    }),
+  };
+  if let Err(e) = authorize_remote(s, asker_peer, caller, &side).await {
     return Reply::Error(e);
   }
   let (_cancel_guard, cancel) = CancelGuard::new();
@@ -2256,13 +2539,16 @@ pub(crate) async fn answer_receive(
     &manifest,
     dest,
     None,
-    overwrite,
+    // Allowed as replacing nothing: a file put there since is not replaced.
+    overwrite && (caller.is_none() || replaced.files > 0),
+    Some(&planned_root),
     &cancel,
     &kept,
   )
   .await
   {
     Ok((written_path, files, bytes)) => {
+      s.transfer_allowed.done(&side.key);
       let info = TransferResult {
         from_node: source_node.to_owned(),
         from_path: String::new(),
@@ -2463,7 +2749,7 @@ pub(crate) async fn run(
       let skipped_symlinks = manifest.skipped_symlinks;
       let skipped_special = manifest.skipped_special;
       let res = receive_to_dest(
-        s, &node, &manifest, &dst_path, cwd, overwrite, &cancel, &kept,
+        s, &node, &manifest, &dst_path, cwd, overwrite, None, &cancel, &kept,
       )
       .await;
       cleanup_remote_lease(s, &node, lease_id, staged_hashes).await;
@@ -2585,7 +2871,9 @@ pub(crate) fn definition(peers: &[String], me: &str) -> ToolDef {
        side may be a local path (relative to this thread's directory, or `~/…`) or `<node>:<path>` \
        on another node ({nodes}; relative remote paths resolve against that node's home directory). \
        Two remote nodes transfer directly peer-to-peer. Refuses to overwrite existing files \
-       unless `overwrite: true`."
+       unless `overwrite: true`. In a conversation, one that takes longer than a minute (large, \
+       or waiting for the user's approval on the other node) goes on as a job: the call returns, \
+       and the thread is told when it ends."
     ),
     input_schema: json!({
       "type": "object",
@@ -2619,15 +2907,109 @@ fn format_endpoint_for_approval(spec: &str, me: &str, cwd: Option<&Path>) -> Str
   }
 }
 
-/// Runs the `transfer` agent tool with approval and mode checks.
-/// `strict_yolo` is true only in `"allow"` mode (not `"auto"`): auto mode
-/// asks the user since there is no hazard guard for cross-node transfers.
+/// The session name a transfer's questions carry.
+const SESSION: &str = "transfer";
+
+/// How long the tool's call waits for its transfer before it goes on as a
+/// job, in milliseconds (a test shortens it).
+#[doc(hidden)]
+pub static CALL_WAITS_MS: AtomicU64 = AtomicU64::new(60_000);
+
+/// A running task, stopped when dropped.
+struct Task<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for Task<T> {
+  fn drop(&mut self) {
+    self.0.abort();
+  }
+}
+
+/// The questions of `thread` its transfers wait on: this node's, or synced
+/// from the one that asks.
+fn waits_for(s: &Shared, thread: &RecordId) -> Vec<stitch_store::IndexedRecord> {
+  let Ok((root, _)) = s.thread_place(thread) else {
+    return Vec::new();
+  };
+  let mut open = crate::detached::open_questions(s, &root, thread).unwrap_or_default();
+  open.retain(|q| q.fields.get("session").and_then(Value::as_str) == Some(SESSION));
+  open
+}
+
+/// Judges, as `edit_file` is, replacing files here: a remote side is
+/// judged by its own node. `Ok(None)`: it runs.
+async fn judge_here(
+  hazard: Option<&crate::hazard::Guard>,
+  me: &str,
+  cwd: Option<&Path>,
+  from: &str,
+  to: &str,
+  overwrite: bool,
+) -> Result<Option<crate::hazard::Verdict>> {
+  let (Some(guard), true, Endpoint::Local(dest)) = (hazard, overwrite, parse_endpoint(to, me)?)
+  else {
+    return Ok(None);
+  };
+  let mut dest = resolve_local_path(&dest, cwd)?;
+  // Into a directory it goes by its source's name, when that says one.
+  let name = match parse_endpoint(from, me)? {
+    Endpoint::Local(p) => resolve_local_path(&p, cwd)?
+      .file_name()
+      .map(|n| n.to_string_lossy().into_owned()),
+    Endpoint::Remote { path, .. } => path
+      .trim_end_matches('/')
+      .rsplit('/')
+      .next()
+      .map(str::to_owned),
+  };
+  if let Some(name) = name.filter(|n| valid_name(n) && n != "~")
+    && dest.is_dir()
+    && !dest.join(INCOMPLETE_MARKER).is_file()
+  {
+    dest.push(name);
+  }
+  let there = tokio::task::spawn_blocking({
+    let dest = dest.clone();
+    move || Replaced::under(&dest)
+  })
+  .await
+  .map_err(|e| Error::Config(e.to_string()))?;
+  if there.files == 0 {
+    return Ok(None);
+  }
+  let Some(v) = guard
+    .check(crate::hazard::Action::Tool {
+      name: SESSION.into(),
+      input: json!({
+        "write_to": dest.display().to_string(),
+        "on_node": me,
+        "from": from,
+        "existing_files_there_it_may_replace": there.files,
+        "existing_size": format_bytes(there.bytes),
+        "some_existing": there.some,
+      }),
+    })
+    .await
+  else {
+    return Ok(None);
+  };
+  crate::hazard::record(&v);
+  if v.fails() {
+    return Err(Error::Config(crate::hazard::unavailable(&v)));
+  }
+  Ok(v.asks().then_some(v))
+}
+
+/// Runs the `transfer` agent tool with approval and mode checks here
+/// (each other node makes its own, `authorize_remote`). `unasked`: the
+/// thread's calls run without asking (yolo; auto, where `hazard` judges
+/// what replaces files here).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn tool(
   s: &Arc<Shared>,
   thread: &RecordId,
   asker: &Asker,
-  strict_yolo: bool,
+  unasked: bool,
+  hazard: Option<&crate::hazard::Guard>,
   fixer: bool,
   cwd: Option<&Path>,
   input: Value,
@@ -2652,47 +3034,175 @@ pub(crate) async fn tool(
   }
   let args: Input = serde_json::from_value(input).map_err(|e| Error::Config(e.to_string()))?;
   let me = s.state().node.to_string();
-  if !strict_yolo {
+  let (root, place) = s.thread_place(thread)?;
+  let flag = if args.overwrite { " --force" } else { "" };
+  let from_q = format_endpoint_for_approval(&args.from, &me, cwd);
+  let to_q = format_endpoint_for_approval(&args.to, &me, cwd);
+  let place = place.key();
+  let grant = if args.overwrite {
+    GRANT_ASK_FORCE
+  } else {
+    GRANT_ASK
+  };
+  let verdict = if unasked {
+    judge_here(hazard, &me, cwd, &args.from, &args.to, args.overwrite).await?
+  } else {
+    None
+  };
+  let guarded = verdict.is_some();
+  if guarded || (!unasked && !granted_in(s, &place, grant)) {
+    let stopped = verdict
+      .as_ref()
+      .map(crate::hazard::declined)
+      .unwrap_or_default();
     let Some(approver) = &asker.approver else {
-      return Err(Error::Config(
-        "transferring files needs user approval, and this thread has no approver".into(),
-      ));
+      return Err(Error::Config(format!(
+        "transferring files needs user approval, and this thread has no approver{stopped}"
+      )));
     };
-    let flag = if args.overwrite { " --force" } else { "" };
-    let from_q = format_endpoint_for_approval(&args.from, &me, cwd);
-    let to_q = format_endpoint_for_approval(&args.to, &me, cwd);
     let cmd = format!("stitch cp{flag} {from_q} {to_q}");
-    let req = ApprovalRequest::new(thread.clone(), "transfer".into(), cmd);
-    let decision = approver(req).await;
+    let allowed_now = (!guarded).then(|| -> Arc<dyn Fn() -> bool + Send + Sync> {
+      let (weak, place, thread) = (Arc::downgrade(s), place.clone(), thread.clone());
+      Arc::new(move || {
+        weak.upgrade().is_some_and(|s| {
+          s.approval_of_thread(&thread) == "allow" || granted_in(&s, &place, grant)
+        })
+      })
+    });
+    let decision = approver(ApprovalRequest {
+      grant: if guarded {
+        Vec::new()
+      } else {
+        vec![grant.into()]
+      },
+      allowed_now,
+      user_only: guarded,
+      verdict: verdict.clone(),
+      ..ApprovalRequest::new(
+        thread.clone(),
+        SESSION.into(),
+        crate::hazard::question(&cmd, verdict.as_ref()),
+      )
+    })
+    .await;
     if !decision.allow {
       let why = decision
         .reason
         .map(|r| format!(": {r}"))
         .unwrap_or_default();
-      return Err(Error::Config(format!("transfer declined{why}")));
+      return Err(Error::Config(format!("transfer declined{why}{stopped}")));
     }
+    read_only_now(s, thread).map_err(Error::Config)?;
   }
-  let (root, _) = s.thread_place(thread)?;
   let caller = TransferCaller {
     thread: thread.to_string(),
     repo: root.repo().to_string(),
   };
-  let res = run(
-    s,
-    &args.from,
-    &args.to,
-    cwd,
-    args.overwrite,
-    Some(caller),
-    kept,
-  )
-  .await?;
-  Ok(res.summary())
+  let mut task = Task(tokio::spawn({
+    let (s, kept, cwd) = (s.clone(), kept.clone(), cwd.map(Path::to_path_buf));
+    async move {
+      run(
+        &s,
+        &args.from,
+        &args.to,
+        cwd.as_deref(),
+        args.overwrite,
+        Some(caller),
+        &kept,
+      )
+      .await
+      .map(|r| r.summary())
+    }
+  }));
+  let waits = Duration::from_millis(CALL_WAITS_MS.load(Ordering::Relaxed));
+  // A detached thread's work ends with its turn (design §2.3): it holds
+  // the call, and whoever started it is told what it waits on.
+  let detached = root
+    .read_record(thread)
+    .is_ok_and(|r| r.field_bool("detached") == Some(true));
+  loop {
+    if let Ok(done) = tokio::time::timeout(waits, &mut task.0).await {
+      return done.map_err(|e| Error::Config(e.to_string()))?;
+    }
+    if !detached {
+      break;
+    }
+    for q in waits_for(s, thread) {
+      crate::weave::tell_blocked(s, thread, &q.id);
+    }
+  }
+  // Large, or a node waits for the user: the conversation is not held.
+  let id = s.shells.watch(
+    thread,
+    crate::jobs::On::Work {
+      what: format!("transfer{flag} {from_q} → {to_q}"),
+      end: Box::pin(async move {
+        match (&mut task.0).await {
+          Ok(done) => done.map_err(|e| e.to_string()),
+          Err(e) => Err(e.to_string()),
+        }
+      }),
+    },
+    crate::jobs::Limit::default(),
+  );
+  let asked: Vec<String> = waits_for(s, thread)
+    .iter()
+    .map(|q| {
+      let command = q.fields.get("command").and_then(Value::as_str);
+      format!("on {}: `{}`", q.node, command.unwrap_or_default())
+    })
+    .collect();
+  let state = if asked.is_empty() {
+    "It is still running.".to_owned()
+  } else {
+    format!(
+      "It waits for the user's approval {}. Tell them.",
+      asked.join("; ")
+    )
+  };
+  Ok(format!(
+    "Not done yet: it goes on as job {id}. {state} This thread is told when it ends (woken if it \
+     is idle): go on with other work or end the turn; do not call it again. job_stop stops it."
+  ))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_retried_transfer_is_the_same_by_content_not_by_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    fs::write(&file, "one").unwrap();
+    let stage = || {
+      let (_guard, cancel) = CancelGuard::new();
+      stage_local(
+        &TransferSources::default(),
+        file.to_str().unwrap(),
+        None,
+        &cancel,
+        &crate::kept::Kept::default(),
+      )
+      .unwrap()
+      .0
+    };
+    let first = stage();
+    let mut again = stage();
+    again.lease_id = Some(99);
+    assert_eq!(content_of(&first), content_of(&again));
+    fs::write(&file, "two").unwrap();
+    assert_ne!(content_of(&first), content_of(&stage()));
+
+    assert_eq!(Replaced::under(dir.path()).files, 1);
+    assert_eq!(Replaced::under(&dir.path().join("none")).files, 0);
+
+    let allowed = TransferAllowed::default();
+    allowed.add("t write".into());
+    assert!(allowed.has("t write") && !allowed.has("u write"));
+    allowed.done("t write");
+    assert!(!allowed.has("t write"));
+  }
 
   #[test]
   fn parse_endpoint_recognizes_nodes_and_local_paths() {

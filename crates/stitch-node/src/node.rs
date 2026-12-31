@@ -584,6 +584,9 @@ pub(crate) struct Shared {
   /// Resumable receiver-side partial transfer artifacts, locked per destination
   /// and swept after their idle TTL so dropped transfers never leak until restart.
   pub(crate) transfer_partials: crate::transfer::TransferPartials,
+  /// Transfers the user allowed here for threads of other nodes, so one
+  /// that is retried is not asked again.
+  pub(crate) transfer_allowed: crate::transfer::TransferAllowed,
   /// A phone's clones of projects, one fetch at a time each.
   pub(crate) clones: crate::clones::Clones,
   /// Push notifications to the user's phones, when this node has a key.
@@ -767,8 +770,11 @@ impl Shared {
       .listing()
       .await
       .into_iter()
-      .filter(|r| r.kind == "shell")
-      .map(|r| format!("`{}` running in a shell", r.what))
+      .filter_map(|r| match r.kind {
+        "shell" => Some(format!("`{}` running in a shell", r.what)),
+        "work" => Some(format!("`{}` running", r.what)),
+        _ => None,
+      })
       .collect();
     (out, shells)
   }
@@ -2139,7 +2145,11 @@ impl Shared {
             || (&newest != t && crate::meta::read_only(&index, &newest))
         }),
         yolo: crate::rules::runs_unasked(&s.approval_in(&place)),
-        allow: s.granted(&key),
+        allow: {
+          let mut allow = s.granted(&key);
+          allow.retain(|g| !crate::transfer::is_grant(g));
+          allow
+        },
         mcp: s
           .mcp_grants
           .lock()
@@ -3907,6 +3917,7 @@ async fn start_inner(
     transfer_blobs,
     transfer_staged: Default::default(),
     transfer_partials: Default::default(),
+    transfer_allowed: Default::default(),
     clones: Default::default(),
     pusher: Default::default(),
     #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
@@ -4302,6 +4313,10 @@ async fn start_inner(
         Err(e) => eprintln!("{}: open turns not sealed: {e}", root.repo()),
       }
     }
+    // What runs in threads' shells is cut: each is told at the next start.
+    // Transfers end here, before the network under them does.
+    keep_cut_shells(&shared).await;
+    shared.shells.end_work();
     // No more questions from other nodes, and those being answered lose
     // their asker (what they run is dropped), before the servers stop,
     // which then start for nothing (`Mcp::stop_all`).
@@ -4312,8 +4327,6 @@ async fn start_inner(
     crate::spaces::net::stop(&shared.spaces).await;
     shared.web.shutdown().await;
     shared.mcp.stop_all().await;
-    // What runs in threads' shells is cut: each is told at the next start.
-    keep_cut_shells(&shared).await;
     shared.shells.close_all().await;
     if personal
       && stitch_shell::CAN_SPAWN

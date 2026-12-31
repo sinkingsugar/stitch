@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use stitch_records::RecordId;
 use stitch_shell::{Regex, Session, Status, StopSignal, Until, Wait};
 
@@ -46,6 +47,12 @@ pub(crate) enum On {
     /// set, and each time the file is looked at or opened.
     kept: crate::kept::Kept,
   },
+  /// Work of the node's own a call left running (a transfer): `what` it
+  /// is, as said, and its end. Dropping `end` stops the work.
+  Work {
+    what: String,
+    end: BoxFuture<'static, std::result::Result<String, String>>,
+  },
 }
 
 /// Conditions on a file; those given must all hold, and with none it
@@ -71,6 +78,8 @@ pub(crate) struct Limit {
 enum Target {
   Session(String),
   File(PathBuf),
+  /// Work of the node's own: what it is.
+  Work(String),
 }
 
 struct Job {
@@ -91,6 +100,8 @@ struct Job {
   limit: Limit,
   started: jiff::Timestamp,
   task: tokio::task::AbortHandle,
+  /// Nobody is told of its end (`unwatch` of work, which goes on).
+  untold: bool,
 }
 
 impl Job {
@@ -255,6 +266,16 @@ fn target_of(target: &Target, command: &str) -> String {
     Target::Session(name) if command.is_empty() => format!("session \"{name}\""),
     Target::Session(name) => format!("session \"{name}\", `{command}`"),
     Target::File(path) => format!("file {}", path.display()),
+    Target::Work(what) => what.clone(),
+  }
+}
+
+/// A job's kind, as the lists say it.
+fn kind_of(target: &Target, entered: Option<Instant>) -> &'static str {
+  match target {
+    Target::Work(_) => "work",
+    _ if entered.is_some() => "shell",
+    _ => "watch",
   }
 }
 
@@ -505,6 +526,7 @@ impl Shells {
           }
         }
         Target::File(path) => add(&t, format!("job {id} watching {}", path.display())),
+        Target::Work(what) => add(&t, format!("job {id}: {what}")),
       }
     }
     let mut loose: Vec<(String, String, RecordId)> = Vec::new();
@@ -588,6 +610,10 @@ impl Shells {
       else {
         return false;
       };
+      if matches!(jobs[i].target, Target::Work(_)) {
+        jobs[i].untold = true;
+        return true;
+      }
       jobs.remove(i)
     };
     job.task.abort();
@@ -597,6 +623,34 @@ impl Shells {
     };
     self.ended(job, state.into(), None);
     true
+  }
+
+  /// Stops a job that is work of the node's own; `false` for any other.
+  fn stop_work(&self, id: u64) -> bool {
+    let job = {
+      let mut jobs = self.jobs.lock().expect("jobs lock");
+      let Some(i) = jobs
+        .iter()
+        .position(|j| j.id == id && matches!(j.target, Target::Work(_)))
+      else {
+        return false;
+      };
+      jobs.remove(i)
+    };
+    job.task.abort();
+    self.ended(job, "stopped".into(), None);
+    true
+  }
+
+  /// Ends the node's own work, telling nothing: the node stops.
+  pub(crate) fn end_work(&self) {
+    self.jobs.lock().expect("jobs lock").retain(|j| {
+      let work = matches!(j.target, Target::Work(_));
+      if work {
+        j.task.abort();
+      }
+      !work
+    });
   }
 
   /// Keeps a job that ended, listed for an hour with its output.
@@ -660,6 +714,13 @@ impl Shells {
         file_condition_of(until),
         jiff::Timestamp::now(),
       ),
+      On::Work { what, .. } => (
+        Target::Work(what.clone()),
+        String::new(),
+        None,
+        "tells when it ends".into(),
+        jiff::Timestamp::now(),
+      ),
     };
     // Held while it starts, so it is listed before it can fire.
     let mut jobs = self.jobs.lock().expect("jobs lock");
@@ -691,6 +752,7 @@ impl Shells {
           },
           None => Fired::File(file_until(&path, &until, &kept).await),
         },
+        On::Work { end, .. } => Fired::Work(end.await),
       };
       let Some(job) = shells.take_job(id) else {
         return;
@@ -718,6 +780,7 @@ impl Shells {
         .and_then(|(_, s)| output_of(s, job.entered))
         .or_else(|| match &said {
           Fired::Session(Ok(w), _) | Fired::TimedOut(Ok(w), _) => Some(w.outcome.output.clone()),
+          Fired::Work(Ok(said) | Err(said)) => Some(said.clone()),
           _ => None,
         });
       let state = state_of(&said, stopped.as_ref());
@@ -731,8 +794,9 @@ impl Shells {
         note.push_str(&format!("\n[Session \"{name}\" is closed with it.]"));
       }
       let thread = job.thread.clone();
+      let untold = job.untold;
       shells.ended(job, state, output);
-      if let Some(notify) = shells.notify.get() {
+      if !untold && let Some(notify) = shells.notify.get() {
         notify(thread, note);
       }
     });
@@ -748,6 +812,7 @@ impl Shells {
       limit,
       started,
       task: task.abort_handle(),
+      untold: false,
     });
     id
   }
@@ -798,12 +863,16 @@ impl Shells {
     }
     for j in jobs.iter().filter(|j| !covered.contains(&j.id)) {
       out.push(Listed {
-        kind: "watch",
+        kind: match &j.target {
+          Target::Work(_) => "work",
+          _ => "watch",
+        },
         id: format!("job:{}", j.id),
         thread: j.thread.clone(),
         what: match &j.target {
           Target::Session(name) => format!("session {name}"),
           Target::File(path) => path.display().to_string(),
+          Target::Work(what) => what.clone(),
         },
         state: format!("job {}: {}", j.id, j.said()),
         started: j.started,
@@ -819,6 +888,9 @@ impl Shells {
   pub async fn stop(&self, id: &str) -> std::result::Result<String, String> {
     if let Some(n) = id.strip_prefix("job:") {
       let n: u64 = n.parse().map_err(|_| format!("no job {id}"))?;
+      if self.stop_work(n) {
+        return Ok(format!("job {n} stopped"));
+      }
       return if self.cancel(n, None) {
         Ok(format!("job {n} cancelled"))
       } else {
@@ -1007,6 +1079,10 @@ impl Shells {
     if let Some(job) = live {
       job.task.abort();
       let what = what_of(job.id, &job.target, &job.command);
+      if matches!(job.target, Target::Work(_)) {
+        self.ended(job, "stopped".into(), None);
+        return Ok(format!("{what}: stopped."));
+      }
       let (Target::Session(name), Some(entered)) = (job.target.clone(), job.entered) else {
         self.ended(
           job,
@@ -1247,11 +1323,7 @@ impl Shells {
       .iter()
       .filter(|j| ours(&j.thread))
       .map(|j| {
-        let kind = if j.entered.is_some() {
-          "shell"
-        } else {
-          "watch"
-        };
+        let kind = kind_of(&j.target, j.entered);
         let row = format!(
           "job {} ({kind}){}: {}; started {} ({} ago); running: {}",
           j.id,
@@ -1305,11 +1377,7 @@ impl Shells {
     let mut ended = self.ended.lock().expect("ended lock");
     prune(&mut ended);
     for e in ended.iter().rev().filter(|e| ours(&e.thread)) {
-      let kind = if e.entered.is_some() {
-        "shell"
-      } else {
-        "watch"
-      };
+      let kind = kind_of(&e.target, e.entered);
       let at = now - jiff::SignedDuration::try_from(e.at.elapsed()).unwrap_or_default();
       out.push(format!(
         "job {} ({kind}){}: {}; started {}; {} at {} ({} ago) (the job {})",
@@ -1356,6 +1424,12 @@ impl Shells {
     let target = |t: &Target| match t {
       Target::Session(n) => (Some(n.clone()), None),
       Target::File(p) => (None, Some(p.display().to_string())),
+      Target::Work(_) => (None, None),
+    };
+    // Work has no command line: what it is stands there.
+    let said = |t: &Target, command: &str| match t {
+      Target::Work(what) => Some(what.clone()),
+      _ => (!command.is_empty()).then(|| command.to_owned()),
     };
     let mut out = Vec::new();
     let mut watched: HashSet<(String, String)> = HashSet::new();
@@ -1389,11 +1463,11 @@ impl Shells {
         format!("job {id} running"),
         json!({
           "job": id,
-          "kind": if entered.is_some() { "shell" } else { "watch" },
+          "kind": kind_of(&tg, entered),
           "thread": t.to_string(),
           "session": session,
           "file": file,
-          "command": (!command.is_empty()).then_some(command),
+          "command": said(&tg, &command),
           "condition": condition,
           "started": stamp(started),
           "running": true,
@@ -1437,11 +1511,11 @@ impl Shells {
         format!("job {} ended", e.id),
         json!({
           "job": e.id,
-          "kind": if e.entered.is_some() { "shell" } else { "watch" },
+          "kind": kind_of(&e.target, e.entered),
           "thread": e.thread.to_string(),
           "session": session,
           "file": file,
-          "command": (!e.command.is_empty()).then_some(e.command.clone()),
+          "command": said(&e.target, &e.command),
           "condition": e.condition,
           "started": stamp(e.started),
           "running": false,
@@ -1468,7 +1542,7 @@ impl Shells {
       Target::Session(name) => sessions
         .get(&session_key(t, name))
         .and_then(|s| output_of(s, entered)),
-      Target::File(_) => None,
+      Target::File(_) | Target::Work(_) => None,
     };
     let found = self
       .jobs
@@ -1514,6 +1588,13 @@ impl Shells {
       return Err(format!(
         "job {id} watches a file, {}: it has no output of its own; read the file with the shell",
         path.display()
+      ));
+    }
+    if let Target::Work(what) = &target
+      && kept.is_none()
+    {
+      return Err(format!(
+        "job {id} ({what}) has no output ({state}); a running one tells when it ends"
       ));
     }
     let Some(text) = live(&t, &target, entered).or(kept) else {
@@ -1761,6 +1842,8 @@ enum Fired {
   /// The time limit passed first: what it printed so far, and the screen.
   TimedOut(stitch_shell::Result<stitch_shell::Waited>, String),
   File(FileFired),
+  /// The node's work ended: what it says, or why it failed.
+  Work(std::result::Result<String, String>),
 }
 
 /// The grace `job_stop` gives each signal, by default.
@@ -1809,6 +1892,8 @@ fn state_of(fired: &Fired, stopped: Option<&Stopped>) -> String {
     Fired::File(FileFired::Failed(e)) => format!("failed: {e}"),
     Fired::File(FileFired::TimedOut(_)) => "timed out".into(),
     Fired::File(_) => "fired".into(),
+    Fired::Work(Ok(_)) => "done".into(),
+    Fired::Work(Err(_)) => "failed".into(),
   }
 }
 
@@ -1988,8 +2073,11 @@ fn note_of(job: &Job, fired: Fired, stopped: Option<&Stopped>) -> String {
     }
     Target::Session(name) => format!("Job {} (session \"{name}\", `{}`)", job.id, job.command),
     Target::File(path) => format!("Job {} (file {})", job.id, path.display()),
+    Target::Work(what) => format!("Job {} ({what})", job.id),
   };
   let w = match fired {
+    Fired::Work(Ok(said)) => return format!("[{what} is done after {ran}]\n{said}"),
+    Fired::Work(Err(why)) => return format!("[{what} failed after {ran}]\n{why}"),
     Fired::File(f) => {
       return match f {
         FileFired::Line(l) => format!("[{what}: a line matching the pattern was added]\n{l}"),
@@ -2076,6 +2164,83 @@ fn note_of(job: &Job, fired: Fired, stopped: Option<&Stopped>) -> String {
 mod tests {
   use super::*;
 
+  /// The node's own work as a job: its thread is told how it ended;
+  /// `unwatch` lets it go on untold; `job_stop` drops it.
+  #[tokio::test]
+  async fn work_tells_its_end_goes_on_untold_and_stops() {
+    let shells = Arc::new(Shells::default());
+    let (tx, mut told) = tokio::sync::mpsc::unbounded_channel();
+    shells.set_notifier(Arc::new(move |_, note| {
+      let _ = tx.send(note);
+    }));
+    let thread: RecordId = "2026-12-24T070000Z-node-aaaa".parse().unwrap();
+    let work = |end: BoxFuture<'static, Result<String, String>>| On::Work {
+      what: "transfer a → b".into(),
+      end,
+    };
+    let none = Limit::default();
+    shells.watch(
+      &thread,
+      work(Box::pin(async { Err("no route".into()) })),
+      none,
+    );
+    let note = told.recv().await.unwrap();
+    assert!(note.contains("(transfer a → b) failed after"), "{note}");
+    assert!(note.ends_with("no route"), "{note}");
+
+    let (go, gate) = tokio::sync::oneshot::channel::<()>();
+    let id = shells.watch(
+      &thread,
+      work(Box::pin(async move {
+        gate.await.unwrap();
+        Ok("landed".into())
+      })),
+      none,
+    );
+    assert!(shells.cancel(id, Some(&thread)));
+    go.send(()).expect("it goes on");
+    let output = loop {
+      match shells.job_output(id, Some(&thread), None, None).await {
+        Ok(o) => break o,
+        Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+      }
+    };
+    assert!(output.contains("landed"), "{output}");
+    assert!(told.try_recv().is_err(), "nobody is told");
+
+    let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+    let id = shells.watch(
+      &thread,
+      work(Box::pin(async move {
+        let _held = held;
+        std::future::pending().await
+      })),
+      none,
+    );
+    let said = shells
+      .stop_job(id, Some(&thread), StopFrom::Int, STOP_GRACE)
+      .await
+      .unwrap();
+    assert!(said.contains("stopped"), "{said}");
+    assert!(dropped.await.is_err(), "its work is dropped");
+
+    // As the user stops it from a list.
+    let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+    shells.watch(
+      &thread,
+      work(Box::pin(async move {
+        let _held = held;
+        std::future::pending().await
+      })),
+      none,
+    );
+    let row = shells.listing().await.pop().unwrap();
+    assert_eq!((row.kind, row.what.as_str()), ("work", "transfer a → b"));
+    shells.stop(&row.id).await.unwrap();
+    assert!(dropped.await.is_err(), "its work is dropped");
+    assert!(shells.listing().await.is_empty());
+  }
+
   #[test]
   fn state_and_note_report_oom_accurately() {
     let waited = |status, ended: Option<&str>, oom_killed| stitch_shell::Waited {
@@ -2106,6 +2271,7 @@ mod tests {
         .unwrap()
         .spawn(async {})
         .abort_handle(),
+      untold: false,
     };
 
     let f = Fired::Session(

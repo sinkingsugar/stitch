@@ -657,8 +657,10 @@ impl NodeTools {
       "transfer" => {
         let (shared, thread, input) = (self.shared.upgrade(), thread.clone(), input.clone());
         let asker = self.shell.asker();
-        // Yolo (`allow`) only — never `auto` (no hazard guard for cross-node transfers).
-        let strict_yolo = self.shell.rules.mode == "allow" || self.shell.rules.live.get().yolo;
+        // Auto as it is now, not as the turn began: the guard reads the
+        // mode live, and judges nothing once the user switched to ask.
+        let unasked = self.shell.rules.mode == "allow" || self.shell.rules.live.get().yolo;
+        let hazard = self.shell.hazard.clone();
         let fixer = self.shell.rules.fixer;
         let cwd = self.shell.cwd.clone();
         let kept = self.shell.kept();
@@ -671,7 +673,8 @@ impl NodeTools {
               &s,
               &thread,
               &asker,
-              strict_yolo,
+              unasked,
+              hazard.as_deref(),
               fixer,
               Some(&cwd),
               input,
