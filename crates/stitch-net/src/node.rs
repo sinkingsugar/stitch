@@ -1381,6 +1381,153 @@ mod refresh_tests {
       .unwrap();
   }
 
+  const WAIT: Duration = Duration::from_secs(5);
+
+  fn wait_for_scan(scans: &AtomicUsize) {
+    let deadline = std::time::Instant::now() + WAIT;
+    while scans.load(Ordering::SeqCst) == 0 {
+      assert!(
+        std::time::Instant::now() < deadline,
+        "leader never reached scan_hook"
+      );
+      std::thread::sleep(Duration::from_millis(2));
+    }
+  }
+
+  fn small_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+      .max_blocking_threads(2)
+      .enable_all()
+      .build()
+      .unwrap()
+  }
+
+  #[test]
+  fn queued_refresh_full_pool() {
+    exercise_queued_refresh(false);
+  }
+
+  #[test]
+  fn queued_refresh_runtime_shutdown() {
+    exercise_queued_refresh(true);
+  }
+
+  #[test]
+  fn queued_guard_drop_wakes_parked_async_waiter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, root) = state(dir.path());
+    let state = Arc::new(state);
+    let slot = state.refresh_slot(root.repo());
+    slot.inner.lock().unwrap().queued = true;
+    let queued = QueuedGuard {
+      slot: slot.clone(),
+      active: true,
+    };
+    let rt = small_runtime();
+    let result = rt.block_on(async {
+      let (started, entered) = tokio::sync::oneshot::channel();
+      let (st, r) = (state.clone(), root.clone());
+      let waiter = tokio::spawn(async move {
+        started.send(()).unwrap();
+        st.refresh_root_async(&r, false, None).await
+      });
+      // On this single thread the waiter runs until it parks before we resume.
+      entered.await.unwrap();
+      tokio::task::yield_now().await;
+      assert!(!waiter.is_finished(), "async waiter did not park");
+      drop(queued);
+      tokio::time::timeout(WAIT, waiter).await
+    });
+    rt.shutdown_background();
+    result
+      .expect("parked async waiter did not finish: missing notify_waiters in QueuedGuard::drop")
+      .unwrap()
+      .unwrap();
+  }
+
+  fn exercise_queued_refresh(shutdown: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, root) = state(dir.path());
+    let state = Arc::new(state);
+    let mut rt = small_runtime();
+    let mut releases = Vec::new();
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+      let (ready, started) = std::sync::mpsc::channel();
+      let (release, go) = std::sync::mpsc::channel();
+      releases.push(release);
+      let (st, r) = (state.clone(), root.clone());
+      workers.push(rt.spawn_blocking(move || {
+        ready.send(()).unwrap();
+        go.recv_timeout(WAIT).expect("missing worker release");
+        if !shutdown {
+          st.refresh_root(&r, false, None).unwrap();
+        }
+      }));
+      started
+        .recv_timeout(WAIT)
+        .expect("blocking worker did not start");
+    }
+    let mut refresh = Box::pin(state.refresh_root_async(&root, true, None));
+    // Tokio may drain already queued blocking work on shutdown. Force the
+    // race where shutdown closes the pool just before submission instead.
+    let handle = rt.handle().clone();
+    if shutdown {
+      rt.shutdown_background();
+      rt = small_runtime();
+    }
+    handle.block_on(async {
+      tokio::select! {
+        biased;
+        result = &mut refresh => assert!(shutdown && result.is_err()),
+        _ = std::future::ready(()) => assert!(!shutdown, "closed pool did not reject refresh"),
+      }
+    });
+    if shutdown {
+      refresh = Box::pin(state.refresh_root_async(&root, true, None));
+    }
+    for release in releases {
+      release.send(()).unwrap();
+    }
+    let result = rt.block_on(async {
+      for worker in workers {
+        tokio::time::timeout(WAIT, worker)
+          .await
+          .map_err(|_| "blocking worker did not finish (sync refresh waiting for queued task)")?
+          .unwrap();
+      }
+      tokio::time::timeout(WAIT, refresh)
+        .await
+        .map_err(|_| {
+          if shutdown {
+            "async refresh did not finish after shutdown dropped the queued task"
+          } else {
+            "queued async refresh did not finish after sync workers"
+          }
+        })?
+        .unwrap();
+      let (st, r) = (state.clone(), root.clone());
+      tokio::time::timeout(
+        WAIT,
+        tokio::task::spawn_blocking(move || st.refresh_root(&r, true, Some("peer"))),
+      )
+      .await
+      .map_err(|_| "subsequent sync refresh did not finish")?
+      .unwrap()
+      .unwrap();
+      Ok::<_, &str>(())
+    });
+    rt.shutdown_background();
+    if let Err(missing) = result {
+      let slot = state.refresh_slot(root.repo());
+      let running = match slot.inner.try_lock() {
+        Ok(g) => g.running.to_string(),
+        Err(_) => "<locked>".into(),
+      };
+      panic!("{missing}; running = {running}");
+    }
+  }
+
   static SCANS: AtomicUsize = AtomicUsize::new(0);
   static LOCK_FREE: AtomicBool = AtomicBool::new(true);
   static HOLD: Mutex<()> = Mutex::new(());
@@ -1405,9 +1552,7 @@ mod refresh_tests {
       let (st, r) = (state.clone(), root.clone());
       std::thread::spawn(move || st.refresh_root(&r, false, None).unwrap())
     };
-    while SCANS.load(Ordering::SeqCst) == 0 {
-      std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_scan(&SCANS);
     // The walk is paused: the index answers meanwhile.
     assert!(state.index.try_lock().is_ok());
     publish(&root, "b");
@@ -1559,9 +1704,7 @@ mod refresh_tests {
       let (st, r) = (state.clone(), root.clone());
       std::thread::spawn(move || st.refresh_root(&r, true, None).unwrap())
     };
-    while scans.load(Ordering::SeqCst) == 0 {
-      std::thread::sleep(Duration::from_millis(2));
-    }
+    wait_for_scan(&scans);
 
     // 10 concurrent callers arrive while the scan is in flight, with a mix of
     // seal=false and seal=true and no writes in between.
@@ -1660,9 +1803,7 @@ mod refresh_tests {
       let (st, r) = (state.clone(), root.clone());
       std::thread::spawn(move || st.refresh_root(&r, false, None).unwrap())
     };
-    while scans.load(Ordering::SeqCst) == 0 {
-      std::thread::sleep(Duration::from_millis(2));
-    }
+    wait_for_scan(&scans);
 
     // While the unsealed scan runs, publish a record and append an open turn.
     root
@@ -1705,83 +1846,78 @@ mod refresh_tests {
   /// `Notify` and do not occupy Tokio's blocking thread pool.
   #[test]
   fn async_refresh_root_does_not_starve_blocking_pool() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-      .worker_threads(2)
-      .max_blocking_threads(2)
-      .enable_all()
-      .build()
-      .unwrap();
+    mixed_async_refreshes(true);
+  }
 
-    rt.block_on(async {
+  #[test]
+  fn async_refresh_unsealed_leader_needs_one_sealing_pass() {
+    mixed_async_refreshes(false);
+  }
+
+  fn mixed_async_refreshes(leader_seals: bool) {
+    use tokio::time::timeout;
+    small_runtime().block_on(async {
       let dir = tempfile::tempdir().unwrap();
-      let root = RecordRoot::init(
-        &dir.path().join("home"),
-        "home".parse().unwrap(),
-        Role::Home,
-      )
-      .unwrap();
+      let (state, root) = state(dir.path());
+      let state = Arc::new(state);
       let node: NodeName = "alpha".parse().unwrap();
-      root
-        .publish(
-          &node,
-          Draft::new("note", Author::user(node.clone()))
-            .unwrap()
-            .body("one"),
-        )
-        .unwrap();
-      let state = Arc::new(NodeState::new(
-        node,
-        BTreeMap::from([(root.repo().clone(), root.clone())]),
-        Index::open_in_memory().unwrap(),
-        BlobStore::open(&dir.path().join("blobs")).unwrap(),
-        Peers::default(),
-        None,
-        Policy {
-          blobs: BlobPolicy::Lazy,
-        },
-      ));
-
+      let thread = stitch_records::RecordId::random(jiff::Timestamp::now(), &node);
+      root.append_step(&node, &thread, None, Vec::new()).unwrap();
       let scans = Arc::new(AtomicUsize::new(0));
       let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-      let release_rx = Arc::new(Mutex::new(release_rx));
+      let release_rx = Mutex::new(release_rx);
+      let (entered, mut reached) = tokio::sync::mpsc::unbounded_channel();
       {
         let scans = scans.clone();
-        let release_rx = release_rx.clone();
         *state.scan_hook.lock().unwrap() = Some(Arc::new(move |_: &NodeState| {
           scans.fetch_add(1, Ordering::SeqCst);
-          let _ = release_rx.lock().unwrap().recv();
+          entered.send(()).unwrap();
+          assert_eq!(
+            release_rx.lock().unwrap().recv_timeout(WAIT * 3),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "scan hook was not released"
+          );
         }));
       }
-
-      let tasks: Vec<_> = (0..12)
-        .map(|i| {
-          let (st, r) = (state.clone(), root.clone());
-          tokio::spawn(async move { st.refresh_root_async(&r, i % 2 == 0, None).await.unwrap() })
+      let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+      let spawn = |seal| {
+        let (st, r, started) = (state.clone(), root.clone(), started.clone());
+        tokio::spawn(async move {
+          started.send(()).unwrap();
+          st.refresh_root_async(&r, seal, None).await.unwrap()
         })
-        .collect();
-
-      while scans.load(Ordering::SeqCst) == 0 {
-        tokio::time::sleep(Duration::from_millis(2)).await;
+      };
+      let mut tasks = vec![spawn(leader_seals)];
+      timeout(WAIT, reached.recv())
+        .await
+        .expect("leader missed scan_hook")
+        .unwrap();
+      assert_eq!(root.open_segment(&thread).unwrap().is_none(), leader_seals);
+      tasks.extend((1..12).map(|i| spawn(i % 2 == 0)));
+      // On the current-thread runtime each sender polls its refresh before
+      // this task can resume. All eleven waiters must park off the pool.
+      for _ in 0..12 {
+        timeout(WAIT, starts.recv())
+          .await
+          .expect("refresh task did not start")
+          .unwrap();
       }
-      tokio::time::sleep(Duration::from_millis(40)).await;
-
-      // With `max_blocking_threads(2)` and 12 concurrent `refresh_root_async`
-      // tasks, only 1 blocking thread is held by the leader; the 2nd blocking
-      // thread remains free for unrelated blocking work.
-      let probe = tokio::time::timeout(
-        Duration::from_millis(500),
-        tokio::task::spawn_blocking(|| 42usize),
-      )
-      .await
-      .expect("blocking pool was starved by refresh_root_async waiters")
-      .unwrap();
-      assert_eq!(probe, 42);
-
-      let _ = release_tx.send(());
-      for t in tasks {
-        t.await.unwrap();
+      timeout(WAIT, tokio::task::spawn_blocking(|| ()))
+        .await
+        .expect("blocking pool was starved by refresh_root_async waiters")
+        .unwrap();
+      drop(release_tx);
+      for (i, task) in tasks.into_iter().enumerate() {
+        timeout(WAIT, task)
+          .await
+          .unwrap_or_else(|_| panic!("refresh task {i} did not finish"))
+          .unwrap();
       }
-      assert_eq!(scans.load(Ordering::SeqCst), 1);
+      assert_eq!(
+        scans.load(Ordering::SeqCst),
+        if leader_seals { 1 } else { 2 }
+      );
+      assert!(root.open_segment(&thread).unwrap().is_none());
     });
   }
 
