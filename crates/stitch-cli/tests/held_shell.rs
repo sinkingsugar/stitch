@@ -367,6 +367,54 @@ async fn a_held_threads_shell_starts_and_changes_nothing_past_it() {
 }
 
 /// A node process in yolo mode, its model answering from `model`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_cargo_manages_only_intermediates() {
+  let (n, mut c, seen, work) = node("managed-cargo").await;
+  std::fs::create_dir(work.join("src")).unwrap();
+  std::fs::write(
+    work.join("Cargo.toml"),
+    "[package]\nname='sample'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+  )
+  .unwrap();
+  std::fs::write(
+    work.join("src/main.rs"),
+    "fn main() {}\n#[test] fn works() {}\n",
+  )
+  .unwrap();
+  let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+  let output = std::process::Command::new(rustc)
+    .args(["--print", "sysroot"])
+    .output()
+    .unwrap();
+  let bin = Path::new(std::str::from_utf8(&output.stdout).unwrap().trim()).join("bin");
+  let goal = format!(
+    "RUN cd '{}' && export PATH=$(dirname $(command -v cargo)):'{}':$PATH && export CARGO_HOME='{}' CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 && unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR && which cargo && cargo check && cargo test && cargo build && test -f target/debug/sample && CARGO_BUILD_BUILD_DIR=override cargo check && test -d override/debug/deps && echo managed-ok",
+    work.display(),
+    bin.display(),
+    work.join("cargo-home").display()
+  );
+  let owner = started(&mut c, &goal, &[], &work).await;
+  let text = result(&n, &seen, &goal).await;
+  let db =
+    std::fs::read(n.data().join("storage-v1.json")).unwrap_or_else(|e| panic!("{e}: {text}"));
+  let db: Value = serde_json::from_slice(&db).unwrap();
+  let allocations = db["allocations"].as_object().unwrap();
+  assert_eq!(allocations.len(), 1, "{text}");
+  let a = allocations.values().next().unwrap();
+  assert_eq!(a["owner"], owner);
+  assert_eq!(a["revision"], 6, "{text} {a}");
+  assert!(a["activity"]["Idle"].is_u64());
+  assert!(a["bytes"].as_u64().unwrap() > 0);
+  assert!(
+    n.data()
+      .join(a["managed"]["name"].as_str().unwrap())
+      .join("payload/debug/deps")
+      .is_dir()
+  );
+  assert!(work.join("target/debug/sample").is_file());
+  assert!(work.join("override/debug/deps").is_dir(), "{text}");
+}
+
 async fn node(name: &str) -> (Node, Client, Arc<Mutex<Vec<Value>>>, PathBuf) {
   let (base, seen) = model().await;
   let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -389,6 +437,7 @@ async fn node(name: &str) -> (Node, Client, Arc<Mutex<Vec<Value>>>, PathBuf) {
   });
   c.shell = Some(ShellSettings {
     approval: Some("allow".into()),
+    managed_cargo: (name == "managed-cargo").then_some(true),
     ..Default::default()
   });
   c.otter = Some(stitch_node::otter::OtterSettings {

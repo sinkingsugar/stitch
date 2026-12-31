@@ -1,4 +1,5 @@
 use super::{Cli, Client, Reply, Request, Result};
+pub(super) mod cargo;
 #[cfg(test)]
 mod tests;
 
@@ -91,18 +92,14 @@ pub(super) enum Action {
 // catches ordinary descendants even after setsid; the group catches those that
 // close extra descriptors. Neither proves containment for daemonizing programs.
 #[allow(unsafe_code)]
-async fn foreground(argv: &[String], path: &str) -> Result<std::process::ExitStatus> {
+async fn foreground(command: &mut std::process::Command) -> Result<std::process::ExitStatus> {
   use std::io::Read;
   use std::os::fd::AsRawFd;
   use std::os::unix::{net::UnixStream, process::CommandExt};
   let (mut probe, guard) = UnixStream::pair()?;
   probe.set_nonblocking(true)?;
   let fd = guard.as_raw_fd();
-  let mut command = std::process::Command::new(&argv[0]);
-  command
-    .args(&argv[1..])
-    .env("STITCH_STORAGE_DIR", path)
-    .process_group(0);
+  command.process_group(0);
   // SAFETY: only async-signal-safe fcntl in the child, guard alive through spawn.
   unsafe {
     command.pre_exec(move || {
@@ -206,7 +203,11 @@ pub(super) fn run(cli: &Cli, action: &Action) -> Result<()> {
       serde_json::json!({"action":"start","id":id,"owner":owner,"ask_below":ask_below,"disposable":disposable,"rebuild":rebuild}),
     )?;
     let path = start["path"].as_str().ok_or("missing managed directory")?;
-    let status = rt.block_on(foreground(command, path))?;
+    let status = rt.block_on(foreground(
+      std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .env("STITCH_STORAGE_DIR", path),
+    ))?;
     let report = rpc(serde_json::json!({"action":"complete"}))?;
     eprintln!("storage: {report}");
     if !status.success() {

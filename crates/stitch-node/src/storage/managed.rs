@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
 mod archive;
+pub(crate) mod cargo;
 
 struct Busy(Arc<std::sync::Mutex<HashSet<String>>>, String);
 impl Busy {
@@ -49,6 +50,8 @@ pub(super) struct Directory {
   pub(super) deletion: Option<archive::Deletion>,
   #[serde(default)]
   archive_required: Option<u64>,
+  #[serde(default)]
+  cargo_workspace: Option<String>,
 }
 fn directory_flags() -> OFlags {
   OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY
@@ -74,6 +77,7 @@ impl Directory {
       rebuild,
       deletion: None,
       archive_required: None,
+      cargo_workspace: None,
       name,
       ino: m.ino(),
       last_auto: None,
@@ -199,6 +203,9 @@ pub(crate) struct Session(Option<Run>, Option<archive::Consent>);
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
+  Cargo {
+    workspace: String,
+  },
   #[serde(rename = "clear_archive_hold")]
   ClearArchiveHold {
     id: String,
@@ -244,10 +251,27 @@ impl Session {
     let Ok(op) = serde_json::from_str::<Command>(input) else {
       return super::run(s, caller, input).await;
     };
-    if !caller.is_user() {
+    if let Command::Cargo { workspace } = op {
+      if self.0.is_some() {
+        return Err("connection already leased".into());
+      }
+      let Caller::Thread(thread) = caller else {
+        return Err("Cargo needs an identified thread shell".into());
+      };
+      let (run, response) = cargo::start(s, thread, &workspace)?;
+      self.0 = Some(run);
+      return Ok(response);
+    }
+    let finishing_cargo = matches!(op, Command::Complete)
+      && self
+        .0
+        .as_ref()
+        .is_some_and(|r| r.dir.cargo_workspace.is_some());
+    if !caller.is_user() && !finishing_cargo {
       return Err("managed execution requires the local user".into());
     }
     match op {
+      Command::Cargo { .. } => unreachable!(),
       Command::ClearArchiveHold {
         id,
         revision,
@@ -362,6 +386,9 @@ impl Session {
             .managed
             .as_mut()
             .ok_or("cannot adopt a declared allocation")?;
+          if d.cargo_workspace.is_some() {
+            return Err("use the workspace's Cargo shell".into());
+          }
           if d.reclaimed || d.operation.is_some() || d.deletion.is_some() {
             return Err("interrupted operation; recovery required".into());
           }

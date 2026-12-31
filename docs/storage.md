@@ -2,6 +2,23 @@
 
 Use a matching CLI and already running node. `Request::Storage` manages a local ledger. There are two separate modes: real foreground allocations and declared estimates. No automatic cleanup, automatic subscriptions, scheduled work or network client. Only an explicit user command copies files to an already mounted root. No result authorizes deletion.
 
+## Transparent Cargo intermediates (off by default)
+
+Opt in once on a desktop node, not in each project. For new writable local Stitch shells:
+
+```toml
+[shell]
+managed_cargo = true
+# Optional, separate permission to ask the owner under pressure:
+# cargo_ask_below = 10737418240
+```
+
+Run `cargo check`, `cargo test` and `cargo build` normally. The node prepends a private Cargo adapter to the session PATH. It receives argv, **not shell source**, and runs the original Cargo's `locate-project --workspace` in the actual working directory. A canonical workspace hash and the identified thread (including compactions) select a private, reusable, disposable allocation. Separate worktrees or owners do not share intermediates. `CARGO_BUILD_BUILD_DIR` is set only for the child; final binaries remain in the ordinary target directory. Use a Cargo version supporting `build.build-dir`. This does not migrate pre-existing targets. The wrapper removes its PATH entry from child builds, so nested Cargo invocations do not recursively acquire leases.
+
+Each invocation, including one run as a background job, holds the normal exclusive process lease. A conflicting run is refused, not silently redirected. Failed normal exits still account; uncertain exits leave holds. Review and archive policy is the same as for `storage run`. Inspect `stitch storage plan` for the `cargo-…` ID. A separate `cargo_ask_below` low-water setting can request review after completion, subject to the exact answering subscription below and node cooldown. No subscription is created automatically. Archive requests are holds, never automatic copies or permission to delete. Only interactive user `reclaim` can discard intermediates.
+
+Sandbox grants are fixed at session creation. For a sandboxed shell start in the intended checkout (or a member); Stitch may reserve its payload at shell creation. If Cargo resolves a different workspace after `cd`, use a fresh shell there; unmanaged passthrough does not expand the sandbox. Unsandboxed shells resolve the workspace on each invocation. Explicit build/target directories, `--manifest-path`, `--config`, ambiguous configuration includes, toolchain prefixes, other subcommands, absolute Cargo paths and shells overriding PATH can bypass the adapter. Read-only, restricted, fixer, guest, SSH and app shells are not targets. The adapter assumes cooperative build processes, not detached services, and does not intercept unrelated programs or terminal sessions.
+
 ## Real foreground allocations
 
 From the user's terminal, name an existing owner thread and a new allocation ID. The command must be noninteractive and cooperative:

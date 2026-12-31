@@ -1,6 +1,6 @@
 //! Local advisory ledger, not part of the synced store. See docs/storage.md.
 mod managed;
-pub(crate) use managed::Session;
+pub(crate) use managed::{Session, cargo::prepare_shell};
 #[cfg(test)]
 mod tests;
 use crate::api::{EventAsk, EventState};

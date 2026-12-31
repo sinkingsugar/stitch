@@ -668,6 +668,12 @@ pub struct SearchSettings {
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellSettings {
+  /// Opt ordinary writable local shells into managed Cargo intermediate directories.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub managed_cargo: Option<bool>,
+  /// Optional free-space threshold for a directed review after Cargo exits.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cargo_ask_below: Option<u64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub approval: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]

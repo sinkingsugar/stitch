@@ -7779,6 +7779,15 @@ fn fleet_command(cli: &Cli, cmd: &FleetCommand) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+  if std::env::args_os()
+    .next()
+    .is_some_and(|p| Path::new(&p).file_name() == Some(std::ffi::OsStr::new("cargo")))
+  {
+    return storage::cargo::main().unwrap_or_else(|e| {
+      eprintln!("stitch cargo: {e}");
+      ExitCode::FAILURE
+    });
+  }
   stitch_node::antigravity::allow_users_sign_in();
   match run(Cli::parse()) {
     Ok(()) => ExitCode::SUCCESS,

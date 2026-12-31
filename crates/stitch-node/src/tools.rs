@@ -2507,6 +2507,19 @@ impl ShellTools {
         self.sandbox.clone()
       };
     }
+    if !read_only
+      && !once
+      && !self.rules.fixer
+      && let Some(s) = self.ssh.as_ref().and_then(std::sync::Weak::upgrade)
+      && s
+        .config
+        .shell
+        .as_ref()
+        .is_some_and(|x| x.managed_cargo == Some(true))
+    {
+      crate::storage::prepare_shell(&s, thread, &mut cfg)
+        .map_err(|e| format!("managed Cargo: {e}"))?;
+    }
     self.shells.mark_local_spawned();
     let s = match Session::spawn(cfg).await {
       Ok(s) => s,
