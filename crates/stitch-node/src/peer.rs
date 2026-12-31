@@ -64,13 +64,16 @@ fn parent_and_session(pid: i32) -> Option<(i32, i32)> {
   }
   #[cfg(target_os = "macos")]
   {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-    // SAFETY: the buffer is a proc_bsdinfo of the size given.
+    // PROC_PIDT_SHORTBSDINFO (unlike PROC_PIDTBSDINFO) reads other users'
+    // processes too: a macOS terminal shell sits under root-owned
+    // `/usr/bin/login` (or `sshd`), so the ancestry walk must cross it.
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as i32;
+    // SAFETY: the buffer is a proc_bsdshortinfo of the size given.
     let n = unsafe {
       libc::proc_pidinfo(
         pid,
-        libc::PROC_PIDTBSDINFO,
+        libc::PROC_PIDT_SHORTBSDINFO,
         0,
         info.as_mut_ptr().cast(),
         size,
@@ -81,7 +84,7 @@ fn parent_and_session(pid: i32) -> Option<(i32, i32)> {
     }
     // SAFETY: filled whole, as `n` says.
     let info = unsafe { info.assume_init() };
-    Some((info.pbi_ppid as i32, sid))
+    Some((info.pbsi_ppid as i32, sid))
   }
   // No shells here (iOS, visionOS): no ancestry to read.
   #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -493,5 +496,16 @@ mod tests {
   fn this_process_has_a_parent() {
     let (parent, _) = parent_and_session(std::process::id() as i32).expect("readable");
     assert!(parent >= 1);
+  }
+
+  #[test]
+  fn this_process_walks_to_root() {
+    // Must cross root-owned ancestors (e.g. `/usr/bin/login` on macOS) and
+    // read PID 1 without privilege.
+    assert!(parent_and_session(1).is_some());
+    assert_eq!(
+      classify(std::process::id() as i32, -1, &[], parent_and_session),
+      Some(Caller::User)
+    );
   }
 }

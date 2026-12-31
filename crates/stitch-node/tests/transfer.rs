@@ -11,14 +11,19 @@ mod restart_support;
 use restart_support::restart;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use serde_json::{Value, json};
 use stitch_net::{BlobPolicy, Net, NodeState, Peers, Policy, Ticket};
 use stitch_node::api::{Reply, Request};
 use stitch_node::client::Client;
-use stitch_node::config::{AppsSettings, Config};
+use stitch_node::config::{AppsSettings, Config, ProviderConfig, ShellSettings, ThreadSettings};
+use stitch_node::keys::{self, Store};
 use stitch_node::transfer::TransferResult;
-use stitch_store::{BlobStore, Index, RecordRoot, Role};
+use stitch_store::{BlobStore, Index, IndexedRecord, RecordRoot, Role};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 fn config(data: &Path, name: &str, port: u16) {
   Config {
@@ -472,6 +477,430 @@ async fn push_pull_directory_and_overwrite_between_paired_nodes() {
     beta.request(&Request::Stop).await.unwrap(),
     Reply::Ok
   ));
+  alpha_node.wait().await.unwrap();
+  beta_node.wait().await.unwrap();
+}
+
+/// Reads one HTTP request: its first line and JSON body.
+async fn read_request(sock: &mut tokio::net::TcpStream) -> (String, Value) {
+  let mut buf = Vec::new();
+  let mut chunk = [0u8; 65536];
+  loop {
+    let n = sock.read(&mut chunk).await.unwrap();
+    buf.extend_from_slice(&chunk[..n]);
+    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+      let head = String::from_utf8_lossy(&buf[..end]).to_string();
+      let len: usize = head
+        .lines()
+        .find_map(|l| {
+          l.to_ascii_lowercase()
+            .strip_prefix("content-length:")
+            .map(|v| v.trim().parse().unwrap())
+        })
+        .unwrap_or(0);
+      while buf.len() < end + 4 + len {
+        let n = sock.read(&mut chunk).await.unwrap();
+        buf.extend_from_slice(&chunk[..n]);
+      }
+      let body = serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap_or(Value::Null);
+      return (head.lines().next().unwrap_or("").to_owned(), body);
+    }
+  }
+}
+
+/// Anthropic's Messages API: a request whose last message is a tool's result
+/// or the node's note is answered with text, else (the goal) with a call of
+/// `transfer`, its input the goal. The requests' last messages are kept.
+async fn serve_model() -> (String, Arc<Mutex<Vec<String>>>) {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let base = format!("http://{}", listener.local_addr().unwrap());
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let log = seen.clone();
+  tokio::spawn(async move {
+    loop {
+      let (mut sock, _) = listener.accept().await.unwrap();
+      let (_, body) = read_request(&mut sock).await;
+      let messages = body["messages"].as_array().cloned().unwrap_or_default();
+      let last = messages.last().map(Value::to_string).unwrap_or_default();
+      let response = match messages.len() {
+        1 => {
+          let goal = messages[0]["content"].to_string();
+          let text = goal.replace("\\\"", "\"");
+          let start = text.find("{\"from\"").expect("a transfer's input");
+          let end = start + text[start..].find('}').unwrap() + 1;
+          tool_use("t1", serde_json::from_str(&text[start..end]).unwrap())
+        }
+        _ => answer("Done."),
+      };
+      log.lock().unwrap().push(last);
+      sock.write_all(response.as_bytes()).await.unwrap();
+      sock.shutdown().await.unwrap();
+    }
+  });
+  (base, seen)
+}
+
+/// Gemini's Decisions API: 0.95 for an input naming `precious`, else 0.05;
+/// the inputs kept.
+async fn serve_decisions() -> (String, Arc<Mutex<Vec<String>>>) {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let base = format!("http://{}/v1beta", listener.local_addr().unwrap());
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let log = seen.clone();
+  tokio::spawn(async move {
+    loop {
+      let (mut sock, _) = listener.accept().await.unwrap();
+      let (_, body) = read_request(&mut sock).await;
+      let input = body["input"].as_str().unwrap_or_default().to_owned();
+      let p = if input.contains("precious") {
+        0.95
+      } else {
+        0.05
+      };
+      log.lock().unwrap().push(input);
+      let reply = json!({
+        "answers": {"catastrophic": {"type": "noul", "noul": p, "confidence": 0.95}},
+        "usage": {"total_input_tokens": 120, "total_output_tokens": 0}
+      })
+      .to_string();
+      let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{reply}",
+        reply.len()
+      );
+      sock.write_all(response.as_bytes()).await.unwrap();
+      sock.shutdown().await.unwrap();
+    }
+  });
+  (base, seen)
+}
+
+fn sse(events: Vec<(&str, Value)>) -> String {
+  let body: String = events
+    .iter()
+    .map(|(n, d)| format!("event: {n}\ndata: {d}\n\n"))
+    .collect();
+  format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}")
+}
+
+fn tool_use(id: &str, input: Value) -> String {
+  sse(vec![
+    (
+      "message_start",
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50}}}),
+    ),
+    (
+      "content_block_start",
+      json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": id, "name": "transfer", "input": {}}}),
+    ),
+    (
+      "content_block_delta",
+      json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+    ),
+    (
+      "content_block_stop",
+      json!({"type": "content_block_stop", "index": 0}),
+    ),
+    (
+      "message_delta",
+      json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}),
+    ),
+    ("message_stop", json!({"type": "message_stop"})),
+  ])
+}
+
+fn answer(text: &str) -> String {
+  sse(vec![
+    (
+      "message_start",
+      json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 80}}}),
+    ),
+    (
+      "content_block_start",
+      json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+    ),
+    (
+      "content_block_delta",
+      json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+    ),
+    (
+      "content_block_stop",
+      json!({"type": "content_block_stop", "index": 0}),
+    ),
+    (
+      "message_delta",
+      json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}),
+    ),
+    ("message_stop", json!({"type": "message_stop"})),
+  ])
+}
+
+fn records(home: &Path, kind: &str) -> Vec<IndexedRecord> {
+  let root = RecordRoot::open(home).unwrap();
+  let mut index = Index::open_in_memory().unwrap();
+  index.refresh(&root).unwrap();
+  index.records(Some(kind)).unwrap()
+}
+
+async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+  for _ in 0..300 {
+    if let Some(v) = f() {
+      return v;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  panic!("timed out waiting for {what}");
+}
+
+/// Answering a question is the user's alone, from no sandbox: inside one
+/// (an agent's `just quick`) the node rightly refuses the test's own
+/// answer, so the tests that answer as the user are not run there. On
+/// Linux the node's sense of "confined" is `no_new_privs` (`NoNewPrivs:` in
+/// `/proc/<pid>/status`, as `peer::confined` reads it), which the fixers'
+/// sandbox sets. With `CI` set (GitHub Actions does) it never skips: the
+/// tests must run there, so a sandboxed CI fails them loudly.
+fn outside_any_sandbox() -> bool {
+  let ok = if std::env::var_os("CI").is_some() {
+    true
+  } else if cfg!(target_os = "macos") {
+    stitch_shell::Sandbox::available(None).is_ok()
+  } else if cfg!(target_os = "linux") {
+    std::fs::read_to_string("/proc/self/status").is_ok_and(|s| {
+      s.lines()
+        .find_map(|l| l.strip_prefix("NoNewPrivs:"))
+        .is_some_and(|v| v.trim() == "0")
+    })
+  } else {
+    true
+  };
+  if !ok {
+    eprintln!("inside a sandbox: only the user answers questions; not run");
+  }
+  ok
+}
+
+/// Sets the approval mode and a provider in a node's configuration.
+fn with_mode(data: &Path, mode: &str, provider: &str, url: &str) {
+  let mut c = Config::load(data).unwrap();
+  c.shell = Some(ShellSettings {
+    approval: Some(mode.into()),
+    ..Default::default()
+  });
+  c.threads = Some(ThreadSettings {
+    titles: Some(false),
+    ..Default::default()
+  });
+  c.providers.insert(
+    provider.into(),
+    ProviderConfig {
+      kind: provider.into(),
+      base_url: Some(url.into()),
+      ..ProviderConfig::default()
+    },
+  );
+  c.save(data).unwrap();
+  keys::set(data, provider, "sk-test", Store::File).unwrap();
+}
+
+/// Starts a thread on `c` that calls `transfer` once.
+async fn agent_transfers(c: &mut Client, from: &Path, to: &str, overwrite: bool) {
+  let input = json!({"from": from.display().to_string(), "to": to, "overwrite": overwrite});
+  let Reply::Detached(_) = c
+    .request(&Request::Detach {
+      goal: input.to_string(),
+      model: None,
+      repo: None,
+      cwd: None,
+      parent: None,
+      budget_usd: None,
+      budget_tokens: None,
+      budget_minutes: None,
+      max_steps: None,
+      global: true,
+      node: None,
+      context: None,
+      no_tools: false,
+      tools: Vec::new(),
+      skills: Vec::new(),
+      keep: false,
+      memory: false,
+      read_only: false,
+      scopes: Vec::new(),
+      ttl_secs: None,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!()
+  };
+}
+
+/// A conversation's turn, to its end.
+async fn talks(c: &mut Client, text: String) {
+  c.chat(
+    &Request::Chat {
+      thread: None,
+      text,
+      attachments: Vec::new(),
+      model: None,
+      repo: None,
+      cwd: None,
+      global: true,
+      env: Vec::new(),
+      tools: Vec::new(),
+      skills: Vec::new(),
+      place: None,
+      memory: None,
+      end_user: None,
+      node: None,
+      spoken: false,
+      scopes: Vec::new(),
+      ttl_secs: None,
+    },
+    |_| None,
+  )
+  .await
+  .unwrap();
+}
+
+async fn allow(c: &mut Client, question: &IndexedRecord, always: bool) {
+  c.request(&Request::Answer {
+    question: question.id.to_string(),
+    allow: true,
+    reason: None,
+    always,
+  })
+  .await
+  .unwrap();
+}
+
+/// An agent's transfer to a node in auto runs unless it replaces files and
+/// the guard flags that; one that waits goes on as a job; in ask mode
+/// "always" is offered, and holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_transfer_asks_only_what_the_target_nodes_mode_asks() {
+  if !outside_any_sandbox() {
+    return;
+  }
+  let dir = tempfile::tempdir().unwrap();
+  let d = std::fs::canonicalize(dir.path()).unwrap();
+  let (alpha_data, beta_data) = (d.join("alpha"), d.join("beta"));
+  let (model, seen) = serve_model().await;
+  let (gemini, judged) = serve_decisions().await;
+
+  config(&alpha_data, "alpha", free_port());
+  with_mode(&alpha_data, "allow", "anthropic", &model);
+  RecordRoot::init(
+    &alpha_data.join("home"),
+    "home".parse().unwrap(),
+    Role::Home,
+  )
+  .unwrap();
+  let alpha_node = restart(&alpha_data).await;
+  let mut alpha = Client::connect(&alpha_data).await.unwrap();
+  let Reply::Ticket(ticket) = alpha
+    .request(&Request::Invite { ttl_secs: 300 })
+    .await
+    .unwrap()
+  else {
+    panic!("expected Ticket");
+  };
+  let beta_port = free_port();
+  config(&beta_data, "beta", beta_port);
+  with_mode(&beta_data, "auto", "gemini", &gemini);
+  join(&beta_data, "beta", beta_port, &ticket.parse().unwrap()).await;
+  let beta_node = restart(&beta_data).await;
+  let mut beta = Client::connect(&beta_data).await.unwrap();
+  let _ = alpha.request(&Request::Sync { peer: None }).await.unwrap();
+
+  let questions = || records(&beta_data.join("home"), "question");
+  let src = d.join("src.txt");
+  let has = |p: &Path, text: &str| std::fs::read_to_string(p).is_ok_and(|t| t == text);
+
+  // Auto, a new file: nothing asked, nothing judged.
+  let dst = d.join("plain.txt");
+  std::fs::write(&src, "one").unwrap();
+  let to = format!("beta:{}", dst.display());
+  agent_transfers(&mut alpha, &src, &to, false).await;
+  until("the new file", || has(&dst, "one").then_some(())).await;
+  assert!(judged.lock().unwrap().is_empty());
+
+  // Auto, a file replaced: judged, and cleared.
+  std::fs::write(&src, "two").unwrap();
+  agent_transfers(&mut alpha, &src, &to, true).await;
+  until("the replaced file", || has(&dst, "two").then_some(())).await;
+  assert!(judged.lock().unwrap()[0].contains("replaces_existing_files"));
+  assert!(questions().is_empty(), "nothing was asked");
+
+  // Auto, flagged: asked, the user's alone; the call does not hold its
+  // thread, which is told once the transfer is done.
+  stitch_node::transfer::CALL_WAITS_MS.store(500, std::sync::atomic::Ordering::Relaxed);
+  let precious = d.join("precious.txt");
+  std::fs::write(&precious, "old").unwrap();
+  let to = format!("beta:{}", precious.display());
+  let mut talk = Client::connect(&alpha_data).await.unwrap();
+  let chat = tokio::spawn({
+    let input = json!({"from": src.display().to_string(), "to": to, "overwrite": true});
+    async move { talks(&mut talk, input.to_string()).await }
+  });
+  let q = until("the guard's question", || questions().pop()).await;
+  let command = q.fields["command"].as_str().unwrap();
+  assert!(command.starts_with("⚠ Hazard guard 0.95"), "{command}");
+  assert_eq!(q.fields["user_only"], true);
+  assert!(q.fields.get("grant").is_none(), "no \"always\" for it");
+  let said = |what: &str| seen.lock().unwrap().iter().any(|m| m.contains(what));
+  until("the call to return", || {
+    said("it goes on as job").then_some(())
+  })
+  .await;
+  chat.await.unwrap();
+  assert!(has(&precious, "old"), "its turn ended, the transfer waits");
+  allow(&mut beta, &q, false).await;
+  until("the allowed write", || has(&precious, "two").then_some(())).await;
+  until("the thread to be told", || {
+    said("is done after").then_some(())
+  })
+  .await;
+  stitch_node::transfer::CALL_WAITS_MS.store(60_000, std::sync::atomic::Ordering::Relaxed);
+
+  // Ask: "always" is offered, and the next one runs.
+  beta
+    .request(&Request::Mode {
+      mode: Some("ask".into()),
+      cwd: None,
+    })
+    .await
+    .unwrap();
+  let third = d.join("third.txt");
+  let to = format!("beta:{}", third.display());
+  agent_transfers(&mut alpha, &src, &to, false).await;
+  let q = until("the question", || {
+    questions().into_iter().find(|x| x.id != q.id)
+  })
+  .await;
+  assert_eq!(q.fields["grant"], json!(["transfer:write"]));
+  allow(&mut beta, &q, true).await;
+  until("the third file", || has(&third, "two").then_some(())).await;
+  let fourth = d.join("fourth.txt");
+  let to = format!("beta:{}", fourth.display());
+  agent_transfers(&mut alpha, &src, &to, false).await;
+  until("the fourth file", || has(&fourth, "two").then_some(())).await;
+  assert_eq!(questions().len(), 2);
+  // Replacing files is granted apart.
+  agent_transfers(&mut alpha, &src, &to, true).await;
+  let q = until("the overwrite's question", || {
+    (questions().len() == 3).then(|| {
+      questions()
+        .into_iter()
+        .find(|q| q.fields["grant"] == json!(["transfer:write-overwrite"]))
+        .unwrap()
+    })
+  })
+  .await;
+  allow(&mut beta, &q, false).await;
+
+  alpha.request(&Request::Stop).await.unwrap();
+  beta.request(&Request::Stop).await.unwrap();
   alpha_node.wait().await.unwrap();
   beta_node.wait().await.unwrap();
 }

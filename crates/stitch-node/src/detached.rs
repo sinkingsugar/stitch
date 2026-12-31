@@ -1506,7 +1506,7 @@ fn withdrawal(answer: &stitch_store::IndexedRecord) -> bool {
 }
 
 /// Open approval questions of a thread.
-fn open_questions(
+pub(crate) fn open_questions(
   s: &Shared,
   root: &RecordRoot,
   thread: &RecordId,
