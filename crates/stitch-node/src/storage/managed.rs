@@ -52,6 +52,8 @@ pub(super) struct Directory {
   archive_required: Option<u64>,
   #[serde(default)]
   cargo_workspace: Option<String>,
+  #[serde(default)]
+  cargo_shared: bool,
 }
 fn directory_flags() -> OFlags {
   OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY
@@ -78,6 +80,7 @@ impl Directory {
       deletion: None,
       archive_required: None,
       cargo_workspace: None,
+      cargo_shared: false,
       name,
       ino: m.ino(),
       last_auto: None,
@@ -203,6 +206,12 @@ pub(crate) struct Session(Option<Run>, Option<archive::Consent>);
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
+  Adopt {
+    id: String,
+    owner: String,
+    revision: u64,
+    attest_idle: bool,
+  },
   Cargo {
     workspace: String,
   },
@@ -246,6 +255,7 @@ impl Session {
     &mut self,
     s: &Arc<Shared>,
     caller: &Caller,
+    unconfined_thread: bool,
     input: &str,
   ) -> Result<Value> {
     let Ok(op) = serde_json::from_str::<Command>(input) else {
@@ -258,7 +268,9 @@ impl Session {
       let Caller::Thread(thread) = caller else {
         return Err("Cargo needs an identified thread shell".into());
       };
-      let (run, response) = cargo::start(s, thread, &workspace)?;
+      let Some((run, response)) = cargo::start(s, thread, &workspace, unconfined_thread)? else {
+        return Ok(json!({"busy":true}));
+      };
       self.0 = Some(run);
       return Ok(response);
     }
@@ -272,6 +284,34 @@ impl Session {
     }
     match op {
       Command::Cargo { .. } => unreachable!(),
+      Command::Adopt {
+        id,
+        owner,
+        revision,
+        attest_idle,
+      } => {
+        let _busy = Busy::claim(s, &id)?;
+        authorize(s, caller, &owner)?;
+        transaction(&s.data, |db| {
+          let a = db.get_mut(&id).ok_or("unknown allocation")?;
+          if !attest_idle || a.revision != revision || a.review.is_some() {
+            return Err("attest idle at the current revision without pending review".into());
+          }
+          let old = a.owner.parse()?;
+          let index = s.state().index.lock().expect("index lock");
+          if index.record(&old)?.is_some() || index.try_compaction_newest(&old)? != old {
+            return Err("owner not orphaned".into());
+          }
+          drop(index);
+          let d = a.managed.as_mut().ok_or("not managed")?;
+          // Do not transfer a prior thread's private sandbox grant or cache
+          // into a new trust domain. Adoption is only for user recovery.
+          d.cargo_workspace = None;
+          d.cargo_shared = false;
+          a.owner = owner;
+          Ok(json!({"id":id,"owner":a.owner,"revision":a.revision}))
+        })
+      }
       Command::ClearArchiveHold {
         id,
         revision,
@@ -431,7 +471,14 @@ impl Session {
         .await??;
         let revision = transaction(&s.data, |db| {
           let a = db.get_mut(&id).ok_or("missing allocation")?;
-          authorize(s, caller, &a.owner)?;
+          if dir.cargo_shared {
+            let Caller::Thread(thread) = caller else {
+              return Err("unknown cargo caller".into());
+            };
+            authorize(s, caller, thread.as_str())?;
+          } else {
+            authorize(s, caller, &a.owner)?;
+          }
           if a.managed.as_ref() != Some(&dir) {
             return Err("directory changed".into());
           }
@@ -446,11 +493,14 @@ impl Session {
           .zip(available)
           .map(|(limit, free)| limit.saturating_sub(free));
         let review = if let Some(shortfall) = pressure.filter(|n| *n > 0) {
-          Some(
-            ask(s, &id, shortfall, Some(revision))
-              .await
-              .unwrap_or_else(|e| json!({"skipped":e.to_string()})),
-          )
+          let s = s.clone();
+          let allocation = id.clone();
+          tokio::spawn(async move {
+            if let Err(e) = ask(&s, &allocation, shortfall, Some(revision)).await {
+              eprintln!("storage review {allocation} skipped: {e}");
+            }
+          });
+          Some("queued")
         } else {
           None
         };

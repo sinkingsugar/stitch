@@ -1657,14 +1657,33 @@ async fn storage_owner_compacts_restarts_and_answers_once() {
     assert!(other.request(&done).await.is_err());
     let report: Value = serde_json::from_str(&lines(&mut c, done).await).unwrap();
     assert!(report["available_bytes"].is_u64() && report["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(report["review"], "queued");
     if id == "auto1" {
-      assert_eq!(report["review"]["decision"], "Release", "{report}");
+      tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+          let v: Value = serde_json::from_str(&lines(&mut c, plan()).await).unwrap();
+          if v["allocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == id && a["status"] == "would-release")
+          {
+            break;
+          }
+          tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+      })
+      .await
+      .unwrap();
     } else {
+      tokio::time::sleep(Duration::from_millis(500)).await;
+      let v: Value = serde_json::from_str(&lines(&mut c, plan()).await).unwrap();
       assert!(
-        report["review"]["skipped"]
-          .as_str()
+        v["allocations"]
+          .as_array()
           .unwrap()
-          .contains("rate limited")
+          .iter()
+          .any(|a| a["id"] == id && a["status"] == "ask-owner")
       );
     }
   }

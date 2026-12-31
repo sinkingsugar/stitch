@@ -587,6 +587,7 @@ Managed storage: run, review, archive, restore and interactive reclamation
 Usage: stitch storage [OPTIONS] <COMMAND>
 
 Commands:
+  adopt               User only: adopt an orphaned allocation for recovery, not automatic reuse
   reclaim             Interactive local user only: reclaim disposable trees or one verified archived file
   clear-archive-hold  User only: waive this revision's archive hold for an unsupported linked tree. Does not delete
   archive             User only: verify a new copy below an existing absolute mounted root
@@ -605,6 +606,26 @@ Options:
       --root <ROOT>  The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
       --node <NODE>  Overrides the node name from config.toml [env: STITCH_NODE]
   -h, --help         Print help
+```
+
+#### `stitch storage adopt`
+
+```text
+User only: adopt an orphaned allocation for recovery, not automatic reuse
+
+Usage: stitch storage adopt [OPTIONS] --owner <OWNER> --revision <REVISION> --attest-idle <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --data <DATA>          The node's data directory [env: STITCH_DATA]
+      --owner <OWNER>
+      --revision <REVISION>
+      --root <ROOT>          The record root for record commands (default: the home workspace) [env: STITCH_ROOT]
+      --attest-idle
+      --node <NODE>          Overrides the node name from config.toml [env: STITCH_NODE]
+  -h, --help                 Print help
 ```
 
 #### `stitch storage reclaim`

@@ -2516,9 +2516,9 @@ impl ShellTools {
         .shell
         .as_ref()
         .is_some_and(|x| x.managed_cargo == Some(true))
+      && let Err(e) = crate::storage::prepare_shell(&s, thread, &mut cfg)
     {
-      crate::storage::prepare_shell(&s, thread, &mut cfg)
-        .map_err(|e| format!("managed Cargo: {e}"))?;
+      eprintln!("managed Cargo unavailable; continuing with ordinary shell: {e}");
     }
     self.shells.mark_local_spawned();
     let s = match Session::spawn(cfg).await {

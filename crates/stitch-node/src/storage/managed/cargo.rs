@@ -2,7 +2,12 @@
 //! paths the node is asked to read or write. Only allocation payloads are granted.
 use super::*;
 
-fn find_or_create(s: &Shared, thread: &RecordId, workspace: &str) -> Result<(String, Directory)> {
+fn find_or_create(
+  s: &Shared,
+  thread: &RecordId,
+  workspace: &str,
+  shared: bool,
+) -> Result<(String, Directory)> {
   if workspace.len() != 64 || !workspace.bytes().all(|b| b.is_ascii_hexdigit()) {
     return Err("invalid workspace key".into());
   }
@@ -13,7 +18,8 @@ fn find_or_create(s: &Shared, thread: &RecordId, workspace: &str) -> Result<(Str
     for (id, a) in db.iter() {
       if let Some(d) = &a.managed
         && d.cargo_workspace.as_deref() == Some(workspace)
-        && resolve(&index, &a.owner.parse()?)? == current
+        && d.cargo_shared == shared
+        && (shared || resolve(&index, &a.owner.parse()?)? == current)
       {
         if d.operation.is_some() || d.deletion.is_some() || d.reclaimed {
           return Err("workspace storage held".into());
@@ -23,9 +29,14 @@ fn find_or_create(s: &Shared, thread: &RecordId, workspace: &str) -> Result<(Str
       }
     }
     drop(index);
+    let domain = if shared {
+      "unconfined"
+    } else {
+      thread.as_str()
+    };
     let id = format!(
       "cargo-{}",
-      &blake3::hash(format!("{thread}:{workspace}").as_bytes()).to_hex()[..24]
+      &blake3::hash(format!("{domain}:{workspace}").as_bytes()).to_hex()[..24]
     );
     if db.contains_key(&id) {
       return Err("allocation ID collision".into());
@@ -35,6 +46,7 @@ fn find_or_create(s: &Shared, thread: &RecordId, workspace: &str) -> Result<(Str
       Some("Rebuild intermediates with Cargo in this workspace".into()),
     )?;
     d.cargo_workspace = Some(workspace.into());
+    d.cargo_shared = shared;
     db.insert(
       id.clone(),
       Allocation {
@@ -144,7 +156,7 @@ pub(crate) fn prepare_shell(
     let Some(workspace) = initial_workspace(&cfg.cwd) else {
       return Ok(());
     };
-    let (_, dir) = find_or_create(s, thread, &workspace)?;
+    let (_, dir) = find_or_create(s, thread, &workspace, false)?;
     sandbox.writable.push(data.join(dir.name).join("payload"));
     workspace
   } else {
@@ -163,7 +175,12 @@ pub(crate) fn prepare_shell(
   Ok(())
 }
 
-pub(super) fn start(s: &Shared, thread: &RecordId, workspace: &str) -> Result<(Run, Value)> {
+pub(super) fn start(
+  s: &Shared,
+  thread: &RecordId,
+  workspace: &str,
+  shared: bool,
+) -> Result<Option<(Run, Value)>> {
   let settings = s
     .config
     .shell
@@ -173,8 +190,13 @@ pub(super) fn start(s: &Shared, thread: &RecordId, workspace: &str) -> Result<(R
   if s.embedded.is_some() || crate::apps::threads::owner_of(s, thread).is_some() {
     return Err("not a local shell".into());
   }
-  let (id, mut dir) = find_or_create(s, thread, workspace)?;
-  let busy = Busy::claim(s, &id)?;
+  // Only fully unconfined, unrestricted callers can share. A process
+  // inside a sandbox cannot opt itself in by forging a scope variable.
+  let shared = shared && settings.approval.as_deref() == Some("allow");
+  let (id, mut dir) = find_or_create(s, thread, workspace, shared)?;
+  let Ok(busy) = Busy::claim(s, &id) else {
+    return Ok(None);
+  };
   let path = s.data.canonicalize()?.join(&dir.name).join("payload");
   let token = transaction(&s.data, |db| {
     let a = db.get_mut(&id).ok_or("allocation disappeared")?;
@@ -189,7 +211,7 @@ pub(super) fn start(s: &Shared, thread: &RecordId, workspace: &str) -> Result<(R
     a.managed = Some(dir.clone());
     Ok(a.revision)
   })?;
-  Ok((
+  Ok(Some((
     Run {
       id: id.clone(),
       token,
@@ -198,5 +220,5 @@ pub(super) fn start(s: &Shared, thread: &RecordId, workspace: &str) -> Result<(R
       ask_below: settings.cargo_ask_below,
     },
     json!({"id":id,"path":path}),
-  ))
+  )))
 }

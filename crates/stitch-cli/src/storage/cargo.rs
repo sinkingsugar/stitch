@@ -39,7 +39,9 @@ fn override_in(dir: &Path) -> bool {
 fn eligible(args: &[OsString]) -> bool {
   matches!(
     args.first().and_then(|a| a.to_str()),
-    Some("build" | "check" | "test")
+    Some(
+      "build" | "check" | "test" | "clippy" | "run" | "doc" | "bench" | "b" | "c" | "t" | "r" | "d"
+    )
   ) && !args.iter().take_while(|a| *a != "--").any(|a| {
     let a = a.to_string_lossy();
     [
@@ -116,34 +118,131 @@ pub(crate) fn main() -> Result<ExitCode> {
   else {
     return Err(cmd.exec().into());
   };
-  let data = PathBuf::from(env::var_os("STITCH_DATA").ok_or("missing node data")?);
-  let rt = crate::runtime()?;
-  let mut client = rt.block_on(Client::connect(&data))?;
-  let mut rpc = |value: Value| -> Result<Value> {
-    let Reply::Lines(lines) = rt.block_on(client.request(&Request::Storage {
-      input: value.to_string(),
-    }))?
-    else {
-      return Err("unexpected storage reply".into());
-    };
-    Ok(serde_json::from_str(
-      lines.first().ok_or("empty storage reply")?,
-    )?)
+  // Only pre-launch failures may fall back. Never replay a command, even
+  // if accounting fails after a successful run or the node is upgraded.
+  let lease = (|| -> Result<_> {
+    let data = PathBuf::from(env::var_os("STITCH_DATA").ok_or("missing node data")?);
+    let rt = crate::runtime()?;
+    let (client, dir) = rt.block_on(async {
+      let mut client =
+        tokio::time::timeout(std::time::Duration::from_secs(5), Client::connect(&data)).await??;
+      let start = std::time::Instant::now();
+      loop {
+        let response = tokio::time::timeout(
+          std::time::Duration::from_secs(5),
+          rpc(&mut client, json!({"action":"cargo","workspace":key})),
+        )
+        .await??;
+        if response["busy"] != true {
+          return Ok::<_, Box<dyn std::error::Error>>((
+            client,
+            response["path"]
+              .as_str()
+              .ok_or("missing build directory")?
+              .to_owned(),
+          ));
+        }
+        if start.elapsed().as_secs() >= 120 {
+          return Err("workspace busy for two minutes".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+      }
+    })?;
+    Ok((rt, client, dir))
+  })();
+  let (rt, mut client, dir) = match lease {
+    Ok(x) => x,
+    Err(e) => {
+      eprintln!("stitch: managed build unavailable ({e}); using ordinary Cargo");
+      return Err(cmd.exec().into());
+    }
   };
-  let start = rpc(json!({"action":"cargo","workspace":key}))?;
-  let dir = start["path"].as_str().ok_or("missing build directory")?;
-  let status = rt.block_on(foreground(cmd.env("CARGO_BUILD_BUILD_DIR", dir)))?;
-  rpc(json!({"action":"complete"}))?;
-  Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+  let (status, quiet) = in_job(cmd.env("CARGO_BUILD_BUILD_DIR", dir))?;
+  if quiet {
+    if let Err(e) = rt.block_on(async {
+      tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        rpc(&mut client, json!({"action":"complete"})),
+      )
+      .await?
+    }) {
+      eprintln!("stitch: Cargo accounting not acknowledged: {e}");
+    }
+  } else {
+    eprintln!("stitch: uncertain Cargo exit; storage remains protected");
+  }
+  use std::os::unix::process::ExitStatusExt;
+  Ok(ExitCode::from(
+    status
+      .code()
+      .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8,
+  ))
+}
+async fn rpc(client: &mut Client, value: Value) -> Result<Value> {
+  let Reply::Lines(lines) = client
+    .request(&Request::Storage {
+      input: value.to_string(),
+    })
+    .await?
+  else {
+    return Err("unexpected storage reply".into());
+  };
+  Ok(serde_json::from_str(
+    lines.first().ok_or("empty storage reply")?,
+  )?)
+}
+// Do not make a new process group: PTY job control and job_stop must reach
+// Cargo, rustc and tests, not only the wrapper. Keep the survivor witness.
+#[allow(unsafe_code)]
+fn in_job(cmd: &mut Command) -> Result<(std::process::ExitStatus, bool)> {
+  use std::{
+    io::Read,
+    os::{fd::AsRawFd, unix::net::UnixStream},
+  };
+  let (mut probe, guard) = UnixStream::pair()?;
+  probe.set_nonblocking(true)?;
+  let fd = guard.as_raw_fd();
+  // SAFETY: fcntl is async-signal-safe. The guard stays open through spawn.
+  unsafe {
+    cmd.pre_exec(move || {
+      if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+        return Err(std::io::Error::last_os_error());
+      }
+      Ok(())
+    });
+  }
+  let mut child = cmd.spawn()?;
+  drop(guard);
+  let status = child.wait()?;
+  let quiet = status.code().is_some() && matches!(probe.read(&mut [0]), Ok(0));
+  Ok((status, quiet))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
   #[test]
+  fn child_inherits_job_group_status_and_survivor_witness() {
+    let (status, quiet) = in_job(Command::new("/bin/sh").args([
+      "-c",
+      r#"test "$(ps -o pgid= -p $$)" = "$(ps -o pgid= -p $PPID)" || exit 99; exit 42"#,
+    ]))
+    .unwrap();
+    assert!(quiet);
+    assert_eq!(status.code(), Some(42));
+    let (status, quiet) =
+      in_job(Command::new("/bin/sh").args(["-c", "sleep 1 </dev/null >/dev/null 2>&1 & exit 17"]))
+        .unwrap();
+    assert!(!quiet);
+    assert_eq!(status.code(), Some(17));
+  }
+  #[test]
   fn overrides_are_passthrough() {
+    for sub in ["clippy", "run", "doc", "bench", "b", "c", "t", "r", "d"] {
+      assert!(eligible(&[sub.into()]));
+    }
     for args in [
-      "run",
+      "install",
       "clean",
       "build --target-dir foo",
       "test --config=x",

@@ -413,6 +413,24 @@ async fn ordinary_cargo_manages_only_intermediates() {
   );
   assert!(work.join("target/debug/sample").is_file());
   assert!(work.join("override/debug/deps").is_dir(), "{text}");
+  // Two unrestricted threads in the same workspace can share. A real
+  // overlapping invocation waits for the lease instead of running twice.
+  let prefix = goal.split("which cargo").next().unwrap();
+  let second = format!("{prefix}(cargo check & cargo build; wait) && echo second-finished");
+  let other = started(&mut c, &second, &[], &work).await;
+  assert_ne!(other, owner);
+  let output = result(&n, &seen, &second).await;
+  let db: Value =
+    serde_json::from_slice(&std::fs::read(n.data().join("storage-v1.json")).unwrap()).unwrap();
+  let rows = db["allocations"].as_object().unwrap();
+  assert_eq!(rows.len(), 1, "{output}");
+  assert_eq!(rows.values().next().unwrap()["revision"], 10, "{output}");
+  let offline =
+    format!("{prefix}STITCH_DATA='/nonexistent/stitch-test' cargo check && echo fallback-worked");
+  started(&mut c, &offline, &[], &work).await;
+  let text = result(&n, &seen, &offline).await;
+  assert!(text.contains("using ordinary Cargo"), "{text}");
+  assert!(work.join("target/debug/deps").is_dir(), "{text}");
 }
 
 async fn node(name: &str) -> (Node, Client, Arc<Mutex<Vec<Value>>>, PathBuf) {

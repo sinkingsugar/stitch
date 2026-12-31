@@ -6,6 +6,16 @@ mod tests;
 #[derive(clap::Subcommand, serde::Serialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub(super) enum Action {
+  /// User only: adopt an orphaned allocation for recovery, not automatic reuse.
+  Adopt {
+    id: String,
+    #[arg(long)]
+    owner: String,
+    #[arg(long)]
+    revision: u64,
+    #[arg(long, required = true)]
+    attest_idle: bool,
+  },
   /// Interactive local user only: reclaim disposable trees or one verified archived file.
   Reclaim { id: String },
   /// User only: waive this revision's archive hold for an unsupported linked tree. Does not delete.
