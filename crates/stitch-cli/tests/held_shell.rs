@@ -36,6 +36,16 @@ fn reply(command: Option<&str>, otter: bool) -> String {
       "end_turn",
     ),
   };
+  stream(block, delta, stop)
+}
+fn tool(id: &str, name: &str, args: Value) -> String {
+  stream(
+    json!({"type":"tool_use","id":id,"name":name,"input":{}}),
+    json!({"type":"input_json_delta","partial_json":args.to_string()}),
+    "tool_use",
+  )
+}
+fn stream(block: Value, delta: Value, stop: &str) -> String {
   let body: String = [
     json!({"type": "message_start", "message": {"model": "claude-opus-5-6", "usage": {"input_tokens": 9}}}),
     json!({"type": "content_block_start", "index": 0, "content_block": block}),
@@ -95,10 +105,47 @@ async fn model() -> (String, Arc<Mutex<Vec<Value>>>) {
           .map(|(_, c)| c.lines().next().unwrap().to_owned())
           .filter(|_| !ran);
         let otter = body["messages"][0].to_string().contains("OTTER RUN ");
+        // This fixture owns a fresh node with one job. Wait for the test to
+        // verify the live lease and process tree before requesting its stop.
+        let stop_dir = body["messages"][0]["content"]
+          .as_array()
+          .into_iter()
+          .flatten()
+          .filter_map(|c| c["text"].as_str())
+          .find_map(|s| {
+            s.strip_prefix("STOP-FIXTURE ")?
+              .lines()
+              .next()
+              .map(PathBuf::from)
+          });
+        let stopped = body["messages"].to_string().contains("stop-fixture-job");
         log.lock().unwrap().push(body);
-        let _ = sock
-          .write_all(reply(command.as_deref(), otter).as_bytes())
-          .await;
+        let response = if let Some(dir) = stop_dir {
+          if let Some(cmd) = command {
+            tool(
+              "start-fixture-job",
+              "shell_run",
+              json!({"command":cmd,"background":true,"session":"isolated-cargo"}),
+            )
+          } else if !stopped {
+            for _ in 0..600 {
+              if dir.join("stop-now").exists() {
+                break;
+              }
+              tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tool(
+              "stop-fixture-job",
+              "job_stop",
+              json!({"job":1,"grace_secs":1}),
+            )
+          } else {
+            reply(None, false)
+          }
+        } else {
+          reply(command.as_deref(), otter)
+        };
+        let _ = sock.write_all(response.as_bytes()).await;
         let _ = sock.shutdown().await;
       });
     }
@@ -366,7 +413,114 @@ async fn a_held_threads_shell_starts_and_changes_nothing_past_it() {
   }
 }
 
-/// A node process in yolo mode, its model answering from `model`.
+/// Stop via the actual model tool, not an API shortcut or signals from this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn job_stop_reaches_managed_cargo_and_descendants() {
+  let (n, mut c, seen, work) = node("managed-stop").await;
+  std::fs::create_dir(work.join("src")).unwrap();
+  std::fs::write(
+    work.join("Cargo.toml"),
+    "[package]\nname='stop_probe'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+  )
+  .unwrap();
+  // The test executable's parent is Cargo, whose parent is the adapter. Record
+  // both and a real long-running grandchild, before allowing the stop request.
+  std::fs::write(work.join("src/main.rs"),r#"fn main() {}
+ #[test] fn block(){
+   fn parent(pid:u32)->u32{let p=std::process::Command::new("ps").args(["-o","ppid=","-p",&pid.to_string()]).output().unwrap();std::str::from_utf8(&p.stdout).unwrap().trim().parse().unwrap()}
+   let test=std::process::id();let cargo=parent(test);let shim=parent(cargo);
+   let mut child=std::process::Command::new("sleep").arg("45").spawn().unwrap();
+   std::fs::write("pids",format!("{shim} {cargo} {test} {}",child.id())).unwrap();
+   child.wait().unwrap();
+ }"#).unwrap();
+  let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+  let output = std::process::Command::new(rustc)
+    .args(["--print", "sysroot"])
+    .output()
+    .unwrap();
+  let bin = Path::new(std::str::from_utf8(&output.stdout).unwrap().trim()).join("bin");
+  let prefix = format!(
+    "cd '{}' && export PATH=$(dirname $(command -v cargo)):'{}':$PATH && export CARGO_HOME='{}' CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 && unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR",
+    work.display(),
+    bin.display(),
+    work.join("cargo-home").display()
+  );
+  let goal = format!(
+    "STOP-FIXTURE {}\nRUN {prefix} && cargo test",
+    work.display()
+  );
+  let owner = started(&mut c, &goal, &[], &work).await;
+  let pids = until("running test process", &n, || {
+    let text = std::fs::read_to_string(work.join("pids")).ok()?;
+    let ids = text
+      .split_whitespace()
+      .map(|x| x.parse::<u32>().unwrap())
+      .collect::<Vec<_>>();
+    (ids.len() == 4).then_some(ids)
+  })
+  .await;
+  let live = |pid: &u32| {
+    let ps = std::process::Command::new("ps")
+      .args(["-o", "stat=", "-p", &pid.to_string()])
+      .output()
+      .unwrap();
+    ps.status.success() && !String::from_utf8_lossy(&ps.stdout).trim().starts_with('Z')
+  };
+  assert!(pids.iter().all(live), "{pids:?}");
+  let ledger = || {
+    let db: Value =
+      serde_json::from_slice(&std::fs::read(n.data().join("storage-v1.json")).unwrap()).unwrap();
+    let rows = db["allocations"].as_object().unwrap();
+    assert_eq!(rows.len(), 1);
+    rows.values().next().unwrap().clone()
+  };
+  let before = ledger();
+  assert_eq!(before["owner"], owner);
+  assert_eq!(before["activity"], "Leased");
+  std::fs::write(work.join("stop-now"), b"ready").unwrap();
+  let stop = until("job_stop result", &n, || {
+    seen.lock().unwrap().iter().find_map(|body| {
+      body["messages"]
+        .as_array()?
+        .iter()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .find(|b| b["tool_use_id"] == "stop-fixture-job")
+        .map(|b| b["content"].to_string())
+    })
+  })
+  .await;
+  assert!(stop.contains("Job 1") && stop.contains("Ctrl+C"), "{stop}");
+  for _ in 0..50 {
+    if !pids.iter().any(live) {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  assert!(
+    !pids.iter().any(live),
+    "surviving process in {pids:?}: {stop}"
+  );
+  let after = ledger();
+  let held = after["activity"] == "Leased";
+  assert!(held || after["activity"]["Idle"].is_u64(), "{after}");
+  let rebuild = format!("RUN {prefix} && cargo build && echo rebuilt");
+  started(&mut c, &rebuild, &[], &work).await;
+  let text = result(&n, &seen, &rebuild).await;
+  assert!(work.join("target/debug/stop_probe").is_file(), "{text}");
+  let rebuilt = ledger();
+  eprintln!(
+    "job_stop: four processes ended; after stop: {}; after build: {} (revision {})",
+    after["activity"], rebuilt["activity"], rebuilt["revision"]
+  );
+  if held {
+    assert_eq!(rebuilt, after);
+    assert!(text.contains("using ordinary Cargo"), "{text}");
+  } else {
+    assert_eq!(rebuilt["revision"], 4, "{text}");
+    assert!(rebuilt["activity"]["Idle"].is_u64());
+  }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_cargo_manages_only_intermediates() {
   let (n, mut c, seen, work) = node("managed-cargo").await;
@@ -467,7 +621,7 @@ async fn node(name: &str) -> (Node, Client, Arc<Mutex<Vec<Value>>>, PathBuf) {
   });
   c.shell = Some(ShellSettings {
     approval: Some("allow".into()),
-    managed_cargo: (name == "managed-cargo").then_some(true),
+    managed_cargo: matches!(name, "managed-cargo" | "managed-stop").then_some(true),
     ..Default::default()
   });
   c.otter = Some(stitch_node::otter::OtterSettings {
