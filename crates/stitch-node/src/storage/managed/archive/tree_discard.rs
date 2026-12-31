@@ -333,6 +333,11 @@ fn remove(dir: &File, manifest: &Manifest) -> Result<()> {
   Ok(())
 }
 fn update(data: &Path, id: &str, before: &Allocation, after: &Allocation) -> Result<()> {
+  commit(data, id, before, after)?;
+  File::open(data)?.sync_all()?;
+  Ok(())
+}
+fn commit(data: &Path, id: &str, before: &Allocation, after: &Allocation) -> Result<()> {
   transaction(data, |db| {
     let a = db.get_mut(id).ok_or("missing allocation")?;
     if a != before {
@@ -340,9 +345,18 @@ fn update(data: &Path, id: &str, before: &Allocation, after: &Allocation) -> Res
     }
     *a = after.clone();
     Ok(())
-  })?;
-  File::open(data)?.sync_all()?;
-  Ok(())
+  })
+}
+fn publish(
+  pending: &mut sidecar::Pending<'_>,
+  cas: impl FnOnce() -> Result<()>,
+  sync: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+  cas()?;
+  // The ledger rename has happened. Even a failed directory sync must
+  // leave the referenced manifest available to recovery.
+  pending.published = true;
+  sync()
 }
 pub(super) fn confirm(s: &Shared, p: Preview, answer: String) -> Result<Value> {
   if p.answer != answer || p.since.elapsed() > Duration::from_secs(120) {
@@ -365,7 +379,12 @@ pub(super) fn confirm(s: &Shared, p: Preview, answer: String) -> Result<Value> {
     }
     _ => None,
   };
-  let proof = Sidecar::write(&parent, &p.manifest)?;
+  let mut pending = Sidecar::stage(&parent, &p.manifest)?;
+  let proof = pending.info.clone();
+  let sync = || -> Result<()> {
+    File::open(&data)?.sync_all()?;
+    Ok(())
+  };
   let tomb = if let Some(name) = &d.operation {
     name.clone()
   } else {
@@ -376,7 +395,7 @@ pub(super) fn confirm(s: &Shared, p: Preview, answer: String) -> Result<Value> {
     d.deletion = Some(Deletion::QuarantineV1 {
       manifest: proof.clone(),
     });
-    update(&data, &p.id, &before, &a)?;
+    publish(&mut pending, || commit(&data, &p.id, &before, &a), sync)?;
     reclaim::rename(&parent, "payload", &name)?;
     name
   };
@@ -391,7 +410,7 @@ pub(super) fn confirm(s: &Shared, p: Preview, answer: String) -> Result<Value> {
   a.managed.as_mut().expect("checked").deletion = Some(Deletion::DeletingV1 {
     manifest: proof.clone(),
   });
-  update(&data, &p.id, &before, &a)?;
+  publish(&mut pending, || commit(&data, &p.id, &before, &a), sync)?;
   if let Some(old) = previous {
     old.retire(&parent);
   }

@@ -10,11 +10,49 @@ pub(in crate::storage) struct Sidecar {
   hash: String,
   count: usize,
 }
+// Only a newly-created, never-published file may be removed on error. Keep
+// the guard armed through the ledger CAS, not through its durability check.
+pub(super) struct Pending<'a> {
+  parent: &'a File,
+  file: File,
+  pub(super) info: Sidecar,
+  pub(super) published: bool,
+}
+impl Drop for Pending<'_> {
+  fn drop(&mut self) {
+    if !self.published
+      && child(self.parent, &self.info.name(), OFlags::RDONLY)
+        .is_ok_and(|f| same(&self.file, &f).unwrap_or(false))
+    {
+      self.info.retire(self.parent);
+    }
+  }
+}
 impl Sidecar {
   fn name(&self) -> String {
     format!("discard-{:032x}.json", self.nonce)
   }
+  #[cfg(test)]
   pub(super) fn write(parent: &File, manifest: &Manifest) -> Result<Self> {
+    let mut p = Self::stage(parent, manifest)?;
+    p.published = true;
+    Ok(p.info.clone())
+  }
+  pub(super) fn stage<'a>(parent: &'a File, manifest: &Manifest) -> Result<Pending<'a>> {
+    Self::stage_with(parent, manifest, |file| {
+      let mut out = BufWriter::new(file);
+      serde_json::to_writer(&mut out, manifest)?;
+      out.flush()?;
+      file.sync_all()?;
+      parent.sync_all()?;
+      Ok(())
+    })
+  }
+  fn stage_with<'a>(
+    parent: &'a File,
+    manifest: &Manifest,
+    write: impl FnOnce(&File) -> Result<()>,
+  ) -> Result<Pending<'a>> {
     if manifest.len() > LIMIT {
       return Err("manifest limit".into());
     }
@@ -29,13 +67,15 @@ impl Sidecar {
       OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::WRONLY | OFlags::CLOEXEC,
       Mode::RUSR | Mode::WUSR,
     )?);
-    let mut out = BufWriter::new(&f);
-    serde_json::to_writer(&mut out, manifest)?;
-    out.flush()?;
-    f.sync_all()?;
-    parent.sync_all()?;
-    info.verify(parent)?;
-    Ok(info)
+    let pending = Pending {
+      parent,
+      file: f,
+      info,
+      published: false,
+    };
+    write(&pending.file)?;
+    pending.info.verify(parent)?;
+    Ok(pending)
   }
   pub(super) fn verify(&self, parent: &File) -> Result<Manifest> {
     let file = child(parent, &self.name(), OFlags::RDONLY)?;
@@ -77,6 +117,40 @@ pub(super) fn hash(manifest: &Manifest) -> Result<String> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn cleanup_ends_at_ledger_publication() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let parent = File::open(tmp.path())?;
+    let tree = Manifest::new();
+    let fail =
+      || -> Result<()> { Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into()) };
+    assert!(
+      Sidecar::stage_with(&parent, &tree, |mut file| {
+        file.write_all(b"partial")?;
+        fail()
+      })
+      .is_err()
+    );
+    assert!(
+      Sidecar::stage_with(&parent, &tree, |mut file| {
+        file.write_all(b"{}")?;
+        file.sync_all()?;
+        fail()
+      })
+      .is_err()
+    );
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+    let mut staged = Sidecar::stage(&parent, &tree)?;
+    assert!(publish(&mut staged, || Err("state changed".into()), || Ok(())).is_err());
+    drop(staged);
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+    let mut staged = Sidecar::stage(&parent, &tree)?;
+    let info = staged.info.clone();
+    assert!(publish(&mut staged, || Ok(()), fail).is_err());
+    drop(staged);
+    assert_eq!(info.verify(&parent)?, tree);
+    Ok(())
+  }
   #[test]
   fn large_manifest_is_external_bounded_and_authenticated() -> Result<()> {
     let tmp = tempfile::tempdir()?;

@@ -226,7 +226,21 @@ pub(super) async fn transfer(
     }
     d.container(&data)?;
     if !restore {
-      d.open(&data)?;
+      let payload = d.open(&data)?;
+      if d.receipt.as_ref().is_some_and(|r| r.revision == a.revision) {
+        let mut empty = true;
+        for entry in at::Dir::read_from(&payload)? {
+          let entry = entry?;
+          let n = entry.file_name();
+          if n != c"." && n != c".." {
+            empty = false;
+            break;
+          }
+        }
+        if empty {
+          return Err("empty payload: keeping the verified archive for this revision".into());
+        }
+      }
     }
     if restore && !d.receipt.as_ref().is_some_and(|r| r.revision == a.revision) {
       return Err("no current receipt".into());
