@@ -337,6 +337,8 @@ pub struct Listed {
 #[derive(Default)]
 pub struct Shells {
   pub(crate) sessions: tokio::sync::Mutex<HashMap<String, Session>>,
+  /// Pre-granted Cargo allocation per local sandbox (session key and live shell PID).
+  pub(crate) cargo_grants: std::sync::Mutex<HashMap<String, (i32, String)>>,
   /// By thread: the Ctrl+C going to the command a call entered and was
   /// cut short waiting on, for the interrupt to await.
   pub(crate) stopping_calls: std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,

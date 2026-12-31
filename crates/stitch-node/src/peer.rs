@@ -104,6 +104,20 @@ async fn shells(s: &Arc<Shared>) -> Vec<(i32, RecordId)> {
     .collect()
 }
 
+/// Resolve the sandbox's grant from its live PTY session, never shell input.
+pub(crate) async fn cargo_grant(s: &Shared, peer: Peer) -> Option<String> {
+  let Peer::Process(Some(pid)) = peer else {
+    return None;
+  };
+  let (_, sid) = parent_and_session(pid as i32)?;
+  let sessions = s.shells.sessions.lock().await;
+  let grants = s.shells.cargo_grants.lock().expect("cargo grants");
+  sessions.iter().find_map(|(key, sess)| {
+    let (granted, id) = grants.get(key)?;
+    (*granted == sid && sess.shell_pid() == Some(sid)).then(|| id.clone())
+  })
+}
+
 /// The other end of a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Peer {

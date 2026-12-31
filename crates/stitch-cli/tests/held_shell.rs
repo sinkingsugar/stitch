@@ -378,9 +378,20 @@ async fn ordinary_cargo_manages_only_intermediates() {
   .unwrap();
   std::fs::write(
     work.join("src/main.rs"),
-    "fn main() {}\n#[test] fn works() {}\n",
+    r#"fn main() {}
+    #[test] fn nested() {
+      assert!(std::env::var_os("CARGO_BUILD_BUILD_DIR").is_none());
+      assert!(std::process::Command::new("cargo").current_dir("nested").arg("check").status().unwrap().success());
+    }"#,
   )
   .unwrap();
+  std::fs::create_dir_all(work.join("nested/src")).unwrap();
+  std::fs::write(
+    work.join("nested/Cargo.toml"),
+    "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+  )
+  .unwrap();
+  std::fs::write(work.join("nested/src/lib.rs"), "pub fn sample() {}\n").unwrap();
   let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
   let output = std::process::Command::new(rustc)
     .args(["--print", "sysroot"])
@@ -412,6 +423,7 @@ async fn ordinary_cargo_manages_only_intermediates() {
       .is_dir()
   );
   assert!(work.join("target/debug/sample").is_file());
+  assert!(work.join("nested/target/debug/deps").is_dir(), "{text}");
   assert!(work.join("override/debug/deps").is_dir(), "{text}");
   // Two unrestricted threads in the same workspace can share. A real
   // overlapping invocation waits for the lease instead of running twice.

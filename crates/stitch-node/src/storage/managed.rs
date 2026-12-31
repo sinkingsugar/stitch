@@ -256,6 +256,7 @@ impl Session {
     s: &Arc<Shared>,
     caller: &Caller,
     unconfined_thread: bool,
+    peer: crate::peer::Peer,
     input: &str,
   ) -> Result<Value> {
     let Ok(op) = serde_json::from_str::<Command>(input) else {
@@ -268,7 +269,16 @@ impl Session {
       let Caller::Thread(thread) = caller else {
         return Err("Cargo needs an identified thread shell".into());
       };
-      let Some((run, response)) = cargo::start(s, thread, &workspace, unconfined_thread)? else {
+      let grant = if unconfined_thread {
+        None
+      } else {
+        Some(
+          crate::peer::cargo_grant(s, peer)
+            .await
+            .ok_or("no sandbox allocation grant")?,
+        )
+      };
+      let Some((run, response)) = cargo::start(s, thread, &workspace, grant.as_deref())? else {
         return Ok(json!({"busy":true}));
       };
       self.0 = Some(run);

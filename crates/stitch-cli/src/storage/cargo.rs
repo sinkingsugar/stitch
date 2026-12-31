@@ -157,7 +157,18 @@ pub(crate) fn main() -> Result<ExitCode> {
       return Err(cmd.exec().into());
     }
   };
-  let (status, quiet) = in_job(cmd.env("CARGO_BUILD_BUILD_DIR", dir))?;
+  // Only this invocation gets the build directory. A test, build script or
+  // `cargo run` program launching Cargo needs its own lock and output tree.
+  let config = format!("build.build-dir={}", toml::Value::String(dir));
+  let mut managed = Command::new(&cargo);
+  managed
+    .arg(&args[0])
+    .arg("--config")
+    .arg(config)
+    .args(&args[1..])
+    .env("PATH", &path)
+    .env_remove("STITCH_CARGO_SCOPE");
+  let (status, quiet) = rt.block_on(in_job(&mut managed))?;
   if quiet {
     if let Err(e) = rt.block_on(async {
       tokio::time::timeout(
@@ -194,7 +205,7 @@ async fn rpc(client: &mut Client, value: Value) -> Result<Value> {
 // Do not make a new process group: PTY job control and job_stop must reach
 // Cargo, rustc and tests, not only the wrapper. Keep the survivor witness.
 #[allow(unsafe_code)]
-fn in_job(cmd: &mut Command) -> Result<(std::process::ExitStatus, bool)> {
+async fn in_job(cmd: &mut Command) -> Result<(std::process::ExitStatus, bool)> {
   use std::{
     io::Read,
     os::{fd::AsRawFd, unix::net::UnixStream},
@@ -211,9 +222,23 @@ fn in_job(cmd: &mut Command) -> Result<(std::process::ExitStatus, bool)> {
       Ok(())
     });
   }
+  // Catch, never ignore: exec resets caught dispositions to default. All
+  // three signals reach the job directly; do not resend to its process group.
+  use tokio::signal::unix::{SignalKind, signal};
+  let mut int = signal(SignalKind::interrupt())?;
+  let mut term = signal(SignalKind::terminate())?;
+  let mut hup = signal(SignalKind::hangup())?;
   let mut child = cmd.spawn()?;
   drop(guard);
-  let status = child.wait()?;
+  let status = loop {
+    if let Some(status) = child.try_wait()? {
+      break status;
+    }
+    tokio::select! {
+      _=int.recv()=>{},_=term.recv()=>{},_=hup.recv()=>{},
+      _=tokio::time::sleep(std::time::Duration::from_millis(40))=>{},
+    }
+  };
   let quiet = status.code().is_some() && matches!(probe.read(&mut [0]), Ok(0));
   Ok((status, quiet))
 }
@@ -221,20 +246,70 @@ fn in_job(cmd: &mut Command) -> Result<(std::process::ExitStatus, bool)> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  #[test]
-  fn child_inherits_job_group_status_and_survivor_witness() {
+  #[tokio::test]
+  async fn child_inherits_job_group_status_and_survivor_witness() {
     let (status, quiet) = in_job(Command::new("/bin/sh").args([
       "-c",
       r#"test "$(ps -o pgid= -p $$)" = "$(ps -o pgid= -p $PPID)" || exit 99; exit 42"#,
     ]))
+    .await
     .unwrap();
     assert!(quiet);
     assert_eq!(status.code(), Some(42));
     let (status, quiet) =
       in_job(Command::new("/bin/sh").args(["-c", "sleep 1 </dev/null >/dev/null 2>&1 & exit 17"]))
+        .await
         .unwrap();
     assert!(!quiet);
     assert_eq!(status.code(), Some(17));
+  }
+  #[test]
+  #[allow(unsafe_code)]
+  fn job_signal_waits_for_child_cleanup_then_rebuilds() {
+    // Run the wrapper in its own new group, never signal the test runner.
+    if let Some(root) = env::var_os("STITCH_TEST_WRAPPER_GROUP") {
+      let rt = crate::runtime().unwrap();
+      let (status, quiet) = rt
+        .block_on(in_job(Command::new("/bin/sh").current_dir(root).args([
+          "-c",
+          "trap 'sleep 0.1; touch cleaned; exit 23' INT TERM HUP; touch ready; sleep 4",
+        ])))
+        .unwrap();
+      assert_eq!(status.code(), Some(23));
+      assert!(quiet);
+      assert!(
+        rt.block_on(in_job(Command::new("/bin/sh").args(["-c", "exit 0"])))
+          .unwrap()
+          .0
+          .success()
+      );
+      return;
+    }
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+      let dir = tempfile::tempdir().unwrap();
+      let mut wrapper = Command::new(env::current_exe().unwrap())
+        .args([
+          "--exact",
+          "storage::cargo::tests::job_signal_waits_for_child_cleanup_then_rebuilds",
+        ])
+        .env("STITCH_TEST_WRAPPER_GROUP", dir.path())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+      for _ in 0..250 {
+        if dir.path().join("ready").exists() {
+          break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+      }
+      assert!(dir.path().join("ready").exists());
+      let group = i32::try_from(wrapper.id()).unwrap();
+      assert!(group > 1);
+      // SAFETY: this is our own unreaped subprocess in a private group.
+      assert_eq!(unsafe { libc::kill(-group, sig) }, 0);
+      assert!(wrapper.wait().unwrap().success());
+      assert!(dir.path().join("cleaned").exists());
+    }
   }
   #[test]
   fn overrides_are_passthrough() {

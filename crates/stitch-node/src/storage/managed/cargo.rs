@@ -19,8 +19,15 @@ fn find_or_create(
       if let Some(d) = &a.managed
         && d.cargo_workspace.as_deref() == Some(workspace)
         && d.cargo_shared == shared
-        && (shared || resolve(&index, &a.owner.parse()?)? == current)
       {
+        let owner = a.owner.parse()?;
+        if !shared && index.record(&owner)?.is_none() {
+          continue;
+        }
+        let resolved = resolve(&index, &owner)?;
+        if !shared && resolved != current {
+          continue;
+        }
         if d.operation.is_some() || d.deletion.is_some() || d.reclaimed {
           return Err("workspace storage held".into());
         }
@@ -111,6 +118,7 @@ pub(crate) fn prepare_shell(
   s: &Shared,
   thread: &RecordId,
   cfg: &mut stitch_shell::Config,
+  grant: &mut Option<String>,
 ) -> Result<()> {
   if s.embedded.is_some()
     || crate::apps::threads::owner_of(s, thread).is_some()
@@ -156,7 +164,8 @@ pub(crate) fn prepare_shell(
     let Some(workspace) = initial_workspace(&cfg.cwd) else {
       return Ok(());
     };
-    let (_, dir) = find_or_create(s, thread, &workspace, false)?;
+    let (id, dir) = find_or_create(s, thread, &workspace, false)?;
+    *grant = Some(id);
     sandbox.writable.push(data.join(dir.name).join("payload"));
     workspace
   } else {
@@ -179,7 +188,7 @@ pub(super) fn start(
   s: &Shared,
   thread: &RecordId,
   workspace: &str,
-  shared: bool,
+  grant: Option<&str>,
 ) -> Result<Option<(Run, Value)>> {
   let settings = s
     .config
@@ -192,8 +201,31 @@ pub(super) fn start(
   }
   // Only fully unconfined, unrestricted callers can share. A process
   // inside a sandbox cannot opt itself in by forging a scope variable.
-  let shared = shared && settings.approval.as_deref() == Some("allow");
-  let (id, mut dir) = find_or_create(s, thread, workspace, shared)?;
+  let (id, mut dir) = if let Some(id) = grant {
+    // Sandbox RPCs can only lease their existing grant, never create one.
+    let db = read(&s.data)?;
+    let a = db.get(id).ok_or("missing sandbox grant")?;
+    authorize(s, &Caller::Thread(thread.clone()), &a.owner)?;
+    let d = a
+      .managed
+      .as_ref()
+      .filter(|d| {
+        !d.cargo_shared
+          && d.cargo_workspace.as_deref() == Some(workspace)
+          && d.operation.is_none()
+          && d.deletion.is_none()
+          && !d.reclaimed
+      })
+      .ok_or("workspace outside sandbox grant")?;
+    (id.to_owned(), d.clone())
+  } else {
+    find_or_create(
+      s,
+      thread,
+      workspace,
+      settings.approval.as_deref() == Some("allow"),
+    )?
+  };
   let Ok(busy) = Busy::claim(s, &id) else {
     return Ok(None);
   };
@@ -221,4 +253,29 @@ pub(super) fn start(
     },
     json!({"id":id,"path":path}),
   )))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn unrelated_orphan_skipped_but_shared_orphan_is_held() -> Result<()> {
+    let (_tmp, node, s, thread) = crate::standing::tests::node().await;
+    let key = "a".repeat(64);
+    let (own, _) = find_or_create(&s, &thread, &key, false)?;
+    let (shared, _) = find_or_create(&s, &thread, &key, true)?;
+    transaction(&s.data, |ledger| {
+      let mut orphan = ledger[&own].clone();
+      orphan.owner = "2026-10-28T120000Z-test-abcd".into();
+      ledger.get_mut(&shared).unwrap().owner = orphan.owner.clone();
+      ledger.insert("aaa-orphan".into(), orphan);
+      Ok(())
+    })?;
+    assert_eq!(find_or_create(&s, &thread, &key, false)?.0, own);
+    assert!(find_or_create(&s, &thread, &key, true).is_err());
+    assert_eq!(read(&s.data)?.len(), 3);
+    node.stop().await?;
+    Ok(())
+  }
 }

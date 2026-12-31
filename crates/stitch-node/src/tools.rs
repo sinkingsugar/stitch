@@ -2507,6 +2507,7 @@ impl ShellTools {
         self.sandbox.clone()
       };
     }
+    let mut cargo_grant = None;
     if !read_only
       && !once
       && !self.rules.fixer
@@ -2516,7 +2517,7 @@ impl ShellTools {
         .shell
         .as_ref()
         .is_some_and(|x| x.managed_cargo == Some(true))
-      && let Err(e) = crate::storage::prepare_shell(&s, thread, &mut cfg)
+      && let Err(e) = crate::storage::prepare_shell(&s, thread, &mut cfg, &mut cargo_grant)
     {
       eprintln!("managed Cargo unavailable; continuing with ordinary shell: {e}");
     }
@@ -2565,6 +2566,14 @@ impl ShellTools {
         allowed.insert(key.clone());
       } else {
         allowed.remove(&key);
+      }
+    }
+    {
+      let mut grants = self.shells.cargo_grants.lock().expect("cargo grants");
+      grants.retain(|k, _| sessions.contains_key(k));
+      grants.remove(&key);
+      if let (Some(id), Some(pid)) = (cargo_grant, s.shell_pid()) {
+        grants.insert(key.clone(), (pid, id));
       }
     }
     sessions.insert(key, s.clone());
