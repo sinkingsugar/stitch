@@ -193,6 +193,10 @@ async fn a_folder_is_the_same_on_two_nodes() {
 
   let mac_node = restart(&mac).await;
   let mut m = Client::connect(&mac).await.unwrap();
+  // Publish before inviting Linux: an incoming sync also runs a folder
+  // pass and can otherwise publish first, leaving FolderSync a no-op.
+  let (published, ..) = folder_sync(&mut m, &key).await;
+  assert!(published);
   let Reply::Ticket(ticket) = m.request(&Request::Invite { ttl_secs: 60 }).await.unwrap() else {
     panic!()
   };
@@ -202,8 +206,6 @@ async fn a_folder_is_the_same_on_two_nodes() {
   l.request(&Request::Sync { peer: None }).await.unwrap();
 
   // The Mac's files reach Linux, the photo too; not the video, over the cap.
-  let (published, ..) = folder_sync(&mut m, &key).await;
-  assert!(published);
   until("the folder on linux", || {
     read(&on_linux.join("docs/plan.md")).starts_with("one")
   })
