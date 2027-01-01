@@ -6923,7 +6923,7 @@ mod tests {
       bytes: data.len() as u64,
     };
     let pdf = attach(
-      &crate::web::live_tests::pdf(true),
+      &crate::web::files::fixture_pdf(true),
       "application/pdf",
       "report.pdf",
     );

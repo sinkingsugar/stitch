@@ -452,6 +452,38 @@ fn delimited(bytes: &[u8], delimiter: u8) -> Result<String, String> {
   Ok(out)
 }
 
+/// A one-page PDF: with a line of text, or only a filled square.
+#[cfg(test)]
+pub(crate) fn fixture_pdf(text: bool) -> Vec<u8> {
+  let stream = if text {
+    "BT /F1 8 Tf 10 100 Td (PDF fixture text, long enough to count as a text page.) Tj ET"
+  } else {
+    "0 0 1 rg 20 20 160 160 re f"
+  };
+  let objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+    format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+  ];
+  let mut out = String::from("%PDF-1.4\n");
+  let mut offsets = Vec::new();
+  for (i, o) in objects.iter().enumerate() {
+    offsets.push(out.len());
+    out.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 1));
+  }
+  let xref = out.len();
+  out.push_str("xref\n0 6\n0000000000 65535 f \n");
+  for o in offsets {
+    out.push_str(&format!("{o:010} 00000 n \n"));
+  }
+  out.push_str(&format!(
+    "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+  ));
+  out.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

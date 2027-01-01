@@ -260,6 +260,7 @@ fn at(path: &Path, view: bool) -> String {
 /// From which message on PDFs stay whole for a model that reads none in a
 /// prompt but does in a tool's result: Antigravity's Gemini models, for
 /// what arrived since the model last spoke, when that answers a call.
+#[cfg(not(mobile))]
 fn raw_tool_results(messages: &[Message], to: &To<'_>) -> Option<usize> {
   if to.provider.kind() != crate::antigravity::KIND || !crate::antigravity::reads_pdfs(to.model) {
     return None;
@@ -275,10 +276,16 @@ fn raw_tool_results(messages: &[Message], to: &To<'_>) -> Option<usize> {
     .then_some(from)
 }
 
+/// No Antigravity on a phone.
+#[cfg(mobile)]
+fn raw_tool_results(_: &[Message], _: &To<'_>) -> Option<usize> {
+  None
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::web::live_tests::pdf;
+  use crate::web::files::fixture_pdf as pdf;
 
   fn document(data: &[u8]) -> Content {
     Content::Document {
@@ -395,6 +402,7 @@ mod tests {
     assert_eq!(images(&out[..5]), 0);
   }
 
+  #[cfg(not(mobile))]
   #[tokio::test]
   async fn antigravitys_gemini_keeps_a_tool_results_pdf() {
     let provider = crate::antigravity::provider(Path::new("/nonexistent"), None);
