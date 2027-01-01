@@ -360,6 +360,36 @@ impl Provider {
     }
   }
 
+  /// Whether it reads a PDF attached to a message as it is. One that
+  /// does not is sent its pages instead. xAI takes files only uploaded or
+  /// by URL, Moonshot none, and of the OpenAI-shaped servers only
+  /// OpenRouter; an external provider none in a prompt.
+  pub fn reads_pdfs(&self) -> bool {
+    match self {
+      Provider::Anthropic(p) => p.claude,
+      Provider::OpenAi(p) => p.openrouter,
+      Provider::Responses(p) => !p.grok && !p.base_url.contains("x.ai"),
+      Provider::Gemini(_) => true,
+      Provider::External(_) => false,
+    }
+  }
+
+  /// Whether `model` takes a file left where it is (`Content::File`) as
+  /// part of the request, whichever turn it is from.
+  pub fn reads_file(&self, model: &str, media_type: &str) -> bool {
+    match self {
+      Provider::Gemini(_) => gemini::reads(media_type),
+      Provider::Responses(p) => !p.grok && media_type.starts_with("audio/") && reads_audio(model),
+      _ => false,
+    }
+  }
+
+  /// Whether its server takes images in a request at all (DeepSeek's
+  /// refuses one with them).
+  pub fn takes_images(&self) -> bool {
+    !matches!(self, Provider::OpenAi(p) if p.base_url.starts_with(DEEPSEEK_URL))
+  }
+
   /// A managed subscription's token source, if it has one.
   pub fn tokens(&self) -> Option<&oauth::Tokens> {
     match self {
@@ -466,6 +496,12 @@ impl Provider {
     }
   }
 }
+
+/// What a line about an attached file starts with, where the node says
+/// where it is or sends its pages instead: an adapter that sorts a tool's
+/// content from what else arrived (`stitch-antigravity`) keeps it with the
+/// files.
+pub const FILE_NOTE: &str = "[Attached file ";
 
 /// What an adapter sends for a file it cannot read (audio or video
 /// anywhere but Gemini, and audio to a Responses model that hears): a

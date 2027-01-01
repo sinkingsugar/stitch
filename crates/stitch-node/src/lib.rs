@@ -77,6 +77,7 @@ mod node;
 pub mod notices;
 pub mod otter;
 pub mod overview;
+mod pdf_input;
 mod peer;
 pub mod personal;
 pub mod phone;

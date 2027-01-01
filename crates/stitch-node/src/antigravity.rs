@@ -14,6 +14,7 @@ pub use stitch_antigravity::LOGOUT;
 pub use stitch_antigravity::allow_users_sign_in;
 /// `stitch antigravity-hook`: agy's PreToolUse gate.
 pub use stitch_antigravity::hook::run as hook;
+pub(crate) use stitch_antigravity::sync::reads_pdfs;
 pub use stitch_antigravity::{HOOK_SUBCOMMAND, KIND};
 
 fn options(data: &Path) -> stitch_antigravity::Options {

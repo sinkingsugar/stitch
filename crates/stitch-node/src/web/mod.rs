@@ -18,7 +18,7 @@ pub mod hosted;
 #[cfg(all(test, not(mobile)))]
 mod hosted_tests;
 #[cfg(all(test, not(mobile)))]
-mod live_tests;
+pub(crate) mod live_tests;
 #[cfg(not(mobile))]
 mod page;
 pub(crate) mod public;

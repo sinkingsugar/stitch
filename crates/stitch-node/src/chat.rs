@@ -1027,10 +1027,14 @@ pub fn content_for(blobs: &BlobStore, a: &Attachment) -> Result<Content> {
       let text = String::from_utf8_lossy(&read()?).into_owned();
       Content::Text(format!("Attached file `{name}` ({t}):\n\n{text}"))
     }
-    t => Content::Text(format!(
-      "[Attached `{name}` ({t}, {} bytes): the model cannot read this type.]",
-      a.bytes
-    )),
+    // Any other file: no adapter reads it, and the request says where it
+    // is (`pdf_input`).
+    _ => Content::File {
+      media_type: a.media_type.clone(),
+      name: Some(name),
+      path: blobs.path(&a.hash),
+      bytes: a.bytes,
+    },
   })
 }
 
@@ -4331,6 +4335,7 @@ impl Run<'_> {
   ) -> Result<ChatOutcome> {
     let ctx = self.ctx;
     let mut total = Usage::default();
+    let mut attached = crate::pdf_input::Attached::default();
     let mut usd_total: Option<f64> = None;
     let mut last_segment: Option<RecordId>;
     let mut steps = 0;
@@ -4417,6 +4422,15 @@ impl Run<'_> {
           }
           request.tools = self.tools.definitions();
         }
+        // The request's copy of the files, as this provider takes them.
+        let to = crate::pdf_input::To {
+          provider: self.provider,
+          model: self.model,
+          blobs: ctx.blobs,
+          view: request.tools.iter().any(|t| t.name == "view_file"),
+          window: self.window,
+        };
+        attached.prepare(&mut request.messages, &to).await;
         // A call the network cut off (a dropped connection, a stream that
         // ended early: a phone switching networks, an app suspended and
         // woken) is sent again; nothing of it was written.
@@ -4466,6 +4480,8 @@ impl Run<'_> {
               // The loop's messages, which the next steps send again.
               crate::images::clamp(&mut messages, side);
               request.messages = messages.clone();
+              attached.prepare(&mut request.messages, &to).await;
+              crate::images::clamp(&mut request.messages, side);
             }
           }
         };
@@ -6824,6 +6840,106 @@ mod tests {
     assert_eq!(
       crate::prompt::for_request("You are an app.", "newnode", &thread),
       "You are an app."
+    );
+  }
+
+  /// An attached PDF to a provider that reads none (Moonshot) reaches it as
+  /// its text and where the file is, as `view_file` would read it; other
+  /// files it cannot read with their paths too. Only what is sent changes:
+  /// the transcript keeps the attachments and no path of this machine.
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_pdf_to_a_provider_without_documents_is_sent_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let node: NodeName = "newnode".parse().unwrap();
+    let root = RecordRoot::init(
+      &dir.path().join("home"),
+      "home".parse().unwrap(),
+      stitch_store::Role::Home,
+    )
+    .unwrap();
+    let index = Mutex::new(Index::open_in_memory().unwrap());
+    let blobs = BlobStore::open(&dir.path().join("blobs")).unwrap();
+    let ctx = ChatContext {
+      node: &node,
+      root: &root,
+      index: &index,
+      blobs: &blobs,
+    };
+    let say = |t: &str| {
+      sse_reply(
+        json!({"type": "text", "text": ""}),
+        json!({"type": "text_delta", "text": t}),
+        "end_turn",
+      )
+    };
+    let (base, seen) = serve_logged(vec![say("one"), say("two")]).await;
+    let provider = Provider::Anthropic(stitch_providers::Anthropic::moonshot("k", base));
+    let attach = |data: &[u8], media_type: &str, name: &str| Attachment {
+      hash: blobs.put_bytes(data).unwrap(),
+      media_type: media_type.into(),
+      name: Some(name.into()),
+      bytes: data.len() as u64,
+    };
+    let pdf = attach(
+      &crate::web::live_tests::pdf(true),
+      "application/pdf",
+      "report.pdf",
+    );
+    let zip = attach(&[0, 1, 2, 3], "application/zip", "a.zip");
+    let thread = RecordId::random(Timestamp::now(), &node);
+    let input = |first: bool, text: &str| ChatInput {
+      thread: (!first).then(|| thread.clone()),
+      id: first.then(|| thread.clone()),
+      text: text.into(),
+      attachments: if first {
+        vec![pdf.clone(), zip.clone()]
+      } else {
+        Vec::new()
+      },
+      provider: provider.clone(),
+      model: "kimi-k3".into(),
+      system: None,
+      from: None,
+      detached: None,
+      limits: Limits::default(),
+      recalled: None,
+      instruction: None,
+      context: None,
+      folder: None,
+      cwd: None,
+      steer: None,
+      spoken: false,
+      scope: None,
+      room_turn: None,
+      window: None,
+      ttl_secs: None,
+      open: None,
+    };
+    let mut quiet = |_: ChatEvent| {};
+    for (first, text) in [(true, "read these"), (false, "again")] {
+      send(&ctx, input(first, text), &crate::tools::NoTools, &mut quiet)
+        .await
+        .unwrap();
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for body in seen.iter() {
+      let sent = body["messages"].to_string();
+      assert!(
+        sent.contains("PDF fixture text, long enough"),
+        "the PDF's text: {sent}"
+      );
+      assert!(!sent.contains(r#""type":"document""#), "{sent}");
+      for a in [&pdf, &zip] {
+        let path = blobs.path(&a.hash).display().to_string();
+        assert!(sent.contains(&path), "{path}: {sent}");
+      }
+    }
+    let kept = format!("{:?}", thread_events(&ctx, &thread).unwrap());
+    assert!(
+      !kept.contains(&dir.path().join("blobs").display().to_string())
+        && !kept.contains("PDF fixture text"),
+      "{kept}"
     );
   }
 

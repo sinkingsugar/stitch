@@ -133,6 +133,11 @@ fn split_media(content: &[Content], pdfs: bool) -> (Vec<Block>, Vec<Content>) {
   for c in content {
     match c {
       Content::Text(t) if names_media(t) => labels.push(t.clone()),
+      // The node's line about a file, or a PDF's pages: with the files.
+      Content::Text(t) if t.starts_with(stitch_providers::FILE_NOTE) => {
+        blocks.extend(labels.drain(..).map(Block::Text));
+        blocks.push(Block::Text(t.clone()));
+      }
       Content::Image { media_type, data } => {
         blocks.extend(labels.drain(..).map(Block::Text));
         let t = stitch_providers::media::image_type(media_type, data);
@@ -747,6 +752,23 @@ mod tests {
     ])]);
     assert_eq!(b.len(), 2);
     assert_eq!(b[1].to_acp()["type"], "image");
+  }
+
+  #[test]
+  fn a_line_about_a_file_stays_with_the_tools_result() {
+    let mut m = vec![user("look"), assistant(vec![call("c1")])];
+    let synced = fingerprints(&m);
+    let note = format!("{}`a.pdf`: its pages]", stitch_providers::FILE_NOTE);
+    m.push(Message::user(vec![result("c1", "shown")]));
+    m.push(Message::user(vec![Content::Text(note.clone())]));
+    let Plan::Answer {
+      output, attached, ..
+    } = plan(Some(&synced), Some("c1"), &m, false)
+    else {
+      panic!()
+    };
+    assert_eq!(output, "shown");
+    assert_eq!(attached, [Block::Text(note)]);
   }
 
   #[test]

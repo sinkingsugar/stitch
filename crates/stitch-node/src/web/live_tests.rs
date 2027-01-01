@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use super::*;
 
 /// A one-page PDF: with a line of text, or only a filled square.
-fn pdf(text: bool) -> Vec<u8> {
+pub(crate) fn pdf(text: bool) -> Vec<u8> {
   let stream = if text {
     "BT /F1 8 Tf 10 100 Td (PDF fixture text, long enough to count as a text page.) Tj ET"
   } else {
