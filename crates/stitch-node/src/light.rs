@@ -26,7 +26,7 @@ use std::{
 };
 mod gateway;
 pub(crate) use gateway::run;
-pub use gateway::{provision, provision_scoped, revoke};
+pub use gateway::{Writes, provision, provision_scoped, provision_with, revoke};
 use stitch_records::{Event, Part, RecordId, Role, Segment};
 use stitch_store::Index;
 use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
@@ -93,6 +93,29 @@ struct Pull {
   start: Option<Start>,
   #[serde(default, deserialize_with = "handle")]
   status: Option<String>,
+  #[serde(default, deserialize_with = "handle")]
+  reply: Option<Reply>,
+  #[serde(default, deserialize_with = "handle")]
+  answer: Option<Answer>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+  command: String,
+  expires: i64,
+  thread: String,
+  text: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+  command: String,
+  expires: i64,
+  thread: String,
+  review: String,
+  choice: String,
+  #[serde(default, deserialize_with = "handle")]
+  text: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,6 +178,8 @@ impl Trial {
       id,
       thread,
       start,
+      reply,
+      answer,
       status,
       at,
     } = self.authenticate(data, now())?;
@@ -165,22 +190,18 @@ impl Trial {
         .await
         .ok()??;
     }
-    if start.is_some() || status.is_some() {
+    if start.is_some() || reply.is_some() || answer.is_some() || status.is_some() {
       if thread.is_some() {
         return None;
       }
-      let (command, state) = self.command(at, start, status).await?;
+      let mut result = self.command(at, start, reply, answer, status).await?;
+      result["id"] = json!(id);
+      result["at"] = json!(now());
+      result["node"] = json!(self.node);
       if now() >= self.expires {
         return None;
       }
-      return seal(
-        &self.key,
-        RESPONSE,
-        serde_json::to_vec(
-          &json!({"id":id,"at":now(),"node":self.node,"command":command,"state":state}),
-        )
-        .ok()?,
-      );
+      return seal(&self.key, RESPONSE, serde_json::to_vec(&result).ok()?);
     }
     let reader = if thread.is_some() {
       self.threads.as_ref()?;
@@ -205,7 +226,9 @@ impl Trial {
           .ok()?
           .resolve(&token)?;
         let messages = tail::read(&trial.index, &id)?;
-        Some(json!({"thread":token,"messages":messages}))
+        let mut result = json!({"thread":token,"messages":messages});
+        trial.actions(&id, &mut result);
+        Some(result)
       } else {
         trial.dashboard()
       }

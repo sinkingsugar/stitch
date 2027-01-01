@@ -1,4 +1,4 @@
-# Light dashboard and optional local starts (§2.39)
+# Light dashboard and optional local interactions (§2.39)
 
 ## Node registration (W7)
 
@@ -18,7 +18,7 @@ The local mode-0600 `light-v1` file in the data directory contains the two indep
 
 Add `--start` when provisioning a **new** grant to include `"start":true`. This authorizes spending on the attached node. It neither implies nor requires `--threads`. Existing and disposable grants cannot acquire this right. Anyone with the key can use all granted operations and impersonate the responder.
 
-The only write is a new detached Global thread on the registered node, with its default model, read-only and no tools, memory or recall. One model step, USD 1 budget (not a hard price cap on a single call). No routing, remote configuration, continuation, approval, or offline queue. The request text becomes ordinary thread content, including normal storage, model submission and sync; the gateway and replay journal do not need or log prompts.
+The only write with `--start` alone is a new detached Global thread on the registered node, with its default model, read-only and no tools, memory or recall. One model step, USD 1 budget (not a hard price cap on a single call). No routing, remote configuration, continuation, approval, or offline queue. The request text becomes ordinary thread content, including normal storage, model submission and sync; the gateway and replay journal do not need or log prompts.
 
 Same endpoint, encryption, response checks and **1024-byte encrypted request limit** as reads. Check the final size after JSON escaping and sealing. Exactly one of these additional request fields:
 
@@ -28,6 +28,15 @@ Same endpoint, encryption, response checks and **1024-byte encrypted request lim
 Use a fresh request `id` per attempt, but **one stable nonzero hyphenated UUID per command**. Never reuse that command for different text, extend its expiry or retry across grants. A repeat only returns the original state. On timeout, query status. Replies contain `id`, `at`, `node`, `command` and `state`: `accepted` means a thread was created, **not** that it succeeded; `rejected` means declined before dispatch; `pending` means admission is in progress; `unknown` means absent or uncertain and is not permission to resubmit as new. Invalid envelopes or missing authority can yield no reply.
 
 The owner syncs a claim before dispatch, then the outcome before acknowledging. Under start grants each journal entry is a one-byte tag (0 request, 1 claim, 2 accepted, 3 rejected) and 16 UUID bytes. Old read-only journals remain untagged. After restart an unresolved claim stays unknown forever under that grant, even if the crash preceded creation. Revocation does not cancel admitted work.
+
+### Local replies and decisions (W9)
+
+Provision a **new** registration with `--threads` and independently `--reply` (`"reply":true`) or `--answer` (`"answer":true`), or both. Add `--start` separately for creation. No existing key gains write authority. Revoke a lost key immediately: anyone holding it can perform all its actions. No offline submission, forwarding of commands or automatic resend. All writes share the start journal, command UUID namespace, expiry, status and **1024 sealed byte** limit; text is nonblank, at most 600 UTF-8 bytes before JSON escaping. Send `id`, `at` and exactly one operation. Use status only on uncertainty.
+
+- A fresh tail may include `canReply:true`. Send `reply:{command,expires,thread,text}` with the same opaque handle. This can spend money and **execute tools** with the existing thread's settings. Only an immediately available, visible thread created and run here, without an open question, is eligible. No interjection, room, fixer, app-owned or shared-space interaction, changing runner or following compaction. Acceptance means admitted, not completed. A concurrent change can still prevent the turn from running. Normal thread sync, model requests and tool effects still apply.
+- With thread reads, accepted starts and replies (and status) may include `thread` and later `response` (up to 1200 scalars of this turn's final assistant text). For a voice exchange send dictated text, then poll status briefly using that command UUID. Check the returned handle (for replies it must match); never speak a guessed reply from the tail. These fields are best effort, for at most 128 recent turns within ten minutes, unavailable after restart, eviction, loss of visibility or on older nodes. No audio transport, streaming or live calling. A response can arrive before the thread becomes idle.
+- A tail may offer up to four `questions:[{review,kind,prompt,expires}]`. Show the entire plain prompt, node and thread before explicit confirmation. Never cache or auto-confirm. `review` is a random, one-use handle valid for at most 60 seconds and bound to this thread and the exact local question. The owner checks the record and unanswered state again at publication. On expiry or rejection pull anew and ask again. Local freshness cannot exclude a concurrent decision on another device. Acceptance means an answer record was published, not that any operation succeeded.
+- Send `answer:{command,expires,thread,review,choice}` for `kind:"approval"` (`choice:"allow"` once or `"deny"` only), or add `text` for `kind:"text"` (`choice:"text"`). Only plain question records (answer body with choice `text`), and simple `main` or `steps` approvals with the full command fit this subset. Conversational questions in assistant messages use reply, not answer. No `always`, `user_only`, attachments, handoffs, complex reviews, browser, sync or mode grants. Missing actions require another client.
 
 ### Gateway contract
 

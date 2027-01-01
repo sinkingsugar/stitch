@@ -4,7 +4,15 @@ fn uuid() -> String {
   Uuid::from_bytes(random().unwrap()).to_string()
 }
 
-async fn request(active: &Active, mut body: Value) -> Option<Value> {
+async fn request(active: &Active, body: Value) -> Option<Value> {
+  let result = exchange(active, body.clone()).await?;
+  assert_eq!(
+    &result["command"],
+    body.get("status").unwrap_or(&body["start"]["command"])
+  );
+  Some(result["state"].clone())
+}
+async fn exchange(active: &Active, mut body: Value) -> Option<Value> {
   let key = &active.trial.key;
   let id = uuid();
   body["id"] = json!(id);
@@ -14,11 +22,7 @@ async fn request(active: &Active, mut body: Value) -> Option<Value> {
   let result: Value = serde_json::from_slice(open(key, RESPONSE, &mut reply)?).unwrap();
   assert_eq!(result["id"], id);
   assert_eq!(result["node"], "sample");
-  assert_eq!(
-    &result["command"],
-    body.get("status").unwrap_or(&body["start"]["command"])
-  );
-  Some(result["state"].clone())
+  Some(result)
 }
 
 #[tokio::test]
@@ -60,11 +64,47 @@ async fn only_a_new_start_grant_can_dispatch_once() {
     }),
     ..Default::default()
   };
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let base_url = format!("http://{}", listener.local_addr().unwrap());
+  tokio::spawn(async move {
+    while let Ok((sock, _)) = listener.accept().await {
+      let service = service_fn(|req: Request<Incoming>| async move {
+        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        let text = if String::from_utf8_lossy(&bytes).contains("turn-two-812") {
+          "Second reply"
+        } else {
+          "First reply"
+        };
+        let events = [
+          json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":8}}}),
+          json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+          json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+          json!({"type":"content_block_stop","index":0}),
+          json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),
+          json!({"type":"message_stop"}),
+        ];
+        let body: String = events
+          .iter()
+          .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
+          .collect();
+        Ok::<_, Infallible>(
+          Response::builder()
+            .header("Content-Type", "text/event-stream")
+            .header("Connection", "close")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap(),
+        )
+      });
+      let _ = http1::Builder::new()
+        .serve_connection(hyper_util::rt::TokioIo::new(sock), service)
+        .await;
+    }
+  });
   config.providers.insert(
     "anthropic".into(),
     ProviderConfig {
       kind: "anthropic".into(),
-      base_url: Some("http://127.0.0.1:0".into()),
+      base_url: Some(base_url),
       ..Default::default()
     },
   );
@@ -154,6 +194,132 @@ async fn only_a_new_start_grant_can_dispatch_once() {
     node.shared().thread_place(&t.id).unwrap().1,
     crate::place::Place::Global
   );
+  assert!(
+    exchange(
+      &a,
+      json!({"reply":{"command":uuid(),"expires":now()+50,"thread":"fake","text":"hi"}})
+    )
+    .await
+    .is_none()
+  );
+  drop(a);
+  revoke(path).unwrap();
+  let writes = Writes {
+    start: true,
+    reply: true,
+    answer: true,
+  };
+  assert!(provision_with(path, gateway, &path.join("all"), 1, false, writes).is_err());
+  provision_with(path, gateway, &path.join("all"), 1, true, writes).unwrap();
+  let mut a = load();
+  Arc::get_mut(&mut a.trial).unwrap().index = data.path().join("index.sqlite");
+  let started = exchange(&a, start).await.unwrap();
+  let handle = started["thread"].as_str().unwrap();
+  let status = json!({"status":command});
+  assert_eq!(exchange(&a, status).await.unwrap()["thread"], handle);
+  let s = node.shared();
+  let thread = a
+    .trial
+    .threads
+    .as_ref()
+    .unwrap()
+    .offers
+    .lock()
+    .unwrap()
+    .resolve(handle)
+    .unwrap();
+  for _ in 0..200 {
+    if !crate::detached::is_running(s, &thread) {
+      break;
+    }
+    sleep(Duration::from_millis(25)).await;
+  }
+  let pull = json!({"thread":handle});
+  assert_eq!(exchange(&a, pull.clone()).await.unwrap()["canReply"], true);
+  let reply =
+    json!({"reply":{"command":uuid(),"expires":now()+50,"thread":handle,"text":"turn-two-812"}});
+  let accepted = exchange(&a, reply.clone()).await.unwrap();
+  assert_eq!(accepted["state"], "accepted");
+  assert_eq!(accepted["thread"], handle);
+  assert_eq!(exchange(&a, reply).await.unwrap()["state"], "accepted");
+  for _ in 0..200 {
+    if !crate::detached::is_running(s, &thread) {
+      break;
+    }
+    sleep(Duration::from_millis(25)).await;
+  }
+  let first = exchange(&a, json!({"status":command})).await.unwrap();
+  let second = exchange(&a, json!({"status":accepted["command"]}))
+    .await
+    .unwrap();
+  assert_eq!(first["response"], "First reply");
+  assert_eq!(second["response"], "Second reply");
+  use stitch_records::{Author, Draft, Ref, kinds};
+  let me = &s.state().node;
+  let ask = || {
+    Draft::new(kinds::QUESTION, Author::node(me.clone()))
+      .unwrap()
+      .reference("thread", Ref::to(thread.clone()))
+      .unwrap()
+  };
+  let approval = || {
+    ask()
+      .field("approval", true)
+      .unwrap()
+      .field("session", "main")
+      .unwrap()
+      .field("command", "echo ok")
+      .unwrap()
+      .field(
+        "choices",
+        toml::Value::Array(vec!["allow".into(), "decline".into()]),
+      )
+      .unwrap()
+      .body("Approve?")
+  };
+  root
+    .publish(me, approval().field("user_only", true).unwrap())
+    .unwrap();
+  let q = root.publish(me, approval()).unwrap();
+  let tail = exchange(&a, pull.clone()).await.unwrap();
+  assert_eq!(tail["questions"].as_array().unwrap().len(), 1);
+  let answer = |review: &Value, choice: &str| json!({"answer":{"command":uuid(),"thread":handle,"review":review,"expires":now()+50,"choice":choice}});
+  let review = &tail["questions"][0]["review"];
+  assert_eq!(
+    exchange(&a, answer(review, "always")).await.unwrap()["state"],
+    "rejected"
+  );
+  let review = &exchange(&a, pull.clone()).await.unwrap()["questions"][0]["review"];
+  let allow = answer(review, "allow");
+  for _ in 0..2 {
+    assert_eq!(
+      exchange(&a, allow.clone()).await.unwrap()["state"],
+      "accepted"
+    );
+  }
+  assert_eq!(
+    exchange(&a, answer(review, "deny")).await.unwrap()["state"],
+    "rejected"
+  );
+  let answers = db.sources(kinds::ANSWER, "answers", &q.id, None).unwrap();
+  assert_eq!(answers.len(), 1);
+  assert_eq!(answers[0].fields["choice"], "allow");
+  let pending = root.publish(me, approval()).unwrap();
+  let stale = exchange(&a, pull.clone()).await.unwrap();
+  crate::detached::answer(s, &pending.id, crate::tools::Decision::decline(None)).unwrap();
+  assert_eq!(
+    exchange(&a, answer(&stale["questions"][0]["review"], "allow"))
+      .await
+      .unwrap()["state"],
+    "rejected"
+  );
+  root.publish(me, ask().body("Colour?")).unwrap();
+  let mut text = answer(
+    &exchange(&a, pull).await.unwrap()["questions"][0]["review"],
+    "text",
+  );
+  text["answer"]["text"] = json!("Blue");
+  assert_eq!(exchange(&a, text).await.unwrap()["state"], "accepted");
   node.stop().await.unwrap();
 }
 use std::os::unix::fs::PermissionsExt;
@@ -239,7 +405,7 @@ async fn accept(listener: &TcpListener, grant: &Value) -> WebSocketStream<TcpStr
   .await
   .unwrap()
 }
-async fn exchange(ws: &mut WebSocketStream<TcpStream>, body: &[u8]) -> Vec<u8> {
+async fn ws_exchange(ws: &mut WebSocketStream<TcpStream>, body: &[u8]) -> Vec<u8> {
   let id = random::<16>().unwrap();
   let mut data = id.to_vec();
   data.extend(body);
@@ -285,8 +451,8 @@ async fn restart_reconnect_and_revoke() {
         ws.next().await.unwrap().unwrap(),
         Message::Pong(vec![7].into())
       );
-      assert!(exchange(&mut ws, &[0; 1024]).await.is_empty());
-      let mut reply = exchange(&mut ws, &pull).await;
+      assert!(ws_exchange(&mut ws, &[0; 1024]).await.is_empty());
+      let mut reply = ws_exchange(&mut ws, &pull).await;
       if restart {
         assert!(reply.is_empty());
         revoke(data).unwrap();
@@ -299,7 +465,7 @@ async fn restart_reconnect_and_revoke() {
         assert!(obj["sampledAt"].is_number());
         drop(ws);
         let mut ws = accept(&listener, &grant).await;
-        assert!(exchange(&mut ws, &pull).await.is_empty());
+        assert!(ws_exchange(&mut ws, &pull).await.is_empty());
       }
       stop.send(true).unwrap();
       task.await.unwrap();

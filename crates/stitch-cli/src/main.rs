@@ -75,6 +75,12 @@ enum LightCommand {
     /// Allow starting new Global threads on this node (can spend money).
     #[arg(long)]
     start: bool,
+    /// Allow local replies (can execute tools and spend money).
+    #[arg(long, requires = "threads")]
+    reply: bool,
+    /// Allow owner-local questions and one-time approvals.
+    #[arg(long, requires = "threads")]
+    answer: bool,
   },
   /// Disconnect and forget this node's light grant.
   Revoke,
@@ -3886,8 +3892,21 @@ fn run(cli: Cli) -> Result<()> {
           hours,
           threads,
           start,
+          reply,
+          answer,
         } => {
-          stitch_node::light::provision_scoped(&data, gateway, out, *hours, *threads, *start)?;
+          stitch_node::light::provision_with(
+            &data,
+            gateway,
+            out,
+            *hours,
+            *threads,
+            stitch_node::light::Writes {
+              start: *start,
+              reply: *reply,
+              answer: *answer,
+            },
+          )?;
           println!(
             "Grant written. Transfer it privately, then delete the export. Run this build's node to serve it."
           );

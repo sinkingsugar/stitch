@@ -2446,6 +2446,16 @@ pub(crate) fn place_keeps_out(s: &Shared, spec: &Spec) -> bool {
 
 /// Starts a detached thread; returns its ID once it exists.
 pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
+  start_observed(s, spec, None).await
+}
+
+/// One caller's turn, never a guess based on a later transcript.
+pub(crate) type Observer = Box<dyn FnOnce(&chat::ChatOutcome) + Send>;
+pub(crate) async fn start_observed(
+  s: &Arc<Shared>,
+  spec: Spec,
+  observer: Option<Observer>,
+) -> Result<RecordId> {
   let (root, place) = placed(s, &spec)?;
   if let Some(c) = spec.cwd.as_deref() {
     let here = s.place_of_dir(Some(c));
@@ -2746,6 +2756,9 @@ pub(crate) async fn start(s: &Arc<Shared>, spec: Spec) -> Result<RecordId> {
       };
       crate::heap::on_heap(|| chat::send(&ctx, input, &*tools, &mut on_event)).await
     };
+    if let (Some(observe), Ok(out)) = (observer, &result) {
+      observe(out);
+    }
     // No publication event: there is no thread to report on. The caller
     // (for a remote spawn, the assignment's claimant) owns the failure.
     if let Some(tx) = tx {
@@ -3828,9 +3841,28 @@ pub(crate) fn try_turn_with(
   keep: bool,
   opts: TurnOpts,
 ) -> TurnAdmit {
+  observed_turn(
+    s, thread, message, from, report_to, reports, keep, opts, None,
+  )
+}
+
+/// An observed local turn is admitted only immediately on this exact thread.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn observed_turn(
+  s: Arc<Shared>,
+  thread: RecordId,
+  message: String,
+  from: String,
+  report_to: Option<RecordId>,
+  reports: Vec<RecordId>,
+  keep: bool,
+  opts: TurnOpts,
+  observer: Option<Observer>,
+) -> TurnAdmit {
+  let exact = observer.is_some();
   let mut behind = Behind {
     s: s.clone(),
-    turn: reports.is_empty().then(|| KeptTurn {
+    turn: (!exact && reports.is_empty()).then(|| KeptTurn {
       n: s
         .detached
         .last_loop
@@ -3889,12 +3921,19 @@ pub(crate) fn try_turn_with(
     return TurnAdmit::Stopping;
   }
   // A thread compacted into another is that one now.
-  let thread = crate::fork::current(&s, &thread);
+  let current = crate::fork::current(&s, &thread);
+  if exact && current != thread {
+    return TurnAdmit::Stopping;
+  }
+  let thread = current;
   // In line for its thread's lock from here, not from when its task first
   // runs: turns run in the order they came.
   let mut lock = Box::pin(s.detached.locks.of(&thread).lock_owned());
   let mut at_once = std::task::Context::from_waker(std::task::Waker::noop());
   let held = std::future::Future::poll(lock.as_mut(), &mut at_once);
+  if exact && held.is_pending() {
+    return TurnAdmit::Stopping;
+  }
   let (serial, registered, listed) = registration(&s, &thread);
   // Followers read it as queued from now until its loop begins (or it
   // runs none): its preamble and the loop before it may take a while.
@@ -3944,6 +3983,9 @@ pub(crate) fn try_turn_with(
       if now == thread {
         break;
       }
+      if exact {
+        return;
+      }
       _newer.push(s.detached.locks.of(&now).lock_owned().await);
       thread = now;
     }
@@ -3960,10 +4002,11 @@ pub(crate) fn try_turn_with(
     let model = crate::modelset::named(&s, place.as_ref(), own.as_deref()).await;
     // An app's thread compacts only while its grant stands and (for
     // API-billed models) its family has money left today.
-    let may_compact = match crate::apps::threads::owner_of(&s, &thread) {
-      Some(owner) => crate::apps::threads::may_spend(&s, &owner, place.as_ref(), &model).await,
-      None => true,
-    };
+    let may_compact = !exact
+      && match crate::apps::threads::owner_of(&s, &thread) {
+        Some(owner) => crate::apps::threads::may_spend(&s, &owner, place.as_ref(), &model).await,
+        None => true,
+      };
     // Nothing left of its budget (its chain's, or what it was given): no
     // turn runs below, so no summary is paid for one either.
     let spent = budget
@@ -4013,6 +4056,10 @@ pub(crate) fn try_turn_with(
       .map(|r| r.node);
     if let Some(started_on) = started_on {
       let runner = crate::weave::runner(&s, &thread, &started_on);
+      if exact && (runner != s.state().node.as_str() || crate::fork::current(&s, &thread) != thread)
+      {
+        return;
+      }
       if runner != s.state().node.as_str() && from != "stitch" {
         behind.begun();
         // A message: sent on to it, its reply still to `report_to`.
@@ -4491,6 +4538,9 @@ pub(crate) fn try_turn_with(
           (Err(e), None)
         }
       };
+      if let (Some(observe), Ok(out)) = (observer, &result) {
+        observe(out);
+      }
       if let (Some((began, n)), Ok(o)) = (&to_room, &result)
         && o.end != End::Interrupted
       {

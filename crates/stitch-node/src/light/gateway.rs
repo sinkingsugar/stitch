@@ -36,6 +36,19 @@ struct Registration {
   threads: bool,
   #[serde(default)]
   start: bool,
+  #[serde(default)]
+  reply: bool,
+  #[serde(default)]
+  answer: bool,
+  // Older start+read keys retain the exact pre-interaction response surface.
+  #[serde(default)]
+  turns: bool,
+}
+#[derive(Clone, Copy, Default)]
+pub struct Writes {
+  pub start: bool,
+  pub reply: bool,
+  pub answer: bool,
 }
 fn origin(input: &str) -> Option<Url> {
   let url = Url::parse(input).ok()?;
@@ -69,6 +82,34 @@ pub fn provision_scoped(
   threads: bool,
   start: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+  provision_with(
+    data,
+    gateway,
+    output,
+    hours,
+    threads,
+    Writes {
+      start,
+      ..Default::default()
+    },
+  )
+}
+pub fn provision_with(
+  data: &Path,
+  gateway: &str,
+  output: &Path,
+  hours: u32,
+  threads: bool,
+  writes: Writes,
+) -> Result<(), Box<dyn std::error::Error>> {
+  let Writes {
+    start,
+    reply,
+    answer,
+  } = writes;
+  if !threads && (reply || answer) {
+    return Err("reply and answer require threads".into());
+  }
   let node = crate::config::Config::load(data)?.node_name()?.to_string();
   let fail = |msg: &str| -> Box<dyn std::error::Error> { msg.into() };
   let origin = origin(gateway)
@@ -86,7 +127,10 @@ pub fn provision_scoped(
     key: rng()?,
     expires: now() + i64::from(hours) * 3600,
     threads,
+    turns: threads && (start || reply),
     start,
+    reply,
+    answer,
   };
   let route = hex(&Sha256::digest(reg.secret));
   let url = format!("{}/_light/v1/{route}{PATH}", reg.origin);
@@ -95,8 +139,10 @@ pub fn provision_scoped(
   if threads {
     grant["threads"] = json!(true);
   }
-  if start {
-    grant["start"] = json!(true);
+  for (key, on) in [("start", start), ("reply", reply), ("answer", answer)] {
+    if on {
+      grant[key] = json!(true);
+    }
   }
   let path = data.join(FILE);
   if path.try_exists()? {
@@ -189,8 +235,21 @@ impl Active {
       return None;
     }
     let mut seen = HashSet::new();
-    let commands = if reg.start {
-      Some(Commands::restore(log, owner, &mut seen)?)
+    if (reg.reply || reg.answer) && !reg.threads {
+      return None;
+    }
+    let commands = if reg.start || reg.reply || reg.answer {
+      Some(Commands::restore(
+        log,
+        owner,
+        &mut seen,
+        reg.turns && reg.threads,
+        Writes {
+          start: reg.start,
+          reply: reg.reply,
+          answer: reg.answer,
+        },
+      )?)
     } else {
       for bytes in log.chunks(16) {
         if !seen.insert(Uuid::from_slice(bytes).ok()?) {
