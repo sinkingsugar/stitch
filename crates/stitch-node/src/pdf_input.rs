@@ -149,23 +149,33 @@ impl Attached {
             bytes,
           } if !to.provider.reads_file(to.model, &media_type) => {
             let name = name.unwrap_or_else(|| "attachment".into());
-            let note = format!(
-              "{FILE_NOTE}`{name}` ({media_type}, {bytes} bytes){}]",
+            let sound = media_type.starts_with("audio/");
+            // Audio and video stay for the adapters that hear or see them
+            // in the latest message; an on-device model refuses a file it
+            // cannot take, and reads only WAV sound (`mobile::compact`).
+            // Any other file is the note alone, not the adapter's too.
+            let kept = if small {
+              media_type == "audio/wav"
+            } else {
+              sound || media_type.starts_with("video/")
+            };
+            let cannot = if kept {
+              ""
+            } else {
+              ": this model cannot read it"
+            };
+            out.push(Content::Text(format!(
+              "{FILE_NOTE}`{name}` ({media_type}, {bytes} bytes){cannot}{}]",
               at(&path, to.view)
-            );
-            // An on-device model refuses a file it cannot take; it reads
-            // WAV sound (`mobile::compact`).
-            if small && media_type != "audio/wav" {
-              out.push(Content::Text(note));
-              continue;
+            )));
+            if kept {
+              out.push(Content::File {
+                media_type,
+                name: Some(name),
+                path,
+                bytes,
+              });
             }
-            out.push(Content::Text(note));
-            out.push(Content::File {
-              media_type,
-              name: Some(name),
-              path,
-              bytes,
-            });
           }
           other => out.push(other),
         }

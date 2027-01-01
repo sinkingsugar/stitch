@@ -1027,6 +1027,15 @@ pub fn content_for(blobs: &BlobStore, a: &Attachment) -> Result<Content> {
       let text = String::from_utf8_lossy(&read()?).into_owned();
       Content::Text(format!("Attached file `{name}` ({t}):\n\n{text}"))
     }
+    // Audio and video over the cap never go as a `File`, which an adapter
+    // may upload whatever its size. Named here with where it is, so every
+    // request built from the history says it; none of it is written.
+    t if t.starts_with("audio/") || t.starts_with("video/") => Content::Text(format!(
+      "{}`{name}` ({t}, {} bytes): too large to send to a model. It is on this machine at {}]",
+      stitch_providers::FILE_NOTE,
+      a.bytes,
+      blobs.path(&a.hash).display()
+    )),
     // Any other file: no adapter reads it, and the request says where it
     // is (`pdf_input`).
     _ => Content::File {
@@ -6843,6 +6852,39 @@ mod tests {
     );
   }
 
+  /// Audio and video over `MAX_MEDIA` are given to no adapter (Gemini would
+  /// upload them), only named with their path, wherever the history is read
+  /// from (a turn's request and a summary's alike).
+  #[test]
+  fn media_over_the_cap_is_named_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = BlobStore::open(dir.path()).unwrap();
+    let hash = blobs.put_bytes(b"stands for a large file").unwrap();
+    let path = blobs.path(&hash).display().to_string();
+    for media_type in ["video/mp4", "audio/wav"] {
+      let mut a = Attachment {
+        hash,
+        media_type: media_type.into(),
+        name: Some("long".into()),
+        bytes: MAX_MEDIA,
+      };
+      assert!(matches!(
+        content_for(&blobs, &a).unwrap(),
+        Content::File { .. }
+      ));
+      a.bytes += 1;
+      let parts = [Part::Attachment { att: a }];
+      let content = parts_content(&parts, &blobs).unwrap();
+      let [Content::Text(note)] = content.as_slice() else {
+        panic!("{media_type}: {content:?}");
+      };
+      assert!(
+        note.starts_with(stitch_providers::FILE_NOTE) && note.contains(&path),
+        "{note}"
+      );
+    }
+  }
+
   /// An attached PDF to a provider that reads none (Moonshot) reaches it as
   /// its text and where the file is, as `view_file` would read it; other
   /// files it cannot read with their paths too. Only what is sent changes:
@@ -6930,6 +6972,8 @@ mod tests {
         "the PDF's text: {sent}"
       );
       assert!(!sent.contains(r#""type":"document""#), "{sent}");
+      // Said once: no adapter's placeholder beside the note.
+      assert_eq!(sent.matches("`a.zip`").count(), 1, "{sent}");
       for a in [&pdf, &zip] {
         let path = blobs.path(&a.hash).display().to_string();
         assert!(sent.contains(&path), "{path}: {sent}");
